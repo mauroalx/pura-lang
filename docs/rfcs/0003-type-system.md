@@ -141,3 +141,75 @@ inference tests.
 ## References
 
 ADR-0005/0014/0002/0006/0007/0015; developer-familiarity research; Dart/Kotlin null-safety research.
+
+## Alpha subset — ratified and adopted (2026-11-29; ADR-0024)
+
+> **Authoritative and self-contained.** Normative Alpha contract for composite types, generics, equality and hashing.
+> **Ratified/adopted ≠ implemented ≠ conformant.** The whole RFC remains Draft; only this subset is adopted.
+
+**Records.** Nominal type identity. **Value semantics** with **shallow copy** on assignment/pass: reference-bearing
+fields are **shared** (aliasing is explicit; independence requires an explicit copy) — there is **no implicit deep
+copy**. Mutability comes from the **binding** (`let` = read-only, `var` = mutable) plus the transitive-immutability
+opt-in; there is **no per-field mutability keyword**. Construction arity and field types are checked by the semantic
+analyzer; field-access validity by the verifier; dynamic tag checks at runtime.
+
+**Enums.** Payload-bearing variants; **exhaustive** `match` (a non-exhaustive match without `_` is a diagnostic);
+value semantics.
+
+**Generics (closed subset).** Capability bounds are the **closed set** `{ Equatable, Hashable, Comparable, Printable }`
+— **no other bound** (e.g. `Numeric`) is introduced. A capability is available only under its bound; an unconstrained
+type parameter supports **only identity-agnostic operations** — binding, assignment, passing as an argument, returning,
+and storing it; it supports **no** operation that requires a capability (no `==`, ordering, hashing, printing, or field/
+method access) until the corresponding bound is declared. Representation is **uniform** with capability dictionaries
+(primitive generic values are **not** force-boxed on the heap); the concrete encoding is an internal implementation
+choice provided the semantic and verifier guarantees hold. Generics are **invariant**. Instantiation depth is bounded
+(verifier) with a controlled error.
+
+**Type inference (contract, not an algorithm mandate).** Inference is **local** — expression- and statement-local,
+**within a function body** — and does **not** cross function boundaries. This is a **behavioral contract with defined
+boundaries, not a mandate to implement the full Hindley–Milner algorithm or unrestricted polymorphism**; an
+implementation may choose any algorithm that satisfies the adopted semantic, safety, and performance contracts.
+Specifically **excluded**: unrestricted let-polymorphism, higher-ranked types, higher-kinded types, unapproved
+generalization rules, and any capability bound beyond the closed set. Every **public/exported function signature is
+fully explicit** — parameter and return types are written, never inferred across a module boundary — so a module's
+public API is determined without inferring from its body or its callers. Inside a body, generic type arguments may be
+inferred (so `identity(10)` needs no turbofish); where inference is insufficient, explicit arguments use the turbofish
+(RFC-0001 §Alpha subset). This is the "cross-module boundary": **inference stays within a function body; module-exported
+signatures are explicit.**
+
+**Direct generic function declarations, calls, and execution are A1** (RFC-0001 §Alpha subset); first-class function
+values and closures are A2. Specialization is deferred and evidence-gated.
+
+**Equality and hashing (three categories — composite hashing IS adopted).**
+- **Initially hashable primitives:** `Int`, `Bool`, `String`. `Float` is **not** `Hashable` in Alpha (NaN/−0.0
+  semantics); **`Char` is not introduced** as a type here.
+- **Derived eligible composites:** a **record** is `Hashable` **iff every field type is `Hashable` and stable**
+  (derived automatically, recursive); an **enum** is `Hashable` **iff every variant payload is `Hashable`** (the tag
+  participates). Hashing is **consistent with structural equality** and **unaffected by copying**.
+- **Ineligible:** mutable or reference-bearing categories that cannot preserve stable hashing — mutable collections
+  (`List`/`Map`/`Set`), and any record/enum containing a reference-bearing or non-stable field. A mutable value is
+  **never** permitted as a structural key as a "documented runtime hazard"; using a non-`Hashable` value where a key
+  is required is a **compile-time diagnostic**.
+
+User-facing `List`/`Map`/`Set` **implementation** is owned by a later batch (A5); `Set` remains **ALPHA_REQUIRED**.
+Null safety (`T?`, ADR-0005) is unchanged and is **not** part of the A1 composite-types/generics syntax.
+
+**Identity axes.** Identity is layered on distinct axes: **type identity is nominal** (two structurally identical
+records declared under different names are different types); a **generic instantiation**'s identity is the generic type
+together with its type arguments (`Pair<Int>` and `Pair<String>` are distinct types, equal to themselves). **Value
+equality is separate from type identity** (equal values of the same type compare equal structurally). **Module/package
+and declaration identity** (resolver-independent compilation inputs, no universal runtime identity registry) are owned
+by **RFC-0007**; this RFC owns **type** and **generic-instantiation** identity only.
+
+**Structural operations over cyclic graphs.** Reference-bearing values can form cycles. Every structural operation that
+traverses such a graph is **bounded** and **fails controllably** — never unbounded recursion, native-stack exhaustion,
+or a silent wrong answer:
+- **Structural equality (`==`)** encountering a cycle during comparison is a **controlled failure** (consistent with
+  its `Bool` signature); the Alpha does **not** provide co-inductive equality. **IEEE float semantics are preserved**
+  (`NaN != NaN`), and an identity fast-path must not change a value-level result.
+- **Printing** of a cyclic graph renders an explicit cycle marker and terminates. **Shallow copy** does not traverse
+  the graph (reference-bearing fields are shared, as above). **General deep copy** is deferred.
+- **Traversal limits (both required).** Structural traversal is bounded by **(a) a depth limit and (b) a total
+  traversal-work (node/step) limit** — a very wide graph can exhaust resources without being deep — and exceeding
+  either yields a **controlled error**. These limits are distinct from host allocation failure. The memory basis
+  (reference counting, deferred cycle collector, no universal leak-freedom) is owned by **RFC-0004**.

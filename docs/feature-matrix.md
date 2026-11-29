@@ -7,6 +7,12 @@
 **Dimensions:** Implementation (`NOT_STARTED` · `IN_PROGRESS` · `PARTIAL` · `IMPLEMENTED`) · Maturity
 (`EXPERIMENTAL` · `PREVIEW` · `STABLE`) · Planning (`PLANNED` · `DEFERRED` · `OUT_OF_SCOPE`).
 
+> **Alpha architecture status (2026-11-29).** The Alpha **architecture is ratified and adopted** (ADR-0024;
+> [architecture/ALPHA_NORMATIVE_BASELINE.md](architecture/ALPHA_NORMATIVE_BASELINE.md) and the RFCs' "Alpha subset"
+> sections). This changes **Spec** status only — **adopted is not implemented.** Every Alpha-feature row below remains
+> **`NOT_STARTED`**; the first implementation batch (A1: records, enums, generics with direct generic execution) has
+> **not begun**. Owning RFCs remain **Draft** overall even where an Alpha subset is adopted.
+
 | Feature | Subsystem | Spec | Implementation | Maturity | Notes |
 |---|---|---|---|---|---|
 | Base grammar / syntax (M0 subset) | Language Core | RFC-0001 | PARTIAL | EXPERIMENTAL | lexer + parser + AST; implementation-independent conformance fixtures |

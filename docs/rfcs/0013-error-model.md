@@ -115,3 +115,20 @@ approval required.**
 ## References
 
 ADR-0006; error-ergonomics research; RFC-0003/0006/0011.
+
+## Alpha subset — ratified and adopted (2026-11-29; ADR-0024) — AUTHORITATIVE
+
+> **Authoritative and self-contained.** Normative Alpha contract for the fallible-value core. **Ratified/adopted ≠
+> implemented ≠ conformant.** The whole RFC remains Draft; the **implementation is owned by a later batch (A3)**.
+
+**`Result` / `Option` + postfix `?`.** The fallible-value core is `Result<T, E>` and `Option<T>` (ordinary generic
+enums) with propagation via the **postfix `?`** operator (early-return of the error or empty case). This core is folded
+into the Alpha. Error compatibility/conversion at `?` is explicit (no silent widening beyond the declared error type).
+
+**Cleanup aggregation.** A fallible cleanup preserves the **primary error** and **ordered secondary** failures
+(consistent with RFC-0011): the primary cause is retained and secondary cleanup failures are attached in order. The
+concrete name of the aggregate error type is a contract deferred to the implementing batch.
+
+**Failure semantics.** A cleanup-only failure surfaces as a recoverable error by default (no implicit panic). An
+infallible function containing an unhandled fallible cleanup is a compile-time diagnostic (RFC-0011). Cleanup is **not**
+promised after fatal process termination. **Close does not imply cancel.**

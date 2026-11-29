@@ -139,3 +139,41 @@ must be rejected); benchmarks with regression limits; debug vs release (ADR-0016
 ## References
 
 ADR-0002/0001/0003/0007/0017; Lua register-VM research; execution/memory research; module-cache research.
+
+## Alpha subset — ratified and adopted (2026-11-29; ADR-0024) — AUTHORITATIVE
+
+> **Authoritative and self-contained.** Normative Alpha contract for verification and the native boundary. It
+> **strengthens the Alpha** contract and **preserves** the historical M0 disposition (ADR-0023) unchanged.
+> **Ratified/adopted ≠ implemented ≠ conformant.** The whole RFC remains Draft.
+
+**Four-layer guarantee split.** Each value category/operation has its guarantee assigned to exactly one responsible
+layer, with no gaps or silent overlap:
+- **Semantic analyzer** (source): types, inference, bounds, mutability, null-safety, exhaustiveness, definite init.
+- **Compiler & bytecode** (lowering): value representation, **signature metadata** (function/closure/native
+  signatures), register allocation, emitted contracts.
+- **Verifier** (load time): structure, control flow, register initialization, indices/bounds, arity, signature
+  consistency, well-formed closures/upvalues, enum-tag validity — **verifiable** contracts only.
+- **VM & native boundary** (runtime): dynamic tag checks, resource/handle validity, affinity, controlled failure,
+  native argument/return validation — what cannot be proven statically.
+
+**Call-boundary validation (direct, indirect, and native calls).** For every call, arguments must satisfy the declared
+parameter contracts and the return value must satisfy the declared return contract. These guarantees are **established
+by the verifier** where provable from the carried signature, **or enforced at runtime** at the boundary (a tag check
+per argument on entry and on the return value on exit). **The absence of a typed operation inside the callee does not
+waive validation** — a pass-through function (`fn identity(x: Int) -> Int { return x }`) performing only move/return is
+still validated at its boundary. Defensive overlap is permitted.
+
+**Opaque, runtime-created native handles.** A native handle is a VM-managed handle-table entry whose runtime
+representation is a `(table-index, generation)` pair — never a raw host pointer. It is a **runtime value produced only
+by a native/VM operation that allocates a slot**; it is **not** a bytecode constant and **cannot be fabricated** from
+source or serialized bytecode (there is no handle literal). A value reaching a handle-typed position that was not
+produced this way fails validation (type/tag + slot validity + generation check) with controlled failure, never
+arbitrary-slot access. Validation spans context, nominal type, slot generation, invalidation, and stale-handle
+protection. Generic native integration (RFC-0019) adds native capabilities as functions without new device-specific
+opcodes.
+
+**Preservations.** This Alpha contract **preserves** ADR-0023 (the M0 point-of-use model), the historical M0
+type-contract conformance result (including its partially-conformant bytecode-tampering case), and the historical
+bytecode limitations. **It does not claim those historical limitations are closed** until implementation and
+conformance evidence establish that result. External bytecode loading remains **separately gated**. The production
+policy on unsafe host code is preserved. No JIT/AOT; no raw host layout as a format.
