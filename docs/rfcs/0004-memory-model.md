@@ -64,8 +64,14 @@ GIL.
 
 ## Goals
 
-- RC + a **cycle collector** + **weak refs** → no structural leaks.
-- **Deferred/lazy RC** → bounded, predictable (de)allocation latency.
+> **⚠ HISTORICAL — not the Alpha contract.** The first two goals below (concurrent/eager cycle collection with "no
+> structural leaks", and deferred RC with "bounded, predictable latency") are **historical research direction**. For
+> the Alpha the authoritative contract is the **Alpha subset** section at the end of this RFC: the cycle collector is
+> **conditionally deferred**, there is **no** universal leak-freedom guarantee (strong cycles are a documented
+> limitation), and there is **no** bounded RC destruction-latency guarantee.
+
+- RC + a **cycle collector** + **weak refs** → no structural leaks. *(HISTORICAL / deferred — see Alpha subset.)*
+- **Deferred/lazy RC** → bounded, predictable (de)allocation latency. *(SUPERSEDED for Alpha — latency is not bounded.)*
 - **Worker isolation** (no shared mutable object); lightweight cross-worker: **immutable/val** +
   **move/consume (iso)** + **opaque handle (tag)**; **zero-copy** for buffers; **use-after-move** prohibited.
 - **FFI/natives** pinned to the owning worker, outside the shared graph.
@@ -155,3 +161,58 @@ stress, data-race detection.
 
 Execution/memory research (RC, cycles, deferred, Pony, Go/Unity GC); ADR-0003/0007/0014; Bacon–Rajan
 (ECOOP 2001); Ulterior RC (OOPSLA 2003).
+
+## Alpha subset — ratified and adopted (2026-11-29; ADR-0024) — AUTHORITATIVE
+
+> **Authoritative and self-contained.** Where the historical body above differs, **this section prevails** for the
+> Alpha; the historical text is preserved as research direction, not as an Alpha contract. **Ratified/adopted ≠
+> implemented ≠ conformant.** The whole RFC remains Draft.
+
+**Reference counting.** Primary management is **non-atomic per-worker reference counting** (isolated heaps, no GIL).
+Releasing the last reference destroys the object; releasing *a* reference is not destruction while other strong
+references remain.
+
+**Destruction latency is NOT bounded.** Releasing the last reference may **cascade** destruction through the owned
+subgraph (cost proportional to graph size). There is **no guarantee of bounded or predictable (de)allocation
+latency.** Deep-graph destruction uses an **iterative, cascade-safe** drop so it does **not** exhaust the native
+stack — this does not imply bounded latency.
+
+**Weak references by language-level identity.** Only values with **language-level reference identity** are
+weak-eligible: identity-bearing collections, closure instances, and future identity-bearing objects (reactive cells,
+component instances). **Ordinary records, enums, and primitives have value semantics and are NOT weak targets** —
+internal boxing does not confer identity. A record that contains a reference to an identity-bearing value does not
+itself become identity-bearing. Native resource handles use their dedicated lifecycle (RFC-0011), not weak references.
+Weak references are **required for the Alpha**: the **internal mechanism** lands with the foundations (A1.0) and the
+**public weak-reference API** is owned by a later batch (A5) and must **precede or accompany** the first exposed
+feature that needs it. Weak references are created explicitly from a strong reference; there is no implicit weakening.
+
+**Cycle policy — collector conditionally deferred.** The cycle collector is **conditionally deferred** (not rejected).
+**Strong reference cycles are NOT reclaimed** by reference counting alone, and are **not** reclaimed merely by removing
+context roots — they remain a **documented limitation** until an explicit weak edge breaks the cycle or a future
+collector is activated. **Cycle-policy reevaluation is mandatory** at Alpha homologation and before any reactive Beta
+implementation.
+
+**Context shutdown.** Ending a context/worker releases its roots; the reachable **acyclic** strong graph is reclaimed
+**only for objects not retained by any surviving strong reference**. Removing roots does **not** by itself destroy
+every reachable acyclic object, and does **not** reclaim strong cycles. Weak references to freed targets yield the
+empty/none result.
+
+**No universal leak-freedom; limits are not host failures.** There is **no** guarantee of absolute absence of leaks
+(strong cycles can leak — documented). VM-managed resource limits are **distinct** from host allocation failure.
+Deterministic native-resource cleanup (RFC-0011) holds only within controlled execution boundaries.
+
+**Distinctions:** releasing a reference ≠ destroying an object ≠ reclaiming an acyclic graph ≠ reclaiming a cyclic
+graph ≠ closing a native resource ≠ ending a context ≠ terminating the process.
+
+**Closure capture model (contract adopted now; closure *execution* is batch A2).** There is **one** closure model:
+- A closure capturing a **`let`** binding captures it **by read-only value** — the closure may read it, never reassign it.
+- A closure capturing a **`var`** binding captures a **shared mutable cell** — mutations are observable in both the
+  closure and the enclosing scope.
+- **Loop-declared bindings are fresh per iteration**: a closure created in a loop body captures that iteration's own
+  binding (a shared accumulator must be a `var` declared outside the loop).
+- The framework/runtime **never silently weakens** an ordinary strong capture into a weak reference; weak references
+  are created only explicitly (weak-eligibility is defined above).
+- An ordinary capture **does not transfer ownership** of a `using`-owned native resource nor extend its lifetime
+  (RFC-0011); escaping such a resource is a diagnostic, not a silent extension.
+The capture **contract** is adopted now; first-class function values, indirect calls, closures, capture environments,
+escaping closures, and upvalues are **implemented in batch A2**.

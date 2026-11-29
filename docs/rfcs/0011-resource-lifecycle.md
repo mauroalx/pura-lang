@@ -114,3 +114,30 @@ rollback. Accepted when the contracts cover the listed resources and are compati
 ## References
 
 I11 (INVARIANTS); RFC-0004/0006/0008; security; stdlib-coverage research.
+
+## Alpha subset — ratified and adopted (2026-11-29; ADR-0024) — AUTHORITATIVE
+
+> **Authoritative and self-contained.** Normative Alpha contract for deterministic cleanup and native-resource
+> ownership. **Ratified/adopted ≠ implemented ≠ conformant.** The whole RFC remains Draft; cleanup/`?` **execution**
+> is owned by a later batch (A3).
+
+**`using`/`defer` cleanup — LIFO + aggregation.** Cleanup runs in **LIFO** order at scope exit (normal exit,
+`return`, `break`/`continue`, `?` early-return, and controlled panic). Cleanup failures **preserve the primary error**
+and **aggregate ordered secondary failures**: write ok + close fails → the close error; write fails + close ok → the
+write error; both fail → the write error as primary with the close error aggregated as an ordered secondary.
+
+**Ordinary capture does not transfer native-resource ownership.** An ordinary closure capture of a value backed by a
+`using`-owned native resource does **not** transfer ownership and does **not** extend the resource's lifetime beyond
+its owning `using` scope. If such a closure **escapes** that scope (returned, stored, or registered beyond it), that
+escape is a **compile-time diagnostic** (rejected), never a silent lifetime extension. Moving a native resource to a
+longer-lived owner is possible only through an **explicit ownership-transfer construct** (a later-batch surface).
+
+**Infallible function with a fallible cleanup → diagnostic.** When a function's signature cannot propagate an error
+(it is infallible) yet it owns a `using`/`defer` whose cleanup is fallible, the program is **rejected at compile time**
+unless the author handles the cleanup failure in-function or makes the function fallible. There is **no implicit
+durability-panic** and no silent drop; an author-chosen close-as-panic is an explicit per-resource property, never the
+implicit fallback.
+
+**Boundaries.** A cleanup-only failure surfaces as a recoverable error by default. Deterministic cleanup is guaranteed
+**only** within controlled execution boundaries — **not** after abort, external kill, power loss, or a fatal native
+fault. **Close does not imply cancel.** Native-resource lifecycle is **independent of memory reclamation** (RFC-0004).

@@ -24,3 +24,25 @@
 
 **Not a sandbox.** See [architecture/security-model.md](architecture/security-model.md) for the full
 discussion of KL-0013/KL-0014 and the runtime's security boundaries.
+
+## Adopted Alpha architecture — documented limitations (not yet implemented)
+
+> These are **limitations of the adopted Alpha architecture** (ADR-0024), recorded for transparency ahead of
+> implementation. They are **not** implemented behavior yet; they describe the contracts the Alpha will carry. They do
+> **not** change the Milestone 0 results above.
+
+- **Strong reference cycles are not reclaimed** by reference counting alone or by removing context roots — they remain
+  a documented limitation until an explicit weak edge breaks the cycle or a future (conditionally deferred) cycle
+  collector is activated. There is **no universal leak-freedom guarantee.** Cycle policy is re-evaluated at Alpha
+  homologation and before any reactive Beta implementation. (RFC-0004 §Alpha subset.)
+- **No bounded reference-counting destruction latency.** Releasing the last reference may cascade destruction through
+  the owned subgraph; deep-graph destruction is cascade-safe (does not exhaust the native stack) but latency is not
+  bounded. (RFC-0004 §Alpha subset.)
+- **Structural equality on cyclic graphs fails controllably.** The Alpha does not provide co-inductive equality; `==`
+  on a cyclic structure is a controlled failure consistent with its `Bool` signature, never a wrong result. (See the
+  type-system and memory-model Alpha subsets.)
+- **Historical M0 bytecode limitations preserved.** The Alpha verifier/call-boundary contract strengthens validation
+  but does **not** retroactively change the M0 results (KL-0013/KL-0014, ADR-0023); it is **not** claimed to close them
+  until implementation and conformance evidence establish that. External bytecode loading remains separately gated.
+- **Deferred by milestone:** public FFI, package manager, Windows/macOS backends, the Desktop SDK, JIT/AOT. Delivery is
+  Linux-first.

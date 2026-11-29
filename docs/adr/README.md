@@ -27,5 +27,6 @@ RFCs). Decisions are directional unless stated otherwise; details are validated 
 | 0020 | Ecosystem and package-management architecture (preparation) | Accepted (directional) |
 | 0021 | Hand-written lexer (zero dependencies) for M0.1 | Accepted |
 | 0023 | M0 bytecode type-contract clarification (point-of-use model, format v1) | Accepted |
+| 0024 | Alpha normative adoption (precedence, maturity taxonomy, ownership) | Accepted |
 
 > **Numbering note:** the ADR sequence intentionally skips 0022.
