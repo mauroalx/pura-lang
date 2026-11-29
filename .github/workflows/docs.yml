@@ -1,0 +1,26 @@
+# Actions are pinned to full commit SHAs (kept current by Dependabot). Not yet applied remotely.
+name: Docs validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-docs:
+    name: markdown structure, links, leakage, required docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (pinned 2026-11-29; Dependabot-maintained)
+      - name: Run documentation checks
+        run: bash scripts/check-docs.sh

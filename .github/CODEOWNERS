@@ -1,0 +1,16 @@
+# CODEOWNERS — Pura-Lang (prepared; not applied)
+# Single maintainer owns the repository. When additional maintainers join, add
+# path-scoped owners below. "Require review from Code Owners" is a review gate; the
+# single-maintainer exception applies to the review requirement only and never to the
+# required status checks, force-push, or deletion protections.
+
+*                       @mauroalx
+
+# Normative / governance surfaces (kept explicit for when co-maintainers join):
+/docs/rfcs/             @mauroalx
+/docs/adr/              @mauroalx
+/docs/architecture/     @mauroalx
+/.github/               @mauroalx
+/CONTRIBUTING.md        @mauroalx
+/GOVERNANCE.md          @mauroalx
+/SECURITY.md            @mauroalx

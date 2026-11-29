@@ -1,0 +1,100 @@
+# Bytecode Instruction Set and Model
+
+**Status:** IMPLEMENTED (M0) — the in-memory **model, instruction set, and constant pool**
+(M0.3 step 2, crate `pura-bytecode`); **encoding/decoding** (step 6), the **verifier** (step 7),
+**source mapping** (step 8), and **execution** (the register VM, M0.4) are all implemented.
+Spec: `MILESTONE_0.md` §7, RFC-0002.
+
+## Objective
+
+Define *what a compiled module is*: a versioned format identity, a deduplicated constant pool, and a
+register-based instruction set — independently of how modules are produced, encoded, verified, or
+executed. The crate has **no frontend dependency** (only `std`), so the future `pura-vm` consumes it
+without the lexer/parser/sema (MILESTONE_0 §12).
+
+## Format identity (NORMATIVE)
+
+- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION = 1`.
+- The **format version** is distinct from the **language version**, the **edition**, and the
+  **compiler version**. The same language version may emit different format versions over time; a
+  verifier (step 7) rejects an incompatible format version.
+
+## Register and frame model (NORMATIVE)
+
+- Registers (`Reg`) are **frame-relative**. Register count per function (`num_registers`) is set by
+  **register allocation in the compiler** (step 4), not by this model.
+- Calling convention (`Call`/`CallNative`): arguments occupy consecutive registers
+  `[base, base + argc)`; the result is written to `dst`.
+- **`Move` is a copy, not an ownership transfer.** For a reference-counted value the runtime
+  adjusts counts (M0.4); the source stays valid.
+
+## Constant pool (NORMATIVE)
+
+`ConstPool` interns `Const::{Int, Float, Str, Bool, Unit}` and deduplicates by **exact** equality:
+
+- `Int` by value; `Str` by exact UTF-8 content (no normalization); `Bool`/`Unit` trivially.
+- `Float` by **bit pattern** (`FloatBits(u64)`), **not** numeric value — so `+0.0` and `-0.0` are
+  distinct constants and `NaN` bit patterns are preserved. This is the approved contract (using
+  `f64` equality would wrongly merge `+0.0`/`-0.0` and never merge `NaN`).
+- The pool holds the **serialized** constant form; the runtime value representation and its
+  reference counting (String) are a separate concern (M0.4).
+
+## Instruction set (INITIAL STRATEGY `[EI]`)
+
+Operators that reduce to existing instructions get **no** dedicated opcode (e.g. `&&`/`||`
+short-circuit lowers to `JumpIfFalse` + `Jump`). Integer and float arithmetic are **distinct**
+because their semantics differ (checked overflow vs. IEEE-754), not for convenience. Each variant
+documents its operands, register effects, preconditions, and possible failures.
+
+| Instruction | Meaning | Notes |
+|-------------|---------|-------|
+| `LoadConst { dst, k }` | `dst := consts[k]` | any constant (incl. Bool/Unit) |
+| `Move { dst, src }` | `dst := src` | copy, not ownership transfer |
+| `IntArith { op, dst, a, b }` | `Int` `+ - * / %` | checked: overflow / `/0` → controlled panic |
+| `FloatArith { op, dst, a, b }` | `Float` `+ - * / %` | IEEE-754 |
+| `NegInt`/`NegFloat { dst, a }` | unary `-` | `NegInt` checked (`-i64::MIN`) |
+| `Not { dst, a }` | `Bool` `!` | |
+| `IntCmp`/`FloatCmp { op, dst, a, b }` | numeric `< <= > >= == !=` → Bool | NaN per IEEE-754 |
+| `BoolEq`/`StrEq { ne, dst, a, b }` | `== / !=` on Bool / String | String by exact content |
+| `Jump { target }` | unconditional | target = instruction index |
+| `JumpIfFalse { cond, target }` | branch if `cond` false | lowers `if`/`while`/short-circuit |
+| `Call { func, base, argc, dst }` | call Pura function | calling convention above |
+| `CallNative { native, base, argc, dst }` | generic native call (RFC-0019) | native resolved at runtime; no Rust pointers in bytecode |
+| `Return { src }` | return value or `Unit` | |
+
+## Module model
+
+- `BytecodeModule { format_version, consts: ConstPool, functions: Vec<FunctionChunk> }`.
+- `FunctionChunk { name, arity, num_registers, code: Vec<Instr> }`.
+
+## Invariants
+
+- The format identity is versioned and distinct from language/edition/compiler versions.
+- Constant dedup is exact; `+0.0` ≠ `-0.0`; `NaN` bits preserved; strings are exact UTF-8.
+- `Move` never transfers ownership; registers are frame-relative.
+- No Rust pointers/addresses are stored for native functions.
+
+## Downstream steps (implemented — see their own documents)
+
+- **Encoding/decoding** (step 6): byte layout, endianness, section limits, validation **before**
+  allocation; Rust structs/enums are **not** serialized directly — see
+  [bytecode-encoding.md](bytecode-encoding.md).
+- **Verifier** (step 7): rejects unknown opcodes, truncated instructions, out-of-range indices,
+  invalid jumps, uninitialized registers, arity mismatch, invalid control flow, incompatible
+  version; invalid bytecode never causes UB, an uncontrolled Rust panic, or uncontrolled
+  allocation. A verified module is **not** a full sandbox — see
+  [bytecode-verification.md](bytecode-verification.md).
+- **Source mapping** (step 8): instruction → span; distinguishes synthetic (lowering-produced)
+  instructions — see [source-mapping.md](source-mapping.md).
+- **Execution** (M0.4): the register VM, value representation, reference counting, native binding —
+  see [vm-runtime.md](vm-runtime.md).
+
+## Testing
+
+`pura-bytecode` unit tests: format identity, constant-pool dedup (ints, exact strings, floats by
+bits including `+0.0`/`-0.0` and `NaN`), float-bits round-trip, module/function shape. Negative
+tests and conformance fixtures are provided by the verifier and the conformance suite (steps 7/9).
+
+## References
+
+`MILESTONE_0.md` §7/§9, RFC-0002, RFC-0019, [compilation-pipeline.md](compilation-pipeline.md).

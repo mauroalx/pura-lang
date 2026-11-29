@@ -1,0 +1,2 @@
+fn f(a: Int) -> Int { return a / 0 }
+fn main() { let x = f(1) }

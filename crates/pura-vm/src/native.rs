@@ -1,0 +1,414 @@
+//! Native-function integration (M0.4 Batch 3, step 7).
+//!
+//! A **reusable foundation** for native functions (RFC-0019): the dispatcher never changes to add a
+//! native, and there is **no** dedicated opcode for `print`. A [`NativeHost`] is a table of entries,
+//! each pairing a **contract** ([`NativeSig`], shared with the compiler and verifier) with its **Rust
+//! implementation**. The host is a single source of truth: it can emit the [`NativeRegistry`] to
+//! verify a module against (`host.registry()`), and the VM checks that this matches the registry the
+//! witness was verified against — so the contract the verifier used equals the one the executed
+//! implementation declares (no divergent duplication). Implementations live in the **runtime**
+//! (`pura-vm`), so the VM stays frontend-independent.
+//!
+//! Output goes through an injected `std::io::Write` sink (Reuse First), so the VM never depends on the
+//! terminal directly; tests capture into a buffer.
+
+use std::io::Write;
+
+use pura_bytecode::{NativeArity, NativeRegistry, NativeSig, ValTy};
+
+use crate::value::Value;
+
+/// A controlled failure from a native implementation, mapped to a [`VmError`](crate::VmError) with
+/// `{func, pc}` context by the dispatcher.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeFailure {
+    /// Writing output failed (e.g. a broken pipe). Already-written bytes are **not** rolled back.
+    OutputWrite,
+    /// An argument's type is not printable (only `Int`/`Float`/`Bool`/`String` are, §9.1).
+    NotPrintable { found: ValTy },
+    /// The implementation returned a value whose type violates its declared return contract (R7).
+    ReturnContract { expected: ValTy, found: ValTy },
+}
+
+type NativeFn = dyn Fn(&[Value], &mut dyn Write) -> Result<Value, NativeFailure>;
+
+/// One native: its name (for diagnostics only — never used for dispatch), its contract, and its
+/// implementation.
+struct NativeEntry {
+    name: &'static str,
+    sig: NativeSig,
+    func: Box<NativeFn>,
+}
+
+/// The runtime table of native implementations, indexed by `NativeIdx` exactly like the verifier's
+/// [`NativeRegistry`].
+#[derive(Default)]
+pub struct NativeHost {
+    entries: Vec<NativeEntry>,
+}
+
+impl std::fmt::Debug for NativeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeHost")
+            .field(
+                "natives",
+                &self.entries.iter().map(|e| e.name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl NativeHost {
+    /// An empty host (for modules that call no natives).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The standard M0 host: `print` at index 0 (the sole native in the M0 catalog).
+    #[must_use]
+    pub fn with_print() -> Self {
+        let mut host = Self::new();
+        host.push(
+            "print",
+            NativeSig {
+                arity: NativeArity::AtLeast(0),
+                ret: ValTy::Unit,
+            },
+            print_impl,
+        );
+        host
+    }
+
+    /// Appends a native (contract + implementation). The embedder builds the host this way; it is the
+    /// single way natives are registered (no per-native dispatcher change).
+    pub(crate) fn push(
+        &mut self,
+        name: &'static str,
+        sig: NativeSig,
+        func: impl Fn(&[Value], &mut dyn Write) -> Result<Value, NativeFailure> + 'static,
+    ) {
+        self.entries.push(NativeEntry {
+            name,
+            sig,
+            func: Box::new(func),
+        });
+    }
+
+    /// The [`NativeRegistry`] (contracts) to verify a module against — the single source shared with
+    /// the verifier, so the executed implementation and the verified contract cannot diverge.
+    #[must_use]
+    pub fn registry(&self) -> NativeRegistry {
+        NativeRegistry::from_sigs(self.entries.iter().map(|e| e.sig).collect())
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Dispatches a native by index, **enforcing its return contract** (R7): the value the Rust
+    /// implementation returns must have the type declared in its `NativeSig`, otherwise a controlled
+    /// `ReturnContract` failure — registry equality alone does not prove the implementation conforms.
+    /// `None` if the index has no implementation (the caller turns this into a controlled error —
+    /// never a silent success).
+    pub(crate) fn call(
+        &self,
+        idx: usize,
+        args: &[Value],
+        out: &mut dyn Write,
+    ) -> Option<Result<Value, NativeFailure>> {
+        self.entries.get(idx).map(|e| {
+            let v = (e.func)(args, out)?;
+            if v.ty() == e.sig.ret {
+                Ok(v)
+            } else {
+                Err(NativeFailure::ReturnContract {
+                    expected: e.sig.ret,
+                    found: v.ty(),
+                })
+            }
+        })
+    }
+}
+
+/// `print(...)` per MILESTONE_0 §9.1: zero or more printable arguments (`Int`/`Float`/`Bool`/
+/// `String`), separated by a single space, terminated by a newline; `print()` writes an empty line.
+/// Deterministic, locale-independent formatting; returns `Unit`. A write failure is a controlled
+/// `NativeFailure::OutputWrite` (no uncontrolled Rust panic); bytes already written are not rolled
+/// back.
+fn print_impl(args: &[Value], out: &mut dyn Write) -> Result<Value, NativeFailure> {
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b" ")
+                .map_err(|_| NativeFailure::OutputWrite)?;
+        }
+        let s = format_printable(a)?;
+        out.write_all(s.as_bytes())
+            .map_err(|_| NativeFailure::OutputWrite)?;
+    }
+    out.write_all(b"\n")
+        .map_err(|_| NativeFailure::OutputWrite)?;
+    Ok(Value::Unit)
+}
+
+/// Canonical, locale-independent textual form of a printable value (§9.1). `Float` uses Rust's
+/// shortest round-trippable `Display`, which already yields `NaN`, `inf`, `-inf`, and `-0` exactly as
+/// the contract requires.
+fn format_printable(v: &Value) -> Result<String, NativeFailure> {
+    match v {
+        Value::Int(i) => Ok(i.to_string()),
+        Value::Float(x) => Ok(format!("{x}")),
+        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        Value::Str(s) => Ok(s.to_string()),
+        Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    fn print_to_string(args: &[Value]) -> Result<String, NativeFailure> {
+        let mut buf: Vec<u8> = Vec::new();
+        print_impl(args, &mut buf)?;
+        Ok(String::from_utf8(buf).unwrap())
+    }
+
+    #[test]
+    fn print_formats_per_contract() {
+        assert_eq!(print_to_string(&[]).unwrap(), "\n"); // empty line
+        assert_eq!(print_to_string(&[Value::Int(-7)]).unwrap(), "-7\n");
+        assert_eq!(
+            print_to_string(&[Value::Bool(true), Value::Bool(false)]).unwrap(),
+            "true false\n"
+        );
+        assert_eq!(
+            print_to_string(&[Value::Str(Rc::from("héllo 日本"))]).unwrap(),
+            "héllo 日本\n"
+        );
+        assert_eq!(
+            print_to_string(&[Value::Int(1), Value::Str(Rc::from("x")), Value::Bool(true)])
+                .unwrap(),
+            "1 x true\n"
+        );
+    }
+
+    #[test]
+    fn print_float_special_cases() {
+        assert_eq!(print_to_string(&[Value::Float(1.0)]).unwrap(), "1\n");
+        assert_eq!(print_to_string(&[Value::Float(1.5)]).unwrap(), "1.5\n");
+        assert_eq!(print_to_string(&[Value::Float(-0.0)]).unwrap(), "-0\n");
+        assert_eq!(print_to_string(&[Value::Float(0.0)]).unwrap(), "0\n");
+        assert_eq!(print_to_string(&[Value::Float(f64::NAN)]).unwrap(), "NaN\n");
+        assert_eq!(
+            print_to_string(&[Value::Float(f64::INFINITY)]).unwrap(),
+            "inf\n"
+        );
+        assert_eq!(
+            print_to_string(&[Value::Float(f64::NEG_INFINITY)]).unwrap(),
+            "-inf\n"
+        );
+    }
+
+    #[test]
+    fn print_rejects_non_printable_unit() {
+        assert_eq!(
+            print_to_string(&[Value::Unit]).unwrap_err(),
+            NativeFailure::NotPrintable { found: ValTy::Unit }
+        );
+    }
+
+    #[test]
+    fn print_accepts_every_printable_type_and_rejects_only_unit_r12() {
+        // §9.1 boundary, exhaustive over `Value`: each printable variant is accepted on its own, and
+        // `Unit` — the sole non-printable variant — is the only one rejected. This pins the native
+        // responsibility matrix (R12): `print` formats exactly the §9.1 set at point of use, nothing
+        // wider, nothing narrower.
+        for v in [
+            Value::Int(0),
+            Value::Float(0.0),
+            Value::Bool(false),
+            Value::Str(Rc::from("")),
+        ] {
+            assert!(format_printable(&v).is_ok(), "{v:?} is printable per §9.1");
+        }
+        assert_eq!(
+            format_printable(&Value::Unit).unwrap_err(),
+            NativeFailure::NotPrintable { found: ValTy::Unit }
+        );
+    }
+
+    #[test]
+    fn print_rejects_unit_in_any_argument_position_r12() {
+        // The check is at point of use, per argument in order — a non-printable argument is rejected
+        // wherever it sits, not only first. Leading printable arguments are formatted and written
+        // before the failure (external effects are not rolled back, per R8), so the controlled
+        // `NotPrintable` can follow a partial line.
+        // First position: nothing written yet.
+        let mut first: Vec<u8> = Vec::new();
+        assert_eq!(
+            print_impl(&[Value::Unit, Value::Int(1)], &mut first).unwrap_err(),
+            NativeFailure::NotPrintable { found: ValTy::Unit }
+        );
+        assert!(
+            first.is_empty(),
+            "no printable prefix precedes the first arg"
+        );
+
+        // Middle and last positions: the printable prefix (plus its separator) is already written.
+        for args in [
+            vec![Value::Int(1), Value::Unit, Value::Int(2)],
+            vec![Value::Int(1), Value::Int(2), Value::Unit],
+        ] {
+            let mut buf: Vec<u8> = Vec::new();
+            assert_eq!(
+                print_impl(&args, &mut buf).unwrap_err(),
+                NativeFailure::NotPrintable { found: ValTy::Unit }
+            );
+            assert!(
+                !buf.is_empty() && !buf.ends_with(b"\n"),
+                "the printable prefix is written but the terminating newline is not: {buf:?}"
+            );
+        }
+    }
+
+    // ---- R8: output correctness under adverse writers -----------------------------------
+
+    /// A writer that accepts at most `chunk` bytes per call (simulating partial writes), optionally
+    /// returning `Interrupted` every other call, and failing after `fail_after` total bytes.
+    struct FlakyWriter {
+        buf: Vec<u8>,
+        chunk: usize,
+        interrupt_toggle: bool,
+        interrupt: bool,
+        fail_after: Option<usize>,
+        written: usize,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.interrupt {
+                self.interrupt_toggle = !self.interrupt_toggle;
+                if self.interrupt_toggle {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+            }
+            if let Some(limit) = self.fail_after {
+                if self.written >= limit {
+                    return Err(std::io::Error::other("broken after partial"));
+                }
+            }
+            let n = self.chunk.min(data.len());
+            self.buf.extend_from_slice(&data[..n]);
+            self.written += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn flaky(chunk: usize, interrupt: bool, fail_after: Option<usize>) -> FlakyWriter {
+        FlakyWriter {
+            buf: Vec::new(),
+            chunk,
+            interrupt_toggle: false,
+            interrupt,
+            fail_after,
+            written: 0,
+        }
+    }
+
+    #[test]
+    fn partial_writes_still_produce_correct_output() {
+        // One byte per call → print must still emit the complete, correct bytes (write_all loops).
+        let mut w = flaky(1, false, None);
+        print_impl(&[Value::Str(Rc::from("héllo")), Value::Int(42)], &mut w).unwrap();
+        assert_eq!(String::from_utf8(w.buf.clone()).unwrap(), "héllo 42\n");
+    }
+
+    #[test]
+    fn interrupted_writes_are_retried() {
+        // write_all retries on ErrorKind::Interrupted → output completes correctly.
+        let mut w = flaky(2, true, None);
+        print_impl(&[Value::Str(Rc::from("日本"))], &mut w).unwrap();
+        assert_eq!(String::from_utf8(w.buf.clone()).unwrap(), "日本\n");
+    }
+
+    #[test]
+    fn write_zero_is_a_controlled_failure() {
+        // A writer that always accepts 0 bytes → write_all yields WriteZero → controlled failure
+        // (never a silent success / infinite loop).
+        let mut w = flaky(0, false, None);
+        assert_eq!(
+            print_impl(&[Value::Int(1)], &mut w).unwrap_err(),
+            NativeFailure::OutputWrite
+        );
+    }
+
+    #[test]
+    fn failure_after_partial_write_is_controlled() {
+        // Fails after the first 3 bytes → controlled OutputWrite; bytes already written are kept
+        // (external effects are not rolled back — documented).
+        let mut w = flaky(3, false, Some(3));
+        let err = print_impl(&[Value::Str(Rc::from("abcdef"))], &mut w).unwrap_err();
+        assert_eq!(err, NativeFailure::OutputWrite);
+        assert_eq!(
+            &w.buf, b"abc",
+            "the partial output that was written is not rolled back"
+        );
+    }
+
+    #[test]
+    fn write_failure_is_controlled() {
+        // A writer that always fails → a controlled OutputWrite failure, never a panic.
+        struct FailWriter;
+        impl Write for FailWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("boom"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = FailWriter;
+        assert_eq!(
+            print_impl(&[Value::Int(1)], &mut w).unwrap_err(),
+            NativeFailure::OutputWrite
+        );
+    }
+
+    #[test]
+    fn missing_implementation_index_is_none_r12() {
+        // An index with no entry yields None (the VM maps this to a controlled NativeNotFound — never
+        // a silent success). In normal operation `host.registry() == verified.natives()` makes this
+        // unreachable, but the host enforces it defensively.
+        let host = NativeHost::with_print();
+        let mut sink = std::io::sink();
+        assert!(host.call(0, &[], &mut sink).is_some()); // print exists
+        assert!(host.call(5, &[], &mut sink).is_none()); // out of range → no silent success
+    }
+
+    #[test]
+    fn host_registry_matches_entries() {
+        let host = NativeHost::with_print();
+        assert_eq!(host.len(), 1);
+        let reg = host.registry();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(
+            reg.get(0),
+            Some(&NativeSig {
+                arity: NativeArity::AtLeast(0),
+                ret: ValTy::Unit
+            })
+        );
+        assert!(NativeHost::new().registry().is_empty());
+    }
+}

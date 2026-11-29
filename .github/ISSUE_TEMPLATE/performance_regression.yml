@@ -1,0 +1,29 @@
+name: Performance regression
+description: Report a measured performance regression (evidence required).
+labels: ["performance", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Performance claims require **reproducible evidence** (see the benchmarking methodology).
+        Shared CI runners are not controlled measurement environments.
+  - type: textarea
+    id: measurement
+    attributes:
+      label: Measurement
+      description: What was measured, the boundary (compile / verify / VM-exec / end-to-end), and the numbers.
+    validations:
+      required: true
+  - type: textarea
+    id: method
+    attributes:
+      label: Method & environment
+      description: CPU/RAM/OS, toolchain, repetitions, before/after commits. Reproducible steps.
+    validations:
+      required: true
+  - type: textarea
+    id: baseline
+    attributes:
+      label: Baseline vs. current
+    validations:
+      required: true

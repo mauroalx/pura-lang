@@ -1,0 +1,4 @@
+fn abs(n: Int) -> Int {
+  if n < 0 { return -n } else { return n }
+}
+fn main() { print(abs(-3)) }

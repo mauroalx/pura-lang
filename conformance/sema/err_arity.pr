@@ -1,0 +1,2 @@
+fn main() { g(1) }
+fn g(a: Int, b: Int) -> Int { return a + b }

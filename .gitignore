@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
+
+# Logs / temp
+*.log
+*.tmp
+
+# Secrets / credentials (nunca versionar)
+.env
+*.pem
+*.key
+secrets/
+credentials.json
+
+# NOTE: Cargo.lock IS committed (application/binary workspace — consistent resolution).

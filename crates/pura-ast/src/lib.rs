@@ -1,0 +1,398 @@
+//! AST for the Milestone 0 subset of Pura-Lang.
+//!
+//! Scope (MILESTONE_0): `main()`, `let/var/const`, functions, `if/while`, arithmetic/
+//! logical/comparison expressions, calls, literals. **Out of M0:** objects, modules,
+//! generics, UI, etc. (rejected by the parser with a diagnostic).
+//!
+//! Every node carries a `Span` (T-N). `to_sexpr` produces a deterministic textual form used
+//! by the conformance golden tests (it is not the language's syntax).
+
+use pura_span::Span;
+
+/// Identity of an AST node, assigned deterministically by the parser (M0.3). A `NodeId` is
+/// **unique within a single compilation of a single source** and stays consistent across the
+/// phases that consume that AST. It is **not** stable across different compilations, source
+/// edits, or language versions, and must not be persisted. Identity (`NodeId`) and location
+/// (`Span`) are distinct axes: a span is never used as node identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct NodeId(pub u32);
+
+#[derive(Clone, Debug)]
+pub struct Ident {
+    pub id: NodeId,
+    pub name: String,
+    pub span: Span,
+}
+
+/// Reference to a named type (M0: Int/Float/Bool/String/Unit). Semantic validation is a
+/// later phase (M0.2); the parser only records the name.
+#[derive(Clone, Debug)]
+pub struct TypeRef {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Func(FuncDecl),
+    Const(ConstDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct FuncDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeRef>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: Ident,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: Ident,
+    pub ty: Option<TypeRef>,
+    pub init: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    /// `let`/`var` — `mutable` distinguishes them (T-J/§5).
+    Binding {
+        mutable: bool,
+        name: Ident,
+        ty: Option<TypeRef>,
+        init: Expr,
+        span: Span,
+    },
+    Const(ConstDecl),
+    /// Assignment to an existing variable (`ident = expr`), only for `var` (checked in M0.2).
+    Assign {
+        target: Ident,
+        value: Expr,
+        span: Span,
+    },
+    If {
+        cond: Expr,
+        then_block: Block,
+        else_branch: Option<Box<ElseBranch>>,
+        span: Span,
+    },
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum ElseBranch {
+    Block(Block),
+    If(Stmt), // else-if chaining (Stmt::If)
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Int {
+        id: NodeId,
+        value: i64,
+        span: Span,
+    },
+    Float {
+        id: NodeId,
+        value: f64,
+        span: Span,
+    },
+    Bool {
+        id: NodeId,
+        value: bool,
+        span: Span,
+    },
+    Str {
+        id: NodeId,
+        value: String,
+        span: Span,
+    },
+    /// A name use. Its node identity is the inner `Ident`'s `id` (it does not consume a separate
+    /// `NodeId`), so the use site and the expression share one identity.
+    Name(Ident),
+    Unary {
+        id: NodeId,
+        op: UnOp,
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        id: NodeId,
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        span: Span,
+    },
+    Call {
+        id: NodeId,
+        callee: Ident,
+        args: Vec<Expr>,
+        span: Span,
+    },
+}
+
+impl Expr {
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            Expr::Int { span, .. }
+            | Expr::Float { span, .. }
+            | Expr::Bool { span, .. }
+            | Expr::Str { span, .. }
+            | Expr::Unary { span, .. }
+            | Expr::Binary { span, .. }
+            | Expr::Call { span, .. } => *span,
+            Expr::Name(id) => id.span,
+        }
+    }
+
+    /// The node identity of this expression (M0.3). For `Name`, this is the inner `Ident`'s id.
+    #[must_use]
+    pub fn id(&self) -> NodeId {
+        match self {
+            Expr::Int { id, .. }
+            | Expr::Float { id, .. }
+            | Expr::Bool { id, .. }
+            | Expr::Str { id, .. }
+            | Expr::Unary { id, .. }
+            | Expr::Binary { id, .. }
+            | Expr::Call { id, .. } => *id,
+            Expr::Name(ident) => ident.id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg, // -
+    Not, // !
+}
+
+impl UnOp {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnOp::Neg => "-",
+            UnOp::Not => "!",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
+// ---- Deterministic S-expr printing (golden tests) -------------------------------------
+
+#[must_use]
+pub fn to_sexpr(program: &Program) -> String {
+    let mut s = String::new();
+    s.push_str("(program");
+    for item in &program.items {
+        s.push(' ');
+        item_sexpr(item, &mut s);
+    }
+    s.push(')');
+    s
+}
+
+fn item_sexpr(item: &Item, s: &mut String) {
+    match item {
+        Item::Func(f) => {
+            s.push_str("(fn ");
+            s.push_str(&f.name.name);
+            s.push_str(" (params");
+            for p in &f.params {
+                s.push_str(&format!(" ({}:{})", p.name.name, p.ty.name));
+            }
+            s.push(')');
+            if let Some(r) = &f.ret {
+                s.push_str(&format!(" (ret {})", r.name));
+            }
+            s.push(' ');
+            block_sexpr(&f.body, s);
+            s.push(')');
+        }
+        Item::Const(c) => const_sexpr(c, s),
+    }
+}
+
+fn const_sexpr(c: &ConstDecl, s: &mut String) {
+    s.push_str("(const ");
+    s.push_str(&c.name.name);
+    if let Some(t) = &c.ty {
+        s.push_str(&format!(":{}", t.name));
+    }
+    s.push(' ');
+    expr_sexpr(&c.init, s);
+    s.push(')');
+}
+
+fn block_sexpr(b: &Block, s: &mut String) {
+    s.push_str("(block");
+    for st in &b.stmts {
+        s.push(' ');
+        stmt_sexpr(st, s);
+    }
+    s.push(')');
+}
+
+fn stmt_sexpr(st: &Stmt, s: &mut String) {
+    match st {
+        Stmt::Binding {
+            mutable,
+            name,
+            ty,
+            init,
+            ..
+        } => {
+            s.push_str(if *mutable { "(var " } else { "(let " });
+            s.push_str(&name.name);
+            if let Some(t) = ty {
+                s.push_str(&format!(":{}", t.name));
+            }
+            s.push(' ');
+            expr_sexpr(init, s);
+            s.push(')');
+        }
+        Stmt::Const(c) => const_sexpr(c, s),
+        Stmt::Assign { target, value, .. } => {
+            s.push_str(&format!("(assign {} ", target.name));
+            expr_sexpr(value, s);
+            s.push(')');
+        }
+        Stmt::If {
+            cond,
+            then_block,
+            else_branch,
+            ..
+        } => {
+            s.push_str("(if ");
+            expr_sexpr(cond, s);
+            s.push(' ');
+            block_sexpr(then_block, s);
+            if let Some(eb) = else_branch {
+                s.push_str(" (else ");
+                match eb.as_ref() {
+                    ElseBranch::Block(b) => block_sexpr(b, s),
+                    ElseBranch::If(i) => stmt_sexpr(i, s),
+                }
+                s.push(')');
+            }
+            s.push(')');
+        }
+        Stmt::While { cond, body, .. } => {
+            s.push_str("(while ");
+            expr_sexpr(cond, s);
+            s.push(' ');
+            block_sexpr(body, s);
+            s.push(')');
+        }
+        Stmt::Return { value, .. } => {
+            s.push_str("(return");
+            if let Some(v) = value {
+                s.push(' ');
+                expr_sexpr(v, s);
+            }
+            s.push(')');
+        }
+        Stmt::Expr(e) => {
+            s.push_str("(expr ");
+            expr_sexpr(e, s);
+            s.push(')');
+        }
+    }
+}
+
+fn expr_sexpr(e: &Expr, s: &mut String) {
+    match e {
+        Expr::Int { value, .. } => s.push_str(&format!("(int {value})")),
+        Expr::Float { value, .. } => s.push_str(&format!("(float {value})")),
+        Expr::Bool { value, .. } => s.push_str(&format!("(bool {value})")),
+        Expr::Str { value, .. } => s.push_str(&format!("(str {value:?})")),
+        Expr::Name(id) => s.push_str(&format!("(name {})", id.name)),
+        Expr::Unary { op, expr, .. } => {
+            s.push_str(&format!("(unary {} ", op.as_str()));
+            expr_sexpr(expr, s);
+            s.push(')');
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            s.push_str(&format!("(binary {} ", op.as_str()));
+            expr_sexpr(lhs, s);
+            s.push(' ');
+            expr_sexpr(rhs, s);
+            s.push(')');
+        }
+        Expr::Call { callee, args, .. } => {
+            s.push_str(&format!("(call {}", callee.name));
+            for a in args {
+                s.push(' ');
+                expr_sexpr(a, s);
+            }
+            s.push(')');
+        }
+    }
+}

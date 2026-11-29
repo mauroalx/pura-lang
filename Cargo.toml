@@ -1,0 +1,29 @@
+# Pura-Lang workspace (Milestone 0). Reuse First (ADR-0019): minimal deps; none external in M0.1.
+[workspace]
+resolver = "2"
+members = [
+    "crates/pura-span",
+    "crates/pura-diagnostics",
+    "crates/pura-ast",
+    "crates/pura-lexer",
+    "crates/pura-parser",
+    "crates/pura-sema",
+    "crates/pura-bytecode",
+    "crates/pura-compile",
+    "crates/pura-vm",
+    "crates/pura-cli",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/mauroalx/pura-lang"
+authors = ["mauroalx"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"          # M0: no unsafe (MILESTONE_0 §17)
+
+[workspace.lints.clippy]
+all = "warn"

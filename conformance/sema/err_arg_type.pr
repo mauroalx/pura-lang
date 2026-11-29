@@ -1,0 +1,2 @@
+fn main() { g(true) }
+fn g(a: Int) -> Int { return a }

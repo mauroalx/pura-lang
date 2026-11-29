@@ -1,0 +1,92 @@
+# Contributing to Pura-Lang
+
+Thank you for your interest. Pura-Lang is in an early, **specification-driven** phase, so the
+contribution process emphasizes design review before implementation. Please read this document and
+the [Code of Conduct](CODE_OF_CONDUCT.md) and [Governance](GOVERNANCE.md) before contributing.
+
+## Project phase
+
+The language is pre-Alpha and EXPERIMENTAL. The current milestone (M0) is a minimal, correct core.
+Large areas (modules, collections, generics, standard library, Desktop SDK, concurrency) are
+**specified but not implemented** — see the [feature matrix](docs/feature-matrix.md). Expect the
+public surface to change.
+
+## What changes need an RFC
+
+**Any change to the language itself requires an approved RFC before implementation**: syntax or
+grammar, semantics, the type system, the bytecode format, diagnostics behavior, memory/concurrency
+model, module system, or public standard-library APIs. Architectural decisions that are not public
+language features are recorded as ADRs. RFCs live in [`docs/rfcs/`](docs/rfcs/) (template:
+`docs/rfcs/TEMPLATE.md`); ADRs in [`docs/adr/`](docs/adr/).
+
+Changes that do **not** need an RFC: ordinary bug fixes, tests, documentation, refactors, and tooling
+that preserve existing behavior and contracts.
+
+**Acceptance of an RFC is not the same as implementation**, and an accepted subset of an RFC does not
+promote the whole RFC. Please preserve these distinctions in any documentation you write.
+
+## Getting started
+
+1. Install a recent stable Rust toolchain (see `rust-toolchain.toml`).
+2. Build and run the validation suite (the canonical set is in [AGENTS.md](AGENTS.md) §5):
+   ```sh
+   cargo build --release -p pura-cli
+   cargo fmt --all -- --check
+   cargo check --workspace --locked
+   cargo clippy --workspace --all-targets --locked -- -D warnings
+   cargo test --workspace --locked
+   cargo test --workspace --locked --release
+   ```
+3. Read the [Internals](docs/internals/) docs to locate the relevant subsystem.
+
+## Engineering requirements
+
+- **English first.** All code (comments, identifiers, docs), commit messages, and public
+  documentation use American English. Do **not** translate legitimate Unicode/multilingual **test
+  fixtures** — they are test data.
+- **Safety.** `unsafe` code is forbidden in the production crates (`unsafe_code = "forbid"`). The only
+  exception is the standalone, development-only fuzzing infrastructure, which is not part of the
+  distributed product (see [docs/architecture/security-model.md](docs/architecture/security-model.md)).
+- **Tests.** Every behavioral change needs proportional tests; every fixed bug gets a regression test
+  where applicable. The lexer, parser, and runtime must handle invalid and adversarial input with
+  controlled diagnostics. There is an implementation-independent conformance suite under
+  `conformance/`.
+- **No documentation, no done.** A public feature is not complete until its documentation is.
+- **Honesty.** Never present planned work as implemented, a partial implementation as conformant, or a
+  performance hypothesis as a proven result.
+
+## Branches, commits, and pull requests
+
+- Trunk-based development; the default branch is `main`. Use `type/<short-description>` branch names.
+- **Conventional Commits** (`feat`, `fix`, `perf`, `docs`, `test`, `refactor`, `build`, `ci`,
+  `chore`, `style`, `revert`), with crate-based scopes where helpful.
+- A pull request should state the problem, the solution, its scope and impact, the tests, the
+  documentation updates, and any known limitations.
+- Keep changes within their stated scope; interrupt and ask when a change would require altering an
+  approved contract, invariant, or the bytecode format.
+
+## AI-assisted contributions
+
+AI-assisted contributions are permitted, under **proportionate transparency**:
+
+- The **human contributor is fully responsible** for the correctness, licensing, quality, and
+  provenance of what they submit — exactly as for any other contribution, regardless of the tools used.
+- **Disclosure of trivial AI assistance is not required.**
+- **Material AI involvement must be disclosed** when it is relevant to technical review, correctness or
+  security, licensing or provenance, authorship or attribution, maintainability, or the contributor's
+  ability to explain the change.
+- Do not submit generated code or documentation the responsible human has not reviewed, and do not
+  claim that an automated tool independently approved a contribution.
+- Automated tools are not maintainers and cannot approve changes.
+
+Repository-wide guidance for AI coding agents is maintained in `AGENTS.md`; this section and `AGENTS.md`
+are kept consistent (single policy, no duplication).
+
+> _Editorial note (not part of the policy): the exact transparency policy is a pending maintainer
+> decision; this text records the recommended proportionate approach for approval._
+
+## Licensing and authorship
+
+By contributing, you agree that your contributions are licensed under the project's
+[Apache-2.0](LICENSE) license. Preserve third-party attributions and license notices; do not add
+third-party code without a compatible license and verified origin.

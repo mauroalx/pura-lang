@@ -1,0 +1,7 @@
+fn main() {
+  let x = 1
+  if true {
+    let x = 2
+    let y = x + 1
+  }
+}

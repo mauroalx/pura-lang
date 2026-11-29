@@ -1,0 +1,68 @@
+# Pura-Lang Internals
+
+Engineering documentation of **how the language works** — for contributors, researchers, and
+engineers, not for application developers (that is the Language/Standard-Library reference).
+
+> **No documentation, no done.** A public feature is not `DONE` while its required documentation is
+> incomplete. These documents are the canonical, English-first
+> record of the implementation and evolve **incrementally with each milestone**.
+
+## Status taxonomy
+
+Every Internals document states, per subsystem, where each claim sits:
+
+- **PLANNED** — approved architecture, not yet implemented (RFC/ADR only).
+- **NORMATIVE** — an approved, binding contract (RFC / `docs/architecture/MILESTONE_0.md`).
+- **IMPLEMENTED** — present in the code and tested.
+- **PARTIAL** — a subset is implemented; the rest is a known limitation.
+- **EXPERIMENTAL** — implemented but unstable / subject to change.
+- **LIMITATION** — a known gap (`docs/known-limitations.md`, `KL-xxxx`).
+- **FUTURE OPTIMIZATION** — deliberately deferred `[OF]`.
+
+Rules: never document a planned component as implemented; never present a performance hypothesis as
+a proven result; never publish private or operational data or credentials.
+
+## Coverage (current milestone: M0, frontend)
+
+Documents exist only for **implemented** components. Everything else is listed as PLANNED with its
+RFC/ADR, and will be written as it is implemented (no anticipation).
+
+| Component | Status | Document | Source | Spec |
+|-----------|--------|----------|--------|------|
+| Architecture Overview | IMPLEMENTED (frontend) | [architecture-overview.md](architecture-overview.md) | workspace | MILESTONE_0 |
+| Compilation Pipeline | PARTIAL (lex→parse→sema) | [compilation-pipeline.md](compilation-pipeline.md) | crates/ | MILESTONE_0 §6/§12 |
+| Lexer and Parser | IMPLEMENTED (M0 subset) | [lexer-and-parser.md](lexer-and-parser.md) | `pura-lexer`, `pura-parser` | RFC-0001, ADR-0021 |
+| AST and Semantic Model | IMPLEMENTED (M0 subset) | [ast-and-semantic-model.md](ast-and-semantic-model.md) | `pura-ast`, `pura-sema` | MILESTONE_0 §12 |
+| Type System Internals | PARTIAL (local inference) | [type-system.md](type-system.md) | `pura-sema` | RFC-0003, MILESTONE_0 §2/§3 |
+| Constant Evaluation | IMPLEMENTED (M0.3 step 3) | [constant-evaluation.md](constant-evaluation.md) | `pura-compile`, `pura-bytecode::ops` | MILESTONE_0 §3/§5 |
+| Diagnostics | IMPLEMENTED | [diagnostics.md](diagnostics.md) | `pura-diagnostics` | MILESTONE_0 §10 |
+| Bytecode Instruction Set | PARTIAL (model/ISA; M0.3 step 2) | [bytecode-instruction-set.md](bytecode-instruction-set.md) | `pura-bytecode` | MILESTONE_0 §7, RFC-0002 |
+| Bytecode Encoding and Decoding | IMPLEMENTED (M0.3 step 6) | [bytecode-encoding.md](bytecode-encoding.md) | `pura-bytecode` (`encode`) | MILESTONE_0 §7/§11 |
+| Bytecode Verification | IMPLEMENTED (M0.3 step 7) | [bytecode-verification.md](bytecode-verification.md) | `pura-bytecode` (`verify`) | MILESTONE_0 §7/§11, RFC-0002 |
+| Source Mapping | IMPLEMENTED (M0.3 step 8) | [source-mapping.md](source-mapping.md) | `pura-compile` (`source_map`) | MILESTONE_0 §6, RFC-0002 |
+| Virtual Machine / Instruction Dispatch | IMPLEMENTED (M0.4 Batches 1–4: boundary, engine, native/print/diagnostics/CLI, runtime conformance & final checkpoint) | [vm-runtime.md](vm-runtime.md), [vm-type-safety.md](vm-type-safety.md) | `pura-vm`, `pura-cli` | MILESTONE_0 §7/§9/§10, RFC-0002 |
+| Lowering and Register Allocation | IMPLEMENTED (M0.3 steps 4–5: expr/stmt, control flow, calls) | [lowering-and-registers.md](lowering-and-registers.md) | `pura-compile` | MILESTONE_0 §7 |
+| Register Allocation and Call Frames | IMPLEMENTED (compiler regalloc + calling convention) | [lowering-and-registers.md](lowering-and-registers.md) | `pura-compile` | MILESTONE_0 §7 |
+| Value Representation | IMPLEMENTED (M0.4) | [vm-type-safety.md](vm-type-safety.md), [vm-runtime.md](vm-runtime.md) | `pura-vm` | MILESTONE_0 §2/§7 |
+| Memory Management / Reference Counting | IMPLEMENTED (M0.4: non-atomic local RC for heap `String`) | [vm-runtime.md](vm-runtime.md) | `pura-vm` | MILESTONE_0 §8, RFC-0004 |
+| Ownership / Lifetime / Resource Management | PLANNED | — | — | RFC-0004, RFC-0011 |
+| Threading / Worker Isolation / Shared Immutable Data | PLANNED | — | — | RFC-0004, RFC-0006 |
+| Async Runtime / Scheduling / Cancellation | PLANNED | — | — | RFC-0006 |
+| Native Integration and FFI | PARTIAL (M0 subset implemented in M0.4: native registration + `print` + arg/return conversion + typed boundary errors; no handles/async/public FFI) | [vm-runtime.md](vm-runtime.md), ast-and-semantic-model / type-system | `pura-sema`, `pura-vm` | RFC-0019, MILESTONE_0 §9 |
+| Module Resolution and Initialization | PLANNED | — | — | RFC-0007 |
+| Standard Library Architecture | PLANNED | — | — | RFC-0009 |
+| Reactive Engine | PLANNED | — | — | RFC-0012 |
+| Desktop SDK and Backend | PLANNED | — | — | RFC-0016 |
+| Error Propagation and Unwinding | PLANNED | — | — | RFC-0013 |
+| Security Model and Runtime Invariants | PLANNED | — | — | `docs/architecture/INVARIANTS.md` |
+| Performance Engineering / Profiling | PLANNED | — | — | — |
+| Build, Packaging and Distribution | PLANNED | — | — | RFC-0017, RFC-0018 |
+
+## Conventions
+
+- **Language:** American English (en-US), canonical.
+- **Versioning:** each document tracks the same commit as the code it describes; architectural
+  changes update the affected documents, diagrams, invariants, and `TRACEABILITY.md`.
+- **References:** link to the RFCs (`docs/rfcs/`), ADRs (`docs/adr/`), the normative
+  `docs/architecture/MILESTONE_0.md`, and the relevant crate.
+- **Diagrams:** ASCII diagrams inline (kept legible without external tooling).

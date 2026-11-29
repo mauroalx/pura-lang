@@ -1,0 +1,56 @@
+# Pura-Lang fuzzing harness. DEVELOPMENT/BUILD-TIME ONLY — NOT part of the production
+# workspace and a dependency of NO production crate. Its own `[workspace]` table makes it standalone,
+# so the production `unsafe_code = "forbid"` lint does NOT apply here (the authorized, strictly-localized
+# unsafe exception for the libFuzzer FFI shim). Production remains stable + forbid(unsafe) + zero
+# external production dependencies. Versions are PINNED exactly per the ratified inventory
+# Requires an isolated nightly toolchain.
+
+[package]
+name = "pura-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: do NOT join the production workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+pura-lexer = { path = "../crates/pura-lexer" }
+pura-parser = { path = "../crates/pura-parser" }
+pura-bytecode = { path = "../crates/pura-bytecode" }
+
+[profile.release]
+debug = 1
+
+# Fuzz targets (the only untrusted-input boundaries of M0).
+[[bin]]
+name = "lex"
+path = "fuzz_targets/lex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify"
+path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false

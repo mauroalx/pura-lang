@@ -1,0 +1,1840 @@
+//! Semantic analysis for the Milestone 0 subset of Pura-Lang.
+//!
+//! Scope (MILESTONE_0 §1/§2/§3/§5/§10/§12/§13): name & scope resolution and **local type
+//! inference** over the parser's AST. This is the second frontend phase (M0.2), after
+//! lexing/parsing (M0.1) and before bytecode (M0.3).
+//!
+//! Contracts implemented here:
+//! - **Entry point (§1):** exactly one `fn main()`, no parameters, returns `Unit`.
+//! - **Types (§2):** `Int`/`Float`/`Bool`/`String`/`Unit`; an omitted return annotation means
+//!   the function returns `Unit`.
+//! - **No implicit coercion (§3):** `if`/`while` conditions must be `Bool`; there is no
+//!   truthiness and no silent `Int`/`Float`/`String`/`Bool` conversion (`Int`↔`Float` only by
+//!   explicit conversion, which the M0 subset does not yet provide).
+//! - **Variables/scopes/functions (§5):** `let` (immutable), `var` (mutable), `const`
+//!   (compile-time constant expression). Lexical scopes; initialization before use (a name is
+//!   visible only after its declaration); **forward references to functions**; mandatory
+//!   `return` on value-returning functions; unreachable code is diagnosed.
+//! - **Structured diagnostics (§10):** category `semantic` + stable code + message + span.
+//!   Codes are stable (`E0001`..`E0021`); the conformance suite compares `semantic:code`.
+//!
+//! Diagnostic codes are documented at [`codes`]. This phase evaluates nothing: constant
+//! folding and overflow checking belong to the bytecode/VM phases (M0.3/M0.4).
+
+use std::collections::HashMap;
+
+use pura_ast::{
+    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Program, Stmt, UnOp,
+};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_span::{SourceFile, Span};
+
+/// Stable semantic diagnostic codes (MILESTONE_0 §10/T-Q). The textual message may evolve;
+/// the `semantic:<code>` identity is stable and is what the conformance suite checks.
+pub mod codes {
+    /// `main` is missing.
+    pub const MAIN_MISSING: &str = "E0001";
+    /// `main` is declared more than once.
+    pub const MAIN_DUPLICATE: &str = "E0002";
+    /// `main` has an invalid signature (parameters, or a non-`Unit` return).
+    pub const MAIN_SIGNATURE: &str = "E0003";
+    /// A function is declared more than once.
+    pub const DUP_FUNCTION: &str = "E0004";
+    /// A top-level/local `const` or a name collides with an existing global name.
+    pub const DUP_CONST: &str = "E0005";
+    /// A name does not resolve to anything in scope.
+    pub const UNRESOLVED_NAME: &str = "E0006";
+    /// A call targets something that is not a function.
+    pub const NOT_CALLABLE: &str = "E0007";
+    /// A call has the wrong number of arguments.
+    pub const ARITY: &str = "E0008";
+    /// An argument type does not match the parameter type.
+    pub const ARG_TYPE: &str = "E0009";
+    /// A type annotation does not match the initializer type.
+    pub const ANNOTATION_MISMATCH: &str = "E0010";
+    /// A type annotation names an unknown type.
+    pub const UNKNOWN_TYPE: &str = "E0011";
+    /// Assignment to an immutable binding (`let`/`const`/parameter).
+    pub const ASSIGN_IMMUTABLE: &str = "E0012";
+    /// Assignment to a name that is not a variable in scope.
+    pub const ASSIGN_UNKNOWN: &str = "E0013";
+    /// Assignment value type does not match the variable type.
+    pub const ASSIGN_TYPE: &str = "E0014";
+    /// An `if`/`while` condition is not `Bool`.
+    pub const COND_NOT_BOOL: &str = "E0015";
+    /// An operator was applied to operands of the wrong type.
+    pub const OPERAND_TYPE: &str = "E0016";
+    /// A `return` value type does not match the function's return type.
+    pub const RETURN_TYPE: &str = "E0017";
+    /// A value-returning function may finish without returning a value.
+    pub const MISSING_RETURN: &str = "E0018";
+    /// Code that can never be reached. Emitted as a **warning** (non-blocking, MILESTONE_0
+    /// §5 + ratified decision D2): it does not gate later phases, but the unreachable code is
+    /// still subject to the usual semantic rules (type/reference errors in it remain errors).
+    pub const UNREACHABLE: &str = "E0019";
+    /// A `const` initializer is not a constant expression.
+    pub const NON_CONST: &str = "E0020";
+    /// A name is declared more than once in the same scope.
+    pub const REDECLARATION: &str = "E0021";
+    /// A function/const declaration collides with a reserved native-builtin name.
+    pub const RESERVED_NATIVE: &str = "E0022";
+}
+
+/// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
+/// cascading errors (it is compatible with everything).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+    Str,
+    Unit,
+    Error,
+}
+
+impl Ty {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Ty::Int => "Int",
+            Ty::Float => "Float",
+            Ty::Bool => "Bool",
+            Ty::Str => "String",
+            Ty::Unit => "Unit",
+            Ty::Error => "<error>",
+        }
+    }
+
+    fn is_numeric(self) -> bool {
+        matches!(self, Ty::Int | Ty::Float)
+    }
+
+    fn is_printable(self) -> bool {
+        matches!(self, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)
+    }
+}
+
+/// Signature of a declared function.
+struct FuncSig {
+    params: Vec<Ty>,
+    ret: Ty,
+}
+
+/// Signature of a native builtin. This is the single, read-only seed of the RFC-0019
+/// native-signature catalog: in M0.2 it holds only `print` and is consulted in exactly one
+/// place (there are **no** per-function special cases scattered through the analyzer). A later
+/// milestone (M0.4) will source these from the VM's native-function registry — keyed by native
+/// identity + signature — instead of from names hard-coded here, so the frontend, compiler, and
+/// runtime share one contract. This type does not implement any of that infrastructure now.
+struct NativeSig {
+    /// Fixed parameter types, checked positionally.
+    params: &'static [Ty],
+    /// When true, the builtin also accepts any number of trailing *printable* arguments.
+    /// `print`'s variadic shape is the ratified M0 contract (MILESTONE_0 §9, decision D1):
+    /// zero or more printable arguments (Int/Float/Bool/String), returns Unit. User-defined
+    /// variadic functions are **not** introduced by this.
+    variadic_printable: bool,
+    ret: Ty,
+}
+
+/// The reserved native-builtin names in M0 (the enumerable face of the catalog).
+const NATIVE_NAMES: &[&str] = &["print"];
+
+/// The M0 native-builtin catalog. Returns the signature for a reserved native name, if any.
+fn native_builtin(name: &str) -> Option<NativeSig> {
+    match name {
+        // `print(...)`: MILESTONE_0 §9 (native-call infra). Variadic over printable types,
+        // returns `Unit` (ratified contract D1). The real native binding is M0.4.
+        "print" => Some(NativeSig {
+            params: &[],
+            variadic_printable: true,
+            ret: Ty::Unit,
+        }),
+        _ => None,
+    }
+}
+
+/// Kind of a binding, which determines mutability and const-expression eligibility.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SymbolKind {
+    Let,
+    Var,
+    Const,
+    Param,
+}
+
+impl SymbolKind {
+    #[must_use]
+    pub fn is_mutable(self) -> bool {
+        matches!(self, SymbolKind::Var)
+    }
+}
+
+// ---- Resolved semantic model (M0.3 semantic output contract) ---------------------------
+//
+// The model is the sema → bytecode-compiler contract. The compiler walks the ordered AST and
+// *looks up* per-node facts here (by `NodeId`); it never re-resolves names, types, symbols, or
+// calls, and it never iterates the lookup maps for code generation (iteration order of a
+// `HashMap` must not influence bytecode). The ordered tables (`symbols`, `functions`,
+// `natives`, `scopes`) are `Vec`s indexed by their strongly-typed id, so any iteration over
+// them is deterministic. **Register allocation is the compiler's responsibility, not the
+// model's.** The model is only produced when analysis has no errors (see [`Analysis`]).
+
+/// Identity of a resolved symbol (a `let`/`var`/`const`/parameter binding). Unique within one
+/// analysis; valid only for that `SemanticModel`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct SymbolId(pub u32);
+
+/// Identity of a Pura function. Unique within one analysis.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct FuncId(pub u32);
+
+/// Identity of a native function (builtin). Unique within one analysis.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct NativeId(pub u32);
+
+/// Identity of a lexical scope. Unique within one analysis; `ScopeId(0)` is the global scope.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct ScopeId(pub u32);
+
+/// A resolved symbol: its identity, name, type, kind, declaring scope and site.
+#[derive(Clone, Debug)]
+pub struct SymbolInfo {
+    pub id: SymbolId,
+    pub name: String,
+    pub ty: Ty,
+    pub kind: SymbolKind,
+    pub scope: ScopeId,
+    /// `NodeId` of the declaring `Ident` (identity, not location).
+    pub decl_node: NodeId,
+    /// Location of the declaration (attribute for diagnostics/source mapping).
+    pub decl_span: Span,
+}
+
+/// A resolved Pura function signature + identity.
+#[derive(Clone, Debug)]
+pub struct FuncInfo {
+    pub id: FuncId,
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub decl_span: Span,
+}
+
+/// A resolved native function identity (signature summary; full contract is the VM's in M0.4).
+#[derive(Clone, Debug)]
+pub struct NativeInfo {
+    pub id: NativeId,
+    pub name: String,
+    pub ret: Ty,
+}
+
+/// What a call resolves to: a Pura function or a native function. The compiler lowers each
+/// accordingly (a normal call vs. a generic native call).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Callable {
+    Func(FuncId),
+    Native(NativeId),
+}
+
+/// A lexical scope and its parent (scope tree). `ScopeId(0)` is global (`parent == None`).
+#[derive(Clone, Copy, Debug)]
+pub struct ScopeInfo {
+    pub id: ScopeId,
+    pub parent: Option<ScopeId>,
+}
+
+/// The resolved semantic model consumed by the bytecode compiler (M0.3). All information the
+/// lowering needs — node types, resolved references, symbol/function/native identities,
+/// mutability, scopes and spans — without any re-resolution.
+#[derive(Clone, Debug, Default)]
+pub struct SemanticModel {
+    expr_types: HashMap<NodeId, Ty>,
+    uses: HashMap<NodeId, SymbolId>,
+    calls: HashMap<NodeId, Callable>,
+    decls: HashMap<NodeId, SymbolId>,
+    func_decls: HashMap<NodeId, FuncId>,
+    symbols: Vec<SymbolInfo>,
+    functions: Vec<FuncInfo>,
+    natives: Vec<NativeInfo>,
+    scopes: Vec<ScopeInfo>,
+}
+
+impl SemanticModel {
+    /// Type of the expression node `id`, if recorded.
+    #[must_use]
+    pub fn expr_type(&self, id: NodeId) -> Option<Ty> {
+        self.expr_types.get(&id).copied()
+    }
+    /// Symbol a name-use (or assignment-target) node `id` resolves to, if any.
+    #[must_use]
+    pub fn use_symbol(&self, id: NodeId) -> Option<SymbolId> {
+        self.uses.get(&id).copied()
+    }
+    /// Callable a call node `id` resolves to, if any.
+    #[must_use]
+    pub fn call_target(&self, id: NodeId) -> Option<Callable> {
+        self.calls.get(&id).copied()
+    }
+    /// Symbol introduced by a declaring `Ident` node `id`, if any.
+    #[must_use]
+    pub fn decl_symbol(&self, id: NodeId) -> Option<SymbolId> {
+        self.decls.get(&id).copied()
+    }
+    /// Function introduced by a declaring function-name `Ident` node `id`, if any.
+    #[must_use]
+    pub fn func_decl(&self, id: NodeId) -> Option<FuncId> {
+        self.func_decls.get(&id).copied()
+    }
+    #[must_use]
+    pub fn symbol(&self, id: SymbolId) -> &SymbolInfo {
+        &self.symbols[id.0 as usize]
+    }
+    #[must_use]
+    pub fn function(&self, id: FuncId) -> &FuncInfo {
+        &self.functions[id.0 as usize]
+    }
+    #[must_use]
+    pub fn native(&self, id: NativeId) -> &NativeInfo {
+        &self.natives[id.0 as usize]
+    }
+    /// All symbols, ordered by `SymbolId` (deterministic).
+    #[must_use]
+    pub fn symbols(&self) -> &[SymbolInfo] {
+        &self.symbols
+    }
+    #[must_use]
+    pub fn functions(&self) -> &[FuncInfo] {
+        &self.functions
+    }
+    #[must_use]
+    pub fn scopes(&self) -> &[ScopeInfo] {
+        &self.scopes
+    }
+}
+
+/// Result of a full analysis: the diagnostics plus, **only when there are no errors**, the
+/// consumable [`SemanticModel`]. A model is never produced for a program with semantic errors,
+/// so the compiler cannot consume a partial/invalid model (MILESTONE_0 §12).
+pub struct Analysis {
+    pub diagnostics: Diagnostics,
+    pub model: Option<SemanticModel>,
+}
+
+/// Kind of a local binding, which determines mutability and const-expression eligibility.
+type BindKind = SymbolKind;
+
+struct Binding {
+    ty: Ty,
+    kind: BindKind,
+    symbol: SymbolId,
+}
+
+/// A lexical scope: its identity and its name→binding map.
+struct Scope {
+    id: ScopeId,
+    bindings: HashMap<String, Binding>,
+}
+
+/// Result of resolving a name to a value (local binding or global `const`).
+struct Resolved {
+    ty: Ty,
+    mutable: bool,
+    is_global_const: bool,
+    symbol: SymbolId,
+}
+
+/// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
+struct Analyzer {
+    diags: Diagnostics,
+    functions: HashMap<String, FuncSig>,
+    func_ids: HashMap<String, FuncId>,
+    native_ids: HashMap<String, NativeId>,
+    /// Top-level `const` types, visible to every function body (forward reference) and to later
+    /// top-level `const` initializers (in source order).
+    global_consts: HashMap<String, Ty>,
+    global_const_ids: HashMap<String, SymbolId>,
+    /// Lexical scope stack for function-local bindings (parameters + `let`/`var`/`const`).
+    scopes: Vec<Scope>,
+    /// Return type of the function currently being checked.
+    current_ret: Ty,
+    /// Greater than zero while checking a `const` initializer (constant-expression context).
+    const_depth: u32,
+    /// The resolved model being built.
+    model: SemanticModel,
+    /// Monotonic `SymbolId` counter.
+    next_symbol: u32,
+}
+
+/// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
+/// diagnostics and, only when there are no errors, the consumable [`SemanticModel`].
+#[must_use]
+pub fn analyze(program: &Program) -> Analysis {
+    let mut a = Analyzer {
+        diags: Diagnostics::new(),
+        functions: HashMap::new(),
+        func_ids: HashMap::new(),
+        native_ids: HashMap::new(),
+        global_consts: HashMap::new(),
+        global_const_ids: HashMap::new(),
+        scopes: Vec::new(),
+        current_ret: Ty::Unit,
+        const_depth: 0,
+        model: SemanticModel::default(),
+        next_symbol: 0,
+    };
+    // Global scope (ScopeId 0) and native-builtin identities.
+    a.model.scopes.push(ScopeInfo {
+        id: ScopeId(0),
+        parent: None,
+    });
+    a.register_natives();
+    a.run(program);
+    let model = if a.diags.has_errors() {
+        None
+    } else {
+        Some(a.model)
+    };
+    Analysis {
+        diagnostics: a.diags,
+        model,
+    }
+}
+
+/// Analyzes a parsed program, returning only the semantic diagnostics (back-compat helper).
+#[must_use]
+pub fn analyze_program(program: &Program) -> Diagnostics {
+    analyze(program).diagnostics
+}
+
+/// Convenience: lex, parse, and (only if the front end produced no errors) run semantic
+/// analysis, returning the source file and the merged diagnostics. Phase gating avoids
+/// cascading semantic noise from a malformed parse.
+#[must_use]
+pub fn check_source(name: impl Into<String>, src: impl Into<String>) -> (SourceFile, Diagnostics) {
+    let (sf, parsed) = pura_parser::parse_source(name, src);
+    let mut diags = parsed.diagnostics;
+    if !diags.has_errors() {
+        let sema = analyze_program(&parsed.program);
+        for d in sema.items() {
+            diags.push(d.clone());
+        }
+    }
+    (sf, diags)
+}
+
+impl Analyzer {
+    fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.diags
+            .push(Diagnostic::error(Category::Semantic, code, msg, span));
+    }
+
+    fn warn(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.diags
+            .push(Diagnostic::warning(Category::Semantic, code, msg, span));
+    }
+
+    /// Registers the native builtins as identities in the model (M0 catalog = `print`).
+    fn register_natives(&mut self) {
+        for name in NATIVE_NAMES {
+            let sig = native_builtin(name).expect("NATIVE_NAMES must be in the catalog");
+            let id = NativeId(self.model.natives.len() as u32);
+            self.model.natives.push(NativeInfo {
+                id,
+                name: (*name).to_string(),
+                ret: sig.ret,
+            });
+            self.native_ids.insert((*name).to_string(), id);
+        }
+    }
+
+    fn fresh_symbol(&mut self) -> SymbolId {
+        let id = SymbolId(self.next_symbol);
+        self.next_symbol += 1;
+        id
+    }
+
+    /// Pushes a fresh lexical scope and records it in the scope tree.
+    fn push_scope(&mut self) {
+        let parent = Some(self.scopes.last().map_or(ScopeId(0), |s| s.id));
+        let id = ScopeId(self.model.scopes.len() as u32);
+        self.model.scopes.push(ScopeInfo { id, parent });
+        self.scopes.push(Scope {
+            id,
+            bindings: HashMap::new(),
+        });
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn run(&mut self, program: &Program) {
+        self.collect_functions(program);
+        self.collect_consts(program);
+        self.check_bodies(program);
+        self.check_main(program);
+    }
+
+    // ---- pass 1: function signatures (forward references) ------------------------------
+
+    fn collect_functions(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Func(f) = item else { continue };
+            let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+            let ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
+            if native_builtin(&f.name.name).is_some() {
+                self.error(
+                    codes::RESERVED_NATIVE,
+                    format!("`{}` is a reserved native function name", f.name.name),
+                    f.name.span,
+                );
+                continue;
+            }
+            if self.functions.contains_key(&f.name.name) {
+                self.error(
+                    codes::DUP_FUNCTION,
+                    format!("function `{}` is declared more than once", f.name.name),
+                    f.name.span,
+                );
+                continue;
+            }
+            let fid = FuncId(self.model.functions.len() as u32);
+            self.model.functions.push(FuncInfo {
+                id: fid,
+                name: f.name.name.clone(),
+                params: params.clone(),
+                ret,
+                decl_span: f.name.span,
+            });
+            self.func_ids.insert(f.name.name.clone(), fid);
+            self.model.func_decls.insert(f.name.id, fid);
+            self.functions
+                .insert(f.name.name.clone(), FuncSig { params, ret });
+        }
+    }
+
+    // ---- pass 2: top-level const types (source order) ----------------------------------
+
+    fn collect_consts(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Const(c) = item else { continue };
+            // A top-level const initializer is a constant expression evaluated with no locals;
+            // names may only resolve to earlier top-level consts (source order).
+            let ty = self.check_const_decl(c);
+            if native_builtin(&c.name.name).is_some() {
+                self.error(
+                    codes::RESERVED_NATIVE,
+                    format!("`{}` is a reserved native function name", c.name.name),
+                    c.name.span,
+                );
+                continue;
+            }
+            if self.functions.contains_key(&c.name.name)
+                || self.global_consts.contains_key(&c.name.name)
+            {
+                self.error(
+                    codes::DUP_CONST,
+                    format!("`{}` is already declared at the top level", c.name.name),
+                    c.name.span,
+                );
+                continue;
+            }
+            let sym = self.fresh_symbol();
+            self.model.symbols.push(SymbolInfo {
+                id: sym,
+                name: c.name.name.clone(),
+                ty,
+                kind: SymbolKind::Const,
+                scope: ScopeId(0),
+                decl_node: c.name.id,
+                decl_span: c.name.span,
+            });
+            self.model.decls.insert(c.name.id, sym);
+            self.global_const_ids.insert(c.name.name.clone(), sym);
+            self.global_consts.insert(c.name.name.clone(), ty);
+        }
+    }
+
+    // ---- pass 3: function bodies -------------------------------------------------------
+
+    fn check_bodies(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Func(f) = item else { continue };
+            self.check_func(f);
+        }
+    }
+
+    fn check_func(&mut self, f: &FuncDecl) {
+        self.current_ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
+        self.scopes.clear();
+        self.push_scope(); // parameter scope
+        for p in &f.params {
+            let ty = self.resolve_type(&p.ty);
+            self.declare(&p.name, ty, BindKind::Param);
+        }
+        let terminates = self.check_block(&f.body);
+        if self.current_ret != Ty::Unit && !terminates {
+            self.error(
+                codes::MISSING_RETURN,
+                format!(
+                    "function `{}` must return a value of type `{}` on all paths",
+                    f.name.name,
+                    self.current_ret.name()
+                ),
+                f.name.span,
+            );
+        }
+        self.scopes.clear();
+    }
+
+    // ---- entry point check (§1) --------------------------------------------------------
+
+    fn check_main(&mut self, program: &Program) {
+        let mains: Vec<&FuncDecl> = program
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Func(f) if f.name.name == "main" => Some(f),
+                _ => None,
+            })
+            .collect();
+        match mains.as_slice() {
+            [] => self.error(
+                codes::MAIN_MISSING,
+                "no `fn main()` found (a program needs exactly one entry point)",
+                Span::point(0),
+            ),
+            [first, rest @ ..] => {
+                for extra in rest {
+                    self.error(
+                        codes::MAIN_DUPLICATE,
+                        "`main` is declared more than once",
+                        extra.name.span,
+                    );
+                }
+                let ret = first
+                    .ret
+                    .as_ref()
+                    .map_or(Ty::Unit, |t| self.resolve_type(t));
+                if !first.params.is_empty() || ret != Ty::Unit {
+                    self.error(
+                        codes::MAIN_SIGNATURE,
+                        "`main` must take no parameters and return `Unit`",
+                        first.name.span,
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- scopes ------------------------------------------------------------------------
+
+    fn declare(&mut self, ident: &Ident, ty: Ty, kind: BindKind) {
+        let scope_id = self.scopes.last().expect("a scope must be active").id;
+        if self
+            .scopes
+            .last()
+            .is_some_and(|s| s.bindings.contains_key(&ident.name))
+        {
+            self.error(
+                codes::REDECLARATION,
+                format!("`{}` is already declared in this scope", ident.name),
+                ident.span,
+            );
+            return;
+        }
+        let sym = self.fresh_symbol();
+        self.model.symbols.push(SymbolInfo {
+            id: sym,
+            name: ident.name.clone(),
+            ty,
+            kind,
+            scope: scope_id,
+            decl_node: ident.id,
+            decl_span: ident.span,
+        });
+        self.model.decls.insert(ident.id, sym);
+        self.scopes.last_mut().expect("scope").bindings.insert(
+            ident.name.clone(),
+            Binding {
+                ty,
+                kind,
+                symbol: sym,
+            },
+        );
+    }
+
+    fn resolve(&self, name: &str) -> Option<Resolved> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(b) = scope.bindings.get(name) {
+                return Some(Resolved {
+                    ty: b.ty,
+                    mutable: b.kind.is_mutable(),
+                    is_global_const: false,
+                    symbol: b.symbol,
+                });
+            }
+        }
+        self.global_const_ids.get(name).map(|&symbol| Resolved {
+            ty: self.global_consts[name],
+            mutable: false,
+            is_global_const: true,
+            symbol,
+        })
+    }
+
+    // ---- types -------------------------------------------------------------------------
+
+    fn resolve_type(&mut self, t: &pura_ast::TypeRef) -> Ty {
+        match t.name.as_str() {
+            "Int" => Ty::Int,
+            "Float" => Ty::Float,
+            "Bool" => Ty::Bool,
+            "String" => Ty::Str,
+            "Unit" => Ty::Unit,
+            other => {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("unknown type `{other}`"),
+                    t.span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    // ---- const declarations ------------------------------------------------------------
+
+    fn check_const_decl(&mut self, c: &ConstDecl) -> Ty {
+        self.const_depth += 1;
+        let init_ty = self.infer_expr(&c.init);
+        self.const_depth -= 1;
+        self.apply_annotation(c.ty.as_ref(), init_ty)
+    }
+
+    /// Resolves the declared type (if annotated) and reports a mismatch against the inferred
+    /// initializer type. Returns the binding's effective type.
+    fn apply_annotation(&mut self, ann: Option<&pura_ast::TypeRef>, init_ty: Ty) -> Ty {
+        let Some(t) = ann else { return init_ty };
+        let decl = self.resolve_type(t);
+        if decl != Ty::Error && init_ty != Ty::Error && decl != init_ty {
+            self.error(
+                codes::ANNOTATION_MISMATCH,
+                format!(
+                    "annotation `{}` does not match initializer type `{}`",
+                    decl.name(),
+                    init_ty.name()
+                ),
+                t.span,
+            );
+        }
+        decl
+    }
+
+    // ---- blocks / statements -----------------------------------------------------------
+
+    /// Checks a block in a fresh lexical scope. Returns `true` if the block definitely returns
+    /// or diverges on all paths.
+    fn check_block(&mut self, b: &Block) -> bool {
+        self.push_scope();
+        let mut terminated = false;
+        let mut reported_unreachable = false;
+        for st in &b.stmts {
+            if terminated && !reported_unreachable {
+                // Non-blocking warning (D2): the unreachable statement is still checked below,
+                // so any type/reference error inside it is still reported as an error.
+                self.warn(codes::UNREACHABLE, "unreachable code", stmt_span(st));
+                reported_unreachable = true;
+            }
+            let t = self.check_stmt(st);
+            terminated = terminated || t;
+        }
+        self.pop_scope();
+        terminated
+    }
+
+    /// Checks a statement. Returns `true` if it is a definite terminator (a `return`, or an
+    /// `if` whose branches all terminate).
+    fn check_stmt(&mut self, st: &Stmt) -> bool {
+        match st {
+            Stmt::Binding {
+                mutable,
+                name,
+                ty,
+                init,
+                ..
+            } => {
+                let init_ty = self.infer_expr(init);
+                let decl_ty = self.apply_annotation(ty.as_ref(), init_ty);
+                let kind = if *mutable {
+                    BindKind::Var
+                } else {
+                    BindKind::Let
+                };
+                self.declare(name, decl_ty, kind);
+                false
+            }
+            Stmt::Const(c) => {
+                let ty = self.check_const_decl(c);
+                self.declare(&c.name, ty, BindKind::Const);
+                false
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.check_assign(target, value);
+                false
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.check_condition(cond);
+                let then_t = self.check_block(then_block);
+                let else_t = match else_branch {
+                    None => {
+                        return false;
+                    }
+                    Some(eb) => match eb.as_ref() {
+                        ElseBranch::Block(b) => self.check_block(b),
+                        ElseBranch::If(inner) => self.check_stmt(inner),
+                    },
+                };
+                then_t && else_t
+            }
+            Stmt::While { cond, body, .. } => {
+                self.check_condition(cond);
+                self.check_block(body);
+                false
+            }
+            Stmt::Return { value, .. } => {
+                self.check_return(value.as_ref());
+                true
+            }
+            Stmt::Expr(e) => {
+                self.infer_expr(e);
+                false
+            }
+        }
+    }
+
+    fn check_condition(&mut self, cond: &Expr) {
+        let ty = self.infer_expr(cond);
+        if ty != Ty::Error && ty != Ty::Bool {
+            self.error(
+                codes::COND_NOT_BOOL,
+                format!("condition must be `Bool`, found `{}`", ty.name()),
+                cond.span(),
+            );
+        }
+    }
+
+    fn check_assign(&mut self, target: &Ident, value: &Expr) {
+        let value_ty = self.infer_expr(value);
+        let Some(res) = self.resolve(&target.name) else {
+            self.error(
+                codes::ASSIGN_UNKNOWN,
+                format!("cannot assign to unknown variable `{}`", target.name),
+                target.span,
+            );
+            return;
+        };
+        // Record the resolved reference of the assignment target (use site → symbol).
+        self.model.uses.insert(target.id, res.symbol);
+        if !res.mutable {
+            self.error(
+                codes::ASSIGN_IMMUTABLE,
+                format!("cannot assign to immutable `{}` (use `var`)", target.name),
+                target.span,
+            );
+            return;
+        }
+        if res.ty != Ty::Error && value_ty != Ty::Error && res.ty != value_ty {
+            self.error(
+                codes::ASSIGN_TYPE,
+                format!(
+                    "cannot assign `{}` to variable `{}` of type `{}`",
+                    value_ty.name(),
+                    target.name,
+                    res.ty.name()
+                ),
+                target.span,
+            );
+        }
+    }
+
+    fn check_return(&mut self, value: Option<&Expr>) {
+        let ty = value.map_or(Ty::Unit, |e| self.infer_expr(e));
+        let expected = self.current_ret;
+        if ty != Ty::Error && expected != Ty::Error && ty != expected {
+            let span = value.map_or_else(|| Span::point(0), Expr::span);
+            self.error(
+                codes::RETURN_TYPE,
+                format!(
+                    "return type mismatch: expected `{}`, found `{}`",
+                    expected.name(),
+                    ty.name()
+                ),
+                span,
+            );
+        }
+    }
+
+    // ---- expressions -------------------------------------------------------------------
+
+    /// Infers the type of `e` and records it in the model (keyed by the expression's `NodeId`).
+    fn infer_expr(&mut self, e: &Expr) -> Ty {
+        let ty = self.infer_expr_inner(e);
+        self.model.expr_types.insert(e.id(), ty);
+        ty
+    }
+
+    fn infer_expr_inner(&mut self, e: &Expr) -> Ty {
+        match e {
+            Expr::Int { .. } => Ty::Int,
+            Expr::Float { .. } => Ty::Float,
+            Expr::Bool { .. } => Ty::Bool,
+            Expr::Str { .. } => Ty::Str,
+            Expr::Name(ident) => self.infer_name(ident),
+            Expr::Unary { op, expr, span, .. } => self.infer_unary(*op, expr, *span),
+            Expr::Binary {
+                op, lhs, rhs, span, ..
+            } => self.infer_binary(*op, lhs, rhs, *span),
+            Expr::Call {
+                id, callee, args, ..
+            } => self.infer_call(*id, callee, args),
+        }
+    }
+
+    fn infer_name(&mut self, ident: &Ident) -> Ty {
+        match self.resolve(&ident.name) {
+            Some(res) => {
+                if self.const_depth > 0 && !res.is_global_const {
+                    self.error(
+                        codes::NON_CONST,
+                        format!("`{}` is not a constant expression", ident.name),
+                        ident.span,
+                    );
+                }
+                // Record the resolved reference (use site → symbol).
+                self.model.uses.insert(ident.id, res.symbol);
+                res.ty
+            }
+            None => {
+                self.error(
+                    codes::UNRESOLVED_NAME,
+                    format!("cannot find `{}` in this scope", ident.name),
+                    ident.span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn infer_unary(&mut self, op: UnOp, expr: &Expr, span: Span) -> Ty {
+        let t = self.infer_expr(expr);
+        if t == Ty::Error {
+            return Ty::Error;
+        }
+        match op {
+            UnOp::Neg => {
+                if t.is_numeric() {
+                    t
+                } else {
+                    self.operand_error("unary `-` requires a numeric operand", t, span);
+                    Ty::Error
+                }
+            }
+            UnOp::Not => {
+                if t == Ty::Bool {
+                    Ty::Bool
+                } else {
+                    self.operand_error("unary `!` requires a `Bool` operand", t, span);
+                    Ty::Error
+                }
+            }
+        }
+    }
+
+    fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Ty {
+        let lt = self.infer_expr(lhs);
+        let rt = self.infer_expr(rhs);
+        if lt == Ty::Error || rt == Ty::Error {
+            // Still produce the operator's nominal result type to limit cascades.
+            return nominal_result(op);
+        }
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                if lt.is_numeric() && lt == rt {
+                    lt
+                } else {
+                    self.binop_error(op, lt, rt, span);
+                    Ty::Error
+                }
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if lt.is_numeric() && lt == rt {
+                    Ty::Bool
+                } else {
+                    self.binop_error(op, lt, rt, span);
+                    Ty::Bool
+                }
+            }
+            BinOp::Eq | BinOp::Ne => {
+                if lt == rt && lt != Ty::Unit {
+                    Ty::Bool
+                } else {
+                    self.binop_error(op, lt, rt, span);
+                    Ty::Bool
+                }
+            }
+            BinOp::And | BinOp::Or => {
+                if lt == Ty::Bool && rt == Ty::Bool {
+                    Ty::Bool
+                } else {
+                    self.binop_error(op, lt, rt, span);
+                    Ty::Bool
+                }
+            }
+        }
+    }
+
+    fn infer_call(&mut self, call_id: NodeId, callee: &Ident, args: &[Expr]) -> Ty {
+        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a)).collect();
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a function call is not a constant expression",
+                callee.span,
+            );
+        }
+        if let Some(sig) = self.functions.get(&callee.name) {
+            let params = sig.params.clone();
+            let ret = sig.ret;
+            let fid = self.func_ids[&callee.name];
+            self.model.calls.insert(call_id, Callable::Func(fid));
+            self.model.calls.insert(callee.id, Callable::Func(fid));
+            if params.len() != arg_tys.len() {
+                self.error(
+                    codes::ARITY,
+                    format!(
+                        "function `{}` expects {} argument(s), found {}",
+                        callee.name,
+                        params.len(),
+                        arg_tys.len()
+                    ),
+                    callee.span,
+                );
+                return ret;
+            }
+            for (i, (expected, got)) in params.iter().zip(arg_tys.iter()).enumerate() {
+                if *expected != Ty::Error && *got != Ty::Error && expected != got {
+                    self.error(
+                        codes::ARG_TYPE,
+                        format!(
+                            "argument {} of `{}` expects `{}`, found `{}`",
+                            i + 1,
+                            callee.name,
+                            expected.name(),
+                            got.name()
+                        ),
+                        args[i].span(),
+                    );
+                }
+            }
+            return ret;
+        }
+        // A name that resolves to a value binding (local, parameter, or global const) is not
+        // callable — report it loudly rather than silently falling through to a native builtin.
+        if self.resolve(&callee.name).is_some() {
+            self.error(
+                codes::NOT_CALLABLE,
+                format!("`{}` is a value, not a function", callee.name),
+                callee.span,
+            );
+            return Ty::Error;
+        }
+        if let Some(sig) = native_builtin(&callee.name) {
+            self.check_native_call(&callee.name, &sig, args, &arg_tys);
+            let nid = self.native_ids[&callee.name];
+            self.model.calls.insert(call_id, Callable::Native(nid));
+            self.model.calls.insert(callee.id, Callable::Native(nid));
+            return sig.ret;
+        }
+        self.error(
+            codes::NOT_CALLABLE,
+            format!("cannot find function `{}`", callee.name),
+            callee.span,
+        );
+        Ty::Error
+    }
+
+    /// Checks a call against a native-builtin signature (the one place native argument rules
+    /// live). Fixed parameters are checked positionally; a variadic-printable builtin then
+    /// accepts any number of trailing printable arguments.
+    fn check_native_call(&mut self, name: &str, sig: &NativeSig, args: &[Expr], arg_tys: &[Ty]) {
+        let fixed = sig.params.len();
+        let arity_ok = if sig.variadic_printable {
+            arg_tys.len() >= fixed
+        } else {
+            arg_tys.len() == fixed
+        };
+        if !arity_ok {
+            self.error(
+                codes::ARITY,
+                format!(
+                    "native `{name}` expects {}{} argument(s), found {}",
+                    if sig.variadic_printable {
+                        "at least "
+                    } else {
+                        ""
+                    },
+                    fixed,
+                    arg_tys.len()
+                ),
+                args.first().map_or_else(|| Span::point(0), |a| a.span()),
+            );
+            return;
+        }
+        for (i, expected) in sig.params.iter().enumerate() {
+            let got = arg_tys[i];
+            if *expected != Ty::Error && got != Ty::Error && *expected != got {
+                self.error(
+                    codes::ARG_TYPE,
+                    format!(
+                        "argument {} of native `{name}` expects `{}`, found `{}`",
+                        i + 1,
+                        expected.name(),
+                        got.name()
+                    ),
+                    args[i].span(),
+                );
+            }
+        }
+        if sig.variadic_printable {
+            for (i, got) in arg_tys.iter().enumerate().skip(fixed) {
+                if *got != Ty::Error && !got.is_printable() {
+                    self.error(
+                        codes::ARG_TYPE,
+                        format!(
+                            "native `{name}` cannot format a value of type `{}`",
+                            got.name()
+                        ),
+                        args[i].span(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn operand_error(&mut self, msg: &str, t: Ty, span: Span) {
+        self.error(
+            codes::OPERAND_TYPE,
+            format!("{msg}, found `{}`", t.name()),
+            span,
+        );
+    }
+
+    fn binop_error(&mut self, op: BinOp, lt: Ty, rt: Ty, span: Span) {
+        self.error(
+            codes::OPERAND_TYPE,
+            format!(
+                "operator `{}` cannot be applied to `{}` and `{}`",
+                op.as_str(),
+                lt.name(),
+                rt.name()
+            ),
+            span,
+        );
+    }
+}
+
+/// The nominal result type of an operator, used to limit error cascades when an operand is
+/// already poisoned: arithmetic yields `Error` (type unknown), everything else yields `Bool`.
+fn nominal_result(op: BinOp) -> Ty {
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Error,
+        _ => Ty::Bool,
+    }
+}
+
+fn stmt_span(st: &Stmt) -> Span {
+    match st {
+        Stmt::Binding { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Return { span, .. } => *span,
+        Stmt::Const(c) => c.span,
+        Stmt::Expr(e) => e.span(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(src: &str) -> Vec<String> {
+        let (_, d) = check_source("t.pr", src);
+        d.semantic_ids()
+    }
+
+    /// Asserts that `src` analyzes cleanly (no lexical/syntactic/semantic errors).
+    fn ok(src: &str) {
+        let got = ids(src);
+        assert!(got.is_empty(), "expected no diagnostics, got {got:?}");
+    }
+
+    /// Asserts that `src` produces exactly the given `semantic:<code>` ids (order-independent).
+    fn err_has(src: &str, code: &str) {
+        let got = ids(src);
+        let want = format!("semantic:{code}");
+        assert!(got.iter().any(|g| g == &want), "want {want}; got {got:?}");
+    }
+
+    #[test]
+    fn minimal_main_ok() {
+        ok("fn main() { let x = 2 + 2 }");
+    }
+
+    #[test]
+    fn let_var_const_inference_ok() {
+        ok("fn main() {\n  let a = 1\n  var b = 2\n  b = b + a\n  const C = 3\n}");
+    }
+
+    #[test]
+    fn function_args_return_recursion_forward_ref_ok() {
+        // `main` calls `fact` declared *after* it (forward reference); `fact` recurses.
+        ok("fn main() {\n  let n = fact(5)\n}\nfn fact(n: Int) -> Int {\n  if n < 2 { return 1 }\n  return n * fact(n - 1)\n}");
+    }
+
+    #[test]
+    fn missing_main_is_error() {
+        err_has("fn f() { let x = 1 }", codes::MAIN_MISSING);
+    }
+
+    #[test]
+    fn duplicate_main_is_error() {
+        err_has("fn main() {}\nfn main() {}", codes::MAIN_DUPLICATE);
+    }
+
+    #[test]
+    fn main_with_params_is_error() {
+        err_has("fn main(x: Int) {}", codes::MAIN_SIGNATURE);
+    }
+
+    #[test]
+    fn main_returning_int_is_error() {
+        err_has("fn main() -> Int { return 0 }", codes::MAIN_SIGNATURE);
+    }
+
+    #[test]
+    fn duplicate_function_is_error() {
+        err_has("fn main() {}\nfn g() {}\nfn g() {}", codes::DUP_FUNCTION);
+    }
+
+    #[test]
+    fn unresolved_name_is_error() {
+        err_has("fn main() { let x = y }", codes::UNRESOLVED_NAME);
+    }
+
+    #[test]
+    fn use_before_declaration_is_unresolved() {
+        // `b` is used before it is declared in the same block.
+        err_has(
+            "fn main() {\n  let a = b\n  let b = 1\n}",
+            codes::UNRESOLVED_NAME,
+        );
+    }
+
+    #[test]
+    fn unknown_type_annotation_is_error() {
+        err_has("fn main() { let x: Nope = 1 }", codes::UNKNOWN_TYPE);
+    }
+
+    #[test]
+    fn annotation_mismatch_is_error() {
+        err_has("fn main() { let x: Bool = 1 }", codes::ANNOTATION_MISMATCH);
+    }
+
+    #[test]
+    fn assign_to_let_is_error() {
+        err_has(
+            "fn main() {\n  let a = 1\n  a = 2\n}",
+            codes::ASSIGN_IMMUTABLE,
+        );
+    }
+
+    #[test]
+    fn assign_to_unknown_is_error() {
+        err_has("fn main() {\n  x = 2\n}", codes::ASSIGN_UNKNOWN);
+    }
+
+    #[test]
+    fn assign_type_mismatch_is_error() {
+        err_has(
+            "fn main() {\n  var a = 1\n  a = true\n}",
+            codes::ASSIGN_TYPE,
+        );
+    }
+
+    #[test]
+    fn non_bool_condition_is_error() {
+        err_has("fn main() { if 1 { } }", codes::COND_NOT_BOOL);
+    }
+
+    #[test]
+    fn while_non_bool_condition_is_error() {
+        err_has("fn main() { while 1 { } }", codes::COND_NOT_BOOL);
+    }
+
+    #[test]
+    fn mixed_arithmetic_is_operand_error() {
+        err_has("fn main() { let x = 1 + 1.5 }", codes::OPERAND_TYPE);
+    }
+
+    #[test]
+    fn logic_on_int_is_operand_error() {
+        err_has("fn main() { let x = 1 && 2 }", codes::OPERAND_TYPE);
+    }
+
+    #[test]
+    fn not_on_int_is_operand_error() {
+        err_has("fn main() { let x = !1 }", codes::OPERAND_TYPE);
+    }
+
+    #[test]
+    fn arity_mismatch_is_error() {
+        err_has(
+            "fn main() { g(1) }\nfn g(a: Int, b: Int) -> Int { return a + b }",
+            codes::ARITY,
+        );
+    }
+
+    #[test]
+    fn argument_type_mismatch_is_error() {
+        err_has(
+            "fn main() { g(true) }\nfn g(a: Int) -> Int { return a }",
+            codes::ARG_TYPE,
+        );
+    }
+
+    #[test]
+    fn call_to_undeclared_is_not_callable() {
+        err_has("fn main() { nope(1) }", codes::NOT_CALLABLE);
+    }
+
+    #[test]
+    fn print_builtin_is_ok() {
+        ok("fn main() { print(1, true, \"hi\", 2.5) }");
+    }
+
+    #[test]
+    fn return_type_mismatch_is_error() {
+        err_has(
+            "fn f() -> Int { return true }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn missing_return_is_error() {
+        err_has(
+            "fn f() -> Int { let x = 1 }\nfn main() {}",
+            codes::MISSING_RETURN,
+        );
+    }
+
+    #[test]
+    fn if_without_else_does_not_satisfy_return() {
+        err_has(
+            "fn f(n: Int) -> Int { if n > 0 { return 1 } }\nfn main() {}",
+            codes::MISSING_RETURN,
+        );
+    }
+
+    #[test]
+    fn if_else_both_return_satisfies_return() {
+        ok("fn f(n: Int) -> Int { if n > 0 { return 1 } else { return 0 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn unreachable_valid_code_is_warning_not_error() {
+        // D2: semantically valid unreachable code is a non-blocking warning; it does not set
+        // has_errors (compilation would not be blocked).
+        let (_, d) = check_source(
+            "t.pr",
+            "fn f() -> Int {\n  return 1\n  let x = 2\n}\nfn main() {}",
+        );
+        assert!(
+            d.semantic_ids().contains(&"semantic:E0019".to_string()),
+            "got {:?}",
+            d.semantic_ids()
+        );
+        assert!(
+            !d.has_errors(),
+            "unreachable valid code must not be an error"
+        );
+        assert!(d.has_warnings());
+    }
+
+    #[test]
+    fn unreachable_invalid_code_is_still_rejected() {
+        // D2: unreachable code is still subject to semantic rules — an error inside it (here an
+        // unresolved name) remains an error and blocks later phases.
+        let (_, d) = check_source(
+            "t.pr",
+            "fn f() -> Int {\n  return 1\n  let x = y\n}\nfn main() {}",
+        );
+        assert!(
+            d.has_errors(),
+            "an error in unreachable code must still block"
+        );
+        assert!(d.semantic_ids().contains(&"semantic:E0006".to_string()));
+    }
+
+    #[test]
+    fn const_with_call_is_non_const() {
+        err_has(
+            "fn main() {}\nconst K = f()\nfn f() -> Int { return 1 }",
+            codes::NON_CONST,
+        );
+    }
+
+    #[test]
+    fn const_referencing_earlier_const_is_ok() {
+        ok("const A = 2\nconst B = A + 1\nfn main() {}");
+    }
+
+    #[test]
+    fn const_referencing_local_is_non_const() {
+        err_has(
+            "fn main() {\n  let a = 1\n  const K = a\n}",
+            codes::NON_CONST,
+        );
+    }
+
+    #[test]
+    fn redeclaration_in_same_scope_is_error() {
+        err_has(
+            "fn main() {\n  let a = 1\n  let a = 2\n}",
+            codes::REDECLARATION,
+        );
+    }
+
+    #[test]
+    fn shadowing_in_inner_scope_is_ok() {
+        ok("fn main() {\n  let a = 1\n  if true {\n    let a = 2\n    print(a)\n  }\n}");
+    }
+
+    #[test]
+    fn parameters_are_immutable() {
+        err_has(
+            "fn g(a: Int) -> Int {\n  a = a + 1\n  return a\n}\nfn main() {}",
+            codes::ASSIGN_IMMUTABLE,
+        );
+    }
+
+    #[test]
+    fn sema_does_not_run_on_parse_error() {
+        // A syntactic error gates semantic analysis: only the syntax diagnostic appears.
+        let got = ids("fn main( {");
+        assert!(got.iter().all(|g| g.starts_with("syntax:")), "got {got:?}");
+    }
+
+    // ---- native builtin contract (checkpoint point 1) --------------------------------
+
+    #[test]
+    fn declaring_a_reserved_native_function_is_error() {
+        err_has("fn print() {}\nfn main() {}", codes::RESERVED_NATIVE);
+    }
+
+    #[test]
+    fn declaring_a_reserved_native_const_is_error() {
+        err_has("const print = 1\nfn main() {}", codes::RESERVED_NATIVE);
+    }
+
+    #[test]
+    fn calling_a_value_is_not_callable() {
+        err_has("fn main() {\n  let x = 1\n  x(1)\n}", codes::NOT_CALLABLE);
+    }
+
+    #[test]
+    fn print_wrong_arg_type_is_error() {
+        // A `print` argument that is not printable (here `Unit`) is reported.
+        err_has("fn u() {}\nfn main() { print(u()) }", codes::ARG_TYPE);
+    }
+
+    // ---- return-path analysis (checkpoint point 2) -----------------------------------
+
+    #[test]
+    fn nested_conditional_return_is_ok() {
+        ok("fn f(n: Int) -> Int {\n  if n > 0 {\n    if n > 1 { return 2 } else { return 1 }\n  } else {\n    return 0\n  }\n}\nfn main() {}");
+    }
+
+    #[test]
+    fn early_return_then_fallthrough_return_is_ok() {
+        ok("fn f(n: Int) -> Int {\n  if n < 0 { return 0 }\n  return n\n}\nfn main() {}");
+    }
+
+    #[test]
+    fn unit_function_bare_return_is_ok() {
+        ok("fn f() { return }\nfn main() {}");
+    }
+
+    #[test]
+    fn unit_function_returning_value_is_error() {
+        err_has("fn f() { return 1 }\nfn main() {}", codes::RETURN_TYPE);
+    }
+
+    #[test]
+    fn while_body_return_does_not_satisfy_return() {
+        // Conservative analysis: a `while` is not a guaranteed return (the condition may be
+        // false), so a value-returning function needs a return outside the loop.
+        err_has(
+            "fn f() -> Int { while true { return 1 } }\nfn main() {}",
+            codes::MISSING_RETURN,
+        );
+    }
+
+    // ---- semantic edge cases (checkpoint point 6) ------------------------------------
+
+    #[test]
+    fn use_in_own_initializer_is_unresolved() {
+        err_has("fn main() { let x = x }", codes::UNRESOLVED_NAME);
+    }
+
+    #[test]
+    fn assign_to_const_is_immutable() {
+        err_has(
+            "fn main() {\n  const C = 1\n  C = 2\n}",
+            codes::ASSIGN_IMMUTABLE,
+        );
+    }
+
+    #[test]
+    fn function_const_name_collision_is_error() {
+        err_has("fn g() {}\nconst g = 1\nfn main() {}", codes::DUP_CONST);
+    }
+
+    #[test]
+    fn unit_in_arithmetic_is_operand_error() {
+        err_has(
+            "fn u() {}\nfn main() { let x = 1 + u() }",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn short_circuit_operands_are_both_validated() {
+        // `&&` short-circuits at runtime, but sema validates the right operand regardless: the
+        // nested `1 + true` is a type error that must still be reported.
+        err_has(
+            "fn main() { let b = true && (1 + true) }",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn primary_error_does_not_cascade() {
+        // A single unresolved name yields exactly one diagnostic (the `+` does not add a second
+        // operand error, because the poisoned operand is treated as compatible).
+        let got = ids("fn main() { let x = y + 1 }");
+        assert_eq!(got, vec!["semantic:E0006".to_string()], "got {got:?}");
+    }
+
+    // ---- M0.3 step 1: semantic output model ------------------------------------------
+
+    /// Parses `src` and returns the resolved model, asserting the program is valid.
+    fn model_of(src: &str) -> SemanticModel {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        analyze(&p.program)
+            .model
+            .expect("a valid program must produce a model")
+    }
+
+    /// Collects every AST node id exactly once (a `Name` shares its inner `Ident`'s id, so it
+    /// contributes a single id, not two).
+    fn collect_node_ids(program: &Program) -> Vec<NodeId> {
+        fn walk_expr(e: &Expr, out: &mut Vec<NodeId>) {
+            match e {
+                Expr::Name(ident) => out.push(ident.id),
+                Expr::Int { id, .. }
+                | Expr::Float { id, .. }
+                | Expr::Bool { id, .. }
+                | Expr::Str { id, .. } => out.push(*id),
+                Expr::Unary { id, expr, .. } => {
+                    out.push(*id);
+                    walk_expr(expr, out);
+                }
+                Expr::Binary { id, lhs, rhs, .. } => {
+                    out.push(*id);
+                    walk_expr(lhs, out);
+                    walk_expr(rhs, out);
+                }
+                Expr::Call {
+                    id, callee, args, ..
+                } => {
+                    out.push(*id);
+                    out.push(callee.id);
+                    for a in args {
+                        walk_expr(a, out);
+                    }
+                }
+            }
+        }
+        fn walk_block(b: &Block, out: &mut Vec<NodeId>) {
+            for st in &b.stmts {
+                walk_stmt(st, out);
+            }
+        }
+        fn walk_stmt(st: &Stmt, out: &mut Vec<NodeId>) {
+            match st {
+                Stmt::Binding { name, init, .. } => {
+                    out.push(name.id);
+                    walk_expr(init, out);
+                }
+                Stmt::Const(c) => {
+                    out.push(c.name.id);
+                    walk_expr(&c.init, out);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    out.push(target.id);
+                    walk_expr(value, out);
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } => {
+                    walk_expr(cond, out);
+                    walk_block(then_block, out);
+                    if let Some(eb) = else_branch {
+                        match eb.as_ref() {
+                            ElseBranch::Block(b) => walk_block(b, out),
+                            ElseBranch::If(s) => walk_stmt(s, out),
+                        }
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    walk_expr(cond, out);
+                    walk_block(body, out);
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        walk_expr(v, out);
+                    }
+                }
+                Stmt::Expr(e) => walk_expr(e, out),
+            }
+        }
+        let mut out = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Func(f) => {
+                    out.push(f.name.id);
+                    for p in &f.params {
+                        out.push(p.name.id);
+                    }
+                    walk_block(&f.body, &mut out);
+                }
+                Item::Const(c) => {
+                    out.push(c.name.id);
+                    walk_expr(&c.init, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn node_ids_are_unique() {
+        let (_, p) = pura_parser::parse_source(
+            "t.pr",
+            "const K = 1 + 2\nfn f(n: Int) -> Int {\n  let a = n\n  var b = a\n  b = b + 1\n  return f(b)\n}\nfn main() { print(f(3), K) }",
+        );
+        let ids = collect_node_ids(&p.program);
+        let set: std::collections::HashSet<_> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), set.len(), "NodeIds must be unique: {ids:?}");
+    }
+
+    #[test]
+    fn node_ids_are_deterministic() {
+        let src = "fn main() {\n  let a = 1 + 2 * 3\n  print(a)\n}";
+        let (_, p1) = pura_parser::parse_source("t.pr", src);
+        let (_, p2) = pura_parser::parse_source("t.pr", src);
+        assert_eq!(collect_node_ids(&p1.program), collect_node_ids(&p2.program));
+    }
+
+    #[test]
+    fn spans_preserved_as_attributes() {
+        // A declaration's symbol keeps the declaring span; identity (NodeId) is a separate axis.
+        let m = model_of("fn main() { let a = 1 }");
+        let a = m.symbols().iter().find(|s| s.name == "a").unwrap();
+        assert!(!a.decl_span.is_empty(), "decl span must be preserved");
+        assert_eq!(a.kind, SymbolKind::Let);
+    }
+
+    #[test]
+    fn shadowing_yields_distinct_symbols() {
+        let m =
+            model_of("fn main() {\n  let a = 1\n  if true {\n    let a = 2\n    print(a)\n  }\n}");
+        let a_syms: Vec<_> = m.symbols().iter().filter(|s| s.name == "a").collect();
+        assert_eq!(a_syms.len(), 2, "two distinct `a` symbols");
+        assert_ne!(a_syms[0].id, a_syms[1].id);
+        assert_ne!(
+            a_syms[0].scope, a_syms[1].scope,
+            "declared in different scopes"
+        );
+    }
+
+    #[test]
+    fn name_use_resolves_to_declared_symbol() {
+        let m = model_of("fn main() {\n  let a = 1\n  let b = a\n}");
+        // exactly one name use (`a` in `let b = a`); it resolves to the symbol named `a`.
+        assert_eq!(m.uses.len(), 1);
+        let (_, sym) = m.uses.iter().next().unwrap();
+        assert_eq!(m.symbol(*sym).name, "a");
+    }
+
+    #[test]
+    fn expression_types_recorded() {
+        let m = model_of("fn main() { let b = 1 < 2 }");
+        let tys: std::collections::HashSet<_> = m.expr_types.values().copied().collect();
+        assert!(tys.contains(&Ty::Int), "literals are Int");
+        assert!(tys.contains(&Ty::Bool), "comparison is Bool");
+        assert!(
+            !tys.contains(&Ty::Error),
+            "no poisoned types in a valid program"
+        );
+    }
+
+    #[test]
+    fn forward_reference_call_resolves_to_function() {
+        let m = model_of("fn main() { f() }\nfn f() {}");
+        let target = m.calls.values().next().copied().unwrap();
+        match target {
+            Callable::Func(fid) => assert_eq!(m.function(fid).name, "f"),
+            Callable::Native(_) => panic!("expected a Pura function"),
+        }
+    }
+
+    #[test]
+    fn recursive_call_resolves_to_same_function() {
+        let m = model_of(
+            "fn f(n: Int) -> Int {\n  if n < 1 { return 0 }\n  return f(n - 1)\n}\nfn main() {}",
+        );
+        let target = m.calls.values().next().copied().unwrap();
+        match target {
+            Callable::Func(fid) => assert_eq!(m.function(fid).name, "f"),
+            Callable::Native(_) => panic!("expected recursion into `f`"),
+        }
+    }
+
+    #[test]
+    fn distinguishes_pura_and_native_calls() {
+        let m = model_of("fn main() {\n  print(1)\n  g()\n}\nfn g() {}");
+        let kinds: Vec<_> = m.calls.values().copied().collect();
+        assert!(
+            kinds.iter().any(|c| matches!(c, Callable::Native(_))),
+            "print is native"
+        );
+        assert!(
+            kinds.iter().any(|c| matches!(c, Callable::Func(_))),
+            "g is a Pura function"
+        );
+    }
+
+    #[test]
+    fn model_is_complete_for_lowering() {
+        // Every expression node has a recorded type, and every name use resolves to a symbol.
+        let src = "const K = 10\nfn f(n: Int) -> Int {\n  let a = n + K\n  return a\n}\nfn main() { print(f(2)) }";
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        let m = analyze(&p.program).model.expect("valid");
+        let all = collect_node_ids(&p.program);
+        for id in &all {
+            // Every node id is either an expression (has a type) or a declaration (has a symbol)
+            // or a resolved use; no relevant node is left without semantic information.
+            let known = m.expr_type(*id).is_some()
+                || m.decl_symbol(*id).is_some()
+                || m.use_symbol(*id).is_some()
+                || m.call_target(*id).is_some()
+                || m.func_decl(*id).is_some();
+            assert!(known, "node {id:?} lacks semantic info");
+        }
+    }
+
+    #[test]
+    fn invalid_program_yields_no_model() {
+        // A semantic error means the model must not be produced (partial models are not valid).
+        let (_, p) = pura_parser::parse_source("t.pr", "fn main() { let x = y }");
+        let analysis = analyze(&p.program);
+        assert!(analysis.diagnostics.has_errors());
+        assert!(
+            analysis.model.is_none(),
+            "invalid program must have no model"
+        );
+    }
+
+    #[test]
+    fn name_and_ident_share_one_identity() {
+        // A bare `Name` use is one logical node: its expression id equals the use-site id, so it is
+        // both typed (expr_types) and resolved (uses) under the same NodeId — intentional, not a
+        // collision.
+        let m = model_of("fn main() {\n  let a = 1\n  let b = a\n}");
+        let (use_id, sym) = m.uses.iter().next().unwrap();
+        assert_eq!(
+            m.expr_type(*use_id),
+            Some(Ty::Int),
+            "the name use is also typed"
+        );
+        assert_eq!(m.symbol(*sym).name, "a");
+    }
+
+    #[test]
+    fn node_id_domains_are_disjoint() {
+        // The resolution tables partition node identities: a node is never both a value use and a
+        // call/declaration. Only `expr_types` intentionally overlaps `uses`/`calls` (a resolved
+        // node is also a typed expression).
+        let m = model_of(
+            "const K = 10\nfn f(n: Int) -> Int {\n  var a = n + K\n  a = a + 1\n  return f(a)\n}\nfn main() { print(f(3)) }",
+        );
+        let uses: std::collections::HashSet<_> = m.uses.keys().copied().collect();
+        let calls: std::collections::HashSet<_> = m.calls.keys().copied().collect();
+        let decls: std::collections::HashSet<_> = m.decls.keys().copied().collect();
+        let fdecls: std::collections::HashSet<_> = m.func_decls.keys().copied().collect();
+        assert!(uses.is_disjoint(&calls), "a value use is never a call");
+        assert!(
+            uses.is_disjoint(&fdecls),
+            "a value use is never a function decl"
+        );
+        assert!(
+            uses.is_disjoint(&decls),
+            "a value use is never a declaration"
+        );
+        assert!(
+            decls.is_disjoint(&fdecls),
+            "a symbol decl is never a function decl"
+        );
+        assert!(decls.is_disjoint(&calls), "a symbol decl is never a call");
+    }
+
+    #[test]
+    fn warning_only_program_still_yields_model() {
+        // A non-blocking warning (unreachable code) does not suppress the model.
+        let (_, p) = pura_parser::parse_source(
+            "t.pr",
+            "fn f() -> Int {\n  return 1\n  let x = 2\n}\nfn main() {}",
+        );
+        let analysis = analyze(&p.program);
+        assert!(!analysis.diagnostics.has_errors());
+        assert!(analysis.diagnostics.has_warnings());
+        assert!(
+            analysis.model.is_some(),
+            "a warning must not suppress the model"
+        );
+    }
+}

@@ -1,0 +1,1134 @@
+//! Parser for the Milestone 0 subset of Pura-Lang.
+//!
+//! Strategy (ADR-0013-review / MILESTONE_0 §6): **recursive descent** for items/statements +
+//! a **Pratt parser** for expressions (deterministic precedence/associativity, T-K).
+//! Statement termination: **`;` OR newline OR `}`/EOF** (deterministic, no ASI magic — §6).
+//! Preserves the lexer's **spans** through to the AST (T-N). Independent of VM/SDK/stdlib
+//! (T-S). Error recovery by synchronization.
+//!
+//! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
+
+use pura_ast::{
+    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Param, Program, Stmt,
+    TypeRef, UnOp,
+};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_lexer::{lex, Token, TokenKind};
+use pura_span::{SourceFile, Span};
+
+/// Result of parsing.
+pub struct Parsed {
+    pub program: Program,
+    pub diagnostics: Diagnostics,
+}
+
+/// Lexes and parses `src`, merging lexical and syntactic diagnostics.
+#[must_use]
+pub fn parse_source(name: impl Into<String>, src: impl Into<String>) -> (SourceFile, Parsed) {
+    let sf = SourceFile::new(name, src);
+    let lexed = lex(&sf.src);
+    let mut diags = lexed.diagnostics;
+    let program = Parser::new(&sf, lexed.tokens, &mut diags).parse_program();
+    (
+        sf,
+        Parsed {
+            program,
+            diagnostics: diags,
+        },
+    )
+}
+
+/// Maximum syntactic nesting depth (T-O / MILESTONE_0 §11): guards the recursive parser
+/// against stack overflow on malformed input (e.g. `((((((...`).
+const MAX_SYNTAX_DEPTH: u32 = 256;
+
+struct Parser<'a> {
+    sf: &'a SourceFile,
+    toks: Vec<Token>,
+    pos: usize,
+    diags: &'a mut Diagnostics,
+    /// Current nesting depth (recursive expressions/blocks).
+    depth: u32,
+    /// True if the limit was already reported (avoids a repeated diagnostic).
+    depth_reported: bool,
+    /// Monotonic counter for deterministic `NodeId` assignment (M0.3).
+    next_node_id: u32,
+    /// Set once if the `NodeId` space is exhausted (reported via `S0008`).
+    node_overflow: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(sf: &'a SourceFile, toks: Vec<Token>, diags: &'a mut Diagnostics) -> Self {
+        Parser {
+            sf,
+            toks,
+            pos: 0,
+            diags,
+            depth: 0,
+            depth_reported: false,
+            next_node_id: 0,
+            node_overflow: false,
+        }
+    }
+
+    /// Allocates a fresh, unique `NodeId`. Assignment is deterministic (driven only by the
+    /// deterministic parse order) and collision-free (the counter never repeats).
+    ///
+    /// **Overflow protection (explicit, controlled — not a panic).** In practice the node count
+    /// is bounded by the token count, itself bounded by the `u32` byte-offset span invariant
+    /// (source < 4 GiB), so this counter is not expected to overflow. That bound is a
+    /// *justification*, **not a proof**, so it does not replace the guard: should the `u32` space
+    /// ever be exhausted, we report a `S0008` diagnostic once (MILESTONE_0 §11 limits) — a
+    /// controlled failure that puts the parse in error, so no (possibly id-colliding) semantic
+    /// model is built on it — rather than panicking or silently wrapping the counter.
+    fn fresh(&mut self) -> NodeId {
+        match self.next_node_id.checked_add(1) {
+            Some(next) => {
+                let id = self.next_node_id;
+                self.next_node_id = next;
+                NodeId(id)
+            }
+            None => {
+                if !self.node_overflow {
+                    self.node_overflow = true;
+                    let span = self.peek_span();
+                    self.error(
+                        "S0008",
+                        "program too large: AST node-id space (u32) exhausted",
+                        span,
+                    );
+                }
+                // Sentinel: the parse is already in error, so this id is never consumed by a
+                // (gated-off) semantic model.
+                NodeId(u32::MAX)
+            }
+        }
+    }
+
+    /// Enters a recursive level; returns `false` if the limit is exceeded (T-O). On the failure path
+    /// the depth increment is **restored** before returning, so a failed `enter()` is net-zero and the
+    /// caller — which returns without a matching `leave()` — does not leak depth (correct `enter()`/
+    /// `leave()` symmetry; deep-nesting guard).
+    fn enter(&mut self) -> bool {
+        self.depth += 1;
+        if self.depth > MAX_SYNTAX_DEPTH {
+            if !self.depth_reported {
+                self.depth_reported = true;
+                self.error("S0007", "maximum syntax depth exceeded", self.peek_span());
+            }
+            self.depth -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    // ---- token utilities --------------------------------------------------------------
+
+    fn peek(&self) -> &TokenKind {
+        &self.toks[self.pos.min(self.toks.len() - 1)].kind
+    }
+
+    fn peek_span(&self) -> Span {
+        self.toks[self.pos.min(self.toks.len() - 1)].span
+    }
+
+    fn at_eof(&self) -> bool {
+        matches!(self.peek(), TokenKind::Eof)
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.toks[self.pos.min(self.toks.len() - 1)].clone();
+        if self.pos < self.toks.len() - 1 {
+            self.pos += 1;
+        }
+        t
+    }
+
+    /// End (byte hi) of the last consumed token.
+    fn prev_hi(&self) -> u32 {
+        if self.pos == 0 {
+            0
+        } else {
+            self.toks[self.pos - 1].span.hi
+        }
+    }
+
+    fn eat(&mut self, k: &TokenKind) -> bool {
+        if self.peek() == k {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.diags
+            .push(Diagnostic::error(Category::Syntax, code, msg, span));
+    }
+
+    /// Synchronizes after an error: advances to a safe statement/item boundary.
+    /// Forces at least one token of progress after a recovery iteration that consumed nothing, so a
+    /// recovery loop cannot spin forever (deep-nesting guard). It is called by each recovery loop with the
+    /// position captured **before** the whole iteration (the parse attempt *and* `synchronize()`): if
+    /// neither advanced, the cursor is sitting on a token that the enclosing context cannot otherwise
+    /// make progress on (e.g. a stray `}` at the top level, or an invalid leading token), so consume
+    /// one. Crucially, when the failed parse already advanced (it consumed part of a malformed
+    /// construct) this does **not** fire, so valid following constructs are not swallowed.
+    fn force_progress_if_stuck(&mut self, before: usize) {
+        if self.pos == before && !self.at_eof() {
+            self.bump();
+        }
+    }
+
+    fn synchronize(&mut self) {
+        while !self.at_eof() {
+            match self.peek() {
+                TokenKind::Semi => {
+                    self.bump();
+                    return;
+                }
+                TokenKind::RBrace
+                | TokenKind::KwFn
+                | TokenKind::KwLet
+                | TokenKind::KwVar
+                | TokenKind::KwConst
+                | TokenKind::KwIf
+                | TokenKind::KwWhile
+                | TokenKind::KwReturn => return,
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn expect_ident(&mut self, code: &'static str) -> Option<Ident> {
+        if let TokenKind::Ident(name) = self.peek().clone() {
+            let span = self.peek_span();
+            self.bump();
+            let id = self.fresh();
+            Some(Ident { id, name, span })
+        } else {
+            self.error(code, "identifier expected", self.peek_span());
+            None
+        }
+    }
+
+    fn expect(&mut self, k: &TokenKind, code: &'static str, what: &str) -> bool {
+        if self.eat(k) {
+            true
+        } else {
+            self.error(code, format!("'{what}' expected"), self.peek_span());
+            false
+        }
+    }
+
+    // ---- programa / itens -------------------------------------------------------------
+
+    fn parse_program(&mut self) -> Program {
+        let mut items = Vec::new();
+        while !self.at_eof() {
+            let before = self.pos;
+            match self.peek() {
+                TokenKind::KwFn => {
+                    if let Some(f) = self.parse_func() {
+                        items.push(Item::Func(f));
+                    } else {
+                        self.synchronize();
+                    }
+                }
+                TokenKind::KwConst => {
+                    if let Some(c) = self.parse_const() {
+                        items.push(Item::Const(c));
+                    } else {
+                        self.synchronize();
+                    }
+                }
+                _ => {
+                    self.error(
+                        "S0001",
+                        "expected 'fn' or 'const' at the top level (executable statements are not allowed at the top level in M0)",
+                        self.peek_span(),
+                    );
+                    self.synchronize();
+                }
+            }
+            self.force_progress_if_stuck(before);
+        }
+        Program { items }
+    }
+
+    fn parse_type(&mut self) -> Option<TypeRef> {
+        if let TokenKind::Ident(name) = self.peek().clone() {
+            let span = self.peek_span();
+            self.bump();
+            Some(TypeRef { name, span })
+        } else {
+            self.error("S0006", "type expected", self.peek_span());
+            None
+        }
+    }
+
+    fn parse_func(&mut self) -> Option<FuncDecl> {
+        let start = self.peek_span();
+        self.bump(); // fn
+        let name = self.expect_ident("S0002")?;
+        if !self.expect(&TokenKind::LParen, "S0003", "(") {
+            return None;
+        }
+        let mut params = Vec::new();
+        if !matches!(self.peek(), TokenKind::RParen) {
+            loop {
+                let p_name = self.expect_ident("S0002")?;
+                if !self.expect(&TokenKind::Colon, "S0003", ":") {
+                    return None;
+                }
+                let ty = self.parse_type()?;
+                let p_span = p_name.span.to(ty.span);
+                params.push(Param {
+                    name: p_name,
+                    ty,
+                    span: p_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RParen) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        if !self.expect(&TokenKind::RParen, "S0003", ")") {
+            return None;
+        }
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let span = start.to(body.span);
+        Some(FuncDecl {
+            name,
+            params,
+            ret,
+            body,
+            span,
+        })
+    }
+
+    fn parse_const(&mut self) -> Option<ConstDecl> {
+        let start = self.peek_span();
+        self.bump(); // const
+        let name = self.expect_ident("S0002")?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        if !self.expect(&TokenKind::Eq, "S0003", "=") {
+            return None;
+        }
+        let init = self.parse_expr()?;
+        let span = start.to(init.span());
+        self.terminate_stmt();
+        Some(ConstDecl {
+            name,
+            ty,
+            init,
+            span,
+        })
+    }
+
+    // ---- blocks / statements ----------------------------------------------------------
+
+    fn parse_block(&mut self) -> Option<Block> {
+        if !self.enter() {
+            return None;
+        }
+        let r = self.parse_block_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_block_inner(&mut self) -> Option<Block> {
+        let start = self.peek_span();
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut stmts = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace) && !self.at_eof() {
+            let before = self.pos;
+            match self.parse_stmt() {
+                Some(st) => stmts.push(st),
+                None => self.synchronize(),
+            }
+            self.force_progress_if_stuck(before);
+        }
+        let end = self.peek_span();
+        self.expect(&TokenKind::RBrace, "S0003", "}");
+        Some(Block {
+            stmts,
+            span: start.to(end),
+        })
+    }
+
+    /// Requires a terminator: `;` consumed, OR the next token on a new line / `}` / EOF.
+    fn terminate_stmt(&mut self) {
+        if self.eat(&TokenKind::Semi) {
+            return;
+        }
+        if matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            return;
+        }
+        let prev = self.prev_hi();
+        let next = self.peek_span().lo;
+        if self.sf.different_lines(prev, next) {
+            return;
+        }
+        self.error(
+            "S0005",
+            "expected ';' or newline between statements",
+            self.peek_span(),
+        );
+    }
+
+    fn parse_stmt(&mut self) -> Option<Stmt> {
+        match self.peek() {
+            TokenKind::KwLet | TokenKind::KwVar => self.parse_binding(),
+            TokenKind::KwConst => {
+                let c = self.parse_const()?;
+                Some(Stmt::Const(c))
+            }
+            TokenKind::KwIf => self.parse_if(),
+            TokenKind::KwWhile => self.parse_while(),
+            TokenKind::KwReturn => self.parse_return(),
+            _ => self.parse_assign_or_expr(),
+        }
+    }
+
+    fn parse_binding(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        let mutable = matches!(self.peek(), TokenKind::KwVar);
+        self.bump(); // let/var
+        let name = self.expect_ident("S0002")?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        if !self.expect(&TokenKind::Eq, "S0003", "=") {
+            return None;
+        }
+        let init = self.parse_expr()?;
+        let span = start.to(init.span());
+        self.terminate_stmt();
+        Some(Stmt::Binding {
+            mutable,
+            name,
+            ty,
+            init,
+            span,
+        })
+    }
+
+    fn parse_if(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.bump(); // if
+        let cond = self.parse_expr()?;
+        let then_block = self.parse_block()?;
+        let mut span = start.to(then_block.span);
+        let else_branch = if self.eat(&TokenKind::KwElse) {
+            if matches!(self.peek(), TokenKind::KwIf) {
+                let inner = self.parse_if()?;
+                span = span.to(stmt_span(&inner));
+                Some(Box::new(ElseBranch::If(inner)))
+            } else {
+                let b = self.parse_block()?;
+                span = span.to(b.span);
+                Some(Box::new(ElseBranch::Block(b)))
+            }
+        } else {
+            None
+        };
+        Some(Stmt::If {
+            cond,
+            then_block,
+            else_branch,
+            span,
+        })
+    }
+
+    fn parse_while(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.bump(); // while
+        let cond = self.parse_expr()?;
+        let body = self.parse_block()?;
+        let span = start.to(body.span);
+        Some(Stmt::While { cond, body, span })
+    }
+
+    fn parse_return(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.bump(); // return
+                     // `return` without a value: next is `;`, `}`, EOF, or a new line.
+        let has_value = !matches!(
+            self.peek(),
+            TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+        ) && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo);
+        let value = if has_value {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let span = value.as_ref().map_or(start, |v| start.to(v.span()));
+        self.terminate_stmt();
+        Some(Stmt::Return { value, span })
+    }
+
+    fn parse_assign_or_expr(&mut self) -> Option<Stmt> {
+        // assignment: IDENT '=' expr  (identifier target only; '==' does not count)
+        if let TokenKind::Ident(name) = self.peek().clone() {
+            if matches!(
+                self.toks.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Eq)
+            ) {
+                let target_span = self.peek_span();
+                self.bump(); // ident
+                self.bump(); // '='
+                let target_id = self.fresh();
+                let value = self.parse_expr()?;
+                let span = target_span.to(value.span());
+                self.terminate_stmt();
+                return Some(Stmt::Assign {
+                    target: Ident {
+                        id: target_id,
+                        name,
+                        span: target_span,
+                    },
+                    value,
+                    span,
+                });
+            }
+        }
+        let e = self.parse_expr()?;
+        self.terminate_stmt();
+        Some(Stmt::Expr(e))
+    }
+
+    // ---- expressions (Pratt) ----------------------------------------------------------
+
+    fn parse_expr(&mut self) -> Option<Expr> {
+        self.parse_expr_bp(0)
+    }
+
+    fn parse_expr_bp(&mut self, min_bp: u8) -> Option<Expr> {
+        if !self.enter() {
+            return None;
+        }
+        let r = self.parse_expr_bp_inner(min_bp);
+        self.leave();
+        r
+    }
+
+    fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Option<Expr> {
+        let mut lhs = self.parse_prefix()?;
+        while let Some((op, lbp)) = bin_op(self.peek()) {
+            if lbp < min_bp {
+                break;
+            }
+            self.bump(); // operator
+            let rhs = self.parse_expr_bp(lbp + 1)?; // left-assoc
+            let span = lhs.span().to(rhs.span());
+            let id = self.fresh();
+            lhs = Expr::Binary {
+                id,
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Some(lhs)
+    }
+
+    fn parse_prefix(&mut self) -> Option<Expr> {
+        if !self.enter() {
+            return None;
+        }
+        let r = self.parse_prefix_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_prefix_inner(&mut self) -> Option<Expr> {
+        match self.peek() {
+            TokenKind::Minus => {
+                let start = self.peek_span();
+                self.bump();
+                // i64::MIN: `- IntMinMag` → i64::MIN literal (folds the sign into the literal, T-B/T-C).
+                if matches!(self.peek(), TokenKind::IntMinMag) {
+                    let lit = self.peek_span();
+                    self.bump();
+                    let id = self.fresh();
+                    return Some(Expr::Int {
+                        id,
+                        value: i64::MIN,
+                        span: start.to(lit),
+                    });
+                }
+                let e = self.parse_prefix()?;
+                let span = start.to(e.span());
+                let id = self.fresh();
+                Some(Expr::Unary {
+                    id,
+                    op: UnOp::Neg,
+                    expr: Box::new(e),
+                    span,
+                })
+            }
+            TokenKind::Bang => {
+                let start = self.peek_span();
+                self.bump();
+                let e = self.parse_prefix()?;
+                let span = start.to(e.span());
+                let id = self.fresh();
+                Some(Expr::Unary {
+                    id,
+                    op: UnOp::Not,
+                    expr: Box::new(e),
+                    span,
+                })
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Option<Expr> {
+        let span = self.peek_span();
+        match self.peek().clone() {
+            TokenKind::Int(v) => {
+                self.bump();
+                let id = self.fresh();
+                Some(Expr::Int { id, value: v, span })
+            }
+            // `9223372036854775808` on its own (positive) is out of Int range;
+            // it is valid only as `-9223372036854775808` (i64::MIN). Range diagnostic
+            // (lexical/numeric category, T-C), poison to continue.
+            TokenKind::IntMinMag => {
+                self.diags.push(pura_diagnostics::Diagnostic::error(
+                    Category::Lexical,
+                    "L0004",
+                    "9223372036854775808 is representable only as -9223372036854775808 (i64::MIN)",
+                    span,
+                ));
+                self.bump();
+                let id = self.fresh();
+                Some(Expr::Int { id, value: 0, span })
+            }
+            TokenKind::Float(v) => {
+                self.bump();
+                let id = self.fresh();
+                Some(Expr::Float { id, value: v, span })
+            }
+            TokenKind::KwTrue => {
+                self.bump();
+                let id = self.fresh();
+                Some(Expr::Bool {
+                    id,
+                    value: true,
+                    span,
+                })
+            }
+            TokenKind::KwFalse => {
+                self.bump();
+                let id = self.fresh();
+                Some(Expr::Bool {
+                    id,
+                    value: false,
+                    span,
+                })
+            }
+            TokenKind::Str(s) => {
+                self.bump();
+                let id = self.fresh();
+                Some(Expr::Str { id, value: s, span })
+            }
+            TokenKind::Ident(name) => {
+                self.bump();
+                let id = self.fresh();
+                let ident = Ident { id, name, span };
+                if matches!(self.peek(), TokenKind::LParen) {
+                    self.parse_call(ident)
+                } else {
+                    Some(Expr::Name(ident))
+                }
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let e = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "S0003", ")");
+                Some(e)
+            }
+            _ => {
+                self.error("S0004", "expression expected", span);
+                None
+            }
+        }
+    }
+
+    fn parse_call(&mut self, callee: Ident) -> Option<Expr> {
+        self.bump(); // (
+        let mut args = Vec::new();
+        if !matches!(self.peek(), TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let end = self.peek_span();
+        self.expect(&TokenKind::RParen, "S0003", ")");
+        let id = self.fresh();
+        Some(Expr::Call {
+            id,
+            callee: callee.clone(),
+            args,
+            span: callee.span.to(end),
+        })
+    }
+}
+
+fn stmt_span(s: &Stmt) -> Span {
+    match s {
+        Stmt::Binding { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Return { span, .. } => *span,
+        Stmt::Const(c) => c.span,
+        Stmt::Expr(e) => e.span(),
+    }
+}
+
+/// Binary operator and its *left binding power* (higher = binds tighter). All left-assoc.
+fn bin_op(k: &TokenKind) -> Option<(BinOp, u8)> {
+    let r = match k {
+        TokenKind::PipePipe => (BinOp::Or, 1),
+        TokenKind::AmpAmp => (BinOp::And, 2),
+        TokenKind::EqEq => (BinOp::Eq, 3),
+        TokenKind::BangEq => (BinOp::Ne, 3),
+        TokenKind::Lt => (BinOp::Lt, 4),
+        TokenKind::Le => (BinOp::Le, 4),
+        TokenKind::Gt => (BinOp::Gt, 4),
+        TokenKind::Ge => (BinOp::Ge, 4),
+        TokenKind::Plus => (BinOp::Add, 5),
+        TokenKind::Minus => (BinOp::Sub, 5),
+        TokenKind::Star => (BinOp::Mul, 6),
+        TokenKind::Slash => (BinOp::Div, 6),
+        TokenKind::Percent => (BinOp::Rem, 6),
+        _ => return None,
+    };
+    Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pura_ast::to_sexpr;
+
+    fn sexpr(src: &str) -> String {
+        let (_, p) = parse_source("t.pr", src);
+        assert!(
+            !p.diagnostics.has_errors(),
+            "unexpected diagnostics: {:?}",
+            p.diagnostics.semantic_ids()
+        );
+        to_sexpr(&p.program)
+    }
+
+    fn errors(src: &str) -> Vec<String> {
+        let (_, p) = parse_source("t.pr", src);
+        p.diagnostics.semantic_ids()
+    }
+
+    #[test]
+    fn simple_main() {
+        let s = sexpr("fn main() { let x = 2 + 2 }");
+        assert_eq!(
+            s,
+            "(program (fn main (params) (block (let x (binary + (int 2) (int 2))))))"
+        );
+    }
+
+    #[test]
+    fn precedence() {
+        let s = sexpr("fn main() { let x = 1 + 2 * 3 }");
+        assert_eq!(s, "(program (fn main (params) (block (let x (binary + (int 1) (binary * (int 2) (int 3)))))))");
+    }
+
+    #[test]
+    fn comparison_and_logic_precedence() {
+        let s = sexpr("fn main() { let b = 1 < 2 && 3 == 3 }");
+        assert_eq!(
+            s,
+            "(program (fn main (params) (block (let b (binary && (binary < (int 1) (int 2)) (binary == (int 3) (int 3)))))))"
+        );
+    }
+
+    #[test]
+    fn unary_and_calls() {
+        let s = sexpr("fn main() { print(-1, !true) }");
+        assert_eq!(
+            s,
+            "(program (fn main (params) (block (expr (call print (unary - (int 1)) (unary ! (bool true)))))))"
+        );
+    }
+
+    #[test]
+    fn if_else_while_return() {
+        let s = sexpr("fn f(n: Int) -> Int { if n < 0 { return 0 } else { return n }\nwhile n > 0 { n = n - 1 }\nreturn n }");
+        assert!(s.contains("(if (binary < (name n) (int 0))"));
+        assert!(s.contains("(while (binary > (name n) (int 0))"));
+        assert!(s.contains("(ret Int)"));
+    }
+
+    #[test]
+    fn statements_separated_by_newline() {
+        // no ';', separated by a newline
+        let s = sexpr("fn main() {\n  let a = 1\n  let b = 2\n}");
+        assert_eq!(
+            s,
+            "(program (fn main (params) (block (let a (int 1)) (let b (int 2)))))"
+        );
+    }
+
+    #[test]
+    fn two_stmts_same_line_without_semicolon_is_error() {
+        let e = errors("fn main() { let a = 1 let b = 2 }");
+        assert!(e.contains(&"syntax:S0005".to_string()), "got {e:?}");
+    }
+
+    #[test]
+    fn toplevel_executable_rejected() {
+        let e = errors("print(1)");
+        assert_eq!(e, vec!["syntax:S0001".to_string()]);
+    }
+
+    #[test]
+    fn missing_expr_diag() {
+        let e = errors("fn main() { let x = }");
+        assert!(e.contains(&"syntax:S0004".to_string()));
+    }
+
+    #[test]
+    fn assignment_vs_equality() {
+        let s = sexpr("fn main() { var a = 1\n a = a + 1 }");
+        assert!(s.contains("(assign a (binary + (name a) (int 1)))"));
+    }
+
+    // ---- Checkpoint M0.1: i64::MIN boundaries (T-B/T-C) -------------------------------
+
+    #[test]
+    fn i64_min_literal_is_valid() {
+        let s = sexpr("fn main() { let x = -9223372036854775808 }");
+        assert!(s.contains("(int -9223372036854775808)"), "got {s}");
+    }
+
+    #[test]
+    fn negative_normal_is_unary_over_literal() {
+        let s = sexpr("fn main() { let x = -5 }");
+        assert!(s.contains("(unary - (int 5))"), "got {s}");
+    }
+
+    #[test]
+    fn bare_min_magnitude_is_range_error() {
+        let e = errors("fn main() { let x = 9223372036854775808 }");
+        assert!(e.contains(&"lexical:L0004".to_string()), "got {e:?}");
+    }
+
+    #[test]
+    fn double_negative_min() {
+        // `- -MIN` = unary over the i64::MIN literal (negation overflow is checked later).
+        let s = sexpr("fn main() { let x = - -9223372036854775808 }");
+        assert!(
+            s.contains("(unary - (int -9223372036854775808))"),
+            "got {s}"
+        );
+    }
+
+    // ---- Associativity --------------------------------------------------------------
+
+    #[test]
+    fn subtraction_is_left_associative() {
+        let s = sexpr("const K = 10 - 3 - 2");
+        assert_eq!(
+            s,
+            "(program (const K (binary - (binary - (int 10) (int 3)) (int 2))))"
+        );
+    }
+
+    // ---- Statement termination in multiline expressions (point 2) --------------------
+
+    #[test]
+    fn newline_does_not_break_binary_in_progress() {
+        // operator at end of line: the expression continues on the next line (deterministic).
+        let s = sexpr("fn main() { let x = 1 +\n 2 }");
+        assert_eq!(
+            s,
+            "(program (fn main (params) (block (let x (binary + (int 1) (int 2))))))"
+        );
+    }
+
+    #[test]
+    fn multiline_call_arguments() {
+        let s = sexpr("fn main() { print(\n  1,\n  2\n) }");
+        assert!(s.contains("(call print (int 1) (int 2))"), "got {s}");
+    }
+
+    #[test]
+    fn multiline_parenthesized() {
+        let s = sexpr("fn main() { let x = (\n  1 + 2\n) }");
+        assert!(s.contains("(let x (binary + (int 1) (int 2)))"), "got {s}");
+    }
+
+    #[test]
+    fn incomplete_expr_after_operator_is_error() {
+        let e = errors("const K = 1 +");
+        assert!(e.contains(&"syntax:S0004".to_string()), "got {e:?}");
+    }
+
+    // ---- Error recovery + empty/malformed input (point 3) ----------------------------
+
+    #[test]
+    fn empty_input_is_ok() {
+        let (_, p) = parse_source("t.pr", "");
+        assert!(!p.diagnostics.has_errors());
+        assert_eq!(to_sexpr(&p.program), "(program)");
+    }
+
+    #[test]
+    fn whitespace_and_comment_only_is_ok() {
+        let (_, p) = parse_source("t.pr", "  // só comentário\n\n");
+        assert!(!p.diagnostics.has_errors());
+        assert_eq!(to_sexpr(&p.program), "(program)");
+    }
+
+    #[test]
+    fn recovery_continues_after_bad_item() {
+        // invalid top-level item followed by a valid function: diagnostic + parsed function.
+        let (_, p) = parse_source("t.pr", "garbage +\nfn ok() { let a = 1 }");
+        assert!(p.diagnostics.has_errors());
+        let s = to_sexpr(&p.program);
+        assert!(s.contains("(fn ok "), "recovered? got {s}");
+    }
+
+    // ---- Syntactic depth limit (T-O / point 3) ---------------------------------------
+
+    #[test]
+    fn deep_nesting_is_limited_not_crash() {
+        // Many nested parentheses: must emit S0007 and NOT overflow the stack.
+        let src = format!("const K = {}1{}", "(".repeat(2000), ")".repeat(2000));
+        let (_, p) = parse_source("t.pr", src);
+        assert!(
+            p.diagnostics
+                .semantic_ids()
+                .iter()
+                .any(|d| d == "syntax:S0007"),
+            "expected S0007; got {:?}",
+            p.diagnostics.semantic_ids()
+        );
+    }
+
+    #[test]
+    fn deep_nested_blocks_are_bounded_not_runaway() {
+        // deep-nesting regression: deeply nested statement blocks must be rejected with a controlled
+        // S0007 and a **bounded** number of diagnostics — never a non-progressing recovery loop that
+        // accumulates diagnostics without end. Previously this drove `diags` to multi-GiB and aborted.
+        let depth = 4000;
+        let src = format!(
+            "fn main() {{ {} let x = 1 {} }}",
+            "if true { ".repeat(depth),
+            "}".repeat(depth)
+        );
+        let (_, p) = parse_source("t.pr", src);
+        let ids = p.diagnostics.semantic_ids();
+        assert!(
+            ids.iter().any(|d| d == "syntax:S0007"),
+            "expected S0007; got {} ids",
+            ids.len()
+        );
+        // Diagnostics scale at worst O(tokens); the token count here is ~4 * depth, so a few times
+        // `depth` is a generous, clearly-bounded ceiling (the bug produced millions for this input).
+        assert!(
+            ids.len() < depth * 8,
+            "diagnostics must be bounded by input size, got {} for depth {depth}",
+            ids.len()
+        );
+    }
+
+    #[test]
+    fn recovery_on_a_stray_closing_brace_terminates() {
+        // The minimal shape of the non-progressing loop: a stray `}` at the top level. `synchronize()`
+        // stops *on* `}` without consuming it; `recover()` forces progress so `parse_program` cannot
+        // spin. Must terminate with a bounded diagnostic set.
+        let (_, p) = parse_source("t.pr", "}}}}".to_string());
+        assert!(p.diagnostics.has_errors());
+        assert!(
+            p.diagnostics.semantic_ids().len() <= 8,
+            "a handful of stray braces must yield a handful of diagnostics, got {}",
+            p.diagnostics.semantic_ids().len()
+        );
+    }
+
+    // ---- §2 recover() complementary validation (no recovery regressions) -------------------
+    // Each case must terminate (the test itself hanging would be the failure) with a bounded
+    // diagnostic set, and recovery must still resume at the right boundary without consuming valid
+    // tokens indiscriminately. These guard the `recover()` + `enter()`/`leave()` changes.
+
+    /// A valid function following orphan closing braces at the top level is still parsed (recovery
+    /// consumes the stray `}` and resumes at the `fn` boundary — not indiscriminate consumption).
+    #[test]
+    fn recovery_orphan_braces_then_valid_fn() {
+        let (_, p) = parse_source("t.pr", "}} fn ok() { let a = 1 }".to_string());
+        assert!(p.diagnostics.has_errors());
+        let s = to_sexpr(&p.program);
+        assert!(
+            s.contains("(fn ok "),
+            "valid fn after orphan braces must parse: {s}"
+        );
+        assert!(p.diagnostics.semantic_ids().len() <= 8);
+    }
+
+    /// A closing delimiter belonging to a higher context (an extra `}` after a complete function body)
+    /// ends that context; the valid function is parsed and the stray brace is a bounded top-level error.
+    #[test]
+    fn recovery_closing_delimiter_of_higher_context() {
+        let (_, p) = parse_source("t.pr", "fn a() { let x = 1 } }".to_string());
+        assert!(p.diagnostics.has_errors());
+        assert!(to_sexpr(&p.program).contains("(fn a "), "fn a must parse");
+    }
+
+    /// Truncated input at EOF (missing operand and closing braces) terminates controlled — no hang.
+    #[test]
+    fn recovery_truncated_at_eof_terminates() {
+        let (_, p) = parse_source("t.pr", "fn a() { let x = ".to_string());
+        assert!(p.diagnostics.has_errors());
+        assert!(p.diagnostics.semantic_ids().len() <= 8);
+    }
+
+    /// A valid declaration following a malformed one is recovered at the declaration boundary.
+    #[test]
+    fn recovery_valid_decl_after_malformed_decl() {
+        // `fn` with a missing name is malformed; the following complete fn must still parse.
+        let (_, p) = parse_source("t.pr", "fn () { } fn ok() { let a = 1 }".to_string());
+        assert!(p.diagnostics.has_errors());
+        assert!(
+            to_sexpr(&p.program).contains("(fn ok "),
+            "valid decl after a malformed decl must parse"
+        );
+    }
+
+    /// A valid statement following a malformed statement is recovered at the statement boundary.
+    #[test]
+    fn recovery_valid_stmt_after_malformed_stmt() {
+        let (_, p) = parse_source("t.pr", "fn a() { let = 1\n let y = 2 }".to_string());
+        assert!(p.diagnostics.has_errors());
+        assert!(
+            to_sexpr(&p.program).contains("(fn a "),
+            "fn body must still parse to a block"
+        );
+        // bounded diagnostics for a small malformed input
+        assert!(p.diagnostics.semantic_ids().len() <= 8);
+    }
+
+    /// Multiple independent syntax errors are each reported and recovery continues to the end, with a
+    /// diagnostic count bounded by (not wildly exceeding) the number of errors.
+    #[test]
+    fn recovery_multiple_independent_errors() {
+        let (_, p) = parse_source(
+            "t.pr",
+            "garbage1 +\n fn ok1() { let a = 1 }\n garbage2 *\n fn ok2() { let b = 2 }".to_string(),
+        );
+        assert!(p.diagnostics.has_errors());
+        let s = to_sexpr(&p.program);
+        assert!(
+            s.contains("(fn ok1 ") && s.contains("(fn ok2 "),
+            "both valid fns must parse: {s}"
+        );
+        assert!(p.diagnostics.semantic_ids().len() <= 12);
+    }
+
+    /// Nested malformed blocks terminate controlled and recovery reaches the following valid function.
+    #[test]
+    fn recovery_nested_malformed_blocks() {
+        let (_, p) = parse_source(
+            "t.pr",
+            "fn a() { if true { let = } while false { let z } }\n fn ok() { let a = 1 }"
+                .to_string(),
+        );
+        assert!(p.diagnostics.has_errors());
+        assert!(
+            to_sexpr(&p.program).contains("(fn ok "),
+            "valid fn after nested malformed blocks"
+        );
+        assert!(p.diagnostics.semantic_ids().len() <= 16);
+    }
+
+    /// Depth accounting is restored after a failed `enter()`: a deep expression that trips S0007 must
+    /// not leave the depth counter elevated, so a shallow valid function *after* it parses normally
+    /// (a leak would make the later, shallow construct spuriously hit the limit).
+    #[test]
+    fn depth_accounting_restored_after_failed_enter() {
+        let src = format!(
+            "const K = {}1{}\n fn ok() {{ let a = 1 }}",
+            "(".repeat(600),
+            ")".repeat(600)
+        );
+        let (_, p) = parse_source("t.pr", src);
+        let ids = p.diagnostics.semantic_ids();
+        assert!(
+            ids.iter().any(|d| d == "syntax:S0007"),
+            "deep const must trip S0007"
+        );
+        assert!(
+            to_sexpr(&p.program).contains("(fn ok "),
+            "shallow fn after a depth-limited const must parse (depth restored): {:?}",
+            ids
+        );
+    }
+
+    /// Depth accounting is restored after error propagation unwinds several levels: a deep *block*
+    /// structure (which trips S0007 and recovers) followed by a valid top-level function still parses
+    /// the function — the depth counter returned to baseline during recovery.
+    #[test]
+    fn depth_accounting_restored_after_error_propagation() {
+        let src = format!(
+            "fn deep() {{ {} let x = 1 {} }}\n fn ok() {{ let a = 1 }}",
+            "if true { ".repeat(400),
+            "}".repeat(400)
+        );
+        let (_, p) = parse_source("t.pr", src);
+        assert!(p
+            .diagnostics
+            .semantic_ids()
+            .iter()
+            .any(|d| d == "syntax:S0007"));
+        assert!(
+            to_sexpr(&p.program).contains("(fn ok "),
+            "valid fn after deep recovered blocks must parse (depth restored)"
+        );
+    }
+}

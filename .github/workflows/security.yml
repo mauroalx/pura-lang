@@ -1,0 +1,37 @@
+# Actions are pinned to full commit SHAs (kept current by Dependabot). Not yet applied remotely.
+# Supply-chain checks. `dependency-review-action` is GitHub-owned; still SHA-pin it. It compares a PR's
+# base vs head, so it runs on `pull_request` only (no workflow_dispatch — there is no PR diff there).
+# cargo-deny / cargo-audit are candidates (Reuse First) — NOT adopted here; added only after
+# dependency-governance approval.
+name: Security
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-review:
+    name: dependency review (PR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (pinned 2026-11-29; Dependabot-maintained)
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4 (pinned 2026-11-29; Dependabot-maintained)
+        with:
+          # Real vulnerability gate (needs only contents: read). No PR comment is posted (that would
+          # require pull-requests: write); findings appear in the checks/logs.
+          fail-on-severity: high
+
+  # NOT YET CONFIGURED (planned, not active):
+  #  - License policy: a license allow/deny gate is PLANNED (via cargo-deny [licenses] or the
+  #    dependency-review `deny-licenses` input) and is NOT active here — do not treat this as a license gate.
+  #  - Code scanning (CodeQL) for Rust: prefer repo "default setup", or add an advanced workflow; verify
+  #    current Rust support on the account at bootstrap.
+  #  - cargo-deny (advisories + licenses + bans + sources): recommended next gate, pending governance approval.

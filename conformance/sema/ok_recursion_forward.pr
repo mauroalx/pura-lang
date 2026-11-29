@@ -1,0 +1,8 @@
+fn main() {
+  let n = fact(5)
+  print(n)
+}
+fn fact(n: Int) -> Int {
+  if n < 2 { return 1 }
+  return n * fact(n - 1)
+}

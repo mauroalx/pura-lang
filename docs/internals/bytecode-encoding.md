@@ -1,0 +1,176 @@
+# Bytecode Encoding and Decoding
+
+**Status:** IMPLEMENTED (M0.3 step 6). Crate: `pura-bytecode` (module `encode`). The semantic
+**verifier** is step 7 (IMPLEMENTED) and **execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md`
+§7/§11.
+
+## Objective
+
+Serialize a [`BytecodeModule`](bytecode-instruction-set.md) to a byte buffer and decode it back,
+with a format that is an **explicit, stable byte layout** — independent of the in-memory Rust types.
+
+## Format (NORMATIVE)
+
+- **Explicit little-endian layout.** Rust structs/enums are **not** serialized directly (no
+  `serde`/`bincode` of the internal representation); the byte shape is defined by hand, so it is a
+  contract decoupled from the in-memory model.
+- **Header:** `MAGIC` (`b"PURb"`, 4 bytes) + `format_version` (`u16`). A decoder rejects a wrong
+  magic or an incompatible version.
+- **Constant pool:** a `u32` count, then each constant as a **tag byte** + payload — `Int` (`i64`),
+  `Float` (`u64` **bit pattern**, so `+0.0`/`-0.0` stay distinct and `NaN` is preserved), `Str`
+  (`u32` length + UTF-8 bytes), `Bool` (`u8`), `Unit` (tag only).
+- **Functions:** a `u32` count, then each as name (`u32` length + UTF-8) + `arity` (`u16`) +
+  `num_registers` (`u32`) + code (`u32` count + instructions).
+- **Instructions:** a stable **opcode byte** + operands (registers/indices as `u32`, `argc` as
+  `u16`, small enums — `NumBinOp`/`CmpOp` — and booleans as tag bytes, `Return`'s optional value as
+  a presence byte + register).
+- Encoding is **deterministic**: the same module encodes to the same bytes.
+
+## Safe decoding (NORMATIVE, §7/§11)
+
+`decode(&[u8]) -> Result<BytecodeModule, DecodeError>` treats input as **untrusted** and **never
+panics or triggers UB**:
+
+- A bounds-checked reader: every read verifies the remaining length first; truncation →
+  `UnexpectedEof`.
+- Length-prefixed fields are validated against the remaining bytes **before** the data is consumed,
+  and the decoder **never pre-reserves** capacity from an attacker-controlled count — so a bogus
+  length cannot drive an oversized read or allocation.
+- Unknown instruction opcodes → `BadOpcode`; invalid small-enum tags → `BadTag`; invalid UTF-8 in a
+  string → `BadUtf8`; an incompatible `format_version` → `UnsupportedVersion`; leftover bytes →
+  `TrailingBytes`.
+
+All failures are a typed `DecodeError` (implements `Display` + `Error`).
+
+### Resource bounds (VP8)
+
+The decoder does no work and holds no memory out of proportion to its input. Every count and length
+is validated **incrementally**: each pool entry, function, and instruction consumes **at least one
+byte** before the next is read, and each read is checked against the remaining input, so a loop
+`for _ in 0..declared_count` stops at the first missing byte with `UnexpectedEof`. A declared count
+of `u32::MAX` with an empty body therefore fails immediately — it never allocates billions of
+entries, never spins, and never hangs. Work and resident memory are **O(input size)**.
+
+The one residual is a **bounded, constant-factor amplification** intrinsic to any deserializer: a
+decoded `Const`/`Instr` occupies more memory than its smallest on-wire form (e.g. a `Unit` constant
+is one byte on the wire but `size_of::<Const>()` in the `Vec`). This is linear in the input and
+requires a proportionally large input to matter — it is **not** a tiny-input amplification attack.
+**Linear complexity is not, by itself, acceptable memory:** a large but valid input can still build a
+large module, so explicit **decoder load limits** are warranted (layer 2 below). They are **implemented**:
+`decode` applies conservative, provisional-for-M0 defaults and `decode_with_limits` lets embedders tune
+them; see *Resource-limit layers*.
+
+### Encoder representability (VP9) — fallible encoder
+
+The format caps every count and length at `MAX_FORMAT_FIELD` (`u32::MAX`). The public contract is
+
+```
+encode(&BytecodeModule) -> Result<Vec<u8>, EncodeError>
+```
+
+For every module the M0 compiler can build, encoding **succeeds** and produces the **same bytes as a
+plain serializer would** — the fallible signature does not change the output for representable
+modules (the independent v1 byte fixtures prove this). The **only** failure is a model whose
+counts/lengths cannot fit a `u32` field: every length/count passes through the **pure** helper
+`field_u32(usize, &str) -> Result<u32, EncodeError>`, which returns `EncodeError::FieldTooLarge`
+instead of truncating, wrapping, `unwrap`/`expect`, or panicking. On failure the partially filled
+buffer is dropped and **never returned** — no partially serialized artifact escapes.
+
+Register / constant / function / native / offset operands and `arity` / `argc` / `num_registers` are
+already held at the format's width in the in-memory model (`u32`/`u16`), so they need **no** narrowing
+conversion and cannot overflow in the encoder; only collection **lengths and counts** are fallible.
+
+`EncodeError` categories (typed, `Display` + `Error`):
+
+| Variant | Meaning |
+|---------|---------|
+| `FieldTooLarge { what, value, max }` | A count or length (`what`) exceeds `max` = `MAX_FORMAT_FIELD`. |
+
+Because `field_u32` is pure over its numeric argument, representability is unit-tested directly —
+zero, an ordinary value, the exact maximum (`u32::MAX`), the first non-representable value
+(`u32::MAX as usize + 1`), and `usize::MAX` — **without** allocating billions of elements.
+
+## Resource-limit layers
+
+Four **distinct** limit responsibilities must not be conflated. Layers 1 and 2 are implemented here
+(format representability in the encoder; decoder load limits enforced by `decode`); layers 3 (verifier
+admissibility) and 4 (VM execution) are implemented in their respective crates. The **numeric thresholds
+are **ratified provisionally for M0** (revisable per milestone), and nothing here anticipates the verifier or VM internals.
+
+1. **Format representability limits — what the container can express.** Fixed by field widths: every
+   count/length ≤ `MAX_FORMAT_FIELD`. Enforced by the **encoder** (`field_u32` → `EncodeError`) and
+   symmetric on decode (a `u32` field cannot exceed it). Not configurable — it is the format
+   contract. **(Implemented.)**
+2. **Decoder load / admission limits — how much untrusted input a single `decode` may accept and
+   allocate.** Needed because representability alone permits a large valid module (see the bounded
+   amplification above). **Must be enforced *during* decode** — checked incrementally as counts are
+   consumed and allocation grows — and **must not** rely solely on a post-decode check, since the
+   allocation happens while the `Vec`s are built. The implemented shape is a `DecodeLimits` policy with
+   **individual** caps (max input length; max constants; max functions; max code length per
+   function; max string-constant bytes) **and cumulative** caps (total instructions, total bytes
+   across the module), with **conservative defaults** and an opt-in `decode_with_limits` for
+   embedders to tune. Thresholds ratified provisionally for M0 (revisable per milestone). **(Implemented; thresholds provisional for M0.)**
+3. **Verifier admissibility limits — step 7.** Semantic bounds that decide whether an already-loaded,
+   well-formed module may *execute*: registers referenced below `num_registers`, arity against the
+   callee's signature, control-flow validity, the native registry. Distinct from load limits.
+   **(Implemented at step 7; resource thresholds provisional for M0.)**
+4. **VM execution limits — M0.4.** Runtime budgets bounding *execution*, not loading: call/stack
+   depth, allocation during execution, and any step/time budget. **(Implemented in M0.4; thresholds provisional for M0.)**
+
+**Responsibility map:** encoder → layer 1; decoder → layer 1 (symmetric) + layer 2; verifier → layer
+3; VM → layer 4. A successful `decode` means *structurally sound and within load limits*, **not**
+*admissible for execution* (that is the verifier) and **not** *safe to run unbounded* (that is the
+VM).
+
+## Well-formedness vs. the verifier (scope boundary)
+
+## Well-formedness vs. the verifier (scope boundary)
+
+After structural decoding, `decode` runs a **lightweight well-formedness check** of same-module
+references: every `ConstIdx` points into the pool, every jump target points into its own function's
+code, and every `Call` names an existing function (`IndexOutOfRange` otherwise).
+
+The **full semantic verifier is step 7** and is intentionally *not* done here: register
+initialization on all paths, control-flow validity, arity against the callee's signature, type
+consistency, and the native-function registry (`NativeIdx`, resolved at runtime). A decoded module
+is therefore *well-formed as a container*, not yet *verified as executable*.
+
+## Invariants
+
+- Round-trip identity: `decode(encode(m)) == m` for any module the compiler produces (tested on real
+  M0 programs: `print`, arithmetic, functions, recursion, `if`/`while`, short-circuit).
+- `-0.0` and `NaN` survive (floats encoded by bit pattern); strings keep exact UTF-8.
+- Decoding malformed bytes yields a controlled `DecodeError`, never a panic/UB/uncontrolled
+  allocation.
+- Encoding is deterministic.
+
+## Binary-format fixtures (VP10)
+
+Beyond round-trip tests, the suite pins the wire format with **hand-authored byte vectors** written
+from this spec (format version 1), **not** produced by the encoder under test. Each fixture is
+checked both ways — the encoder must emit exactly those bytes, and the decoder must accept exactly
+those bytes and rebuild the model — covering magic, version, endianness, constant tags, opcode
+identity, operand order/width, length/count fields, and the `Float` (incl. `-0.0`), `Bool`, `Unit`
+and UTF-8 representations. These fixtures are tied to **format version 1**; they are **not** a
+promise of permanent M0 format stability (the version field exists precisely to allow change).
+
+## Testing
+
+`pura-bytecode` unit tests: round-trip over every instruction and constant kind; determinism;
+`-0.0`/`NaN` preservation; independent binary fixtures (empty and full modules, exact bytes);
+encoder representability (`field_u32`: zero / representable / max / first non-representable /
+extreme, pure, no giant allocation) and the fallible `encode` (`Ok` for valid modules, `EncodeError`
+on overflow, `Display`); resource bounds (declared `u32::MAX` constant/function/code
+counts and an over-long string all fail fast with `UnexpectedEof`, no OOM/hang); and negative inputs
+(empty, bad magic, unsupported version, truncation at every prefix, trailing bytes, unknown opcode,
+invalid UTF-8, out-of-range constant/jump/function index, exhaustive deterministic single-byte
+mutations that never panic). `pura-compile` integration test (`tests/encode_roundtrip.rs`): real
+compiled M0 programs round-trip, and encoding is deterministic end to end.
+
+Finite tests are **not** a proof of total robustness; broader coverage-guided **fuzzing** of `decode`
+is a tracked work item for homologation.
+
+## References
+
+`MILESTONE_0.md` §7/§11, [bytecode-instruction-set.md](bytecode-instruction-set.md),
+[lowering-and-registers.md](lowering-and-registers.md).

@@ -1,0 +1,607 @@
+//! Bytecode model and instruction contracts for the Milestone 0 subset of Pura-Lang.
+//!
+//! This is **M0.3 step 2**: the in-memory representation of a compiled module — the instruction
+//! set, the constant pool, and the versioned-format identity — together with the contracts each
+//! carries. It defines *what a module is*, not how it is produced (lowering = step 4/5), encoded
+//! (step 6), verified (step 7), or executed (the VM = M0.4, **not implemented**).
+//!
+//! Design (MILESTONE_0 §7). Classification: **[C]** normative contract · **[EI]** initial
+//! strategy · **[OF]** future optimization.
+//!
+//! - **[C]** Register-based model; registers are **frame-relative** (`Reg`). A `Move` copies a
+//!   value and is **not** an ownership transfer (for a reference-counted value the runtime
+//!   increments the count — M0.4).
+//! - **[C]** Values live in a tagged union at runtime; a **constant pool** holds the compile-time
+//!   constants. The pool stores the **serialized** constant form (plain `i64`, `f64` bits, exact
+//!   UTF-8), which is distinct from the runtime value representation and its reference counting
+//!   (M0.4).
+//! - **[C]** A versioned **format identity** (magic + format version) distinct from the language
+//!   version, the edition, and the compiler version.
+//! - **[EI]** The exact opcode set below is the initial M0 strategy; operators that reduce to
+//!   existing instructions get **no** dedicated opcode (e.g. `&&`/`||` short-circuit lowers to
+//!   conditional jumps). Integer and float arithmetic are distinct because their semantics differ
+//!   (checked overflow vs. IEEE-754), not for convenience.
+//! - This crate has **no frontend dependency** (only `std`), so the future `pura-vm` can consume
+//!   it without depending on the lexer/parser/sema (MILESTONE_0 §12).
+
+use std::collections::HashMap;
+
+pub mod encode;
+pub use encode::{
+    decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError, MAX_FORMAT_FIELD,
+};
+
+pub mod verify;
+pub use verify::{
+    verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig, ValTy, Verified,
+    VerifyError, VerifyLimits, VmObligation,
+};
+
+// ---- Versioned format identity (MILESTONE_0 §7) ----------------------------------------
+
+/// Magic bytes at the start of an encoded module (step 6 will write these). `P U R b` =
+/// "Pura bytecode". **[C]**
+pub const MAGIC: [u8; 4] = *b"PURb";
+
+/// Version of the **bytecode container format** (encoding/layout). It is independent of, and must
+/// not be confused with, the **language version**, the **edition**, and the **compiler version**
+/// (MILESTONE_0 §7): the same language version may emit different format versions over time, and a
+/// verifier rejects an incompatible format version. **[C]**
+pub const BYTECODE_FORMAT_VERSION: u16 = 1;
+
+// ---- Strongly-typed indices ------------------------------------------------------------
+
+/// A frame-relative register index. **[C]** registers are relative to the current call frame.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct Reg(pub u32);
+
+/// An index into a module's constant pool.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct ConstIdx(pub u32);
+
+/// An index into a module's function table (a Pura function).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct FuncIdx(pub u32);
+
+/// An index into the native-function registry (resolved/validated at runtime — M0.4; the bytecode
+/// never stores Rust pointers, MILESTONE_0 §9).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct NativeIdx(pub u32);
+
+/// An offset into a function's instruction vector (a jump target). Resolved at lowering (step 5).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct CodeOffset(pub u32);
+
+// ---- Shared index-range predicates -----------------------------------------------------
+//
+// The **single source** of same-module index validity, used by both the decoder's lightweight
+// well-formedness check (step 6) and the verifier's structural pass (step 7), so the two never
+// diverge on what "in range" means.
+
+/// True if `k` indexes into a constant pool of `n_consts` entries.
+#[must_use]
+pub fn const_in_range(k: ConstIdx, n_consts: usize) -> bool {
+    (k.0 as usize) < n_consts
+}
+
+/// True if `f` indexes into a function table of `n_funcs` functions.
+#[must_use]
+pub fn func_in_range(f: FuncIdx, n_funcs: usize) -> bool {
+    (f.0 as usize) < n_funcs
+}
+
+/// True if `target` indexes into a code vector of `code_len` instructions.
+#[must_use]
+pub fn offset_in_range(target: CodeOffset, code_len: usize) -> bool {
+    (target.0 as usize) < code_len
+}
+
+// ---- Constant pool ---------------------------------------------------------------------
+
+/// The bit pattern of an `f64` constant. Equality and hashing are by **bit representation**, not
+/// numeric value, so `+0.0` and `-0.0` are distinct constants and `NaN` payloads are preserved
+/// (MILESTONE_0 §3; approved constant-pool contract). This is deliberately *not* `f64`'s
+/// `PartialEq` (which makes `+0.0 == -0.0` and `NaN != NaN`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FloatBits(pub u64);
+
+impl FloatBits {
+    #[must_use]
+    pub fn from_f64(v: f64) -> Self {
+        FloatBits(v.to_bits())
+    }
+    #[must_use]
+    pub fn to_f64(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+/// A compile-time constant, in its **serialized** form (distinct from the runtime value + RC).
+/// Equality/hashing is exact: `Int` by value, `Float` by bit pattern, `Str` by exact UTF-8
+/// content (no Unicode normalization), `Bool`/`Unit` trivially.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Const {
+    Int(i64),
+    Float(FloatBits),
+    Str(String),
+    Bool(bool),
+    Unit,
+}
+
+/// A deduplicated, indexed pool of constants. Interning returns a stable [`ConstIdx`]; equal
+/// constants (by the exact equality above) share one entry.
+#[derive(Clone, Debug, Default)]
+pub struct ConstPool {
+    entries: Vec<Const>,
+    index: HashMap<Const, ConstIdx>,
+}
+
+impl ConstPool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interns `c`, returning its index. Deduplicates by exact equality (floats by bits, so
+    /// `+0.0` and `-0.0` get distinct indices).
+    pub fn intern(&mut self, c: Const) -> ConstIdx {
+        if let Some(&idx) = self.index.get(&c) {
+            return idx;
+        }
+        let idx = ConstIdx(self.entries.len() as u32);
+        self.entries.push(c.clone());
+        self.index.insert(c, idx);
+        idx
+    }
+
+    #[must_use]
+    pub fn get(&self, idx: ConstIdx) -> Option<&Const> {
+        self.entries.get(idx.0 as usize)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Constants in index order (deterministic).
+    #[must_use]
+    pub fn entries(&self) -> &[Const] {
+        &self.entries
+    }
+
+    /// Rebuilds a pool from a list of constants (used by decoding). Interning order is preserved,
+    /// so a pool produced by the encoder (already deduplicated) round-trips to identical indices.
+    #[must_use]
+    pub fn from_entries(entries: Vec<Const>) -> Self {
+        let mut pool = ConstPool::new();
+        for c in entries {
+            pool.intern(c);
+        }
+        pool
+    }
+}
+
+// ---- Instruction set -------------------------------------------------------------------
+
+/// A binary numeric operation. The semantics are fixed at execution (M0.4): integer ops are
+/// **checked** (overflow / divide-by-zero → a controlled Pura panic, MILESTONE_0 §3); float ops
+/// are IEEE-754.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NumBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+/// A comparison producing a `Bool`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+/// A single instruction. Operands are register / constant / function / offset indices; the exact
+/// byte encoding is step 6. Each instruction's contract (operands, register effects,
+/// preconditions, possible failures) is on its variant.
+///
+/// A `Move` is **not** an ownership transfer. Jump targets are instruction indices within the same
+/// function. Arithmetic is split `Int`/`Float` because the two have different semantics.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Instr {
+    /// `dst := consts[k]`. Pre: `k` is a valid pool index. Writes `dst`.
+    LoadConst { dst: Reg, k: ConstIdx },
+    /// `dst := src` (copy). Not an ownership transfer; the runtime adjusts reference counts for
+    /// heap values (M0.4). Pre: `src` initialized. Writes `dst`.
+    Move { dst: Reg, src: Reg },
+
+    /// `dst := a <op> b` on `Int` (i64). Failure: checked overflow / divide-by-zero → controlled
+    /// Pura panic at runtime. Pre: `a`, `b` are `Int`. Writes `dst`.
+    IntArith {
+        op: NumBinOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `dst := a <op> b` on `Float` (IEEE-754 binary64). Pre: `a`, `b` are `Float`. Writes `dst`.
+    FloatArith {
+        op: NumBinOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `dst := -a` on `Int` (checked: `-i64::MIN` overflows → controlled panic). Writes `dst`.
+    NegInt { dst: Reg, a: Reg },
+    /// `dst := -a` on `Float`. Writes `dst`.
+    NegFloat { dst: Reg, a: Reg },
+    /// `dst := !a` on `Bool`. Writes `dst`.
+    Not { dst: Reg, a: Reg },
+
+    /// `dst := (a <op> b) : Bool`, numeric comparison on `Int`. Writes `dst`.
+    IntCmp { op: CmpOp, dst: Reg, a: Reg, b: Reg },
+    /// `dst := (a <op> b) : Bool`, numeric comparison on `Float` (NaN per IEEE-754). Writes `dst`.
+    FloatCmp { op: CmpOp, dst: Reg, a: Reg, b: Reg },
+    /// `dst := (a == b)` or `(a != b)` on `Bool`. Writes `dst`.
+    BoolEq { ne: bool, dst: Reg, a: Reg, b: Reg },
+    /// `dst := (a == b)` or `(a != b)` on `String` (exact content). Writes `dst`.
+    StrEq { ne: bool, dst: Reg, a: Reg, b: Reg },
+
+    /// Unconditional jump to `target` (instruction index). Pre: `target` in range.
+    Jump { target: CodeOffset },
+    /// If `cond` (a `Bool`) is false, jump to `target`. Lowers `if`/`while` and `&&`/`||`
+    /// short-circuit. Pre: `cond` is `Bool`, `target` in range.
+    JumpIfFalse { cond: Reg, target: CodeOffset },
+
+    /// Call Pura function `func`: arguments occupy registers `[base, base + argc)`, the result is
+    /// written to `dst`. **[C]** calling convention. Pre: arity matches, args initialized.
+    Call {
+        func: FuncIdx,
+        base: Reg,
+        argc: u16,
+        dst: Reg,
+    },
+    /// Call native function `native` via the generic native-call path (RFC-0019); same convention
+    /// as `Call`. The native identity is resolved/validated at runtime (no Rust pointers in the
+    /// bytecode).
+    CallNative {
+        native: NativeIdx,
+        base: Reg,
+        argc: u16,
+        dst: Reg,
+    },
+    /// Return from the current function with the value in `src`, or `Unit` when `None`.
+    Return { src: Option<Reg> },
+}
+
+// ---- Module / function model -----------------------------------------------------------
+
+/// One function's compiled body. `num_registers` is the size of the register window the function
+/// needs; it is filled by **register allocation in the compiler** (step 4), not here. Source
+/// mapping (instruction → span) is added in step 8.
+#[derive(Clone, Debug)]
+pub struct FunctionChunk {
+    pub name: String,
+    pub arity: u16,
+    pub num_registers: u32,
+    pub code: Vec<Instr>,
+}
+
+impl FunctionChunk {
+    #[must_use]
+    pub fn new(name: impl Into<String>, arity: u16) -> Self {
+        FunctionChunk {
+            name: name.into(),
+            arity,
+            num_registers: 0,
+            code: Vec::new(),
+        }
+    }
+}
+
+/// A compiled module: the format version, the constant pool, and the function table. This is the
+/// in-memory model; the on-disk/wire encoding is step 6, and verification is step 7.
+#[derive(Clone, Debug)]
+pub struct BytecodeModule {
+    pub format_version: u16,
+    pub consts: ConstPool,
+    pub functions: Vec<FunctionChunk>,
+}
+
+impl Default for BytecodeModule {
+    fn default() -> Self {
+        BytecodeModule {
+            format_version: BYTECODE_FORMAT_VERSION,
+            consts: ConstPool::new(),
+            functions: Vec::new(),
+        }
+    }
+}
+
+impl BytecodeModule {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn function(&self, idx: FuncIdx) -> Option<&FunctionChunk> {
+        self.functions.get(idx.0 as usize)
+    }
+}
+
+// ---- Shared scalar operation semantics (MILESTONE_0 §3) ---------------------------------
+
+/// The M0 scalar-operation semantics, as pure functions over `i64`/`f64`/`bool`.
+///
+/// This is the **single source** of the arithmetic/comparison semantics, shared (minimally) by the
+/// compile-time **constant evaluator** (now) and the future **virtual machine** (M0.4), so the two
+/// never duplicate the semantics. It implements no VM and introduces no value representation: it
+/// operates on raw scalars that each side extracts from its own representation. The "constant
+/// folding = runtime" equivalence (MILESTONE_0 §3) is upheld by both calling these functions.
+pub mod ops {
+    use super::{CmpOp, NumBinOp};
+
+    /// A controlled failure of an integer operation. At runtime this becomes a controlled Pura
+    /// panic (M0.4); during constant evaluation it becomes a compile-time diagnostic. The *kind*
+    /// (overflow / divide-by-zero / remainder-by-zero) is the same on both sides.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum ArithError {
+        IntOverflow,
+        DivByZero,
+        RemByZero,
+    }
+
+    /// Integer arithmetic (i64), **checked**. Division truncates toward zero; the remainder takes
+    /// the sign of the dividend (both as in Rust). `i64::MIN / -1` and `i64::MIN % -1` overflow;
+    /// `/ 0` and `% 0` are the zero-divisor failures.
+    pub fn int_arith(op: NumBinOp, a: i64, b: i64) -> Result<i64, ArithError> {
+        match op {
+            NumBinOp::Add => a.checked_add(b).ok_or(ArithError::IntOverflow),
+            NumBinOp::Sub => a.checked_sub(b).ok_or(ArithError::IntOverflow),
+            NumBinOp::Mul => a.checked_mul(b).ok_or(ArithError::IntOverflow),
+            NumBinOp::Div => {
+                if b == 0 {
+                    Err(ArithError::DivByZero)
+                } else {
+                    a.checked_div(b).ok_or(ArithError::IntOverflow)
+                }
+            }
+            NumBinOp::Rem => {
+                if b == 0 {
+                    Err(ArithError::RemByZero)
+                } else {
+                    a.checked_rem(b).ok_or(ArithError::IntOverflow)
+                }
+            }
+        }
+    }
+
+    /// Integer negation (checked: `-i64::MIN` overflows).
+    pub fn int_neg(a: i64) -> Result<i64, ArithError> {
+        a.checked_neg().ok_or(ArithError::IntOverflow)
+    }
+
+    /// Float arithmetic (IEEE-754 binary64). Division by zero yields `±inf`/`NaN`; it never fails.
+    #[must_use]
+    pub fn float_arith(op: NumBinOp, a: f64, b: f64) -> f64 {
+        match op {
+            NumBinOp::Add => a + b,
+            NumBinOp::Sub => a - b,
+            NumBinOp::Mul => a * b,
+            NumBinOp::Div => a / b,
+            NumBinOp::Rem => a % b,
+        }
+    }
+
+    #[must_use]
+    pub fn float_neg(a: f64) -> f64 {
+        -a
+    }
+
+    #[must_use]
+    pub fn int_cmp(op: CmpOp, a: i64, b: i64) -> bool {
+        cmp_apply(op, a.partial_cmp(&b))
+    }
+
+    /// Float comparison following IEEE-754: any ordered comparison with `NaN` is false, and
+    /// `NaN != x` is true.
+    #[must_use]
+    pub fn float_cmp(op: CmpOp, a: f64, b: f64) -> bool {
+        match op {
+            CmpOp::Eq => a == b,
+            CmpOp::Ne => a != b,
+            _ => cmp_apply(op, a.partial_cmp(&b)),
+        }
+    }
+
+    fn cmp_apply(op: CmpOp, ord: Option<std::cmp::Ordering>) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match (op, ord) {
+            (CmpOp::Lt, Some(Less)) => true,
+            (CmpOp::Le, Some(Less | Equal)) => true,
+            (CmpOp::Gt, Some(Greater)) => true,
+            (CmpOp::Ge, Some(Greater | Equal)) => true,
+            (CmpOp::Eq, Some(Equal)) => true,
+            (CmpOp::Ne, ord) => ord != Some(Equal),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_identity_is_stable() {
+        assert_eq!(&MAGIC, b"PURb");
+        assert_eq!(BYTECODE_FORMAT_VERSION, 1);
+        assert_eq!(BytecodeModule::new().format_version, 1);
+    }
+
+    #[test]
+    fn const_pool_dedups_equal_values() {
+        let mut p = ConstPool::new();
+        let a = p.intern(Const::Int(7));
+        let b = p.intern(Const::Int(7));
+        assert_eq!(a, b, "equal ints share one entry");
+        assert_eq!(p.len(), 1);
+        let c = p.intern(Const::Int(8));
+        assert_ne!(a, c);
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn const_pool_strings_are_exact() {
+        let mut p = ConstPool::new();
+        let a = p.intern(Const::Str("á".to_string()));
+        let b = p.intern(Const::Str("á".to_string()));
+        let c = p.intern(Const::Str("a".to_string()));
+        assert_eq!(a, b, "identical UTF-8 dedups");
+        assert_ne!(a, c, "different content is a different constant");
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn const_pool_distinguishes_positive_and_negative_zero() {
+        let mut p = ConstPool::new();
+        let pos = p.intern(Const::Float(FloatBits::from_f64(0.0)));
+        let neg = p.intern(Const::Float(FloatBits::from_f64(-0.0)));
+        assert_ne!(
+            pos, neg,
+            "+0.0 and -0.0 are distinct constants (dedup by bits)"
+        );
+        assert_eq!(p.len(), 2);
+        // The two are numerically equal but bit-distinct — exactly why pool dedup uses bits.
+        assert_ne!(FloatBits::from_f64(0.0), FloatBits::from_f64(-0.0));
+    }
+
+    #[test]
+    fn const_pool_dedups_floats_by_bits_and_preserves_nan() {
+        let mut p = ConstPool::new();
+        let a = p.intern(Const::Float(FloatBits::from_f64(1.5)));
+        let b = p.intern(Const::Float(FloatBits::from_f64(1.5)));
+        assert_eq!(a, b, "same bits dedup");
+        let nan = f64::NAN;
+        let n1 = p.intern(Const::Float(FloatBits::from_f64(nan)));
+        let n2 = p.intern(Const::Float(FloatBits(nan.to_bits())));
+        assert_eq!(n1, n2, "same NaN bit pattern dedups (not value equality)");
+        assert!(p.get(n1).is_some());
+    }
+
+    #[test]
+    fn float_bits_round_trip() {
+        for v in [0.0_f64, -0.0, 1.5, -2.25, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(FloatBits::from_f64(v).to_f64().to_bits(), v.to_bits());
+        }
+    }
+
+    #[test]
+    fn function_chunk_and_module_shape() {
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("main", 0);
+        let k = m.consts.intern(Const::Int(2));
+        f.code.push(Instr::LoadConst { dst: Reg(0), k });
+        f.code.push(Instr::IntArith {
+            op: NumBinOp::Add,
+            dst: Reg(1),
+            a: Reg(0),
+            b: Reg(0),
+        });
+        f.code.push(Instr::Return { src: Some(Reg(1)) });
+        f.num_registers = 2;
+        m.functions.push(f);
+        let chunk = m.function(FuncIdx(0)).unwrap();
+        assert_eq!(chunk.name, "main");
+        assert_eq!(chunk.code.len(), 3);
+        assert!(matches!(chunk.code[2], Instr::Return { src: Some(Reg(1)) }));
+    }
+
+    #[test]
+    fn instructions_are_small_and_copy() {
+        // The in-memory instruction is a plain Copy value (encoding is step 6).
+        let i = Instr::Move {
+            dst: Reg(1),
+            src: Reg(0),
+        };
+        let j = i; // Copy
+        assert_eq!(i, j);
+    }
+
+    // ---- shared scalar ops (MILESTONE_0 §3 boundaries) -------------------------------
+
+    use ops::ArithError;
+
+    #[test]
+    fn int_arith_checked_boundaries() {
+        assert_eq!(ops::int_arith(NumBinOp::Add, 2, 2), Ok(4));
+        assert_eq!(
+            ops::int_arith(NumBinOp::Add, i64::MAX, 1),
+            Err(ArithError::IntOverflow)
+        );
+        assert_eq!(
+            ops::int_arith(NumBinOp::Mul, i64::MAX, 2),
+            Err(ArithError::IntOverflow)
+        );
+        assert_eq!(
+            ops::int_arith(NumBinOp::Div, 10, 0),
+            Err(ArithError::DivByZero)
+        );
+        assert_eq!(
+            ops::int_arith(NumBinOp::Rem, 10, 0),
+            Err(ArithError::RemByZero)
+        );
+        // i64::MIN / -1 and i64::MIN % -1 overflow (two's complement).
+        assert_eq!(
+            ops::int_arith(NumBinOp::Div, i64::MIN, -1),
+            Err(ArithError::IntOverflow)
+        );
+        assert_eq!(
+            ops::int_arith(NumBinOp::Rem, i64::MIN, -1),
+            Err(ArithError::IntOverflow)
+        );
+    }
+
+    #[test]
+    fn int_division_truncates_and_remainder_takes_dividend_sign() {
+        assert_eq!(ops::int_arith(NumBinOp::Div, 7, 2), Ok(3)); // toward zero
+        assert_eq!(ops::int_arith(NumBinOp::Div, -7, 2), Ok(-3)); // toward zero
+        assert_eq!(ops::int_arith(NumBinOp::Rem, 7, -3), Ok(1)); // sign of dividend
+        assert_eq!(ops::int_arith(NumBinOp::Rem, -7, 3), Ok(-1));
+    }
+
+    #[test]
+    fn int_neg_min_overflows() {
+        assert_eq!(ops::int_neg(5), Ok(-5));
+        assert_eq!(ops::int_neg(i64::MIN), Err(ArithError::IntOverflow));
+    }
+
+    #[test]
+    fn float_arith_is_ieee() {
+        assert_eq!(ops::float_arith(NumBinOp::Add, 1.5, 0.5), 2.0);
+        assert!(ops::float_arith(NumBinOp::Div, 1.0, 0.0).is_infinite());
+        assert!(ops::float_arith(NumBinOp::Div, 0.0, 0.0).is_nan());
+        assert_eq!(ops::float_neg(0.0).to_bits(), (-0.0_f64).to_bits());
+    }
+
+    #[test]
+    fn comparisons_follow_ieee_for_nan() {
+        assert!(ops::int_cmp(CmpOp::Lt, 1, 2));
+        assert!(ops::int_cmp(CmpOp::Ge, 2, 2));
+        let nan = f64::NAN;
+        assert!(!ops::float_cmp(CmpOp::Lt, nan, 1.0));
+        assert!(!ops::float_cmp(CmpOp::Eq, nan, nan));
+        assert!(ops::float_cmp(CmpOp::Ne, nan, nan));
+    }
+}

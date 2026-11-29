@@ -1,0 +1,25 @@
+[package]
+name = "pura-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pura-Lang command-line driver (`pura run file.pr`): the outer coordination layer assembling the pipeline and the VM."
+
+[[bin]]
+name = "pura"
+path = "src/main.rs"
+
+[dependencies]
+pura-span = { path = "../pura-span" }
+pura-diagnostics = { path = "../pura-diagnostics" }
+pura-parser = { path = "../pura-parser" }
+pura-sema = { path = "../pura-sema" }
+pura-compile = { path = "../pura-compile" }
+pura-bytecode = { path = "../pura-bytecode" }
+pura-vm = { path = "../pura-vm" }
+
+[lints]
+workspace = true

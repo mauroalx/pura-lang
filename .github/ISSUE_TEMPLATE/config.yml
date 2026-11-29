@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability (private)
+    url: https://github.com/mauroalx/pura-lang/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Private Vulnerability Reporting. Do NOT open a public issue for vulnerabilities (see SECURITY.md).
+  - name: Code of Conduct report (private)
+    url: mailto:profissionalweb04@gmail.com
+    about: Report Code of Conduct concerns privately. This channel is for conduct only — not bugs, support, or vulnerabilities.
+  - name: Questions & support
+    url: https://github.com/mauroalx/pura-lang/discussions
+    about: Usage questions and general support (see SUPPORT.md). Please do not file support questions as bug reports.

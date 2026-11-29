@@ -1,0 +1,2 @@
+OK
+(program (fn add (params (a:Int) (b:Int)) (ret Int) (block (return (binary + (name a) (name b))))))

@@ -1,0 +1,22 @@
+[package]
+name = "pura-vm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Register virtual machine for the Pura-Lang M0 subset (executes a verified bytecode module)."
+
+[dependencies]
+pura-bytecode = { path = "../pura-bytecode" }
+
+# Frontend crates are DEV-only: used to compile real programs for execution tests. The production
+# crate depends on pura-bytecode alone (verified by `cargo tree`), preserving VM independence.
+[dev-dependencies]
+pura-parser = { path = "../pura-parser" }
+pura-sema = { path = "../pura-sema" }
+pura-compile = { path = "../pura-compile" }
+
+[lints]
+workspace = true

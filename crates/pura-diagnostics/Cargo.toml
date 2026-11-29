@@ -1,0 +1,15 @@
+[package]
+name = "pura-diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Structured diagnostics (category, code, span) — M0 (§10/T-H)."
+
+[dependencies]
+pura-span = { path = "../pura-span" }
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+name: Feature proposal
+description: Propose a capability or change. Language/semantic changes require an RFC.
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Language or semantic changes follow the **RFC process** (see CONTRIBUTING.md / GOVERNANCE.md).
+        Use this for smaller capabilities or to gauge interest before an RFC.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: dropdown
+    id: rfc
+    attributes:
+      label: Does this change language semantics or a normative contract?
+      options:
+        - "No — tooling/implementation only"
+        - "Yes — I understand an RFC is required"
+        - "Unsure"
+    validations:
+      required: true

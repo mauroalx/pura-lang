@@ -1,0 +1,422 @@
+//! Compiler for the Milestone 0 subset of Pura-Lang.
+//!
+//! **M0.3 step 3: constant evaluation.** This module evaluates every `const` to a concrete value
+//! at compile time — the **mandatory** evaluation required by MILESTONE_0 §5 (a `const` must have
+//! a value), which is distinct from **constant folding** of ordinary expressions (an optional
+//! optimization that is *not* implemented here and is deliberately deferred).
+//!
+//! Semantic equivalence (MILESTONE_0 §3): the evaluator reuses the shared scalar semantics in
+//! [`pura_bytecode::ops`], so compile-time evaluation and the future VM compute the same results
+//! and raise the same kinds of error (checked integer overflow, division/remainder by zero,
+//! IEEE-754 floats including `NaN`/`-0.0`), with no silent coercion. `&&`/`||` short-circuit and
+//! left-to-right evaluation are honored. The evaluator assumes a **valid** semantic model (one is
+//! produced by `pura_sema::analyze` only when there are no errors), so names/types are already
+//! resolved; it never re-resolves them. Lowering to bytecode is step 4 (not here).
+
+mod lower;
+mod source_map;
+pub use lower::{lower_module, LowerResult};
+pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
+
+use std::collections::HashMap;
+
+use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, Program, Stmt, UnOp};
+use pura_bytecode::ops::ArithError;
+use pura_bytecode::{ops, CmpOp, Const, FloatBits, NumBinOp};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_sema::{SemanticModel, SymbolId};
+use pura_span::Span;
+
+/// Stable diagnostic codes for constant evaluation. These are the compile-time manifestation of
+/// the runtime controlled-panic conditions (MILESTONE_0 §3): the same *kind* of error, surfaced as
+/// a diagnostic because a `const` is evaluated during compilation.
+pub mod codes {
+    /// Integer overflow during constant evaluation.
+    pub const CONST_INT_OVERFLOW: &str = "E0023";
+    /// Division by zero during constant evaluation.
+    pub const CONST_DIV_BY_ZERO: &str = "E0024";
+    /// Remainder by zero during constant evaluation.
+    pub const CONST_REM_BY_ZERO: &str = "E0025";
+    /// Internal: a function could not be lowered to bytecode. This is a guard so a valid M0
+    /// program never silently produces an incomplete module (MILESTONE_0 step 5); it is not
+    /// expected to occur for a program accepted by the semantic analysis.
+    pub const LOWERING_FAILED: &str = "E0026";
+}
+
+/// The evaluated value of every `const`, keyed by its symbol, plus any constant-evaluation
+/// diagnostics. A `const` whose evaluation failed (e.g. overflow) has no entry.
+#[derive(Clone, Debug, Default)]
+pub struct ConstValues {
+    values: HashMap<SymbolId, Const>,
+    pub diagnostics: Diagnostics,
+}
+
+impl ConstValues {
+    #[must_use]
+    pub fn get(&self, sym: SymbolId) -> Option<&Const> {
+        self.values.get(&sym)
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+}
+
+/// Evaluates all constants (top-level first, in source order, then function-local), using the
+/// resolved semantic model to look up references to other constants.
+#[must_use]
+pub fn evaluate_consts(program: &Program, model: &SemanticModel) -> ConstValues {
+    let mut ev = Evaluator {
+        model,
+        values: HashMap::new(),
+        diags: Diagnostics::new(),
+    };
+    for item in &program.items {
+        if let Item::Const(c) = item {
+            ev.eval_const_decl(c);
+        }
+    }
+    for item in &program.items {
+        if let Item::Func(f) = item {
+            ev.eval_block_consts(&f.body);
+        }
+    }
+    ConstValues {
+        values: ev.values,
+        diagnostics: ev.diags,
+    }
+}
+
+struct Evaluator<'a> {
+    model: &'a SemanticModel,
+    values: HashMap<SymbolId, Const>,
+    diags: Diagnostics,
+}
+
+impl Evaluator<'_> {
+    fn eval_const_decl(&mut self, c: &ConstDecl) {
+        if let Some(v) = self.eval(&c.init) {
+            if let Some(sym) = self.model.decl_symbol(c.name.id) {
+                self.values.insert(sym, v);
+            }
+        }
+    }
+
+    fn eval_block_consts(&mut self, b: &Block) {
+        for st in &b.stmts {
+            self.eval_stmt_consts(st);
+        }
+    }
+
+    fn eval_stmt_consts(&mut self, st: &Stmt) {
+        match st {
+            Stmt::Const(c) => self.eval_const_decl(c),
+            Stmt::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                self.eval_block_consts(then_block);
+                if let Some(eb) = else_branch {
+                    match eb.as_ref() {
+                        ElseBranch::Block(b) => self.eval_block_consts(b),
+                        ElseBranch::If(s) => self.eval_stmt_consts(s),
+                    }
+                }
+            }
+            Stmt::While { body, .. } => self.eval_block_consts(body),
+            _ => {}
+        }
+    }
+
+    /// Evaluates a constant expression to a value, or `None` if a sub-evaluation failed (a
+    /// diagnostic has then already been recorded, or a referenced const failed earlier).
+    fn eval(&mut self, e: &Expr) -> Option<Const> {
+        match e {
+            Expr::Int { value, .. } => Some(Const::Int(*value)),
+            Expr::Float { value, .. } => Some(Const::Float(FloatBits::from_f64(*value))),
+            Expr::Bool { value, .. } => Some(Const::Bool(*value)),
+            Expr::Str { value, .. } => Some(Const::Str(value.clone())),
+            Expr::Name(ident) => {
+                let sym = self.model.use_symbol(ident.id)?;
+                self.values.get(&sym).cloned()
+            }
+            Expr::Unary { op, expr, span, .. } => self.eval_unary(*op, expr, *span),
+            Expr::Binary {
+                op, lhs, rhs, span, ..
+            } => self.eval_binary(*op, lhs, rhs, *span),
+            // A call is not a constant expression (sema rejects it, E0020); unreachable on a valid
+            // model.
+            Expr::Call { .. } => None,
+        }
+    }
+
+    fn eval_unary(&mut self, op: UnOp, expr: &Expr, span: Span) -> Option<Const> {
+        let v = self.eval(expr)?;
+        match (op, v) {
+            (UnOp::Neg, Const::Int(i)) => self.int_result(ops::int_neg(i), span),
+            (UnOp::Neg, Const::Float(f)) => Some(Const::Float(FloatBits::from_f64(
+                ops::float_neg(f.to_f64()),
+            ))),
+            (UnOp::Not, Const::Bool(b)) => Some(Const::Bool(!b)),
+            _ => None, // type-inconsistent: unreachable on a valid model
+        }
+    }
+
+    fn eval_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Option<Const> {
+        // Short-circuit operators evaluate the right operand only when needed (left to right).
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let l = self.eval(lhs)?;
+            let Const::Bool(lb) = l else { return None };
+            // `a && b` = if a then b else false ; `a || b` = if a then true else b.
+            if op == BinOp::And && !lb {
+                return Some(Const::Bool(false));
+            }
+            if op == BinOp::Or && lb {
+                return Some(Const::Bool(true));
+            }
+            let r = self.eval(rhs)?;
+            return match r {
+                Const::Bool(rb) => Some(Const::Bool(rb)),
+                _ => None,
+            };
+        }
+
+        let l = self.eval(lhs)?;
+        let r = self.eval(rhs)?;
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let nb = num_op(op);
+                match (l, r) {
+                    (Const::Int(a), Const::Int(b)) => {
+                        self.int_result(ops::int_arith(nb, a, b), span)
+                    }
+                    (Const::Float(a), Const::Float(b)) => Some(Const::Float(FloatBits::from_f64(
+                        ops::float_arith(nb, a.to_f64(), b.to_f64()),
+                    ))),
+                    _ => None,
+                }
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let c = cmp_op(op);
+                match (l, r) {
+                    (Const::Int(a), Const::Int(b)) => Some(Const::Bool(ops::int_cmp(c, a, b))),
+                    (Const::Float(a), Const::Float(b)) => {
+                        Some(Const::Bool(ops::float_cmp(c, a.to_f64(), b.to_f64())))
+                    }
+                    _ => None,
+                }
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let equal = match (l, r) {
+                    (Const::Int(a), Const::Int(b)) => a == b,
+                    // IEEE-754 equality (NaN != NaN) via the raw f64 compare.
+                    (Const::Float(a), Const::Float(b)) => a.to_f64() == b.to_f64(),
+                    (Const::Bool(a), Const::Bool(b)) => a == b,
+                    (Const::Str(a), Const::Str(b)) => a == b,
+                    _ => return None,
+                };
+                Some(Const::Bool(if op == BinOp::Ne { !equal } else { equal }))
+            }
+            BinOp::And | BinOp::Or => unreachable!("handled above"),
+        }
+    }
+
+    fn int_result(&mut self, r: Result<i64, ArithError>, span: Span) -> Option<Const> {
+        match r {
+            Ok(i) => Some(Const::Int(i)),
+            Err(e) => {
+                let (code, msg) = match e {
+                    ArithError::IntOverflow => (
+                        codes::CONST_INT_OVERFLOW,
+                        "integer overflow in constant evaluation",
+                    ),
+                    ArithError::DivByZero => (
+                        codes::CONST_DIV_BY_ZERO,
+                        "division by zero in constant evaluation",
+                    ),
+                    ArithError::RemByZero => (
+                        codes::CONST_REM_BY_ZERO,
+                        "remainder by zero in constant evaluation",
+                    ),
+                };
+                self.diags
+                    .push(Diagnostic::error(Category::Semantic, code, msg, span));
+                None
+            }
+        }
+    }
+}
+
+pub(crate) fn num_op(op: BinOp) -> NumBinOp {
+    match op {
+        BinOp::Add => NumBinOp::Add,
+        BinOp::Sub => NumBinOp::Sub,
+        BinOp::Mul => NumBinOp::Mul,
+        BinOp::Div => NumBinOp::Div,
+        BinOp::Rem => NumBinOp::Rem,
+        _ => unreachable!("num_op on a non-arithmetic operator"),
+    }
+}
+
+pub(crate) fn cmp_op(op: BinOp) -> CmpOp {
+    match op {
+        BinOp::Lt => CmpOp::Lt,
+        BinOp::Le => CmpOp::Le,
+        BinOp::Gt => CmpOp::Gt,
+        BinOp::Ge => CmpOp::Ge,
+        _ => unreachable!("cmp_op on a non-comparison operator"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Evaluates all consts in `src`, returning `(ConstValues, model)`. Requires a valid program.
+    fn eval(src: &str) -> (ConstValues, SemanticModel) {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse errors in test");
+        let model = pura_sema::analyze(&parsed.program)
+            .model
+            .expect("valid program");
+        let values = evaluate_consts(&parsed.program, &model);
+        (values, model)
+    }
+
+    /// Looks up the value of a named top-level const.
+    fn val(values: &ConstValues, model: &SemanticModel, name: &str) -> Option<Const> {
+        let sym = model.symbols().iter().find(|s| s.name == name)?.id;
+        values.get(sym).cloned()
+    }
+
+    fn err_codes(values: &ConstValues) -> Vec<String> {
+        values.diagnostics.semantic_ids()
+    }
+
+    #[test]
+    fn evaluates_int_and_reference() {
+        let (v, m) = eval("const A = 2\nconst B = A + 1\nfn main() {}");
+        assert_eq!(val(&v, &m, "A"), Some(Const::Int(2)));
+        assert_eq!(val(&v, &m, "B"), Some(Const::Int(3)));
+        assert!(!v.diagnostics.has_errors());
+    }
+
+    #[test]
+    fn evaluates_float_and_bool() {
+        let (v, m) = eval("const F = 1.5 + 0.5\nconst B = 1 < 2 && true\nfn main() {}");
+        assert_eq!(
+            val(&v, &m, "F"),
+            Some(Const::Float(FloatBits::from_f64(2.0)))
+        );
+        assert_eq!(val(&v, &m, "B"), Some(Const::Bool(true)));
+    }
+
+    #[test]
+    fn i64_min_literal_evaluates() {
+        let (v, m) = eval("const M = -9223372036854775808\nfn main() {}");
+        assert_eq!(val(&v, &m, "M"), Some(Const::Int(i64::MIN)));
+    }
+
+    #[test]
+    fn integer_overflow_is_a_diagnostic() {
+        let (v, _) = eval("const X = 9223372036854775807 + 1\nfn main() {}");
+        assert_eq!(err_codes(&v), vec!["semantic:E0023".to_string()]);
+    }
+
+    #[test]
+    fn min_div_minus_one_overflows() {
+        let (v, _) = eval("const M = -9223372036854775808\nconst N = M / -1\nfn main() {}");
+        assert!(err_codes(&v).contains(&"semantic:E0023".to_string()));
+    }
+
+    #[test]
+    fn division_by_zero_is_a_diagnostic() {
+        let (v, _) = eval("const D = 10 / 0\nfn main() {}");
+        assert_eq!(err_codes(&v), vec!["semantic:E0024".to_string()]);
+    }
+
+    #[test]
+    fn remainder_by_zero_is_a_diagnostic() {
+        let (v, _) = eval("const R = 10 % 0\nfn main() {}");
+        assert_eq!(err_codes(&v), vec!["semantic:E0025".to_string()]);
+    }
+
+    #[test]
+    fn remainder_sign_follows_dividend() {
+        let (v, m) = eval("const A = -7 % 3\nconst B = 7 % -3\nfn main() {}");
+        assert_eq!(val(&v, &m, "A"), Some(Const::Int(-1)));
+        assert_eq!(val(&v, &m, "B"), Some(Const::Int(1)));
+    }
+
+    #[test]
+    fn negative_zero_is_preserved() {
+        let (v, m) = eval("const Z = -0.0\nfn main() {}");
+        let z = val(&v, &m, "Z").unwrap();
+        assert_eq!(z, Const::Float(FloatBits((-0.0_f64).to_bits())));
+        assert_ne!(z, Const::Float(FloatBits::from_f64(0.0)), "+0.0 vs -0.0");
+    }
+
+    #[test]
+    fn short_circuit_skips_the_failing_operand() {
+        // `false && (1 / 0 == 0)` must NOT evaluate the right operand, so no div-by-zero error.
+        let (v, m) = eval("const S = false && (1 / 0 == 0)\nfn main() {}");
+        assert!(
+            !v.diagnostics.has_errors(),
+            "short-circuit avoids the division"
+        );
+        assert_eq!(val(&v, &m, "S"), Some(Const::Bool(false)));
+    }
+
+    #[test]
+    fn or_short_circuits_on_true() {
+        let (v, m) = eval("const S = true || (1 / 0 == 0)\nfn main() {}");
+        assert!(!v.diagnostics.has_errors());
+        assert_eq!(val(&v, &m, "S"), Some(Const::Bool(true)));
+    }
+
+    #[test]
+    fn nan_equality_is_false() {
+        // (0.0/0.0) is NaN; NaN == NaN is false, so the const is false.
+        let (v, m) = eval("const N = (0.0 / 0.0) == (0.0 / 0.0)\nfn main() {}");
+        assert_eq!(val(&v, &m, "N"), Some(Const::Bool(false)));
+    }
+
+    // ---- local const evaluation (scope/shadowing/uncalled/unreachable) --------
+
+    #[test]
+    fn local_const_in_scopes_evaluates_with_shadowing() {
+        // Two distinct local consts named `A` (shadowing) both evaluate to their own value.
+        let (v, m) =
+            eval("fn main() {\n  const A = 1\n  if true {\n    const A = 2\n    print(A)\n  }\n}");
+        let a_syms: Vec<_> = m.symbols().iter().filter(|s| s.name == "A").collect();
+        assert_eq!(a_syms.len(), 2, "two distinct `A` symbols");
+        assert_eq!(v.get(a_syms[0].id), Some(&Const::Int(1)));
+        assert_eq!(v.get(a_syms[1].id), Some(&Const::Int(2)));
+    }
+
+    #[test]
+    fn const_in_uncalled_function_is_still_evaluated() {
+        // `unused` is never called, but its const is still evaluated (and its overflow reported).
+        let (v, _) = eval("fn unused() { const X = 9223372036854775807 + 1 }\nfn main() {}");
+        assert!(v.diagnostics.has_errors());
+        assert!(v
+            .diagnostics
+            .semantic_ids()
+            .contains(&"semantic:E0023".to_string()));
+    }
+
+    #[test]
+    fn const_in_unreachable_block_is_still_evaluated() {
+        // Code after a `return` is unreachable (a warning), but a const there is still evaluated.
+        let (v, _) = eval("fn main() {\n  return\n  const Y = 10 / 0\n}");
+        assert!(v
+            .diagnostics
+            .semantic_ids()
+            .contains(&"semantic:E0024".to_string()));
+    }
+}

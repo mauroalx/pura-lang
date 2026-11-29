@@ -1,0 +1,164 @@
+# Bytecode Verification
+
+**Status:** IMPLEMENTED (M0.3 step 7). Crate: `pura-bytecode` (module `verify`). **Execution** is the
+VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
+
+## Objective
+
+Decide whether a [`BytecodeModule`](bytecode-instruction-set.md) is **structurally sound and safe to
+hand to an executor**, **without running it**. The verifier operates on a `BytecodeModule` from **any
+source** — the decoder, the compiler, or direct programmatic construction — and never assumes the
+module came through [`decode`](bytecode-encoding.md). `pura-bytecode` stays `std`-only, with **no
+frontend dependency** (MILESTONE_0 §12).
+
+## Entry point
+
+```
+verify(module: &BytecodeModule, natives: &NativeRegistry) -> Result<Verified<'_>, VerifyError>
+```
+
+- `NativeRegistry` is **injected**: it maps each `NativeIdx` to a `NativeSig { arity, ret }`. The
+  verifier validates `CallNative` against it **without** knowing any native's name or implementation
+  (no per-name logic, no frontend coupling). `NativeArity` is `Fixed(n)` or `AtLeast(min)` so the
+  variadic `print` (MILESTONE_0 §9.1) is expressible.
+- On success it returns a **`Verified<'a>` witness** that borrows the module immutably (see
+  *Execution boundary*), plus the list of `VmObligation`s the runtime must still discharge.
+- On failure it returns a typed `VerifyError` (`Display` + `Error`); verification **never panics**.
+
+## What is verified (four concerns)
+
+### 1. Structural validity — every instruction, including unreachable ones
+Constant / function / native indices in range (reusing the **shared** `const_in_range` /
+`func_in_range` / `offset_in_range` predicates, so decoder and verifier never diverge); every register
+operand within `[0, num_registers)`; call argument windows `[base, base + argc)` checked with
+**64-bit arithmetic** so `base + argc` cannot wrap and must fit the frame; call **arity** against the
+callee's `arity` (for `Call`) or the registry contract (for `CallNative`). These apply to *all*
+instructions — an unreachable instruction with a bad index is still rejected.
+
+### 2. Control-flow analysis
+A minimal CFG per function: entry = instruction 0; successors are `Return` → none, `Jump` → target,
+`JumpIfFalse` → {fallthrough, target}, everything else → fallthrough. BFS reachability marks live
+instructions. A reachable, non-terminator instruction whose fallthrough would leave the code
+(`successor == code_len`) is an **`InvalidFallthrough`** error. Jumps, joins, and **backedges/loops**
+are represented; an **infinite-but-valid loop is accepted** — the verifier does **not** prove
+termination and must not reject a program merely for not terminating.
+
+### 3. Definite register initialization (the core safety guarantee)
+A conservative, **fixpoint "must" dataflow**. The entry state initializes parameters `[0, arity)`
+(type unknown — the v1 format carries no signatures) and leaves the rest uninitialized. The transfer
+function marks an instruction's destination initialized with its result type. At control-flow joins
+the states are combined by **intersection** (`meet`): a register is initialized only if initialized on
+**every** incoming path. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
+convergence). After convergence, a final pass checks that every reachable instruction reads only
+registers initialized on all paths reaching it; otherwise **`UseOfUninitializedRegister`**. An
+uninitialized register is **not** `Unit`, `nil`, or any language value.
+
+### 4. Static type safety where the v1 format permits
+Each register carries an abstract type in the two-point lattice `Ty(ValTy) ⊐ Unknown` ("not yet
+reached in the fixpoint" is the absence of a frame, not a type). `LoadConst` gives the constant's
+exact type; the typed opcodes give their result types (`IntArith` → `Int`, comparisons → `Bool`, …);
+`Move` propagates its source's type. For each typed operand the verifier:
+
+- **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
+- **accepts** an `Unknown` type (a parameter, a call result, or a join of two different concrete
+  types) but records a **`VmObligation::DynamicTypeCheck`** — the VM **must** check the runtime type.
+
+No gap is left to silent assumption: definite initialization is always enforced, and every
+unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
+
+## Algorithm & complexity (VP13 — resource safety)
+
+The initialization frame is a **sparse map** of only the registers written in the function **body**;
+parameters are an implicit baseline (`r < arity`), resolved on lookup. Crucially, **no structure is
+sized to `num_registers` or to a register-index magnitude** — a module that declares a huge
+`num_registers` (possible for a directly-constructed module) therefore cannot make the verifier
+allocate a huge frame. Per function with `I` instructions and `W` body-written registers
+(`W ≤ I`, and `W ≪ I` in practice): structural pass `O(I)`; CFG/reachability `O(I)` (successors ≤ 2);
+the fixpoint stores one map of ≤ `W` entries per instruction (`O(I·W)` space — **not** linear: the
+aggregate of the fixpoint states is `I × W`) and converges in `O(I·W)` meets, each `O(W)`, so time is
+`O(I·W²) ≤ O(I³)` worst case, **independent of `num_registers` and of how large any register index is**. All structures are **proportional to the code** (already in
+memory). Checked `base + argc` uses 64-bit arithmetic. This is the verifier's own **resource safety**,
+a *separate* concern from decoder **load limits** (see *Limit layers*). An explicit **verifier budget**
+(max instructions / fixpoint work, with a controlled `VerifyError` on exceed) is **implemented** as a
+configurable admissibility budget; its default thresholds are **ratified provisionally for M0**
+(revisable per milestone), **not** hard-coded here.
+
+## Native-contract binding and the execution boundary (VP12 / VP16)
+
+`verify(module, natives)` returns a **`Verified<'a>`** witness that borrows **both the module and the
+native registry** immutably for `'a`. Consequences:
+
+- **No forgery / no silent invalidation (VP16).** The struct's fields are private and it has no public
+  constructor, so a `Verified` can only come from `verify`. Because it holds shared borrows, **neither
+  the module nor the registry can be mutated or replaced** while the witness lives; obligations are
+  exposed only as a shared slice, so a consumer cannot remove or alter them. Two `compile_fail`
+  doctests pin this (a forged literal and a mutate-while-borrowed both fail to compile).
+- **Single source of native contracts (VP12).** The witness carries the exact registry it was verified
+  against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The future VM must execute
+  against a registry **equal** to that one — same `NativeIdx` identity/ordering, arity, and return
+  types — so the native contracts used at execution match those used at verification. The compiler,
+  verifier, and VM thus share one registry contract (owned by `pura-bytecode`, injected by the caller).
+
+A successful verification means **structurally sound, control-flow valid, definitely-initialized, and
+type-checked where statically possible** — it does **not** mean the module will terminate, nor that it
+is safe to run without runtime resource controls. The verifier is **not** a sandbox. The VM’s mandatory
+obligations (require a `Verified`, match the registry, discharge every obligation) are tracked as a
+pending work item; **an undischarged obligation is not evidence of safe execution.**
+
+## VM obligations (VP15)
+
+Each obligation names the function, instruction, and the operand/condition it concerns:
+
+| Obligation | Identifies | The VM must |
+|------------|-----------|-------------|
+| `DynamicTypeCheck { func, pc, reg, expected }` | a typed operand / condition read of a statically-unknown-typed register | check `reg`'s runtime type is `expected` |
+| `CallArgumentTypes { func, pc, base, argc }` | a call's argument window `[base, base+argc)` | check each argument against the callee's runtime signature |
+| `CallReturnType { func, pc }` | a call result whose type the v1 format does not carry | own the returned value's runtime type |
+
+These cover typed operations, conditions, calls, arguments, returns, and native calls to the extent
+the v1 metadata allows; the rest is the callee's/native's runtime signature, which the VM holds.
+
+## Limit layers (unchanged separation)
+
+The four limit responsibilities from [bytecode-encoding.md](bytecode-encoding.md) remain distinct:
+**(1) format representability** (encoder), **(2) decoder load limits** (enforced at decode time —
+**not** moved onto the verifier), **(3) admissibility** (this verifier, with its own budget),
+**(4) execution limits** (VM, M0.4). The verifier bounds its own memory/CPU but does **not** substitute
+decoder load limits.
+
+## Known gaps (documented, not silent)
+
+- **Partial static typing (KL-0013).** The v1 format has no function/parameter signatures, so types of
+  parameters and of `Call`/`CallNative` results are `Unknown` and become `DynamicTypeCheck`
+  obligations. Return-type compatibility across calls is likewise a VM obligation. Strengthening this
+  statically would require carrying signatures in the format — a future format revision,
+  not done here.
+- The verifier does not prove termination (by design).
+
+## Testing
+
+`pura-bytecode` unit tests build modules **directly** (no decoder) for: valid minimal/branching/loop
+(backedge)/recursion modules; initialization on all paths vs. only one path; register-out-of-frame;
+const index out of range; invalid call argument range; `Call` and `CallNative` arity mismatch; invalid
+native index; invalid jump target; invalid fallthrough; a structurally invalid **unreachable**
+instruction; a verifiable type mismatch; empty function; and the `Verified` witness.
+
+Complementary review regressions (VP13–VP16): **huge `num_registers`** (`u32::MAX`) with an
+uninitialized high-register read is rejected cheaply, and with a valid high-register write/read
+verifies — **no allocation proportional to `num_registers`** (these would OOM under a dense frame);
+**a loop-body write does not justify an invalid read on the first iteration**; a **backedge to the
+entry** instruction preserves parameter initialization yet does not justify a header read of a
+body-only register; **nested joins with multiple predecessors** verify; `CallArgumentTypes` /
+`CallReturnType` / `DynamicTypeCheck` obligations identify func/pc/operand. Two `compile_fail`
+doctests pin witness integrity (no forged literal; no mutate-while-borrowed).
+
+`pura-compile` integration test (`tests/verify_real.rs`): real compiled M0 programs verify, decoded
+modules verify identically (origin-independence), and a tampered real module (injected uninitialized
+read) is rejected. No auxiliary VM is used — structural/semantic verification is kept distinct from
+execution, which is exercised separately by the **M0.4 runtime** (whose evidence is bounded by its
+tested classes). Finite tests are not a proof of total robustness.
+
+## References
+
+`MILESTONE_0.md` §7/§11, RFC-0002, [bytecode-instruction-set.md](bytecode-instruction-set.md),
+[bytecode-encoding.md](bytecode-encoding.md), [lowering-and-registers.md](lowering-and-registers.md).

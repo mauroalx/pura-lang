@@ -1,0 +1,4 @@
+fn main() {
+  const L = 7
+  let x = L
+}

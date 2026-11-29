@@ -1,0 +1,1 @@
+fn main() { let b = (true && false) || (1 < 2) }

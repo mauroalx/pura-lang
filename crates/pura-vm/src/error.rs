@@ -1,0 +1,216 @@
+//! Typed VM errors (M0.4 Batch 1, step 1 — present from the start).
+//!
+//! A `VmError` is a **controlled** failure: a language-level Pura failure (overflow, divide-by-zero,
+//! type error, resource limit) or a boundary/resource rejection. It is **never** a Rust `panic!`,
+//! `abort`, or UB. Each carries `{ func, pc }` where applicable, so the outer layer can map it to a
+//! source span via the source map (the VM stays frontend-independent). The full taxonomy is defined
+//! now as the contract surface; some variants are produced by later Batch-1 steps and by Batch 2/3.
+
+use std::fmt;
+
+use pura_bytecode::ValTy;
+
+/// A controlled virtual-machine failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmError {
+    /// The module has no executable entry point (`main`).
+    NoEntryPoint,
+    /// A function's register window exceeds the allowed frame size (checked **before** allocation).
+    FrameTooLarge { func: u32, requested: u32, max: u32 },
+    /// The call stack grew past the allowed depth.
+    CallDepthExceeded { max: u32 },
+    /// The aggregate register count across all active frames would exceed the allowed total (R2).
+    TotalFrameRegistersExceeded { max: u64 },
+    /// The instruction-step budget was exhausted (e.g. a non-terminating loop under a budget).
+    StepBudgetExceeded { max: u64 },
+    /// A register read found an uninitialized slot (defense in depth; the verifier forbids this on
+    /// reachable paths).
+    UninitializedRegister { func: u32, pc: u32, reg: u32 },
+    /// A typed instruction found an operand of the wrong runtime type (tag mismatch).
+    TypeError {
+        func: u32,
+        pc: u32,
+        expected: ValTy,
+        found: ValTy,
+    },
+    /// Checked integer overflow (`i64`).
+    IntOverflow { func: u32, pc: u32 },
+    /// Integer division by zero.
+    DivByZero { func: u32, pc: u32 },
+    /// Integer remainder by zero.
+    RemByZero { func: u32, pc: u32 },
+    /// Writing program output failed (e.g. a broken stdout pipe).
+    OutputWriteFailed { func: u32, pc: u32 },
+    /// A `CallNative` named a native with no implementation in the host (never a silent success).
+    NativeNotFound { func: u32, pc: u32, native: u32 },
+    /// The native host's contracts do not match the registry the module was verified against.
+    NativeRegistryMismatch,
+    /// A native received an argument of a non-printable / unsupported type.
+    NotPrintable { func: u32, pc: u32, found: ValTy },
+    /// A native implementation returned a value whose type violates its declared return contract (R7).
+    NativeReturnContract {
+        func: u32,
+        pc: u32,
+        expected: ValTy,
+        found: ValTy,
+    },
+    /// An opcode whose execution belongs to a later batch (controlled, not a panic). Removed as the
+    /// dispatcher is completed.
+    NotYetImplemented {
+        func: u32,
+        pc: u32,
+        opcode: &'static str,
+    },
+}
+
+fn ty_name(t: ValTy) -> &'static str {
+    match t {
+        ValTy::Int => "Int",
+        ValTy::Float => "Float",
+        ValTy::Bool => "Bool",
+        ValTy::Str => "Str",
+        ValTy::Unit => "Unit",
+    }
+}
+
+impl fmt::Display for VmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use VmError as E;
+        match self {
+            E::NoEntryPoint => write!(f, "no entry point (no `main`)"),
+            E::FrameTooLarge {
+                func,
+                requested,
+                max,
+            } => write!(
+                f,
+                "function {func}: frame of {requested} registers exceeds the limit of {max}"
+            ),
+            E::CallDepthExceeded { max } => write!(f, "call depth exceeded the limit of {max}"),
+            E::TotalFrameRegistersExceeded { max } => {
+                write!(f, "aggregate active registers exceeded the limit of {max}")
+            }
+            E::StepBudgetExceeded { max } => write!(f, "instruction budget of {max} exhausted"),
+            E::UninitializedRegister { func, pc, reg } => write!(
+                f,
+                "function {func} instr {pc}: read of uninitialized register r{reg}"
+            ),
+            E::TypeError {
+                func,
+                pc,
+                expected,
+                found,
+            } => write!(
+                f,
+                "function {func} instr {pc}: type error (expected {}, found {})",
+                ty_name(*expected),
+                ty_name(*found)
+            ),
+            E::IntOverflow { func, pc } => {
+                write!(f, "function {func} instr {pc}: integer overflow")
+            }
+            E::DivByZero { func, pc } => write!(f, "function {func} instr {pc}: division by zero"),
+            E::RemByZero { func, pc } => write!(f, "function {func} instr {pc}: remainder by zero"),
+            E::OutputWriteFailed { func, pc } => {
+                write!(f, "function {func} instr {pc}: output write failed")
+            }
+            E::NativeNotFound { func, pc, native } => write!(
+                f,
+                "function {func} instr {pc}: native {native} has no implementation"
+            ),
+            E::NativeRegistryMismatch => write!(
+                f,
+                "native host contracts do not match the verified registry"
+            ),
+            E::NotPrintable { func, pc, found } => write!(
+                f,
+                "function {func} instr {pc}: argument of type {} is not printable",
+                ty_name(*found)
+            ),
+            E::NativeReturnContract {
+                func,
+                pc,
+                expected,
+                found,
+            } => write!(
+                f,
+                "function {func} instr {pc}: native returned {} but its contract declares {}",
+                ty_name(*found),
+                ty_name(*expected)
+            ),
+            E::NotYetImplemented { func, pc, opcode } => write!(
+                f,
+                "function {func} instr {pc}: opcode `{opcode}` not yet implemented (later batch)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_variant_displays() {
+        // Constructs each variant (also keeps the full taxonomy exercised).
+        let all = [
+            VmError::NoEntryPoint,
+            VmError::FrameTooLarge {
+                func: 0,
+                requested: 9,
+                max: 4,
+            },
+            VmError::CallDepthExceeded { max: 8 },
+            VmError::TotalFrameRegistersExceeded { max: 100 },
+            VmError::StepBudgetExceeded { max: 10 },
+            VmError::UninitializedRegister {
+                func: 0,
+                pc: 1,
+                reg: 2,
+            },
+            VmError::TypeError {
+                func: 0,
+                pc: 1,
+                expected: ValTy::Int,
+                found: ValTy::Str,
+            },
+            VmError::IntOverflow { func: 0, pc: 1 },
+            VmError::DivByZero { func: 0, pc: 1 },
+            VmError::RemByZero { func: 0, pc: 1 },
+            VmError::OutputWriteFailed { func: 0, pc: 1 },
+            VmError::NativeNotFound {
+                func: 0,
+                pc: 1,
+                native: 3,
+            },
+            VmError::NativeRegistryMismatch,
+            VmError::NotPrintable {
+                func: 0,
+                pc: 1,
+                found: ValTy::Unit,
+            },
+            VmError::NativeReturnContract {
+                func: 0,
+                pc: 1,
+                expected: ValTy::Unit,
+                found: ValTy::Int,
+            },
+            VmError::NotYetImplemented {
+                func: 0,
+                pc: 1,
+                opcode: "Call",
+            },
+        ];
+        for e in &all {
+            assert!(!e.to_string().is_empty());
+        }
+        assert!(all
+            .iter()
+            .any(|e| e.to_string().contains("expected Int, found Str")));
+        assert!(all
+            .iter()
+            .any(|e| e.to_string().contains("aggregate active registers")));
+    }
+}

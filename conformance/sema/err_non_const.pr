@@ -1,0 +1,3 @@
+fn main() {}
+const K = f()
+fn f() -> Int { return 1 }

@@ -1,0 +1,62 @@
+# Third-party actions are pinned to full commit SHAs (see the `# v4` comment on each `uses:`), kept
+# current by Dependabot (github-actions). The Rust toolchain is pinned by rust-toolchain.toml.
+#
+# Toolchain is pinned by rust-toolchain.toml (1.95.0 + rustfmt + clippy); rustup honors it
+# automatically, so no third-party toolchain action is needed (minimal action surface).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege: read-only token by default; jobs add nothing.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (pinned 2026-11-29; Dependabot-maintained)
+      - run: rustc --version && cargo --version
+      - run: cargo fmt --all -- --check
+
+  lint:
+    name: clippy + check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (pinned 2026-11-29; Dependabot-maintained)
+      - run: cargo check --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [debug, release]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (pinned 2026-11-29; Dependabot-maintained)
+      - name: cargo test
+        run: |
+          if [ "${{ matrix.profile }}" = "release" ]; then
+            cargo test --workspace --locked --release
+          else
+            cargo test --workspace --locked
+          fi
+
+# NOTE: the standalone `fuzz/` crate (separate workspace, nightly, development-only) is NOT part of
+# active CI. Conformance fixtures run as part of `cargo test` (the conformance/* integration tests in
+# the workspace).

@@ -1,0 +1,2 @@
+const K = 2 + 3
+fn main() { let x = K }

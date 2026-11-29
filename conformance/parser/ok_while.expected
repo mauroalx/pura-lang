@@ -1,0 +1,2 @@
+OK
+(program (fn main (params) (block (var n (int 3)) (while (binary > (name n) (int 0)) (block (assign n (binary - (name n) (int 1))))))))

@@ -1,0 +1,53 @@
+name: Bug report
+description: Report incorrect behavior in the Pura-Lang implementation.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Do **not** report security vulnerabilities here — use private
+        vulnerability reporting (see SECURITY.md). Pura-Lang is EXPERIMENTAL (M0).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Observed behavior vs. expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest `.pr` program / command that reproduces it.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `pura --version` or the commit SHA.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, architecture, Rust toolchain (if building from source).
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Confirmations
+      options:
+        - label: This is not a security vulnerability (those go to private reporting).
+          required: true
+        - label: I searched existing issues.
+          required: true

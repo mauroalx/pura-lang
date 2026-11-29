@@ -1,0 +1,64 @@
+(* Pura-Lang — Normative grammar for Milestone 0 (EBNF).
+   Normative source: docs/architecture/MILESTONE_0.md. M0 constructs only.
+   Statement terminators: ';' OR a newline OR '}' / EOF (deterministic, no "magic" ASI).
+   Operator precedence (lowest binds weakest): || < && < (== !=) < (< <= > >=)
+     < (+ -) < (* / %) < unary(- !) < call/primary. All binary operators are left-associative. *)
+
+program      = { item } EOF ;
+
+item         = func_decl | const_decl ;
+
+func_decl    = "fn" IDENT "(" [ params ] ")" [ "->" type ] block ;
+params       = param { "," param } [ "," ] ;
+param        = IDENT ":" type ;
+
+const_decl   = "const" IDENT [ ":" type ] "=" expr term ;
+
+type         = IDENT ;   (* M0: Int | Float | Bool | String | Unit — validated in M0.2 *)
+
+block        = "{" { stmt } "}" ;
+
+stmt         = binding_stmt
+             | const_decl
+             | assign_stmt
+             | if_stmt
+             | while_stmt
+             | return_stmt
+             | expr_stmt ;
+
+binding_stmt = ( "let" | "var" ) IDENT [ ":" type ] "=" expr term ;
+assign_stmt  = IDENT "=" expr term ;              (* assignment to an existing variable *)
+if_stmt      = "if" expr block [ "else" ( block | if_stmt ) ] ;
+while_stmt   = "while" expr block ;
+return_stmt  = "return" [ expr ] term ;
+expr_stmt    = expr term ;
+
+term         = ";" | NEWLINE | &( "}" | EOF ) ;   (* statement terminator *)
+
+(* Expressions (Pratt). *)
+expr         = or_expr ;
+or_expr      = and_expr { "||" and_expr } ;
+and_expr     = eq_expr  { "&&" eq_expr } ;
+eq_expr      = cmp_expr { ( "==" | "!=" ) cmp_expr } ;
+cmp_expr     = add_expr { ( "<" | "<=" | ">" | ">=" ) add_expr } ;
+add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
+mul_expr     = unary    { ( "*" | "/" | "%" ) unary } ;
+unary        = ( "-" | "!" ) unary | primary ;
+primary      = INT | FLOAT | STRING | "true" | "false"
+             | IDENT
+             | call
+             | "(" expr ")" ;
+call         = IDENT "(" [ expr { "," expr } [ "," ] ] ")" ;
+
+(* Lexical. *)
+IDENT        = ( "_" | ascii_letter ) { "_" | ascii_letter | ascii_digit } ;  (* ASCII in M0.1 *)
+INT          = ascii_digit { ascii_digit } ;                                   (* must fit in i64 *)
+FLOAT        = ascii_digit { ascii_digit } "." ascii_digit { ascii_digit } [ exponent ]
+             | ascii_digit { ascii_digit } exponent ;
+exponent     = ( "e" | "E" ) [ "+" | "-" ] ascii_digit { ascii_digit } ;
+STRING       = '"' { char | escape } '"' ;        (* no unescaped newline *)
+escape       = "\\" ( "n" | "t" | "r" | "\\" | '"' | "0" ) ;
+comment      = "//" { not_newline } ;             (* ignored *)
+
+(* Outside M0 (rejected with a diagnostic): objects, modules, generics, declarative UI,
+   string interpolation, lookaround, macros, etc. *)

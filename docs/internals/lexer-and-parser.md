@@ -1,0 +1,86 @@
+# Lexer and Parser
+
+**Status:** IMPLEMENTED (M0 subset). Crates: `pura-lexer`, `pura-parser`. Spec: RFC-0001 (grammar),
+`docs/spec/grammar-m0.ebnf`, ADR-0021 (hand-written lexer), `MILESTONE_0.md` §6.
+
+## Lexer (`pura-lexer`)
+
+### Objective
+
+Turn UTF-8 source into a token stream with precise **byte-offset** spans and lexical diagnostics.
+
+### Decision (NORMATIVE, ADR-0021 / Reuse First)
+
+A **hand-written** lexer (no external dependency) was chosen over `logos` for full control of byte
+spans (T-N) and diagnostics; `logos` is kept in reserve for a future performance need. This is a
+deliberate, documented trade-off, not a performance claim.
+
+### Internals
+
+- Input is pre-indexed into `(byte_offset, char)` pairs; `offset()` gives the current byte offset.
+- `lex(src) -> Lexed { tokens, diagnostics }`; the stream always ends with `Eof`.
+- Token kinds (`TokenKind`): keywords (`fn/let/var/const/if/else/while/return/true/false`),
+  `Ident`, `Int(i64)`, `IntMinMag`, `Float(f64)`, `Str`, punctuation/operators, `Eof`.
+- **Integer literals are parsed by magnitude (`u64`)**: a value `== i64::MAX + 1` becomes the
+  special `IntMinMag` token, so `-9223372036854775808` (`i64::MIN`) is representable while the bare
+  positive literal is a range error. Sign folding is the parser's job (T-B/T-C).
+- ASCII identifiers only in M0 (`KL-0001`); Unicode is allowed in strings and comments.
+
+### Diagnostics (stable codes)
+
+`L0001` unexpected character · `L0002` unterminated string · `L0003` invalid escape · `L0004`
+integer out of `i64` range · `L0005` lone `&`/`|` · `L0007` exponent without digits · `L0008`
+invalid float literal.
+
+## Parser (`pura-parser`)
+
+### Objective
+
+Build the AST from the token stream, with deterministic precedence/associativity and error recovery.
+
+### Strategy (NORMATIVE, MILESTONE_0 §6)
+
+- **Recursive descent** for items/statements + a **Pratt parser** for expressions (deterministic
+  binding powers, T-K; all binary operators are left-associative).
+- **Statement termination** is deterministic: `;` **or** a newline **or** `}`/`EOF` (no JavaScript
+  ASI ambiguity). Newline detection uses `SourceFile::different_lines` over byte offsets.
+- **Error recovery** by synchronization to the next statement/item boundary.
+- **Syntax depth limit** `MAX_SYNTAX_DEPTH = 256` (T-O): `enter()`/`leave()` guard every recursive
+  descent so malformed deeply-nested input yields `S0007` instead of a stack overflow.
+
+### Node identity (M0.3)
+
+The parser assigns a deterministic `NodeId` to each `Expr` and `Ident` as it constructs them (a
+monotonic counter). A `Name` expression reuses its inner `Ident`'s id. The node count is bounded by
+the token count, itself bounded by the `u32` byte-offset span invariant — a *justification* for why
+overflow is not expected, **not a proof** that removes the guard: the counter uses `checked_add` and,
+on the (unreachable in practice) exhaustion of the `u32` space, reports a **controlled** `S0008`
+diagnostic once (the parse is then in error) instead of panicking or wrapping. See
+[ast-and-semantic-model.md](ast-and-semantic-model.md).
+
+### Diagnostics (stable codes)
+
+`S0001` non-item at top level · `S0002` identifier expected · `S0003` expected token · `S0004`
+expression expected · `S0005` missing statement terminator · `S0006` type expected · `S0007`
+maximum syntax depth exceeded · `S0008` program too large (AST node-id space exhausted).
+
+## Data structures
+
+- `Token { kind, span }`, `Lexed { tokens, diagnostics }`.
+- `Parsed { program, diagnostics }`; `parse_source(name, src) -> (SourceFile, Parsed)`.
+
+## Invariants
+
+- Every token and node carries a byte-offset `Span`.
+- The i64::MIN boundary is handled without overflow (magnitude parsing + parser sign folding).
+- Deeply nested input never overflows the stack (depth guard).
+
+## Testing
+
+Unit tests next to each crate; implementation-independent fixtures in `conformance/parser/`
+(`.pr` + `.expected`, golden S-expressions for OK and `category:code` subsets for ERR). The depth
+limit, i64::MIN boundaries, and multiline statement termination each have explicit tests.
+
+## References
+
+RFC-0001, ADR-0021, `docs/spec/grammar-m0.ebnf`, `MILESTONE_0.md` §3/§6, `KL-0001`.

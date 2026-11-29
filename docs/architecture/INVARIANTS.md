@@ -1,0 +1,105 @@
+# INVARIANTS — Cross-cutting architectural invariants
+
+> The single source of the guarantees that cut across multiple RFCs, binding each invariant to the responsible
+> RFC. Phase 0 — everything is **specification**; nothing is implemented.
+
+## Transparency mantra
+
+> **Specified does not mean implemented.**
+> **Implemented does not mean conformant.**
+> **Conformant does not mean stable.**
+> **Known limitations do not excuse safety violations.**
+
+Operational consequence: separate states for **specification** (RFC), **implementation** (feature matrix),
+**conformance** (tests, ADR-0016), and **maturity/stability**. Known limitations **never** justify violating
+mandatory invariants (I3–I8 of safety/memory/isolation).
+
+## Guiding principle
+
+**Design for future complexity without implementing it in the present.** Pura-Lang must not be born obliged to
+have a sophisticated concurrent collector, complex ownership, and a highly-optimized value representation
+**before it can add two numbers**.
+
+**Minimal core first:** the first functional bytecode execution does **not** require full OOP, concurrency,
+concurrent cycle collection, FFI, or a Desktop SDK. Prioritize a **minimal, correct, testable, extensible, and
+measurable** core.
+
+## The three decision categories
+
+Every statement in the RFCs must be classified as:
+
+1. **Mandatory semantic contract** — guaranteed observable behavior; does not change without a new RFC. (E.g.
+   sound null safety; no silent loss of financial precision.)
+2. **Initial implementation strategy** — how we start; it can be swapped without changing the contract. (E.g.
+   dispatch via `match`; tagged union; vtables.)
+3. **Future optimization conditioned on benchmarks** — enters only with evidence. (E.g. NaN-boxing; inline
+   caching; concurrent cycle collector; universal zero-copy.)
+
+> An internal optimization does **not** become a permanent architectural obligation without need.
+
+## Protocol for empirical questions (Zero Code)
+
+For each question requiring validation, define **now**: hypothesis, methodology, metrics, and acceptance
+criteria. **Prototype/benchmark execution occurs only after explicit authorization to leave the Zero-Code
+phase.**
+
+## Invariants (each bound to its responsible RFC)
+
+| # | Invariant | Category | Responsible RFC |
+|---|-----------|----------|-----------------|
+| I1 | Value **representation and semantics** (separate observable semantics from physical representation) | Contract (semantics) / Strategy (physical) | RFC-0002, RFC-0003 |
+| I2 | **Identity, equality, and aliases** (records = value/structural equality; classes = identity) | Contract | RFC-0005, RFC-0003 |
+| I3 | Sound **null safety** (non-null by default; guarantees preserved after a boundary) | Contract | RFC-0003 |
+| I4 | **Transitive immutability** (binding ≠ object ≠ transitive; `let` does not guarantee sendability) | Contract | RFC-0003, RFC-0004 |
+| I5 | **Ownership and lifetime** (move/consume; use-after-move; exclusivity for zero-copy) | Contract | RFC-0004, RFC-0003 |
+| I6 | **Worker isolation** (no shared mutable state; no GIL) | Contract | RFC-0004, RFC-concurrency |
+| I7 | **Safety at boundaries** (dynamic and FFI; checks; safe publication; happens-before) | Contract | RFC-0003, RFC-0004 |
+| I8 | **Observable opcode semantics** (specialization preserves exactly the semantics, incl. errors/overflow) | Contract | RFC-0002, RFC-0003 |
+| I9 | **Error propagation** (recoverable result + panic; behavior in workers/FFI) | Contract | RFC-error-model, RFC-0004 |
+| I10 | **Compiler ↔ VM compatibility** (bytecode/ABI versioning; validator) | Contract | RFC-0002, RFC-versioning |
+| I11 | **Deterministic native-resource cleanup** (DB connections, files, sockets, GUI handles): explicit lifecycle, scope/explicit close, **not** relying only on RC/cycles; not freely transferable between workers | Contract | **RFC-0011**, RFC-0008, RFC-0004 |
+| I12 | **Process global state × worker isolation** (env, CWD, CLI, stdin/out/err, locale, exit): no implicit global changes affecting other workers; evaluate immutable snapshots; CWD does not resolve modules | Contract | RFC-0009, RFC-0007 |
+| I13 | **TC-1 — Cancellation generation/epoch** (single source): a result/effect/write is applied only if the generation = current; stale is discarded; cancelling ≠ undoing an external effect | Contract | RFC-0006/0010/0012/0014 |
+| I14 | **TC-2 — Canonical Decimal** (single source, RFC-0003): a canonical textual representation at all boundaries, with no intermediate Float | Contract | RFC-0003/0008/0014 |
+| I15 | **TC-3 — worker→UI marshalling** (single mechanism): cross-context updates only by a message to the owner's queue; workers do not touch another context's UI/state; no GIL | Contract | RFC-0006/0012, SDK |
+| I16 | **TC-4 — Error aggregation + cleanup** (shared): preserve the primary cause, aggregate secondary ones, LIFO cleanup, bounded panic-in-cleanup | Contract | RFC-0011/0013 |
+| I17 | **ResolvedDependencyGraph**: the compiler consumes a **resolved, explicit dependency graph independent** of the resolver/registry/crate (package+module+declaration identities, relations, aliases); type identity includes the full resolved-package identity; no implicit downloads | Contract | RFC-0018/0007, ADR-0020 |
+
+> Each invariant will have **conformance cases** (ADR-0016) before being considered guaranteed.
+
+## Items explicitly reclassified as NON-mandatory at the start
+
+- A **concurrent** cycle collector (Bacon–Rajan) → **a strategy to compare** (vs incremental local collection at
+  safepoints / trial deletion); not mandatory in the first implementation.
+- **Universal zero-copy**, **wait-free reads**, **bounded latency**, **absolute absence of leaks** → **goals/
+  optimizations**, not promises (they require specification + evidence).
+- **NaN-boxing**, **inline caching**, **devirtualization**, **computed goto** → future optimizations conditioned
+  on profiling/benchmarks.
+- Full OOP, concurrency, FFI, and Desktop SDK → **not** required for the first functional bytecode execution.
+
+## Approved cross-cutting contracts (RFCs 0009–0011)
+
+References, not duplication (details in the RFCs):
+
+- **Four levels** (RFC-0009): Core · VM/Runtime · Standard Library · Desktop SDK/ecosystem. **A fundamental type
+  ≠ a VM representation**.
+- **I/O capabilities** (RFC-0010): Read/Write/Seek/Flush/Close (+async) as independent interfaces; the absence of
+  a capability ≠ a temporary failure; `flush` ≠ durability; **no universal zero-copy**.
+- **Text/binary** (RFC-0010): String (valid Unicode) · Bytes (immutable) · ByteBuffer (mutable); UTF-8 default;
+  no silent substitution of invalid data.
+- **Resource lifecycle** (RFC-0011/I11): `using` (scope, LIFO) + complementary `defer`; states
+  Open/Closing/Closed/Failed/Invalid; **closing ≠ completing an operation**; close idempotence; **cleanup is not
+  universally guaranteed** under panic/abort/kill — document the cases without a guarantee; finalizers only
+  complementary.
+- **Process global state** (RFC-0009/I12): immutable per-category snapshots; not a universal solution for
+  resources with external effects.
+
+**No absolute guarantees:** no RFC promises total safety, absence of leaks, zero-copy, instantaneous
+cancellation, or universal cleanup — all with conditions + evidence. Public contracts are **independent** of the
+Rust crates. Each normative contract needs **observable criteria + negative cases** (conformance, ADR-0016).
+
+## Dependencies: specification vs implementation
+
+Distinguish a **specification dependency** (one RFC needs another's contract) from an **implementation
+dependency** (build order). The RFC dependency graph must be reviewed to eliminate inconsistencies (see the
+dependency matrix).

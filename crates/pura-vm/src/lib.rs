@@ -1,0 +1,29 @@
+//! Register virtual machine for the Milestone-0 subset of Pura-Lang (M0.4).
+//!
+//! **Batch 1 — VM Foundation (steps 1–3).** This crate establishes the runtime **value /
+//! reference-counting** model, the **register / frame / execution-state** infrastructure, and the
+//! **execution boundary**. Full instruction **dispatch** (arithmetic, control flow, calls) is
+//! **Batch 2**.
+//!
+//! **Independence.** `pura-vm` depends on `pura-bytecode` only; it does **not** depend on the
+//! frontend/compiler. Associating a runtime error with a source span is the outer layer's job.
+//!
+//! **Type safety.** Values carry an intrinsic tag checked at each typed instruction; see
+//! `docs/internals/vm-type-safety.md` for why this is sufficient without format signatures.
+
+pub mod error;
+pub mod exec;
+pub mod frame;
+pub mod limits;
+pub mod native;
+pub mod value;
+
+#[cfg(test)]
+mod functional_tests;
+
+pub use error::VmError;
+pub use exec::run;
+pub use frame::{ExecState, Frame};
+pub use limits::Limits;
+pub use native::{NativeFailure, NativeHost};
+pub use value::{Slot, Value};

@@ -1,0 +1,142 @@
+# VM Runtime
+
+**Status:** IMPLEMENTED (M0.4). Batches 1–4 implemented (foundation, execution engine, functional
+runtime, runtime conformance & final checkpoint). Crates: `pura-vm` (runtime), `pura-cli` (driver).
+Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
+
+## Boundary & dependencies
+
+- `pura-vm` depends on **`pura-bytecode` only** (verified by `cargo tree`); it does **not** depend on
+  the frontend/compiler. Execution is reachable **only** through [`run`](../../crates/pura-vm/src/exec.rs),
+  which takes a `Verified` witness — there is no public path to run unverified bytecode.
+- `pura-cli` is the **outer coordination layer**: it assembles Source → … → Verification → VM, holds
+  the **source map**, and maps a runtime error (`func`/`pc`) to a source span. The VM never touches
+  the frontend or the terminal directly.
+
+## Execution model
+
+A register machine over the VM's own **frame stack** (an iterative dispatch loop — recursion does
+**not** use the native Rust stack). State: a `Frame { registers: Vec<Slot>, pc, return_dst }` per
+activation; a call stack; an aggregate register counter; and a global step counter. `Slot` is
+`Uninitialized | Value`; `Value` is `Int(i64) | Float(f64) | Bool | Str(Rc<str>) | Unit`
+(`size_of::<Value>() = size_of::<Slot>() = 24` bytes on x86-64). `Move` is a copy / `Rc` share, not an
+ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-eval and runtime share
+one semantics. Typed operands are checked against the value's intrinsic tag at use
+(`vm-type-safety.md`); a mismatch is a controlled `TypeError`.
+
+## Native integration (R6)
+
+Natives dispatch generically through a [`NativeHost`] table — **no per-native dispatcher change, no
+`print` opcode**. Each entry pairs a `NativeSig` **contract** (shared with the compiler/verifier) with
+its **Rust implementation** (in `pura-vm`, so the VM stays frontend-independent). The host is the
+single source of contracts: `host.registry()` yields the `NativeRegistry` to verify against, and `run`
+checks `host.registry() == verified.natives()` **before** executing — the verified contract and the
+executed implementation are then provably the same (`NativeRegistryMismatch` otherwise). A
+`CallNative` to an index with no implementation is a controlled `NativeNotFound` (never a silent
+success). Adding a native = adding a host entry.
+
+### Native boundary — responsibility matrix (R12)
+
+Each native-call guarantee is owned by exactly one layer; registry equality alone is **not** proof of
+implementation conformance:
+
+| Guarantee | Owner | Enforcement |
+|-----------|-------|-------------|
+| Native **identity** (which impl runs) | VM | dispatch by `NativeIdx` into the host table |
+| **Index in range** | Verifier | `CallNative` native index checked against the registry |
+| **Arity** | Verifier | `argc` vs `NativeArity` (`Fixed`/`AtLeast`) |
+| **Argument types** | VM / native impl | no param-type signatures in v1 (KL-0013) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
+| **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` (R7) |
+| **Registry compatibility** | VM (boundary) | `host.registry() == verified.natives()` before execution → `NativeRegistryMismatch` |
+| **Missing implementation** | NativeHost → VM | `call` returns `None` → `NativeNotFound` (never a silent success) |
+| **Controlled failures** | native impl → VM | `NativeFailure` mapped to a typed `VmError` with `{func, pc}` |
+
+Argument *types* for M0 natives are limited by the v1 format having no parameter signatures (KL-0013);
+the format is **not** changed here. This matrix does not add any public test-only API.
+
+### `print` (MILESTONE_0 §9.1)
+
+Variadic 0+ printable args (`Int`/`Float`/`Bool`/`String`), single-space separated, newline
+terminated; `print()` writes an empty line; returns `Unit`. Deterministic, locale-independent; `Float`
+uses Rust's shortest round-trippable `Display`, which yields `NaN` / `inf` / `-inf` / `-0` exactly as
+required. Output goes through an injected `std::io::Write` sink (Reuse First); a write failure is a
+controlled `OutputWriteFailed` (no Rust panic). **Already-written output is not rolled back** when a
+later failure occurs — an external effect that happened, happened.
+
+## Floating-point conformance (R16)
+
+Distinct Float concerns, kept separate so none is over-claimed:
+
+- **Numerical equality** (`==`): IEEE — `NaN != NaN`, `+0.0 == -0.0`. Used by `FloatCmp`/`FloatArith`.
+- **IEEE classification**: the `print` contract (§9.1) is defined by **classification**, not a bit
+  pattern — `NaN → "NaN"`, `+∞ → "inf"`, `-∞ → "-inf"`, negative zero `-0.0 → "-0"` (distinct from
+  `0`). This is the **normative** Float output guarantee.
+- **Signed zero**: preserved end to end (`-0.0` keeps its sign bit; distinct from `+0.0` in the
+  constant pool, which dedups by bits).
+- **NaN representation / bitwise identity**: the constant pool stores floats **by bits**, so within a
+  **single run on one platform** const-eval and the VM compute identical NaN payloads — the
+  differential test compares floats **bit-exact** for that reason. This is a **same-platform,
+  same-computation** property, **not** a cross-platform guarantee: a specific NaN payload is **not**
+  promised across architectures. Only the **classification** (that it is a NaN, printed `"NaN"`) is
+  normative. No spec claims a cross-platform NaN bit pattern, and none is introduced here.
+- **Platform-dependent behavior**: IEEE-754 binary64 operations are well-defined; NaN *payloads* and
+  any non-754 behavior are not relied upon.
+
+Independent expectations exist for both planes: const-eval evaluates Float constants (pool, by bits)
+and the runtime computes the same via `pura_bytecode::ops::float_*`; the differential checks they agree
+bit-exact on one platform, and `print` tests fix the normative classification strings.
+
+## Constant materialization (R5)
+
+The constant pool is materialized **once per execution** into a `Vec<Value>`; `LoadConst` then
+**clones** the value — an `Rc` bump for a `String`, a `Copy` for scalars — rather than re-allocating
+per instruction. In a loop, each `LoadConst` of a string shares the same backing allocation.
+Materialized constants live in their register slots and are released deterministically (RAII / `Rc`
+`Drop`) on overwrite or frame destruction. No speculative optimization beyond this.
+
+## Failure semantics & resource safety
+
+Typed `VmError`, each with `{func, pc}` where applicable: `IntOverflow`, `DivByZero`, `RemByZero`,
+`TypeError`, `UninitializedRegister`, `FrameTooLarge`, `TotalFrameRegistersExceeded`,
+`CallDepthExceeded`, `StepBudgetExceeded`, `OutputWriteFailed`, `NativeNotFound`,
+`NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`. These are **controlled language failures** —
+never a Rust `panic!`, `abort`, or UB. An internal invariant break (a verifier/VM bug) would be a Rust
+panic; `abort`/process kill and true OOM are external and **not** recoverable (no universal-recovery
+promise). Frames and `Rc` values are released by RAII on **every** path (normal return, arithmetic/
+type/native/output failure, budget/limit rejection, deep recursion); the aggregate register counter is
+updated consistently on push/pop, including rejected pushes.
+
+## Resource limits (layer 4; R2/R3/R4)
+
+`Limits` bounds the VM's own memory/CPU — **distinct** from the decoder's load limits and
+the verifier's budget, and **not** a security sandbox. Fields and provisional defaults:
+`max_frame_registers = 4096`, `max_total_registers = 4_194_304`, `max_call_depth = 1024`,
+`max_steps = 100_000_000`. **R4 note:** the default aggregate equals the product of the per-frame and
+depth caps, so by default it adds no constraint beyond their combination; an **independent**,
+better-justified aggregate (accounting for the 24-byte `Slot` size, without conflating slot memory with
+total process memory) was ratified provisionally for M0 at homologation (revisable per milestone). Sizes are computed with
+checked / 64-bit arithmetic and validated **before** allocation. The step budget counts **every**
+dispatched instruction across the whole execution (including calls/recursion) and is never reset per
+frame; it bounds instructions, not wall-clock time.
+
+## CLI (`pura run file.pr`)
+
+Reads the source, runs the pipeline + VM, writes program output to **stdout** and diagnostics to
+**stderr**, and exits `0` on success or non-zero on failure (`RUNTIME_ERROR=1`, `COMPILE_ERROR=2`,
+`USAGE=64`, `INPUT_ERROR=66`). Compile diagnostics reuse `Diagnostic::render` (`file:line:col` + source
+line + caret). Runtime errors render with a source location **only** when the source map provides one —
+never fabricated; errors without a single-instruction span render without a location. Handles a missing
+file and invalid UTF-8. `.pr` is the official extension. `main`'s normative signature is unchanged.
+
+## Limitations
+
+- Tampered/directly-constructed modules: type-contract conformance is not guaranteed for values
+  consumed by type-agnostic operations (`vm-type-safety.md`; KL-0014; KL-0013 — no v1 signatures).
+- Resource thresholds are provisional; aggregate default is redundant by construction (R4).
+- `Rc` cannot reclaim reference cycles; M0 cannot build one, so this is acceptable and documented.
+- Runtime **conformance homologation** (full suite, differential const-eval × runtime) is **Batch 4**.
+
+## References
+
+`MILESTONE_0.md` §7/§9.1/§10, RFC-0002/0004/0019, [vm-type-safety.md](vm-type-safety.md),
+[bytecode-verification.md](bytecode-verification.md), [source-mapping.md](source-mapping.md).

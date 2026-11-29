@@ -1,0 +1,2 @@
+fn f() -> Int { while true { return 1 } }
+fn main() {}

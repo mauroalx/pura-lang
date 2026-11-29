@@ -1,0 +1,16 @@
+[package]
+name = "pura-lexer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Lexer (tokenization) for the Pura-Lang M0 subset — hand-written, zero external deps."
+
+[dependencies]
+pura-span = { path = "../pura-span" }
+pura-diagnostics = { path = "../pura-diagnostics" }
+
+[lints]
+workspace = true

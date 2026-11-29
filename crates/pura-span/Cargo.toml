@@ -1,0 +1,12 @@
+[package]
+name = "pura-span"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Spans e mapeamento de origem (offsets em bytes) — M0 (T-N)."
+
+[lints]
+workspace = true

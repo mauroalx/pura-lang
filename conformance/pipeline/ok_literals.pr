@@ -1,0 +1,6 @@
+fn main() {
+  let a = 1
+  let b = 1.5
+  let c = true
+  let d = "hi"
+}

@@ -1,0 +1,1030 @@
+//! Lowering of the resolved AST to the bytecode model, with register allocation (M0.3 step 4).
+//!
+//! This lowers expressions and **straight-line** statements (`let`/`var`/`const`, assignment,
+//! expression statements, `return`) into [`pura_bytecode`] instructions, allocating **frame-relative
+//! registers in the compiler** (register allocation is the compiler's job, not the semantic
+//! model's). Constants are evaluated beforehand (step 3) and interned into the module's constant
+//! pool here.
+//!
+//! **Control flow (`if`/`while`, and `&&`/`||` short-circuit) and function calls are step 5** and
+//! are not lowered here: a function that uses them is reported as not-yet-lowered
+//! ([`LowerResult::lowered_all`] becomes false) and is omitted from the module, without failing.
+//!
+//! Register allocation strategy **[EI]**: a naive frame-relative allocator. Registers
+//! `[0, num_locals)` hold parameters and live local bindings; temporaries are allocated above them
+//! and reset after each statement. Register *reuse* beyond this (e.g. liveness-based coloring) is a
+//! future optimization **[OF]**. A `Move` copies a value and is **not** an ownership transfer.
+
+use std::collections::HashMap;
+
+use pura_ast::{BinOp, Block, ElseBranch, Expr, FuncDecl, Item, Program, Stmt, UnOp};
+use pura_bytecode::{
+    BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr,
+    NativeIdx, Reg,
+};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_sema::{Callable, SemanticModel, SymbolId, Ty};
+use pura_span::Span;
+
+use crate::source_map::{FunctionSpans, SourceMap};
+use crate::{cmp_op, codes, num_op, ConstValues};
+
+/// The result of lowering a program: the bytecode module, the in-memory **source map** (optional
+/// diagnostic metadata — not part of the bytecode, not serialized), and any lowering diagnostics. A
+/// valid M0 program lowers completely; a lowering failure is reported explicitly (never a silently
+/// incomplete module), via `semantic:E0026`. The source map always has exactly one `FunctionSpans`
+/// per lowered function, aligned with `module.functions`.
+pub struct LowerResult {
+    pub module: BytecodeModule,
+    pub source_map: SourceMap,
+    pub diagnostics: Diagnostics,
+}
+
+/// Lowers every function of a (valid, const-evaluated) program to the bytecode model, building an
+/// in-memory source map keyed by the logical `source` name (what the front end called the file —
+/// never a machine-absolute path).
+#[must_use]
+pub fn lower_module(
+    program: &Program,
+    model: &SemanticModel,
+    consts: &ConstValues,
+    source: &str,
+) -> LowerResult {
+    let mut module = BytecodeModule::new();
+    let mut source_map = SourceMap::new(source);
+    let mut diagnostics = Diagnostics::new();
+    for item in &program.items {
+        if let Item::Func(f) = item {
+            let (lowered, lw_had_errors) = {
+                let mut lw = Lowerer::new(model, consts, &mut module.consts);
+                let c = lw.lower_function(f);
+                let had_errors = lw.diags.has_errors();
+                for d in lw.diags.items() {
+                    diagnostics.push(d.clone());
+                }
+                (c, had_errors)
+            };
+            if let Some((chunk, spans)) = lowered {
+                module.functions.push(chunk);
+                source_map.push_function(FunctionSpans::new(spans));
+            } else if !lw_had_errors {
+                // Explicit diagnosis: never leave a valid program with a silently incomplete module.
+                // (If the lowerer already recorded a specific diagnostic, that one suffices.)
+                diagnostics.push(Diagnostic::error(
+                    Category::Semantic,
+                    codes::LOWERING_FAILED,
+                    format!("internal: could not lower function `{}`", f.name.name),
+                    f.name.span,
+                ));
+            }
+        }
+    }
+    LowerResult {
+        module,
+        source_map,
+        diagnostics,
+    }
+}
+
+struct Lowerer<'a> {
+    model: &'a SemanticModel,
+    consts: &'a ConstValues,
+    pool: &'a mut ConstPool,
+    /// Register holding each parameter / `let` / `var` binding (consts are not registers).
+    reg_of: HashMap<SymbolId, Reg>,
+    /// Registers `[0, num_locals)` are reserved for parameters and live locals.
+    num_locals: u32,
+    /// Next temporary register (`>= num_locals`).
+    temp_top: u32,
+    /// High-water mark of registers used (the function's register-window size).
+    max_reg: u32,
+    code: Vec<Instr>,
+    /// Source span attributed to each instruction, in lockstep with `code` (step 8). Kept parallel
+    /// to `code` so every `code[i]` has a `spans[i]`; it feeds the source map, never the bytecode.
+    spans: Vec<Span>,
+    diags: Diagnostics,
+}
+
+impl<'a> Lowerer<'a> {
+    fn new(model: &'a SemanticModel, consts: &'a ConstValues, pool: &'a mut ConstPool) -> Self {
+        Lowerer {
+            model,
+            consts,
+            pool,
+            reg_of: HashMap::new(),
+            num_locals: 0,
+            temp_top: 0,
+            max_reg: 0,
+            code: Vec::new(),
+            spans: Vec::new(),
+            diags: Diagnostics::new(),
+        }
+    }
+
+    fn bump_max(&mut self) {
+        self.max_reg = self.max_reg.max(self.temp_top);
+    }
+
+    /// Current instruction index (a jump target).
+    fn here(&self) -> CodeOffset {
+        CodeOffset(self.code.len() as u32)
+    }
+
+    /// Emits an instruction with its source span, keeping `code` and `spans` in lockstep. Returns
+    /// the instruction's index. Synthetic control-flow instructions take the span of the construct
+    /// they implement (there is no one-to-one AST↔instruction correspondence).
+    fn emit(&mut self, instr: Instr, span: Span) -> usize {
+        let idx = self.code.len();
+        self.code.push(instr);
+        self.spans.push(span);
+        idx
+    }
+
+    /// Emits a placeholder `JumpIfFalse` and returns its index for later patching.
+    fn emit_jump_if_false(&mut self, cond: Reg, span: Span) -> usize {
+        self.emit(
+            Instr::JumpIfFalse {
+                cond,
+                target: CodeOffset(0),
+            },
+            span,
+        )
+    }
+
+    /// Emits a placeholder `Jump` and returns its index for later patching.
+    fn emit_jump(&mut self, span: Span) -> usize {
+        self.emit(
+            Instr::Jump {
+                target: CodeOffset(0),
+            },
+            span,
+        )
+    }
+
+    /// Patches a previously emitted jump at `idx` to point at `target`.
+    fn patch(&mut self, idx: usize, target: CodeOffset) {
+        match &mut self.code[idx] {
+            Instr::Jump { target: t } | Instr::JumpIfFalse { target: t, .. } => *t = target,
+            _ => unreachable!("patch target is not a jump"),
+        }
+    }
+
+    fn alloc_local(&mut self) -> Reg {
+        let r = Reg(self.num_locals);
+        self.num_locals += 1;
+        self.temp_top = self.num_locals;
+        self.max_reg = self.max_reg.max(self.num_locals);
+        r
+    }
+
+    fn alloc_temp(&mut self) -> Reg {
+        let r = Reg(self.temp_top);
+        self.temp_top += 1;
+        self.max_reg = self.max_reg.max(self.temp_top);
+        r
+    }
+
+    fn reset_temps(&mut self) {
+        self.temp_top = self.num_locals;
+    }
+
+    fn lower_function(&mut self, f: &FuncDecl) -> Option<(FunctionChunk, Vec<Span>)> {
+        for (i, p) in f.params.iter().enumerate() {
+            let sym = self.model.decl_symbol(p.name.id)?;
+            self.reg_of.insert(sym, Reg(i as u32));
+        }
+        self.num_locals = f.params.len() as u32;
+        self.temp_top = self.num_locals;
+        self.max_reg = self.num_locals;
+
+        self.lower_block(&f.body)?;
+        // A Unit function may fall off the end; ensure a trailing return. This is a synthetic
+        // instruction with no direct source text, so it takes the function body's span.
+        if !matches!(self.code.last(), Some(Instr::Return { .. })) {
+            self.emit(Instr::Return { src: None }, f.body.span);
+        }
+        let chunk = FunctionChunk {
+            name: f.name.name.clone(),
+            arity: f.params.len() as u16,
+            num_registers: self.max_reg,
+            code: std::mem::take(&mut self.code),
+        };
+        Some((chunk, std::mem::take(&mut self.spans)))
+    }
+
+    /// Lowers a block in its own register scope: locals declared inside are freed on exit, so
+    /// their registers can be reused by sibling/later code (the high-water mark is unchanged).
+    fn lower_block(&mut self, b: &Block) -> Option<()> {
+        let saved_locals = self.num_locals;
+        for st in &b.stmts {
+            self.reset_temps();
+            self.lower_stmt(st)?;
+        }
+        self.num_locals = saved_locals;
+        self.temp_top = self.num_locals;
+        Some(())
+    }
+
+    fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
+        match st {
+            Stmt::Binding {
+                name, init, span, ..
+            } => {
+                let sym = self.model.decl_symbol(name.id)?;
+                let local = self.alloc_local();
+                self.reg_of.insert(sym, local);
+                let r = self.lower_expr(init)?;
+                self.emit(Instr::Move { dst: local, src: r }, *span);
+                Some(())
+            }
+            // A `const` is a compile-time value (step 3); it occupies no register and is loaded
+            // from the constant pool at each use.
+            Stmt::Const(_) => Some(()),
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                let r = self.lower_expr(value)?;
+                let sym = self.model.use_symbol(target.id)?;
+                let dst = *self.reg_of.get(&sym)?;
+                self.emit(Instr::Move { dst, src: r }, *span);
+                Some(())
+            }
+            Stmt::Return { value, span } => {
+                let src = match value {
+                    Some(e) => Some(self.lower_expr(e)?),
+                    None => None,
+                };
+                self.emit(Instr::Return { src }, *span);
+                Some(())
+            }
+            Stmt::Expr(e) => {
+                self.lower_expr(e)?;
+                Some(())
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_branch,
+                span,
+            } => {
+                let rc = self.lower_expr(cond)?;
+                // Synthetic control-flow jumps take the `if` statement's span.
+                let jf = self.emit_jump_if_false(rc, *span);
+                self.lower_block(then_block)?;
+                match else_branch {
+                    None => {
+                        let end = self.here();
+                        self.patch(jf, end);
+                    }
+                    Some(eb) => {
+                        // Skip the "jump over else" only if the then-branch can fall through. When
+                        // it ends in a `return`, that jump would be dead code and, if the else is
+                        // the last code, its backpatched target would be one-past-the-end (an
+                        // invalid target). So emit it only when the then-branch does not terminate.
+                        let then_terminates =
+                            matches!(self.code.last(), Some(Instr::Return { .. }));
+                        let jend = if then_terminates {
+                            None
+                        } else {
+                            Some(self.emit_jump(*span))
+                        };
+                        let else_start = self.here();
+                        self.patch(jf, else_start);
+                        match eb.as_ref() {
+                            ElseBranch::Block(b) => self.lower_block(b)?,
+                            ElseBranch::If(s) => self.lower_stmt(s)?,
+                        }
+                        if let Some(j) = jend {
+                            let end = self.here();
+                            self.patch(j, end);
+                        }
+                    }
+                }
+                Some(())
+            }
+            Stmt::While { cond, body, span } => {
+                let loop_start = self.here();
+                let rc = self.lower_expr(cond)?;
+                let jf = self.emit_jump_if_false(rc, *span);
+                self.lower_block(body)?;
+                // The back edge is a synthetic jump: attribute it to the `while` statement.
+                self.emit(Instr::Jump { target: loop_start }, *span);
+                let end = self.here();
+                self.patch(jf, end);
+                Some(())
+            }
+        }
+    }
+
+    /// Lowers `e` into a register holding its value, or `None` if it uses a step-5 construct.
+    fn lower_expr(&mut self, e: &Expr) -> Option<Reg> {
+        match e {
+            Expr::Int { value, span, .. } => self.load_const(Const::Int(*value), *span),
+            Expr::Float { value, span, .. } => {
+                self.load_const(Const::Float(FloatBits::from_f64(*value)), *span)
+            }
+            Expr::Bool { value, span, .. } => self.load_const(Const::Bool(*value), *span),
+            Expr::Str { value, span, .. } => self.load_const(Const::Str(value.clone()), *span),
+            Expr::Name(ident) => {
+                let sym = self.model.use_symbol(ident.id)?;
+                if let Some(&reg) = self.reg_of.get(&sym) {
+                    // A parameter or local binding: read its register directly.
+                    Some(reg)
+                } else {
+                    // A constant (global or local): load its evaluated value at the use site.
+                    let c = self.consts.get(sym)?.clone();
+                    self.load_const(c, ident.span)
+                }
+            }
+            Expr::Unary { op, expr, span, .. } => {
+                let a = self.lower_expr(expr)?;
+                let ty = self.model.expr_type(expr.id())?;
+                let dst = self.alloc_temp();
+                let instr = match (op, ty) {
+                    (UnOp::Neg, Ty::Int) => Instr::NegInt { dst, a },
+                    (UnOp::Neg, Ty::Float) => Instr::NegFloat { dst, a },
+                    (UnOp::Not, Ty::Bool) => Instr::Not { dst, a },
+                    _ => return None,
+                };
+                self.emit(instr, *span);
+                Some(dst)
+            }
+            Expr::Binary {
+                op, lhs, rhs, span, ..
+            } => {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    return self.lower_short_circuit(*op, lhs, rhs, *span);
+                }
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let lty = self.model.expr_type(lhs.id())?;
+                let dst = self.alloc_temp();
+                let instr = self.binary_instr(*op, lty, dst, a, b)?;
+                self.emit(instr, *span);
+                Some(dst)
+            }
+            Expr::Call { id, args, span, .. } => self.lower_call(*id, args, *span),
+        }
+    }
+
+    /// Lowers `&&`/`||` with **effective** short-circuit: the right operand is evaluated only on the
+    /// path where it is needed, left to right. The result is a `Bool` in `dst`.
+    ///
+    /// `a && b` = if `a` then `b` else `false`; `a || b` = if `a` then `true` else `b`.
+    fn lower_short_circuit(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Option<Reg> {
+        let dst = self.alloc_temp();
+        let la = self.lower_expr(lhs)?;
+        // The branch and the result Moves are synthetic: attribute them to the whole `&&`/`||`
+        // expression span.
+        let jf = self.emit_jump_if_false(la, span);
+        match op {
+            BinOp::And => {
+                // Fall-through (la true): result = rhs.
+                let rb = self.lower_expr(rhs)?;
+                self.emit(Instr::Move { dst, src: rb }, span);
+                let jend = self.emit_jump(span);
+                // jf target (la false): result = false (= la).
+                let false_case = self.here();
+                self.patch(jf, false_case);
+                self.emit(Instr::Move { dst, src: la }, span);
+                let end = self.here();
+                self.patch(jend, end);
+            }
+            BinOp::Or => {
+                // Fall-through (la true): result = true (= la).
+                self.emit(Instr::Move { dst, src: la }, span);
+                let jend = self.emit_jump(span);
+                // jf target (la false): result = rhs.
+                let eval_rhs = self.here();
+                self.patch(jf, eval_rhs);
+                let rb = self.lower_expr(rhs)?;
+                self.emit(Instr::Move { dst, src: rb }, span);
+                let end = self.here();
+                self.patch(jend, end);
+            }
+            _ => unreachable!("lower_short_circuit on a non-logical operator"),
+        }
+        Some(dst)
+    }
+
+    /// Lowers a call. Arguments are evaluated left to right into consecutive registers
+    /// `[base, base + argc)` (the calling convention); evaluating one argument (including a nested
+    /// call) never clobbers an already-filled argument slot, because argument evaluation uses
+    /// registers above the argument block. The result is written to `base`. The callee identity
+    /// comes from the semantic model (`Func` vs `Native`) — no re-resolution.
+    fn lower_call(&mut self, call_id: pura_ast::NodeId, args: &[Expr], span: Span) -> Option<Reg> {
+        let callable = self.model.call_target(call_id)?;
+        // Controlled limit (not a silent truncation): the calling convention encodes the argument
+        // count in a u16. A call exceeding that is reported, failing this function's lowering.
+        if args.len() > u16::MAX as usize {
+            let diag_span = args.first().map_or(span, Expr::span);
+            self.diags.push(Diagnostic::error(
+                Category::Semantic,
+                codes::LOWERING_FAILED,
+                "too many call arguments (exceeds the bytecode argument-count limit)",
+                diag_span,
+            ));
+            return None;
+        }
+        let argc = args.len() as u32;
+        let base = self.temp_top;
+        for (i, arg) in args.iter().enumerate() {
+            // Argument evaluation uses registers above the [base, base+argc) block, so earlier
+            // arguments and nested-call arguments stay intact.
+            self.temp_top = base + argc;
+            self.bump_max();
+            let r = self.lower_expr(arg)?;
+            // The argument move is attributed to the argument expression.
+            self.emit(
+                Instr::Move {
+                    dst: Reg(base + i as u32),
+                    src: r,
+                },
+                arg.span(),
+            );
+        }
+        // The result occupies `base` (arguments are consumed by the call).
+        self.temp_top = base;
+        let dst = self.alloc_temp();
+        let instr = match callable {
+            Callable::Func(fid) => Instr::Call {
+                func: FuncIdx(fid.0),
+                base: Reg(base),
+                argc: argc as u16,
+                dst,
+            },
+            Callable::Native(nid) => Instr::CallNative {
+                native: NativeIdx(nid.0),
+                base: Reg(base),
+                argc: argc as u16,
+                dst,
+            },
+        };
+        // The call instruction is attributed to the whole call expression.
+        self.emit(instr, span);
+        Some(dst)
+    }
+
+    fn load_const(&mut self, c: Const, span: Span) -> Option<Reg> {
+        let k = self.pool.intern(c);
+        let dst = self.alloc_temp();
+        self.emit(Instr::LoadConst { dst, k }, span);
+        Some(dst)
+    }
+
+    fn binary_instr(&self, op: BinOp, lty: Ty, dst: Reg, a: Reg, b: Reg) -> Option<Instr> {
+        let instr = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let nb = num_op(op);
+                match lty {
+                    Ty::Int => Instr::IntArith { op: nb, dst, a, b },
+                    Ty::Float => Instr::FloatArith { op: nb, dst, a, b },
+                    _ => return None,
+                }
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let c = cmp_op(op);
+                match lty {
+                    Ty::Int => Instr::IntCmp { op: c, dst, a, b },
+                    Ty::Float => Instr::FloatCmp { op: c, dst, a, b },
+                    _ => return None,
+                }
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let ne = op == BinOp::Ne;
+                let cmp = if ne { CmpOp::Ne } else { CmpOp::Eq };
+                match lty {
+                    Ty::Int => Instr::IntCmp { op: cmp, dst, a, b },
+                    Ty::Float => Instr::FloatCmp { op: cmp, dst, a, b },
+                    Ty::Bool => Instr::BoolEq { ne, dst, a, b },
+                    Ty::Str => Instr::StrEq { ne, dst, a, b },
+                    _ => return None,
+                }
+            }
+            BinOp::And | BinOp::Or => return None,
+        };
+        Some(instr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pura_bytecode::{FuncIdx, NumBinOp};
+
+    fn lower(src: &str) -> LowerResult {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse errors");
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        assert!(!consts.diagnostics.has_errors(), "const-eval errors");
+        lower_module(&parsed.program, &model, &consts, "t.pr")
+    }
+
+    #[test]
+    fn lowers_arithmetic_binding() {
+        let r = lower("fn main() { let x = 1 + 2 }");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(f.name, "main");
+        assert!(f.code.iter().any(|i| matches!(
+            i,
+            Instr::IntArith {
+                op: NumBinOp::Add,
+                ..
+            }
+        )));
+        assert!(matches!(f.code.last(), Some(Instr::Return { src: None })));
+        // 1 and 2 are interned.
+        assert!(r.module.consts.len() >= 2);
+    }
+
+    #[test]
+    fn params_occupy_leading_registers_and_return_value() {
+        let r = lower("fn add(a: Int, b: Int) -> Int { return a + b }\nfn main() {}");
+        assert!(!r.diagnostics.has_errors());
+        let add = r.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(add.arity, 2);
+        // a=Reg0, b=Reg1 read directly; result returned.
+        assert!(add.code.iter().any(|i| matches!(
+            i,
+            Instr::IntArith {
+                a: Reg(0),
+                b: Reg(1),
+                ..
+            }
+        )));
+        assert!(matches!(
+            add.code.last(),
+            Some(Instr::Return { src: Some(_) })
+        ));
+    }
+
+    #[test]
+    fn global_const_reference_is_loaded_from_pool() {
+        let r = lower("const K = 5\nfn main() { let x = K }");
+        assert!(!r.diagnostics.has_errors());
+        assert!(r.module.consts.entries().contains(&Const::Int(5)));
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(f.code.iter().any(|i| matches!(i, Instr::LoadConst { .. })));
+    }
+
+    #[test]
+    fn comparison_and_string_equality_select_typed_opcodes() {
+        let r = lower(
+            "fn main() {\n  let a = 1 < 2\n  let b = \"x\" == \"y\"\n  let c = true == false\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(f.code.iter().any(|i| matches!(i, Instr::IntCmp { .. })));
+        assert!(f.code.iter().any(|i| matches!(i, Instr::StrEq { .. })));
+        assert!(f.code.iter().any(|i| matches!(i, Instr::BoolEq { .. })));
+    }
+
+    #[test]
+    fn var_assignment_moves_into_binding_register() {
+        let r = lower("fn main() {\n  var a = 1\n  a = 2\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        // At least two Moves: init and reassignment.
+        let moves = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::Move { .. }))
+            .count();
+        assert!(moves >= 2, "code: {:?}", f.code);
+    }
+
+    #[test]
+    fn register_window_counts_locals() {
+        let r = lower("fn main() {\n  let a = 1\n  let b = 2\n  let c = 3\n}");
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(f.num_registers >= 3, "at least 3 locals");
+    }
+
+    // ---- step 5: control flow + calls ------------------------------------------------
+
+    #[test]
+    fn if_else_lowers_with_jumps() {
+        // A non-returning if/else: the then-branch falls through, so a skip-else Jump is emitted
+        // (when both branches return, that jump is dead and correctly omitted — see
+        // `if_else_both_return_has_no_dead_jump`).
+        let r = lower("fn main() {\n  var x = 0\n  if true { x = 1 } else { x = 2 }\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(f
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::JumpIfFalse { .. })));
+        assert!(f.code.iter().any(|i| matches!(i, Instr::Jump { .. })));
+        for t in jump_targets(&f.code) {
+            assert!(t < f.code.len(), "resolved target in range");
+        }
+    }
+
+    #[test]
+    fn if_else_both_return_has_no_dead_jump() {
+        // When the then-branch returns, the skip-else Jump would be dead and its target would be
+        // one-past-the-end; it is correctly omitted, so there is no out-of-range jump.
+        let r = lower(
+            "fn f(n: Int) -> Int {\n  if n < 0 { return 0 } else { return n }\n}\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            !f.code.iter().any(|i| matches!(i, Instr::Jump { .. })),
+            "no dead skip-else jump: {:?}",
+            f.code
+        );
+        for t in jump_targets(&f.code) {
+            assert!(t < f.code.len(), "no one-past-the-end target");
+        }
+    }
+
+    #[test]
+    fn while_lowers_with_backedge() {
+        let r = lower("fn main() {\n  var n = 3\n  while n > 0 { n = n - 1 }\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        // A back edge: an unconditional Jump to an earlier instruction.
+        let jump_back = f
+            .code
+            .iter()
+            .enumerate()
+            .any(|(idx, i)| matches!(i, Instr::Jump { target } if (target.0 as usize) < idx));
+        assert!(jump_back, "while must emit a back edge: {:?}", f.code);
+        assert!(f
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::JumpIfFalse { .. })));
+    }
+
+    #[test]
+    fn short_circuit_and_uses_conditional_branch() {
+        let r = lower("fn main() { let b = true && false }");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        // The right operand is evaluated under a conditional branch.
+        assert!(f
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::JumpIfFalse { .. })));
+    }
+
+    #[test]
+    fn pura_call_resolves_to_funcidx() {
+        // `main` (FuncIdx 0) calls `g` (FuncIdx 1) — a forward reference.
+        let r = lower("fn main() { g() }\nfn g() {}");
+        assert!(!r.diagnostics.has_errors());
+        let main = r.module.function(FuncIdx(0)).unwrap();
+        assert!(main.code.iter().any(|i| matches!(
+            i,
+            Instr::Call {
+                func: FuncIdx(1),
+                argc: 0,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn native_call_is_distinguished_from_pura_call() {
+        let r = lower("fn main() {\n  print(1)\n  g()\n}\nfn g() {}");
+        assert!(!r.diagnostics.has_errors());
+        let main = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            main.code
+                .iter()
+                .any(|i| matches!(i, Instr::CallNative { .. })),
+            "print"
+        );
+        assert!(
+            main.code.iter().any(|i| matches!(i, Instr::Call { .. })),
+            "g"
+        );
+    }
+
+    #[test]
+    fn recursive_call_targets_itself() {
+        let r = lower(
+            "fn f(n: Int) -> Int {\n  if n < 1 { return 0 }\n  return f(n - 1)\n}\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(f.code.iter().any(|i| matches!(
+            i,
+            Instr::Call {
+                func: FuncIdx(0),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn nested_call_preserves_argument_slots() {
+        // `add(add(1, 2), 3)`: the outer call's first argument slot must survive evaluation of its
+        // own nested call (which uses higher registers). Lowering succeeds and emits two Calls.
+        let r = lower(
+            "fn add(a: Int, b: Int) -> Int { return a + b }\nfn main() { let x = add(add(1, 2), 3) }",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let main = r.module.function(FuncIdx(1)).unwrap();
+        let calls = main
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::Call { .. }))
+            .count();
+        assert_eq!(calls, 2, "two Calls for the nested invocation");
+    }
+
+    #[test]
+    fn lowering_is_deterministic() {
+        let src = "fn main() {\n  var n = 2\n  while n > 0 { n = n - 1 }\n  print(n)\n}";
+        let a = lower(src);
+        let b = lower(src);
+        let fa = a.module.function(FuncIdx(0)).unwrap();
+        let fb = b.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(fa.code, fb.code, "same input lowers to identical bytecode");
+        assert_eq!(fa.num_registers, fb.num_registers);
+    }
+
+    #[test]
+    fn whole_valid_program_lowers_without_diagnostics() {
+        // A program exercising control flow + calls lowers completely (no E0026, no omission).
+        let r = lower(
+            "fn fact(n: Int) -> Int {\n  if n < 2 { return 1 }\n  return n * fact(n - 1)\n}\nfn main() {\n  var i = 0\n  while i < 3 {\n    print(fact(i))\n    i = i + 1\n  }\n}",
+        );
+        assert!(
+            !r.diagnostics.has_errors(),
+            "diags: {:?}",
+            r.diagnostics.semantic_ids()
+        );
+        assert_eq!(r.module.functions.len(), 2, "both functions lowered");
+    }
+
+    // ---- VP3–VP7 complementary review: structural inspection -------------------------
+
+    fn regs_of(i: &Instr) -> Vec<u32> {
+        match *i {
+            Instr::LoadConst { dst, .. } => vec![dst.0],
+            Instr::Move { dst, src } => vec![dst.0, src.0],
+            Instr::IntArith { dst, a, b, .. }
+            | Instr::FloatArith { dst, a, b, .. }
+            | Instr::IntCmp { dst, a, b, .. }
+            | Instr::FloatCmp { dst, a, b, .. }
+            | Instr::BoolEq { dst, a, b, .. }
+            | Instr::StrEq { dst, a, b, .. } => vec![dst.0, a.0, b.0],
+            Instr::NegInt { dst, a } | Instr::NegFloat { dst, a } | Instr::Not { dst, a } => {
+                vec![dst.0, a.0]
+            }
+            Instr::Jump { .. } => vec![],
+            Instr::JumpIfFalse { cond, .. } => vec![cond.0],
+            Instr::Call {
+                base, argc, dst, ..
+            }
+            | Instr::CallNative {
+                base, argc, dst, ..
+            } => {
+                let mut v = vec![dst.0];
+                for k in 0..u32::from(argc) {
+                    v.push(base.0 + k);
+                }
+                v
+            }
+            Instr::Return { src } => src.map_or_else(Vec::new, |r| vec![r.0]),
+        }
+    }
+
+    fn max_reg_used(code: &[Instr]) -> u32 {
+        code.iter().flat_map(regs_of).max().unwrap_or(0)
+    }
+
+    fn jump_targets(code: &[Instr]) -> Vec<usize> {
+        code.iter()
+            .filter_map(|i| match i {
+                Instr::Jump { target } | Instr::JumpIfFalse { target, .. } => {
+                    Some(target.0 as usize)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn num_registers_covers_all_used_registers() {
+        for src in [
+            "fn main() { let x = 1 + 2 * 3 }",
+            "fn f(a: Int, b: Int) -> Int { return a + b }\nfn main() {}",
+            "fn main() {\n  var n = 3\n  while n > 0 { n = n - 1 }\n}",
+            "fn f(n: Int) -> Int {\n  if n < 2 { return 1 }\n  return n * f(n - 1)\n}\nfn main() {}",
+        ] {
+            let r = lower(src);
+            assert!(!r.diagnostics.has_errors(), "{src}");
+            for f in &r.module.functions {
+                if f.code.iter().any(|i| !regs_of(i).is_empty()) {
+                    assert!(
+                        max_reg_used(&f.code) < f.num_registers,
+                        "{}: max used {} must be < num_registers {}",
+                        f.name,
+                        max_reg_used(&f.code),
+                        f.num_registers
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn temporaries_do_not_clobber_parameters() {
+        let r = lower("fn f(a: Int, b: Int) -> Int { return a + b + 1 }\nfn main() {}");
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        for i in &f.code {
+            if let Instr::IntArith { dst, .. } = i {
+                assert!(dst.0 >= 2, "temp dst {} overwrites a parameter", dst.0);
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_statements_reuse_temporaries() {
+        let r = lower("fn main() {\n  let a = 1 + 2\n  let b = 3 + 4\n  let c = 5 + 6\n}");
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.num_registers <= 7,
+            "temps should be reused, got {}",
+            f.num_registers
+        );
+    }
+
+    #[test]
+    fn all_jump_targets_are_in_range() {
+        for src in [
+            "fn f(n: Int) -> Int { if n < 0 { return 0 } else { return n } }\nfn main() {}",
+            "fn f(n: Int) -> Int { if n > 0 { return 1 }\n return 0 }\nfn main() {}",
+            "fn main() {\n  var n = 3\n  while n > 0 {\n    if n == 2 { n = n - 1 }\n    n = n - 1\n  }\n}",
+            "fn main() { let b = (true && false) || true }",
+        ] {
+            let r = lower(src);
+            assert!(!r.diagnostics.has_errors(), "{src}");
+            for f in &r.module.functions {
+                for t in jump_targets(&f.code) {
+                    assert!(
+                        t < f.code.len(),
+                        "{}: jump target {} out of range (len {})",
+                        f.name,
+                        t,
+                        f.code.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn if_without_else_targets_following_code() {
+        let r =
+            lower("fn f(n: Int) -> Int {\n  if n > 0 { return 1 }\n  return 0\n}\nfn main() {}");
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let (idx, target) = f
+            .code
+            .iter()
+            .enumerate()
+            .find_map(|(idx, i)| match i {
+                Instr::JumpIfFalse { target, .. } => Some((idx, target.0 as usize)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(target > idx && target < f.code.len());
+    }
+
+    #[test]
+    fn implicit_unit_return_is_appended() {
+        let r = lower("fn main() {}");
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(f.code.len(), 1);
+        assert!(matches!(f.code[0], Instr::Return { src: None }));
+    }
+
+    #[test]
+    fn early_return_emits_multiple_returns() {
+        let r =
+            lower("fn f(n: Int) -> Int {\n  if n < 0 { return 0 }\n  return n\n}\nfn main() {}");
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let returns = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::Return { .. }))
+            .count();
+        assert_eq!(returns, 2);
+    }
+
+    #[test]
+    fn short_circuit_and_guards_right_operand() {
+        let r = lower("fn g() -> Bool { return true }\nfn main() { let b = false && g() }");
+        assert!(!r.diagnostics.has_errors());
+        let main = r.module.function(FuncIdx(1)).unwrap();
+        let call = main
+            .code
+            .iter()
+            .position(|i| matches!(i, Instr::Call { .. }))
+            .expect("call to g");
+        let guarded = main.code.iter().enumerate().any(|(idx, i)| {
+            matches!(i, Instr::JumpIfFalse { target, .. } if idx < call && (target.0 as usize) > call)
+        });
+        assert!(guarded, "right operand must be guarded: {:?}", main.code);
+    }
+
+    #[test]
+    fn short_circuit_or_guards_right_operand() {
+        let r = lower("fn g() -> Bool { return true }\nfn main() { let b = true || g() }");
+        let main = r.module.function(FuncIdx(1)).unwrap();
+        let call = main
+            .code
+            .iter()
+            .position(|i| matches!(i, Instr::Call { .. }))
+            .expect("call to g");
+        let guarded = main.code.iter().enumerate().any(|(idx, i)| {
+            matches!(i, Instr::Jump { target } if idx < call && (target.0 as usize) > call)
+        });
+        assert!(guarded, "right operand must be guarded: {:?}", main.code);
+    }
+
+    #[test]
+    fn nested_calls_use_disjoint_argument_blocks() {
+        let r = lower(
+            "fn add(a: Int, b: Int) -> Int { return a + b }\nfn main() { let x = add(add(1, 2), 3) }",
+        );
+        let main = r.module.function(FuncIdx(1)).unwrap();
+        let calls: Vec<_> = main
+            .code
+            .iter()
+            .filter_map(|i| match i {
+                Instr::Call { base, argc, .. } => Some((base.0, u32::from(*argc))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        let (inner_base, _) = calls[0];
+        let (outer_base, outer_argc) = calls[1];
+        assert!(
+            inner_base >= outer_base + outer_argc,
+            "inner base {inner_base} must be above outer block {outer_base}+{outer_argc}"
+        );
+    }
+
+    #[test]
+    fn funcidx_matches_callee_position() {
+        let r = lower("fn main() { h() }\nfn g() {}\nfn h() {}");
+        let main = r.module.function(FuncIdx(0)).unwrap();
+        let callee = main
+            .code
+            .iter()
+            .find_map(|i| match i {
+                Instr::Call { func, .. } => Some(func.0),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(r.module.functions[callee as usize].name, "h");
+    }
+
+    #[test]
+    fn indirect_recursion_resolves_both_directions() {
+        let r = lower(
+            "fn a(n: Int) -> Int {\n  if n < 1 { return 0 }\n  return b(n - 1)\n}\nfn b(n: Int) -> Int { return a(n - 1) }\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let fa = r.module.function(FuncIdx(0)).unwrap();
+        let fb = r.module.function(FuncIdx(1)).unwrap();
+        assert!(fa
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::Call { func, .. } if func.0 == 1)));
+        assert!(fb
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::Call { func, .. } if func.0 == 0)));
+    }
+
+    #[test]
+    fn module_wide_determinism() {
+        let src = "const K = 7\nfn fact(n: Int) -> Int {\n  if n < 2 { return 1 }\n  return n * fact(n - 1)\n}\nfn main() {\n  var i = 0\n  while i < K {\n    print(fact(i))\n    i = i + 1\n  }\n}";
+        let a = lower(src);
+        let b = lower(src);
+        assert!(!a.diagnostics.has_errors());
+        assert_eq!(a.module.consts.entries(), b.module.consts.entries());
+        assert_eq!(a.module.functions.len(), b.module.functions.len());
+        for (fa, fb) in a.module.functions.iter().zip(b.module.functions.iter()) {
+            assert_eq!(fa.name, fb.name);
+            assert_eq!(fa.code, fb.code);
+            assert_eq!(fa.num_registers, fb.num_registers);
+        }
+    }
+}

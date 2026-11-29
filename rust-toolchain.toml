@@ -1,0 +1,5 @@
+# Toolchain pinned for reproducible builds (M0). Stable Rust (ADR-0001: Rust stable).
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

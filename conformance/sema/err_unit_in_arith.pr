@@ -1,0 +1,2 @@
+fn u() {}
+fn main() { let x = 1 + u() }

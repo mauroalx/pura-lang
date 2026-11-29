@@ -1,0 +1,151 @@
+# AST and Semantic Model
+
+**Status:** IMPLEMENTED (M0 subset). Crates: `pura-ast` (AST + `NodeId`), `pura-sema` (analysis +
+`SemanticModel`). Spec: `MILESTONE_0.md` §2/§5/§12, RFC-0003. The `SemanticModel` is the M0.3
+**semantic output contract** (step 1).
+
+## 1. AST (`pura-ast`)
+
+### Objective
+
+A minimal tree for the M0 subset, carrying a `Span` (location) and, since M0.3, a `NodeId`
+(identity) on every relevant node.
+
+### Structure
+
+- `Program { items }`; `Item::Func(FuncDecl) | Const(ConstDecl)`.
+- `FuncDecl { name, params, ret, body, span }`, `Param { name, ty, span }`,
+  `ConstDecl { name, ty, init, span }`, `Block { stmts, span }`.
+- `Stmt`: `Binding{mutable,name,ty,init}`, `Const`, `Assign{target,value}`,
+  `If{cond,then_block,else_branch}`, `While`, `Return`, `Expr`.
+- `Expr`: `Int/Float/Bool/Str` literals, `Name(Ident)`, `Unary{op}`, `Binary{op}`, `Call{callee,args}`.
+- `Ident { id: NodeId, name, span }`.
+
+### `to_sexpr` (test oracle)
+
+`to_sexpr(&Program) -> String` is a deterministic textual form used by the golden conformance tests.
+It is **not** the language's syntax, and it **ignores `NodeId`** so the M0.1 golden output is
+unchanged by the M0.3 additive change.
+
+## 2. Node identity — `NodeId` (M0.3)
+
+### Contract (approved, Option A)
+
+- `NodeId(u32)` is **identity**; `Span` is **location**. A span is never used as node identity.
+- Assigned **deterministically by the parser** (a monotonic counter), **unique within one
+  compilation of one source**, and consistent across the phases that consume that AST.
+- **Not** stable across compilations, source edits, or language versions; never persisted.
+- A `Name` expression shares its inner `Ident`'s id (it does not consume a second id), so the use
+  site and the expression have one identity.
+- **Overflow is controlled by construction:** the node count is bounded by the token count, itself
+  bounded by the `u32` byte-offset span invariant (source < 4 GiB), so the counter cannot overflow;
+  the guard is an unreachable `checked_add`, never a silent wrap.
+
+## 3. Semantic analysis (`pura-sema`)
+
+Three passes over the AST (so forward references to functions work):
+
+1. **Collect function signatures** → `FuncId` per function; reserved native names rejected (`E0022`).
+2. **Collect top-level consts** (source order) → `SymbolId` per global const; constant-expression
+   check.
+3. **Check function bodies** → lexical scopes, local inference, mutability, control-flow return
+   checking, unreachable-code warning. Then the entry-point check (exactly one `fn main()`).
+
+During these passes the analyzer **builds the `SemanticModel`**. See [type-system.md](type-system.md)
+for the typing rules; this document covers the output contract.
+
+## 4. The SemanticModel (semantic output contract)
+
+### Purpose (NORMATIVE, MILESTONE_0 §12)
+
+The model is the **sema → bytecode-compiler contract**: the compiler walks the ordered AST and
+*looks up* per-node facts here, so it never re-resolves names, types, symbols, or calls. **Register
+allocation is the compiler's responsibility, not the model's.**
+
+### Strongly-typed identities (newtypes)
+
+`NodeId` (AST), `SymbolId`, `FuncId`, `NativeId`, `ScopeId` — distinct newtypes, each valid only
+within one analysis.
+
+### Contents
+
+| Table | Keyed by | Value | Meaning |
+|-------|----------|-------|---------|
+| `expr_types` | `NodeId` | `Ty` | type of each expression |
+| `uses` | `NodeId` | `SymbolId` | a name use / assignment target → its symbol |
+| `calls` | `NodeId` | `Callable::Func\|Native` | a call (and its callee ident) → target |
+| `decls` | `NodeId` | `SymbolId` | a declaring ident → the symbol it introduces |
+| `func_decls` | `NodeId` | `FuncId` | a function-name ident → the function |
+| `symbols` | `SymbolId` (Vec) | `SymbolInfo` | name, type, kind, scope, decl node/span |
+| `functions` | `FuncId` (Vec) | `FuncInfo` | name, params, ret, decl span |
+| `natives` | `NativeId` (Vec) | `NativeInfo` | native identity (catalog seed, RFC-0019) |
+| `scopes` | `ScopeId` (Vec) | `ScopeInfo` | scope tree (`ScopeId(0)` = global) |
+
+`SymbolInfo` carries `kind: SymbolKind` (`Let/Var/Const/Param`) — i.e. mutability and nature — and
+`scope: ScopeId`.
+
+### Determinism (point 8)
+
+The ordered tables (`symbols`, `functions`, `natives`, `scopes`) are `Vec`s indexed by their id, so
+any iteration over them is deterministic. The lookup tables are `HashMap`s **queried by key only**;
+they are never iterated to drive code generation, so hash-map iteration order cannot influence
+bytecode.
+
+### Validity (point 9)
+
+```
+analyze(program) -> Analysis { diagnostics, model: Option<SemanticModel> }
+```
+
+The `model` is `Some` **only when there are no errors**, so a partial/invalid model cannot be
+consumed. A non-blocking **warning** (e.g. `E0019` unreachable code) does **not** suppress the model.
+
+### Native identity
+
+Native functions (M0: `print`) are identified by `NativeId` from a single catalog (`native_builtin`,
+the RFC-0019 seed). A call resolves to `Callable::Func` or `Callable::Native`; the compiler lowers a
+native call through the generic native-call path (M0.4), never a `print`-specific opcode.
+
+## 5. Invariants
+
+- Identity (`NodeId`/`SymbolId`/…) and location (`Span`) are separate axes.
+- Every expression has a recorded type; every name use resolves to a symbol; every call resolves to
+  a callable (verified by the `model_is_complete_for_lowering` test).
+- Shadowed names get distinct `SymbolId`s in distinct `ScopeId`s.
+- The model exists iff analysis is error-free.
+
+### 5.1 `Name`/`Ident` shared identity is intentional, unambiguous, collision-free
+
+A `Name` expression and its inner `Ident` are **one logical node**, so they deliberately share one
+`NodeId` (the `Name` does not allocate a second id). This is an identity, not a coincidence: a name
+use *is* an expression that also resolves to a symbol. There is **no collision**, because the model
+tables answer different, orthogonal questions and their key **domains are disjoint**:
+
+- `expr_types[id]` — "type of the expression at `id`" (includes the shared `Name` id).
+- `uses[id]` — "symbol a **value** use at `id` resolves to" (bare `Name` idents, assignment targets).
+- `calls[id]` — "callable a call (or its callee ident) at `id` resolves to".
+- `decls[id]` / `func_decls[id]` — "symbol / function **declared** at `id`".
+
+Invariant (checked by `node_id_domains_are_disjoint`): the key sets of `uses`, `calls`,
+`func_decls`, and `decls` are pairwise disjoint — a node is never simultaneously a value use and a
+call, a declaration and a use, etc. The only intentional overlap is across the orthogonal pair
+`expr_types` × {`uses`|`calls`}: a `Name` node is both typed and resolved, a call node is both typed
+and has a target. The parser allocates every `Ident` and `Expr` id exactly once (a call's callee
+ident and the call expression itself get distinct ids), so within any single table no id repeats.
+
+## 6. Evolution (not implemented now)
+
+The model is intentionally **not** a full HIR. `FuncId`/`SymbolId` leave room for future
+package+module+declaration-qualified identity (I17) without implementing modules or a package
+manager. A later HIR, if ever justified, can be layered on; it is not anticipated here.
+
+## 7. Testing
+
+`pura-sema` unit tests cover: `NodeId` uniqueness and determinism, span preservation, shadowing,
+name resolution, expression types, forward references, recursion, Pura-vs-native call distinction,
+completeness for lowering, invalid-program-yields-no-model, and warning-only-still-yields-model.
+Implementation-independent fixtures live in `conformance/sema/` (`OK/WARN/ERR`).
+
+## References
+
+`MILESTONE_0.md` §2/§5/§12, RFC-0001, RFC-0003, RFC-0019, `docs/known-limitations.md`.

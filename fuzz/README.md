@@ -1,0 +1,81 @@
+# Pura-Lang fuzzing harness & campaign report
+
+> **Development/build-time only.** This `fuzz/` crate is a **standalone workspace** (its own
+> `[workspace]`), is a dependency of **no** production crate, and is **not** part of the production
+> workspace — so the production `unsafe_code = "forbid"` lint does not apply here (the authorized,
+> strictly-localized `unsafe` exception for the libFuzzer FFI shim). Production remains Rust **stable**,
+> `forbid(unsafe)`, **zero external production dependencies**. Requires an isolated **nightly**
+> toolchain. Dependency versions are **pinned** per the ratified inventory
+>
+
+## Targets (the M0 untrusted-input boundaries)
+
+| Target | Entry point | Boundary |
+|--------|-------------|----------|
+| `lex` | `pura_lexer::lex(&str)` | tokenizer |
+| `parse` | `pura_parser::parse_source` | parser (incl. the deep/degenerate class) |
+| `decode` | `pura_bytecode::decode(&[u8])` | bytecode decoder (DecodeLimits) |
+| `verify` | `decode` then `pura_bytecode::verify` (standard `print` registry) | bytecode verifier (VerifyLimits) |
+
+Each target must **never** panic / hit UB / OOM / hang on arbitrary input — only produce a controlled
+result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`).
+
+## Seeds (tracked in `seeds/`, used as the initial corpus)
+
+Valid, invalid, truncated, deep, and structurally adversarial inputs, plus the **the deep/degenerate class
+historical reproduction** (`seeds/parse/deep_blocks_bkl072.pr`, ~300 nested blocks) and deep
+parentheses. Bytecode seeds include a valid 252-byte module, a truncated module, empty, zeros, and a
+bad-magic/huge-counts blob. The fuzzer's expanded working corpus (`corpus/`) is regenerable and
+git-ignored; `seeds/` is the reproducible starting point.
+
+## Reproduction
+
+```
+# one-time: isolated nightly + pinned tool
+rustup toolchain install nightly
+cargo install cargo-fuzz --version 0.13.2 --locked
+
+# build (nightly + ASan + SanitizerCoverage)
+cargo +nightly fuzz build
+
+# run a target (seed the corpus from seeds/ first, or pass seeds/ as an extra corpus dir)
+cargo +nightly fuzz run <lex|parse|decode|verify> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
+```
+
+## Campaign — 2026-11-28 (initial, bounded)
+
+### Environment
+
+| Field | Value |
+|-------|-------|
+| CPU | 13th Gen Intel Core i5-13500T (20 logical) |
+| OS / kernel | Linux 7.0.0-44-generic, x86_64 |
+| Toolchain (fuzz) | nightly `rustc 1.102.0-nightly (3ef0c22cd 2026-11-11)` |
+| Toolchain (production) | stable `rustc 1.95.0` (unchanged) |
+| Tool | `cargo-fuzz 0.13.2` |
+| Pinned deps | `libfuzzer-sys 0.4.13`, `arbitrary 1.5.0`, `cc 1.12.0` (resolved; match ratified inventory) |
+| Sanitizer / coverage | AddressSanitizer + SanitizerCoverage (cargo-fuzz defaults) |
+| Target config | `-max_len=16384`, `-rss_limit_mb=2048`, `-max_total_time=20` |
+| Duration | ~21 s per target (initial bounded campaign) |
+
+### Results
+
+| Target | Executions | exec/s | Coverage (cov/ft) | Peak RSS | Crashes / hangs / OOM / leaks |
+|--------|-----------:|-------:|-------------------|---------:|-------------------------------|
+| `lex` | 969,267 | 46,155 | 348 / 1978 | 505 MB | **none** |
+| `parse` | 108,523 | 5,167 | 1079 / 6179 | 469 MB | **none** |
+| `decode` | 1,902,906 | 90,614 | 675 / 2262 | 507 MB | **none** |
+| `verify` | 1,303,945 | 62,092 | 1317 / 3382 | 477 MB | **none** |
+
+All targets exited `0` (`DONE`); **no crash/leak/timeout artifacts** were produced. Peak RSS stayed
+~0.5 GB, far under the 2 GiB cap — including `parse`, which exercised the deep-nesting class
+with bounded memory (no OOM, no regression of the deep-nesting class).
+
+### Interpretation (honest scope)
+
+These are **initial, bounded** campaigns (seconds, single machine). Per policy, execution count is **not**
+sole evidence of quality, and **no universal absence of defects is claimed**. The result is: no crash,
+hang, UB, OOM, or unbounded growth was observed at the four untrusted-input boundaries under this corpus
+and budget. Longer campaigns, a larger corpus, and regression of any future finding (with a reproducible
+test) are future continuous-fuzzing work. Any crash would be minimized (`cargo +nightly fuzz tmin`), added as
+a regression, and — if it required a normative/architectural change — escalated per ADR-0022.

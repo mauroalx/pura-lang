@@ -1,0 +1,35 @@
+name: RFC-related proposal
+description: Start the discussion for a language/architecture change that will need an RFC.
+labels: ["rfc", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        RFCs are the normative mechanism for language and architecture changes. This issue is for
+        early discussion; the formal RFC follows the template in `docs/rfcs/TEMPLATE.md` and is
+        accepted only by explicit maintainer approval (see GOVERNANCE.md).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & scope
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies / affected contracts
+      description: Related RFCs/ADRs, invariants, milestones.
+    validations:
+      required: false
+  - type: textarea
+    id: open-questions
+    attributes:
+      label: Open questions
+    validations:
+      required: false

@@ -1,0 +1,2 @@
+OK
+(program (fn main (params) (block (let x (binary + (int 2) (int 2))))))

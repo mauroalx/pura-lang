@@ -1,0 +1,35 @@
+// Pura-Lang M0 Showcase — demonstrates the approved, implemented M0 features.
+
+// Global constant (evaluated at compile time).
+const LIMIT = 5 + 5
+
+// Functions, parameters, typed return.
+fn abs(n: Int) -> Int {
+  if n < 0 { return -n } else { return n }
+}
+
+// Recursion.
+fn fib(n: Int) -> Int {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+  // Printing multiple types: Int, Float, Bool, String (space-separated, newline).
+  print("=== Pura-Lang M0 Showcase ===")
+  print("ints:", 42, abs(-7))
+  print("floats:", 1.5, 3.0 / 2.0)
+  print("bools:", true, 1 < 2)
+  print("utf-8:", "héllo 日本 🦀")
+
+  // Local bindings, mutation, loops.
+  var i = 0
+  while i < LIMIT {
+    print("fib", i, "=", fib(i))
+    i = i + 1
+  }
+
+  // Short-circuit logical operators (left-to-right, effective).
+  let flag = (i == LIMIT) && (abs(-1) == 1)
+  print("done:", flag)
+}

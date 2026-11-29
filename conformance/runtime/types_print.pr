@@ -1,0 +1,5 @@
+fn main() {
+  print(true, false)
+  print(1.5, -0.0)
+  print("é日")
+}

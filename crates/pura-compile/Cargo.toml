@@ -1,0 +1,22 @@
+[package]
+name = "pura-compile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Compiler for the Pura-Lang M0 subset: constant evaluation and (later) lowering to bytecode."
+
+[dependencies]
+pura-span = { path = "../pura-span" }
+pura-diagnostics = { path = "../pura-diagnostics" }
+pura-ast = { path = "../pura-ast" }
+pura-sema = { path = "../pura-sema" }
+pura-bytecode = { path = "../pura-bytecode" }
+
+[dev-dependencies]
+pura-parser = { path = "../pura-parser" }
+
+[lints]
+workspace = true

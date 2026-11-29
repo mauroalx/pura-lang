@@ -1,0 +1,7 @@
+# cargo-fuzz build + run artifacts (not source). Hand-authored seeds live in seeds/ and ARE tracked;
+# the corpus/ directory is the fuzzer's working/expanded corpus and is regenerable, so it is ignored.
+target/
+corpus/
+artifacts/
+coverage/
+*.profraw
