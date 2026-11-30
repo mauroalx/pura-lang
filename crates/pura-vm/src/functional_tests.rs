@@ -109,6 +109,24 @@ fn main() {
     assert_eq!(run_main_output(src), "10 20\nPoint { x: 10, y: 20 }\n");
 }
 
+#[test]
+fn record_literal_evaluates_fields_in_source_order() {
+    // Declaration order is (x, y) but the literal writes `y` first. Field VALUES must evaluate in
+    // SOURCE order (y then x) regardless of the slot reordering done during lowering (CTO point).
+    let src = "\
+record P { x: Int, y: Int }
+fn tick(n: Int) -> Int {
+    print(n)
+    return n
+}
+fn main() {
+    let p = P { y: tick(1), x: tick(2) }
+    print(p.x)
+}";
+    // Source order ⇒ prints 1 then 2; then p.x holds tick(2) == 2.
+    assert_eq!(run_main_output(src), "1\n2\n2\n");
+}
+
 // ---- arithmetic, comparisons, booleans, strings ----------------------------------------
 
 #[test]

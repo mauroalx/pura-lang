@@ -447,9 +447,11 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Lowers a record literal to `NewRecord`. Field values are emitted in **declaration order** (not
-    /// source order) so the object's slots line up with the type definition; sema has already checked
-    /// that every declared field is present exactly once with the right type.
+    /// Lowers a record literal to `NewRecord`. Field **values are evaluated in source (left-to-right)
+    /// order** — the order the programmer wrote them — and only the *slots* are then arranged into
+    /// declaration order so the object layout matches the type definition. (Evaluation order must not
+    /// depend on the declaration order; CTO point.) Sema has already checked that every declared field
+    /// is present exactly once with the right type.
     fn lower_record_lit(
         &mut self,
         id: pura_ast::NodeId,
@@ -459,6 +461,13 @@ impl<'a> Lowerer<'a> {
         let Ty::Record(idx) = self.model.expr_type(id)? else {
             return None;
         };
+        // (1) Evaluate each field value in SOURCE order, capturing name → register.
+        let mut evaluated: Vec<(String, Reg)> = Vec::with_capacity(fields.len());
+        for fi in fields {
+            let r = self.lower_expr(&fi.value)?;
+            evaluated.push((fi.name.name.clone(), r));
+        }
+        // (2) Arrange the registers into DECLARATION order for the record's slots.
         let decl_order: Vec<String> = self.model.record_defs()[idx as usize]
             .fields
             .iter()
@@ -466,8 +475,11 @@ impl<'a> Lowerer<'a> {
             .collect();
         let mut field_regs = Vec::with_capacity(decl_order.len());
         for dname in &decl_order {
-            let fi = fields.iter().find(|fi| &fi.name.name == dname)?;
-            field_regs.push(self.lower_expr(&fi.value)?);
+            let r = evaluated
+                .iter()
+                .find(|(n, _)| n == dname)
+                .map(|(_, r)| *r)?;
+            field_regs.push(r);
         }
         let dst = self.alloc_temp();
         self.emit(
