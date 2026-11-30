@@ -138,6 +138,25 @@ impl Obj {
         self.0.fields.borrow().get(i).cloned()
     }
 
+    /// Borrows the full field vector read-only — used for **structural** value comparison of composite
+    /// values (never pointer identity). Panics only on a re-entrant mutable borrow, which the VM's
+    /// single-threaded, non-re-entrant field access never creates.
+    #[must_use]
+    pub fn fields_ref(&self) -> std::cell::Ref<'_, Vec<Value>> {
+        self.0.fields.borrow()
+    }
+
+    /// Replaces field `i` with `value`, returning the previous value. Used by the COW `SetField` path
+    /// **after** the object has been made uniquely owned (C01); returns `None` if `i` is out of range.
+    pub fn set_field(&self, i: usize, value: Value) -> Option<Value> {
+        let mut fields = self.0.fields.borrow_mut();
+        if i < fields.len() {
+            Some(std::mem::replace(&mut fields[i], value))
+        } else {
+            None
+        }
+    }
+
     /// The number of live strong references to this object (including `self`).
     #[must_use]
     pub fn strong_count(&self) -> usize {

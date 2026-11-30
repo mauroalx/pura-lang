@@ -11,8 +11,24 @@ use std::rc::Rc;
 
 use pura_bytecode::{Const, ValTy};
 
-/// A runtime value of the Milestone-0 subset.
-#[derive(Clone, Debug, PartialEq)]
+use crate::heap::Obj;
+
+/// A runtime **composite value** (record or enum; bytecode v3 / A1.1–A1.2). Records and enums share
+/// one representation (F04): the field values (record) or the selected variant's payload values
+/// (enum) live in a heap [`Obj`], in declaration order. `type_idx` is the **module-local**
+/// type-definition index (the nominal type → [`ValTy::Composite`]); `variant` is the enum variant
+/// tag (records use `0`, a single shape). **Allocation identity ([`Obj::id`]) is NOT the value's
+/// identity:** records/enums are **values** with **structural** equality (see [`Value`]'s `PartialEq`),
+/// never pointer identity. A COW mutation produces a **new** `Obj` with a fresh stamp (C01).
+#[derive(Clone, Debug)]
+pub struct Composite {
+    pub type_idx: u32,
+    pub variant: u32,
+    pub obj: Obj,
+}
+
+/// A runtime value of the Milestone-0 subset, plus composite values (records/enums, A1.1–A1.2).
+#[derive(Clone, Debug)]
 pub enum Value {
     Int(i64),
     Float(f64),
@@ -20,6 +36,31 @@ pub enum Value {
     /// Immutable UTF-8 string, shared by reference count.
     Str(Rc<str>),
     Unit,
+    /// A record or enum value (nominal, value semantics, structural equality).
+    Composite(Composite),
+}
+
+impl PartialEq for Value {
+    /// **Structural** value equality. Primitives compare by value (floats by IEEE `==`, so
+    /// `NaN != NaN`). A composite compares equal iff it is the **same nominal type and variant** and
+    /// **all field/payload values are structurally equal** (recursively). It **never** uses the heap
+    /// object's pointer identity ([`Obj`]'s own `==`) — sharing one allocation (e.g. via COW aliasing)
+    /// must not short-circuit the comparison (C05). The field vectors are borrowed read-only.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Unit, Value::Unit) => true,
+            (Value::Composite(a), Value::Composite(b)) => {
+                a.type_idx == b.type_idx
+                    && a.variant == b.variant
+                    && *a.obj.fields_ref() == *b.obj.fields_ref()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Value {
@@ -32,6 +73,17 @@ impl Value {
             Value::Bool(_) => ValTy::Bool,
             Value::Str(_) => ValTy::Str,
             Value::Unit => ValTy::Unit,
+            Value::Composite(c) => ValTy::Composite(c.type_idx),
+        }
+    }
+
+    /// Borrow the composite view, if this value is a record/enum.
+    #[must_use]
+    pub fn as_composite(&self) -> Option<&Composite> {
+        if let Value::Composite(c) = self {
+            Some(c)
+        } else {
+            None
         }
     }
 
@@ -157,6 +209,60 @@ mod tests {
         assert_ne!(Slot::Uninitialized, Slot::Value(Value::Unit));
         assert!(!Slot::Uninitialized.is_initialized());
         assert!(Slot::Value(Value::Unit).is_initialized());
+    }
+
+    #[test]
+    fn composite_equality_is_structural_not_allocation() {
+        use crate::heap::Obj;
+        let mk = |ti: u32, var: u32, fields: Vec<Value>| {
+            Value::Composite(Composite {
+                type_idx: ti,
+                variant: var,
+                obj: Obj::new(fields),
+            })
+        };
+        // Distinct allocations with equal fields are structurally equal (C05: no pointer identity).
+        assert_eq!(
+            mk(0, 0, vec![Value::Int(10), Value::Int(20)]),
+            mk(0, 0, vec![Value::Int(10), Value::Int(20)])
+        );
+        // Different nominal type or variant ⇒ not equal.
+        assert_ne!(mk(0, 0, vec![Value::Int(1)]), mk(1, 0, vec![Value::Int(1)]));
+        assert_ne!(mk(0, 0, vec![Value::Int(1)]), mk(0, 1, vec![Value::Int(1)]));
+        // A NaN field ⇒ not equal (structural equality preserves IEEE NaN != NaN).
+        assert_ne!(
+            mk(0, 0, vec![Value::Float(f64::NAN)]),
+            mk(0, 0, vec![Value::Float(f64::NAN)])
+        );
+        // Sharing the SAME allocation must still compare field-wise (no allocation-identity shortcut):
+        // equal fields ⇒ equal; a NaN in the shared allocation ⇒ still NOT equal.
+        let shared = Obj::new(vec![Value::Int(1)]);
+        assert_eq!(
+            Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: shared.clone()
+            }),
+            Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: shared
+            })
+        );
+        let shared_nan = Obj::new(vec![Value::Float(f64::NAN)]);
+        assert_ne!(
+            Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: shared_nan.clone()
+            }),
+            Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: shared_nan
+            }),
+            "shared allocation must NOT short-circuit == to true; NaN field stays unequal"
+        );
     }
 
     #[test]

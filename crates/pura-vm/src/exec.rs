@@ -45,6 +45,7 @@ fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32) -> VmError {
             expected,
             found,
         },
+        NativeFailure::FormatLimitExceeded => VmError::FormatLimitExceeded { func, pc },
     }
 }
 
@@ -318,7 +319,7 @@ pub(crate) fn execute(
                 }
                 // Dispatch generically via the host (no per-native dispatcher change, no print
                 // opcode). A missing implementation is a controlled error, never a silent success.
-                let result = match host.call(native.0 as usize, &argvals, out) {
+                let result = match host.call(native.0 as usize, &argvals, &module.type_defs, out) {
                     None => {
                         return Err(VmError::NativeNotFound {
                             func: func_id,
@@ -485,7 +486,7 @@ mod tests {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
                 ret: pura_bytecode::ValTy::Unit,
             },
-            |_args, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
+            |_args, _type_defs, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
         );
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("main", 0);
@@ -695,7 +696,7 @@ mod tests {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
                 ret: pura_bytecode::ValTy::Unit,
             },
-            move |_args, out: &mut dyn std::io::Write| {
+            move |_args, _type_defs: &[pura_bytecode::TypeDef], out: &mut dyn std::io::Write| {
                 calls_c.set(calls_c.get() + 1);
                 out.write_all(b"SIDE_EFFECT")
                     .map_err(|_| crate::native::NativeFailure::OutputWrite)?;

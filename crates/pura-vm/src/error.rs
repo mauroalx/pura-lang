@@ -47,6 +47,8 @@ pub enum VmError {
     NativeRegistryMismatch,
     /// A native received an argument of a non-printable / unsupported type.
     NotPrintable { func: u32, pc: u32, found: ValTy },
+    /// Formatting a composite value for `print` exceeded the depth/total-work limit (D-10). Controlled.
+    FormatLimitExceeded { func: u32, pc: u32 },
     /// A native implementation returned a value whose type violates its declared return contract (R7).
     NativeReturnContract {
         func: u32,
@@ -148,6 +150,10 @@ impl fmt::Display for VmError {
                 f,
                 "function {func} instr {pc}: argument of type {} is not printable",
                 ty_name(*found)
+            ),
+            E::FormatLimitExceeded { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: composite value too deep/large to format for print"
             ),
             E::NativeReturnContract {
                 func,
