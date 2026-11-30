@@ -167,7 +167,7 @@ impl Evaluator<'_> {
             // model.
             Expr::Call { .. } => None,
             // Records are not constant expressions in this batch (sema rejects records before const-eval).
-            Expr::RecordLit { .. } | Expr::Field { .. } => None,
+            Expr::RecordLit { .. } | Expr::Field { .. } | Expr::EnumCtor { .. } => None,
         }
     }
 

@@ -87,12 +87,16 @@ pub mod codes {
     /// type-checked by semantic analysis. Fail-closed — such a program is rejected, never mis-compiled.
     /// Replaced by the full record semantics (type-definition table + capability derivation) in CP1.
     pub const RECORD_SEMA_PENDING: &str = "E0023";
-    /// A record type is defined recursively (directly or indirectly through value-typed record fields).
-    /// Rejected in this batch (D-5): a finite representation needs an indirection/memory contract (later).
+    /// A composite type (record or enum) is defined recursively, directly or indirectly through
+    /// value-typed record fields or enum variant payloads. Rejected in this batch (D-5): a finite
+    /// representation needs an indirection/memory contract (later). (Code name is historical.)
     pub const RECURSIVE_RECORD: &str = "E0024";
     /// A record-literal or field-access operation is not valid for the given type (unknown record type,
     /// missing/unknown/duplicate field, wrong field count, or field access on a non-record).
     pub const RECORD_SHAPE: &str = "E0025";
+    /// An enum constructor `Name::Variant(args)` is not valid (unknown enum type, `Name` is not an enum,
+    /// unknown variant, wrong payload arity, or a payload argument of the wrong type).
+    pub const ENUM_SHAPE: &str = "E0027";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -107,6 +111,8 @@ pub enum Ty {
     /// A record type (A1.1), identified by its index into the analysis's record table. Nominal: two
     /// distinct declarations are different types even if structurally identical (I2).
     Record(u32),
+    /// An enum type (A1.2), identified by its index into the analysis's enum table. Nominal, like records.
+    Enum(u32),
     Error,
 }
 
@@ -120,6 +126,7 @@ impl Ty {
             Ty::Str => "String",
             Ty::Unit => "Unit",
             Ty::Record(_) => "record",
+            Ty::Enum(_) => "enum",
             Ty::Error => "<error>",
         }
     }
@@ -141,6 +148,21 @@ impl Ty {
 pub struct RecordDef {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
+}
+
+/// A resolved enum type definition (A1.2): the declaration name and its ordered variants. Consumed by
+/// lowering to build the bytecode type-definition section. Nominal identity, value semantics.
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<EnumVariantDef>,
+}
+
+/// One variant of an enum: its name and its ordered positional payload types (empty for a nullary variant).
+#[derive(Clone, Debug)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub payloads: Vec<Ty>,
 }
 
 /// The root binding of an lvalue expression (`x` in `x`, `x.a`, `x.a.b`, …), or `None` if the lvalue is
@@ -300,6 +322,9 @@ pub struct SemanticModel {
     /// Record type definitions, in declaration order (index = `Ty::Record(index)`). Lowering turns
     /// these into the bytecode type-definition section (A1.1).
     record_defs: Vec<RecordDef>,
+    /// Enum type definitions, in declaration order (index = `Ty::Enum(index)`). Lowering appends these
+    /// to the bytecode type-definition section after the records (A1.2).
+    enum_defs: Vec<EnumDef>,
 }
 
 impl SemanticModel {
@@ -307,6 +332,11 @@ impl SemanticModel {
     #[must_use]
     pub fn record_defs(&self) -> &[RecordDef] {
         &self.record_defs
+    }
+    /// The enum type definitions, in declaration order; `Ty::Enum(i)` refers to `enum_defs()[i]`.
+    #[must_use]
+    pub fn enum_defs(&self) -> &[EnumDef] {
+        &self.enum_defs
     }
     /// Type of the expression node `id`, if recorded.
     #[must_use]
@@ -417,6 +447,12 @@ struct Analyzer {
     record_index: HashMap<String, u32>,
     /// Declaration span of each record (parallel to `records`), for diagnostics.
     record_spans: Vec<Span>,
+    /// Enum definitions in declaration order; `enums[i]` ↔ `Ty::Enum(i)`.
+    enums: Vec<EnumDef>,
+    /// Enum name → index into `enums` (for name resolution).
+    enum_index: HashMap<String, u32>,
+    /// Declaration span of each enum (parallel to `enums`), for diagnostics.
+    enum_spans: Vec<Span>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -448,6 +484,9 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         records: Vec::new(),
         record_index: HashMap::new(),
         record_spans: Vec::new(),
+        enums: Vec::new(),
+        enum_index: HashMap::new(),
+        enum_spans: Vec::new(),
     };
     // Global scope (ScopeId 0) and native-builtin identities.
     a.model.scopes.push(ScopeInfo {
@@ -536,74 +575,159 @@ impl Analyzer {
     }
 
     fn run(&mut self, program: &Program) {
-        self.collect_records(program); // records first: types must be known to resolve signatures
+        // Composite types first: their names must be known to resolve signatures and each other's members.
+        self.collect_composite_names(program); // (1) register all record + enum names
+        self.resolve_composite_members(program); // (2) resolve record fields and enum payloads
+        self.reject_recursive_composites(); // (3) reject cyclic composite graphs (D-5)
         self.collect_functions(program);
         self.collect_consts(program);
         self.check_bodies(program);
         self.check_main(program);
-        // Publish the record table to the model for lowering.
+        // Publish the composite tables to the model for lowering.
         self.model.record_defs = self.records.clone();
+        self.model.enum_defs = self.enums.clone();
     }
 
-    /// First pass over record declarations: assign each a nominal index, resolve its field types, and
-    /// reject duplicate names, unknown field types, duplicate field names, and recursive definitions
-    /// (D-5; nominal identity, I2). Generic record parameters are not part of the grammar in this batch.
-    fn collect_records(&mut self, program: &Program) {
-        // (1) Register names first so field types may reference other records (mutual references are
-        // allowed as long as the type graph is acyclic — checked in step 3).
+    /// Registers every record and enum declaration with a nominal index. A name may be declared only
+    /// once across records and enums (I2 nominal identity). Members are resolved in a second pass
+    /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically — D-5,
+    /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar (D-1).
+    fn collect_composite_names(&mut self, program: &Program) {
         for item in &program.items {
-            let Item::Record(r) = item else { continue };
-            if self.record_index.contains_key(&r.name.name)
-                || self.functions.contains_key(&r.name.name)
-            {
-                self.error(
-                    codes::REDECLARATION,
-                    format!("`{}` is already declared", r.name.name),
-                    r.name.span,
-                );
-                continue;
-            }
-            let idx = self.records.len() as u32;
-            self.record_index.insert(r.name.name.clone(), idx);
-            self.records.push(RecordDef {
-                name: r.name.name.clone(),
-                fields: Vec::new(), // filled in step 2
-            });
-            self.record_spans.push(r.name.span);
-        }
-        // (2) Resolve field types (now that all record names are known), rejecting duplicates/unknowns.
-        for item in &program.items {
-            let Item::Record(r) = item else { continue };
-            let Some(&idx) = self.record_index.get(&r.name.name) else {
-                continue; // a duplicate-name record was skipped above
-            };
-            let mut fields: Vec<(String, Ty)> = Vec::new();
-            for fd in &r.fields {
-                if fields.iter().any(|(n, _)| n == &fd.name.name) {
-                    self.error(
-                        codes::REDECLARATION,
-                        format!(
-                            "duplicate field `{}` in record `{}`",
-                            fd.name.name, r.name.name
-                        ),
-                        fd.name.span,
-                    );
-                    continue;
+            match item {
+                Item::Record(r) => {
+                    if self.is_composite_name(&r.name.name) {
+                        self.error(
+                            codes::REDECLARATION,
+                            format!("`{}` is already declared", r.name.name),
+                            r.name.span,
+                        );
+                        continue;
+                    }
+                    let idx = self.records.len() as u32;
+                    self.record_index.insert(r.name.name.clone(), idx);
+                    self.records.push(RecordDef {
+                        name: r.name.name.clone(),
+                        fields: Vec::new(), // filled by resolve_composite_members
+                    });
+                    self.record_spans.push(r.name.span);
                 }
-                let fty = self.resolve_type(&fd.ty);
-                fields.push((fd.name.name.clone(), fty));
+                Item::Enum(e) => {
+                    if self.is_composite_name(&e.name.name) {
+                        self.error(
+                            codes::REDECLARATION,
+                            format!("`{}` is already declared", e.name.name),
+                            e.name.span,
+                        );
+                        continue;
+                    }
+                    let idx = self.enums.len() as u32;
+                    self.enum_index.insert(e.name.name.clone(), idx);
+                    self.enums.push(EnumDef {
+                        name: e.name.name.clone(),
+                        variants: Vec::new(), // filled by resolve_composite_members
+                    });
+                    self.enum_spans.push(e.name.span);
+                }
+                _ => {}
             }
-            self.records[idx as usize].fields = fields;
         }
-        // (3) Reject recursive (direct or indirect) composite definitions (D-5).
-        self.reject_recursive_records();
     }
 
-    /// Detects any cycle in the record type graph (a record reaching itself through value-typed record
-    /// fields) and reports it. Recursive composite definitions are rejected in this batch (D-5); a
-    /// finite representation would require an indirection/memory contract introduced later.
-    fn reject_recursive_records(&mut self) {
-        let n = self.records.len();
+    fn is_composite_name(&self, name: &str) -> bool {
+        self.record_index.contains_key(name) || self.enum_index.contains_key(name)
+    }
+
+    /// Resolves record field types and enum variant payload types now that every composite name is known,
+    /// rejecting duplicate field names and duplicate variant names. Unknown member types are diagnosed by
+    /// [`Self::resolve_type`].
+    fn resolve_composite_members(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Record(r) => {
+                    let Some(&idx) = self.record_index.get(&r.name.name) else {
+                        continue; // a duplicate-name record was skipped above
+                    };
+                    let mut fields: Vec<(String, Ty)> = Vec::new();
+                    for fd in &r.fields {
+                        if fields.iter().any(|(n, _)| n == &fd.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate field `{}` in record `{}`",
+                                    fd.name.name, r.name.name
+                                ),
+                                fd.name.span,
+                            );
+                            continue;
+                        }
+                        let fty = self.resolve_type(&fd.ty);
+                        fields.push((fd.name.name.clone(), fty));
+                    }
+                    self.records[idx as usize].fields = fields;
+                }
+                Item::Enum(e) => {
+                    let Some(&idx) = self.enum_index.get(&e.name.name) else {
+                        continue; // a duplicate-name enum was skipped above
+                    };
+                    let mut variants: Vec<EnumVariantDef> = Vec::new();
+                    for v in &e.variants {
+                        if variants.iter().any(|vd| vd.name == v.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate variant `{}` in enum `{}`",
+                                    v.name.name, e.name.name
+                                ),
+                                v.name.span,
+                            );
+                            continue;
+                        }
+                        let payloads: Vec<Ty> =
+                            v.payloads.iter().map(|p| self.resolve_type(p)).collect();
+                        variants.push(EnumVariantDef {
+                            name: v.name.name.clone(),
+                            payloads,
+                        });
+                    }
+                    self.enums[idx as usize].variants = variants;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rejects any cycle in the composite type graph — a record or enum reaching itself through
+    /// value-typed record fields or enum variant payloads, directly or indirectly. Recursive composites
+    /// are rejected in this batch (D-5): a finite representation would need an indirection/memory contract
+    /// introduced later. The graph spans both kinds, so a `record → enum → record` cycle is detected too.
+    fn reject_recursive_composites(&mut self) {
+        let n_r = self.records.len();
+        let n_e = self.enums.len();
+        let n = n_r + n_e;
+        // Unified node space: `0..n_r` are records, `n_r..n_r+n_e` are enums. Build adjacency once (the
+        // immutable borrow of the composite tables ends before the mutable `self.error` call below).
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut out = Vec::new();
+            let mut push_edge = |ty: &Ty| match ty {
+                Ty::Record(j) => out.push(*j as usize),
+                Ty::Enum(j) => out.push(n_r + *j as usize),
+                _ => {}
+            };
+            if k < n_r {
+                for (_, fty) in &self.records[k].fields {
+                    push_edge(fty);
+                }
+            } else {
+                for v in &self.enums[k - n_r].variants {
+                    for pty in &v.payloads {
+                        push_edge(pty);
+                    }
+                }
+            }
+            adj.push(out);
+        }
         // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS.
         let mut color = vec![0u8; n];
         for start in 0..n {
@@ -612,37 +736,51 @@ impl Analyzer {
             }
             let mut stack = vec![(start, 0usize)];
             color[start] = 1;
-            while let Some(&(node, fi)) = stack.last() {
-                let fields = &self.records[node].fields;
-                if fi < fields.len() {
+            while let Some(&(node, ei)) = stack.last() {
+                if ei < adj[node].len() {
                     stack.last_mut().unwrap().1 += 1;
-                    if let Ty::Record(j) = fields[fi].1 {
-                        let j = j as usize;
-                        match color[j] {
-                            0 => {
-                                color[j] = 1;
-                                stack.push((j, 0));
-                            }
-                            1 => {
-                                let span = self.record_spans[j];
-                                self.error(
-                                    codes::RECURSIVE_RECORD,
-                                    format!(
-                                        "recursive record definition involving `{}` is not supported",
-                                        self.records[j].name
-                                    ),
-                                    span,
-                                );
-                                return;
-                            }
-                            _ => {}
+                    let j = adj[node][ei];
+                    match color[j] {
+                        0 => {
+                            color[j] = 1;
+                            stack.push((j, 0));
                         }
+                        1 => {
+                            self.report_recursive_composite(j, n_r);
+                            return;
+                        }
+                        _ => {}
                     }
                 } else {
                     color[node] = 2;
                     stack.pop();
                 }
             }
+        }
+    }
+
+    /// Reports a recursive-composite diagnostic (E0024) for a unified-graph node, naming the record or
+    /// enum it is, at its declaration span.
+    fn report_recursive_composite(&mut self, node: usize, n_r: usize) {
+        if node < n_r {
+            self.error(
+                codes::RECURSIVE_RECORD,
+                format!(
+                    "recursive record definition involving `{}` is not supported",
+                    self.records[node].name
+                ),
+                self.record_spans[node],
+            );
+        } else {
+            let j = node - n_r;
+            self.error(
+                codes::RECURSIVE_RECORD,
+                format!(
+                    "recursive enum definition involving `{}` is not supported",
+                    self.enums[j].name
+                ),
+                self.enum_spans[j],
+            );
         }
     }
 
@@ -866,6 +1004,8 @@ impl Analyzer {
             other => {
                 if let Some(&idx) = self.record_index.get(other) {
                     Ty::Record(idx)
+                } else if let Some(&idx) = self.enum_index.get(other) {
+                    Ty::Enum(idx)
                 } else {
                     self.error(
                         codes::UNKNOWN_TYPE,
@@ -886,6 +1026,12 @@ impl Analyzer {
                 .fields
                 .iter()
                 .all(|(_, fty)| self.ty_is_printable(*fty)),
+            // An enum is printable iff every payload of every variant is printable (recursive; the
+            // composite graph is acyclic, so this terminates). A nullary variant imposes no constraint.
+            Ty::Enum(idx) => self.enums[idx as usize]
+                .variants
+                .iter()
+                .all(|v| v.payloads.iter().all(|pty| self.ty_is_printable(*pty))),
             Ty::Error => true,
             other => other.is_printable(),
         }
@@ -1140,7 +1286,84 @@ impl Analyzer {
             Expr::Field {
                 base, field, span, ..
             } => self.infer_field(base, field, *span),
+            Expr::EnumCtor {
+                enum_name,
+                variant,
+                args,
+                ..
+            } => self.infer_enum_ctor(enum_name, variant, args),
         }
+    }
+
+    /// Type-checks an enum constructor `EnumName::Variant(args)` (A1.2): `EnumName` must be a known enum,
+    /// `Variant` one of its variants, and the arguments must match the variant's positional payload arity
+    /// and types (checked at sema, R1.2-CONSTR). Result type is the enum type. Argument expressions are
+    /// always inferred first so their node types are recorded even when the constructor is ill-formed.
+    fn infer_enum_ctor(&mut self, enum_name: &Ident, variant: &Ident, args: &[Expr]) -> Ty {
+        let arg_tys: Vec<(Ty, Span)> = args
+            .iter()
+            .map(|a| (self.infer_expr(a), a.span()))
+            .collect();
+        let Some(&idx) = self.enum_index.get(&enum_name.name) else {
+            // Distinguish "not an enum at all" from "exists but is a record" for a clearer message.
+            let msg = if self.record_index.contains_key(&enum_name.name) {
+                format!("`{}` is a record, not an enum", enum_name.name)
+            } else {
+                format!("`{}` is not an enum type", enum_name.name)
+            };
+            self.error(codes::ENUM_SHAPE, msg, enum_name.span);
+            return Ty::Error;
+        };
+        // Clone the variant's payload types to avoid borrowing `self` across the diagnostic calls below.
+        let Some(payloads) = self.enums[idx as usize]
+            .variants
+            .iter()
+            .find(|v| v.name == variant.name)
+            .map(|v| v.payloads.clone())
+        else {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    enum_name.name, variant.name
+                ),
+                variant.span,
+            );
+            return Ty::Error;
+        };
+        if arg_tys.len() != payloads.len() {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "variant `{}::{}` takes {} payload argument(s), found {}",
+                    enum_name.name,
+                    variant.name,
+                    payloads.len(),
+                    arg_tys.len()
+                ),
+                variant.span,
+            );
+            // Still yield the enum type: arity is wrong but the intended type is known (reduces cascades).
+            return Ty::Enum(idx);
+        }
+        for (i, (aty, aspan)) in arg_tys.iter().enumerate() {
+            let pty = payloads[i];
+            if *aty != Ty::Error && pty != Ty::Error && *aty != pty {
+                self.error(
+                    codes::ENUM_SHAPE,
+                    format!(
+                        "payload {} of `{}::{}` expects `{}`, found `{}`",
+                        i,
+                        enum_name.name,
+                        variant.name,
+                        pty.name(),
+                        aty.name()
+                    ),
+                    *aspan,
+                );
+            }
+        }
+        Ty::Enum(idx)
     }
 
     /// Type-checks a record literal `TypeName { f: expr, … }`: the type must be a known record, every
@@ -1624,6 +1847,98 @@ mod tests {
         ok("record Inner { v: Int }\nrecord Outer { inner: Inner }\nfn main() { let o = Outer { inner: Inner { v: 1 } }\n print(o) }");
     }
 
+    // ---- A1.2 enums: semantic checks (positive + negative) ----
+
+    #[test]
+    fn enum_program_analyzes_cleanly() {
+        // Nullary and payload variants; constructors with and without arguments; print derivation.
+        ok("enum Status { Offline, Online(Int) }\nfn main() {\n  let a = Status::Offline\n  let b = Status::Online(1)\n  print(a)\n  print(b)\n}");
+        // Multi-payload variant; enum as function parameter and return type.
+        ok("enum Shape { Dot, Rect(Int, Int) }\nfn area(s: Shape) -> Shape { return s }\nfn main() { let r = area(Shape::Rect(3, 4)) }");
+        // An enum whose payload is a record (printable through the record).
+        ok("record P { x: Int }\nenum E { None, Some(P) }\nfn main() { print(E::Some(P { x: 1 })) }");
+    }
+
+    #[test]
+    fn enum_unknown_type_is_rejected() {
+        err_has("fn main() { let x = Nope::V }", codes::ENUM_SHAPE);
+    }
+
+    #[test]
+    fn enum_constructor_on_a_record_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let x = P::V }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_unknown_variant_is_rejected() {
+        err_has(
+            "enum Status { Offline }\nfn main() { let x = Status::Nope }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_payload_arity_mismatch_is_rejected() {
+        // Too many.
+        err_has(
+            "enum Status { Online(Int) }\nfn main() { let x = Status::Online(1, 2) }",
+            codes::ENUM_SHAPE,
+        );
+        // Too few (payload omitted).
+        err_has(
+            "enum Status { Online(Int) }\nfn main() { let x = Status::Online }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_payload_type_mismatch_is_rejected() {
+        err_has(
+            "enum Status { Online(Int) }\nfn main() { let x = Status::Online(true) }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_with_unknown_payload_type_is_rejected() {
+        err_has("enum E { V(Nope) }\nfn main() {}", codes::UNKNOWN_TYPE);
+    }
+
+    #[test]
+    fn duplicate_enum_name_is_rejected() {
+        err_has(
+            "enum E { A }\nenum E { B }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+        // A record and an enum may not share a name (nominal identity, one namespace).
+        err_has(
+            "record R { x: Int }\nenum R { A }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+    }
+
+    #[test]
+    fn duplicate_enum_variant_is_rejected() {
+        err_has("enum E { A, A }\nfn main() {}", codes::REDECLARATION);
+    }
+
+    #[test]
+    fn recursive_enum_is_rejected() {
+        // Direct self-reference through a variant payload has no finite representation (D-5).
+        err_has(
+            "enum E { Nil, Cons(E) }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+        // Indirect cycle crossing a record and an enum: record -> enum -> record.
+        err_has(
+            "record R { e: E }\nenum E { V(R) }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
     #[test]
     fn minimal_main_ok() {
         ok("fn main() { let x = 2 + 2 }");
@@ -2034,6 +2349,20 @@ mod tests {
                     walk_expr(base, out);
                     out.push(field.id);
                 }
+                Expr::EnumCtor {
+                    id,
+                    enum_name,
+                    variant,
+                    args,
+                    ..
+                } => {
+                    out.push(*id);
+                    out.push(enum_name.id);
+                    out.push(variant.id);
+                    for a in args {
+                        walk_expr(a, out);
+                    }
+                }
             }
         }
         fn walk_block(b: &Block, out: &mut Vec<NodeId>) {
@@ -2104,6 +2433,12 @@ mod tests {
                     out.push(r.name.id);
                     for fd in &r.fields {
                         out.push(fd.name.id);
+                    }
+                }
+                Item::Enum(e) => {
+                    out.push(e.name.id);
+                    for v in &e.variants {
+                        out.push(v.name.id);
                     }
                 }
             }

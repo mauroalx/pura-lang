@@ -9,8 +9,8 @@
 //! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, Expr, FieldDecl, FieldInit, FuncDecl, Ident, Item, NodeId,
-    Param, Program, RecordDecl, Stmt, TypeRef, UnOp,
+    BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FuncDecl, Ident,
+    Item, NodeId, Param, Program, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -276,10 +276,17 @@ impl<'a> Parser<'a> {
                         self.synchronize();
                     }
                 }
+                TokenKind::KwEnum => {
+                    if let Some(e) = self.parse_enum() {
+                        items.push(Item::Enum(e));
+                    } else {
+                        self.synchronize();
+                    }
+                }
                 _ => {
                     self.error(
                         "S0001",
-                        "expected 'fn', 'const', or 'record' at the top level (executable statements are not allowed at the top level)",
+                        "expected 'fn', 'const', 'record', or 'enum' at the top level (executable statements are not allowed at the top level)",
                         self.peek_span(),
                     );
                     self.synchronize();
@@ -414,6 +421,74 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses `enum Name { V1, V2(T), V3(T, U), … }` (A1.2). Variants are comma-separated; a variant has
+    /// either no payload (`V1`) or a parenthesized list of one or more positional types (`V2(T, U)`).
+    /// An empty payload list `V()` is a syntax error (write `V`).
+    fn parse_enum(&mut self) -> Option<EnumDecl> {
+        let start = self.peek_span();
+        self.bump(); // enum
+        let name = self.expect_ident("S0002")?;
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut variants = Vec::new();
+        if !matches!(self.peek(), TokenKind::RBrace) {
+            loop {
+                let v_name = self.expect_ident("S0002")?;
+                let mut payloads = Vec::new();
+                let mut v_end = v_name.span;
+                if matches!(self.peek(), TokenKind::LParen) {
+                    self.bump(); // (
+                    if matches!(self.peek(), TokenKind::RParen) {
+                        self.error(
+                            "S0010",
+                            "empty payload list; a nullary variant is written without parentheses",
+                            self.peek_span(),
+                        );
+                        return None;
+                    }
+                    loop {
+                        let ty = self.parse_type()?;
+                        payloads.push(ty);
+                        if self.eat(&TokenKind::Comma) {
+                            if matches!(self.peek(), TokenKind::RParen) {
+                                break; // trailing comma
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    v_end = self.peek_span();
+                    if !self.expect(&TokenKind::RParen, "S0003", ")") {
+                        return None;
+                    }
+                }
+                let v_span = v_name.span.to(v_end);
+                variants.push(VariantDecl {
+                    name: v_name,
+                    payloads,
+                    span: v_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RBrace) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBrace, "S0003", "}") {
+            return None;
+        }
+        Some(EnumDecl {
+            name,
+            variants,
+            span: start.to(end),
+        })
+    }
+
     // ---- blocks / statements ----------------------------------------------------------
 
     fn parse_block(&mut self) -> Option<Block> {
@@ -526,7 +601,7 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), TokenKind::KwIf) {
                 let inner = self.parse_if()?;
                 span = span.to(stmt_span(&inner));
-                Some(Box::new(ElseBranch::If(inner)))
+                Some(Box::new(ElseBranch::If(Box::new(inner))))
             } else {
                 let b = self.parse_block()?;
                 span = span.to(b.span);
@@ -762,7 +837,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
-                if matches!(self.peek(), TokenKind::LParen) {
+                if matches!(self.peek(), TokenKind::ColonColon) {
+                    // Enum constructor `EnumName::Variant` / `EnumName::Variant(args)` (A1.2).
+                    self.parse_enum_ctor(ident)
+                } else if matches!(self.peek(), TokenKind::LParen) {
                     self.parse_call(ident)
                 } else if matches!(self.peek(), TokenKind::LBrace) && !self.restrict_record_lit {
                     // Record literal `TypeName { field: expr, … }`. Disabled (NA-04) in an `if`/`while`
@@ -823,6 +901,51 @@ impl<'a> Parser<'a> {
             callee: callee.clone(),
             args,
             span: callee.span.to(end),
+        })
+    }
+
+    /// Parses `EnumName::Variant` or `EnumName::Variant(args)` after the enum name and `::` lookahead.
+    /// A nullary variant has no parentheses; an argument list, when present, holds ordinary expressions.
+    fn parse_enum_ctor(&mut self, enum_name: Ident) -> Option<Expr> {
+        self.bump(); // ::
+        let variant = self.expect_ident("S0002")?;
+        let mut args = Vec::new();
+        let mut end = variant.span;
+        if matches!(self.peek(), TokenKind::LParen) {
+            self.bump(); // (
+                         // Inside parentheses, record literals are unambiguous again (NA-04).
+            let saved = self.restrict_record_lit;
+            self.restrict_record_lit = false;
+            if !matches!(self.peek(), TokenKind::RParen) {
+                loop {
+                    match self.parse_expr() {
+                        Some(a) => args.push(a),
+                        None => {
+                            self.restrict_record_lit = saved;
+                            return None;
+                        }
+                    }
+                    if self.eat(&TokenKind::Comma) {
+                        if matches!(self.peek(), TokenKind::RParen) {
+                            break; // trailing comma
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.restrict_record_lit = saved;
+            end = self.peek_span();
+            self.expect(&TokenKind::RParen, "S0003", ")");
+        }
+        let id = self.fresh();
+        let span = enum_name.span.to(end);
+        Some(Expr::EnumCtor {
+            id,
+            enum_name,
+            variant,
+            args,
+            span,
         })
     }
 
@@ -949,6 +1072,36 @@ mod tests {
             "record literal s-expr: {s}"
         );
         assert!(s.contains("(field (name p) x)"), "field access s-expr: {s}");
+    }
+
+    #[test]
+    fn enum_decl_and_constructor_parse() {
+        // Enum declaration: nullary, single-payload, and multi-payload variants.
+        assert_eq!(
+            sexpr("enum Status { Offline, Online(Bool), Pair(Int, Int) }"),
+            "(program (enum Status (variants (Offline) (Online Bool) (Pair Int Int))))"
+        );
+        // Constructors: nullary (no parens) and with arguments, inside a function.
+        let s = sexpr(
+            "enum Status { Offline, Online(Bool) }\nfn main() {\n  let a = Status::Offline\n  let b = Status::Online(true)\n}",
+        );
+        assert!(
+            s.contains("(enum-ctor Status::Offline)"),
+            "nullary ctor s-expr: {s}"
+        );
+        assert!(
+            s.contains("(enum-ctor Status::Online (bool true))"),
+            "payload ctor s-expr: {s}"
+        );
+    }
+
+    #[test]
+    fn enum_empty_payload_list_is_a_syntax_error() {
+        // `V()` is rejected — a nullary variant is written without parentheses.
+        assert!(
+            errors("enum E { V() }").contains(&"syntax:S0010".to_string()),
+            "empty payload list must be S0010"
+        );
     }
 
     #[test]

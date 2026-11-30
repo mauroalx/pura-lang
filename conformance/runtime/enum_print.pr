@@ -1,0 +1,7 @@
+enum Status { Offline, Online(Int) }
+fn main() {
+    let a = Status::Offline
+    let b = Status::Online(65001)
+    print(a)
+    print(b)
+}

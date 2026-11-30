@@ -27,6 +27,8 @@ pub enum TokenKind {
     KwFalse,
     /// `record` (A1.1).
     KwRecord,
+    /// `enum` (A1.2).
+    KwEnum,
     // Literals and names.
     Ident(String),
     Int(i64),
@@ -43,6 +45,7 @@ pub enum TokenKind {
     RBrace,
     Comma,
     Colon,
+    ColonColon, // :: (enum constructor, A1.2)
     Semi,
     Dot,    // . (field access, A1.1)
     Arrow,  // ->
@@ -258,6 +261,7 @@ impl<'a> Lexer<'a> {
             "true" => TokenKind::KwTrue,
             "false" => TokenKind::KwFalse,
             "record" => TokenKind::KwRecord,
+            "enum" => TokenKind::KwEnum,
             _ => TokenKind::Ident(text.to_string()),
         };
         Some(kind)
@@ -370,6 +374,11 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.bump();
                 TokenKind::PipePipe
+            }
+            (':', Some(':')) => {
+                self.bump();
+                self.bump();
+                TokenKind::ColonColon
             }
             _ => {
                 self.bump();

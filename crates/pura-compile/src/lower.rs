@@ -34,7 +34,10 @@ use crate::{cmp_op, codes, num_op, ConstValues};
 /// Returns `None` for `Ty::Error` (the poison type, which never reaches a well-analyzed model) so a
 /// caller bails rather than lowering an unrepresentable type. Future nominal/generic categories are
 /// not representable in A1.0 and would return `None` here until their owning batch adds them.
-fn ty_to_tag(ty: Ty) -> Option<TypeTag> {
+/// Maps a resolved semantic type to a bytecode type tag. Composite types are module-local, referenced by
+/// their type-def index (C02). The type-def section lists records first (indices `0..enum_offset`), then
+/// enums, so an enum's tag index is `enum_offset + Ty::Enum(idx)`; `enum_offset` is the record count.
+fn ty_to_tag(ty: Ty, enum_offset: u32) -> Option<TypeTag> {
     match ty {
         Ty::Unit => Some(TypeTag::Unit),
         Ty::Bool => Some(TypeTag::Bool),
@@ -43,6 +46,8 @@ fn ty_to_tag(ty: Ty) -> Option<TypeTag> {
         Ty::Str => Some(TypeTag::Str),
         // A record type (A1.1) is a module-local composite, referenced by its type-def index.
         Ty::Record(idx) => Some(TypeTag::Composite(idx)),
+        // An enum type (A1.2) follows the records in the type-def section.
+        Ty::Enum(idx) => Some(TypeTag::Composite(enum_offset + idx)),
         Ty::Error => None,
     }
 }
@@ -87,12 +92,15 @@ pub fn lower_module_with_budget(
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
-    // Build the v3 type-definition section from the resolved record table, in declaration order so a
-    // record's index equals its `Ty::Record(index)` / `TypeTag::Composite(index)`.
+    // Build the v3 type-definition section from the resolved composite tables. Records come first, in
+    // declaration order (so a record's index equals its `Ty::Record(index)` / `TypeTag::Composite(index)`),
+    // then enums (so an enum's tag index is `enum_offset + Ty::Enum(index)`). `enum_offset` is the record
+    // count; it is passed to `ty_to_tag` for every member type so composite references resolve correctly.
+    let enum_offset = model.record_defs().len() as u32;
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields.len());
         for (fname, fty) in &rd.fields {
-            match ty_to_tag(*fty) {
+            match ty_to_tag(*fty, enum_offset) {
                 Some(tag) => fields.push((fname.clone(), tag)),
                 None => {
                     diagnostics.push(Diagnostic::error(
@@ -110,6 +118,36 @@ pub fn lower_module_with_budget(
         module.type_defs.push(pura_bytecode::TypeDef::Record {
             name: rd.name.clone(),
             fields,
+        });
+    }
+    for ed in model.enum_defs() {
+        let mut variants = Vec::with_capacity(ed.variants.len());
+        for v in &ed.variants {
+            let mut payloads = Vec::with_capacity(v.payloads.len());
+            for pty in &v.payloads {
+                match ty_to_tag(*pty, enum_offset) {
+                    Some(tag) => payloads.push(tag),
+                    None => {
+                        diagnostics.push(Diagnostic::error(
+                            Category::Semantic,
+                            codes::LOWERING_FAILED,
+                            format!(
+                                "internal: enum `{}` variant `{}` has a payload with no representable type",
+                                ed.name, v.name
+                            ),
+                            Span::new(0, 0),
+                        ));
+                    }
+                }
+            }
+            variants.push(pura_bytecode::EnumVariant {
+                name: v.name.clone(),
+                payloads,
+            });
+        }
+        module.type_defs.push(pura_bytecode::TypeDef::Enum {
+            name: ed.name.clone(),
+            variants,
         });
     }
     for item in &program.items {
@@ -268,11 +306,12 @@ impl<'a> Lowerer<'a> {
         // defensively otherwise.
         let fid = self.model.func_decl(f.name.id)?;
         let sig = self.model.function(fid);
+        let enum_offset = self.model.record_defs().len() as u32;
         let mut params = Vec::with_capacity(sig.params.len());
         for &pty in &sig.params {
-            params.push(ty_to_tag(pty)?);
+            params.push(ty_to_tag(pty, enum_offset)?);
         }
-        let ret = ty_to_tag(sig.ret)?;
+        let ret = ty_to_tag(sig.ret, enum_offset)?;
         let chunk = FunctionChunk {
             name: f.name.name.clone(),
             arity: f.params.len() as u16,
@@ -449,7 +488,50 @@ impl<'a> Lowerer<'a> {
             Expr::Field {
                 base, field, span, ..
             } => self.lower_field(base, field, *span),
+            Expr::EnumCtor {
+                id,
+                variant,
+                args,
+                span,
+                ..
+            } => self.lower_enum_ctor(*id, variant, args, *span),
         }
+    }
+
+    /// Lowers an enum constructor `EnumName::Variant(args)` to `NewEnum`. The enum's type-def index comes
+    /// from the resolved semantic type (the type-def section lists enums after records, so the index is
+    /// `record_count + Ty::Enum(idx)`); the variant tag is the variant's position in declaration order.
+    /// Arguments are evaluated left to right.
+    fn lower_enum_ctor(
+        &mut self,
+        id: pura_ast::NodeId,
+        variant: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
+        let Ty::Enum(idx) = self.model.expr_type(id)? else {
+            return None;
+        };
+        let typedef = self.model.record_defs().len() as u32 + idx;
+        let variant_tag = self.model.enum_defs()[idx as usize]
+            .variants
+            .iter()
+            .position(|v| v.name == variant.name)? as u16;
+        let mut arg_regs = Vec::with_capacity(args.len());
+        for a in args {
+            arg_regs.push(self.lower_expr(a)?);
+        }
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::NewEnum {
+                dst,
+                typedef,
+                variant: variant_tag,
+                arg_regs,
+            },
+            span,
+        );
+        Some(dst)
     }
 
     /// Lowers a record literal to `NewRecord`. Field **values are evaluated in source (left-to-right)
@@ -522,7 +604,13 @@ impl<'a> Lowerer<'a> {
                 let sym = self.model.use_symbol(ident.id)?;
                 let dst = *self.reg_of.get(&sym)?;
                 if dst != value_reg {
-                    self.emit(Instr::Move { dst, src: value_reg }, span);
+                    self.emit(
+                        Instr::Move {
+                            dst,
+                            src: value_reg,
+                        },
+                        span,
+                    );
                 }
                 Some(())
             }
@@ -842,12 +930,44 @@ mod tests {
             .iter()
             .filter(|i| matches!(i, Instr::SetField { .. }))
             .count();
-        assert_eq!(setfields, 2, "write-back chain is two SetFields: {:?}", f.code);
+        assert_eq!(
+            setfields, 2,
+            "write-back chain is two SetFields: {:?}",
+            f.code
+        );
         assert!(
             f.code.iter().any(|i| matches!(i, Instr::GetField { .. })),
             "the inner base is loaded with GetField: {:?}",
             f.code
         );
+    }
+
+    #[test]
+    fn enum_constructor_lowers_to_newenum_with_variant_tag_and_offset_typedef() {
+        // One record + one enum: the enum's type-def index is `record_count + Ty::Enum(idx)` = 1, and the
+        // variant tag is the variant's declaration position (Online = 1). The payload reg is passed through.
+        let r = lower(
+            "record R { x: Int }\nenum Status { Offline, Online(Int) }\nfn main() {\n  let a = Status::Offline\n  let b = Status::Online(7)\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let news: Vec<_> = f
+            .code
+            .iter()
+            .filter_map(|i| match i {
+                Instr::NewEnum {
+                    typedef, variant, ..
+                } => Some((*typedef, *variant)),
+                _ => None,
+            })
+            .collect();
+        // Offline → (typedef 1, variant 0); Online → (typedef 1, variant 1).
+        assert_eq!(news, vec![(1, 0), (1, 1)], "code: {:?}", f.code);
+        // Two enum type-defs? No — one record then one enum, so the enum is type-def index 1.
+        assert!(matches!(
+            r.module.type_defs.get(1),
+            Some(pura_bytecode::TypeDef::Enum { .. })
+        ));
     }
 
     #[test]

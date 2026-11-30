@@ -1,0 +1,5 @@
+enum Shape { Dot, Rect(Int, Int) }
+fn main() {
+    print(Shape::Dot)
+    print(Shape::Rect(3, 4))
+}

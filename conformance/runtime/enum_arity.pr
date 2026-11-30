@@ -1,0 +1,4 @@
+enum Status { Online(Int) }
+fn main() {
+    let x = Status::Online(1, 2)
+}

@@ -42,6 +42,7 @@ pub enum Item {
     Func(FuncDecl),
     Const(ConstDecl),
     Record(RecordDecl),
+    Enum(EnumDecl),
 }
 
 /// A `record Name { field: Type, … }` declaration (A1.1). Fields are ordered; mutability comes from the
@@ -57,6 +58,24 @@ pub struct RecordDecl {
 pub struct FieldDecl {
     pub name: Ident,
     pub ty: TypeRef,
+    pub span: Span,
+}
+
+/// An `enum Name { V1, V2(T), V3(T, U), … }` declaration (A1.2). Variants are ordered; payloads are
+/// positional and typed (named-payload variants are NOT specified in this batch — D-2). No generic
+/// parameters in this batch (D-1). Enums are nominal tagged unions with value (structural) semantics.
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: Ident,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+
+/// One `Variant` or `Variant(T, U, …)` in an enum declaration. `payloads` is empty for a nullary variant.
+#[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: Ident,
+    pub payloads: Vec<TypeRef>,
     pub span: Span,
 }
 
@@ -135,7 +154,7 @@ pub enum Stmt {
 #[derive(Clone, Debug)]
 pub enum ElseBranch {
     Block(Block),
-    If(Stmt), // else-if chaining (Stmt::If)
+    If(Box<Stmt>), // else-if chaining (Stmt::If); boxed to keep this enum small (Stmt is large)
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +215,15 @@ pub enum Expr {
         field: Ident,
         span: Span,
     },
+    /// An enum constructor `EnumName::Variant(args)` (A1.2). `args` is empty for a nullary variant
+    /// written as `EnumName::Variant`. Payload arity and types are checked in semantic analysis.
+    EnumCtor {
+        id: NodeId,
+        enum_name: Ident,
+        variant: Ident,
+        args: Vec<Expr>,
+        span: Span,
+    },
 }
 
 /// One `field: expr` in a record literal.
@@ -218,7 +246,8 @@ impl Expr {
             | Expr::Binary { span, .. }
             | Expr::Call { span, .. }
             | Expr::RecordLit { span, .. }
-            | Expr::Field { span, .. } => *span,
+            | Expr::Field { span, .. }
+            | Expr::EnumCtor { span, .. } => *span,
             Expr::Name(id) => id.span,
         }
     }
@@ -235,7 +264,8 @@ impl Expr {
             | Expr::Binary { id, .. }
             | Expr::Call { id, .. }
             | Expr::RecordLit { id, .. }
-            | Expr::Field { id, .. } => *id,
+            | Expr::Field { id, .. }
+            | Expr::EnumCtor { id, .. } => *id,
             Expr::Name(ident) => ident.id,
         }
     }
@@ -333,6 +363,19 @@ fn item_sexpr(item: &Item, s: &mut String) {
             s.push_str(" (fields");
             for fd in &r.fields {
                 s.push_str(&format!(" ({}:{})", fd.name.name, fd.ty.name));
+            }
+            s.push_str("))");
+        }
+        Item::Enum(e) => {
+            s.push_str("(enum ");
+            s.push_str(&e.name.name);
+            s.push_str(" (variants");
+            for v in &e.variants {
+                s.push_str(&format!(" ({}", v.name.name));
+                for p in &v.payloads {
+                    s.push_str(&format!(" {}", p.name));
+                }
+                s.push(')');
             }
             s.push_str("))");
         }
@@ -475,6 +518,19 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             s.push_str("(field ");
             expr_sexpr(base, s);
             s.push_str(&format!(" {})", field.name));
+        }
+        Expr::EnumCtor {
+            enum_name,
+            variant,
+            args,
+            ..
+        } => {
+            s.push_str(&format!("(enum-ctor {}::{}", enum_name.name, variant.name));
+            for a in args {
+                s.push(' ');
+                expr_sexpr(a, s);
+            }
+            s.push(')');
         }
     }
 }

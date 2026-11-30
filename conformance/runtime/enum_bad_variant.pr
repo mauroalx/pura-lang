@@ -1,0 +1,4 @@
+enum Status { Offline }
+fn main() {
+    let x = Status::Nope
+}
