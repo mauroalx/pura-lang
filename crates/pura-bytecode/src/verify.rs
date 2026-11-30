@@ -223,6 +223,10 @@ pub enum VerifyError {
     },
     /// A `Return` with no value (`src: None`) in a function whose declared return type is not `Unit`.
     MissingReturnValue { func: u32, pc: u32 },
+    /// A composite-type instruction (v3) was encountered before the composite verifier rules are
+    /// enabled. Rejected **fail-closed** — the verifier never admits an instruction it cannot fully
+    /// check. (Transitional: the full composite rules land in the records/enums verification step.)
+    CompositeNotYetVerified { func: u32, pc: u32 },
 }
 
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
@@ -340,6 +344,10 @@ impl fmt::Display for VerifyError {
             E::MissingReturnValue { func, pc } => write!(
                 f,
                 "function {func} instr {pc}: missing return value for a non-Unit function"
+            ),
+            E::CompositeNotYetVerified { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: composite-type instruction rejected (composite verifier not yet enabled)"
             ),
         }
     }
@@ -788,10 +796,17 @@ fn check_native_arity(sig: &NativeSig, argc: u16, fi: u32, pc: u32) -> Result<()
 /// target; `JumpIfFalse` branches to the fallthrough and the target; everything else falls through.
 /// A successor equal to `code_len` denotes an (invalid) fallthrough past the end.
 fn successors(instr: &Instr, pc: usize) -> Vec<usize> {
-    match *instr {
+    match instr {
         Instr::Return { .. } => vec![],
         Instr::Jump { target } => vec![target.0 as usize],
         Instr::JumpIfFalse { target, .. } => vec![pc + 1, target.0 as usize],
+        // A match dispatch always branches: every arm target plus the mandatory default. It never
+        // falls through, so `pc + 1` is NOT a successor.
+        Instr::MatchDispatch { arms, default, .. } => {
+            let mut s: Vec<usize> = arms.iter().map(|(_, t)| t.0 as usize).collect();
+            s.push(default.0 as usize);
+            s
+        }
         _ => vec![pc + 1],
     }
 }
@@ -952,6 +967,19 @@ fn transfer(
             out.insert(dst.0, ty);
         }
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
+        // Composite ops (v3): record the destination's result type for the dataflow fixpoint.
+        // (Full operand/field-type verification is enforced in `check_reads_and_types`.)
+        Instr::NewRecord { dst, typedef, .. } | Instr::NewEnum { dst, typedef, .. } => {
+            out.insert(dst.0, AbsTy::Ty(ValTy::Composite(typedef)));
+        }
+        Instr::GetTag { dst, .. } => {
+            out.insert(dst.0, AbsTy::Ty(ValTy::Int));
+        }
+        // The precise field/payload type is resolved by the composite verifier; conservative here.
+        Instr::GetField { dst, .. } | Instr::GetPayload { dst, .. } => {
+            out.insert(dst.0, AbsTy::Unknown);
+        }
+        Instr::SetField { .. } | Instr::MatchDispatch { .. } => {}
     }
     out
 }
@@ -1073,6 +1101,17 @@ fn check_reads_and_types(
                     });
                 }
                 // The native result type is known from the registry → no obligation.
+            }
+            // Composite ops (v3): rejected fail-closed until the composite verifier rules are enabled
+            // (records/enums verification step). The verifier never admits an op it cannot fully check.
+            Instr::NewRecord { .. }
+            | Instr::GetField { .. }
+            | Instr::SetField { .. }
+            | Instr::NewEnum { .. }
+            | Instr::GetTag { .. }
+            | Instr::GetPayload { .. }
+            | Instr::MatchDispatch { .. } => {
+                return Err(VerifyError::CompositeNotYetVerified { func: fi, pc: pcu });
             }
         }
     }
@@ -1270,7 +1309,7 @@ fn require_ty(
 /// All register operands of an instruction (for frame-bounds checking). Call argument windows are
 /// bounds-checked separately via `base + argc`.
 fn registers_of(instr: &Instr) -> Vec<u32> {
-    match *instr {
+    match instr {
         Instr::LoadConst { dst, .. } => vec![dst.0],
         Instr::Move { dst, src } => vec![dst.0, src.0],
         Instr::IntArith { dst, a, b, .. } | Instr::FloatArith { dst, a, b, .. } => {
@@ -1287,6 +1326,24 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         Instr::JumpIfFalse { cond, .. } => vec![cond.0],
         Instr::Call { base, dst, .. } | Instr::CallNative { base, dst, .. } => vec![base.0, dst.0],
         Instr::Return { src } => src.map(|r| vec![r.0]).unwrap_or_default(),
+        // Composite ops (v3): include every register operand for frame-bounds checking.
+        Instr::NewRecord {
+            dst, field_regs, ..
+        } => {
+            let mut v = vec![dst.0];
+            v.extend(field_regs.iter().map(|r| r.0));
+            v
+        }
+        Instr::GetField { dst, src, .. } => vec![dst.0, src.0],
+        Instr::SetField { target, value, .. } => vec![target.0, value.0],
+        Instr::NewEnum { dst, arg_regs, .. } => {
+            let mut v = vec![dst.0];
+            v.extend(arg_regs.iter().map(|r| r.0));
+            v
+        }
+        Instr::GetTag { dst, src } => vec![dst.0, src.0],
+        Instr::GetPayload { dst, src, .. } => vec![dst.0, src.0],
+        Instr::MatchDispatch { scrutinee, .. } => vec![scrutinee.0],
     }
 }
 

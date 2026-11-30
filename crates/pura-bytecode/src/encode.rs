@@ -189,6 +189,14 @@ mod op {
     pub const CALL: u8 = 13;
     pub const CALL_NATIVE: u8 = 14;
     pub const RETURN: u8 = 15;
+    // Composite types (bytecode v3; A1.1–A1.2).
+    pub const NEW_RECORD: u8 = 16;
+    pub const GET_FIELD: u8 = 17;
+    pub const SET_FIELD: u8 = 18;
+    pub const NEW_ENUM: u8 = 19;
+    pub const GET_TAG: u8 = 20;
+    pub const GET_PAYLOAD: u8 = 21;
+    pub const MATCH_DISPATCH: u8 = 22;
 }
 
 /// Constant tag bytes (stable).
@@ -477,12 +485,67 @@ fn enc_function(w: &mut Writer, f: &FunctionChunk) -> Result<(), EncodeError> {
     enc_type_tag(w, f.ret);
     w.u32(field_u32(f.code.len(), "code length")?);
     for i in &f.code {
-        enc_instr(w, i);
+        enc_instr(w, i)?;
     }
     Ok(())
 }
 
-fn enc_instr(w: &mut Writer, i: &Instr) {
+fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
+    // Variants carrying non-`Copy` operands (register/arm vectors) are encoded by reference first.
+    match i {
+        Instr::NewRecord {
+            dst,
+            typedef,
+            field_regs,
+        } => {
+            w.u8(op::NEW_RECORD);
+            w.reg(*dst);
+            w.u32(*typedef);
+            w.u16(field_u16(
+                field_regs.len(),
+                "record-constructor field count",
+            )?);
+            for r in field_regs {
+                w.reg(*r);
+            }
+            return Ok(());
+        }
+        Instr::NewEnum {
+            dst,
+            typedef,
+            variant,
+            arg_regs,
+        } => {
+            w.u8(op::NEW_ENUM);
+            w.reg(*dst);
+            w.u32(*typedef);
+            w.u16(*variant);
+            w.u16(field_u16(
+                arg_regs.len(),
+                "enum-constructor argument count",
+            )?);
+            for r in arg_regs {
+                w.reg(*r);
+            }
+            return Ok(());
+        }
+        Instr::MatchDispatch {
+            scrutinee,
+            arms,
+            default,
+        } => {
+            w.u8(op::MATCH_DISPATCH);
+            w.reg(*scrutinee);
+            w.u16(field_u16(arms.len(), "match arm count")?);
+            for (tag, target) in arms {
+                w.u16(*tag);
+                w.u32(target.0);
+            }
+            w.u32(default.0);
+            return Ok(());
+        }
+        _ => {}
+    }
     match *i {
         Instr::LoadConst { dst, k } => {
             w.u8(op::LOAD_CONST);
@@ -558,7 +621,49 @@ fn enc_instr(w: &mut Writer, i: &Instr) {
                 None => w.u8(0),
             }
         }
+        Instr::GetField {
+            dst,
+            src,
+            field_idx,
+        } => {
+            w.u8(op::GET_FIELD);
+            w.reg(dst);
+            w.reg(src);
+            w.u16(field_idx);
+        }
+        Instr::SetField {
+            target,
+            field_idx,
+            value,
+        } => {
+            w.u8(op::SET_FIELD);
+            w.reg(target);
+            w.u16(field_idx);
+            w.reg(value);
+        }
+        Instr::GetTag { dst, src } => {
+            w.u8(op::GET_TAG);
+            w.reg(dst);
+            w.reg(src);
+        }
+        Instr::GetPayload {
+            dst,
+            src,
+            variant,
+            slot,
+        } => {
+            w.u8(op::GET_PAYLOAD);
+            w.reg(dst);
+            w.reg(src);
+            w.u16(variant);
+            w.u16(slot);
+        }
+        // Handled by reference at the top of the function (non-Copy operands).
+        Instr::NewRecord { .. } | Instr::NewEnum { .. } | Instr::MatchDispatch { .. } => {
+            unreachable!("vec-carrying composite instrs are encoded by reference above")
+        }
     }
+    Ok(())
 }
 
 fn enc_arith(w: &mut Writer, opcode: u8, op: NumBinOp, dst: Reg, a: Reg, b: Reg) {
@@ -932,6 +1037,73 @@ fn dec_instr(r: &mut Reader) -> Result<Instr, DecodeError> {
             let src = if has != 0 { Some(r.reg()?) } else { None };
             Instr::Return { src }
         }
+        op::NEW_RECORD => {
+            let dst = r.reg()?;
+            let typedef = r.u32()?;
+            let n = r.u16()?;
+            // BC-04: grow with real input bytes; the u16 count self-bounds the allocation.
+            let mut field_regs = Vec::new();
+            for _ in 0..n {
+                field_regs.push(r.reg()?);
+            }
+            Instr::NewRecord {
+                dst,
+                typedef,
+                field_regs,
+            }
+        }
+        op::GET_FIELD => Instr::GetField {
+            dst: r.reg()?,
+            src: r.reg()?,
+            field_idx: r.u16()?,
+        },
+        op::SET_FIELD => Instr::SetField {
+            target: r.reg()?,
+            field_idx: r.u16()?,
+            value: r.reg()?,
+        },
+        op::NEW_ENUM => {
+            let dst = r.reg()?;
+            let typedef = r.u32()?;
+            let variant = r.u16()?;
+            let n = r.u16()?;
+            let mut arg_regs = Vec::new();
+            for _ in 0..n {
+                arg_regs.push(r.reg()?);
+            }
+            Instr::NewEnum {
+                dst,
+                typedef,
+                variant,
+                arg_regs,
+            }
+        }
+        op::GET_TAG => Instr::GetTag {
+            dst: r.reg()?,
+            src: r.reg()?,
+        },
+        op::GET_PAYLOAD => Instr::GetPayload {
+            dst: r.reg()?,
+            src: r.reg()?,
+            variant: r.u16()?,
+            slot: r.u16()?,
+        },
+        op::MATCH_DISPATCH => {
+            let scrutinee = r.reg()?;
+            let n = r.u16()?;
+            let mut arms = Vec::new();
+            for _ in 0..n {
+                let tag = r.u16()?;
+                let target = crate::CodeOffset(r.u32()?);
+                arms.push((tag, target));
+            }
+            let default = crate::CodeOffset(r.u32()?);
+            Instr::MatchDispatch {
+                scrutinee,
+                arms,
+                default,
+            }
+        }
         other => return Err(DecodeError::BadOpcode(other)),
     };
     Ok(instr)
@@ -943,9 +1115,26 @@ fn dec_instr(r: &mut Reader) -> Result<Instr, DecodeError> {
 fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
     let n_consts = m.consts.len();
     let n_funcs = m.functions.len();
+    let n_type_defs = m.type_defs.len();
     for f in &m.functions {
         let code_len = f.code.len();
         for i in &f.code {
+            // `MatchDispatch` carries a non-`Copy` arm vector, so its targets are checked by reference.
+            if let Instr::MatchDispatch { arms, default, .. } = i {
+                if !crate::offset_in_range(*default, code_len) {
+                    return Err(DecodeError::IndexOutOfRange {
+                        what: "match default target",
+                    });
+                }
+                for (_, target) in arms {
+                    if !crate::offset_in_range(*target, code_len) {
+                        return Err(DecodeError::IndexOutOfRange {
+                            what: "match arm target",
+                        });
+                    }
+                }
+                continue;
+            }
             match *i {
                 Instr::LoadConst { k, .. } if !crate::const_in_range(k, n_consts) => {
                     return Err(DecodeError::IndexOutOfRange { what: "constant" });
@@ -962,6 +1151,13 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
                 }
                 Instr::Call { func, .. } if !crate::func_in_range(func, n_funcs) => {
                     return Err(DecodeError::IndexOutOfRange { what: "function" });
+                }
+                Instr::NewRecord { typedef, .. } | Instr::NewEnum { typedef, .. }
+                    if (typedef as usize) >= n_type_defs =>
+                {
+                    return Err(DecodeError::IndexOutOfRange {
+                        what: "type definition",
+                    });
                 }
                 _ => {}
             }
@@ -1552,6 +1748,76 @@ mod tests {
         let bytes = enc(&m);
         let back = decode(&bytes).expect("v3 module with type-defs decodes");
         assert_eq!(back.format_version, 3);
+        assert_eq!(back.type_defs, m.type_defs);
+    }
+
+    #[test]
+    fn composite_opcodes_roundtrip() {
+        // A module with a record def and an enum def, plus a function using all 7 composite opcodes,
+        // round-trips through encode→decode (the code vector is preserved exactly).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "P".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        m.type_defs.push(TypeDef::Enum {
+            name: "E".to_string(),
+            variants: vec![
+                EnumVariant {
+                    name: "A".to_string(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "B".to_string(),
+                    payloads: vec![TypeTag::Int],
+                },
+            ],
+        });
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 4;
+        f.code = vec![
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 0,
+                field_regs: vec![Reg(1), Reg(2)],
+            },
+            Instr::GetField {
+                dst: Reg(1),
+                src: Reg(0),
+                field_idx: 0,
+            },
+            Instr::SetField {
+                target: Reg(0),
+                field_idx: 0,
+                value: Reg(1),
+            },
+            Instr::NewEnum {
+                dst: Reg(2),
+                typedef: 1,
+                variant: 1,
+                arg_regs: vec![Reg(1)],
+            },
+            Instr::GetTag {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            Instr::GetPayload {
+                dst: Reg(1),
+                src: Reg(2),
+                variant: 1,
+                slot: 0,
+            },
+            Instr::MatchDispatch {
+                scrutinee: Reg(2),
+                arms: vec![(0, CodeOffset(7)), (1, CodeOffset(7))],
+                default: CodeOffset(7),
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        let bytes = enc(&m);
+        let back = decode(&bytes).expect("composite-op module decodes");
+        assert_eq!(back.functions[0].code, m.functions[0].code);
         assert_eq!(back.type_defs, m.type_defs);
     }
 

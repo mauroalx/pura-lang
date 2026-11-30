@@ -160,7 +160,7 @@ pub(crate) fn execute(
             (f.func.0, f.pc)
         };
         let pcu = pc as u32;
-        let instr = module.functions[func_id as usize].code[pc]; // `Instr` is Copy
+        let instr = module.functions[func_id as usize].code[pc].clone(); // `Instr` is no longer Copy (v3)
 
         match instr {
             Instr::LoadConst { dst, k } => {
@@ -365,6 +365,57 @@ pub(crate) fn execute(
                     .last_mut()
                     .expect("caller frame")
                     .write(finished.return_dst, result);
+            }
+            // Composite ops (v3): execution lands in the records/enums step. The verifier rejects
+            // these fail-closed, so a *verified* module never reaches here; this is defense in depth.
+            Instr::NewRecord { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "NewRecord",
+                })
+            }
+            Instr::GetField { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "GetField",
+                })
+            }
+            Instr::SetField { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "SetField",
+                })
+            }
+            Instr::NewEnum { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "NewEnum",
+                })
+            }
+            Instr::GetTag { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "GetTag",
+                })
+            }
+            Instr::GetPayload { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "GetPayload",
+                })
+            }
+            Instr::MatchDispatch { .. } => {
+                return Err(VmError::NotYetImplemented {
+                    func: func_id,
+                    pc: pcu,
+                    opcode: "MatchDispatch",
+                })
             }
         }
     }

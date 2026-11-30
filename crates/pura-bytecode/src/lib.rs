@@ -226,7 +226,10 @@ pub enum CmpOp {
 ///
 /// A `Move` is **not** an ownership transfer. Jump targets are instruction indices within the same
 /// function. Arithmetic is split `Int`/`Float` because the two have different semantics.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// No longer `Copy` (bytecode v3): the composite constructor/match instructions carry register/arm
+/// vectors. Instructions are cloned explicitly where an owned copy is needed.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Instr {
     /// `dst := consts[k]`. Pre: `k` is a valid pool index. Writes `dst`.
     LoadConst { dst: Reg, k: ConstIdx },
@@ -290,6 +293,56 @@ pub enum Instr {
     },
     /// Return from the current function with the value in `src`, or `Unit` when `None`.
     Return { src: Option<Reg> },
+
+    // ---- Composite types (bytecode v3; A1.1–A1.2) --------------------------------------------
+    /// `dst := Record<typedef>{ fields[0]=f0, … }`. Constructs a record value from `field_regs` (in
+    /// declaration order). Pre: `typedef` is a record def; `field_regs.len()` equals its field count;
+    /// each field reg's type matches. Writes `dst`.
+    NewRecord {
+        dst: Reg,
+        typedef: u32,
+        field_regs: Vec<Reg>,
+    },
+    /// `dst := src.field[field_idx]`. Reads a record field. Pre: `src` is a composite of the matching
+    /// record type; `field_idx` in range. Writes `dst`.
+    GetField { dst: Reg, src: Reg, field_idx: u16 },
+    /// `target.field[field_idx] := value` with **copy-on-write** value semantics (C01): the target is
+    /// made uniquely owned before the write (a shared value is cloned with a fresh allocation stamp),
+    /// so other bindings are unaffected. Pre: `target` is a composite record; `field_idx` in range;
+    /// `value` type matches the field.
+    SetField {
+        target: Reg,
+        field_idx: u16,
+        value: Reg,
+    },
+    /// `dst := Enum<typedef>::variant(arg_regs…)`. Constructs an enum value. Pre: `typedef` is an enum
+    /// def; `variant` in range; `arg_regs.len()` equals that variant's payload count; types match.
+    NewEnum {
+        dst: Reg,
+        typedef: u32,
+        variant: u16,
+        arg_regs: Vec<Reg>,
+    },
+    /// `dst := tag(src)` — the enum variant index, as an `Int`, for match dispatch. Pre: `src` is an
+    /// enum composite. Writes `dst`.
+    GetTag { dst: Reg, src: Reg },
+    /// `dst := src.payload(variant, slot)`. Extracts a payload component of an enum value. The runtime
+    /// **rejects** extraction when `src`'s actual variant tag ≠ `variant` (malformed-bytecode guard).
+    /// Pre: `variant`/`slot` in range for the enum type. Writes `dst`.
+    GetPayload {
+        dst: Reg,
+        src: Reg,
+        variant: u16,
+        slot: u16,
+    },
+    /// Jump to the arm for `scrutinee`'s enum variant tag: the first `(tag, target)` whose `tag`
+    /// matches, else `default`. Pre: `scrutinee` is an enum composite; all targets in range. Does not
+    /// write a register (the matched arm binds payloads via `GetPayload`).
+    MatchDispatch {
+        scrutinee: Reg,
+        arms: Vec<(u16, CodeOffset)>,
+        default: CodeOffset,
+    },
 }
 
 // ---- Module / function model -----------------------------------------------------------
@@ -677,13 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn instructions_are_small_and_copy() {
-        // The in-memory instruction is a plain Copy value (encoding is step 6).
+    fn instructions_clone_and_compare() {
+        // `Instr` is `Clone + PartialEq` (no longer `Copy` in v3: composite instructions carry
+        // register/arm vectors). A clone equals the original.
         let i = Instr::Move {
             dst: Reg(1),
             src: Reg(0),
         };
-        let j = i; // Copy
+        let j = i.clone();
         assert_eq!(i, j);
     }
 

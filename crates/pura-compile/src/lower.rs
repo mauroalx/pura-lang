@@ -845,6 +845,9 @@ mod tests {
                 v
             }
             Instr::Return { src } => src.map_or_else(Vec::new, |r| vec![r.0]),
+            // Composite ops (v3) are not produced by the current lowering (records/enums step); this
+            // structural test helper ignores them.
+            _ => vec![],
         }
     }
 
