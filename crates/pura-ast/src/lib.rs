@@ -41,6 +41,23 @@ pub struct Program {
 pub enum Item {
     Func(FuncDecl),
     Const(ConstDecl),
+    Record(RecordDecl),
+}
+
+/// A `record Name { field: Type, … }` declaration (A1.1). Fields are ordered; mutability comes from the
+/// binding, not a per-field keyword (RFC-0003 C-ALPHA-TYPE-1). No generic parameters in this batch (D-1).
+#[derive(Clone, Debug)]
+pub struct RecordDecl {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDecl {
+    pub name: Ident,
+    pub ty: TypeRef,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +175,28 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// A record literal `TypeName { field: expr, … }` (A1.1). Fields in source order.
+    RecordLit {
+        id: NodeId,
+        type_name: Ident,
+        fields: Vec<FieldInit>,
+        span: Span,
+    },
+    /// Field access `base.field` (A1.1).
+    Field {
+        id: NodeId,
+        base: Box<Expr>,
+        field: Ident,
+        span: Span,
+    },
+}
+
+/// One `field: expr` in a record literal.
+#[derive(Clone, Debug)]
+pub struct FieldInit {
+    pub name: Ident,
+    pub value: Expr,
+    pub span: Span,
 }
 
 impl Expr {
@@ -170,7 +209,9 @@ impl Expr {
             | Expr::Str { span, .. }
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
-            | Expr::Call { span, .. } => *span,
+            | Expr::Call { span, .. }
+            | Expr::RecordLit { span, .. }
+            | Expr::Field { span, .. } => *span,
             Expr::Name(id) => id.span,
         }
     }
@@ -185,7 +226,9 @@ impl Expr {
             | Expr::Str { id, .. }
             | Expr::Unary { id, .. }
             | Expr::Binary { id, .. }
-            | Expr::Call { id, .. } => *id,
+            | Expr::Call { id, .. }
+            | Expr::RecordLit { id, .. }
+            | Expr::Field { id, .. } => *id,
             Expr::Name(ident) => ident.id,
         }
     }
@@ -277,6 +320,15 @@ fn item_sexpr(item: &Item, s: &mut String) {
             s.push(')');
         }
         Item::Const(c) => const_sexpr(c, s),
+        Item::Record(r) => {
+            s.push_str("(record ");
+            s.push_str(&r.name.name);
+            s.push_str(" (fields");
+            for fd in &r.fields {
+                s.push_str(&format!(" ({}:{})", fd.name.name, fd.ty.name));
+            }
+            s.push_str("))");
+        }
     }
 }
 
@@ -393,6 +445,22 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 expr_sexpr(a, s);
             }
             s.push(')');
+        }
+        Expr::RecordLit {
+            type_name, fields, ..
+        } => {
+            s.push_str(&format!("(record-lit {}", type_name.name));
+            for fi in fields {
+                s.push_str(&format!(" ({} ", fi.name.name));
+                expr_sexpr(&fi.value, s);
+                s.push(')');
+            }
+            s.push(')');
+        }
+        Expr::Field { base, field, .. } => {
+            s.push_str("(field ");
+            expr_sexpr(base, s);
+            s.push_str(&format!(" {})", field.name));
         }
     }
 }

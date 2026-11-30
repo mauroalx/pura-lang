@@ -9,8 +9,8 @@
 //! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Param, Program, Stmt,
-    TypeRef, UnOp,
+    BinOp, Block, ConstDecl, ElseBranch, Expr, FieldDecl, FieldInit, FuncDecl, Ident, Item, NodeId,
+    Param, Program, RecordDecl, Stmt, TypeRef, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -69,6 +69,10 @@ struct Parser<'a> {
     next_node_id: u32,
     /// Set once if the `NodeId` space is exhausted (reported via `S0008`).
     node_overflow: bool,
+    /// When true, a bare `TypeName { … }` is NOT parsed as a record literal (NA-04). Set while parsing
+    /// an `if`/`while` head, where `{` opens the block; reset inside parentheses / call args / a record
+    /// literal's own field values, so `(TypeName { … })` and `f(TypeName { … })` still work.
+    restrict_record_lit: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -82,6 +86,7 @@ impl<'a> Parser<'a> {
             depth_reported: false,
             next_node_id: 0,
             node_overflow: false,
+            restrict_record_lit: false,
         }
     }
 
@@ -264,10 +269,17 @@ impl<'a> Parser<'a> {
                         self.synchronize();
                     }
                 }
+                TokenKind::KwRecord => {
+                    if let Some(r) = self.parse_record() {
+                        items.push(Item::Record(r));
+                    } else {
+                        self.synchronize();
+                    }
+                }
                 _ => {
                     self.error(
                         "S0001",
-                        "expected 'fn' or 'const' at the top level (executable statements are not allowed at the top level in M0)",
+                        "expected 'fn', 'const', or 'record' at the top level (executable statements are not allowed at the top level)",
                         self.peek_span(),
                     );
                     self.synchronize();
@@ -358,6 +370,47 @@ impl<'a> Parser<'a> {
             ty,
             init,
             span,
+        })
+    }
+
+    fn parse_record(&mut self) -> Option<RecordDecl> {
+        let start = self.peek_span();
+        self.bump(); // record
+        let name = self.expect_ident("S0002")?;
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut fields = Vec::new();
+        if !matches!(self.peek(), TokenKind::RBrace) {
+            loop {
+                let f_name = self.expect_ident("S0002")?;
+                if !self.expect(&TokenKind::Colon, "S0003", ":") {
+                    return None;
+                }
+                let ty = self.parse_type()?;
+                let f_span = f_name.span.to(ty.span);
+                fields.push(FieldDecl {
+                    name: f_name,
+                    ty,
+                    span: f_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RBrace) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBrace, "S0003", "}") {
+            return None;
+        }
+        Some(RecordDecl {
+            name,
+            fields,
+            span: start.to(end),
         })
     }
 
@@ -453,10 +506,20 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses an `if`/`while` head expression with record literals restricted (NA-04): a bare
+    /// `TypeName { … }` here would collide with the block `{`, so it must be parenthesized.
+    fn parse_cond(&mut self) -> Option<Expr> {
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = true;
+        let e = self.parse_expr();
+        self.restrict_record_lit = saved;
+        e
+    }
+
     fn parse_if(&mut self) -> Option<Stmt> {
         let start = self.peek_span();
         self.bump(); // if
-        let cond = self.parse_expr()?;
+        let cond = self.parse_cond()?;
         let then_block = self.parse_block()?;
         let mut span = start.to(then_block.span);
         let else_branch = if self.eat(&TokenKind::KwElse) {
@@ -483,7 +546,7 @@ impl<'a> Parser<'a> {
     fn parse_while(&mut self) -> Option<Stmt> {
         let start = self.peek_span();
         self.bump(); // while
-        let cond = self.parse_expr()?;
+        let cond = self.parse_cond()?;
         let body = self.parse_block()?;
         let span = start.to(body.span);
         Some(Stmt::While { cond, body, span })
@@ -625,7 +688,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A primary expression plus any postfix `.field` accesses (A1.1 field access).
     fn parse_primary(&mut self) -> Option<Expr> {
+        let mut e = self.parse_atom()?;
+        while matches!(self.peek(), TokenKind::Dot) {
+            self.bump(); // .
+            let field = self.expect_ident("S0002")?;
+            let span = e.span().to(field.span);
+            let id = self.fresh();
+            e = Expr::Field {
+                id,
+                base: Box::new(e),
+                field,
+                span,
+            };
+        }
+        Some(e)
+    }
+
+    fn parse_atom(&mut self) -> Option<Expr> {
         let span = self.peek_span();
         match self.peek().clone() {
             TokenKind::Int(v) => {
@@ -681,13 +762,22 @@ impl<'a> Parser<'a> {
                 let ident = Ident { id, name, span };
                 if matches!(self.peek(), TokenKind::LParen) {
                     self.parse_call(ident)
+                } else if matches!(self.peek(), TokenKind::LBrace) && !self.restrict_record_lit {
+                    // Record literal `TypeName { field: expr, … }`. Disabled (NA-04) in an `if`/`while`
+                    // head, where `{` opens the block; a record literal there must be parenthesized.
+                    self.parse_record_lit(ident)
                 } else {
                     Some(Expr::Name(ident))
                 }
             }
             TokenKind::LParen => {
                 self.bump();
-                let e = self.parse_expr()?;
+                // Inside parentheses, record literals are unambiguous again (NA-04).
+                let saved = self.restrict_record_lit;
+                self.restrict_record_lit = false;
+                let e = self.parse_expr();
+                self.restrict_record_lit = saved;
+                let e = e?;
                 self.expect(&TokenKind::RParen, "S0003", ")");
                 Some(e)
             }
@@ -700,10 +790,19 @@ impl<'a> Parser<'a> {
 
     fn parse_call(&mut self, callee: Ident) -> Option<Expr> {
         self.bump(); // (
+                     // Inside parentheses, record literals are unambiguous again.
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
             loop {
-                args.push(self.parse_expr()?);
+                match self.parse_expr() {
+                    Some(a) => args.push(a),
+                    None => {
+                        self.restrict_record_lit = saved;
+                        return None;
+                    }
+                }
                 if self.eat(&TokenKind::Comma) {
                     if matches!(self.peek(), TokenKind::RParen) {
                         break;
@@ -713,6 +812,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.restrict_record_lit = saved;
         let end = self.peek_span();
         self.expect(&TokenKind::RParen, "S0003", ")");
         let id = self.fresh();
@@ -721,6 +821,60 @@ impl<'a> Parser<'a> {
             callee: callee.clone(),
             args,
             span: callee.span.to(end),
+        })
+    }
+
+    /// Parses `TypeName { field: expr, … }` after the type name has been consumed.
+    fn parse_record_lit(&mut self, type_name: Ident) -> Option<Expr> {
+        self.bump(); // {
+                     // Field values are ordinary expressions; record literals are unambiguous inside the braces.
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
+        let mut fields = Vec::new();
+        if !matches!(self.peek(), TokenKind::RBrace) {
+            loop {
+                let f_name = match self.expect_ident("S0002") {
+                    Some(n) => n,
+                    None => {
+                        self.restrict_record_lit = saved;
+                        return None;
+                    }
+                };
+                if !self.expect(&TokenKind::Colon, "S0003", ":") {
+                    self.restrict_record_lit = saved;
+                    return None;
+                }
+                let value = match self.parse_expr() {
+                    Some(v) => v,
+                    None => {
+                        self.restrict_record_lit = saved;
+                        return None;
+                    }
+                };
+                let f_span = f_name.span.to(value.span());
+                fields.push(FieldInit {
+                    name: f_name,
+                    value,
+                    span: f_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RBrace) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.restrict_record_lit = saved;
+        let end = self.peek_span();
+        self.expect(&TokenKind::RBrace, "S0003", "}");
+        let id = self.fresh();
+        Some(Expr::RecordLit {
+            id,
+            type_name: type_name.clone(),
+            fields,
+            span: type_name.span.to(end),
         })
     }
 }
@@ -776,6 +930,38 @@ mod tests {
     fn errors(src: &str) -> Vec<String> {
         let (_, p) = parse_source("t.pr", src);
         p.diagnostics.semantic_ids()
+    }
+
+    #[test]
+    fn record_decl_literal_and_field_access_parse() {
+        // Record declaration.
+        assert_eq!(
+            sexpr("record Point { x: Int, y: Int }"),
+            "(program (record Point (fields (x:Int) (y:Int))))"
+        );
+        // Record literal (trailing comma allowed) + field access, inside a function.
+        let s = sexpr("fn main() { let p = Point { x: 1, y: 2 }\n  let a = p.x }");
+        assert!(
+            s.contains("(record-lit Point (x (int 1)) (y (int 2)))"),
+            "record literal s-expr: {s}"
+        );
+        assert!(s.contains("(field (name p) x)"), "field access s-expr: {s}");
+    }
+
+    #[test]
+    fn record_literal_in_condition_head_needs_parens() {
+        // A bare record literal in an `if` head is NOT a record literal — `{` opens the block (NA-04).
+        // `if Flag { }` parses as: condition = name `Flag`, then an (empty) block — no error.
+        assert!(
+            !errors("fn main() { if Flag { } }").iter().any(|_| true),
+            "bare ident in if-head is a condition, not a record literal"
+        );
+        // Parenthesized, it IS a record literal condition.
+        let s = sexpr("fn main() { if (Flag { }) { } }");
+        assert!(
+            s.contains("(record-lit Flag)"),
+            "parenthesized record literal in if-head: {s}"
+        );
     }
 
     #[test]

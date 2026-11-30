@@ -411,6 +411,9 @@ impl<'a> Lowerer<'a> {
                 Some(dst)
             }
             Expr::Call { id, args, span, .. } => self.lower_call(*id, args, *span),
+            // Records (CP1) are rejected by semantic analysis for now, so a valid program never reaches
+            // here; lowering them is "not yet supported" (`None`), consistent with the method contract.
+            Expr::RecordLit { .. } | Expr::Field { .. } => None,
         }
     }
 

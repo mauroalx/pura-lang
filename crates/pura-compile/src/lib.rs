@@ -166,6 +166,8 @@ impl Evaluator<'_> {
             // A call is not a constant expression (sema rejects it, E0020); unreachable on a valid
             // model.
             Expr::Call { .. } => None,
+            // Records are not constant expressions in this batch (sema rejects records before const-eval).
+            Expr::RecordLit { .. } | Expr::Field { .. } => None,
         }
     }
 

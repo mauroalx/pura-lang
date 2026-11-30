@@ -83,6 +83,10 @@ pub mod codes {
     pub const REDECLARATION: &str = "E0021";
     /// A function/const declaration collides with a reserved native-builtin name.
     pub const RESERVED_NATIVE: &str = "E0022";
+    /// TRANSITIONAL (CP1 in progress): record declarations/literals/field access are parsed but not yet
+    /// type-checked by semantic analysis. Fail-closed — such a program is rejected, never mis-compiled.
+    /// Replaced by the full record semantics (type-definition table + capability derivation) in CP1.
+    pub const RECORD_SEMA_PENDING: &str = "E0023";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -919,6 +923,27 @@ impl Analyzer {
             Expr::Call {
                 id, callee, args, ..
             } => self.infer_call(*id, callee, args),
+            // TRANSITIONAL (CP1): records parse but are not yet type-checked here. Fail-closed.
+            Expr::RecordLit { type_name, .. } => {
+                self.error(
+                    codes::RECORD_SEMA_PENDING,
+                    format!(
+                        "record literal `{}` is not yet supported by semantic analysis (CP1 in progress)",
+                        type_name.name
+                    ),
+                    e.span(),
+                );
+                Ty::Error
+            }
+            Expr::Field { base, .. } => {
+                let _ = self.infer_expr(base);
+                self.error(
+                    codes::RECORD_SEMA_PENDING,
+                    "field access is not yet supported by semantic analysis (CP1 in progress)",
+                    e.span(),
+                );
+                Ty::Error
+            }
         }
     }
 
@@ -1598,6 +1623,26 @@ mod tests {
                         walk_expr(a, out);
                     }
                 }
+                Expr::RecordLit {
+                    id,
+                    type_name,
+                    fields,
+                    ..
+                } => {
+                    out.push(*id);
+                    out.push(type_name.id);
+                    for fi in fields {
+                        out.push(fi.name.id);
+                        walk_expr(&fi.value, out);
+                    }
+                }
+                Expr::Field {
+                    id, base, field, ..
+                } => {
+                    out.push(*id);
+                    walk_expr(base, out);
+                    out.push(field.id);
+                }
             }
         }
         fn walk_block(b: &Block, out: &mut Vec<NodeId>) {
@@ -1659,6 +1704,12 @@ mod tests {
                 Item::Const(c) => {
                     out.push(c.name.id);
                     walk_expr(&c.init, &mut out);
+                }
+                Item::Record(r) => {
+                    out.push(r.name.id);
+                    for fd in &r.fields {
+                        out.push(fd.name.id);
+                    }
                 }
             }
         }

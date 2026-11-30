@@ -25,6 +25,8 @@ pub enum TokenKind {
     KwReturn,
     KwTrue,
     KwFalse,
+    /// `record` (A1.1).
+    KwRecord,
     // Literals and names.
     Ident(String),
     Int(i64),
@@ -42,6 +44,7 @@ pub enum TokenKind {
     Comma,
     Colon,
     Semi,
+    Dot,    // . (field access, A1.1)
     Arrow,  // ->
     Eq,     // =
     EqEq,   // ==
@@ -254,6 +257,7 @@ impl<'a> Lexer<'a> {
             "return" => TokenKind::KwReturn,
             "true" => TokenKind::KwTrue,
             "false" => TokenKind::KwFalse,
+            "record" => TokenKind::KwRecord,
             _ => TokenKind::Ident(text.to_string()),
         };
         Some(kind)
@@ -377,6 +381,7 @@ impl<'a> Lexer<'a> {
                     ',' => TokenKind::Comma,
                     ':' => TokenKind::Colon,
                     ';' => TokenKind::Semi,
+                    '.' => TokenKind::Dot,
                     '=' => TokenKind::Eq,
                     '<' => TokenKind::Lt,
                     '>' => TokenKind::Gt,
