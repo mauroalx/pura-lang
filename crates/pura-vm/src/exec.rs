@@ -19,7 +19,7 @@
 
 use std::io::Write;
 
-use pura_bytecode::{ops, ops::ArithError, FuncIdx, Instr, Reg, Verified};
+use pura_bytecode::{ops, ops::ArithError, FuncIdx, Instr, Reg, TypeTag, ValTy, Verified};
 
 use crate::error::VmError;
 use crate::frame::{ExecState, Frame};
@@ -76,6 +76,15 @@ pub fn run(
         .iter()
         .position(|f| f.name == "main")
         .ok_or(VmError::NoEntryPoint)?;
+    // The entry point must be `() -> Unit` (ADR-0025 / F07): no parameters to supply at startup, and a
+    // Unit result. Validated before execution so a malformed entry signature is a controlled failure.
+    let main_fn = &module.functions[main_idx];
+    if !main_fn.params.is_empty() || main_fn.ret != TypeTag::Unit {
+        return Err(VmError::BadEntryPointSignature {
+            arity: main_fn.arity,
+            ret: ValTy::from_tag(main_fn.ret),
+        });
+    }
     execute(verified, host, FuncIdx(main_idx as u32), &[], out, limits)
 }
 
@@ -110,6 +119,26 @@ pub(crate) fn execute(
         .functions
         .get(entry.0 as usize)
         .ok_or(VmError::NoEntryPoint)?;
+
+    // Entry boundary (F07): each supplied argument must match the entry function's declared parameter
+    // type (v2). Every function entry — a direct `Call` *and* this initial frame — is type-checked, so
+    // the verifier's assumption that a parameter register holds its declared type is always honored.
+    // (Supplying fewer arguments than parameters leaves the remaining parameter registers
+    // uninitialized, which is itself a controlled read error if the body uses them.)
+    for (i, v) in args.iter().enumerate() {
+        if let Some(&tag) = entry_fn.params.get(i) {
+            let expected = ValTy::from_tag(tag);
+            if v.ty() != expected {
+                return Err(VmError::ArgTypeMismatch {
+                    func: entry.0,
+                    pc: 0,
+                    arg: i as u16,
+                    expected,
+                    found: v.ty(),
+                });
+            }
+        }
+    }
 
     let mut state = ExecState::new();
     let mut frame0 = Frame::new(entry, entry_fn.num_registers, Reg(0), limits)?;
@@ -220,12 +249,38 @@ pub(crate) fn execute(
                     .functions
                     .get(func.0 as usize)
                     .expect("verified: callee index in range");
+                // BC-04 / A1-R04: account for the argument-window work of this call, and CHECK the
+                // budget **before** processing the arguments — an over-budget call is rejected before
+                // doing the work, not on the next dispatch iteration.
+                state.steps = state.steps.saturating_add(u64::from(argc));
+                if state.steps > limits.max_steps {
+                    return Err(VmError::StepBudgetExceeded {
+                        max: limits.max_steps,
+                    });
+                }
                 // Evaluate arguments left to right from the caller's window [base, base+argc).
                 let mut argvals = Vec::with_capacity(argc as usize);
                 {
                     let caller = state.stack.last().expect("caller frame");
                     for i in 0..u32::from(argc) {
                         argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
+                    }
+                }
+                // Call boundary (F07): each argument's runtime type must match the callee's declared
+                // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
+                // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
+                // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
+                // equals `argc` (arity verified; signature/arity consistency verified).
+                for (i, v) in argvals.iter().enumerate() {
+                    let expected = ValTy::from_tag(callee.params[i]);
+                    if v.ty() != expected {
+                        return Err(VmError::ArgTypeMismatch {
+                            func: func_id,
+                            pc: pcu,
+                            arg: i as u16,
+                            expected,
+                            found: v.ty(),
+                        });
                     }
                 }
                 // The caller resumes after the call; advance its pc before entering the callee.
@@ -244,6 +299,15 @@ pub(crate) fn execute(
                 argc,
                 dst,
             } => {
+                // BC-04 / A1-R04: account for the native call's argument-window work and CHECK the
+                // budget **before** evaluating arguments and **before invoking the host**, so an
+                // over-budget native call produces no external effects (no host call, no output).
+                state.steps = state.steps.saturating_add(u64::from(argc));
+                if state.steps > limits.max_steps {
+                    return Err(VmError::StepBudgetExceeded {
+                        max: limits.max_steps,
+                    });
+                }
                 // Evaluate arguments left to right from the caller's window [base, base+argc).
                 let mut argvals = Vec::with_capacity(argc as usize);
                 {
@@ -277,6 +341,18 @@ pub(crate) fn execute(
                         None => Value::Unit,
                     }
                 };
+                // Return boundary (F07): the result must match this function's declared return type
+                // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
+                // so a wrong-typed value cannot leave a function undetected.
+                let ret_ty = ValTy::from_tag(module.functions[func_id as usize].ret);
+                if result.ty() != ret_ty {
+                    return Err(VmError::ReturnTypeMismatch {
+                        func: func_id,
+                        pc: pcu,
+                        expected: ret_ty,
+                        found: result.ty(),
+                    });
+                }
                 let finished = state.pop().expect("returning frame"); // releases its references
                 if state.stack.is_empty() {
                     // The entry frame returned → execution ends with its result.
@@ -312,7 +388,9 @@ fn eq_ne(equal: bool, ne: bool) -> bool {
 mod tests {
     use super::*;
     use crate::{Limits, NativeHost};
-    use pura_bytecode::{verify, BytecodeModule, FunctionChunk, NativeRegistry};
+    use pura_bytecode::{
+        verify, BytecodeModule, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk, NativeRegistry,
+    };
 
     fn verified_run(m: &BytecodeModule, limits: &Limits) -> Result<Value, VmError> {
         let host = NativeHost::new();
@@ -447,6 +525,303 @@ mod tests {
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
             VmError::NativeRegistryMismatch
+        );
+    }
+
+    // ---- F07: call/return boundary enforcement (v2, ADR-0025) ---------------------------
+
+    #[test]
+    fn bad_entry_point_signature_is_rejected() {
+        // `main` must be `() -> Unit`. A `main(x: Int)` is rejected before execution.
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("main", 1);
+        f.params = vec![TypeTag::Int];
+        f.ret = TypeTag::Unit;
+        f.num_registers = 1;
+        f.code = vec![Instr::Return { src: None }];
+        m.functions.push(f);
+        let host = NativeHost::new();
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies");
+        let mut out = std::io::sink();
+        assert_eq!(
+            run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
+            VmError::BadEntryPointSignature {
+                arity: 1,
+                ret: ValTy::Unit
+            }
+        );
+    }
+
+    /// Builds `fn f(cond: Bool) -> Int { if cond { r1 := Int } else { r1 := Str }; return r1 }` — the
+    /// return value is a *join* of Int and Str, which the verifier records as an obligation (it cannot
+    /// prove the type statically). The VM must enforce the declared return type at runtime.
+    fn join_return_module() -> BytecodeModule {
+        let mut m = BytecodeModule::new();
+        m.consts.intern(Const::Int(1)); // 0: Int
+        m.consts.intern(Const::Str("s".to_string())); // 1: Str
+        let mut f = FunctionChunk::new("f", 1);
+        f.params = vec![TypeTag::Bool];
+        f.ret = TypeTag::Int;
+        f.num_registers = 2;
+        f.code = vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(3),
+            },
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: ConstIdx(0),
+            },
+            Instr::Jump {
+                target: CodeOffset(4),
+            },
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: ConstIdx(1),
+            },
+            Instr::Return { src: Some(Reg(1)) },
+        ];
+        m.functions.push(f);
+        m
+    }
+
+    #[test]
+    fn return_type_is_enforced_at_runtime_for_unprovable_value() {
+        let m = join_return_module();
+        let host = NativeHost::new();
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies (return type is a VM obligation)");
+        // cond = true → returns the Int branch: accepted.
+        let mut out = std::io::sink();
+        assert_eq!(
+            execute(
+                &v,
+                &host,
+                FuncIdx(0),
+                &[Value::Bool(true)],
+                &mut out,
+                &Limits::default()
+            )
+            .unwrap(),
+            Value::Int(1)
+        );
+        // cond = false → the Str branch violates the declared Int return: rejected at the boundary.
+        let err = execute(
+            &v,
+            &host,
+            FuncIdx(0),
+            &[Value::Bool(false)],
+            &mut out,
+            &Limits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::ReturnTypeMismatch {
+                    expected: ValTy::Int,
+                    found: ValTy::Str,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn native_call_argument_window_is_charged_to_the_step_budget() {
+        // BC-04 / A1-R04: a native call with many arguments charges its argument count to the step
+        // budget, so it cannot escape accounting by being "one instruction". With a budget that admits
+        // the K load instructions plus the call/return instruction steps but NOT the +K argument-window
+        // charge, execution is rejected with a controlled StepBudgetExceeded.
+        const K: u32 = 20;
+        let host = NativeHost::with_print();
+        let mut m = BytecodeModule::new();
+        let k = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.ret = TypeTag::Unit;
+        f.num_registers = K + 1;
+        let mut code: Vec<Instr> = (0..K)
+            .map(|i| Instr::LoadConst { dst: Reg(i), k })
+            .collect();
+        code.push(Instr::CallNative {
+            native: pura_bytecode::NativeIdx(0),
+            base: Reg(0),
+            argc: K as u16,
+            dst: Reg(K),
+        });
+        code.push(Instr::Return { src: None });
+        f.code = code;
+        m.functions.push(f);
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies");
+        // Budget admits K loads + the call instruction + return (K + 3), but not the +K arg-window
+        // charge; without that charge this would run to completion.
+        let limits = Limits {
+            max_steps: u64::from(K) + 3,
+            ..Limits::default()
+        };
+        let mut out = std::io::sink();
+        assert_eq!(
+            run(&v, &host, &mut out, &limits).unwrap_err(),
+            VmError::StepBudgetExceeded {
+                max: u64::from(K) + 3
+            }
+        );
+        // The same program runs to completion under a budget that includes the arg-window work.
+        let ok_limits = Limits {
+            max_steps: 1_000,
+            ..Limits::default()
+        };
+        let mut out2 = std::io::sink();
+        assert!(run(&v, &host, &mut out2, &ok_limits).is_ok());
+    }
+
+    #[test]
+    fn over_budget_native_call_invokes_no_host_and_emits_no_output() {
+        // A1-R04: a native call rejected by the step budget must be rejected BEFORE invoking the host,
+        // so it produces no external effects (no host call, no output). Uses a tracking native that
+        // records invocations and would write a side-effect marker if ever called.
+        use std::cell::Cell;
+        use std::rc::Rc;
+        const K: u32 = 5;
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_c = Rc::clone(&calls);
+        let mut host = NativeHost::new();
+        host.push(
+            "track",
+            pura_bytecode::NativeSig {
+                arity: pura_bytecode::NativeArity::AtLeast(0),
+                ret: pura_bytecode::ValTy::Unit,
+            },
+            move |_args, out: &mut dyn std::io::Write| {
+                calls_c.set(calls_c.get() + 1);
+                out.write_all(b"SIDE_EFFECT")
+                    .map_err(|_| crate::native::NativeFailure::OutputWrite)?;
+                Ok(Value::Unit)
+            },
+        );
+        let mut m = BytecodeModule::new();
+        let k = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.ret = TypeTag::Unit;
+        f.num_registers = K + 1;
+        let mut code: Vec<Instr> = (0..K)
+            .map(|i| Instr::LoadConst { dst: Reg(i), k })
+            .collect();
+        code.push(Instr::CallNative {
+            native: pura_bytecode::NativeIdx(0),
+            base: Reg(0),
+            argc: K as u16,
+            dst: Reg(K),
+        });
+        code.push(Instr::Return { src: None });
+        f.code = code;
+        m.functions.push(f);
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies");
+        // Admits the K loads + the call instruction's base step, but not the +K arg-window charge.
+        let limits = Limits {
+            max_steps: u64::from(K) + 1,
+            ..Limits::default()
+        };
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            run(&v, &host, &mut out, &limits).unwrap_err(),
+            VmError::StepBudgetExceeded {
+                max: u64::from(K) + 1
+            }
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "the host native must NOT be invoked over budget"
+        );
+        assert!(out.is_empty(), "no output is emitted over budget: {out:?}");
+    }
+
+    #[test]
+    fn call_argument_type_is_enforced_at_runtime_for_unprovable_value() {
+        // caller(cond) picks Int or Str into r1 (a join → unprovable), then calls callee(x: Int) with
+        // it. The verifier records a CallArgumentTypes obligation; the VM enforces it at the call.
+        let mut m = BytecodeModule::new();
+        m.consts.intern(Const::Int(1)); // 0: Int
+        m.consts.intern(Const::Str("s".to_string())); // 1: Str
+        let mut caller = FunctionChunk::new("caller", 1);
+        caller.params = vec![TypeTag::Bool];
+        caller.ret = TypeTag::Int;
+        caller.num_registers = 2;
+        caller.code = vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(3),
+            },
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: ConstIdx(0),
+            },
+            Instr::Jump {
+                target: CodeOffset(4),
+            },
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: ConstIdx(1),
+            },
+            Instr::Call {
+                func: FuncIdx(1),
+                base: Reg(1),
+                argc: 1,
+                dst: Reg(1),
+            },
+            Instr::Return { src: Some(Reg(1)) },
+        ];
+        let mut callee = FunctionChunk::new("callee", 1);
+        callee.params = vec![TypeTag::Int];
+        callee.ret = TypeTag::Int;
+        callee.num_registers = 1;
+        callee.code = vec![Instr::Return { src: Some(Reg(0)) }];
+        m.functions.push(caller);
+        m.functions.push(callee);
+
+        let host = NativeHost::new();
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies (call arg type is a VM obligation)");
+        let mut out = std::io::sink();
+        // cond = true → Int argument: the call succeeds and the identity callee returns it.
+        assert_eq!(
+            execute(
+                &v,
+                &host,
+                FuncIdx(0),
+                &[Value::Bool(true)],
+                &mut out,
+                &Limits::default()
+            )
+            .unwrap(),
+            Value::Int(1)
+        );
+        // cond = false → Str argument into an Int parameter: rejected at the call boundary.
+        let err = execute(
+            &v,
+            &host,
+            FuncIdx(0),
+            &[Value::Bool(false)],
+            &mut out,
+            &Limits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VmError::ArgTypeMismatch {
+                    arg: 0,
+                    expected: ValTy::Int,
+                    found: ValTy::Str,
+                    ..
+                }
+            ),
+            "got {err:?}"
         );
     }
 }

@@ -18,11 +18,13 @@
 //! 3. **Definite register initialization**: a conservative, fixpoint "must" analysis. A reachable
 //!    instruction may read only registers that are initialized on **every** reachable path to it
 //!    (intersection at joins); an uninitialized register is **not** `Unit`/`nil`/any value.
-//! 4. **Static type safety where the v1 format permits**: each instruction's operand/result types
-//!    follow from its opcode and the constant pool. A statically *known-wrong* type is rejected; a
-//!    type that cannot be established statically (function parameters and call results — the v1
-//!    format carries no signatures) is recorded as an explicit **VM obligation**, never silently
-//!    assumed safe.
+//! 4. **Static type safety from the v2 signatures** (ADR-0025): each instruction's operand/result
+//!    types follow from its opcode, the constant pool, and the authoritative per-function signatures.
+//!    The parameter baseline is typed from the declared parameters; a call result is typed from the
+//!    callee's (or native's) declared return; a direct-call argument and a return value are reconciled
+//!    against the declared signature. A statically *known-wrong* type is **rejected**. What remains
+//!    statically unknown (a join of two concrete types, or a native argument whose type the registry
+//!    does not pin down) is recorded as an explicit **VM obligation**, never silently assumed safe.
 //!
 //! The verifier is **not** a sandbox, does not guarantee termination, and does not replace runtime
 //! resource controls (those are the VM, M0.4). A successful verification is a *witness* ([`Verified`])
@@ -31,7 +33,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::{const_in_range, func_in_range, offset_in_range, BytecodeModule, FunctionChunk, Instr};
+use crate::{
+    const_in_range, func_in_range, offset_in_range, BytecodeModule, FunctionChunk, Instr, TypeTag,
+};
 
 // ---- Native registry (injected; no frontend dependency, no per-name logic) --------------
 
@@ -54,6 +58,21 @@ impl ValTy {
             ValTy::Bool => "Bool",
             ValTy::Str => "Str",
             ValTy::Unit => "Unit",
+        }
+    }
+
+    /// The verifier value type a serialized [`TypeTag`] (v2 signatures, ADR-0025) denotes. The two
+    /// enums are deliberately 1:1 for the M0/A1.0 primitive subset; reserved tags do not exist as
+    /// `TypeTag` values (the decoder rejects unknown tag bytes), so this is total. Public so the VM can
+    /// reconcile a runtime value's type against a declared signature at the call/return boundary.
+    #[must_use]
+    pub fn from_tag(t: TypeTag) -> ValTy {
+        match t {
+            TypeTag::Unit => ValTy::Unit,
+            TypeTag::Bool => ValTy::Bool,
+            TypeTag::Int => ValTy::Int,
+            TypeTag::Float => ValTy::Float,
+            TypeTag::Str => ValTy::Str,
         }
     }
 }
@@ -172,6 +191,33 @@ pub enum VerifyError {
     /// A verifier **resource budget** was exceeded (named by `what`) — a controlled rejection
     ///, distinct from decoder load limits and the VM's execution limits.
     ResourceLimitExceeded { what: &'static str },
+    /// A function's declared parameter-signature length (v2) does not equal its `arity`. The two are
+    /// independent fields in the format and must agree (ADR-0025, F05/F06).
+    SignatureArityMismatch {
+        func: u32,
+        declared_params: u32,
+        arity: u32,
+    },
+    /// A direct call passes an argument whose **statically known** type does not match the callee's
+    /// declared parameter type (v2 signature). Types not statically known become a VM obligation
+    /// instead; this variant is only the *provably wrong* case.
+    CallArgTypeMismatch {
+        func: u32,
+        pc: u32,
+        arg: u32,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// A `Return` yields a value whose **statically known** type does not match the function's
+    /// declared return type (v2 signature). Includes returning a value from a `Unit` function.
+    ReturnTypeMismatch {
+        func: u32,
+        pc: u32,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// A `Return` with no value (`src: None`) in a function whose declared return type is not `Unit`.
+    MissingReturnValue { func: u32, pc: u32 },
 }
 
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
@@ -259,6 +305,37 @@ impl fmt::Display for VerifyError {
             E::ResourceLimitExceeded { what } => {
                 write!(f, "verifier resource budget exceeded: {what}")
             }
+            E::SignatureArityMismatch {
+                func,
+                declared_params,
+                arity,
+            } => write!(
+                f,
+                "function {func}: signature declares {declared_params} parameters but arity is {arity}"
+            ),
+            E::CallArgTypeMismatch {
+                func,
+                pc,
+                arg,
+                expected,
+                found,
+            } => write!(
+                f,
+                "function {func} instr {pc}: call argument {arg} type mismatch (expected {expected}, found {found})"
+            ),
+            E::ReturnTypeMismatch {
+                func,
+                pc,
+                expected,
+                found,
+            } => write!(
+                f,
+                "function {func} instr {pc}: return type mismatch (expected {expected}, found {found})"
+            ),
+            E::MissingReturnValue { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: missing return value for a non-Unit function"
+            ),
         }
     }
 }
@@ -272,25 +349,28 @@ impl std::error::Error for VerifyError {}
 /// reason to interpret a value unsafely (definite initialization is still guaranteed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VmObligation {
-    /// A typed instruction reads a register whose type is not statically known (a parameter or a
-    /// call result — the v1 format has no signatures). The VM must check the runtime type.
+    /// A typed instruction (or a return) reads a register whose type is not statically known — under
+    /// v2 (ADR-0025) this is a **join of two different concrete types**, not a parameter or call
+    /// result (those are now typed from the signatures). The VM must check the runtime type.
     DynamicTypeCheck {
         func: u32,
         pc: u32,
         reg: u32,
         expected: ValTy,
     },
-    /// A call's argument **types** cannot be checked statically (the v1 format has no callee
-    /// parameter signatures). The VM must check each argument in `[base, base + argc)` against the
-    /// callee's runtime signature before the call.
+    /// A call has at least one argument whose type is not statically known, **or** it is a native
+    /// call whose parameter types the registry does not pin down (e.g. variadic `print`, BC-05). The
+    /// VM must check each argument in `[base, base + argc)` against the callee's/native's runtime
+    /// contract before the call. One aggregate obligation per call (BC-04 bulk accounting).
     CallArgumentTypes {
         func: u32,
         pc: u32,
         base: u32,
         argc: u16,
     },
-    /// A call's result type is unknown (no return-type metadata in the v1 format). The VM owns the
-    /// returned value's type.
+    /// **Reserved, no longer emitted under v2.** A call result type is now statically known from the
+    /// callee's (or native's) declared return type, so no runtime obligation is recorded for it. Kept
+    /// as a contract variant for stability; a future format change could reintroduce its use.
     CallReturnType { func: u32, pc: u32 },
 }
 
@@ -380,13 +460,16 @@ fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
 /// the verifier allocate a huge frame (VP13).
 type FrameMap = std::collections::HashMap<u32, AbsTy>;
 
-/// Classifies register `r` in a frame: `Some(ty)` if definitely initialized (a body write, else the
-/// parameter baseline), `None` if uninitialized.
-fn classify(map: &FrameMap, r: u32, arity: u16) -> Option<AbsTy> {
+/// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
+/// A body-written register takes the type recorded in the map; otherwise the **parameter baseline**
+/// applies — under v2 (ADR-0025) a parameter register `r < params.len()` is initialized with its
+/// *declared* type `params[r]` (not `Unknown` as in v1). `params.len()` equals the function's arity
+/// (checked up front), so the length is the authoritative parameter-count bound.
+fn classify(map: &FrameMap, r: u32, params: &[ValTy]) -> Option<AbsTy> {
     if let Some(t) = map.get(&r) {
         Some(*t)
-    } else if u64::from(r) < u64::from(arity) {
-        Some(AbsTy::Unknown)
+    } else if (r as usize) < params.len() {
+        Some(AbsTy::Ty(params[r as usize]))
     } else {
         None
     }
@@ -464,6 +547,25 @@ pub fn verify_with_limits<'a>(
     // The static type of each constant (used to type `LoadConst` results).
     let const_types: Vec<ValTy> = module.consts.entries().iter().map(const_ty).collect();
 
+    // v2 authoritative signatures (ADR-0025): each function's declared parameter types and return
+    // type, resolved once from the serialized signature so the per-function analyses can (a) type the
+    // parameter baseline, (b) type call results from the callee's declared return, and (c) reject a
+    // statically-wrong call argument or return. Signature/arity self-consistency is checked here,
+    // before any dataflow, so the analyses may rely on `params.len() == arity`.
+    let mut func_params: Vec<Vec<ValTy>> = Vec::with_capacity(module.functions.len());
+    let mut func_rets: Vec<ValTy> = Vec::with_capacity(module.functions.len());
+    for (fi, func) in module.functions.iter().enumerate() {
+        if func.params.len() != func.arity as usize {
+            return Err(VerifyError::SignatureArityMismatch {
+                func: fi as u32,
+                declared_params: func.params.len() as u32,
+                arity: u32::from(func.arity),
+            });
+        }
+        func_params.push(func.params.iter().copied().map(ValTy::from_tag).collect());
+        func_rets.push(ValTy::from_tag(func.ret));
+    }
+
     let mut work: u64 = 0;
     for (fi, func) in module.functions.iter().enumerate() {
         let fi = fi as u32;
@@ -472,6 +574,8 @@ pub fn verify_with_limits<'a>(
             fi,
             n_consts,
             &func_arities,
+            &func_params,
+            &func_rets,
             &const_types,
             natives,
             limits,
@@ -493,6 +597,8 @@ fn verify_function(
     fi: u32,
     n_consts: usize,
     func_arities: &[u16],
+    func_params: &[Vec<ValTy>],
+    func_rets: &[ValTy],
     const_types: &[ValTy],
     natives: &NativeRegistry,
     limits: &VerifyLimits,
@@ -504,6 +610,9 @@ fn verify_function(
         return Err(VerifyError::EmptyFunctionCode { func: fi });
     }
     let nreg = func.num_registers;
+    // This function's own parameter types (the typed baseline) and declared return type.
+    let params = &func_params[fi as usize];
+    let ret = func_rets[fi as usize];
 
     // (1) Structural validity of every instruction, including unreachable ones.
     for (pc, instr) in func.code.iter().enumerate() {
@@ -522,9 +631,30 @@ fn verify_function(
     // (2) Control flow: reachability + no invalid fallthrough past the code.
     let reachable = analyze_reachability(func, fi)?;
 
-    // (3)+(4) Definite initialization (fixpoint, budgeted) and static type checks.
-    let in_states = init_fixpoint(func, &reachable, const_types, limits, work)?;
-    check_reads_and_types(func, fi, &reachable, &in_states, obligations)?;
+    // (3)+(4) Definite initialization (fixpoint, budgeted) and static type checks. The parameter
+    // baseline and call-result types come from the v2 signatures.
+    let in_states = init_fixpoint(
+        func,
+        &reachable,
+        params,
+        const_types,
+        func_rets,
+        natives,
+        limits,
+        work,
+    )?;
+    check_reads_and_types(
+        func,
+        fi,
+        ret,
+        &reachable,
+        &in_states,
+        params,
+        func_params,
+        limits,
+        work,
+        obligations,
+    )?;
 
     Ok(())
 }
@@ -696,10 +826,14 @@ fn analyze_reachability(func: &FunctionChunk, fi: u32) -> Result<Vec<bool>, Veri
 /// to the entry instruction** — are handled by iterating to a fixpoint. The entry's in-state is
 /// seeded empty and is itself meet-updated if a backedge targets it, which correctly requires a
 /// register read at the header to be initialized on the entry path **and** every backedge.
+#[allow(clippy::too_many_arguments)]
 fn init_fixpoint(
     func: &FunctionChunk,
     reachable: &[bool],
+    params: &[ValTy],
     const_types: &[ValTy],
+    func_rets: &[ValTy],
+    natives: &NativeRegistry,
     limits: &VerifyLimits,
     work: &mut u64,
 ) -> Result<Vec<Option<FrameMap>>, VerifyError> {
@@ -725,7 +859,14 @@ fn init_fixpoint(
         // meet over each successor, each proportional to the frame-map size. Charge `1 + entries`
         // per successor meet so the budget tracks real analysis work (clones/intersections), not the
         // visit count alone.
-        let out = transfer(&func.code[pc], &in_map, const_types);
+        let out = transfer(
+            &func.code[pc],
+            &in_map,
+            params,
+            const_types,
+            func_rets,
+            natives,
+        );
         let visit_cost = 1 + (out.len() as u64) * (successors(&func.code[pc], pc).len() as u64);
         *work = work.saturating_add(visit_cost.max(1));
         if *work > limits.max_fixpoint_work {
@@ -749,8 +890,16 @@ fn init_fixpoint(
 
 /// The out-state of an instruction: its in-state with the destination register (if any) recorded as
 /// initialized with the instruction's result type. (Read legality is checked separately, after the
-/// fixpoint.) `arity` lets `Move` propagate a parameter's type.
-fn transfer(instr: &Instr, in_map: &FrameMap, const_types: &[ValTy]) -> FrameMap {
+/// fixpoint.) `params` lets `Move` propagate a parameter's declared type; `func_rets`/`natives` let a
+/// call result take its callee's declared return type (v2, ADR-0025) — never `Unknown` now.
+fn transfer(
+    instr: &Instr,
+    in_map: &FrameMap,
+    params: &[ValTy],
+    const_types: &[ValTy],
+    func_rets: &[ValTy],
+    natives: &NativeRegistry,
+) -> FrameMap {
     let mut out = in_map.clone();
     match *instr {
         Instr::LoadConst { dst, k } => {
@@ -762,9 +911,9 @@ fn transfer(instr: &Instr, in_map: &FrameMap, const_types: &[ValTy]) -> FrameMap
             out.insert(dst.0, ty);
         }
         Instr::Move { dst, src } => {
-            // Propagate the source's type. A parameter (not in the map) is `Unknown`; an
-            // uninitialized source yields `Unknown` here but is rejected in the read pass.
-            let ty = out.get(&src.0).copied().unwrap_or(AbsTy::Unknown);
+            // Propagate the source's type: a body write (in the map) or the typed parameter baseline;
+            // an uninitialized source yields `Unknown` here but is rejected in the read pass.
+            let ty = classify(&out, src.0, params).unwrap_or(AbsTy::Unknown);
             out.insert(dst.0, ty);
         }
         Instr::IntArith { dst, .. } | Instr::NegInt { dst, .. } => {
@@ -780,12 +929,22 @@ fn transfer(instr: &Instr, in_map: &FrameMap, const_types: &[ValTy]) -> FrameMap
         | Instr::StrEq { dst, .. } => {
             out.insert(dst.0, AbsTy::Ty(ValTy::Bool));
         }
-        Instr::Call { dst, .. } | Instr::CallNative { dst, .. } => {
-            // Result type conservatively Unknown: the v1 format carries no Pura-function signatures,
-            // and native return types are treated as Unknown here (a safe over-approximation that
-            // only adds VM obligations, never a wrong static type). Reads of the result are checked
-            // as Unknown → recorded as dynamic-type-check obligations.
-            out.insert(dst.0, AbsTy::Unknown);
+        Instr::Call { dst, func, .. } => {
+            // v2: the callee's declared return type is authoritative. The callee index was validated
+            // structurally, so the lookup is in range. The VM enforces the callee actually returns
+            // this type (return-boundary check), so trusting it here is sound.
+            let ty = func_rets
+                .get(func.0 as usize)
+                .map_or(AbsTy::Unknown, |t| AbsTy::Ty(*t));
+            out.insert(dst.0, ty);
+        }
+        Instr::CallNative { dst, native, .. } => {
+            // The native's declared return type (from the injected registry) is authoritative; the VM
+            // enforces the implementation's return contract. Index validated structurally.
+            let ty = natives
+                .get(native.0 as usize)
+                .map_or(AbsTy::Unknown, |s| AbsTy::Ty(s.ret));
+            out.insert(dst.0, ty);
         }
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
     }
@@ -794,83 +953,112 @@ fn transfer(instr: &Instr, in_map: &FrameMap, const_types: &[ValTy]) -> FrameMap
 
 // ---- (3)+(4) Read legality and static type checks ---------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn check_reads_and_types(
     func: &FunctionChunk,
     fi: u32,
+    ret: ValTy,
     reachable: &[bool],
     in_states: &[Option<FrameMap>],
+    params: &[ValTy],
+    func_params: &[Vec<ValTy>],
+    limits: &VerifyLimits,
+    work: &mut u64,
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
-    let arity = func.arity;
     let empty = FrameMap::new();
     for (pc, instr) in func.code.iter().enumerate() {
         if !reachable[pc] {
             continue; // unreachable code: structurally valid already, no dataflow meaning
         }
+        // BC-04: charge this pass against the same verifier work budget as the fixpoint. Each reachable
+        // instruction costs 1; a direct/native call additionally costs its argument count twice — the
+        // call-site validation scans the argument window once for initialization and once for argument
+        // types, so a call with many arguments is accounted for, not free.
+        let instr_cost = 1 + match *instr {
+            Instr::Call { argc, .. } | Instr::CallNative { argc, .. } => 2 * u64::from(argc),
+            _ => 0,
+        };
+        *work = work.saturating_add(instr_cost);
+        if *work > limits.max_fixpoint_work {
+            return Err(VerifyError::ResourceLimitExceeded {
+                what: "read/type analysis work",
+            });
+        }
         // A reachable node always has a computed in-state; fall back conservatively otherwise.
         let state = in_states[pc].as_ref().unwrap_or(&empty);
         let pcu = pc as u32;
         match *instr {
-            Instr::LoadConst { .. } | Instr::Jump { .. } | Instr::Return { src: None } => {}
-            Instr::Return { src: Some(r) } => {
-                require_init(state, arity, r.0, fi, pcu)?;
+            Instr::LoadConst { .. } | Instr::Jump { .. } => {}
+            Instr::Return { src } => {
+                check_return(state, params, ret, src.map(|r| r.0), fi, pcu, obligations)?;
             }
             Instr::Move { src, .. } => {
-                require_init(state, arity, src.0, fi, pcu)?;
+                require_init(state, params, src.0, fi, pcu)?;
             }
             Instr::IntArith { a, b, .. } => {
-                require_ty(state, arity, a.0, ValTy::Int, fi, pcu, obligations)?;
-                require_ty(state, arity, b.0, ValTy::Int, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Int, fi, pcu, obligations)?;
+                require_ty(state, params, b.0, ValTy::Int, fi, pcu, obligations)?;
             }
             Instr::FloatArith { a, b, .. } => {
-                require_ty(state, arity, a.0, ValTy::Float, fi, pcu, obligations)?;
-                require_ty(state, arity, b.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(state, params, b.0, ValTy::Float, fi, pcu, obligations)?;
             }
             Instr::NegInt { a, .. } => {
-                require_ty(state, arity, a.0, ValTy::Int, fi, pcu, obligations)?
+                require_ty(state, params, a.0, ValTy::Int, fi, pcu, obligations)?
             }
             Instr::NegFloat { a, .. } => {
-                require_ty(state, arity, a.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Float, fi, pcu, obligations)?;
             }
             Instr::Not { a, .. } => {
-                require_ty(state, arity, a.0, ValTy::Bool, fi, pcu, obligations)?
+                require_ty(state, params, a.0, ValTy::Bool, fi, pcu, obligations)?
             }
             Instr::IntCmp { a, b, .. } => {
-                require_ty(state, arity, a.0, ValTy::Int, fi, pcu, obligations)?;
-                require_ty(state, arity, b.0, ValTy::Int, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Int, fi, pcu, obligations)?;
+                require_ty(state, params, b.0, ValTy::Int, fi, pcu, obligations)?;
             }
             Instr::FloatCmp { a, b, .. } => {
-                require_ty(state, arity, a.0, ValTy::Float, fi, pcu, obligations)?;
-                require_ty(state, arity, b.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(state, params, b.0, ValTy::Float, fi, pcu, obligations)?;
             }
             Instr::BoolEq { a, b, .. } => {
-                require_ty(state, arity, a.0, ValTy::Bool, fi, pcu, obligations)?;
-                require_ty(state, arity, b.0, ValTy::Bool, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Bool, fi, pcu, obligations)?;
+                require_ty(state, params, b.0, ValTy::Bool, fi, pcu, obligations)?;
             }
             Instr::StrEq { a, b, .. } => {
-                require_ty(state, arity, a.0, ValTy::Str, fi, pcu, obligations)?;
-                require_ty(state, arity, b.0, ValTy::Str, fi, pcu, obligations)?;
+                require_ty(state, params, a.0, ValTy::Str, fi, pcu, obligations)?;
+                require_ty(state, params, b.0, ValTy::Str, fi, pcu, obligations)?;
             }
             Instr::JumpIfFalse { cond, .. } => {
-                require_ty(state, arity, cond.0, ValTy::Bool, fi, pcu, obligations)?;
+                require_ty(state, params, cond.0, ValTy::Bool, fi, pcu, obligations)?;
             }
-            Instr::Call { base, argc, .. } => {
-                // Index/arity/arg-range validated in the structural pass; here, args must be init.
-                require_args_init(state, arity, base.0, argc, fi, pcu)?;
-                // Argument types and the result type are not in the v1 format → VM obligations.
-                if argc > 0 {
-                    obligations.push(VmObligation::CallArgumentTypes {
-                        func: fi,
-                        pc: pcu,
-                        base: base.0,
-                        argc,
-                    });
-                }
-                obligations.push(VmObligation::CallReturnType { func: fi, pc: pcu });
+            Instr::Call {
+                base,
+                argc,
+                func: callee,
+                ..
+            } => {
+                // Index/arity/arg-range validated structurally; here, args must be initialized and —
+                // v2 (ADR-0025) — their types reconciled against the callee's declared parameters.
+                require_args_init(state, params, base.0, argc, fi, pcu)?;
+                let callee_params = &func_params[callee.0 as usize];
+                check_call_arg_types(
+                    state,
+                    params,
+                    base.0,
+                    argc,
+                    callee_params,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
+                // The result type is statically known (callee's declared return) → no obligation.
             }
             Instr::CallNative { base, argc, .. } => {
-                require_args_init(state, arity, base.0, argc, fi, pcu)?;
-                // Native argument types (variadic/any) and the result's use are VM obligations.
+                require_args_init(state, params, base.0, argc, fi, pcu)?;
+                // Native parameter types are not in the signature (e.g. variadic `print` accepts any
+                // printable argument, BC-05); the VM checks each argument against the native's runtime
+                // contract. Recorded as one aggregate obligation per call (BC-04 bulk accounting).
                 if argc > 0 {
                     obligations.push(VmObligation::CallArgumentTypes {
                         func: fi,
@@ -879,15 +1067,133 @@ fn check_reads_and_types(
                         argc,
                     });
                 }
-                obligations.push(VmObligation::CallReturnType { func: fi, pc: pcu });
+                // The native result type is known from the registry → no obligation.
             }
         }
     }
     Ok(())
 }
 
-fn require_init(state: &FrameMap, arity: u16, r: u32, fi: u32, pc: u32) -> Result<(), VerifyError> {
-    match classify(state, r, arity) {
+/// Validates a `Return` against the function's declared return type (BC-02, all forms). `src` is the
+/// returned register index, or `None` for a value-less return (which yields `Unit` at runtime).
+fn check_return(
+    state: &FrameMap,
+    params: &[ValTy],
+    ret: ValTy,
+    src: Option<u32>,
+    fi: u32,
+    pc: u32,
+    obligations: &mut Vec<VmObligation>,
+) -> Result<(), VerifyError> {
+    match src {
+        // A value-less return produces `Unit`. Valid iff the function's declared return is `Unit`
+        // (the compiler emits this as the implicit/explicit Unit return); otherwise a value is
+        // missing for a non-Unit function.
+        None => {
+            if ret == ValTy::Unit {
+                Ok(())
+            } else {
+                Err(VerifyError::MissingReturnValue { func: fi, pc })
+            }
+        }
+        Some(r) => match classify(state, r, params) {
+            Some(AbsTy::Ty(t)) => {
+                if t == ret {
+                    Ok(())
+                } else {
+                    Err(VerifyError::ReturnTypeMismatch {
+                        func: fi,
+                        pc,
+                        expected: ret.name(),
+                        found: t.name(),
+                    })
+                }
+            }
+            // Returned value's type not statically known (a join conflict) → the VM checks it against
+            // the declared return at runtime.
+            Some(AbsTy::Unknown) => {
+                obligations.push(VmObligation::DynamicTypeCheck {
+                    func: fi,
+                    pc,
+                    reg: r,
+                    expected: ret,
+                });
+                Ok(())
+            }
+            None => Err(VerifyError::UseOfUninitializedRegister {
+                func: fi,
+                pc,
+                reg: r,
+            }),
+        },
+    }
+}
+
+/// Reconciles each direct-call argument register against the callee's declared parameter type (v2).
+/// A statically-known mismatch is a hard error; an argument whose type is not statically known is
+/// recorded once as an aggregate [`VmObligation::CallArgumentTypes`] for the VM to check at runtime.
+#[allow(clippy::too_many_arguments)]
+fn check_call_arg_types(
+    state: &FrameMap,
+    params: &[ValTy],
+    base: u32,
+    argc: u16,
+    callee_params: &[ValTy],
+    fi: u32,
+    pc: u32,
+    obligations: &mut Vec<VmObligation>,
+) -> Result<(), VerifyError> {
+    let mut any_unknown = false;
+    for i in 0..u32::from(argc) {
+        // `base + argc <= num_registers <= u32::MAX` was established structurally, so `base + i`
+        // cannot overflow. `callee_params.len() == argc` (arity checked structurally; signature/arity
+        // consistency checked up front), so the index is in range; fall back defensively otherwise.
+        let Some(&expected) = callee_params.get(i as usize) else {
+            any_unknown = true;
+            continue;
+        };
+        match classify(state, base + i, params) {
+            Some(AbsTy::Ty(t)) => {
+                if t != expected {
+                    return Err(VerifyError::CallArgTypeMismatch {
+                        func: fi,
+                        pc,
+                        arg: i,
+                        expected: expected.name(),
+                        found: t.name(),
+                    });
+                }
+            }
+            Some(AbsTy::Unknown) => any_unknown = true,
+            None => {
+                // Already reported by require_args_init; keep the invariant explicit.
+                return Err(VerifyError::UseOfUninitializedRegister {
+                    func: fi,
+                    pc,
+                    reg: base + i,
+                });
+            }
+        }
+    }
+    if any_unknown {
+        obligations.push(VmObligation::CallArgumentTypes {
+            func: fi,
+            pc,
+            base,
+            argc,
+        });
+    }
+    Ok(())
+}
+
+fn require_init(
+    state: &FrameMap,
+    params: &[ValTy],
+    r: u32,
+    fi: u32,
+    pc: u32,
+) -> Result<(), VerifyError> {
+    match classify(state, r, params) {
         Some(_) => Ok(()),
         None => Err(VerifyError::UseOfUninitializedRegister {
             func: fi,
@@ -899,31 +1205,31 @@ fn require_init(state: &FrameMap, arity: u16, r: u32, fi: u32, pc: u32) -> Resul
 
 fn require_args_init(
     state: &FrameMap,
-    arity: u16,
+    params: &[ValTy],
     base: u32,
     argc: u16,
     fi: u32,
     pc: u32,
 ) -> Result<(), VerifyError> {
     for off in 0..u32::from(argc) {
-        require_init(state, arity, base + off, fi, pc)?;
+        require_init(state, params, base + off, fi, pc)?;
     }
     Ok(())
 }
 
 /// Requires register `r` to be initialized, and — when its type is statically known — to equal
-/// `want`. An `Unknown` type (parameter / call result / join conflict) is recorded as a VM
-/// obligation, never assumed. A known-but-wrong type is a hard error.
+/// `want`. An `Unknown` type (a join conflict) is recorded as a VM obligation, never assumed. A
+/// known-but-wrong type is a hard error.
 fn require_ty(
     state: &FrameMap,
-    arity: u16,
+    params: &[ValTy],
     r: u32,
     want: ValTy,
     fi: u32,
     pc: u32,
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
-    match classify(state, r, arity) {
+    match classify(state, r, params) {
         Some(AbsTy::Ty(t)) => {
             if t == want {
                 Ok(())
@@ -936,7 +1242,7 @@ fn require_ty(
                 })
             }
         }
-        // Initialized but type not statically known (parameter / call result / join conflict).
+        // Initialized but type not statically known (a join conflict).
         Some(AbsTy::Unknown) => {
             obligations.push(VmObligation::DynamicTypeCheck {
                 func: fi,
@@ -1017,6 +1323,15 @@ mod tests {
         m
     }
 
+    /// Sets the v2 signature (ADR-0025) of the module's first function, keeping `arity` consistent
+    /// with the declared parameter count. Hand-built fixtures must declare authoritative signatures.
+    fn sig0(m: &mut BytecodeModule, params: Vec<TypeTag>, ret: TypeTag) {
+        let f = &mut m.functions[0];
+        f.arity = params.len() as u16;
+        f.params = params;
+        f.ret = ret;
+    }
+
     // ---- valid modules (directly constructed, without the decoder) ----------------------
 
     #[test]
@@ -1049,10 +1364,10 @@ mod tests {
             ],
             2,
         );
-        // r0 is read as a Bool condition but is a parameter-less function's register — make it a
-        // param so it is initialized: rebuild with arity 1.
+        // r0 is read as a Bool condition → make it a Bool parameter (v2 typed baseline); the function
+        // returns an Int (r1), so its declared return type is Int.
         let mut m = m;
-        m.functions[0].arity = 1;
+        sig0(&mut m, vec![TypeTag::Bool], TypeTag::Int);
         let reg = empty_registry();
         let v = verify(&m, &reg).expect("verifies");
         assert!(std::ptr::eq(v.module(), &m));
@@ -1089,8 +1404,9 @@ mod tests {
 
     #[test]
     fn valid_recursion_verifies() {
-        // fn f(a) { return f(a) }  — direct recursion with a correctly initialized argument.
-        let m = one_fn(
+        // fn f(a: Int) -> Int { return f(a) }  — direct recursion; the argument (a copy of the Int
+        // parameter) matches the callee's declared Int parameter, and the call result matches Int.
+        let mut m = one_fn(
             1,
             2,
             vec![
@@ -1107,14 +1423,17 @@ mod tests {
                 Instr::Return { src: Some(Reg(1)) },
             ],
         );
+        sig0(&mut m, vec![TypeTag::Int], TypeTag::Int);
         assert!(verify(&m, &empty_registry()).is_ok());
     }
 
     #[test]
-    fn param_typed_use_records_vm_obligation() {
-        // fn add(a, b) { return a + b }  — a, b are parameters (type unknown in v1) used by IntArith
-        // → definite-init OK, but two dynamic-type-check obligations for the VM.
-        let m = one_fn(
+    fn param_typed_use_is_statically_resolved_under_v2() {
+        // fn add(a: Int, b: Int) -> Int { return a + b }  — under v2 (ADR-0025) the parameters are
+        // typed from the signature, so IntArith on them is proven statically and the return matches
+        // Int. No dynamic-type-check obligation remains (this is the C13 / KL-0014 closure at the
+        // static level: what the v1 format left as a runtime obligation is now statically settled).
+        let mut m = one_fn(
             2,
             3,
             vec![
@@ -1127,24 +1446,136 @@ mod tests {
                 Instr::Return { src: Some(Reg(2)) },
             ],
         );
+        sig0(&mut m, vec![TypeTag::Int, TypeTag::Int], TypeTag::Int);
         let reg = empty_registry();
         let v = verify(&m, &reg).expect("verifies");
-        let dyn_checks = v
-            .obligations()
-            .iter()
-            .filter(|o| {
-                matches!(
-                    o,
-                    VmObligation::DynamicTypeCheck {
-                        expected: ValTy::Int,
-                        ..
-                    }
-                )
-            })
-            .count();
+        assert!(
+            v.obligations().is_empty(),
+            "typed parameters need no runtime obligation under v2, got {:?}",
+            v.obligations()
+        );
+    }
+
+    #[test]
+    fn param_used_at_wrong_type_is_statically_rejected() {
+        // fn f(a: Str) -> Str { return a + a }  — a is declared Str but IntArith requires Int; under
+        // v2 the parameter baseline is typed, so this is a *statically known-wrong* use → hard error,
+        // not a deferred obligation.
+        let mut m = one_fn(
+            1,
+            2,
+            vec![
+                Instr::IntArith {
+                    op: NumBinOp::Add,
+                    dst: Reg(1),
+                    a: Reg(0),
+                    b: Reg(0),
+                },
+                Instr::Return { src: Some(Reg(1)) },
+            ],
+        );
+        sig0(&mut m, vec![TypeTag::Str], TypeTag::Str);
         assert_eq!(
-            dyn_checks, 2,
-            "both parameter reads need a runtime type check"
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::TypeMismatch {
+                func: 0,
+                pc: 0,
+                expected: "Int",
+                found: "Str",
+            }
+        );
+    }
+
+    #[test]
+    fn signature_arity_inconsistency_is_rejected() {
+        // Declared parameter count (2) disagrees with arity (1): rejected before any dataflow.
+        let mut m = one_fn(0, 1, vec![Instr::Return { src: None }]);
+        m.functions[0].arity = 1;
+        m.functions[0].params = vec![TypeTag::Int, TypeTag::Int];
+        assert_eq!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::SignatureArityMismatch {
+                func: 0,
+                declared_params: 2,
+                arity: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn call_argument_wrong_type_is_statically_rejected() {
+        // f0 calls f1(x: Str) with an Int argument (a loaded Int constant): the argument's static type
+        // disagrees with the callee's declared parameter → hard error (v2 direct-call reconciliation).
+        let mut m = BytecodeModule::new();
+        m.consts.intern(Const::Int(1)); // ConstIdx(0)
+        let mut f0 = FunctionChunk::new("f0", 0);
+        f0.num_registers = 1;
+        f0.ret = TypeTag::Unit;
+        f0.code = vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(0),
+            },
+            Instr::Call {
+                func: FuncIdx(1),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(0),
+            },
+            Instr::Return { src: None },
+        ];
+        let mut f1 = FunctionChunk::new("f1", 1);
+        f1.num_registers = 1;
+        f1.params = vec![TypeTag::Str];
+        f1.ret = TypeTag::Str;
+        f1.code = vec![Instr::Return { src: Some(Reg(0)) }];
+        m.functions.push(f0);
+        m.functions.push(f1);
+        assert_eq!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CallArgTypeMismatch {
+                func: 0,
+                pc: 1,
+                arg: 0,
+                expected: "Str",
+                found: "Int",
+            }
+        );
+    }
+
+    #[test]
+    fn return_wrong_type_is_statically_rejected() {
+        // fn f() -> Int { return <Int const as Str?> }  — declare ret Str but return an Int const.
+        let mut m = int_const_module(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(0),
+                },
+                Instr::Return { src: Some(Reg(0)) },
+            ],
+            1,
+        );
+        sig0(&mut m, vec![], TypeTag::Str); // declared return Str, but r0 is an Int constant
+        assert_eq!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::ReturnTypeMismatch {
+                func: 0,
+                pc: 1,
+                expected: "Str",
+                found: "Int",
+            }
+        );
+    }
+
+    #[test]
+    fn missing_return_value_in_non_unit_function_is_rejected() {
+        // fn f() -> Int { return }  — a value-less return in a non-Unit function.
+        let mut m = one_fn(0, 0, vec![Instr::Return { src: None }]);
+        sig0(&mut m, vec![], TypeTag::Int);
+        assert_eq!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::MissingReturnValue { func: 0, pc: 0 }
         );
     }
 
@@ -1209,7 +1640,7 @@ mod tests {
             ],
             2,
         );
-        m.functions[0].arity = 1; // r0 is a parameter (initialized)
+        sig0(&mut m, vec![TypeTag::Bool], TypeTag::Int); // r0 is a Bool parameter (initialized)
         assert_eq!(
             verify(&m, &empty_registry()).unwrap_err(),
             VerifyError::UseOfUninitializedRegister {
@@ -1287,6 +1718,7 @@ mod tests {
             Instr::Return { src: None },
         ];
         let mut f1 = FunctionChunk::new("f1", 1);
+        f1.params = vec![TypeTag::Int];
         f1.num_registers = 1;
         f1.code = vec![Instr::Return { src: None }];
         m.functions.push(f0);
@@ -1469,6 +1901,52 @@ mod tests {
     }
 
     #[test]
+    fn verifier_budget_accounts_for_call_site_argument_work() {
+        // BC-04 / A1-R04: the read/type pass scans each call's argument window (initialization +
+        // types), so a call with many arguments is charged against the verifier work budget. The
+        // fixpoint for this module is tiny, so a budget that admits the fixpoint but not the call-site
+        // scan is rejected specifically as "read/type analysis work".
+        const N: u16 = 50;
+        let mut m = BytecodeModule::new();
+        // Caller f0(a0..a49: Int) -> Unit { f1(a0..a49); return }  — passes its own parameters.
+        let mut f0 = FunctionChunk::new("f0", N);
+        f0.params = vec![TypeTag::Int; N as usize];
+        f0.ret = TypeTag::Unit;
+        f0.num_registers = u32::from(N) + 1;
+        f0.code = vec![
+            Instr::Call {
+                func: FuncIdx(1),
+                base: Reg(0),
+                argc: N,
+                dst: Reg(u32::from(N)),
+            },
+            Instr::Return { src: None },
+        ];
+        // Callee f1(p0..p49: Int) -> Int { return p0 }
+        let mut f1 = FunctionChunk::new("f1", N);
+        f1.params = vec![TypeTag::Int; N as usize];
+        f1.ret = TypeTag::Int;
+        f1.num_registers = u32::from(N);
+        f1.code = vec![Instr::Return { src: Some(Reg(0)) }];
+        m.functions.push(f0);
+        m.functions.push(f1);
+
+        // Generous budget: verifies.
+        assert!(verify(&m, &empty_registry()).is_ok());
+        // A budget that admits the (tiny) fixpoint but not the call-site argument scan is rejected.
+        let limits = VerifyLimits {
+            max_fixpoint_work: 60,
+            ..VerifyLimits::default()
+        };
+        assert_eq!(
+            verify_with_limits(&m, &empty_registry(), &limits).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "read/type analysis work"
+            }
+        );
+    }
+
+    #[test]
     fn verifier_budget_rejects_excessive_fixpoint_work() {
         // A loop makes the fixpoint iterate; a tiny work budget stops it with a controlled error.
         let mut m = BytecodeModule::new();
@@ -1550,7 +2028,7 @@ mod tests {
         // Writing then reading a very high register index is fine and allocates O(1) map entries,
         // not O(num_registers).
         let r = 3_000_000_000u32;
-        let m = int_const_module(
+        let mut m = int_const_module(
             vec![
                 Instr::LoadConst {
                     dst: Reg(r),
@@ -1560,6 +2038,7 @@ mod tests {
             ],
             u32::MAX,
         );
+        sig0(&mut m, vec![], TypeTag::Int); // returns an Int constant
         assert!(verify(&m, &empty_registry()).is_ok());
     }
 
@@ -1609,9 +2088,9 @@ mod tests {
 
     #[test]
     fn backedge_to_entry_preserves_parameter_init() {
-        // fn f(p) { while p { } }  — the entry instruction is the loop header; the backedge to
+        // fn f(p: Bool) { while p { } }  — the entry instruction is the loop header; the backedge to
         // instruction 0 must keep the parameter initialized.
-        let m = one_fn(
+        let mut m = one_fn(
             1,
             1,
             vec![
@@ -1625,6 +2104,7 @@ mod tests {
                 Instr::Return { src: None }, // 2
             ],
         );
+        sig0(&mut m, vec![TypeTag::Bool], TypeTag::Unit);
         assert!(verify(&m, &empty_registry()).is_ok());
     }
 
@@ -1663,7 +2143,9 @@ mod tests {
         let m = {
             let mut m = BytecodeModule::new();
             m.consts.intern(Const::Int(1)); // 0
-            let mut f = FunctionChunk::new("f", 1); // r0 = param (condition)
+            let mut f = FunctionChunk::new("f", 1); // r0 = Bool param (condition)
+            f.params = vec![TypeTag::Bool];
+            f.ret = TypeTag::Int; // returns r1 (an Int constant)
             f.num_registers = 2;
             f.code = vec![
                 Instr::JumpIfFalse {
@@ -1703,9 +2185,10 @@ mod tests {
     // ---- VP15: dynamic type obligations -------------------------------------------------
 
     #[test]
-    fn call_records_argument_and_return_type_obligations() {
-        // A native call with one argument records both a CallArgumentTypes obligation (identifying
-        // func/pc/base/argc) and a CallReturnType obligation — the VM must discharge both.
+    fn native_call_records_argument_obligation_but_not_return() {
+        // A native call records a CallArgumentTypes obligation (the native's parameter types are not
+        // in the signature — `print` is variadic/any, BC-05 — so the VM checks arguments at runtime).
+        // Under v2 the result type is known from the registry, so **no** CallReturnType is emitted.
         let m = int_const_module(
             vec![
                 Instr::LoadConst {
@@ -1733,36 +2216,60 @@ mod tests {
                 argc: 1
             }
         )));
-        assert!(v
-            .obligations()
-            .iter()
-            .any(|o| matches!(o, VmObligation::CallReturnType { func: 0, pc: 1 })));
+        assert!(
+            !v.obligations()
+                .iter()
+                .any(|o| matches!(o, VmObligation::CallReturnType { .. })),
+            "v2 does not emit CallReturnType (result type is statically known)"
+        );
     }
 
     #[test]
     fn dynamic_type_check_obligation_identifies_operand() {
-        // fn f(a) { return a + a }  — parameter type unknown → DynamicTypeCheck for Int on reg 0.
-        let m = one_fn(
-            1,
-            2,
-            vec![
-                Instr::IntArith {
-                    op: NumBinOp::Add,
-                    dst: Reg(1),
-                    a: Reg(0),
-                    b: Reg(0),
-                },
-                Instr::Return { src: Some(Reg(1)) },
-            ],
-        );
+        // Under v2, parameters and call results are typed, so the only statically-unknown value is a
+        // join of two different concrete types. Here r1 is Int on one branch and Str on the other;
+        // using it in IntArith at the join is not statically provable → a DynamicTypeCheck obligation
+        // (expected Int) identifies the operand for the VM to check at runtime.
+        let mut m = BytecodeModule::new();
+        m.consts.intern(Const::Int(1)); // ConstIdx(0) : Int
+        m.consts.intern(Const::Str("x".to_string())); // ConstIdx(1) : Str
+        let mut f = FunctionChunk::new("f", 1); // r0 = Bool condition parameter
+        f.params = vec![TypeTag::Bool];
+        f.ret = TypeTag::Unit;
+        f.num_registers = 3;
+        f.code = vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(3),
+            }, // 0
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: ConstIdx(0),
+            }, // 1: r1 := Int
+            Instr::Jump {
+                target: CodeOffset(4),
+            }, // 2
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: ConstIdx(1),
+            }, // 3: r1 := Str
+            Instr::IntArith {
+                op: NumBinOp::Add,
+                dst: Reg(2),
+                a: Reg(1),
+                b: Reg(1),
+            }, // 4: join of Int|Str → Unknown → obligation
+            Instr::Return { src: None }, // 5
+        ];
+        m.functions.push(f);
         let reg = empty_registry();
         let v = verify(&m, &reg).expect("verifies");
         assert!(v.obligations().iter().any(|o| matches!(
             o,
             VmObligation::DynamicTypeCheck {
                 func: 0,
-                pc: 0,
-                reg: 0,
+                pc: 4,
+                reg: 1,
                 expected: ValTy::Int
             }
         )));

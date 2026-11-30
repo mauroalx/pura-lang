@@ -26,8 +26,13 @@ use std::collections::HashMap;
 use pura_ast::{
     BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Program, Stmt, UnOp,
 };
-use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_span::{SourceFile, Span};
+
+/// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
+/// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
+/// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+pub mod identity;
 
 /// Stable semantic diagnostic codes (MILESTONE_0 §10/T-Q). The textual message may evolve;
 /// the `semantic:<code>` identity is stable and is what the conformance suite checks.
@@ -370,8 +375,18 @@ struct Analyzer {
 /// diagnostics and, only when there are no errors, the consumable [`SemanticModel`].
 #[must_use]
 pub fn analyze(program: &Program) -> Analysis {
+    analyze_with_budget(program, DEFAULT_DIAGNOSTIC_BUDGET)
+}
+
+/// Analyzes a parsed program under an explicit compilation-wide diagnostic budget (A1-R03).
+///
+/// The pipeline threads the **remaining** shared budget here so semantic diagnostics draw on the single
+/// compilation-wide budget together with the other stages rather than a fresh per-stage budget.
+/// `analyze` is the default-budget form.
+#[must_use]
+pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
     let mut a = Analyzer {
-        diags: Diagnostics::new(),
+        diags: Diagnostics::with_budget(budget),
         functions: HashMap::new(),
         func_ids: HashMap::new(),
         native_ids: HashMap::new(),

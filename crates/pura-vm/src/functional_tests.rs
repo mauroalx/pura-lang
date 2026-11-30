@@ -235,19 +235,51 @@ fn division_by_zero_is_controlled() {
 }
 
 #[test]
-fn tampered_argument_type_is_caught_at_use() {
-    // A verified function `f(a: Int)` receives a String argument (as a tampered/direct call would):
-    // the Int operation reads the tag and raises a controlled TypeError (no misinterpretation).
+fn tampered_argument_type_is_caught_at_entry_boundary() {
+    // A verified function `f(a: Int)` receives a String argument (as a tampered/direct call would).
+    // Under v2 (ADR-0025, F07) the argument type is enforced at the call/entry boundary, so the wrong
+    // value is rejected *before* the body runs — it can no longer slip through `Move`/`Return` to be
+    // caught only by a later typed operation (the C13 / KL-0014 closure).
     let src = "fn f(a: Int) -> Int { return a + 1 }\nfn main() {}";
     let err = call(src, "f", &[Value::Str(Rc::from("not an int"))]).unwrap_err();
-    assert!(matches!(
-        err,
-        VmError::TypeError {
-            expected: ValTy::Int,
-            found: ValTy::Str,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            err,
+            VmError::ArgTypeMismatch {
+                arg: 0,
+                expected: ValTy::Int,
+                found: ValTy::Str,
+                ..
+            }
+        ),
+        "expected ArgTypeMismatch at the boundary, got {err:?}"
+    );
+}
+
+#[test]
+fn pass_through_identity_rejects_incompatible_argument_at_boundary() {
+    // The canonical pass-through case from the decision record: `identity(x: Int) -> Int { return x }`
+    // performs no typed arithmetic, so under v1 a wrong-typed value flowed in and straight back out
+    // undetected. Under v2 the boundary check rejects it even though the body never inspects the value.
+    let src = "fn identity(x: Int) -> Int { return x }\nfn main() {}";
+    // A matching Int argument passes through cleanly.
+    assert_eq!(
+        call(src, "identity", &[Value::Int(42)]).unwrap(),
+        Value::Int(42)
+    );
+    // A String argument is rejected at the boundary, not silently returned.
+    let err = call(src, "identity", &[Value::Str(Rc::from("x"))]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VmError::ArgTypeMismatch {
+                expected: ValTy::Int,
+                found: ValTy::Str,
+                ..
+            }
+        ),
+        "incompatible pass-through argument must be rejected at the boundary, got {err:?}"
+    );
 }
 
 // ---- recursion uses the VM frame stack + resource limits --------------------------------

@@ -15,7 +15,7 @@
 
 mod lower;
 mod source_map;
-pub use lower::{lower_module, LowerResult};
+pub use lower::{lower_module, lower_module_with_budget, LowerResult};
 pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
 
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, Program, Stmt, UnOp};
 use pura_bytecode::ops::ArithError;
 use pura_bytecode::{ops, CmpOp, Const, FloatBits, NumBinOp};
-use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::{SemanticModel, SymbolId};
 use pura_span::Span;
 
@@ -70,10 +70,24 @@ impl ConstValues {
 /// resolved semantic model to look up references to other constants.
 #[must_use]
 pub fn evaluate_consts(program: &Program, model: &SemanticModel) -> ConstValues {
+    evaluate_consts_with_budget(program, model, DEFAULT_DIAGNOSTIC_BUDGET)
+}
+
+/// Evaluates all constants under an explicit compilation-wide diagnostic budget (A1-R03).
+///
+/// The pipeline threads the **remaining** shared budget here so const-evaluation diagnostics draw on the
+/// single compilation-wide budget together with the other stages. `evaluate_consts` is the
+/// default-budget form.
+#[must_use]
+pub fn evaluate_consts_with_budget(
+    program: &Program,
+    model: &SemanticModel,
+    budget: usize,
+) -> ConstValues {
     let mut ev = Evaluator {
         model,
         values: HashMap::new(),
-        diags: Diagnostics::new(),
+        diags: Diagnostics::with_budget(budget),
     };
     for item in &program.items {
         if let Item::Const(c) = item {

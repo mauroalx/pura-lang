@@ -14,10 +14,10 @@
 use std::io::Write;
 
 use pura_bytecode::{verify, FuncIdx};
-use pura_compile::{evaluate_consts, lower_module, SourceMap};
-use pura_diagnostics::Diagnostics;
-use pura_parser::parse_source;
-use pura_sema::analyze;
+use pura_compile::{evaluate_consts_with_budget, lower_module_with_budget, SourceMap};
+use pura_diagnostics::{Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
+use pura_parser::parse_source_with_budget;
+use pura_sema::analyze_with_budget;
 use pura_span::SourceFile;
 use pura_vm::{run, Limits, NativeHost, VmError};
 
@@ -37,37 +37,77 @@ pub mod exit {
     pub const INPUT_ERROR: i32 = 66;
 }
 
+/// The remaining slots of the single compilation-wide diagnostic budget, given the aggregate collected
+/// so far (A1-R03). Threaded into the next stage so no stage can produce more than the whole compilation
+/// has left: total diagnostics PRODUCED across all stages is bounded by one budget, not one per stage.
+/// Returns `0` once the aggregate budget is exhausted (the compilation is already incomplete).
+fn remaining_budget(aggregate: &Diagnostics) -> usize {
+    if aggregate.budget_exhausted() {
+        0
+    } else {
+        DEFAULT_DIAGNOSTIC_BUDGET.saturating_sub(aggregate.count())
+    }
+}
+
 /// Compiles and runs `src` (named `name` for diagnostics), writing program output to `out` and
 /// diagnostics to `err`. Returns the process exit code. This is the full pipeline + VM; the caller
 /// provides the streams so it is deterministically testable.
 pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let sf = SourceFile::new(name, src);
 
-    // Lexer + Parser.
-    let (_, parsed) = parse_source(name, src);
+    // Compilation-wide diagnostics (A1.0-F08 / BC-06, A1-R03): a SINGLE shared PRODUCTION budget across
+    // the whole pipeline. Each stage is run with the budget REMAINING after the previous stages
+    // (`remaining_budget`), so no stage can produce more than the whole compilation has left — the total
+    // diagnostics produced across all stages is bounded by one budget, not one budget per stage. `diags`
+    // is the aggregate that holds the merged, ordered result for rendering and carries the single
+    // incompleteness marker. The pipeline is fail-fast: a stage that reports errors stops compilation
+    // (later stages assume a valid model).
+    let mut diags = Diagnostics::new();
+
+    // Lexer + Parser (the first stage starts with the full budget).
+    let (_, parsed) = parse_source_with_budget(name, src, DEFAULT_DIAGNOSTIC_BUDGET);
+    diags.absorb(&parsed.diagnostics);
     if parsed.diagnostics.has_errors() {
-        render_compile_diagnostics(&parsed.diagnostics, &sf, err);
+        render_compile_diagnostics(&diags, &sf, err);
         return exit::COMPILE_ERROR;
     }
 
-    // Semantic analysis.
-    let analysis = analyze(&parsed.program);
+    // Semantic analysis (bounded by what the compilation-wide budget has left).
+    let analysis = analyze_with_budget(&parsed.program, remaining_budget(&diags));
+    diags.absorb(&analysis.diagnostics);
     let Some(model) = analysis.model else {
-        render_compile_diagnostics(&analysis.diagnostics, &sf, err);
+        render_compile_diagnostics(&diags, &sf, err);
         return exit::COMPILE_ERROR;
     };
 
-    // Constant evaluation.
-    let consts = evaluate_consts(&parsed.program, &model);
+    // Constant evaluation (bounded by the remaining shared budget).
+    let consts = evaluate_consts_with_budget(&parsed.program, &model, remaining_budget(&diags));
+    diags.absorb(&consts.diagnostics);
     if consts.diagnostics.has_errors() {
-        render_compile_diagnostics(&consts.diagnostics, &sf, err);
+        render_compile_diagnostics(&diags, &sf, err);
         return exit::COMPILE_ERROR;
     }
 
-    // Lowering → bytecode (+ source map).
-    let low = lower_module(&parsed.program, &model, &consts, name);
+    // Lowering → bytecode (+ source map) (bounded by the remaining shared budget).
+    let low = lower_module_with_budget(
+        &parsed.program,
+        &model,
+        &consts,
+        name,
+        remaining_budget(&diags),
+    );
+    diags.absorb(&low.diagnostics);
     if low.diagnostics.has_errors() {
-        render_compile_diagnostics(&low.diagnostics, &sf, err);
+        render_compile_diagnostics(&diags, &sf, err);
+        return exit::COMPILE_ERROR;
+    }
+
+    // Compilation-wide incompleteness gate (A1.0-F08 / BC-06, A1-R03): if the *aggregate* diagnostic
+    // budget was exhausted anywhere across the stages, the compilation is INCOMPLETE and must NOT be
+    // verified or executed — an exhausted global budget can never yield successful execution or program
+    // output. This is enforced on the aggregate collector explicitly, not merely per stage.
+    if diags.budget_exhausted() {
+        render_compile_diagnostics(&diags, &sf, err);
         return exit::COMPILE_ERROR;
     }
 
@@ -98,6 +138,46 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
             exit::RUNTIME_ERROR
         }
     }
+}
+
+/// Runs the compile stages (lexer → parser → semantic analysis → constant evaluation → lowering) and
+/// returns **one** aggregate [`Diagnostics`]. A SINGLE compilation-wide PRODUCTION budget is shared
+/// across the stages (A1.0-F08 / BC-06, A1-R03): each stage runs with the budget remaining after the
+/// previous stages, so the total diagnostics produced across the whole compilation is bounded by one
+/// budget, not one per stage. No verification or execution is performed. The pipeline is fail-fast: once
+/// a stage reports errors (its output is then invalid for later stages) the accumulated diagnostics are
+/// returned. This is the diagnostic contract a future `pura check` would use.
+#[must_use]
+pub fn compile_diagnostics(name: &str, src: &str) -> Diagnostics {
+    let mut diags = Diagnostics::new();
+
+    let (_, parsed) = parse_source_with_budget(name, src, DEFAULT_DIAGNOSTIC_BUDGET);
+    diags.absorb(&parsed.diagnostics);
+    if parsed.diagnostics.has_errors() {
+        return diags;
+    }
+
+    let analysis = analyze_with_budget(&parsed.program, remaining_budget(&diags));
+    diags.absorb(&analysis.diagnostics);
+    let Some(model) = analysis.model else {
+        return diags;
+    };
+
+    let consts = evaluate_consts_with_budget(&parsed.program, &model, remaining_budget(&diags));
+    diags.absorb(&consts.diagnostics);
+    if consts.diagnostics.has_errors() {
+        return diags;
+    }
+
+    let low = lower_module_with_budget(
+        &parsed.program,
+        &model,
+        &consts,
+        name,
+        remaining_budget(&diags),
+    );
+    diags.absorb(&low.diagnostics);
+    diags
 }
 
 fn render_compile_diagnostics(diags: &Diagnostics, sf: &SourceFile, err: &mut dyn Write) {
