@@ -25,6 +25,12 @@ pub enum TokenKind {
     KwReturn,
     KwTrue,
     KwFalse,
+    /// `record` (A1.1).
+    KwRecord,
+    /// `enum` (A1.2).
+    KwEnum,
+    /// `match` (A1.2).
+    KwMatch,
     // Literals and names.
     Ident(String),
     Int(i64),
@@ -41,15 +47,18 @@ pub enum TokenKind {
     RBrace,
     Comma,
     Colon,
+    ColonColon, // :: (enum constructor, A1.2)
     Semi,
-    Arrow,  // ->
-    Eq,     // =
-    EqEq,   // ==
-    BangEq, // !=
-    Lt,     // <
-    Le,     // <=
-    Gt,     // >
-    Ge,     // >=
+    Dot,      // . (field access, A1.1)
+    Arrow,    // ->
+    FatArrow, // => (match arm, A1.2)
+    Eq,       // =
+    EqEq,     // ==
+    BangEq,   // !=
+    Lt,       // <
+    Le,       // <=
+    Gt,       // >
+    Ge,       // >=
     Plus,
     Minus,
     Star,
@@ -254,6 +263,9 @@ impl<'a> Lexer<'a> {
             "return" => TokenKind::KwReturn,
             "true" => TokenKind::KwTrue,
             "false" => TokenKind::KwFalse,
+            "record" => TokenKind::KwRecord,
+            "enum" => TokenKind::KwEnum,
+            "match" => TokenKind::KwMatch,
             _ => TokenKind::Ident(text.to_string()),
         };
         Some(kind)
@@ -342,6 +354,11 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::EqEq
             }
+            ('=', Some('>')) => {
+                self.bump();
+                self.bump();
+                TokenKind::FatArrow
+            }
             ('!', Some('=')) => {
                 self.bump();
                 self.bump();
@@ -367,6 +384,11 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::PipePipe
             }
+            (':', Some(':')) => {
+                self.bump();
+                self.bump();
+                TokenKind::ColonColon
+            }
             _ => {
                 self.bump();
                 match c {
@@ -377,6 +399,7 @@ impl<'a> Lexer<'a> {
                     ',' => TokenKind::Comma,
                     ':' => TokenKind::Colon,
                     ';' => TokenKind::Semi,
+                    '.' => TokenKind::Dot,
                     '=' => TokenKind::Eq,
                     '<' => TokenKind::Lt,
                     '>' => TokenKind::Gt,

@@ -354,6 +354,9 @@ pub fn primitive_capabilities(ty: Ty) -> CapabilitySet {
         Ty::Bool => CapabilitySet::from_slice(&[Equatable, Hashable, Printable]),
         Ty::Float => CapabilitySet::from_slice(&[Equatable, Comparable, Printable]),
         Ty::Unit => CapabilitySet::from_slice(&[Equatable]),
+        // Records and enums are not primitives: their capabilities are *derived* structurally (from
+        // fields / variant payloads), not provided here. This primitive-metadata function returns none.
+        Ty::Record(_) | Ty::Enum(_) => CapabilitySet::EMPTY,
         Ty::Error => CapabilitySet::EMPTY,
     }
 }

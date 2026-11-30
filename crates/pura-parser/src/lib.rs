@@ -9,8 +9,9 @@
 //! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Param, Program, Stmt,
-    TypeRef, UnOp,
+    BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FuncDecl, Ident,
+    Item, MatchArm, MatchBody, NodeId, Param, Pattern, Program, RecordDecl, Stmt, TypeRef, UnOp,
+    VariantDecl,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -69,6 +70,10 @@ struct Parser<'a> {
     next_node_id: u32,
     /// Set once if the `NodeId` space is exhausted (reported via `S0008`).
     node_overflow: bool,
+    /// When true, a bare `TypeName { … }` is NOT parsed as a record literal (NA-04). Set while parsing
+    /// an `if`/`while` head, where `{` opens the block; reset inside parentheses / call args / a record
+    /// literal's own field values, so `(TypeName { … })` and `f(TypeName { … })` still work.
+    restrict_record_lit: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -82,6 +87,7 @@ impl<'a> Parser<'a> {
             depth_reported: false,
             next_node_id: 0,
             node_overflow: false,
+            restrict_record_lit: false,
         }
     }
 
@@ -264,10 +270,24 @@ impl<'a> Parser<'a> {
                         self.synchronize();
                     }
                 }
+                TokenKind::KwRecord => {
+                    if let Some(r) = self.parse_record() {
+                        items.push(Item::Record(r));
+                    } else {
+                        self.synchronize();
+                    }
+                }
+                TokenKind::KwEnum => {
+                    if let Some(e) = self.parse_enum() {
+                        items.push(Item::Enum(e));
+                    } else {
+                        self.synchronize();
+                    }
+                }
                 _ => {
                     self.error(
                         "S0001",
-                        "expected 'fn' or 'const' at the top level (executable statements are not allowed at the top level in M0)",
+                        "expected 'fn', 'const', 'record', or 'enum' at the top level (executable statements are not allowed at the top level)",
                         self.peek_span(),
                     );
                     self.synchronize();
@@ -358,6 +378,115 @@ impl<'a> Parser<'a> {
             ty,
             init,
             span,
+        })
+    }
+
+    fn parse_record(&mut self) -> Option<RecordDecl> {
+        let start = self.peek_span();
+        self.bump(); // record
+        let name = self.expect_ident("S0002")?;
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut fields = Vec::new();
+        if !matches!(self.peek(), TokenKind::RBrace) {
+            loop {
+                let f_name = self.expect_ident("S0002")?;
+                if !self.expect(&TokenKind::Colon, "S0003", ":") {
+                    return None;
+                }
+                let ty = self.parse_type()?;
+                let f_span = f_name.span.to(ty.span);
+                fields.push(FieldDecl {
+                    name: f_name,
+                    ty,
+                    span: f_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RBrace) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBrace, "S0003", "}") {
+            return None;
+        }
+        Some(RecordDecl {
+            name,
+            fields,
+            span: start.to(end),
+        })
+    }
+
+    /// Parses `enum Name { V1, V2(T), V3(T, U), … }` (A1.2). Variants are comma-separated; a variant has
+    /// either no payload (`V1`) or a parenthesized list of one or more positional types (`V2(T, U)`).
+    /// An empty payload list `V()` is a syntax error (write `V`).
+    fn parse_enum(&mut self) -> Option<EnumDecl> {
+        let start = self.peek_span();
+        self.bump(); // enum
+        let name = self.expect_ident("S0002")?;
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut variants = Vec::new();
+        if !matches!(self.peek(), TokenKind::RBrace) {
+            loop {
+                let v_name = self.expect_ident("S0002")?;
+                let mut payloads = Vec::new();
+                let mut v_end = v_name.span;
+                if matches!(self.peek(), TokenKind::LParen) {
+                    self.bump(); // (
+                    if matches!(self.peek(), TokenKind::RParen) {
+                        self.error(
+                            "S0010",
+                            "empty payload list; a nullary variant is written without parentheses",
+                            self.peek_span(),
+                        );
+                        return None;
+                    }
+                    loop {
+                        let ty = self.parse_type()?;
+                        payloads.push(ty);
+                        if self.eat(&TokenKind::Comma) {
+                            if matches!(self.peek(), TokenKind::RParen) {
+                                break; // trailing comma
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    v_end = self.peek_span();
+                    if !self.expect(&TokenKind::RParen, "S0003", ")") {
+                        return None;
+                    }
+                }
+                let v_span = v_name.span.to(v_end);
+                variants.push(VariantDecl {
+                    name: v_name,
+                    payloads,
+                    span: v_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RBrace) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBrace, "S0003", "}") {
+            return None;
+        }
+        Some(EnumDecl {
+            name,
+            variants,
+            span: start.to(end),
         })
     }
 
@@ -453,17 +582,27 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses an `if`/`while` head expression with record literals restricted (NA-04): a bare
+    /// `TypeName { … }` here would collide with the block `{`, so it must be parenthesized.
+    fn parse_cond(&mut self) -> Option<Expr> {
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = true;
+        let e = self.parse_expr();
+        self.restrict_record_lit = saved;
+        e
+    }
+
     fn parse_if(&mut self) -> Option<Stmt> {
         let start = self.peek_span();
         self.bump(); // if
-        let cond = self.parse_expr()?;
+        let cond = self.parse_cond()?;
         let then_block = self.parse_block()?;
         let mut span = start.to(then_block.span);
         let else_branch = if self.eat(&TokenKind::KwElse) {
             if matches!(self.peek(), TokenKind::KwIf) {
                 let inner = self.parse_if()?;
                 span = span.to(stmt_span(&inner));
-                Some(Box::new(ElseBranch::If(inner)))
+                Some(Box::new(ElseBranch::If(Box::new(inner))))
             } else {
                 let b = self.parse_block()?;
                 span = span.to(b.span);
@@ -483,7 +622,7 @@ impl<'a> Parser<'a> {
     fn parse_while(&mut self) -> Option<Stmt> {
         let start = self.peek_span();
         self.bump(); // while
-        let cond = self.parse_expr()?;
+        let cond = self.parse_cond()?;
         let body = self.parse_block()?;
         let span = start.to(body.span);
         Some(Stmt::While { cond, body, span })
@@ -508,31 +647,33 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign_or_expr(&mut self) -> Option<Stmt> {
-        // assignment: IDENT '=' expr  (identifier target only; '==' does not count)
-        if let TokenKind::Ident(name) = self.peek().clone() {
-            if matches!(
-                self.toks.get(self.pos + 1).map(|t| &t.kind),
-                Some(TokenKind::Eq)
-            ) {
-                let target_span = self.peek_span();
-                self.bump(); // ident
-                self.bump(); // '='
-                let target_id = self.fresh();
-                let value = self.parse_expr()?;
-                let span = target_span.to(value.span());
-                self.terminate_stmt();
-                return Some(Stmt::Assign {
-                    target: Ident {
-                        id: target_id,
-                        name,
-                        span: target_span,
-                    },
+        // Parse the leading expression, then decide: an `=` makes it an assignment whose left side must
+        // be an lvalue — a variable (`x = …`) or a field path (`x.f = …`, A1.1). `==` is a comparison,
+        // handled inside `parse_expr`, so it never reaches the `=` check here.
+        let e = self.parse_expr()?;
+        if matches!(self.peek(), TokenKind::Eq) {
+            let eq_span = self.peek_span();
+            self.bump(); // '='
+            let value = self.parse_expr()?;
+            let span = e.span().to(value.span());
+            self.terminate_stmt();
+            return match e {
+                Expr::Name(target) => Some(Stmt::Assign {
+                    target,
                     value,
                     span,
-                });
-            }
+                }),
+                Expr::Field { .. } => Some(Stmt::SetField {
+                    target: e,
+                    value,
+                    span,
+                }),
+                _ => {
+                    self.error("S0009", "invalid assignment target", eq_span);
+                    None
+                }
+            };
         }
-        let e = self.parse_expr()?;
         self.terminate_stmt();
         Some(Stmt::Expr(e))
     }
@@ -625,7 +766,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A primary expression plus any postfix `.field` accesses (A1.1 field access).
     fn parse_primary(&mut self) -> Option<Expr> {
+        let mut e = self.parse_atom()?;
+        while matches!(self.peek(), TokenKind::Dot) {
+            self.bump(); // .
+            let field = self.expect_ident("S0002")?;
+            let span = e.span().to(field.span);
+            let id = self.fresh();
+            e = Expr::Field {
+                id,
+                base: Box::new(e),
+                field,
+                span,
+            };
+        }
+        Some(e)
+    }
+
+    fn parse_atom(&mut self) -> Option<Expr> {
         let span = self.peek_span();
         match self.peek().clone() {
             TokenKind::Int(v) => {
@@ -679,15 +838,28 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
-                if matches!(self.peek(), TokenKind::LParen) {
+                if matches!(self.peek(), TokenKind::ColonColon) {
+                    // Enum constructor `EnumName::Variant` / `EnumName::Variant(args)` (A1.2).
+                    self.parse_enum_ctor(ident)
+                } else if matches!(self.peek(), TokenKind::LParen) {
                     self.parse_call(ident)
+                } else if matches!(self.peek(), TokenKind::LBrace) && !self.restrict_record_lit {
+                    // Record literal `TypeName { field: expr, … }`. Disabled (NA-04) in an `if`/`while`
+                    // head, where `{` opens the block; a record literal there must be parenthesized.
+                    self.parse_record_lit(ident)
                 } else {
                     Some(Expr::Name(ident))
                 }
             }
+            TokenKind::KwMatch => self.parse_match(),
             TokenKind::LParen => {
                 self.bump();
-                let e = self.parse_expr()?;
+                // Inside parentheses, record literals are unambiguous again (NA-04).
+                let saved = self.restrict_record_lit;
+                self.restrict_record_lit = false;
+                let e = self.parse_expr();
+                self.restrict_record_lit = saved;
+                let e = e?;
                 self.expect(&TokenKind::RParen, "S0003", ")");
                 Some(e)
             }
@@ -700,10 +872,19 @@ impl<'a> Parser<'a> {
 
     fn parse_call(&mut self, callee: Ident) -> Option<Expr> {
         self.bump(); // (
+                     // Inside parentheses, record literals are unambiguous again.
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
             loop {
-                args.push(self.parse_expr()?);
+                match self.parse_expr() {
+                    Some(a) => args.push(a),
+                    None => {
+                        self.restrict_record_lit = saved;
+                        return None;
+                    }
+                }
                 if self.eat(&TokenKind::Comma) {
                     if matches!(self.peek(), TokenKind::RParen) {
                         break;
@@ -713,6 +894,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.restrict_record_lit = saved;
         let end = self.peek_span();
         self.expect(&TokenKind::RParen, "S0003", ")");
         let id = self.fresh();
@@ -723,12 +905,289 @@ impl<'a> Parser<'a> {
             span: callee.span.to(end),
         })
     }
+
+    /// Parses `EnumName::Variant` or `EnumName::Variant(args)` after the enum name and `::` lookahead.
+    /// A nullary variant has no parentheses; an argument list, when present, holds ordinary expressions.
+    fn parse_enum_ctor(&mut self, enum_name: Ident) -> Option<Expr> {
+        self.bump(); // ::
+        let variant = self.expect_ident("S0002")?;
+        let mut args = Vec::new();
+        let mut end = variant.span;
+        if matches!(self.peek(), TokenKind::LParen) {
+            self.bump(); // (
+                         // Inside parentheses, record literals are unambiguous again (NA-04).
+            let saved = self.restrict_record_lit;
+            self.restrict_record_lit = false;
+            if !matches!(self.peek(), TokenKind::RParen) {
+                loop {
+                    match self.parse_expr() {
+                        Some(a) => args.push(a),
+                        None => {
+                            self.restrict_record_lit = saved;
+                            return None;
+                        }
+                    }
+                    if self.eat(&TokenKind::Comma) {
+                        if matches!(self.peek(), TokenKind::RParen) {
+                            break; // trailing comma
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.restrict_record_lit = saved;
+            end = self.peek_span();
+            self.expect(&TokenKind::RParen, "S0003", ")");
+        }
+        let id = self.fresh();
+        let span = enum_name.span.to(end);
+        Some(Expr::EnumCtor {
+            id,
+            enum_name,
+            variant,
+            args,
+            span,
+        })
+    }
+
+    /// Parses `match scrutinee { pattern => body, … }` (A1.2). The scrutinee is parsed with record
+    /// literals restricted (NA-04): a bare `{` opens the match body, so a record-literal scrutinee must be
+    /// parenthesized. Arms are comma-separated; a trailing comma is allowed and a comma may be omitted
+    /// before the closing brace.
+    fn parse_match(&mut self) -> Option<Expr> {
+        let start = self.peek_span();
+        self.bump(); // match
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = true;
+        let scrutinee = self.parse_expr();
+        self.restrict_record_lit = saved;
+        let scrutinee = scrutinee?;
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut arms = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let arm = self.parse_match_arm()?;
+            arms.push(arm);
+            // Optional separator: a comma, or nothing before the closing brace / next arm.
+            self.eat(&TokenKind::Comma);
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBrace, "S0003", "}") {
+            return None;
+        }
+        let id = self.fresh();
+        Some(Expr::Match {
+            id,
+            scrutinee: Box::new(scrutinee),
+            arms,
+            span: start.to(end),
+        })
+    }
+
+    /// Parses one `pattern => (expr | block)` arm.
+    fn parse_match_arm(&mut self) -> Option<MatchArm> {
+        let pstart = self.peek_span();
+        let pattern = self.parse_pattern()?;
+        if !self.expect(&TokenKind::FatArrow, "S0003", "=>") {
+            return None;
+        }
+        let body = if matches!(self.peek(), TokenKind::LBrace) {
+            MatchBody::Block(self.parse_block()?)
+        } else {
+            // Arm body expression: record literals are unambiguous here (no NA-04 restriction).
+            let saved = self.restrict_record_lit;
+            self.restrict_record_lit = false;
+            let e = self.parse_expr();
+            self.restrict_record_lit = saved;
+            MatchBody::Expr(e?)
+        };
+        let end = match &body {
+            MatchBody::Expr(e) => e.span(),
+            MatchBody::Block(b) => b.span,
+        };
+        Some(MatchArm {
+            pattern,
+            body,
+            span: pstart.to(end),
+        })
+    }
+
+    /// Parses a pattern: `_` (wildcard), a literal (`42`, `-1`, `true`, `"s"`, `1.5`), a bare identifier
+    /// (nullary variant / constant / binding — resolved in sema), or a constructor form `Name(sub, …)`
+    /// with nested sub-patterns. Recursion is depth-guarded (T-O).
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        if !self.enter() {
+            return None;
+        }
+        let r = self.parse_pattern_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_pattern_inner(&mut self) -> Option<Pattern> {
+        let span = self.peek_span();
+        match self.peek().clone() {
+            TokenKind::Ident(name) => {
+                self.bump();
+                if name == "_" {
+                    return Some(Pattern::Wildcard { span });
+                }
+                let id = self.fresh();
+                let ident = Ident { id, name, span };
+                if matches!(self.peek(), TokenKind::LParen) {
+                    self.bump(); // (
+                    let mut subpatterns = Vec::new();
+                    if !matches!(self.peek(), TokenKind::RParen) {
+                        loop {
+                            subpatterns.push(self.parse_pattern()?);
+                            if self.eat(&TokenKind::Comma) {
+                                if matches!(self.peek(), TokenKind::RParen) {
+                                    break; // trailing comma
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    let end = self.peek_span();
+                    self.expect(&TokenKind::RParen, "S0003", ")");
+                    let vid = self.fresh();
+                    Some(Pattern::Variant {
+                        id: vid,
+                        name: ident,
+                        subpatterns,
+                        span: span.to(end),
+                    })
+                } else {
+                    Some(Pattern::Ident(ident))
+                }
+            }
+            TokenKind::Int(v) => {
+                self.bump();
+                Some(Pattern::Int { value: v, span })
+            }
+            TokenKind::Float(v) => {
+                self.bump();
+                Some(Pattern::Float { value: v, span })
+            }
+            TokenKind::KwTrue => {
+                self.bump();
+                Some(Pattern::Bool { value: true, span })
+            }
+            TokenKind::KwFalse => {
+                self.bump();
+                Some(Pattern::Bool { value: false, span })
+            }
+            TokenKind::Str(s) => {
+                self.bump();
+                Some(Pattern::Str { value: s, span })
+            }
+            // A negative numeric literal pattern: `-<int>` or `-<float>`. (Unary minus has no other role
+            // in a pattern, so this is unambiguous.)
+            TokenKind::Minus => {
+                self.bump();
+                let lit_span = self.peek_span();
+                match self.peek().clone() {
+                    TokenKind::Int(v) => {
+                        self.bump();
+                        Some(Pattern::Int {
+                            value: -v,
+                            span: span.to(lit_span),
+                        })
+                    }
+                    TokenKind::IntMinMag => {
+                        self.bump();
+                        Some(Pattern::Int {
+                            value: i64::MIN,
+                            span: span.to(lit_span),
+                        })
+                    }
+                    TokenKind::Float(v) => {
+                        self.bump();
+                        Some(Pattern::Float {
+                            value: -v,
+                            span: span.to(lit_span),
+                        })
+                    }
+                    _ => {
+                        self.error(
+                            "S0011",
+                            "expected a numeric literal after `-` in a pattern",
+                            self.peek_span(),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.error("S0011", "pattern expected", span);
+                None
+            }
+        }
+    }
+
+    /// Parses `TypeName { field: expr, … }` after the type name has been consumed.
+    fn parse_record_lit(&mut self, type_name: Ident) -> Option<Expr> {
+        self.bump(); // {
+                     // Field values are ordinary expressions; record literals are unambiguous inside the braces.
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
+        let mut fields = Vec::new();
+        if !matches!(self.peek(), TokenKind::RBrace) {
+            loop {
+                let f_name = match self.expect_ident("S0002") {
+                    Some(n) => n,
+                    None => {
+                        self.restrict_record_lit = saved;
+                        return None;
+                    }
+                };
+                if !self.expect(&TokenKind::Colon, "S0003", ":") {
+                    self.restrict_record_lit = saved;
+                    return None;
+                }
+                let value = match self.parse_expr() {
+                    Some(v) => v,
+                    None => {
+                        self.restrict_record_lit = saved;
+                        return None;
+                    }
+                };
+                let f_span = f_name.span.to(value.span());
+                fields.push(FieldInit {
+                    name: f_name,
+                    value,
+                    span: f_span,
+                });
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RBrace) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.restrict_record_lit = saved;
+        let end = self.peek_span();
+        self.expect(&TokenKind::RBrace, "S0003", "}");
+        let id = self.fresh();
+        Some(Expr::RecordLit {
+            id,
+            type_name: type_name.clone(),
+            fields,
+            span: type_name.span.to(end),
+        })
+    }
 }
 
 fn stmt_span(s: &Stmt) -> Span {
     match s {
         Stmt::Binding { span, .. }
         | Stmt::Assign { span, .. }
+        | Stmt::SetField { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Return { span, .. } => *span,
@@ -776,6 +1235,112 @@ mod tests {
     fn errors(src: &str) -> Vec<String> {
         let (_, p) = parse_source("t.pr", src);
         p.diagnostics.semantic_ids()
+    }
+
+    #[test]
+    fn record_decl_literal_and_field_access_parse() {
+        // Record declaration.
+        assert_eq!(
+            sexpr("record Point { x: Int, y: Int }"),
+            "(program (record Point (fields (x:Int) (y:Int))))"
+        );
+        // Record literal (trailing comma allowed) + field access, inside a function.
+        let s = sexpr("fn main() { let p = Point { x: 1, y: 2 }\n  let a = p.x }");
+        assert!(
+            s.contains("(record-lit Point (x (int 1)) (y (int 2)))"),
+            "record literal s-expr: {s}"
+        );
+        assert!(s.contains("(field (name p) x)"), "field access s-expr: {s}");
+    }
+
+    #[test]
+    fn enum_decl_and_constructor_parse() {
+        // Enum declaration: nullary, single-payload, and multi-payload variants.
+        assert_eq!(
+            sexpr("enum Status { Offline, Online(Bool), Pair(Int, Int) }"),
+            "(program (enum Status (variants (Offline) (Online Bool) (Pair Int Int))))"
+        );
+        // Constructors: nullary (no parens) and with arguments, inside a function.
+        let s = sexpr(
+            "enum Status { Offline, Online(Bool) }\nfn main() {\n  let a = Status::Offline\n  let b = Status::Online(true)\n}",
+        );
+        assert!(
+            s.contains("(enum-ctor Status::Offline)"),
+            "nullary ctor s-expr: {s}"
+        );
+        assert!(
+            s.contains("(enum-ctor Status::Online (bool true))"),
+            "payload ctor s-expr: {s}"
+        );
+    }
+
+    #[test]
+    fn enum_empty_payload_list_is_a_syntax_error() {
+        // `V()` is rejected — a nullary variant is written without parentheses.
+        assert!(
+            errors("enum E { V() }").contains(&"syntax:S0010".to_string()),
+            "empty payload list must be S0010"
+        );
+    }
+
+    #[test]
+    fn match_expression_parses() {
+        let s = sexpr(
+            "enum Status { Offline, Online(Int) }\nfn main() {\n  let x = match Status::Offline {\n    Offline => 0,\n    Online(n) => n,\n    _ => -1\n  }\n}",
+        );
+        assert!(
+            s.contains("(match (enum-ctor Status::Offline)"),
+            "match head: {s}"
+        );
+        assert!(
+            s.contains("(arm (pat-ident Offline) => (int 0))"),
+            "nullary arm: {s}"
+        );
+        assert!(
+            s.contains("(arm (pat-variant Online (pat-ident n)) => (name n))"),
+            "variant arm with binding: {s}"
+        );
+        assert!(
+            s.contains("(arm _ => (unary - (int 1)))"),
+            "wildcard arm: {s}"
+        );
+    }
+
+    #[test]
+    fn negative_int_literal_pattern_parses() {
+        let s = sexpr("fn main() { match 0 { -1 => { } _ => { } } }");
+        assert!(
+            s.contains("(arm (pat-int -1) =>"),
+            "negative literal pattern: {s}"
+        );
+    }
+
+    #[test]
+    fn match_literal_and_block_arms_parse() {
+        let s = sexpr(
+            "fn main() {\n  var r = 0\n  match 2 {\n    1 => { r = 10 }\n    2 => { r = 20 }\n    _ => { r = 0 }\n  }\n}",
+        );
+        assert!(s.contains("(match (int 2)"), "literal match head: {s}");
+        assert!(
+            s.contains("(arm (pat-int 1) => (block (assign r (int 10))))"),
+            "literal arm with block body: {s}"
+        );
+    }
+
+    #[test]
+    fn record_literal_in_condition_head_needs_parens() {
+        // A bare record literal in an `if` head is NOT a record literal — `{` opens the block (NA-04).
+        // `if Flag { }` parses as: condition = name `Flag`, then an (empty) block — no error.
+        assert!(
+            !errors("fn main() { if Flag { } }").iter().any(|_| true),
+            "bare ident in if-head is a condition, not a record literal"
+        );
+        // Parenthesized, it IS a record literal condition.
+        let s = sexpr("fn main() { if (Flag { }) { } }");
+        assert!(
+            s.contains("(record-lit Flag)"),
+            "parenthesized record literal in if-head: {s}"
+        );
     }
 
     #[test]

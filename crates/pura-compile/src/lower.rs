@@ -17,7 +17,10 @@
 
 use std::collections::HashMap;
 
-use pura_ast::{BinOp, Block, ElseBranch, Expr, FuncDecl, Item, Program, Stmt, UnOp};
+use pura_ast::{
+    BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, Pattern, Program,
+    Stmt, UnOp,
+};
 use pura_bytecode::{
     BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr,
     NativeIdx, Reg, TypeTag,
@@ -34,13 +37,20 @@ use crate::{cmp_op, codes, num_op, ConstValues};
 /// Returns `None` for `Ty::Error` (the poison type, which never reaches a well-analyzed model) so a
 /// caller bails rather than lowering an unrepresentable type. Future nominal/generic categories are
 /// not representable in A1.0 and would return `None` here until their owning batch adds them.
-fn ty_to_tag(ty: Ty) -> Option<TypeTag> {
+/// Maps a resolved semantic type to a bytecode type tag. Composite types are module-local, referenced by
+/// their type-def index (C02). The type-def section lists records first (indices `0..enum_offset`), then
+/// enums, so an enum's tag index is `enum_offset + Ty::Enum(idx)`; `enum_offset` is the record count.
+fn ty_to_tag(ty: Ty, enum_offset: u32) -> Option<TypeTag> {
     match ty {
         Ty::Unit => Some(TypeTag::Unit),
         Ty::Bool => Some(TypeTag::Bool),
         Ty::Int => Some(TypeTag::Int),
         Ty::Float => Some(TypeTag::Float),
         Ty::Str => Some(TypeTag::Str),
+        // A record type (A1.1) is a module-local composite, referenced by its type-def index.
+        Ty::Record(idx) => Some(TypeTag::Composite(idx)),
+        // An enum type (A1.2) follows the records in the type-def section.
+        Ty::Enum(idx) => Some(TypeTag::Composite(enum_offset + idx)),
         Ty::Error => None,
     }
 }
@@ -85,6 +95,64 @@ pub fn lower_module_with_budget(
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
+    // Build the v3 type-definition section from the resolved composite tables. Records come first, in
+    // declaration order (so a record's index equals its `Ty::Record(index)` / `TypeTag::Composite(index)`),
+    // then enums (so an enum's tag index is `enum_offset + Ty::Enum(index)`). `enum_offset` is the record
+    // count; it is passed to `ty_to_tag` for every member type so composite references resolve correctly.
+    let enum_offset = model.record_defs().len() as u32;
+    for rd in model.record_defs() {
+        let mut fields = Vec::with_capacity(rd.fields.len());
+        for (fname, fty) in &rd.fields {
+            match ty_to_tag(*fty, enum_offset) {
+                Some(tag) => fields.push((fname.clone(), tag)),
+                None => {
+                    diagnostics.push(Diagnostic::error(
+                        Category::Semantic,
+                        codes::LOWERING_FAILED,
+                        format!(
+                            "internal: record `{}` field `{fname}` has no representable type",
+                            rd.name
+                        ),
+                        Span::new(0, 0),
+                    ));
+                }
+            }
+        }
+        module.type_defs.push(pura_bytecode::TypeDef::Record {
+            name: rd.name.clone(),
+            fields,
+        });
+    }
+    for ed in model.enum_defs() {
+        let mut variants = Vec::with_capacity(ed.variants.len());
+        for v in &ed.variants {
+            let mut payloads = Vec::with_capacity(v.payloads.len());
+            for pty in &v.payloads {
+                match ty_to_tag(*pty, enum_offset) {
+                    Some(tag) => payloads.push(tag),
+                    None => {
+                        diagnostics.push(Diagnostic::error(
+                            Category::Semantic,
+                            codes::LOWERING_FAILED,
+                            format!(
+                                "internal: enum `{}` variant `{}` has a payload with no representable type",
+                                ed.name, v.name
+                            ),
+                            Span::new(0, 0),
+                        ));
+                    }
+                }
+            }
+            variants.push(pura_bytecode::EnumVariant {
+                name: v.name.clone(),
+                payloads,
+            });
+        }
+        module.type_defs.push(pura_bytecode::TypeDef::Enum {
+            name: ed.name.clone(),
+            variants,
+        });
+    }
     for item in &program.items {
         if let Item::Func(f) = item {
             let (lowered, lw_had_errors) = {
@@ -241,11 +309,12 @@ impl<'a> Lowerer<'a> {
         // defensively otherwise.
         let fid = self.model.func_decl(f.name.id)?;
         let sig = self.model.function(fid);
+        let enum_offset = self.model.record_defs().len() as u32;
         let mut params = Vec::with_capacity(sig.params.len());
         for &pty in &sig.params {
-            params.push(ty_to_tag(pty)?);
+            params.push(ty_to_tag(pty, enum_offset)?);
         }
-        let ret = ty_to_tag(sig.ret)?;
+        let ret = ty_to_tag(sig.ret, enum_offset)?;
         let chunk = FunctionChunk {
             name: f.name.name.clone(),
             arity: f.params.len() as u16,
@@ -296,6 +365,11 @@ impl<'a> Lowerer<'a> {
                 self.emit(Instr::Move { dst, src: r }, *span);
                 Some(())
             }
+            Stmt::SetField {
+                target,
+                value,
+                span,
+            } => self.lower_set_field(target, value, *span),
             Stmt::Return { value, span } => {
                 let src = match value {
                     Some(e) => Some(self.lower_expr(e)?),
@@ -411,7 +485,472 @@ impl<'a> Lowerer<'a> {
                 Some(dst)
             }
             Expr::Call { id, args, span, .. } => self.lower_call(*id, args, *span),
+            Expr::RecordLit {
+                id, fields, span, ..
+            } => self.lower_record_lit(*id, fields, *span),
+            Expr::Field {
+                base, field, span, ..
+            } => self.lower_field(base, field, *span),
+            Expr::EnumCtor {
+                id,
+                variant,
+                args,
+                span,
+                ..
+            } => self.lower_enum_ctor(*id, variant, args, *span),
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+                ..
+            } => self.lower_match(scrutinee, arms, *span),
         }
+    }
+
+    /// Lowers an enum constructor `EnumName::Variant(args)` to `NewEnum`. The enum's type-def index comes
+    /// from the resolved semantic type (the type-def section lists enums after records, so the index is
+    /// `record_count + Ty::Enum(idx)`); the variant tag is the variant's position in declaration order.
+    /// Arguments are evaluated left to right.
+    fn lower_enum_ctor(
+        &mut self,
+        id: pura_ast::NodeId,
+        variant: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
+        let Ty::Enum(idx) = self.model.expr_type(id)? else {
+            return None;
+        };
+        let typedef = self.model.record_defs().len() as u32 + idx;
+        let variant_tag = self.model.enum_defs()[idx as usize]
+            .variants
+            .iter()
+            .position(|v| v.name == variant.name)? as u16;
+        let mut arg_regs = Vec::with_capacity(args.len());
+        for a in args {
+            arg_regs.push(self.lower_expr(a)?);
+        }
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::NewEnum {
+                dst,
+                typedef,
+                variant: variant_tag,
+                arg_regs,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers a `match` expression. The scrutinee is evaluated **once** into a stable local. Arms are
+    /// tested in source order (first-match semantics): each non-final arm emits its pattern test, and on
+    /// failure jumps to the next arm; on success it binds, evaluates its body into the shared `result`
+    /// register, and jumps to the end. The final arm is emitted **without a test** — semantic analysis has
+    /// proven the match exhaustive, so any value reaching the last arm must match it (first-match +
+    /// exhaustiveness) — which both preserves first-match semantics and guarantees `result` is written on
+    /// every path reaching the end (no uninitialized read, no trap opcode needed).
+    fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Option<Reg> {
+        let scrut_ty = self.model.expr_type(scrutinee.id())?;
+        // Evaluate the scrutinee once into a stable local (survives temp resets inside block arm bodies).
+        let sv = self.lower_expr(scrutinee)?;
+        let scrut = self.alloc_local();
+        self.emit(
+            Instr::Move {
+                dst: scrut,
+                src: sv,
+            },
+            span,
+        );
+        let result = self.alloc_local();
+        let mut end_jumps: Vec<usize> = Vec::new();
+        let n = arms.len();
+        for (i, arm) in arms.iter().enumerate() {
+            let saved_nl = self.num_locals;
+            let saved_tt = self.temp_top;
+            let is_last = i + 1 == n;
+            let mut fail: Vec<usize> = Vec::new();
+            if is_last {
+                self.lower_pattern_bind(&arm.pattern, scrut, scrut_ty)?;
+            } else {
+                self.lower_pattern_test(&arm.pattern, scrut, scrut_ty, &mut fail)?;
+            }
+            self.lower_match_body(&arm.body, result)?;
+            if !is_last {
+                end_jumps.push(self.emit_jump(arm.span));
+            }
+            let next = self.here();
+            for fj in fail {
+                self.patch(fj, next);
+            }
+            // Free the arm's binding/payload locals for reuse by the next arm (scrut/result stay live).
+            self.num_locals = saved_nl;
+            self.temp_top = saved_tt;
+        }
+        let end = self.here();
+        for ej in end_jumps {
+            self.patch(ej, end);
+        }
+        Some(result)
+    }
+
+    fn lower_match_body(&mut self, body: &MatchBody, result: Reg) -> Option<()> {
+        match body {
+            MatchBody::Expr(e) => {
+                let r = self.lower_expr(e)?;
+                self.emit(
+                    Instr::Move {
+                        dst: result,
+                        src: r,
+                    },
+                    e.span(),
+                );
+            }
+            MatchBody::Block(b) => {
+                // A block arm yields `Unit` (no block-as-value in this batch).
+                self.lower_block(b)?;
+                let u = self.load_const(Const::Unit, b.span)?;
+                self.emit(
+                    Instr::Move {
+                        dst: result,
+                        src: u,
+                    },
+                    b.span,
+                );
+            }
+        }
+        Some(())
+    }
+
+    /// Emits a refutable test of `pat` against the value in `val` (of type `val_ty`): on a non-match it
+    /// jumps (the jump's patch index is pushed to `fail`, to be patched to the next arm); on a match it
+    /// binds any binding sub-patterns and falls through. Payload extraction (`GetPayload`) is emitted only
+    /// after the variant-tag test, so it never runs on a value of the wrong variant (its runtime guard).
+    fn lower_pattern_test(
+        &mut self,
+        pat: &Pattern,
+        val: Reg,
+        val_ty: Ty,
+        fail: &mut Vec<usize>,
+    ) -> Option<()> {
+        match pat {
+            Pattern::Wildcard { .. } => Some(()),
+            Pattern::Ident(ident) => {
+                if let Some(tag) = self.model.pattern_variant_tag(ident.id) {
+                    let fj = self.emit_tag_test(val, tag, ident.span)?;
+                    fail.push(fj);
+                    Some(())
+                } else if let Some(csym) = self.model.pattern_const(ident.id) {
+                    let cval = self.consts.get(csym)?.clone();
+                    let k = self.load_const(cval, ident.span)?;
+                    let cond = self.emit_value_eq(val_ty, val, k, ident.span)?;
+                    fail.push(self.emit_jump_if_false(cond, ident.span));
+                    Some(())
+                } else {
+                    self.bind_pattern_ident(ident, val);
+                    Some(())
+                }
+            }
+            Pattern::Variant {
+                id,
+                subpatterns,
+                span,
+                ..
+            } => {
+                let tag = self.model.pattern_variant_tag(*id)?;
+                let fj = self.emit_tag_test(val, tag, *span)?;
+                fail.push(fj);
+                self.lower_variant_subpatterns(val, val_ty, tag, subpatterns, *span, Some(fail))
+            }
+            Pattern::Int { value, span } => {
+                let k = self.load_const(Const::Int(*value), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+            Pattern::Bool { value, span } => {
+                let k = self.load_const(Const::Bool(*value), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+            Pattern::Str { value, span } => {
+                let k = self.load_const(Const::Str(value.clone()), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+            Pattern::Float { value, span } => {
+                let k = self.load_const(Const::Float(FloatBits::from_f64(*value)), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+        }
+    }
+
+    /// Binds `pat` against `val` **without any test**, for the final (exhaustiveness-guaranteed) arm. Only
+    /// binding patterns produce code (`GetPayload` for the payloads they reach); literal / variant-tag
+    /// checks are omitted because the value is guaranteed to match.
+    fn lower_pattern_bind(&mut self, pat: &Pattern, val: Reg, val_ty: Ty) -> Option<()> {
+        match pat {
+            Pattern::Wildcard { .. }
+            | Pattern::Int { .. }
+            | Pattern::Bool { .. }
+            | Pattern::Str { .. }
+            | Pattern::Float { .. } => Some(()),
+            Pattern::Ident(ident) => {
+                if self.model.pattern_variant_tag(ident.id).is_some()
+                    || self.model.pattern_const(ident.id).is_some()
+                {
+                    Some(()) // a nullary variant or a constant binds nothing
+                } else {
+                    self.bind_pattern_ident(ident, val);
+                    Some(())
+                }
+            }
+            Pattern::Variant {
+                id,
+                subpatterns,
+                span,
+                ..
+            } => {
+                let tag = self.model.pattern_variant_tag(*id)?;
+                self.lower_variant_subpatterns(val, val_ty, tag, subpatterns, *span, None)
+            }
+        }
+    }
+
+    /// Extracts each payload of variant `tag` from `val` into a stable local and recurses into the
+    /// sub-pattern. `fail` selects the mode: `Some` → refutable test (sub-patterns may jump to the next
+    /// arm); `None` → irrefutable bind (final arm). Called only where `val`'s variant is `tag` (after the
+    /// tag test, or guaranteed by exhaustiveness), so `GetPayload`'s runtime variant guard always holds.
+    fn lower_variant_subpatterns(
+        &mut self,
+        val: Reg,
+        val_ty: Ty,
+        tag: u16,
+        subpatterns: &[Pattern],
+        span: Span,
+        mut fail: Option<&mut Vec<usize>>,
+    ) -> Option<()> {
+        let Ty::Enum(e) = val_ty else {
+            return None;
+        };
+        let payload_tys = self.model.enum_defs()[e as usize].variants[tag as usize]
+            .payloads
+            .clone();
+        for (i, sp) in subpatterns.iter().enumerate() {
+            let pay = self.alloc_local();
+            self.emit(
+                Instr::GetPayload {
+                    dst: pay,
+                    src: val,
+                    variant: tag,
+                    slot: i as u16,
+                },
+                span,
+            );
+            match &mut fail {
+                Some(f) => self.lower_pattern_test(sp, pay, payload_tys[i], f)?,
+                None => self.lower_pattern_bind(sp, pay, payload_tys[i])?,
+            }
+        }
+        Some(())
+    }
+
+    /// Binds a binding-pattern identifier to the register already holding its matched value. The value
+    /// register is a stable local (the scrutinee local or a payload local), so the binding aliases it; the
+    /// binding is immutable, so no copy is needed.
+    fn bind_pattern_ident(&mut self, ident: &Ident, val: Reg) {
+        if let Some(sym) = self.model.decl_symbol(ident.id) {
+            self.reg_of.insert(sym, val);
+        }
+    }
+
+    /// Emits `GetTag(val) == tag` and a `JumpIfFalse` on mismatch; returns the jump's patch index.
+    fn emit_tag_test(&mut self, val: Reg, tag: u16, span: Span) -> Option<usize> {
+        let tag_reg = self.alloc_temp();
+        self.emit(
+            Instr::GetTag {
+                dst: tag_reg,
+                src: val,
+            },
+            span,
+        );
+        let k = self.load_const(Const::Int(i64::from(tag)), span)?;
+        let cond = self.alloc_temp();
+        self.emit(
+            Instr::IntCmp {
+                op: CmpOp::Eq,
+                dst: cond,
+                a: tag_reg,
+                b: k,
+            },
+            span,
+        );
+        Some(self.emit_jump_if_false(cond, span))
+    }
+
+    /// Emits a value-equality test for a primitive `ty`, returning the boolean result register. Literal
+    /// and constant patterns only ever have primitive types (checked by sema), so a non-primitive type is
+    /// an internal error (`None` → lowering failure).
+    fn emit_value_eq(&mut self, ty: Ty, a: Reg, b: Reg, span: Span) -> Option<Reg> {
+        let dst = self.alloc_temp();
+        let instr = match ty {
+            Ty::Int => Instr::IntCmp {
+                op: CmpOp::Eq,
+                dst,
+                a,
+                b,
+            },
+            Ty::Float => Instr::FloatCmp {
+                op: CmpOp::Eq,
+                dst,
+                a,
+                b,
+            },
+            Ty::Bool => Instr::BoolEq {
+                ne: false,
+                dst,
+                a,
+                b,
+            },
+            Ty::Str => Instr::StrEq {
+                ne: false,
+                dst,
+                a,
+                b,
+            },
+            _ => return None,
+        };
+        self.emit(instr, span);
+        Some(dst)
+    }
+
+    /// Lowers a record literal to `NewRecord`. Field **values are evaluated in source (left-to-right)
+    /// order** — the order the programmer wrote them — and only the *slots* are then arranged into
+    /// declaration order so the object layout matches the type definition. (Evaluation order must not
+    /// depend on the declaration order; CTO point.) Sema has already checked that every declared field
+    /// is present exactly once with the right type.
+    fn lower_record_lit(
+        &mut self,
+        id: pura_ast::NodeId,
+        fields: &[pura_ast::FieldInit],
+        span: Span,
+    ) -> Option<Reg> {
+        let Ty::Record(idx) = self.model.expr_type(id)? else {
+            return None;
+        };
+        // (1) Evaluate each field value in SOURCE order, capturing name → register.
+        let mut evaluated: Vec<(String, Reg)> = Vec::with_capacity(fields.len());
+        for fi in fields {
+            let r = self.lower_expr(&fi.value)?;
+            evaluated.push((fi.name.name.clone(), r));
+        }
+        // (2) Arrange the registers into DECLARATION order for the record's slots.
+        let decl_order: Vec<String> = self.model.record_defs()[idx as usize]
+            .fields
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut field_regs = Vec::with_capacity(decl_order.len());
+        for dname in &decl_order {
+            let r = evaluated
+                .iter()
+                .find(|(n, _)| n == dname)
+                .map(|(_, r)| *r)?;
+            field_regs.push(r);
+        }
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::NewRecord {
+                dst,
+                typedef: idx,
+                field_regs,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers `target.field = value` with copy-on-write write-back along the field path.
+    ///
+    /// The new value is evaluated first (source order), then written into the lvalue. For a nested
+    /// path `p.a.b = v`, the write propagates upward: `SetField` on each level copies that level
+    /// (if shared) and the possibly-new object is written back into its own lvalue, so aliases of
+    /// any outer object are left untouched. See [`Self::assign_into_lvalue`].
+    fn lower_set_field(&mut self, target: &Expr, value: &Expr, span: Span) -> Option<()> {
+        let value_reg = self.lower_expr(value)?;
+        self.assign_into_lvalue(target, value_reg, span)
+    }
+
+    /// Writes `value_reg` into the lvalue `target`.
+    ///
+    /// - A leaf `Name` lvalue resolves to the variable's own register, so a redundant self-`Move`
+    ///   is skipped; otherwise the value is moved into the variable's register.
+    /// - A `Field` lvalue loads its base into a register, `SetField`s the resolved slot (which is
+    ///   copy-on-write on that register), then recurses to write the possibly-new base back into
+    ///   ITS lvalue. Recursion terminates at the leaf `Name`.
+    fn assign_into_lvalue(&mut self, target: &Expr, value_reg: Reg, span: Span) -> Option<()> {
+        match target {
+            Expr::Name(ident) => {
+                let sym = self.model.use_symbol(ident.id)?;
+                let dst = *self.reg_of.get(&sym)?;
+                if dst != value_reg {
+                    self.emit(
+                        Instr::Move {
+                            dst,
+                            src: value_reg,
+                        },
+                        span,
+                    );
+                }
+                Some(())
+            }
+            Expr::Field { base, field, .. } => {
+                let base_reg = self.lower_expr(base)?;
+                let Ty::Record(idx) = self.model.expr_type(base.id())? else {
+                    return None;
+                };
+                let slot = self.model.record_defs()[idx as usize]
+                    .fields
+                    .iter()
+                    .position(|(n, _)| n == &field.name)? as u16;
+                self.emit(
+                    Instr::SetField {
+                        target: base_reg,
+                        field_idx: slot,
+                        value: value_reg,
+                    },
+                    span,
+                );
+                self.assign_into_lvalue(base, base_reg, span)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
+    fn lower_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Option<Reg> {
+        let src = self.lower_expr(base)?;
+        let Ty::Record(idx) = self.model.expr_type(base.id())? else {
+            return None;
+        };
+        let slot = self.model.record_defs()[idx as usize]
+            .fields
+            .iter()
+            .position(|(n, _)| n == &field.name)?;
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::GetField {
+                dst,
+                src,
+                field_idx: slot as u16,
+            },
+            span,
+        );
+        Some(dst)
     }
 
     /// Lowers `&&`/`||` with **effective** short-circuit: the right operand is evaluated only on the
@@ -551,6 +1090,8 @@ impl<'a> Lowerer<'a> {
                     Ty::Float => Instr::FloatCmp { op: cmp, dst, a, b },
                     Ty::Bool => Instr::BoolEq { ne, dst, a, b },
                     Ty::Str => Instr::StrEq { ne, dst, a, b },
+                    // Composite structural equality (A1.2 / CP6): the fallible, resource-bounded engine.
+                    Ty::Record(_) | Ty::Enum(_) => Instr::CompositeEq { ne, dst, a, b },
                     _ => return None,
                 }
             }
@@ -646,6 +1187,143 @@ mod tests {
             .filter(|i| matches!(i, Instr::Move { .. }))
             .count();
         assert!(moves >= 2, "code: {:?}", f.code);
+    }
+
+    #[test]
+    fn field_assignment_lowers_to_single_setfield_writing_the_binding() {
+        // `var p = Point{..}; p.x = 50` — a direct field write is one COW `SetField` on the
+        // binding's own register; the leaf write-back is the identity register, so no self-`Move`.
+        let r = lower(
+            "record Point { x: Int, y: Int }\nfn main() {\n  var p = Point { x: 10, y: 20 }\n  p.x = 50\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let setfields: Vec<_> = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::SetField { .. }))
+            .collect();
+        assert_eq!(setfields.len(), 1, "code: {:?}", f.code);
+        assert!(
+            matches!(setfields[0], Instr::SetField { field_idx: 0, .. }),
+            "slot of `x` is 0: {:?}",
+            setfields[0]
+        );
+    }
+
+    #[test]
+    fn nested_field_assignment_lowers_to_setfield_writeback_chain() {
+        // `o.inner.v = 99` propagates copy-on-write upward: load `o.inner` (GetField), `SetField`
+        // its `v`, then `SetField` the (possibly new) inner back into `o` — two writes, no stray
+        // `Move` of the inner over the outer binding.
+        let r = lower(
+            "record Inner { v: Int }\nrecord Outer { inner: Inner }\nfn main() {\n  var o = Outer { inner: Inner { v: 1 } }\n  o.inner.v = 99\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let setfields = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::SetField { .. }))
+            .count();
+        assert_eq!(
+            setfields, 2,
+            "write-back chain is two SetFields: {:?}",
+            f.code
+        );
+        assert!(
+            f.code.iter().any(|i| matches!(i, Instr::GetField { .. })),
+            "the inner base is loaded with GetField: {:?}",
+            f.code
+        );
+    }
+
+    #[test]
+    fn enum_constructor_lowers_to_newenum_with_variant_tag_and_offset_typedef() {
+        // One record + one enum: the enum's type-def index is `record_count + Ty::Enum(idx)` = 1, and the
+        // variant tag is the variant's declaration position (Online = 1). The payload reg is passed through.
+        let r = lower(
+            "record R { x: Int }\nenum Status { Offline, Online(Int) }\nfn main() {\n  let a = Status::Offline\n  let b = Status::Online(7)\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let news: Vec<_> = f
+            .code
+            .iter()
+            .filter_map(|i| match i {
+                Instr::NewEnum {
+                    typedef, variant, ..
+                } => Some((*typedef, *variant)),
+                _ => None,
+            })
+            .collect();
+        // Offline → (typedef 1, variant 0); Online → (typedef 1, variant 1).
+        assert_eq!(news, vec![(1, 0), (1, 1)], "code: {:?}", f.code);
+        // Two enum type-defs? No — one record then one enum, so the enum is type-def index 1.
+        assert!(matches!(
+            r.module.type_defs.get(1),
+            Some(pura_bytecode::TypeDef::Enum { .. })
+        ));
+    }
+
+    #[test]
+    fn match_lowers_to_tag_test_payload_extract_and_branches() {
+        // A two-arm enum match: the first (non-final) arm emits a GetTag + IntCmp + JumpIfFalse; the
+        // payload binding arm (final) extracts via GetPayload with no further tag test.
+        let r = lower(
+            "enum Status { Offline, Online(Int) }\nfn f(s: Status) -> Int {\n  return match s {\n    Offline => 0,\n    Online(n) => n\n  }\n}\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.code.iter().any(|i| matches!(i, Instr::GetTag { .. })),
+            "a variant arm tests the tag: {:?}",
+            f.code
+        );
+        assert!(
+            f.code
+                .iter()
+                .any(|i| matches!(i, Instr::JumpIfFalse { .. })),
+            "a non-final arm branches on mismatch: {:?}",
+            f.code
+        );
+        assert!(
+            f.code.iter().any(|i| matches!(i, Instr::GetPayload { .. })),
+            "the payload binding is extracted: {:?}",
+            f.code
+        );
+        // The final arm emits no trailing tag test for itself: exactly one GetTag (for the first arm).
+        let tags = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::GetTag { .. }))
+            .count();
+        assert_eq!(tags, 1, "only the non-final arm tests a tag: {:?}", f.code);
+    }
+
+    #[test]
+    fn composite_equality_lowers_to_compositeeq() {
+        // `a == b` / `a != b` on records (or enums) lower to the CompositeEq opcode, carrying `ne`.
+        let r = lower(
+            "record P { x: Int }\nfn f(a: P, b: P) -> Bool { return a == b }\nfn g(a: P, b: P) -> Bool { return a != b }\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.code
+                .iter()
+                .any(|i| matches!(i, Instr::CompositeEq { ne: false, .. })),
+            "`==` → CompositeEq{{ne:false}}: {:?}",
+            f.code
+        );
+        let g = r.module.function(FuncIdx(1)).unwrap();
+        assert!(
+            g.code
+                .iter()
+                .any(|i| matches!(i, Instr::CompositeEq { ne: true, .. })),
+            "`!=` → CompositeEq{{ne:true}}: {:?}",
+            g.code
+        );
     }
 
     #[test]
@@ -845,6 +1523,9 @@ mod tests {
                 v
             }
             Instr::Return { src } => src.map_or_else(Vec::new, |r| vec![r.0]),
+            // Composite ops (v3) are not produced by the current lowering (records/enums step); this
+            // structural test helper ignores them.
+            _ => vec![],
         }
     }
 

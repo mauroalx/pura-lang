@@ -41,6 +41,11 @@ pub struct Limits {
     pub max_call_depth: u32,
     /// Maximum number of instruction steps across the whole execution (never reset per frame).
     pub max_steps: u64,
+    /// Maximum work units one structural-equality comparison (`CompositeEq`) may spend (A1.2/CP6). Bounds
+    /// both comparison work and the equality worklist (auxiliary memory). Exceeding it is a controlled
+    /// `VmError::EqLimitExceeded` for both `==` and `!=`. Per-comparison (reset for each `CompositeEq`),
+    /// unlike `max_steps` (whole-execution).
+    pub max_eq_work: u64,
 }
 
 impl Default for Limits {
@@ -54,6 +59,9 @@ impl Default for Limits {
             max_total_registers: 1_048_576,
             max_call_depth: 1024,
             max_steps: 100_000_000,
+            // CP6 (ratified §6b): 1 << 20 work units per structural-equality comparison, mirroring
+            // `MAX_PRINT_WORK`. Bounds time and the equality worklist (aux memory ≤ ~16 MiB worst case).
+            max_eq_work: crate::value::MAX_EQ_WORK,
         }
     }
 }

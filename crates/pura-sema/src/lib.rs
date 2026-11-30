@@ -24,7 +24,8 @@
 use std::collections::HashMap;
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Program, Stmt, UnOp,
+    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, NodeId,
+    Pattern, Program, Stmt, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_span::{SourceFile, Span};
@@ -83,6 +84,28 @@ pub mod codes {
     pub const REDECLARATION: &str = "E0021";
     /// A function/const declaration collides with a reserved native-builtin name.
     pub const RESERVED_NATIVE: &str = "E0022";
+    /// TRANSITIONAL (CP1 in progress): record declarations/literals/field access are parsed but not yet
+    /// type-checked by semantic analysis. Fail-closed — such a program is rejected, never mis-compiled.
+    /// Replaced by the full record semantics (type-definition table + capability derivation) in CP1.
+    pub const RECORD_SEMA_PENDING: &str = "E0023";
+    /// A composite type (record or enum) is defined recursively, directly or indirectly through
+    /// value-typed record fields or enum variant payloads. Rejected in this batch (D-5): a finite
+    /// representation needs an indirection/memory contract (later). (Code name is historical.)
+    pub const RECURSIVE_RECORD: &str = "E0024";
+    /// A record-literal or field-access operation is not valid for the given type (unknown record type,
+    /// missing/unknown/duplicate field, wrong field count, or field access on a non-record).
+    pub const RECORD_SHAPE: &str = "E0025";
+    /// An enum constructor `Name::Variant(args)` is not valid (unknown enum type, `Name` is not an enum,
+    /// unknown variant, wrong payload arity, or a payload argument of the wrong type).
+    pub const ENUM_SHAPE: &str = "E0027";
+    /// A `match` is not exhaustive: some value of the scrutinee type is matched by no arm. Fail-closed —
+    /// add a wildcard `_` arm or cover every case (payload-aware exhaustiveness, C04).
+    pub const MATCH_NOT_EXHAUSTIVE: &str = "E0028";
+    /// The arms of a `match` expression disagree on a result type (all arm bodies must agree, R1.2-MATCH).
+    pub const MATCH_ARM_TYPE: &str = "E0029";
+    /// A `match` pattern is not valid for the scrutinee/payload type (variant pattern on a non-enum,
+    /// unknown variant, wrong payload arity, or a literal/constant pattern of a mismatched type).
+    pub const MATCH_PATTERN: &str = "E0030";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -94,6 +117,11 @@ pub enum Ty {
     Bool,
     Str,
     Unit,
+    /// A record type (A1.1), identified by its index into the analysis's record table. Nominal: two
+    /// distinct declarations are different types even if structurally identical (I2).
+    Record(u32),
+    /// An enum type (A1.2), identified by its index into the analysis's enum table. Nominal, like records.
+    Enum(u32),
     Error,
 }
 
@@ -106,6 +134,8 @@ impl Ty {
             Ty::Bool => "Bool",
             Ty::Str => "String",
             Ty::Unit => "Unit",
+            Ty::Record(_) => "record",
+            Ty::Enum(_) => "enum",
             Ty::Error => "<error>",
         }
     }
@@ -114,8 +144,103 @@ impl Ty {
         matches!(self, Ty::Int | Ty::Float)
     }
 
+    /// Printability of a **primitive** type. Record printability is derived recursively from fields by
+    /// the analyzer (it needs the record table), so a bare `Ty::Record` is not printable on its own.
     fn is_printable(self) -> bool {
         matches!(self, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)
+    }
+}
+
+/// A resolved record type definition (A1.1): the declaration name and its ordered `(field, type)`
+/// pairs. Consumed by lowering to build the bytecode type-definition section.
+#[derive(Clone, Debug)]
+pub struct RecordDef {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
+/// A resolved enum type definition (A1.2): the declaration name and its ordered variants. Consumed by
+/// lowering to build the bytecode type-definition section. Nominal identity, value semantics.
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<EnumVariantDef>,
+}
+
+/// One variant of an enum: its name and its ordered positional payload types (empty for a nullary variant).
+#[derive(Clone, Debug)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub payloads: Vec<Ty>,
+}
+
+/// A pattern normalized for exhaustiveness analysis (A1.2). Bindings and wildcards collapse to `Wild`
+/// (both match anything); enum variants keep their tag and sub-patterns; `Bool` literals are kept
+/// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
+/// `Opaque` — a specific but non-enumerable value that can never complete a type's signature (so a match
+/// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed, C04).
+#[derive(Clone, Debug)]
+enum NPat {
+    Wild,
+    Variant(u16, Vec<NPat>),
+    Bool(bool),
+    Opaque,
+}
+
+/// The default matrix (Maranget): rows whose first column is a wildcard, with that column dropped. These
+/// are the rows that still match when the first value is a constructor not otherwise listed.
+fn default_matrix(matrix: &[Vec<NPat>]) -> Vec<Vec<NPat>> {
+    matrix
+        .iter()
+        .filter(|row| matches!(row[0], NPat::Wild))
+        .map(|row| row[1..].to_vec())
+        .collect()
+}
+
+/// Specializes the matrix for the `Bool(b)` constructor: keep rows whose first column is that literal or a
+/// wildcard, dropping the (arity-0) first column.
+fn specialize_bool(matrix: &[Vec<NPat>], b: bool) -> Vec<Vec<NPat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        match &row[0] {
+            NPat::Wild => out.push(row[1..].to_vec()),
+            NPat::Bool(bb) if *bb == b => out.push(row[1..].to_vec()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Specializes the matrix for an enum variant constructor `tag` of the given payload `arity`: a matching
+/// variant row contributes its sub-patterns; a wildcard row contributes `arity` wildcards; both prepend to
+/// the remaining columns. Rows headed by a different constructor are dropped.
+fn specialize_variant(matrix: &[Vec<NPat>], tag: u16, arity: usize) -> Vec<Vec<NPat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        match &row[0] {
+            NPat::Wild => {
+                let mut r = vec![NPat::Wild; arity];
+                r.extend_from_slice(&row[1..]);
+                out.push(r);
+            }
+            NPat::Variant(t, subs) if *t == tag => {
+                let mut r = subs.clone();
+                r.extend_from_slice(&row[1..]);
+                out.push(r);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The root binding of an lvalue expression (`x` in `x`, `x.a`, `x.a.b`, …), or `None` if the lvalue is
+/// not rooted in a name (not a valid assignment target).
+fn lvalue_root(e: &Expr) -> Option<&Ident> {
+    match e {
+        Expr::Name(id) => Some(id),
+        Expr::Field { base, .. } => lvalue_root(base),
+        _ => None,
     }
 }
 
@@ -263,9 +388,30 @@ pub struct SemanticModel {
     functions: Vec<FuncInfo>,
     natives: Vec<NativeInfo>,
     scopes: Vec<ScopeInfo>,
+    /// Record type definitions, in declaration order (index = `Ty::Record(index)`). Lowering turns
+    /// these into the bytecode type-definition section (A1.1).
+    record_defs: Vec<RecordDef>,
+    /// Enum type definitions, in declaration order (index = `Ty::Enum(index)`). Lowering appends these
+    /// to the bytecode type-definition section after the records (A1.2).
+    enum_defs: Vec<EnumDef>,
+    /// Match-pattern node id → resolved enum variant tag (A1.2). Keyed by a `Variant`-form pattern's id,
+    /// or by a bare identifier's id when it resolved as a nullary variant.
+    pattern_variants: HashMap<NodeId, u16>,
+    /// Bare-identifier pattern node id → the constant symbol it matches by value (A1.2).
+    pattern_consts: HashMap<NodeId, SymbolId>,
 }
 
 impl SemanticModel {
+    /// The record type definitions, in declaration order; `Ty::Record(i)` refers to `record_defs()[i]`.
+    #[must_use]
+    pub fn record_defs(&self) -> &[RecordDef] {
+        &self.record_defs
+    }
+    /// The enum type definitions, in declaration order; `Ty::Enum(i)` refers to `enum_defs()[i]`.
+    #[must_use]
+    pub fn enum_defs(&self) -> &[EnumDef] {
+        &self.enum_defs
+    }
     /// Type of the expression node `id`, if recorded.
     #[must_use]
     pub fn expr_type(&self, id: NodeId) -> Option<Ty> {
@@ -290,6 +436,18 @@ impl SemanticModel {
     #[must_use]
     pub fn func_decl(&self, id: NodeId) -> Option<FuncId> {
         self.func_decls.get(&id).copied()
+    }
+    /// For a match pattern node `id` resolved to an enum variant (a `Variant`-form pattern, by its id, or
+    /// a bare identifier resolved as a nullary variant, by the identifier's id), its variant tag.
+    #[must_use]
+    pub fn pattern_variant_tag(&self, id: NodeId) -> Option<u16> {
+        self.pattern_variants.get(&id).copied()
+    }
+    /// For a bare-identifier pattern node `id` resolved to a constant (matched by value), the constant's
+    /// symbol.
+    #[must_use]
+    pub fn pattern_const(&self, id: NodeId) -> Option<SymbolId> {
+        self.pattern_consts.get(&id).copied()
     }
     #[must_use]
     pub fn symbol(&self, id: SymbolId) -> &SymbolInfo {
@@ -369,6 +527,18 @@ struct Analyzer {
     model: SemanticModel,
     /// Monotonic `SymbolId` counter.
     next_symbol: u32,
+    /// Record definitions in declaration order; `records[i]` ↔ `Ty::Record(i)`.
+    records: Vec<RecordDef>,
+    /// Record name → index into `records` (for name resolution).
+    record_index: HashMap<String, u32>,
+    /// Declaration span of each record (parallel to `records`), for diagnostics.
+    record_spans: Vec<Span>,
+    /// Enum definitions in declaration order; `enums[i]` ↔ `Ty::Enum(i)`.
+    enums: Vec<EnumDef>,
+    /// Enum name → index into `enums` (for name resolution).
+    enum_index: HashMap<String, u32>,
+    /// Declaration span of each enum (parallel to `enums`), for diagnostics.
+    enum_spans: Vec<Span>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -397,6 +567,12 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         const_depth: 0,
         model: SemanticModel::default(),
         next_symbol: 0,
+        records: Vec::new(),
+        record_index: HashMap::new(),
+        record_spans: Vec::new(),
+        enums: Vec::new(),
+        enum_index: HashMap::new(),
+        enum_spans: Vec::new(),
     };
     // Global scope (ScopeId 0) and native-builtin identities.
     a.model.scopes.push(ScopeInfo {
@@ -485,10 +661,213 @@ impl Analyzer {
     }
 
     fn run(&mut self, program: &Program) {
+        // Composite types first: their names must be known to resolve signatures and each other's members.
+        self.collect_composite_names(program); // (1) register all record + enum names
+        self.resolve_composite_members(program); // (2) resolve record fields and enum payloads
+        self.reject_recursive_composites(); // (3) reject cyclic composite graphs (D-5)
         self.collect_functions(program);
         self.collect_consts(program);
         self.check_bodies(program);
         self.check_main(program);
+        // Publish the composite tables to the model for lowering.
+        self.model.record_defs = self.records.clone();
+        self.model.enum_defs = self.enums.clone();
+    }
+
+    /// Registers every record and enum declaration with a nominal index. A name may be declared only
+    /// once across records and enums (I2 nominal identity). Members are resolved in a second pass
+    /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically — D-5,
+    /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar (D-1).
+    fn collect_composite_names(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Record(r) => {
+                    if self.is_composite_name(&r.name.name) {
+                        self.error(
+                            codes::REDECLARATION,
+                            format!("`{}` is already declared", r.name.name),
+                            r.name.span,
+                        );
+                        continue;
+                    }
+                    let idx = self.records.len() as u32;
+                    self.record_index.insert(r.name.name.clone(), idx);
+                    self.records.push(RecordDef {
+                        name: r.name.name.clone(),
+                        fields: Vec::new(), // filled by resolve_composite_members
+                    });
+                    self.record_spans.push(r.name.span);
+                }
+                Item::Enum(e) => {
+                    if self.is_composite_name(&e.name.name) {
+                        self.error(
+                            codes::REDECLARATION,
+                            format!("`{}` is already declared", e.name.name),
+                            e.name.span,
+                        );
+                        continue;
+                    }
+                    let idx = self.enums.len() as u32;
+                    self.enum_index.insert(e.name.name.clone(), idx);
+                    self.enums.push(EnumDef {
+                        name: e.name.name.clone(),
+                        variants: Vec::new(), // filled by resolve_composite_members
+                    });
+                    self.enum_spans.push(e.name.span);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_composite_name(&self, name: &str) -> bool {
+        self.record_index.contains_key(name) || self.enum_index.contains_key(name)
+    }
+
+    /// Resolves record field types and enum variant payload types now that every composite name is known,
+    /// rejecting duplicate field names and duplicate variant names. Unknown member types are diagnosed by
+    /// [`Self::resolve_type`].
+    fn resolve_composite_members(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Record(r) => {
+                    let Some(&idx) = self.record_index.get(&r.name.name) else {
+                        continue; // a duplicate-name record was skipped above
+                    };
+                    let mut fields: Vec<(String, Ty)> = Vec::new();
+                    for fd in &r.fields {
+                        if fields.iter().any(|(n, _)| n == &fd.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate field `{}` in record `{}`",
+                                    fd.name.name, r.name.name
+                                ),
+                                fd.name.span,
+                            );
+                            continue;
+                        }
+                        let fty = self.resolve_type(&fd.ty);
+                        fields.push((fd.name.name.clone(), fty));
+                    }
+                    self.records[idx as usize].fields = fields;
+                }
+                Item::Enum(e) => {
+                    let Some(&idx) = self.enum_index.get(&e.name.name) else {
+                        continue; // a duplicate-name enum was skipped above
+                    };
+                    let mut variants: Vec<EnumVariantDef> = Vec::new();
+                    for v in &e.variants {
+                        if variants.iter().any(|vd| vd.name == v.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate variant `{}` in enum `{}`",
+                                    v.name.name, e.name.name
+                                ),
+                                v.name.span,
+                            );
+                            continue;
+                        }
+                        let payloads: Vec<Ty> =
+                            v.payloads.iter().map(|p| self.resolve_type(p)).collect();
+                        variants.push(EnumVariantDef {
+                            name: v.name.name.clone(),
+                            payloads,
+                        });
+                    }
+                    self.enums[idx as usize].variants = variants;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rejects any cycle in the composite type graph — a record or enum reaching itself through
+    /// value-typed record fields or enum variant payloads, directly or indirectly. Recursive composites
+    /// are rejected in this batch (D-5): a finite representation would need an indirection/memory contract
+    /// introduced later. The graph spans both kinds, so a `record → enum → record` cycle is detected too.
+    fn reject_recursive_composites(&mut self) {
+        let n_r = self.records.len();
+        let n_e = self.enums.len();
+        let n = n_r + n_e;
+        // Unified node space: `0..n_r` are records, `n_r..n_r+n_e` are enums. Build adjacency once (the
+        // immutable borrow of the composite tables ends before the mutable `self.error` call below).
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut out = Vec::new();
+            let mut push_edge = |ty: &Ty| match ty {
+                Ty::Record(j) => out.push(*j as usize),
+                Ty::Enum(j) => out.push(n_r + *j as usize),
+                _ => {}
+            };
+            if k < n_r {
+                for (_, fty) in &self.records[k].fields {
+                    push_edge(fty);
+                }
+            } else {
+                for v in &self.enums[k - n_r].variants {
+                    for pty in &v.payloads {
+                        push_edge(pty);
+                    }
+                }
+            }
+            adj.push(out);
+        }
+        // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS.
+        let mut color = vec![0u8; n];
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            let mut stack = vec![(start, 0usize)];
+            color[start] = 1;
+            while let Some(&(node, ei)) = stack.last() {
+                if ei < adj[node].len() {
+                    stack.last_mut().unwrap().1 += 1;
+                    let j = adj[node][ei];
+                    match color[j] {
+                        0 => {
+                            color[j] = 1;
+                            stack.push((j, 0));
+                        }
+                        1 => {
+                            self.report_recursive_composite(j, n_r);
+                            return;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color[node] = 2;
+                    stack.pop();
+                }
+            }
+        }
+    }
+
+    /// Reports a recursive-composite diagnostic (E0024) for a unified-graph node, naming the record or
+    /// enum it is, at its declaration span.
+    fn report_recursive_composite(&mut self, node: usize, n_r: usize) {
+        if node < n_r {
+            self.error(
+                codes::RECURSIVE_RECORD,
+                format!(
+                    "recursive record definition involving `{}` is not supported",
+                    self.records[node].name
+                ),
+                self.record_spans[node],
+            );
+        } else {
+            let j = node - n_r;
+            self.error(
+                codes::RECURSIVE_RECORD,
+                format!(
+                    "recursive enum definition involving `{}` is not supported",
+                    self.enums[j].name
+                ),
+                self.enum_spans[j],
+            );
+        }
     }
 
     // ---- pass 1: function signatures (forward references) ------------------------------
@@ -709,13 +1088,57 @@ impl Analyzer {
             "String" => Ty::Str,
             "Unit" => Ty::Unit,
             other => {
-                self.error(
-                    codes::UNKNOWN_TYPE,
-                    format!("unknown type `{other}`"),
-                    t.span,
-                );
-                Ty::Error
+                if let Some(&idx) = self.record_index.get(other) {
+                    Ty::Record(idx)
+                } else if let Some(&idx) = self.enum_index.get(other) {
+                    Ty::Enum(idx)
+                } else {
+                    self.error(
+                        codes::UNKNOWN_TYPE,
+                        format!("unknown type `{other}`"),
+                        t.span,
+                    );
+                    Ty::Error
+                }
             }
+        }
+    }
+
+    /// A type is printable if it is a printable primitive, or a record all of whose fields are printable
+    /// (recursive; the record graph is acyclic, so this terminates). `Error` is printable (poison).
+    fn ty_is_printable(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Record(idx) => self.records[idx as usize]
+                .fields
+                .iter()
+                .all(|(_, fty)| self.ty_is_printable(*fty)),
+            // An enum is printable iff every payload of every variant is printable (recursive; the
+            // composite graph is acyclic, so this terminates). A nullary variant imposes no constraint.
+            Ty::Enum(idx) => self.enums[idx as usize]
+                .variants
+                .iter()
+                .all(|v| v.payloads.iter().all(|pty| self.ty_is_printable(*pty))),
+            Ty::Error => true,
+            other => other.is_printable(),
+        }
+    }
+
+    /// Whether `ty` is `Equatable` (A1.2 / CP6): every primitive is Equatable (Int/Bool/Str/Unit, and
+    /// Float via IEEE); a composite is Equatable iff **all** its field / variant-payload component types are
+    /// Equatable (recursive; the composite graph is acyclic so this terminates). `Error` is Equatable
+    /// (poison). This is the **same rule** the bytecode verifier derives over the type-def section (CP6/R3),
+    /// keeping semantic analysis and verification consistent.
+    fn ty_is_equatable(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Record(idx) => self.records[idx as usize]
+                .fields
+                .iter()
+                .all(|(_, fty)| self.ty_is_equatable(*fty)),
+            Ty::Enum(idx) => self.enums[idx as usize]
+                .variants
+                .iter()
+                .all(|v| v.payloads.iter().all(|pty| self.ty_is_equatable(*pty))),
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => true,
         }
     }
 
@@ -799,6 +1222,10 @@ impl Analyzer {
                 self.check_assign(target, value);
                 false
             }
+            Stmt::SetField { target, value, .. } => {
+                self.check_set_field(target, value);
+                false
+            }
             Stmt::If {
                 cond,
                 then_block,
@@ -841,6 +1268,42 @@ impl Analyzer {
                 codes::COND_NOT_BOOL,
                 format!("condition must be `Bool`, found `{}`", ty.name()),
                 cond.span(),
+            );
+        }
+    }
+
+    /// Checks a field assignment `lvalue.field = value` (A1.1): the lvalue must be a field access whose
+    /// field type accepts the value, and the **root binding must be mutable (`var`)** — field mutation is
+    /// a mutation of the binding (RFC-0003 C-ALPHA-TYPE-1; mutability is binding-level, enforced here in
+    /// semantic analysis, not in the bytecode verifier).
+    fn check_set_field(&mut self, target: &Expr, value: &Expr) {
+        let value_ty = self.infer_expr(value);
+        // Infer (and type-check) the lvalue — reports non-record base / unknown field.
+        let target_ty = self.infer_expr(target);
+        // The root of the lvalue must be a mutable binding.
+        if let Some(root) = lvalue_root(target) {
+            if let Some(res) = self.resolve(&root.name) {
+                if !res.mutable {
+                    self.error(
+                        codes::ASSIGN_IMMUTABLE,
+                        format!(
+                            "cannot assign to a field of immutable `{}` (use `var`)",
+                            root.name
+                        ),
+                        root.span,
+                    );
+                }
+            }
+        }
+        if target_ty != Ty::Error && value_ty != Ty::Error && target_ty != value_ty {
+            self.error(
+                codes::ASSIGN_TYPE,
+                format!(
+                    "cannot assign `{}` to a field of type `{}`",
+                    value_ty.name(),
+                    target_ty.name()
+                ),
+                target.span(),
             );
         }
     }
@@ -919,6 +1382,206 @@ impl Analyzer {
             Expr::Call {
                 id, callee, args, ..
             } => self.infer_call(*id, callee, args),
+            Expr::RecordLit {
+                type_name,
+                fields,
+                span,
+                ..
+            } => self.infer_record_lit(type_name, fields, *span),
+            Expr::Field {
+                base, field, span, ..
+            } => self.infer_field(base, field, *span),
+            Expr::EnumCtor {
+                enum_name,
+                variant,
+                args,
+                ..
+            } => self.infer_enum_ctor(enum_name, variant, args),
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+                ..
+            } => self.infer_match(scrutinee, arms, *span),
+        }
+    }
+
+    /// Type-checks an enum constructor `EnumName::Variant(args)` (A1.2): `EnumName` must be a known enum,
+    /// `Variant` one of its variants, and the arguments must match the variant's positional payload arity
+    /// and types (checked at sema, R1.2-CONSTR). Result type is the enum type. Argument expressions are
+    /// always inferred first so their node types are recorded even when the constructor is ill-formed.
+    fn infer_enum_ctor(&mut self, enum_name: &Ident, variant: &Ident, args: &[Expr]) -> Ty {
+        let arg_tys: Vec<(Ty, Span)> = args
+            .iter()
+            .map(|a| (self.infer_expr(a), a.span()))
+            .collect();
+        let Some(&idx) = self.enum_index.get(&enum_name.name) else {
+            // Distinguish "not an enum at all" from "exists but is a record" for a clearer message.
+            let msg = if self.record_index.contains_key(&enum_name.name) {
+                format!("`{}` is a record, not an enum", enum_name.name)
+            } else {
+                format!("`{}` is not an enum type", enum_name.name)
+            };
+            self.error(codes::ENUM_SHAPE, msg, enum_name.span);
+            return Ty::Error;
+        };
+        // Clone the variant's payload types to avoid borrowing `self` across the diagnostic calls below.
+        let Some(payloads) = self.enums[idx as usize]
+            .variants
+            .iter()
+            .find(|v| v.name == variant.name)
+            .map(|v| v.payloads.clone())
+        else {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    enum_name.name, variant.name
+                ),
+                variant.span,
+            );
+            return Ty::Error;
+        };
+        if arg_tys.len() != payloads.len() {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "variant `{}::{}` takes {} payload argument(s), found {}",
+                    enum_name.name,
+                    variant.name,
+                    payloads.len(),
+                    arg_tys.len()
+                ),
+                variant.span,
+            );
+            // Still yield the enum type: arity is wrong but the intended type is known (reduces cascades).
+            return Ty::Enum(idx);
+        }
+        for (i, (aty, aspan)) in arg_tys.iter().enumerate() {
+            let pty = payloads[i];
+            if *aty != Ty::Error && pty != Ty::Error && *aty != pty {
+                self.error(
+                    codes::ENUM_SHAPE,
+                    format!(
+                        "payload {} of `{}::{}` expects `{}`, found `{}`",
+                        i,
+                        enum_name.name,
+                        variant.name,
+                        pty.name(),
+                        aty.name()
+                    ),
+                    *aspan,
+                );
+            }
+        }
+        Ty::Enum(idx)
+    }
+
+    /// Type-checks a record literal `TypeName { f: expr, … }`: the type must be a known record, every
+    /// declared field must be initialized exactly once with a value of the field's type, and no unknown
+    /// field may appear (named construction only, D-6). Result type is the record type.
+    fn infer_record_lit(
+        &mut self,
+        type_name: &Ident,
+        fields: &[pura_ast::FieldInit],
+        span: Span,
+    ) -> Ty {
+        // Infer every field value first (records the value types regardless of the type being valid).
+        let value_tys: Vec<(String, Ty, Span)> = fields
+            .iter()
+            .map(|fi| (fi.name.name.clone(), self.infer_expr(&fi.value), fi.span))
+            .collect();
+        let Some(&idx) = self.record_index.get(&type_name.name) else {
+            self.error(
+                codes::RECORD_SHAPE,
+                format!("`{}` is not a record type", type_name.name),
+                type_name.span,
+            );
+            return Ty::Error;
+        };
+        // Clone the declared fields to avoid borrowing `self` across the diagnostic calls below.
+        let declared: Vec<(String, Ty)> = self.records[idx as usize].fields.clone();
+        // Duplicate initializers.
+        for i in 0..value_tys.len() {
+            for j in (i + 1)..value_tys.len() {
+                if value_tys[i].0 == value_tys[j].0 {
+                    self.error(
+                        codes::RECORD_SHAPE,
+                        format!("duplicate field `{}` in record literal", value_tys[j].0),
+                        value_tys[j].2,
+                    );
+                }
+            }
+        }
+        // Unknown fields.
+        for (fname, _, fspan) in &value_tys {
+            if !declared.iter().any(|(n, _)| n == fname) {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("record `{}` has no field `{}`", type_name.name, fname),
+                    *fspan,
+                );
+            }
+        }
+        // Missing fields + type mismatches (each declared field must appear exactly once, right type).
+        for (dname, dty) in &declared {
+            match value_tys.iter().find(|(n, _, _)| n == dname) {
+                None => self.error(
+                    codes::RECORD_SHAPE,
+                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    span,
+                ),
+                Some((_, vty, vspan)) => {
+                    if *vty != Ty::Error && *dty != Ty::Error && vty != dty {
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!(
+                                "field `{}` expects `{}`, found `{}`",
+                                dname,
+                                dty.name(),
+                                vty.name()
+                            ),
+                            *vspan,
+                        );
+                    }
+                }
+            }
+        }
+        Ty::Record(idx)
+    }
+
+    /// Type-checks field access `base.field`: `base` must be a record that declares `field`; the result
+    /// is the field's type.
+    fn infer_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Ty {
+        let base_ty = self.infer_expr(base);
+        match base_ty {
+            Ty::Record(idx) => {
+                match self.records[idx as usize]
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == &field.name)
+                {
+                    Some((_, fty)) => *fty,
+                    None => {
+                        let rname = self.records[idx as usize].name.clone();
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!("record `{rname}` has no field `{}`", field.name),
+                            field.span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            Ty::Error => Ty::Error,
+            other => {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("field access requires a record, found `{}`", other.name()),
+                    span,
+                );
+                Ty::Error
+            }
         }
     }
 
@@ -997,7 +1660,23 @@ impl Analyzer {
                 }
             }
             BinOp::Eq | BinOp::Ne => {
-                if lt == rt && lt != Ty::Unit {
+                if matches!(lt, Ty::Record(_) | Ty::Enum(_)) && lt == rt {
+                    // Structural equality for records/enums (A1.2 / CP6, ratified). Requires the type to be
+                    // Equatable (all component types Equatable) — always true in A1, enforced for the future.
+                    if self.ty_is_equatable(lt) {
+                        Ty::Bool
+                    } else {
+                        self.error(
+                            codes::OPERAND_TYPE,
+                            format!(
+                                "`{}` is not Equatable (a field/payload component type is not Equatable)",
+                                lt.name()
+                            ),
+                            span,
+                        );
+                        Ty::Bool
+                    }
+                } else if lt == rt && lt != Ty::Unit {
                     Ty::Bool
                 } else {
                     self.binop_error(op, lt, rt, span);
@@ -1012,6 +1691,300 @@ impl Analyzer {
                     Ty::Bool
                 }
             }
+        }
+    }
+
+    /// Type-checks a `match` expression (A1.2): the scrutinee is evaluated once; each arm's pattern is
+    /// resolved against the scrutinee type in its own scope (introducing any binding patterns), and every
+    /// arm body is checked in that scope. All (non-`Error`) arm bodies must agree on one result type
+    /// (block bodies have type `Unit`, R1.2-MATCH). The match must be exhaustive (payload-aware,
+    /// fail-closed, C04); otherwise `E0028` is reported.
+    fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Ty {
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a `match` is not a constant expression",
+                span,
+            );
+        }
+        let sty = self.infer_expr(scrutinee);
+        let mut result: Option<Ty> = None;
+        let mut npats: Vec<NPat> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.push_scope();
+            let np = self.resolve_pattern(&arm.pattern, sty);
+            let bty = self.infer_match_body(&arm.body);
+            self.pop_scope();
+            npats.push(np);
+            if bty != Ty::Error {
+                match result {
+                    None => result = Some(bty),
+                    Some(prev) if prev != Ty::Error && prev != bty => {
+                        self.error(
+                            codes::MATCH_ARM_TYPE,
+                            format!(
+                                "match arms have incompatible result types: `{}` and `{}`",
+                                prev.name(),
+                                bty.name()
+                            ),
+                            arm.span,
+                        );
+                        // Poison the result so later mismatches do not re-report against `prev`.
+                        result = Some(Ty::Error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Exhaustiveness is only meaningful once the scrutinee type is known.
+        if sty != Ty::Error && !self.match_is_exhaustive(&npats, sty) {
+            self.error(
+                codes::MATCH_NOT_EXHAUSTIVE,
+                "non-exhaustive match: some value of the scrutinee type is not covered; \
+                 add a `_` arm or cover every case",
+                span,
+            );
+        }
+        result.unwrap_or(Ty::Unit)
+    }
+
+    fn infer_match_body(&mut self, body: &MatchBody) -> Ty {
+        match body {
+            MatchBody::Expr(e) => self.infer_expr(e),
+            MatchBody::Block(b) => {
+                self.check_block(b);
+                Ty::Unit
+            }
+        }
+    }
+
+    /// Resolves and type-checks a pattern against the expected (scrutinee / payload) type `ety`, declaring
+    /// any binding patterns in the current scope and recording variant/constant resolutions in the model.
+    /// Returns the pattern normalized for exhaustiveness analysis.
+    fn resolve_pattern(&mut self, pat: &Pattern, ety: Ty) -> NPat {
+        match pat {
+            Pattern::Wildcard { .. } => NPat::Wild,
+            Pattern::Ident(ident) => self.resolve_ident_pattern(ident, ety),
+            Pattern::Variant {
+                id,
+                name,
+                subpatterns,
+                span,
+            } => self.resolve_variant_pattern(*id, name, subpatterns, *span, ety),
+            Pattern::Int { span, .. } => {
+                self.expect_pat_type(ety, Ty::Int, "integer", *span);
+                NPat::Opaque
+            }
+            Pattern::Bool { value, span } => {
+                self.expect_pat_type(ety, Ty::Bool, "boolean", *span);
+                NPat::Bool(*value)
+            }
+            Pattern::Str { span, .. } => {
+                self.expect_pat_type(ety, Ty::Str, "string", *span);
+                NPat::Opaque
+            }
+            Pattern::Float { span, .. } => {
+                self.expect_pat_type(ety, Ty::Float, "float", *span);
+                NPat::Opaque
+            }
+        }
+    }
+
+    fn expect_pat_type(&mut self, ety: Ty, lit: Ty, litname: &str, span: Span) {
+        if ety != Ty::Error && ety != lit {
+            self.error(
+                codes::MATCH_PATTERN,
+                format!(
+                    "{litname} literal pattern does not match scrutinee type `{}`",
+                    ety.name()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Resolves a bare identifier pattern by the precedence **variant → constant → binding** (C04).
+    fn resolve_ident_pattern(&mut self, ident: &Ident, ety: Ty) -> NPat {
+        // (1) An enum variant of the scrutinee's enum type.
+        if let Ty::Enum(e) = ety {
+            let e = e as usize;
+            if let Some(tag) = self.enums[e]
+                .variants
+                .iter()
+                .position(|v| v.name == ident.name)
+            {
+                let arity = self.enums[e].variants[tag].payloads.len();
+                if arity != 0 {
+                    let ename = self.enums[e].name.clone();
+                    self.error(
+                        codes::MATCH_PATTERN,
+                        format!(
+                            "variant `{}::{}` has {arity} payload(s); write `{}(...)`",
+                            ename, ident.name, ident.name
+                        ),
+                        ident.span,
+                    );
+                    return NPat::Wild;
+                }
+                self.model.pattern_variants.insert(ident.id, tag as u16);
+                return NPat::Variant(tag as u16, Vec::new());
+            }
+        }
+        // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param.
+        if let Some(res) = self.resolve(&ident.name) {
+            if self.model.symbol(res.symbol).kind == SymbolKind::Const {
+                if ety != Ty::Error && res.ty != Ty::Error && res.ty != ety {
+                    self.error(
+                        codes::MATCH_PATTERN,
+                        format!(
+                            "constant `{}` of type `{}` does not match scrutinee type `{}`",
+                            ident.name,
+                            res.ty.name(),
+                            ety.name()
+                        ),
+                        ident.span,
+                    );
+                }
+                self.model.pattern_consts.insert(ident.id, res.symbol);
+                self.model.uses.insert(ident.id, res.symbol);
+                return NPat::Opaque;
+            }
+        }
+        // (3) A new immutable binding of the expected type.
+        self.declare(ident, ety, BindKind::Let);
+        NPat::Wild
+    }
+
+    fn resolve_variant_pattern(
+        &mut self,
+        id: NodeId,
+        name: &Ident,
+        subpatterns: &[Pattern],
+        span: Span,
+        ety: Ty,
+    ) -> NPat {
+        let Ty::Enum(e) = ety else {
+            if ety != Ty::Error {
+                self.error(
+                    codes::MATCH_PATTERN,
+                    format!(
+                        "variant pattern requires an enum scrutinee, found `{}`",
+                        ety.name()
+                    ),
+                    span,
+                );
+            }
+            for sp in subpatterns {
+                self.resolve_pattern(sp, Ty::Error);
+            }
+            return NPat::Wild;
+        };
+        let e = e as usize;
+        let Some(tag) = self.enums[e]
+            .variants
+            .iter()
+            .position(|v| v.name == name.name)
+        else {
+            let ename = self.enums[e].name.clone();
+            self.error(
+                codes::MATCH_PATTERN,
+                format!("enum `{}` has no variant `{}`", ename, name.name),
+                name.span,
+            );
+            for sp in subpatterns {
+                self.resolve_pattern(sp, Ty::Error);
+            }
+            return NPat::Wild;
+        };
+        let payloads = self.enums[e].variants[tag].payloads.clone();
+        if subpatterns.len() != payloads.len() {
+            let ename = self.enums[e].name.clone();
+            self.error(
+                codes::MATCH_PATTERN,
+                format!(
+                    "variant `{}::{}` takes {} payload pattern(s), found {}",
+                    ename,
+                    name.name,
+                    payloads.len(),
+                    subpatterns.len()
+                ),
+                span,
+            );
+            for sp in subpatterns {
+                self.resolve_pattern(sp, Ty::Error);
+            }
+            return NPat::Wild;
+        }
+        let mut subs = Vec::with_capacity(subpatterns.len());
+        for (sp, pty) in subpatterns.iter().zip(payloads.iter()) {
+            subs.push(self.resolve_pattern(sp, *pty));
+        }
+        self.model.pattern_variants.insert(id, tag as u16);
+        NPat::Variant(tag as u16, subs)
+    }
+
+    /// Whether the arms (as normalized patterns over the scrutinee type) cover every possible value. Uses
+    /// the standard usefulness/exhaustiveness matrix algorithm, specialized to this batch's pattern kinds.
+    fn match_is_exhaustive(&self, arms: &[NPat], sty: Ty) -> bool {
+        let matrix: Vec<Vec<NPat>> = arms.iter().map(|p| vec![p.clone()]).collect();
+        !self.matrix_non_exhaustive(&matrix, &[sty])
+    }
+
+    /// Returns `true` if the pattern `matrix` (rows = arms, columns = a value tuple of types `tys`) leaves
+    /// some value uncovered. A finite type's signature (`Bool` = {true,false}; an enum = its variants) is
+    /// checked constructor-by-constructor via specialization; any other type (infinite literals, records,
+    /// `Unit`) can only be covered by a wildcard, so it reduces to the default matrix (fail-closed).
+    fn matrix_non_exhaustive(&self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
+        let Some((&ty0, rest)) = tys.split_first() else {
+            // No columns left: a value is uncovered iff no row remains to match it.
+            return matrix.is_empty();
+        };
+        match ty0 {
+            Ty::Bool => {
+                let mut has_t = false;
+                let mut has_f = false;
+                for row in matrix {
+                    if let NPat::Bool(b) = row[0] {
+                        if b {
+                            has_t = true;
+                        } else {
+                            has_f = true;
+                        }
+                    }
+                }
+                if has_t && has_f {
+                    [true, false]
+                        .into_iter()
+                        .any(|b| self.matrix_non_exhaustive(&specialize_bool(matrix, b), rest))
+                } else {
+                    self.matrix_non_exhaustive(&default_matrix(matrix), rest)
+                }
+            }
+            Ty::Enum(e) => {
+                let variants = &self.enums[e as usize].variants;
+                let nv = variants.len();
+                let mut present = vec![false; nv];
+                for row in matrix {
+                    if let NPat::Variant(tag, _) = &row[0] {
+                        present[*tag as usize] = true;
+                    }
+                }
+                if nv > 0 && present.iter().all(|&p| p) {
+                    (0..nv).any(|tag| {
+                        let payloads = variants[tag].payloads.clone();
+                        let arity = payloads.len();
+                        let mut sub_tys = payloads;
+                        sub_tys.extend_from_slice(rest);
+                        self.matrix_non_exhaustive(
+                            &specialize_variant(matrix, tag as u16, arity),
+                            &sub_tys,
+                        )
+                    })
+                } else {
+                    self.matrix_non_exhaustive(&default_matrix(matrix), rest)
+                }
+            }
+            _ => self.matrix_non_exhaustive(&default_matrix(matrix), rest),
         }
     }
 
@@ -1129,7 +2102,7 @@ impl Analyzer {
         }
         if sig.variadic_printable {
             for (i, got) in arg_tys.iter().enumerate().skip(fixed) {
-                if *got != Ty::Error && !got.is_printable() {
+                if *got != Ty::Error && !self.ty_is_printable(*got) {
                     self.error(
                         codes::ARG_TYPE,
                         format!(
@@ -1178,6 +2151,7 @@ fn stmt_span(st: &Stmt) -> Span {
     match st {
         Stmt::Binding { span, .. }
         | Stmt::Assign { span, .. }
+        | Stmt::SetField { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Return { span, .. } => *span,
@@ -1206,6 +2180,310 @@ mod tests {
         let got = ids(src);
         let want = format!("semantic:{code}");
         assert!(got.iter().any(|g| g == &want), "want {want}; got {got:?}");
+    }
+
+    // ---- A1.1 records: semantic checks (positive + negative) ----
+
+    #[test]
+    fn record_program_analyzes_cleanly() {
+        ok("record Router { hostname: String, asn: Int }\nfn main() { let r = Router { hostname: \"x\", asn: 1 }\n print(r) }");
+        // Field access typed correctly (p.x is Int, usable in arithmetic).
+        ok("record P { x: Int }\nfn f(p: P) -> Int { return p.x + 1 }\nfn main() {}");
+        // Out-of-source-order field initializers are fine.
+        ok("record P { x: Int, y: Int }\nfn main() { let p = P { y: 2, x: 1 } }");
+    }
+
+    #[test]
+    fn record_unknown_type_is_rejected() {
+        err_has("fn main() { let p = Nope { x: 1 } }", codes::RECORD_SHAPE);
+    }
+
+    #[test]
+    fn record_missing_field_is_rejected() {
+        err_has(
+            "record P { x: Int, y: Int }\nfn main() { let p = P { x: 1 } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn record_unknown_field_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let p = P { x: 1, z: 2 } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn record_field_type_mismatch_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let p = P { x: true } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn record_field_access_on_non_record_is_rejected() {
+        err_has("fn main() { let n = 1\n let a = n.x }", codes::RECORD_SHAPE);
+    }
+
+    #[test]
+    fn record_unknown_field_access_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let p = P { x: 1 }\n let a = p.y }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn recursive_record_is_rejected() {
+        // Direct self-reference by value has no finite representation (D-5).
+        err_has(
+            "record Node { next: Node }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+        // Indirect A -> B -> A.
+        err_has(
+            "record A { b: B }\nrecord B { a: A }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    #[test]
+    fn duplicate_record_name_is_rejected() {
+        err_has(
+            "record P { x: Int }\nrecord P { y: Int }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+    }
+
+    #[test]
+    fn record_with_unknown_field_type_is_rejected() {
+        err_has("record P { x: Nope }\nfn main() {}", codes::UNKNOWN_TYPE);
+    }
+
+    #[test]
+    fn nested_records_analyze_and_print_is_allowed() {
+        // A record field of another record type; the whole thing is Printable (all components printable).
+        ok("record Inner { v: Int }\nrecord Outer { inner: Inner }\nfn main() { let o = Outer { inner: Inner { v: 1 } }\n print(o) }");
+    }
+
+    // ---- A1.2 enums: semantic checks (positive + negative) ----
+
+    #[test]
+    fn enum_program_analyzes_cleanly() {
+        // Nullary and payload variants; constructors with and without arguments; print derivation.
+        ok("enum Status { Offline, Online(Int) }\nfn main() {\n  let a = Status::Offline\n  let b = Status::Online(1)\n  print(a)\n  print(b)\n}");
+        // Multi-payload variant; enum as function parameter and return type.
+        ok("enum Shape { Dot, Rect(Int, Int) }\nfn area(s: Shape) -> Shape { return s }\nfn main() { let r = area(Shape::Rect(3, 4)) }");
+        // An enum whose payload is a record (printable through the record).
+        ok("record P { x: Int }\nenum E { None, Some(P) }\nfn main() { print(E::Some(P { x: 1 })) }");
+    }
+
+    #[test]
+    fn enum_unknown_type_is_rejected() {
+        err_has("fn main() { let x = Nope::V }", codes::ENUM_SHAPE);
+    }
+
+    #[test]
+    fn enum_constructor_on_a_record_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let x = P::V }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_unknown_variant_is_rejected() {
+        err_has(
+            "enum Status { Offline }\nfn main() { let x = Status::Nope }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_payload_arity_mismatch_is_rejected() {
+        // Too many.
+        err_has(
+            "enum Status { Online(Int) }\nfn main() { let x = Status::Online(1, 2) }",
+            codes::ENUM_SHAPE,
+        );
+        // Too few (payload omitted).
+        err_has(
+            "enum Status { Online(Int) }\nfn main() { let x = Status::Online }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_payload_type_mismatch_is_rejected() {
+        err_has(
+            "enum Status { Online(Int) }\nfn main() { let x = Status::Online(true) }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn enum_with_unknown_payload_type_is_rejected() {
+        err_has("enum E { V(Nope) }\nfn main() {}", codes::UNKNOWN_TYPE);
+    }
+
+    #[test]
+    fn duplicate_enum_name_is_rejected() {
+        err_has(
+            "enum E { A }\nenum E { B }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+        // A record and an enum may not share a name (nominal identity, one namespace).
+        err_has(
+            "record R { x: Int }\nenum R { A }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+    }
+
+    #[test]
+    fn duplicate_enum_variant_is_rejected() {
+        err_has("enum E { A, A }\nfn main() {}", codes::REDECLARATION);
+    }
+
+    #[test]
+    fn recursive_enum_is_rejected() {
+        // Direct self-reference through a variant payload has no finite representation (D-5).
+        err_has(
+            "enum E { Nil, Cons(E) }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+        // Indirect cycle crossing a record and an enum: record -> enum -> record.
+        err_has(
+            "record R { e: E }\nenum E { V(R) }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    // ---- A1.2 pattern matching: semantic checks (positive + negative) ----
+
+    #[test]
+    fn match_programs_analyze_cleanly() {
+        // Enum match: nullary + payload variant, binding the payload, used as an expression value.
+        ok("enum Status { Offline, Online(Int) }\nfn f(s: Status) -> Int { return match s { Offline => 0, Online(n) => n } }\nfn main() {}");
+        // Wildcard makes any scrutinee exhaustive (here an infinite Int).
+        ok("fn classify(n: Int) -> Int { return match n { 0 => 1, _ => 2 } }\nfn main() {}");
+        // Bool is exhaustive via true + false (no wildcard needed).
+        ok("fn g(b: Bool) -> Int { return match b { true => 1, false => 0 } }\nfn main() {}");
+        // A bare identifier that is neither a variant nor a constant is a binding (covers everything).
+        ok("fn main() { let r = match 7 { x => x + 1 } }");
+        // Nested variant patterns, fully covered.
+        ok("enum Inner { A(Int), B }\nenum Outer { One(Inner), Two }\nfn f(o: Outer) -> Int { return match o { One(A(n)) => n, One(B) => 0, Two => 0 } }\nfn main() {}");
+        // Statement-position match with block arms (each yields Unit, so they agree).
+        ok("enum L { Red, Green }\nfn main() { var o = 0\n match L::Green { Red => { o = 1 } Green => { o = 2 } } }");
+        // A constant pattern (matched by value) plus a wildcard.
+        ok("const K = 5\nfn f(n: Int) -> Int { return match n { K => 1, _ => 0 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn match_non_exhaustive_enum_is_rejected() {
+        err_has(
+            "enum Status { Offline, Online(Int) }\nfn main() { let x = match Status::Offline { Offline => 0 } }",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_payload_aware_non_exhaustive_is_rejected() {
+        // `Online(true) | Offline` leaves `Online(false)` uncovered (C04 payload-aware, fail-closed).
+        err_has(
+            "enum Status { Offline, Online(Bool) }\nfn main() { let x = match Status::Offline { Offline => 0, Online(true) => 1 } }",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_int_without_wildcard_is_rejected() {
+        err_has(
+            "fn main() { let x = match 1 { 0 => 1, 1 => 2 } }",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_bool_partial_is_rejected() {
+        err_has(
+            "fn f(b: Bool) -> Int { return match b { true => 1 } }\nfn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_arm_result_type_mismatch_is_rejected() {
+        err_has(
+            "fn main() { let x = match 1 { 1 => 10, _ => true } }",
+            codes::MATCH_ARM_TYPE,
+        );
+    }
+
+    #[test]
+    fn match_variant_pattern_on_non_enum_is_rejected() {
+        err_has(
+            "fn main() { let x = match 1 { Foo(n) => n, _ => 0 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_unknown_variant_form_is_rejected() {
+        err_has(
+            "enum Status { Offline, Online(Int) }\nfn main() { let x = match Status::Offline { Nope(n) => n, _ => 0 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_bare_payload_variant_is_rejected() {
+        // A payload-carrying variant written without its payload pattern.
+        err_has(
+            "enum Status { Offline, Online(Int) }\nfn main() { let x = match Status::Offline { Offline => 0, Online => 1 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_literal_pattern_type_mismatch_is_rejected() {
+        err_has(
+            "enum Status { Offline }\nfn main() { let x = match Status::Offline { 1 => 0, _ => 1 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_in_const_context_is_rejected() {
+        err_has(
+            "const K = match true { _ => 1 }\nfn main() {}",
+            codes::NON_CONST,
+        );
+    }
+
+    #[test]
+    fn composite_equality_is_accepted_same_type_and_equatable() {
+        // CP6: structural `==`/`!=` on records/enums of the SAME nominal type type-checks to `Bool`
+        // (Equatable always holds in A1). Nested composites too.
+        ok("record P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }");
+        ok("enum E { A, B }\nfn main() { let c = E::A != E::B }");
+        ok("enum E { A, B(Int) }\nrecord R { e: E, n: Int }\nfn f(a: R, b: R) -> Bool { return a == b }\nfn main() {}");
+    }
+
+    #[test]
+    fn composite_equality_different_nominal_types_is_rejected() {
+        // Operands of different nominal composite types are not comparable (sema `lt != rt` → E0016).
+        err_has(
+            "record A { x: Int }\nrecord B { x: Int }\nfn main() { let a = A { x: 1 }\n let b = B { x: 1 }\n let c = a == b }",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn match_payload_binding_is_usable_in_body() {
+        // The payload binding `n` is in scope and typed in the arm body.
+        ok("enum Box { Val(Int) }\nfn f(b: Box) -> Int { return match b { Val(n) => n + 1 } }\nfn main() {}");
     }
 
     #[test]
@@ -1598,6 +2876,78 @@ mod tests {
                         walk_expr(a, out);
                     }
                 }
+                Expr::RecordLit {
+                    id,
+                    type_name,
+                    fields,
+                    ..
+                } => {
+                    out.push(*id);
+                    out.push(type_name.id);
+                    for fi in fields {
+                        out.push(fi.name.id);
+                        walk_expr(&fi.value, out);
+                    }
+                }
+                Expr::Field {
+                    id, base, field, ..
+                } => {
+                    out.push(*id);
+                    walk_expr(base, out);
+                    out.push(field.id);
+                }
+                Expr::EnumCtor {
+                    id,
+                    enum_name,
+                    variant,
+                    args,
+                    ..
+                } => {
+                    out.push(*id);
+                    out.push(enum_name.id);
+                    out.push(variant.id);
+                    for a in args {
+                        walk_expr(a, out);
+                    }
+                }
+                Expr::Match {
+                    id,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    out.push(*id);
+                    walk_expr(scrutinee, out);
+                    for arm in arms {
+                        walk_pattern(&arm.pattern, out);
+                        match &arm.body {
+                            MatchBody::Expr(e) => walk_expr(e, out),
+                            MatchBody::Block(b) => walk_block(b, out),
+                        }
+                    }
+                }
+            }
+        }
+        fn walk_pattern(p: &Pattern, out: &mut Vec<NodeId>) {
+            match p {
+                Pattern::Ident(id) => out.push(id.id),
+                Pattern::Variant {
+                    id,
+                    name,
+                    subpatterns,
+                    ..
+                } => {
+                    out.push(*id);
+                    out.push(name.id);
+                    for sp in subpatterns {
+                        walk_pattern(sp, out);
+                    }
+                }
+                Pattern::Wildcard { .. }
+                | Pattern::Int { .. }
+                | Pattern::Bool { .. }
+                | Pattern::Str { .. }
+                | Pattern::Float { .. } => {}
             }
         }
         fn walk_block(b: &Block, out: &mut Vec<NodeId>) {
@@ -1638,6 +2988,10 @@ mod tests {
                     walk_expr(cond, out);
                     walk_block(body, out);
                 }
+                Stmt::SetField { target, value, .. } => {
+                    walk_expr(target, out);
+                    walk_expr(value, out);
+                }
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
                         walk_expr(v, out);
@@ -1659,6 +3013,18 @@ mod tests {
                 Item::Const(c) => {
                     out.push(c.name.id);
                     walk_expr(&c.init, &mut out);
+                }
+                Item::Record(r) => {
+                    out.push(r.name.id);
+                    for fd in &r.fields {
+                        out.push(fd.name.id);
+                    }
+                }
+                Item::Enum(e) => {
+                    out.push(e.name.id);
+                    for v in &e.variants {
+                        out.push(v.name.id);
+                    }
                 }
             }
         }

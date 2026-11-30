@@ -21,6 +21,11 @@
 | KL-0007 | Resolved: `print` is variadic (ratified). Residual output-formatting contract is implemented in the VM milestone. | Native | — | Resolved |
 | KL-0008 | Resolved: unreachable code (`semantic:E0019`) is a non-blocking warning. | Semantics | — | Resolved |
 | KL-0012 | Resolved: the encoder is fallible — representability overflow yields a controlled error, never truncation/panic/partial artifact. | Compiler | — | Resolved |
+| KL-A1-01 | **No generics / type parameters on records or enums** (D-1). Composite declarations are monomorphic in A1.1/A1.2; generics are a later Alpha direction. | Language Core | Medium | Active (A1.1/A1.2 candidate) |
+| KL-A1-02 | **No recursive composite types.** A record/enum reaching itself through value-typed fields/payloads (directly or indirectly) is rejected (`semantic:E0024`, D-5); a finite representation needs an indirection/memory contract introduced later. | Language Core | Medium | Active (A1.1/A1.2 candidate) |
+| KL-A1-03 | **Records use named construction only** (`Type { field: value, … }`) — no positional record literals (D-6). | Language Core | Low | Active (A1.1/A1.2 candidate) |
+| KL-A1-04 | **`match` features deferred (D-3):** guard clauses, or-patterns, range patterns, `@`-bindings, named-field (record) destructuring, and binding-mutability modifiers are not in A1.2. Supported: variant/literal/binding/wildcard patterns with nested sub-patterns, payload-aware fail-closed exhaustiveness, first-match. | Language Core | Low | Active (A1.1/A1.2 candidate) |
+| KL-A1-05 | **No composite hashing surface.** Structural equality (`==`/`!=`) is implemented (A1.2/CP6); hashing of composites is not yet exposed (no map/set types in Alpha). Equality is resource-bounded — an extreme comparison fails with a controlled runtime error, never host exhaustion. | Language Core/Runtime | Low | Active (A1.1/A1.2 candidate) |
 
 **Not a sandbox.** See [architecture/security-model.md](architecture/security-model.md) for the full
 discussion of KL-0013/KL-0014 and the runtime's security boundaries.

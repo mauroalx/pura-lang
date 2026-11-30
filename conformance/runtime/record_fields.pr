@@ -1,0 +1,6 @@
+record Point { x: Int, y: Int }
+fn main() {
+    let p = Point { y: 20, x: 10 }
+    print(p.x, p.y)
+    print(p)
+}

@@ -1,0 +1,8 @@
+record Point { x: Int, y: Int }
+fn main() {
+    var p = Point { x: 10, y: 20 }
+    var alias = p
+    p.x = 50
+    print(p)
+    print(alias)
+}

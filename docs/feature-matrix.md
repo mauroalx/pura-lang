@@ -19,6 +19,12 @@
 > primitive-subset type-contract gap, KL-0013/KL-0014, for the v2 pipeline), a **compilation-wide diagnostic budget**,
 > and resource-limit accounting. The public **Alpha *features*** below (records, enums, generics, modules, collections,
 > error model, `using`/`defer`, stdlib, …) remain **`NOT_STARTED`**: the foundations do **not** implement them.
+>
+> **A1.1 + A1.2 Composite Types status (2026-11-30).** The next Alpha batch — **records, enums, and pattern matching**
+> (built on **bytecode v3**) — is implemented and tested as an **implementation candidate on branch
+> `feat/alpha-a1-composite-types`** (CP1–CP6; **not yet merged** to `main`). This batch **does** deliver the first public
+> composite language features (the row below), including surface **structural equality** (`CompositeEq`, A1.2/CP6).
+> Generics, modules, collections, the error model, `using`/`defer`, and the stdlib remain **`NOT_STARTED`**.
 
 | Feature | Subsystem | Spec | Implementation | Maturity | Notes |
 |---|---|---|---|---|---|
@@ -29,7 +35,8 @@
 | CLI (`pura run`) | Toolchain | MILESTONE_0 | PARTIAL | EXPERIMENTAL | full pipeline + VM; stdout/stderr; exit codes; source-mapped diagnostics |
 | `print` built-in | Runtime/Native | RFC-0019 | PARTIAL | EXPERIMENTAL | variadic; space-separated; deterministic float formatting |
 | Memory management — local reference counting | Runtime | RFC-0004 | PARTIAL | EXPERIMENTAL | M0 uses local (non-atomic) reference counting (`Rc<str>`) for runtime values/strings. **A1.0 candidate:** the internal heap-object memory foundation is implemented — local reference counting (`Rc`), **identity-based internal weak references** (upgrade while alive, expire after the last strong drop), and **cascade-safe deep-graph destruction** (an iterative teardown so a deep owned chain does not overflow the native stack). It is the internal substrate for future composite values (no public value variant or weak API yet). **Not** provided (documented): strong-cycle reclamation / cycle collector and bounded reclamation latency; **the full memory model (cycle policy, worker isolation) remains NOT_STARTED / PLANNED** |
-| Object model (records/classes) | Language Core | RFC-0005 | NOT_STARTED | — | PLANNED (Alpha-foundational subset: records/enums/composite types) |
+| Composite types — records, enums, pattern matching | Language Core | RFC-0001/0003/0005 | IMPLEMENTED | EXPERIMENTAL | **A1.1/A1.2 candidate (branch `feat/alpha-a1-composite-types`; not yet merged).** Records (named construction, field access, `var`-rooted field mutation with copy-on-write), enums (positional typed payloads, `Name::Variant(args)`), `match` (variant/literal/binding/wildcard + nested, payload-aware fail-closed exhaustiveness, first-match), **structural equality** `==`/`!=` (nominal, IEEE `NaN`, resource-bounded — bytecode v3 `CompositeEq`), structural `print`. Rejected: generics (D-1), recursive composites (D-5). See [language-reference §11](language-reference.md). `.pr` conformance + internal tests. |
+| Object model (classes) | Language Core | RFC-0005 | NOT_STARTED | — | PLANNED (Alpha). Records/enums are delivered above; **classes / identity semantics are not started** |
 | Modules & resolution | Language Core | RFC-0007 | NOT_STARTED | — | PLANNED (Alpha) |
 | Generics (minimal subset) | Language Core | RFC-0003 | NOT_STARTED | — | PLANNED (Alpha-required direction) |
 | Collections & iterators | Standard Library | RFC-0009 | NOT_STARTED | — | PLANNED (Alpha) |

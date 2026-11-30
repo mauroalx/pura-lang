@@ -1,0 +1,4 @@
+enum Msg { Empty, Text(String) }
+fn main() {
+    print(Msg::Text("hi"))
+}

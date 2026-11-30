@@ -1,0 +1,15 @@
+enum Pair { C(Bool, Bool) }
+fn f(p: Pair) -> Int {
+    return match p {
+        C(true, true) => 1,
+        C(true, false) => 2,
+        C(false, true) => 3,
+        C(false, false) => 4
+    }
+}
+fn main() {
+    print(f(Pair::C(true, true)))
+    print(f(Pair::C(true, false)))
+    print(f(Pair::C(false, true)))
+    print(f(Pair::C(false, false)))
+}

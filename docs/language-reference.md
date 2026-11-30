@@ -135,6 +135,109 @@ engineering detail, see the
 [internals documentation](internals/README.md); for the bytecode type-contract scope, see
 [ADR-0023](adr/0023-m0-bytecode-type-contract-clarification.md). (MILESTONE_0 §7, §11; RFC-0002.)
 
+## 11. Composite types — records, enums, pattern matching (Alpha A1.1–A1.2)
+
+> **Scope.** This section documents the **Alpha** composite-type surface (batches A1.1 + A1.2), built on
+> bytecode **v3**. Normative sources: RFC-0001 (§Alpha grammar), RFC-0003 (C-ALPHA-TYPE-1..5), RFC-0005
+> (object model: records are values with structural equality), RFC-0004 (memory). Only the behavior
+> described here is implemented; unimplemented directions are listed under **Limitations** below (not
+> silently partial).
+
+### 11.1 Records
+
+A **record** is a nominal product type with named, typed, ordered fields:
+
+```pura
+record Point { x: Int, y: Int }
+record Server { name: String, status: Status }   // a field may be another composite
+```
+
+- **Construction is named only** (D-6): `Point { x: 10, y: 20 }`. Every declared field must appear
+  exactly once with a value of its type; unknown/missing/duplicate fields are diagnostics. Field
+  initializers may be written in any order; they are **evaluated in source (left-to-right) order**, and
+  only the storage slots are arranged into declaration order.
+- **Field access:** `p.x`.
+- **Field mutation:** `p.x = v` requires `p` to be rooted in a **`var`** binding (a `let`/`const`/parameter
+  root is rejected). Mutation has **value (copy-on-write) semantics** — see 11.4.
+- Records are **nominal**: two structurally identical declarations are different types.
+
+### 11.2 Enums
+
+An **enum** is a nominal tagged union; each variant may carry **positional, typed payloads** (D-2):
+
+```pura
+enum Status { Offline, Online(Int) }
+enum Shape  { Dot, Rect(Int, Int) }
+```
+
+- **Construction:** `Status::Offline`, `Status::Online(65001)`, `Shape::Rect(3, 4)`. Payload arity and
+  types are checked.
+- Enums are nominal values (same semantics as records).
+
+### 11.3 Pattern matching
+
+`match` is an expression selecting the **first** matching arm (source order); the scrutinee is evaluated
+**once**:
+
+```pura
+fn code(s: Status) -> Int {
+    return match s {
+        Offline      => 0,
+        Online(c)    => c,       // binds the payload
+    }
+}
+```
+
+- **Pattern kinds:** wildcard `_`; a bare identifier (resolved by the precedence **variant → constant →
+  binding** — a name matching a nullary variant of the scrutinee's enum is that variant, a name that is a
+  `const` matches by value, otherwise it is a fresh binding that shadows); a constructor pattern
+  `Variant(sub, …)` with **nested** sub-patterns; and literal patterns (`Int`, `Bool`, `String`, `Float`,
+  including a leading `-` for numeric literals).
+- **Exhaustiveness** is checked and **fail-closed** (payload-aware): a `match` that does not cover every
+  possible value is a diagnostic. `Bool` is covered by `true` **and** `false` (or a wildcard); an enum by
+  all its variants (recursively through payloads); any other type requires a wildcard/binding. For
+  example, for `enum S { Offline, Online(Bool) }`, `Online(true) | Offline` is **not** exhaustive
+  (`Online(false)` is uncovered) and is rejected.
+- **Result type:** as an expression, all arm bodies must agree on one type; a block arm `=> { … }` has
+  type `Unit`. A `match` used in statement position with block arms yields `Unit`.
+- Arm bodies may be an expression or a `{ … }` block.
+
+### 11.4 Value semantics, copy-on-write, equality, printing
+
+- **Value semantics (copy-on-write):** records/enums are **values**. Binding or passing a composite shares
+  the underlying storage until a mutation; a field write **copies on write** so other bindings are
+  unaffected:
+
+  ```pura
+  var a = Point { x: 1, y: 2 }
+  let snapshot = a
+  a.x = 99          // a is now { x: 99, y: 2 }; snapshot stays { x: 1, y: 2 }
+  ```
+
+- **Structural equality:** `==` / `!=` compare composites **structurally** — same nominal type, same enum
+  variant, and all fields/payloads equal (recursively). Allocation identity is **never** a shortcut, so
+  two equal values in different allocations are equal. Operands of **different nominal types** are not
+  comparable (diagnostic). Floating-point fields follow IEEE semantics, so a value containing `NaN` is
+  **not** equal to itself. (Equality is resource-bounded: an extreme comparison fails with a controlled
+  runtime error rather than exhausting host resources.)
+
+  ```pura
+  Point { x: 10, y: 20 } == Point { x: 10, y: 20 }   // true
+  ```
+
+- **Printing:** `print` renders a record as `Type { field: value, … }` and an enum as `Type::Variant` or
+  `Type::Variant(p0, p1)`, recursively; nested strings are quoted.
+
+### 11.5 Limitations (Alpha; see [`known-limitations.md`](known-limitations.md))
+
+- **No generics / type parameters** on records or enums (D-1).
+- **No recursive composite types** (direct or indirect) — a value-typed cycle is rejected (D-5); a finite
+  representation needs an indirection/memory contract introduced later.
+- Records use **named construction only** (no positional record literals) (D-6).
+- `match` **deferred** in this batch (D-3): guard clauses, or-patterns, range patterns, `@`-bindings,
+  named-field (record) destructuring, binding-mutability modifiers.
+- Hashing of composites is not yet a surface feature (no map/set types in Alpha).
+
 ## References
 
 - Normative: [`architecture/MILESTONE_0.md`](architecture/MILESTONE_0.md)

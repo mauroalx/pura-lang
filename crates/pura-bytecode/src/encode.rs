@@ -22,8 +22,8 @@
 use std::fmt;
 
 use crate::{
-    BytecodeModule, CmpOp, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr, NativeIdx,
-    NumBinOp, Reg, TypeTag, BYTECODE_FORMAT_VERSION, MAGIC,
+    BytecodeModule, CmpOp, Const, ConstPool, EnumVariant, FloatBits, FuncIdx, FunctionChunk, Instr,
+    NativeIdx, NumBinOp, Reg, TypeDef, TypeTag, BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -75,6 +75,8 @@ pub enum DecodeError {
     BadOpcode(u8),
     /// An out-of-range tag for a small enum (named by `what`).
     BadTag { what: &'static str, value: u8 },
+    /// A composite type-definition `kind` byte was neither `0` (record) nor `1` (enum).
+    BadTypeDefKind { kind: u8 },
     /// A string field was not valid UTF-8.
     BadUtf8,
     /// A same-module reference index is out of range (named by `what`).
@@ -111,6 +113,14 @@ pub struct DecodeLimits {
     /// (BC-04): it grows as real input bytes are read, so a declared count cannot force an allocation
     /// larger than the input (`max_input_len`).
     pub max_params: u16,
+    /// Maximum number of composite type definitions in the type-definition section (v3).
+    pub max_type_defs: u32,
+    /// Maximum fields in a single record definition (v3).
+    pub max_record_fields: u16,
+    /// Maximum variants in a single enum definition (v3).
+    pub max_enum_variants: u16,
+    /// Maximum positional payloads in a single enum variant (v3).
+    pub max_variant_payloads: u16,
 }
 
 impl Default for DecodeLimits {
@@ -126,6 +136,10 @@ impl Default for DecodeLimits {
             max_string_len: 16 << 20,         // 16 MiB/string
             max_total_string_bytes: 64 << 20, // 64 MiB aggregate
             max_params: u16::MAX, // parameter count is already bounded by the arity width
+            max_type_defs: 1 << 16, // 65,536 composite definitions per module
+            max_record_fields: u16::MAX, // bounded by the u16 field-count width
+            max_enum_variants: u16::MAX, // bounded by the u16 variant-count width
+            max_variant_payloads: u16::MAX, // bounded by the u16 payload-count width
         }
     }
 }
@@ -143,6 +157,9 @@ impl fmt::Display for DecodeError {
             DecodeError::UnexpectedEof => write!(f, "unexpected end of input (truncated)"),
             DecodeError::BadOpcode(op) => write!(f, "unknown opcode {op}"),
             DecodeError::BadTag { what, value } => write!(f, "invalid {what} tag {value}"),
+            DecodeError::BadTypeDefKind { kind } => {
+                write!(f, "invalid type-definition kind byte {kind}")
+            }
             DecodeError::BadUtf8 => write!(f, "invalid UTF-8 in a string constant"),
             DecodeError::IndexOutOfRange { what } => write!(f, "{what} index out of range"),
             DecodeError::TrailingBytes => write!(f, "trailing bytes after the module"),
@@ -172,6 +189,15 @@ mod op {
     pub const CALL: u8 = 13;
     pub const CALL_NATIVE: u8 = 14;
     pub const RETURN: u8 = 15;
+    // Composite types (bytecode v3; A1.1–A1.2).
+    pub const NEW_RECORD: u8 = 16;
+    pub const GET_FIELD: u8 = 17;
+    pub const SET_FIELD: u8 = 18;
+    pub const NEW_ENUM: u8 = 19;
+    pub const GET_TAG: u8 = 20;
+    pub const GET_PAYLOAD: u8 = 21;
+    pub const MATCH_DISPATCH: u8 = 22;
+    pub const COMPOSITE_EQ: u8 = 23;
 }
 
 /// Constant tag bytes (stable).
@@ -373,12 +399,55 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     for c in module.consts.entries() {
         enc_const(&mut w, c)?;
     }
+    // Type-definition section (v3; BYTECODE_V3_CONTRACT.md §3). Placed after the constant pool and
+    // before the function table so signatures referencing composites resolve in one forward pass.
+    w.u32(field_u32(module.type_defs.len(), "type-definition count")?);
+    for t in &module.type_defs {
+        enc_type_def(&mut w, t)?;
+    }
     // Functions.
     w.u32(field_u32(module.functions.len(), "function-table count")?);
     for f in &module.functions {
         enc_function(&mut w, f)?;
     }
     Ok(w.out)
+}
+
+/// Encode a serialized [`TypeTag`] (v3 §4): the discriminant byte, plus a trailing `u32` type-def
+/// index for the composite tag (`0x05`). Primitive tags are a single byte.
+fn enc_type_tag(w: &mut Writer, t: TypeTag) {
+    w.u8(t.to_byte());
+    if let TypeTag::Composite(idx) = t {
+        w.u32(idx);
+    }
+}
+
+/// Encode one composite type definition (v3 §3). `kind` byte: `0` record, `1` enum.
+fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
+    match t {
+        TypeDef::Record { name, fields } => {
+            w.u8(0);
+            w.bytes(name.as_bytes(), "type-definition name length")?;
+            w.u16(field_u16(fields.len(), "record field count")?);
+            for (fname, fty) in fields {
+                w.bytes(fname.as_bytes(), "record field-name length")?;
+                enc_type_tag(w, *fty);
+            }
+        }
+        TypeDef::Enum { name, variants } => {
+            w.u8(1);
+            w.bytes(name.as_bytes(), "type-definition name length")?;
+            w.u16(field_u16(variants.len(), "enum variant count")?);
+            for v in variants {
+                w.bytes(v.name.as_bytes(), "enum variant-name length")?;
+                w.u16(field_u16(v.payloads.len(), "enum payload count")?);
+                for p in &v.payloads {
+                    enc_type_tag(w, *p);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn enc_const(w: &mut Writer, c: &Const) -> Result<(), EncodeError> {
@@ -412,17 +481,72 @@ fn enc_function(w: &mut Writer, f: &FunctionChunk) -> Result<(), EncodeError> {
     // `num_registers` and before `code`.
     w.u16(field_u16(f.params.len(), "parameter count")?);
     for p in &f.params {
-        w.u8(p.to_byte());
+        enc_type_tag(w, *p);
     }
-    w.u8(f.ret.to_byte());
+    enc_type_tag(w, f.ret);
     w.u32(field_u32(f.code.len(), "code length")?);
     for i in &f.code {
-        enc_instr(w, i);
+        enc_instr(w, i)?;
     }
     Ok(())
 }
 
-fn enc_instr(w: &mut Writer, i: &Instr) {
+fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
+    // Variants carrying non-`Copy` operands (register/arm vectors) are encoded by reference first.
+    match i {
+        Instr::NewRecord {
+            dst,
+            typedef,
+            field_regs,
+        } => {
+            w.u8(op::NEW_RECORD);
+            w.reg(*dst);
+            w.u32(*typedef);
+            w.u16(field_u16(
+                field_regs.len(),
+                "record-constructor field count",
+            )?);
+            for r in field_regs {
+                w.reg(*r);
+            }
+            return Ok(());
+        }
+        Instr::NewEnum {
+            dst,
+            typedef,
+            variant,
+            arg_regs,
+        } => {
+            w.u8(op::NEW_ENUM);
+            w.reg(*dst);
+            w.u32(*typedef);
+            w.u16(*variant);
+            w.u16(field_u16(
+                arg_regs.len(),
+                "enum-constructor argument count",
+            )?);
+            for r in arg_regs {
+                w.reg(*r);
+            }
+            return Ok(());
+        }
+        Instr::MatchDispatch {
+            scrutinee,
+            arms,
+            default,
+        } => {
+            w.u8(op::MATCH_DISPATCH);
+            w.reg(*scrutinee);
+            w.u16(field_u16(arms.len(), "match arm count")?);
+            for (tag, target) in arms {
+                w.u16(*tag);
+                w.u32(target.0);
+            }
+            w.u32(default.0);
+            return Ok(());
+        }
+        _ => {}
+    }
     match *i {
         Instr::LoadConst { dst, k } => {
             w.u8(op::LOAD_CONST);
@@ -455,6 +579,7 @@ fn enc_instr(w: &mut Writer, i: &Instr) {
         Instr::FloatCmp { op, dst, a, b } => enc_cmp(w, op::FLOAT_CMP, op, dst, a, b),
         Instr::BoolEq { ne, dst, a, b } => enc_eq(w, op::BOOL_EQ, ne, dst, a, b),
         Instr::StrEq { ne, dst, a, b } => enc_eq(w, op::STR_EQ, ne, dst, a, b),
+        Instr::CompositeEq { ne, dst, a, b } => enc_eq(w, op::COMPOSITE_EQ, ne, dst, a, b),
         Instr::Jump { target } => {
             w.u8(op::JUMP);
             w.u32(target.0);
@@ -498,7 +623,49 @@ fn enc_instr(w: &mut Writer, i: &Instr) {
                 None => w.u8(0),
             }
         }
+        Instr::GetField {
+            dst,
+            src,
+            field_idx,
+        } => {
+            w.u8(op::GET_FIELD);
+            w.reg(dst);
+            w.reg(src);
+            w.u16(field_idx);
+        }
+        Instr::SetField {
+            target,
+            field_idx,
+            value,
+        } => {
+            w.u8(op::SET_FIELD);
+            w.reg(target);
+            w.u16(field_idx);
+            w.reg(value);
+        }
+        Instr::GetTag { dst, src } => {
+            w.u8(op::GET_TAG);
+            w.reg(dst);
+            w.reg(src);
+        }
+        Instr::GetPayload {
+            dst,
+            src,
+            variant,
+            slot,
+        } => {
+            w.u8(op::GET_PAYLOAD);
+            w.reg(dst);
+            w.reg(src);
+            w.u16(variant);
+            w.u16(slot);
+        }
+        // Handled by reference at the top of the function (non-Copy operands).
+        Instr::NewRecord { .. } | Instr::NewEnum { .. } | Instr::MatchDispatch { .. } => {
+            unreachable!("vec-carrying composite instrs are encoded by reference above")
+        }
     }
+    Ok(())
 }
 
 fn enc_arith(w: &mut Writer, opcode: u8, op: NumBinOp, dst: Reg, a: Reg, b: Reg) {
@@ -515,6 +682,16 @@ fn enc_cmp(w: &mut Writer, opcode: u8, op: CmpOp, dst: Reg, a: Reg, b: Reg) {
     w.reg(dst);
     w.reg(a);
     w.reg(b);
+}
+
+/// Decodes a strict boolean flag: exactly `0` or `1`. Any other byte is a controlled `BadTag`
+/// (fail-closed), used where the format requires a canonical flag (e.g. `CompositeEq`'s `ne`).
+fn dec_bool(v: u8, what: &'static str) -> Result<bool, DecodeError> {
+    match v {
+        0 => Ok(false),
+        1 => Ok(true),
+        value => Err(DecodeError::BadTag { what, value }),
+    }
 }
 
 fn enc_eq(w: &mut Writer, opcode: u8, ne: bool, dst: Reg, a: Reg, b: Reg) {
@@ -582,6 +759,18 @@ pub fn decode_with_limits(
     }
     let consts = ConstPool::from_entries(consts);
 
+    // Type-definition section (v3). Read before the function table (signatures may reference it).
+    let n_type_defs = r.u32()?;
+    if n_type_defs > limits.max_type_defs {
+        return Err(DecodeError::LimitExceeded {
+            what: "type-definition count",
+        });
+    }
+    let mut type_defs = Vec::new();
+    for _ in 0..n_type_defs {
+        type_defs.push(dec_type_def(&mut r, limits, &mut total_str)?);
+    }
+
     let n_funcs = r.u32()?;
     if n_funcs > limits.max_functions {
         return Err(DecodeError::LimitExceeded {
@@ -600,10 +789,83 @@ pub fn decode_with_limits(
     let module = BytecodeModule {
         format_version,
         consts,
+        type_defs,
         functions,
     };
     check_well_formed(&module)?;
     Ok(module)
+}
+
+/// Decode one composite type definition (v3 §3). Rejects an unknown `kind` byte and an unknown
+/// (reserved/composite) `TypeTag` byte — the latter until composite field types land in a later step.
+/// Counts are checked against the limits **before** the entry loops; the vectors grow with real input
+/// bytes (BC-04), so a declared count cannot force an allocation larger than the input.
+/// Decode a serialized [`TypeTag`] (v3 §4): a primitive byte, or `0x05` + a `u32` type-def index for
+/// a composite. Unknown bytes are a controlled `BadTag`.
+fn dec_type_tag(r: &mut Reader) -> Result<TypeTag, DecodeError> {
+    let b = r.u8()?;
+    match b {
+        5 => Ok(TypeTag::Composite(r.u32()?)),
+        _ => TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
+            what: "type",
+            value: b,
+        }),
+    }
+}
+
+fn dec_type_def(
+    r: &mut Reader,
+    limits: &DecodeLimits,
+    total: &mut u64,
+) -> Result<TypeDef, DecodeError> {
+    let kind = r.u8()?;
+    match kind {
+        0 => {
+            let name = dec_string_limited(r, limits, total)?;
+            let n_fields = r.u16()?;
+            if n_fields > limits.max_record_fields {
+                return Err(DecodeError::LimitExceeded {
+                    what: "record field count",
+                });
+            }
+            let mut fields = Vec::new();
+            for _ in 0..n_fields {
+                let fname = dec_string_limited(r, limits, total)?;
+                let fty = dec_type_tag(r)?;
+                fields.push((fname, fty));
+            }
+            Ok(TypeDef::Record { name, fields })
+        }
+        1 => {
+            let name = dec_string_limited(r, limits, total)?;
+            let n_variants = r.u16()?;
+            if n_variants > limits.max_enum_variants {
+                return Err(DecodeError::LimitExceeded {
+                    what: "enum variant count",
+                });
+            }
+            let mut variants = Vec::new();
+            for _ in 0..n_variants {
+                let vname = dec_string_limited(r, limits, total)?;
+                let n_payloads = r.u16()?;
+                if n_payloads > limits.max_variant_payloads {
+                    return Err(DecodeError::LimitExceeded {
+                        what: "enum payload count",
+                    });
+                }
+                let mut payloads = Vec::new();
+                for _ in 0..n_payloads {
+                    payloads.push(dec_type_tag(r)?);
+                }
+                variants.push(EnumVariant {
+                    name: vname,
+                    payloads,
+                });
+            }
+            Ok(TypeDef::Enum { name, variants })
+        }
+        other => Err(DecodeError::BadTypeDefKind { kind: other }),
+    }
 }
 
 /// Reads a length-prefixed UTF-8 string, enforcing the per-string and aggregate string-byte limits
@@ -668,18 +930,9 @@ fn dec_function(
     // the same discipline the code vector already uses.
     let mut params = Vec::new();
     for _ in 0..n_params {
-        let b = r.u8()?;
-        let tag = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
-            what: "parameter TypeTag",
-            value: b,
-        })?;
-        params.push(tag);
+        params.push(dec_type_tag(r)?);
     }
-    let rb = r.u8()?;
-    let ret = TypeTag::from_byte(rb).ok_or(DecodeError::BadTag {
-        what: "return TypeTag",
-        value: rb,
-    })?;
+    let ret = dec_type_tag(r)?;
     let n_code = r.u32()?;
     if n_code > limits.max_code_len {
         return Err(DecodeError::LimitExceeded {
@@ -772,6 +1025,14 @@ fn dec_instr(r: &mut Reader) -> Result<Instr, DecodeError> {
             a: r.reg()?,
             b: r.reg()?,
         },
+        // CompositeEq validates its `ne` flag strictly (0 or 1 only) — a stricter contract than the
+        // primitive eq ops, per the ratified amendment (R4 malformed-bytecode coverage).
+        op::COMPOSITE_EQ => Instr::CompositeEq {
+            ne: dec_bool(r.u8()?, "composite-eq ne flag")?,
+            dst: r.reg()?,
+            a: r.reg()?,
+            b: r.reg()?,
+        },
         op::JUMP => Instr::Jump {
             target: crate::CodeOffset(r.u32()?),
         },
@@ -796,6 +1057,73 @@ fn dec_instr(r: &mut Reader) -> Result<Instr, DecodeError> {
             let src = if has != 0 { Some(r.reg()?) } else { None };
             Instr::Return { src }
         }
+        op::NEW_RECORD => {
+            let dst = r.reg()?;
+            let typedef = r.u32()?;
+            let n = r.u16()?;
+            // BC-04: grow with real input bytes; the u16 count self-bounds the allocation.
+            let mut field_regs = Vec::new();
+            for _ in 0..n {
+                field_regs.push(r.reg()?);
+            }
+            Instr::NewRecord {
+                dst,
+                typedef,
+                field_regs,
+            }
+        }
+        op::GET_FIELD => Instr::GetField {
+            dst: r.reg()?,
+            src: r.reg()?,
+            field_idx: r.u16()?,
+        },
+        op::SET_FIELD => Instr::SetField {
+            target: r.reg()?,
+            field_idx: r.u16()?,
+            value: r.reg()?,
+        },
+        op::NEW_ENUM => {
+            let dst = r.reg()?;
+            let typedef = r.u32()?;
+            let variant = r.u16()?;
+            let n = r.u16()?;
+            let mut arg_regs = Vec::new();
+            for _ in 0..n {
+                arg_regs.push(r.reg()?);
+            }
+            Instr::NewEnum {
+                dst,
+                typedef,
+                variant,
+                arg_regs,
+            }
+        }
+        op::GET_TAG => Instr::GetTag {
+            dst: r.reg()?,
+            src: r.reg()?,
+        },
+        op::GET_PAYLOAD => Instr::GetPayload {
+            dst: r.reg()?,
+            src: r.reg()?,
+            variant: r.u16()?,
+            slot: r.u16()?,
+        },
+        op::MATCH_DISPATCH => {
+            let scrutinee = r.reg()?;
+            let n = r.u16()?;
+            let mut arms = Vec::new();
+            for _ in 0..n {
+                let tag = r.u16()?;
+                let target = crate::CodeOffset(r.u32()?);
+                arms.push((tag, target));
+            }
+            let default = crate::CodeOffset(r.u32()?);
+            Instr::MatchDispatch {
+                scrutinee,
+                arms,
+                default,
+            }
+        }
         other => return Err(DecodeError::BadOpcode(other)),
     };
     Ok(instr)
@@ -807,9 +1135,26 @@ fn dec_instr(r: &mut Reader) -> Result<Instr, DecodeError> {
 fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
     let n_consts = m.consts.len();
     let n_funcs = m.functions.len();
+    let n_type_defs = m.type_defs.len();
     for f in &m.functions {
         let code_len = f.code.len();
         for i in &f.code {
+            // `MatchDispatch` carries a non-`Copy` arm vector, so its targets are checked by reference.
+            if let Instr::MatchDispatch { arms, default, .. } = i {
+                if !crate::offset_in_range(*default, code_len) {
+                    return Err(DecodeError::IndexOutOfRange {
+                        what: "match default target",
+                    });
+                }
+                for (_, target) in arms {
+                    if !crate::offset_in_range(*target, code_len) {
+                        return Err(DecodeError::IndexOutOfRange {
+                            what: "match arm target",
+                        });
+                    }
+                }
+                continue;
+            }
             match *i {
                 Instr::LoadConst { k, .. } if !crate::const_in_range(k, n_consts) => {
                     return Err(DecodeError::IndexOutOfRange { what: "constant" });
@@ -826,6 +1171,13 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
                 }
                 Instr::Call { func, .. } if !crate::func_in_range(func, n_funcs) => {
                     return Err(DecodeError::IndexOutOfRange { what: "function" });
+                }
+                Instr::NewRecord { typedef, .. } | Instr::NewEnum { typedef, .. }
+                    if (typedef as usize) >= n_type_defs =>
+                {
+                    return Err(DecodeError::IndexOutOfRange {
+                        what: "type definition",
+                    });
                 }
                 _ => {}
             }
@@ -970,6 +1322,77 @@ mod tests {
         let bytes = enc(&m);
         let back = decode(&bytes).expect("decodes");
         assert!(modules_eq(&m, &back), "round-trip must be identity");
+    }
+
+    #[test]
+    fn composite_eq_round_trips_both_flags() {
+        for ne in [false, true] {
+            let mut m = BytecodeModule::new();
+            let mut f = FunctionChunk::new("f", 0);
+            f.num_registers = 3;
+            f.ret = TypeTag::Bool;
+            f.code = vec![
+                Instr::CompositeEq {
+                    ne,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                Instr::Return { src: Some(Reg(2)) },
+            ];
+            m.functions.push(f);
+            let back = decode(&enc(&m)).expect("decodes");
+            assert!(
+                modules_eq(&m, &back),
+                "CompositeEq round-trip identity (ne={ne})"
+            );
+        }
+    }
+
+    #[test]
+    fn composite_eq_rejects_non_canonical_ne_flag() {
+        // The `ne` flag must be exactly 0 or 1 (R4 malformed-bytecode coverage): any other byte is a
+        // controlled BadTag, never a lenient "nonzero = true".
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 3;
+        f.ret = TypeTag::Bool;
+        f.code = vec![Instr::CompositeEq {
+            ne: false,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        }];
+        m.functions.push(f);
+        let mut bytes = enc(&m);
+        // In this minimal module the only byte equal to the opcode value is the opcode itself; the next
+        // byte is its `ne` flag. Set it to a non-canonical 2.
+        let pos = bytes
+            .iter()
+            .position(|&x| x == op::COMPOSITE_EQ)
+            .expect("opcode present");
+        bytes[pos + 1] = 2;
+        assert!(matches!(decode(&bytes), Err(DecodeError::BadTag { .. })));
+    }
+
+    #[test]
+    fn composite_eq_truncated_encoding_is_eof_not_panic() {
+        // Truncated instruction bytes (R4): dropping operand bytes after the opcode yields a controlled
+        // UnexpectedEof, never a panic.
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 3;
+        f.ret = TypeTag::Bool;
+        f.code = vec![Instr::CompositeEq {
+            ne: false,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        }];
+        m.functions.push(f);
+        let bytes = enc(&m);
+        let truncated = &bytes[..bytes.len() - 2]; // cut mid-instruction operand bytes
+        assert_eq!(decode(truncated).unwrap_err(), DecodeError::UnexpectedEof);
     }
 
     #[test]
@@ -1203,11 +1626,12 @@ mod tests {
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // MAGIC + version(2) + n_consts(0) + n_funcs(0). No functions ⇒ no signature block.
+        // MAGIC + version(3) + n_consts(0) + n_typedefs(0) + n_funcs(0). No functions ⇒ no signature block.
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x02, 0x00, // format version = 2 (u16 LE)
+            0x03, 0x00, // format version = 3 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
+            0x00, 0x00, 0x00, 0x00, // n_typedefs = 0 (v3)
             0x00, 0x00, 0x00, 0x00, // n_funcs = 0
         ];
         let m = BytecodeModule::new();
@@ -1228,7 +1652,7 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x02, 0x00, // version 2 (ADR-0025)
+            0x03, 0x00, // version 3 (Alpha Batch 02)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1237,7 +1661,9 @@ mod tests {
             // const2 Str("Oi"): tag 2 + len(2) + 'O','i'
             0x02, 0x02, 0x00, 0x00, 0x00, 0x4F, 0x69, // const3 Bool(true): tag 3 + 1
             0x03, 0x01, // const4 Unit: tag 4
-            0x04, // function table: count = 1
+            0x04, // type-definition section (v3): count = 0
+            0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
+            // function table: count = 1
             0x01, 0x00, 0x00, 0x00, // fn name "f": len(1) + 'f'
             0x01, 0x00, 0x00, 0x00, 0x66, // arity = 1 (u16 LE)
             0x01, 0x00, // num_registers = 3 (u32 LE)
@@ -1306,6 +1732,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(u32::MAX); // n_funcs
         assert_eq!(
             decode(&w.out).unwrap_err(),
@@ -1321,6 +1748,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -1344,6 +1772,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -1360,6 +1789,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -1373,6 +1803,163 @@ mod tests {
             decode_with_limits(&w.out, &limits).unwrap_err(),
             DecodeError::LimitExceeded {
                 what: "parameter count"
+            }
+        );
+    }
+
+    #[test]
+    fn v3_type_def_section_roundtrips() {
+        // A module carrying a record and an enum type-def round-trips through encode→decode (v3 §3).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![
+                ("x".to_string(), TypeTag::Int),
+                ("y".to_string(), TypeTag::Int),
+            ],
+        });
+        // A record with a composite-typed field (exercises the 0x05 + u32 TypeTag form): Line { from: Point }.
+        m.type_defs.push(TypeDef::Record {
+            name: "Line".to_string(),
+            fields: vec![("from".to_string(), TypeTag::Composite(0))],
+        });
+        m.type_defs.push(TypeDef::Enum {
+            name: "Status".to_string(),
+            variants: vec![
+                EnumVariant {
+                    name: "Off".to_string(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "On".to_string(),
+                    payloads: vec![TypeTag::Bool, TypeTag::Str, TypeTag::Composite(0)],
+                },
+            ],
+        });
+        let bytes = enc(&m);
+        let back = decode(&bytes).expect("v3 module with type-defs decodes");
+        assert_eq!(back.format_version, 3);
+        assert_eq!(back.type_defs, m.type_defs);
+    }
+
+    #[test]
+    fn composite_opcodes_roundtrip() {
+        // A module with a record def and an enum def, plus a function using all 7 composite opcodes,
+        // round-trips through encode→decode (the code vector is preserved exactly).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "P".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        m.type_defs.push(TypeDef::Enum {
+            name: "E".to_string(),
+            variants: vec![
+                EnumVariant {
+                    name: "A".to_string(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "B".to_string(),
+                    payloads: vec![TypeTag::Int],
+                },
+            ],
+        });
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 4;
+        f.code = vec![
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 0,
+                field_regs: vec![Reg(1), Reg(2)],
+            },
+            Instr::GetField {
+                dst: Reg(1),
+                src: Reg(0),
+                field_idx: 0,
+            },
+            Instr::SetField {
+                target: Reg(0),
+                field_idx: 0,
+                value: Reg(1),
+            },
+            Instr::NewEnum {
+                dst: Reg(2),
+                typedef: 1,
+                variant: 1,
+                arg_regs: vec![Reg(1)],
+            },
+            Instr::GetTag {
+                dst: Reg(3),
+                src: Reg(2),
+            },
+            Instr::GetPayload {
+                dst: Reg(1),
+                src: Reg(2),
+                variant: 1,
+                slot: 0,
+            },
+            Instr::MatchDispatch {
+                scrutinee: Reg(2),
+                arms: vec![(0, CodeOffset(7)), (1, CodeOffset(7))],
+                default: CodeOffset(7),
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        let bytes = enc(&m);
+        let back = decode(&bytes).expect("composite-op module decodes");
+        assert_eq!(back.functions[0].code, m.functions[0].code);
+        assert_eq!(back.type_defs, m.type_defs);
+    }
+
+    #[test]
+    fn v1_and_v2_are_rejected_only_v3_accepted() {
+        // The active pipeline accepts only v3 (D-9): both v1 and v2 headers are UnsupportedVersion.
+        for bad in [1u16, 2u16] {
+            let mut w = Writer::default();
+            w.out.extend_from_slice(&MAGIC);
+            w.u16(bad);
+            w.u32(0); // n_consts
+            w.u32(0); // (would-be) next section
+            w.u32(0);
+            assert_eq!(
+                decode(&w.out).unwrap_err(),
+                DecodeError::UnsupportedVersion {
+                    found: bad,
+                    expected: 3,
+                },
+                "version {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_type_def_kind_is_rejected() {
+        // A type-def kind byte other than 0 (record) or 1 (enum) is a controlled decode error.
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(1); // n_typedefs = 1
+        w.u8(9); // invalid kind
+        assert_eq!(
+            decode(&w.out).unwrap_err(),
+            DecodeError::BadTypeDefKind { kind: 9 }
+        );
+    }
+
+    #[test]
+    fn huge_declared_type_def_count_is_rejected_not_oom() {
+        // A declared type-def count beyond the limit is a controlled LimitExceeded, never an OOM.
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(u32::MAX); // n_typedefs: enormous
+        assert_eq!(
+            decode(&w.out).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "type-definition count"
             }
         );
     }

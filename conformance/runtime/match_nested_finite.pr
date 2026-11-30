@@ -1,0 +1,14 @@
+enum Tri { A, B, C }
+enum Wrap { W(Tri) }
+fn f(w: Wrap) -> Int {
+    return match w {
+        W(A) => 10,
+        W(B) => 20,
+        W(C) => 30
+    }
+}
+fn main() {
+    print(f(Wrap::W(Tri::A)))
+    print(f(Wrap::W(Tri::B)))
+    print(f(Wrap::W(Tri::C)))
+}

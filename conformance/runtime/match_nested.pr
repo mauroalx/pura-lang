@@ -1,0 +1,14 @@
+enum Inner { A(Int), B }
+enum Outer { One(Inner), Two }
+fn f(o: Outer) -> Int {
+    return match o {
+        One(A(n)) => n,
+        One(B) => -1,
+        Two => -2
+    }
+}
+fn main() {
+    print(f(Outer::One(Inner::A(42))))
+    print(f(Outer::One(Inner::B)))
+    print(f(Outer::Two))
+}

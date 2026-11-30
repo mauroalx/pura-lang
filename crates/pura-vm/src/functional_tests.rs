@@ -72,6 +72,61 @@ fn call(src: &str, name: &str, args: &[Value]) -> Result<Value, VmError> {
     )
 }
 
+// ---- A1.1 records: first programmer-defined composite type through the whole pipeline ----
+
+#[test]
+fn first_user_record_through_full_pipeline() {
+    // record Router { hostname: String, asn: Int }; build one and print it.
+    let src = "\
+record Router {
+    hostname: String,
+    asn: Int
+}
+
+fn main() {
+    let router = Router {
+        hostname: \"CORE-01\",
+        asn: 65001
+    }
+    print(router)
+}";
+    assert_eq!(
+        run_main_output(src),
+        "Router { hostname: \"CORE-01\", asn: 65001 }\n"
+    );
+}
+
+#[test]
+fn record_field_access_and_source_order_independence() {
+    // Fields written out of declaration order still construct correctly; field access reads them.
+    let src = "\
+record Point { x: Int, y: Int }
+fn main() {
+    let p = Point { y: 20, x: 10 }
+    print(p.x, p.y)
+    print(p)
+}";
+    assert_eq!(run_main_output(src), "10 20\nPoint { x: 10, y: 20 }\n");
+}
+
+#[test]
+fn record_literal_evaluates_fields_in_source_order() {
+    // Declaration order is (x, y) but the literal writes `y` first. Field VALUES must evaluate in
+    // SOURCE order (y then x) regardless of the slot reordering done during lowering (CTO point).
+    let src = "\
+record P { x: Int, y: Int }
+fn tick(n: Int) -> Int {
+    print(n)
+    return n
+}
+fn main() {
+    let p = P { y: tick(1), x: tick(2) }
+    print(p.x)
+}";
+    // Source order ⇒ prints 1 then 2; then p.x holds tick(2) == 2.
+    assert_eq!(run_main_output(src), "1\n2\n2\n");
+}
+
 // ---- arithmetic, comparisons, booleans, strings ----------------------------------------
 
 #[test]

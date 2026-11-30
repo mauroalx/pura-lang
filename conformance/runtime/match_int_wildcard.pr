@@ -1,0 +1,12 @@
+fn classify(n: Int) -> Int {
+    return match n {
+        0 => 100,
+        1 => 200,
+        _ => 999
+    }
+}
+fn main() {
+    print(classify(0))
+    print(classify(1))
+    print(classify(7))
+}

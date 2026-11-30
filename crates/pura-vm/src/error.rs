@@ -47,6 +47,20 @@ pub enum VmError {
     NativeRegistryMismatch,
     /// A native received an argument of a non-printable / unsupported type.
     NotPrintable { func: u32, pc: u32, found: ValTy },
+    /// Formatting a composite value for `print` exceeded the depth/total-work limit (D-10). Controlled.
+    FormatLimitExceeded { func: u32, pc: u32 },
+    /// A structural-equality comparison (`CompositeEq`) exceeded its work budget (`MAX_EQ_WORK`, A1.2/CP6).
+    /// Controlled: raised for **both** `==` and `!=`, so resource exhaustion is never silently equal/unequal.
+    EqLimitExceeded { func: u32, pc: u32 },
+    /// A composite-type instruction hit a runtime condition the verifier guarantees cannot occur in a
+    /// *verified* module (e.g. an operand that is not a composite, a field/payload index out of range,
+    /// or a `GetPayload` whose value holds a different variant than named). Defense in depth: reported
+    /// as a controlled error, never undefined behavior. `what` names the condition.
+    CompositeRuntime {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
     /// A native implementation returned a value whose type violates its declared return contract (R7).
     NativeReturnContract {
         func: u32,
@@ -91,6 +105,7 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Bool => "Bool",
         ValTy::Str => "Str",
         ValTy::Unit => "Unit",
+        ValTy::Composite(_) => "composite",
     }
 }
 
@@ -148,6 +163,17 @@ impl fmt::Display for VmError {
                 "function {func} instr {pc}: argument of type {} is not printable",
                 ty_name(*found)
             ),
+            E::FormatLimitExceeded { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: composite value too deep/large to format for print"
+            ),
+            E::EqLimitExceeded { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: structural equality exceeded the work limit"
+            ),
+            E::CompositeRuntime { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: composite runtime error ({what})")
+            }
             E::NativeReturnContract {
                 func,
                 pc,

@@ -191,6 +191,25 @@ values and closures are A2. Specialization is deferred and evidence-gated.
   **never** permitted as a structural key as a "documented runtime hazard"; using a non-`Hashable` value where a key
   is required is a **compile-time diagnostic**.
 
+**Printable derivation (structural; ratified 2026-11-30).** The `Printable` capability is derived
+**structurally**: a composite is `Printable` **iff all its components are `Printable`** (record fields; every
+variant payload of an enum; recursively). Printable primitives are `{ Int, Bool, String, Float, Unit }`. The
+rendered form is **normative**, not an incidental implementation detail:
+- **Record:** `TypeName { field1: <value1>, field2: <value2> }` — fields in **declaration order**, `, `
+  separator, literal field names.
+- **Enum:** `TypeName::Variant` (no payload) or `TypeName::Variant(<p1>, <p2>)` — payloads positional, in
+  declaration order.
+- A `String` **inside** a composite is rendered **quoted and escaped** (`"..."`, with quote/backslash/control
+  escapes); a top-level `String` passed to `print` keeps the existing unquoted behavior. Nested values render
+  recursively with this same formatting.
+- **Resource limits** (depth and total-traversal-work, as for equality/hashing) apply → a **controlled error**
+  on exceed, never silent truncation presented as complete.
+- This is **not** JSON and **not** a persistent interchange format — a textual representation for
+  debugging/CLI/logs. A type with a non-`Printable` component is **not** `Printable`; the declaration stays
+  valid and the diagnostic fires only at a **use-site** that requires `Printable`. **`Comparable` is NOT
+  auto-derived** for records/enums (no ratified structural-ordering rule); it remains available only as an
+  explicit generic bound.
+
 User-facing `List`/`Map`/`Set` **implementation** is owned by a later batch (A5); `Set` remains **ALPHA_REQUIRED**.
 Null safety (`T?`, ADR-0005) is unchanged and is **not** part of the A1 composite-types/generics syntax.
 

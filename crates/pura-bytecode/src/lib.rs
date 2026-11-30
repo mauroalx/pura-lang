@@ -48,9 +48,14 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// (MILESTONE_0 §7): the same language version may emit different format versions over time, and a
 /// verifier rejects an incompatible format version. **[C]**
 ///
-/// **v2 (ADR-0025):** carries authoritative per-function signatures (`params`/`ret` [`TypeTag`]s).
-/// The Alpha pipeline accepts v2 and rejects v1 (`UnsupportedVersion`); there is no dual runtime.
-pub const BYTECODE_FORMAT_VERSION: u16 = 2;
+/// **v2 (ADR-0025):** carried authoritative per-function signatures (`params`/`ret` [`TypeTag`]s).
+///
+/// **v3 (Alpha Batch 02; `BYTECODE_V3_CONTRACT.md`):** adds a **type-definition section** (records/enums)
+/// between the constant pool and the function table, for composite types. The active pipeline accepts
+/// **only v3** and **rejects both v1 and v2** (`UnsupportedVersion`); there is no dual runtime. Historical
+/// v1/v2 layouts are preserved in Git/ADR-0025; M0 source-level behavior is unchanged (M0 programs recompile
+/// to v3 with an empty type-definition section).
+pub const BYTECODE_FORMAT_VERSION: u16 = 3;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -221,7 +226,10 @@ pub enum CmpOp {
 ///
 /// A `Move` is **not** an ownership transfer. Jump targets are instruction indices within the same
 /// function. Arithmetic is split `Int`/`Float` because the two have different semantics.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// No longer `Copy` (bytecode v3): the composite constructor/match instructions carry register/arm
+/// vectors. Instructions are cloned explicitly where an owned copy is needed.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Instr {
     /// `dst := consts[k]`. Pre: `k` is a valid pool index. Writes `dst`.
     LoadConst { dst: Reg, k: ConstIdx },
@@ -285,6 +293,63 @@ pub enum Instr {
     },
     /// Return from the current function with the value in `src`, or `Unit` when `None`.
     Return { src: Option<Reg> },
+
+    // ---- Composite types (bytecode v3; A1.1–A1.2) --------------------------------------------
+    /// `dst := Record<typedef>{ fields[0]=f0, … }`. Constructs a record value from `field_regs` (in
+    /// declaration order). Pre: `typedef` is a record def; `field_regs.len()` equals its field count;
+    /// each field reg's type matches. Writes `dst`.
+    NewRecord {
+        dst: Reg,
+        typedef: u32,
+        field_regs: Vec<Reg>,
+    },
+    /// `dst := src.field[field_idx]`. Reads a record field. Pre: `src` is a composite of the matching
+    /// record type; `field_idx` in range. Writes `dst`.
+    GetField { dst: Reg, src: Reg, field_idx: u16 },
+    /// `target.field[field_idx] := value` with **copy-on-write** value semantics (C01): the target is
+    /// made uniquely owned before the write (a shared value is cloned with a fresh allocation stamp),
+    /// so other bindings are unaffected. Pre: `target` is a composite record; `field_idx` in range;
+    /// `value` type matches the field.
+    SetField {
+        target: Reg,
+        field_idx: u16,
+        value: Reg,
+    },
+    /// `dst := Enum<typedef>::variant(arg_regs…)`. Constructs an enum value. Pre: `typedef` is an enum
+    /// def; `variant` in range; `arg_regs.len()` equals that variant's payload count; types match.
+    NewEnum {
+        dst: Reg,
+        typedef: u32,
+        variant: u16,
+        arg_regs: Vec<Reg>,
+    },
+    /// `dst := tag(src)` — the enum variant index, as an `Int`, for match dispatch. Pre: `src` is an
+    /// enum composite. Writes `dst`.
+    GetTag { dst: Reg, src: Reg },
+    /// `dst := src.payload(variant, slot)`. Extracts a payload component of an enum value. The runtime
+    /// **rejects** extraction when `src`'s actual variant tag ≠ `variant` (malformed-bytecode guard).
+    /// Pre: `variant`/`slot` in range for the enum type. Writes `dst`.
+    GetPayload {
+        dst: Reg,
+        src: Reg,
+        variant: u16,
+        slot: u16,
+    },
+    /// Jump to the arm for `scrutinee`'s enum variant tag: the first `(tag, target)` whose `tag`
+    /// matches, else `default`. Pre: `scrutinee` is an enum composite; all targets in range. Does not
+    /// write a register (the matched arm binds payloads via `GetPayload`).
+    MatchDispatch {
+        scrutinee: Reg,
+        arms: Vec<(u16, CodeOffset)>,
+        default: CodeOffset,
+    },
+    /// `dst := (a == b)` (or `a != b` when `ne`) by **structural** equality of two composites (A1.2 /
+    /// CP6). Pre: `a` and `b` are composites of the **same** module-local type (verifier), and that type is
+    /// `Equatable`. Equality is computed by the single fallible, resource-bounded engine
+    /// (`structural_eq` + `EqBudget`); exceeding the work budget is a controlled runtime error for **both**
+    /// `==` and `!=`, never a silent result. No allocation-identity shortcut (IEEE `NaN` preserved). Writes
+    /// `dst` with a `Bool`.
+    CompositeEq { ne: bool, dst: Reg, a: Reg, b: Reg },
 }
 
 // ---- Module / function model -----------------------------------------------------------
@@ -301,10 +366,15 @@ pub enum TypeTag {
     Int,
     Float,
     Str,
+    /// A composite (record/enum) type, referenced by its **module-local** index into the
+    /// type-definition section (bytecode v3; `BYTECODE_V3_CONTRACT.md` §4). Serialized as tag byte
+    /// `0x05` followed by a `u32` index (handled by the encoder/decoder, not [`TypeTag::to_byte`]).
+    Composite(u32),
 }
 
 impl TypeTag {
-    /// The serialized byte for this tag.
+    /// The serialized discriminant byte for this tag. For [`TypeTag::Composite`] this is `0x05`; the
+    /// `u32` type-def index is written separately by the encoder (`to_byte` cannot carry it).
     #[must_use]
     pub const fn to_byte(self) -> u8 {
         match self {
@@ -313,10 +383,13 @@ impl TypeTag {
             TypeTag::Int => 2,
             TypeTag::Float => 3,
             TypeTag::Str => 4,
+            TypeTag::Composite(_) => 5,
         }
     }
 
-    /// Decode a tag byte, or `None` for an unknown/reserved value (A1.0 accepts only primitives).
+    /// Decode a **primitive** tag byte, or `None` for an unknown/reserved value. The composite tag
+    /// (`0x05`) is **not** decoded here because it carries a trailing `u32` index — the decoder reads
+    /// it explicitly (`dec_type_tag`). A total 1:1 helper for primitives only.
     #[must_use]
     pub const fn from_byte(b: u8) -> Option<Self> {
         match b {
@@ -329,7 +402,8 @@ impl TypeTag {
         }
     }
 
-    /// Display name (matches the language's type names).
+    /// Display name (matches the language's type names). Composite types share one generic label here
+    /// (their declaration name lives in the module's type-definition table, not in the tag).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -338,6 +412,7 @@ impl TypeTag {
             TypeTag::Int => "Int",
             TypeTag::Float => "Float",
             TypeTag::Str => "String",
+            TypeTag::Composite(_) => "composite",
         }
     }
 }
@@ -376,12 +451,53 @@ impl FunctionChunk {
     }
 }
 
-/// A compiled module: the format version, the constant pool, and the function table. This is the
-/// in-memory model; the on-disk/wire encoding is step 6, and verification is step 7.
+/// One variant of an enum type definition (bytecode v3). Payloads are **positional** (D-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariant {
+    /// Variant name (unique within the enum). Diagnostics only — identity is the ordinal.
+    pub name: String,
+    /// Positional payload types, in declaration order.
+    pub payloads: Vec<TypeTag>,
+}
+
+/// A composite type definition carried in a v3 module's **type-definition section**
+/// (`BYTECODE_V3_CONTRACT.md` §3). A composite is referenced elsewhere by its **index into this
+/// module's `type_defs` table** (`TypeDefIdx`) — a deterministic **module-local** identity; the
+/// in-memory `NominalTypeId` is never serialized, and no package/module-system reference is used
+/// (A4 is not implemented). The `name` is non-authoritative (diagnostics only); identity is the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeDef {
+    /// A record: ordered `(field-name, field-type)` pairs, in declaration order.
+    Record {
+        name: String,
+        fields: Vec<(String, TypeTag)>,
+    },
+    /// An enum: ordered variants, each with positional payloads.
+    Enum {
+        name: String,
+        variants: Vec<EnumVariant>,
+    },
+}
+
+impl TypeDef {
+    /// The declaration name (non-authoritative; identity is the module-local index).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name,
+        }
+    }
+}
+
+/// A compiled module: the format version, the constant pool, the **type-definition section** (v3),
+/// and the function table. This is the in-memory model; the on-disk/wire encoding is step 6, and
+/// verification is step 7.
 #[derive(Clone, Debug)]
 pub struct BytecodeModule {
     pub format_version: u16,
     pub consts: ConstPool,
+    /// Composite type definitions (v3). Empty for M0/primitive-only modules. Referenced by index.
+    pub type_defs: Vec<TypeDef>,
     pub functions: Vec<FunctionChunk>,
 }
 
@@ -390,6 +506,7 @@ impl Default for BytecodeModule {
         BytecodeModule {
             format_version: BYTECODE_FORMAT_VERSION,
             consts: ConstPool::new(),
+            type_defs: Vec::new(),
             functions: Vec::new(),
         }
     }
@@ -512,11 +629,11 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v2 (ADR-0025: authoritative per-function signatures). The historical v1
-        // identity is preserved in ADR-0023/ADR-0025 and the M0 acceptance record.
+        // Current format is v3 (Alpha Batch 02: composite type-definition section). Historical v1/v2
+        // identities are preserved in ADR-0023/ADR-0025 and the M0/A1.0 acceptance records.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 2);
-        assert_eq!(BytecodeModule::new().format_version, 2);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 3);
+        assert_eq!(BytecodeModule::new().format_version, 3);
     }
 
     #[test]
@@ -620,13 +737,14 @@ mod tests {
     }
 
     #[test]
-    fn instructions_are_small_and_copy() {
-        // The in-memory instruction is a plain Copy value (encoding is step 6).
+    fn instructions_clone_and_compare() {
+        // `Instr` is `Clone + PartialEq` (no longer `Copy` in v3: composite instructions carry
+        // register/arm vectors). A clone equals the original.
         let i = Instr::Move {
             dst: Reg(1),
             src: Reg(0),
         };
-        let j = i; // Copy
+        let j = i.clone();
         assert_eq!(i, j);
     }
 

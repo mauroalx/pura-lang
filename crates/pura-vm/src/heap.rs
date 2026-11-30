@@ -57,20 +57,35 @@ struct ObjInner {
     children: RefCell<Vec<Obj>>,
 }
 
+/// Moves every heap object reachable from `fields` (a composite record/enum value nests its children
+/// through `fields`, not `children`) onto `stack`, replacing each with `Unit` so the subsequent field
+/// drop finds nothing to recurse into. Keeps composite destruction **iterative** (C03).
+fn drain_composite_fields(fields: &mut [Value], stack: &mut Vec<Obj>) {
+    for v in fields.iter_mut() {
+        if matches!(v, Value::Composite(_)) {
+            if let Value::Composite(c) = std::mem::replace(v, Value::Unit) {
+                stack.push(c.obj);
+            }
+        }
+    }
+}
+
 impl Drop for ObjInner {
     fn drop(&mut self) {
         // Cascade-safe destruction: dismantle the owned subgraph with an explicit work stack instead
         // of letting `Rc`'s recursive drop walk a deep chain on the native stack (which overflows).
-        // We take exclusive ownership of each child that we hold the last reference to, move ITS
-        // children onto the stack, and then drop it with an already-emptied child list — so each
-        // nested `Drop` finds nothing to recurse into. Children still shared with another owner are
-        // simply released (their subgraph is not ours to dismantle).
+        // We take exclusive ownership of each object that we hold the last reference to, move ITS
+        // children AND its composite field objects onto the stack, and then drop it with emptied child
+        // and field lists — so each nested `Drop` finds nothing to recurse into. Objects still shared
+        // with another owner are simply released (their subgraph is not ours to dismantle).
         let mut stack: Vec<Obj> = self.children.borrow_mut().drain(..).collect();
+        drain_composite_fields(&mut self.fields.borrow_mut(), &mut stack);
         while let Some(obj) = stack.pop() {
             if let Ok(inner) = Rc::try_unwrap(obj.0) {
-                let grandchildren: Vec<Obj> = inner.children.borrow_mut().drain(..).collect();
-                stack.extend(grandchildren);
-                drop(inner); // child list already drained → its Drop recurses into nothing
+                let mut next: Vec<Obj> = inner.children.borrow_mut().drain(..).collect();
+                drain_composite_fields(&mut inner.fields.borrow_mut(), &mut next);
+                stack.extend(next);
+                drop(inner); // child + field lists already drained → its Drop recurses into nothing
             }
             // else: another owner remains; releasing this handle only decrements the count.
         }
@@ -136,6 +151,25 @@ impl Obj {
     #[must_use]
     pub fn field(&self, i: usize) -> Option<Value> {
         self.0.fields.borrow().get(i).cloned()
+    }
+
+    /// Borrows the full field vector read-only — used for **structural** value comparison of composite
+    /// values (never pointer identity). Panics only on a re-entrant mutable borrow, which the VM's
+    /// single-threaded, non-re-entrant field access never creates.
+    #[must_use]
+    pub fn fields_ref(&self) -> std::cell::Ref<'_, Vec<Value>> {
+        self.0.fields.borrow()
+    }
+
+    /// Replaces field `i` with `value`, returning the previous value. Used by the COW `SetField` path
+    /// **after** the object has been made uniquely owned (C01); returns `None` if `i` is out of range.
+    pub fn set_field(&self, i: usize, value: Value) -> Option<Value> {
+        let mut fields = self.0.fields.borrow_mut();
+        if i < fields.len() {
+            Some(std::mem::replace(&mut fields[i], value))
+        } else {
+            None
+        }
     }
 
     /// The number of live strong references to this object (including `self`).
@@ -248,6 +282,72 @@ mod tests {
         drop(cur); // release the tail handle; now every node is owned only by its parent's edge
         assert_eq!(root.child_count(), 1);
         drop(root); // dismantles the million-deep chain iteratively — must not overflow
+    }
+
+    #[test]
+    fn deep_nested_composite_graph_drops_without_overflow() {
+        // Records/enums nest through `fields` (as `Value::Composite`), NOT `children`. A deep chain
+        // built that way must also tear down iteratively (C03 / destruction must complete). Without the
+        // field-aware iterative drop this recurses once per level and overflows the native stack.
+        use crate::value::Composite;
+        const DEPTH: usize = 1_000_000;
+        let mut obj = Obj::new(vec![Value::Int(0)]);
+        for _ in 0..DEPTH {
+            obj = Obj::new(vec![Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj,
+            })]);
+        }
+        drop(obj); // dismantles the million-deep composite chain iteratively — must not overflow
+    }
+
+    #[test]
+    fn wide_composite_graph_drops_iteratively() {
+        // A *wide* graph (one root with many composite fields) must also tear down without recursion:
+        // depth-only handling is insufficient (CTO). The work stack grows on the heap, not the native
+        // stack. Reaching the end is the evidence.
+        use crate::value::Composite;
+        const WIDTH: usize = 200_000;
+        let mut fields = Vec::with_capacity(WIDTH);
+        for i in 0..WIDTH {
+            fields.push(Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: Obj::new(vec![Value::Int(i as i64)]),
+            }));
+        }
+        let root = Obj::new(fields);
+        drop(root); // dismantles all WIDTH composite children iteratively
+    }
+
+    #[test]
+    fn shared_nested_composite_is_not_dismantled_while_another_owner_remains() {
+        // Two records share the same nested composite via a field. Dropping one owner must only release
+        // the shared object (count-- ), not tear it down; the other owner still reads it.
+        use crate::value::Composite;
+        let shared = Obj::new(vec![Value::Int(42)]);
+        assert_eq!(shared.strong_count(), 1);
+        let a = Obj::new(vec![Value::Composite(Composite {
+            type_idx: 0,
+            variant: 0,
+            obj: shared.clone(),
+        })]);
+        let b = Obj::new(vec![Value::Composite(Composite {
+            type_idx: 0,
+            variant: 0,
+            obj: shared.clone(),
+        })]);
+        assert_eq!(shared.strong_count(), 3); // `shared` + a.field + b.field
+        drop(a);
+        assert_eq!(
+            shared.strong_count(),
+            2,
+            "dropping one owner only releases its reference"
+        );
+        assert_eq!(shared.field(0), Some(Value::Int(42)), "b's view is intact");
+        drop(b);
+        assert_eq!(shared.strong_count(), 1);
     }
 
     #[test]

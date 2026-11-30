@@ -1,0 +1,7 @@
+enum Light { Red, Green }
+fn flip(l: Light) -> Light {
+    return Light::Green
+}
+fn main() {
+    print(flip(Light::Red))
+}
