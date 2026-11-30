@@ -1,0 +1,12 @@
+record Router {
+    hostname: String,
+    asn: Int
+}
+
+fn main() {
+    let router = Router {
+        hostname: "CORE-01",
+        asn: 65001
+    }
+    print(router)
+}

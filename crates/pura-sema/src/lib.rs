@@ -1487,6 +1487,92 @@ mod tests {
         assert!(got.iter().any(|g| g == &want), "want {want}; got {got:?}");
     }
 
+    // ---- A1.1 records: semantic checks (positive + negative) ----
+
+    #[test]
+    fn record_program_analyzes_cleanly() {
+        ok("record Router { hostname: String, asn: Int }\nfn main() { let r = Router { hostname: \"x\", asn: 1 }\n print(r) }");
+        // Field access typed correctly (p.x is Int, usable in arithmetic).
+        ok("record P { x: Int }\nfn f(p: P) -> Int { return p.x + 1 }\nfn main() {}");
+        // Out-of-source-order field initializers are fine.
+        ok("record P { x: Int, y: Int }\nfn main() { let p = P { y: 2, x: 1 } }");
+    }
+
+    #[test]
+    fn record_unknown_type_is_rejected() {
+        err_has("fn main() { let p = Nope { x: 1 } }", codes::RECORD_SHAPE);
+    }
+
+    #[test]
+    fn record_missing_field_is_rejected() {
+        err_has(
+            "record P { x: Int, y: Int }\nfn main() { let p = P { x: 1 } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn record_unknown_field_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let p = P { x: 1, z: 2 } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn record_field_type_mismatch_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let p = P { x: true } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn record_field_access_on_non_record_is_rejected() {
+        err_has("fn main() { let n = 1\n let a = n.x }", codes::RECORD_SHAPE);
+    }
+
+    #[test]
+    fn record_unknown_field_access_is_rejected() {
+        err_has(
+            "record P { x: Int }\nfn main() { let p = P { x: 1 }\n let a = p.y }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn recursive_record_is_rejected() {
+        // Direct self-reference by value has no finite representation (D-5).
+        err_has(
+            "record Node { next: Node }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+        // Indirect A -> B -> A.
+        err_has(
+            "record A { b: B }\nrecord B { a: A }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    #[test]
+    fn duplicate_record_name_is_rejected() {
+        err_has(
+            "record P { x: Int }\nrecord P { y: Int }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+    }
+
+    #[test]
+    fn record_with_unknown_field_type_is_rejected() {
+        err_has("record P { x: Nope }\nfn main() {}", codes::UNKNOWN_TYPE);
+    }
+
+    #[test]
+    fn nested_records_analyze_and_print_is_allowed() {
+        // A record field of another record type; the whole thing is Printable (all components printable).
+        ok("record Inner { v: Int }\nrecord Outer { inner: Inner }\nfn main() { let o = Outer { inner: Inner { v: 1 } }\n print(o) }");
+    }
+
     #[test]
     fn minimal_main_ok() {
         ok("fn main() { let x = 2 + 2 }");

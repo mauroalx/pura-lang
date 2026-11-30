@@ -1,0 +1,2 @@
+exit=0
+Router { hostname: "CORE-01", asn: 65001 }
