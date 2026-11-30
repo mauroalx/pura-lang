@@ -82,12 +82,18 @@ impl EqBudget {
 /// — the three outcomes are distinct, so resource exhaustion is never confused with inequality (R1).
 ///
 /// Properties: **iterative** explicit-stack worklist (no native recursion over value depth — stack-safe);
-/// **resource-bounded** via [`EqBudget`] — each pop and each pushed child is charged, and string pairs are
-/// charged by length, so time and auxiliary memory are both O(budget) (R2); **no allocation-identity
-/// shortcut and no memoization** — distinct allocations with equal contents are equal, and a value
-/// containing `NaN` is unequal even to itself (IEEE preserved). Floats compare by `f64` equality.
+/// **resource-bounded** via [`EqBudget`] — see the charging model below — so time and auxiliary memory are
+/// both O(budget) (R2); **no allocation-identity shortcut and no memoization** — distinct allocations with
+/// equal contents are equal, and a value containing `NaN` is unequal even to itself (IEEE preserved).
+///
+/// **Charging model (exact, no double-counting):** [`eq_pair`] charges **1 for every visited value pair**,
+/// before comparing it — this covers *all* leaf comparisons (`Int`/`Float`/`Bool`/`Unit`, string, and
+/// type-mismatched pairs) and the visit of each composite pair. A string pair additionally charges
+/// `min(len_a, len_b)` (so its cost is proportional to length). A composite pair is seeded onto the worklist
+/// and its fields are later visited as their own `eq_pair` calls (each charged 1) — the composite is **not**
+/// charged again on pop, so nothing is double-counted. Because every push is preceded by a charge, the
+/// worklist length is ≤ the budget spent, bounding auxiliary memory (see §6b of the amendment).
 pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool, EqError> {
-    budget.charge(1)?;
     // The worklist holds pairs of composite heap objects still to compare. Each entry is two `Obj`
     // (reference-counted handles, 2 × 8 bytes) — a shallow clone that shares the allocation, never a deep
     // copy. The field guards (`fields_ref`) are borrowed only transiently per iteration, so no borrow
@@ -97,7 +103,6 @@ pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool
         return Ok(false);
     }
     while let Some((pa, pb)) = work.pop() {
-        budget.charge(1)?; // charge every popped composite-object comparison
         let pf = pa.fields_ref();
         let qf = pb.fields_ref();
         if pf.len() != qf.len() {
@@ -112,31 +117,34 @@ pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool
     Ok(true)
 }
 
-/// Compares one value pair: scalars decide immediately; a matching composite pair is **seeded** onto the
+/// Compares one value pair, **charging 1 for the visit before comparing** (every pair — scalars, strings,
+/// composites, and type-mismatched pairs — so aggregate work is fully accounted). Scalars decide
+/// immediately; a string additionally charges `min(len)`; a matching composite pair is **seeded** onto the
 /// worklist (its fields compared later) after checking nominal type + variant. No allocation-identity
-/// shortcut; floats use IEEE equality (`NaN != NaN`). Charges the budget before a string comparison (by
-/// length) and before a worklist push.
+/// shortcut; floats use IEEE equality (`NaN != NaN`).
 fn eq_pair(
     x: &Value,
     y: &Value,
     budget: &mut EqBudget,
     work: &mut Vec<(Obj, Obj)>,
 ) -> Result<bool, EqError> {
+    budget.charge(1)?; // every visited value pair is charged before its comparison
     match (x, y) {
         (Value::Int(p), Value::Int(q)) => Ok(p == q),
         (Value::Float(p), Value::Float(q)) => Ok(p == q),
         (Value::Bool(p), Value::Bool(q)) => Ok(p == q),
         (Value::Unit, Value::Unit) => Ok(true),
         (Value::Str(p), Value::Str(q)) => {
-            // String comparison cost is proportional to length: charge it (R2).
-            budget.charge(p.len().min(q.len()) as u64 + 1)?;
+            // String comparison cost is proportional to length: charge the length on top of the visit.
+            budget.charge(p.len().min(q.len()) as u64)?;
             Ok(p == q)
         }
         (Value::Composite(p), Value::Composite(q)) => {
             if p.type_idx != q.type_idx || p.variant != q.variant {
                 return Ok(false);
             }
-            budget.charge(1)?; // charge the push (bounds worklist length ⇒ auxiliary memory)
+            // Seed the fields for later comparison; each field is itself a charged `eq_pair` visit, and the
+            // push is already covered by this pair's visit charge above (no separate push charge).
             work.push((p.obj.clone(), q.obj.clone()));
             Ok(true)
         }
@@ -393,8 +401,11 @@ mod tests {
 
     #[test]
     fn structural_eq_is_stack_safe_on_deep_values() {
-        // A deeply nested pair compares without host stack overflow (iterative engine). 100k levels is far
-        // beyond any native-recursion limit; work ≈ 2·depth stays under MAX_EQ_WORK.
+        // A deeply nested pair compares without host stack overflow (iterative engine). **Depth choice:**
+        // 100k levels is already far beyond any native-recursion limit (a recursive comparator overflows a
+        // default stack at tens of thousands of frames), so it demonstrates stack-safety; it is chosen over
+        // the amendment's 1M *example* purely for test speed. Both are within the ratified budget: a 1M-deep
+        // value costs ~1_000_001 units < MAX_EQ_WORK (1_048_576); 100k costs ~100_001.
         let a = deep(100_000);
         let b = deep(100_000);
         let mut budget = EqBudget::new(MAX_EQ_WORK);
@@ -411,37 +422,101 @@ mod tests {
     }
 
     #[test]
-    fn structural_eq_bounds_work_and_fails_closed() {
-        // A comparison that needs more than the budget fails closed with LimitExceeded — never a wrong
-        // bool. Tiny budget vs a non-trivial structure.
-        let a = deep(1000);
-        let b = deep(1000);
+    fn structural_eq_exact_work_boundary() {
+        // Charging model: 1 per visited value pair. `comp(0,0,[Int,Int,Int])` costs 1 (the composite) + 3
+        // (each Int) = 4. Exact ±1 boundary: required-1 fails, required and required+1 succeed.
+        let a = comp(0, 0, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let b = comp(0, 0, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let required = 4;
         assert_eq!(
-            structural_eq(&a, &b, &mut EqBudget::new(10)),
-            Err(EqError::LimitExceeded)
+            structural_eq(&a, &b, &mut EqBudget::new(required - 1)),
+            Err(EqError::LimitExceeded),
+            "required-1 must fail closed"
         );
-        // A budget large enough succeeds (boundary: the same comparison with ample budget).
         assert_eq!(
-            structural_eq(&a, &b, &mut EqBudget::new(MAX_EQ_WORK)),
-            Ok(true)
+            structural_eq(&a, &b, &mut EqBudget::new(required)),
+            Ok(true),
+            "exactly required must succeed"
+        );
+        assert_eq!(
+            structural_eq(&a, &b, &mut EqBudget::new(required + 1)),
+            Ok(true),
+            "required+1 must succeed"
+        );
+    }
+
+    #[test]
+    fn structural_eq_wide_primitive_exhausts_small_budget() {
+        // Regression for the under-accounting finding (F1): a wide **scalar-only** composite must charge
+        // every primitive comparison. 1000 Int fields cost 1 (composite) + 1000 = 1001; a budget below that
+        // fails closed. (Before the fix, scalar comparisons were uncharged and this would wrongly succeed.)
+        let wide = || comp(0, 0, (0..1000).map(Value::Int).collect::<Vec<_>>());
+        let (a, b) = (wide(), wide());
+        assert_eq!(
+            structural_eq(&a, &b, &mut EqBudget::new(500)),
+            Err(EqError::LimitExceeded),
+            "a wide scalar composite must consume budget per field"
+        );
+        assert_eq!(
+            structural_eq(&a, &b, &mut EqBudget::new(1001)),
+            Ok(true),
+            "exactly the required work (1 + 1000) succeeds"
+        );
+        assert_eq!(
+            structural_eq(&a, &b, &mut EqBudget::new(1000)),
+            Err(EqError::LimitExceeded),
+            "one unit short fails closed"
         );
     }
 
     #[test]
     fn structural_eq_charges_string_length() {
-        // Two long equal strings cost ~length; a budget smaller than the length fails closed even though it
-        // is only a single pair — string cost is charged, not O(1).
-        let s: String = "a".repeat(10_000);
+        // A string pair costs 1 (the visit) + min(len) (the length). `comp[Str(L)]` costs 1 + 1 + L.
+        let len = 10_000u64;
+        let s: String = "a".repeat(len as usize);
         let a = comp(0, 0, vec![Value::Str(Rc::from(s.as_str()))]);
         let b = comp(0, 0, vec![Value::Str(Rc::from(s.as_str()))]);
+        let required = 1 + 1 + len; // composite visit + string visit + length
         assert_eq!(
-            structural_eq(&a, &b, &mut EqBudget::new(100)),
-            Err(EqError::LimitExceeded)
+            structural_eq(&a, &b, &mut EqBudget::new(required - 1)),
+            Err(EqError::LimitExceeded),
+            "string length is charged: one short fails closed"
         );
         assert_eq!(
-            structural_eq(&a, &b, &mut EqBudget::new(MAX_EQ_WORK)),
+            structural_eq(&a, &b, &mut EqBudget::new(required)),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn structural_eq_empty_and_mixed_composites() {
+        // Empty composite: one visit (the composite), no fields → required 1.
+        let ea = comp(0, 0, vec![]);
+        let eb = comp(0, 0, vec![]);
+        assert_eq!(
+            structural_eq(&ea, &eb, &mut EqBudget::new(0)),
+            Err(EqError::LimitExceeded)
+        );
+        assert_eq!(structural_eq(&ea, &eb, &mut EqBudget::new(1)), Ok(true));
+        // Mixed primitive + nested composite: [Int, comp(1,0,[Bool]), Int] costs 1 (outer) + 1 (Int) + 1
+        // (inner comp) + 1 (Bool) + 1 (Int) = 5.
+        let mk = || {
+            comp(
+                0,
+                0,
+                vec![
+                    Value::Int(7),
+                    comp(1, 0, vec![Value::Bool(true)]),
+                    Value::Int(9),
+                ],
+            )
+        };
+        let (a, b) = (mk(), mk());
+        assert_eq!(
+            structural_eq(&a, &b, &mut EqBudget::new(4)),
+            Err(EqError::LimitExceeded)
+        );
+        assert_eq!(structural_eq(&a, &b, &mut EqBudget::new(5)), Ok(true));
     }
 
     #[test]
@@ -467,6 +542,24 @@ mod tests {
         assert_eq!(
             structural_eq(&a, &b, &mut EqBudget::new(MAX_EQ_WORK)),
             Ok(true)
+        );
+        // Shared graph containing NaN: the shared child's NaN field makes every path unequal (no
+        // allocation-identity shortcut, even though both sides reference the same `Obj`).
+        let nan_child = crate::heap::Obj::new(vec![Value::Float(f64::NAN)]);
+        let na = comp(
+            0,
+            0,
+            vec![inner(nan_child.clone()), inner(nan_child.clone())],
+        );
+        let nb = comp(
+            0,
+            0,
+            vec![inner(nan_child.clone()), inner(nan_child.clone())],
+        );
+        assert_eq!(
+            structural_eq(&na, &nb, &mut EqBudget::new(MAX_EQ_WORK)),
+            Ok(false),
+            "a shared NaN-bearing subgraph is unequal (IEEE), not shortcut to equal"
         );
     }
 

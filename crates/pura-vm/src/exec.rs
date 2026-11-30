@@ -243,7 +243,7 @@ pub(crate) fn execute(
                 let equal = crate::value::structural_eq(
                     av,
                     bv,
-                    &mut crate::value::EqBudget::new(crate::value::MAX_EQ_WORK),
+                    &mut crate::value::EqBudget::new(limits.max_eq_work),
                 )
                 .map_err(|_| VmError::EqLimitExceeded {
                     func: func_id,
@@ -728,6 +728,103 @@ mod tests {
             VmError::StepBudgetExceeded { max: 1000 }
         );
         // Reaching here (the exec state, holding the composite, dropped without crashing) is the proof.
+    }
+
+    #[test]
+    fn composite_eq_budget_exhaustion_through_vm_for_eq_and_ne() {
+        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        // Through actual VM execution: a CompositeEq whose comparison exceeds `max_eq_work` fails with a
+        // controlled EqLimitExceeded — for BOTH `==` (ne=false) and `!=` (ne=true), so resource exhaustion
+        // is never silently turned into a Bool. Record with 3 fields ⇒ required work = 1 + 3 = 4; budget 2.
+        for ne in [false, true] {
+            let mut m = BytecodeModule::new();
+            m.type_defs.push(TypeDef::Record {
+                name: "P".to_string(),
+                fields: vec![
+                    ("a".to_string(), TypeTag::Int),
+                    ("b".to_string(), TypeTag::Int),
+                    ("c".to_string(), TypeTag::Int),
+                ],
+            });
+            let k = m.consts.intern(Const::Int(1));
+            let mut f = FunctionChunk::new("main", 0);
+            f.num_registers = 4;
+            f.ret = TypeTag::Unit;
+            f.code = vec![
+                Instr::LoadConst { dst: Reg(0), k },
+                Instr::NewRecord {
+                    dst: Reg(1),
+                    typedef: 0,
+                    field_regs: vec![Reg(0), Reg(0), Reg(0)],
+                },
+                Instr::NewRecord {
+                    dst: Reg(2),
+                    typedef: 0,
+                    field_regs: vec![Reg(0), Reg(0), Reg(0)],
+                },
+                Instr::CompositeEq {
+                    ne,
+                    dst: Reg(3),
+                    a: Reg(1),
+                    b: Reg(2),
+                },
+                Instr::Return { src: None },
+            ];
+            m.functions.push(f);
+            let host = NativeHost::new();
+            let reg = host.registry();
+            let v = verify(&m, &reg).expect("verifies");
+            let mut out = std::io::sink();
+            let limits = Limits {
+                max_eq_work: 2,
+                ..Limits::default()
+            };
+            assert!(
+                matches!(
+                    run(&v, &host, &mut out, &limits).unwrap_err(),
+                    VmError::EqLimitExceeded { .. }
+                ),
+                "ne={ne}: budget exhaustion must be a controlled EqLimitExceeded"
+            );
+        }
+    }
+
+    #[test]
+    fn composite_eq_within_budget_runs_through_vm() {
+        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        // The same comparison with an ample budget returns normally (sanity that the tiny-budget failure
+        // above is the budget, not a structural error).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "P".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let k = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 4;
+        f.ret = TypeTag::Unit;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(0), k },
+            Instr::NewRecord {
+                dst: Reg(1),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::NewRecord {
+                dst: Reg(2),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::CompositeEq {
+                ne: false,
+                dst: Reg(3),
+                a: Reg(1),
+                b: Reg(2),
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert_eq!(verified_run(&m, &Limits::default()).unwrap(), Value::Unit);
     }
 
     #[test]
