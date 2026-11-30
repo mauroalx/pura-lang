@@ -1,0 +1,9 @@
+record Inner { v: Int }
+record Outer { inner: Inner }
+fn main() {
+    var o = Outer { inner: Inner { v: 1 } }
+    var alias = o
+    o.inner.v = 99
+    print(o.inner.v)
+    print(alias.inner.v)
+}

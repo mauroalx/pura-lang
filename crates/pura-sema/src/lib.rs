@@ -143,6 +143,16 @@ pub struct RecordDef {
     pub fields: Vec<(String, Ty)>,
 }
 
+/// The root binding of an lvalue expression (`x` in `x`, `x.a`, `x.a.b`, …), or `None` if the lvalue is
+/// not rooted in a name (not a valid assignment target).
+fn lvalue_root(e: &Expr) -> Option<&Ident> {
+    match e {
+        Expr::Name(id) => Some(id),
+        Expr::Field { base, .. } => lvalue_root(base),
+        _ => None,
+    }
+}
+
 /// Signature of a declared function.
 struct FuncSig {
     params: Vec<Ty>,
@@ -961,6 +971,10 @@ impl Analyzer {
                 self.check_assign(target, value);
                 false
             }
+            Stmt::SetField { target, value, .. } => {
+                self.check_set_field(target, value);
+                false
+            }
             Stmt::If {
                 cond,
                 then_block,
@@ -1003,6 +1017,42 @@ impl Analyzer {
                 codes::COND_NOT_BOOL,
                 format!("condition must be `Bool`, found `{}`", ty.name()),
                 cond.span(),
+            );
+        }
+    }
+
+    /// Checks a field assignment `lvalue.field = value` (A1.1): the lvalue must be a field access whose
+    /// field type accepts the value, and the **root binding must be mutable (`var`)** — field mutation is
+    /// a mutation of the binding (RFC-0003 C-ALPHA-TYPE-1; mutability is binding-level, enforced here in
+    /// semantic analysis, not in the bytecode verifier).
+    fn check_set_field(&mut self, target: &Expr, value: &Expr) {
+        let value_ty = self.infer_expr(value);
+        // Infer (and type-check) the lvalue — reports non-record base / unknown field.
+        let target_ty = self.infer_expr(target);
+        // The root of the lvalue must be a mutable binding.
+        if let Some(root) = lvalue_root(target) {
+            if let Some(res) = self.resolve(&root.name) {
+                if !res.mutable {
+                    self.error(
+                        codes::ASSIGN_IMMUTABLE,
+                        format!(
+                            "cannot assign to a field of immutable `{}` (use `var`)",
+                            root.name
+                        ),
+                        root.span,
+                    );
+                }
+            }
+        }
+        if target_ty != Ty::Error && value_ty != Ty::Error && target_ty != value_ty {
+            self.error(
+                codes::ASSIGN_TYPE,
+                format!(
+                    "cannot assign `{}` to a field of type `{}`",
+                    value_ty.name(),
+                    target_ty.name()
+                ),
+                target.span(),
             );
         }
     }
@@ -1457,6 +1507,7 @@ fn stmt_span(st: &Stmt) -> Span {
     match st {
         Stmt::Binding { span, .. }
         | Stmt::Assign { span, .. }
+        | Stmt::SetField { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Return { span, .. } => *span,
@@ -2022,6 +2073,10 @@ mod tests {
                 Stmt::While { cond, body, .. } => {
                     walk_expr(cond, out);
                     walk_block(body, out);
+                }
+                Stmt::SetField { target, value, .. } => {
+                    walk_expr(target, out);
+                    walk_expr(value, out);
                 }
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {

@@ -107,6 +107,13 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// Field assignment `lvalue.field = expr` (A1.1). `target` is a field-access lvalue; the root binding
+    /// must be `var`. Lowered with copy-on-write write-back so value semantics are preserved.
+    SetField {
+        target: Expr,
+        value: Expr,
+        span: Span,
+    },
     If {
         cond: Expr,
         then_block: Block,
@@ -373,6 +380,13 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
         Stmt::Const(c) => const_sexpr(c, s),
         Stmt::Assign { target, value, .. } => {
             s.push_str(&format!("(assign {} ", target.name));
+            expr_sexpr(value, s);
+            s.push(')');
+        }
+        Stmt::SetField { target, value, .. } => {
+            s.push_str("(set-field ");
+            expr_sexpr(target, s);
+            s.push(' ');
             expr_sexpr(value, s);
             s.push(')');
         }

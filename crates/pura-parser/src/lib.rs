@@ -571,31 +571,33 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign_or_expr(&mut self) -> Option<Stmt> {
-        // assignment: IDENT '=' expr  (identifier target only; '==' does not count)
-        if let TokenKind::Ident(name) = self.peek().clone() {
-            if matches!(
-                self.toks.get(self.pos + 1).map(|t| &t.kind),
-                Some(TokenKind::Eq)
-            ) {
-                let target_span = self.peek_span();
-                self.bump(); // ident
-                self.bump(); // '='
-                let target_id = self.fresh();
-                let value = self.parse_expr()?;
-                let span = target_span.to(value.span());
-                self.terminate_stmt();
-                return Some(Stmt::Assign {
-                    target: Ident {
-                        id: target_id,
-                        name,
-                        span: target_span,
-                    },
+        // Parse the leading expression, then decide: an `=` makes it an assignment whose left side must
+        // be an lvalue — a variable (`x = …`) or a field path (`x.f = …`, A1.1). `==` is a comparison,
+        // handled inside `parse_expr`, so it never reaches the `=` check here.
+        let e = self.parse_expr()?;
+        if matches!(self.peek(), TokenKind::Eq) {
+            let eq_span = self.peek_span();
+            self.bump(); // '='
+            let value = self.parse_expr()?;
+            let span = e.span().to(value.span());
+            self.terminate_stmt();
+            return match e {
+                Expr::Name(target) => Some(Stmt::Assign {
+                    target,
                     value,
                     span,
-                });
-            }
+                }),
+                Expr::Field { .. } => Some(Stmt::SetField {
+                    target: e,
+                    value,
+                    span,
+                }),
+                _ => {
+                    self.error("S0009", "invalid assignment target", eq_span);
+                    None
+                }
+            };
         }
-        let e = self.parse_expr()?;
         self.terminate_stmt();
         Some(Stmt::Expr(e))
     }
@@ -883,6 +885,7 @@ fn stmt_span(s: &Stmt) -> Span {
     match s {
         Stmt::Binding { span, .. }
         | Stmt::Assign { span, .. }
+        | Stmt::SetField { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Return { span, .. } => *span,

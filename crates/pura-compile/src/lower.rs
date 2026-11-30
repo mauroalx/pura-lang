@@ -323,6 +323,11 @@ impl<'a> Lowerer<'a> {
                 self.emit(Instr::Move { dst, src: r }, *span);
                 Some(())
             }
+            Stmt::SetField {
+                target,
+                value,
+                span,
+            } => self.lower_set_field(target, value, *span),
             Stmt::Return { value, span } => {
                 let src = match value {
                     Some(e) => Some(self.lower_expr(e)?),
@@ -491,6 +496,57 @@ impl<'a> Lowerer<'a> {
             span,
         );
         Some(dst)
+    }
+
+    /// Lowers `target.field = value` with copy-on-write write-back along the field path.
+    ///
+    /// The new value is evaluated first (source order), then written into the lvalue. For a nested
+    /// path `p.a.b = v`, the write propagates upward: `SetField` on each level copies that level
+    /// (if shared) and the possibly-new object is written back into its own lvalue, so aliases of
+    /// any outer object are left untouched. See [`Self::assign_into_lvalue`].
+    fn lower_set_field(&mut self, target: &Expr, value: &Expr, span: Span) -> Option<()> {
+        let value_reg = self.lower_expr(value)?;
+        self.assign_into_lvalue(target, value_reg, span)
+    }
+
+    /// Writes `value_reg` into the lvalue `target`.
+    ///
+    /// - A leaf `Name` lvalue resolves to the variable's own register, so a redundant self-`Move`
+    ///   is skipped; otherwise the value is moved into the variable's register.
+    /// - A `Field` lvalue loads its base into a register, `SetField`s the resolved slot (which is
+    ///   copy-on-write on that register), then recurses to write the possibly-new base back into
+    ///   ITS lvalue. Recursion terminates at the leaf `Name`.
+    fn assign_into_lvalue(&mut self, target: &Expr, value_reg: Reg, span: Span) -> Option<()> {
+        match target {
+            Expr::Name(ident) => {
+                let sym = self.model.use_symbol(ident.id)?;
+                let dst = *self.reg_of.get(&sym)?;
+                if dst != value_reg {
+                    self.emit(Instr::Move { dst, src: value_reg }, span);
+                }
+                Some(())
+            }
+            Expr::Field { base, field, .. } => {
+                let base_reg = self.lower_expr(base)?;
+                let Ty::Record(idx) = self.model.expr_type(base.id())? else {
+                    return None;
+                };
+                let slot = self.model.record_defs()[idx as usize]
+                    .fields
+                    .iter()
+                    .position(|(n, _)| n == &field.name)? as u16;
+                self.emit(
+                    Instr::SetField {
+                        target: base_reg,
+                        field_idx: slot,
+                        value: value_reg,
+                    },
+                    span,
+                );
+                self.assign_into_lvalue(base, base_reg, span)
+            }
+            _ => None,
+        }
     }
 
     /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
@@ -747,6 +803,51 @@ mod tests {
             .filter(|i| matches!(i, Instr::Move { .. }))
             .count();
         assert!(moves >= 2, "code: {:?}", f.code);
+    }
+
+    #[test]
+    fn field_assignment_lowers_to_single_setfield_writing_the_binding() {
+        // `var p = Point{..}; p.x = 50` — a direct field write is one COW `SetField` on the
+        // binding's own register; the leaf write-back is the identity register, so no self-`Move`.
+        let r = lower(
+            "record Point { x: Int, y: Int }\nfn main() {\n  var p = Point { x: 10, y: 20 }\n  p.x = 50\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let setfields: Vec<_> = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::SetField { .. }))
+            .collect();
+        assert_eq!(setfields.len(), 1, "code: {:?}", f.code);
+        assert!(
+            matches!(setfields[0], Instr::SetField { field_idx: 0, .. }),
+            "slot of `x` is 0: {:?}",
+            setfields[0]
+        );
+    }
+
+    #[test]
+    fn nested_field_assignment_lowers_to_setfield_writeback_chain() {
+        // `o.inner.v = 99` propagates copy-on-write upward: load `o.inner` (GetField), `SetField`
+        // its `v`, then `SetField` the (possibly new) inner back into `o` — two writes, no stray
+        // `Move` of the inner over the outer binding.
+        let r = lower(
+            "record Inner { v: Int }\nrecord Outer { inner: Inner }\nfn main() {\n  var o = Outer { inner: Inner { v: 1 } }\n  o.inner.v = 99\n}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        let setfields = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::SetField { .. }))
+            .count();
+        assert_eq!(setfields, 2, "write-back chain is two SetFields: {:?}", f.code);
+        assert!(
+            f.code.iter().any(|i| matches!(i, Instr::GetField { .. })),
+            "the inner base is loaded with GetField: {:?}",
+            f.code
+        );
     }
 
     #[test]
