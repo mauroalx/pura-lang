@@ -343,6 +343,13 @@ pub enum Instr {
         arms: Vec<(u16, CodeOffset)>,
         default: CodeOffset,
     },
+    /// `dst := (a == b)` (or `a != b` when `ne`) by **structural** equality of two composites (A1.2 /
+    /// CP6). Pre: `a` and `b` are composites of the **same** module-local type (verifier), and that type is
+    /// `Equatable`. Equality is computed by the single fallible, resource-bounded engine
+    /// (`structural_eq` + `EqBudget`); exceeding the work budget is a controlled runtime error for **both**
+    /// `==` and `!=`, never a silent result. No allocation-identity shortcut (IEEE `NaN` preserved). Writes
+    /// `dst` with a `Bool`.
+    CompositeEq { ne: bool, dst: Reg, a: Reg, b: Reg },
 }
 
 // ---- Module / function model -----------------------------------------------------------

@@ -1123,6 +1123,25 @@ impl Analyzer {
         }
     }
 
+    /// Whether `ty` is `Equatable` (A1.2 / CP6): every primitive is Equatable (Int/Bool/Str/Unit, and
+    /// Float via IEEE); a composite is Equatable iff **all** its field / variant-payload component types are
+    /// Equatable (recursive; the composite graph is acyclic so this terminates). `Error` is Equatable
+    /// (poison). This is the **same rule** the bytecode verifier derives over the type-def section (CP6/R3),
+    /// keeping semantic analysis and verification consistent.
+    fn ty_is_equatable(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Record(idx) => self.records[idx as usize]
+                .fields
+                .iter()
+                .all(|(_, fty)| self.ty_is_equatable(*fty)),
+            Ty::Enum(idx) => self.enums[idx as usize]
+                .variants
+                .iter()
+                .all(|v| v.payloads.iter().all(|pty| self.ty_is_equatable(*pty))),
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => true,
+        }
+    }
+
     // ---- const declarations ------------------------------------------------------------
 
     fn check_const_decl(&mut self, c: &ConstDecl) -> Ty {
@@ -1642,19 +1661,21 @@ impl Analyzer {
             }
             BinOp::Eq | BinOp::Ne => {
                 if matches!(lt, Ty::Record(_) | Ty::Enum(_)) && lt == rt {
-                    // Structural equality for records/enums is specified (Equatable, C-ALPHA-TYPE) and the
-                    // runtime engine exists, but there is no surface `==` opcode yet; reject fail-closed
-                    // rather than emit code the lowerer cannot produce. See KNOWN_LIMITATIONS (A1).
-                    self.error(
-                        codes::OPERAND_TYPE,
-                        format!(
-                            "equality on `{}` values is not supported in this build (structural \
-                             equality for records and enums is specified but not yet implemented)",
-                            lt.name()
-                        ),
-                        span,
-                    );
-                    Ty::Bool
+                    // Structural equality for records/enums (A1.2 / CP6, ratified). Requires the type to be
+                    // Equatable (all component types Equatable) — always true in A1, enforced for the future.
+                    if self.ty_is_equatable(lt) {
+                        Ty::Bool
+                    } else {
+                        self.error(
+                            codes::OPERAND_TYPE,
+                            format!(
+                                "`{}` is not Equatable (a field/payload component type is not Equatable)",
+                                lt.name()
+                            ),
+                            span,
+                        );
+                        Ty::Bool
+                    }
                 } else if lt == rt && lt != Ty::Unit {
                     Ty::Bool
                 } else {
@@ -2442,15 +2463,19 @@ mod tests {
     }
 
     #[test]
-    fn composite_equality_is_rejected_fail_closed() {
-        // Structural `==`/`!=` on records/enums is specified (Equatable) but has no surface opcode yet;
-        // sema rejects it cleanly (E0016) rather than letting lowering fail internally (KL-0015).
+    fn composite_equality_is_accepted_same_type_and_equatable() {
+        // CP6: structural `==`/`!=` on records/enums of the SAME nominal type type-checks to `Bool`
+        // (Equatable always holds in A1). Nested composites too.
+        ok("record P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }");
+        ok("enum E { A, B }\nfn main() { let c = E::A != E::B }");
+        ok("enum E { A, B(Int) }\nrecord R { e: E, n: Int }\nfn f(a: R, b: R) -> Bool { return a == b }\nfn main() {}");
+    }
+
+    #[test]
+    fn composite_equality_different_nominal_types_is_rejected() {
+        // Operands of different nominal composite types are not comparable (sema `lt != rt` → E0016).
         err_has(
-            "record P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }",
-            codes::OPERAND_TYPE,
-        );
-        err_has(
-            "enum E { A, B }\nfn main() { let c = E::A != E::B }",
+            "record A { x: Int }\nrecord B { x: Int }\nfn main() { let a = A { x: 1 }\n let b = B { x: 1 }\n let c = a == b }",
             codes::OPERAND_TYPE,
         );
     }

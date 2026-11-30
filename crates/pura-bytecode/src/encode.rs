@@ -197,6 +197,7 @@ mod op {
     pub const GET_TAG: u8 = 20;
     pub const GET_PAYLOAD: u8 = 21;
     pub const MATCH_DISPATCH: u8 = 22;
+    pub const COMPOSITE_EQ: u8 = 23;
 }
 
 /// Constant tag bytes (stable).
@@ -578,6 +579,7 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
         Instr::FloatCmp { op, dst, a, b } => enc_cmp(w, op::FLOAT_CMP, op, dst, a, b),
         Instr::BoolEq { ne, dst, a, b } => enc_eq(w, op::BOOL_EQ, ne, dst, a, b),
         Instr::StrEq { ne, dst, a, b } => enc_eq(w, op::STR_EQ, ne, dst, a, b),
+        Instr::CompositeEq { ne, dst, a, b } => enc_eq(w, op::COMPOSITE_EQ, ne, dst, a, b),
         Instr::Jump { target } => {
             w.u8(op::JUMP);
             w.u32(target.0);
@@ -680,6 +682,16 @@ fn enc_cmp(w: &mut Writer, opcode: u8, op: CmpOp, dst: Reg, a: Reg, b: Reg) {
     w.reg(dst);
     w.reg(a);
     w.reg(b);
+}
+
+/// Decodes a strict boolean flag: exactly `0` or `1`. Any other byte is a controlled `BadTag`
+/// (fail-closed), used where the format requires a canonical flag (e.g. `CompositeEq`'s `ne`).
+fn dec_bool(v: u8, what: &'static str) -> Result<bool, DecodeError> {
+    match v {
+        0 => Ok(false),
+        1 => Ok(true),
+        value => Err(DecodeError::BadTag { what, value }),
+    }
 }
 
 fn enc_eq(w: &mut Writer, opcode: u8, ne: bool, dst: Reg, a: Reg, b: Reg) {
@@ -1013,6 +1025,14 @@ fn dec_instr(r: &mut Reader) -> Result<Instr, DecodeError> {
             a: r.reg()?,
             b: r.reg()?,
         },
+        // CompositeEq validates its `ne` flag strictly (0 or 1 only) — a stricter contract than the
+        // primitive eq ops, per the ratified amendment (R4 malformed-bytecode coverage).
+        op::COMPOSITE_EQ => Instr::CompositeEq {
+            ne: dec_bool(r.u8()?, "composite-eq ne flag")?,
+            dst: r.reg()?,
+            a: r.reg()?,
+            b: r.reg()?,
+        },
         op::JUMP => Instr::Jump {
             target: crate::CodeOffset(r.u32()?),
         },
@@ -1302,6 +1322,57 @@ mod tests {
         let bytes = enc(&m);
         let back = decode(&bytes).expect("decodes");
         assert!(modules_eq(&m, &back), "round-trip must be identity");
+    }
+
+    #[test]
+    fn composite_eq_round_trips_both_flags() {
+        for ne in [false, true] {
+            let mut m = BytecodeModule::new();
+            let mut f = FunctionChunk::new("f", 0);
+            f.num_registers = 3;
+            f.ret = TypeTag::Bool;
+            f.code = vec![
+                Instr::CompositeEq {
+                    ne,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                Instr::Return { src: Some(Reg(2)) },
+            ];
+            m.functions.push(f);
+            let back = decode(&enc(&m)).expect("decodes");
+            assert!(
+                modules_eq(&m, &back),
+                "CompositeEq round-trip identity (ne={ne})"
+            );
+        }
+    }
+
+    #[test]
+    fn composite_eq_rejects_non_canonical_ne_flag() {
+        // The `ne` flag must be exactly 0 or 1 (R4 malformed-bytecode coverage): any other byte is a
+        // controlled BadTag, never a lenient "nonzero = true".
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 3;
+        f.ret = TypeTag::Bool;
+        f.code = vec![Instr::CompositeEq {
+            ne: false,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        }];
+        m.functions.push(f);
+        let mut bytes = enc(&m);
+        // In this minimal module the only byte equal to the opcode value is the opcode itself; the next
+        // byte is its `ne` flag. Set it to a non-canonical 2.
+        let pos = bytes
+            .iter()
+            .position(|&x| x == op::COMPOSITE_EQ)
+            .expect("opcode present");
+        bytes[pos + 1] = 2;
+        assert!(matches!(decode(&bytes), Err(DecodeError::BadTag { .. })));
     }
 
     #[test]

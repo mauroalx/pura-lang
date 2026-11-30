@@ -1090,6 +1090,8 @@ impl<'a> Lowerer<'a> {
                     Ty::Float => Instr::FloatCmp { op: cmp, dst, a, b },
                     Ty::Bool => Instr::BoolEq { ne, dst, a, b },
                     Ty::Str => Instr::StrEq { ne, dst, a, b },
+                    // Composite structural equality (A1.2 / CP6): the fallible, resource-bounded engine.
+                    Ty::Record(_) | Ty::Enum(_) => Instr::CompositeEq { ne, dst, a, b },
                     _ => return None,
                 }
             }
@@ -1297,6 +1299,31 @@ mod tests {
             .filter(|i| matches!(i, Instr::GetTag { .. }))
             .count();
         assert_eq!(tags, 1, "only the non-final arm tests a tag: {:?}", f.code);
+    }
+
+    #[test]
+    fn composite_equality_lowers_to_compositeeq() {
+        // `a == b` / `a != b` on records (or enums) lower to the CompositeEq opcode, carrying `ne`.
+        let r = lower(
+            "record P { x: Int }\nfn f(a: P, b: P) -> Bool { return a == b }\nfn g(a: P, b: P) -> Bool { return a != b }\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.code
+                .iter()
+                .any(|i| matches!(i, Instr::CompositeEq { ne: false, .. })),
+            "`==` → CompositeEq{{ne:false}}: {:?}",
+            f.code
+        );
+        let g = r.module.function(FuncIdx(1)).unwrap();
+        assert!(
+            g.code
+                .iter()
+                .any(|i| matches!(i, Instr::CompositeEq { ne: true, .. })),
+            "`!=` → CompositeEq{{ne:true}}: {:?}",
+            g.code
+        );
     }
 
     #[test]

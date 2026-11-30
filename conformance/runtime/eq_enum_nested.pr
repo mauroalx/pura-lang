@@ -1,0 +1,9 @@
+enum E { A, B(Int) }
+record R { e: E, n: Int }
+fn main() {
+    print(E::B(5) == E::B(5))
+    print(E::B(5) == E::B(6))
+    print(E::A == E::B(1))
+    print(R { e: E::A, n: 1 } == R { e: E::A, n: 1 })
+    print(R { e: E::B(2), n: 1 } == R { e: E::B(3), n: 1 })
+}

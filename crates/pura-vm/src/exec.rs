@@ -233,6 +233,25 @@ pub(crate) fn execute(
                 f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
                 f.pc += 1;
             }
+            Instr::CompositeEq { ne, dst, a, b } => {
+                let f = top(&mut state);
+                // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
+                // well-defined). The single fallible engine computes structural equality; a budget exhaust
+                // is a controlled error for BOTH `==` and `!=`, never a silent result.
+                let av = f.read(a, pcu)?;
+                let bv = f.read(b, pcu)?;
+                let equal = crate::value::structural_eq(
+                    av,
+                    bv,
+                    &mut crate::value::EqBudget::new(crate::value::MAX_EQ_WORK),
+                )
+                .map_err(|_| VmError::EqLimitExceeded {
+                    func: func_id,
+                    pc: pcu,
+                })?;
+                f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                f.pc += 1;
+            }
             Instr::Jump { target } => {
                 top(&mut state).pc = target.0 as usize;
             }

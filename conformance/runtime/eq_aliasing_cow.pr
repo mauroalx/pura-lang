@@ -1,0 +1,9 @@
+record P { x: Int, y: Int }
+fn main() {
+    var a = P { x: 1, y: 2 }
+    let snapshot = a
+    a.x = 99
+    print(a == snapshot)
+    print(a == P { x: 99, y: 2 })
+    print(snapshot == P { x: 1, y: 2 })
+}

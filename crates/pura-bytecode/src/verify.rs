@@ -573,6 +573,10 @@ pub fn verify_with_limits<'a>(
     // is a DAG (no recursive composite types — D-5). Done once, before the per-function analyses.
     check_type_defs(&module.type_defs)?;
     let n_type_defs = module.type_defs.len();
+    // Equatable capability per type-def, derived once over the now-acyclic graph (CP6 / R3). Consulted by
+    // `CompositeEq` verification; the same rule is applied in semantic analysis (sema derives it over its
+    // own record/enum tables), keeping the two layers consistent.
+    let type_equatable = compute_type_equatable(&module.type_defs);
 
     // Function arities, for validating `Call` against its callee (independent of call order).
     let func_arities: Vec<u16> = module.functions.iter().map(|f| f.arity).collect();
@@ -621,6 +625,7 @@ pub fn verify_with_limits<'a>(
             &func_rets,
             &const_types,
             &module.type_defs,
+            &type_equatable,
             natives,
             limits,
             &mut work,
@@ -694,6 +699,57 @@ fn check_type_defs(type_defs: &[TypeDef]) -> Result<(), VerifyError> {
     Ok(())
 }
 
+/// The composite component type tags of a type-def (record field types / all enum variant payload types).
+fn type_components(def: &TypeDef) -> Vec<TypeTag> {
+    match def {
+        TypeDef::Record { fields, .. } => fields.iter().map(|(_, t)| *t).collect(),
+        TypeDef::Enum { variants, .. } => variants
+            .iter()
+            .flat_map(|v| v.payloads.iter().copied())
+            .collect(),
+    }
+}
+
+/// Derives, **once**, whether each type-def is `Equatable`: every field / variant-payload component type is
+/// Equatable (all primitives are Equatable; a composite recurses). Memoized per index via an **explicit-stack
+/// post-order** walk — no native recursion — over the graph already proven **acyclic** and in-range by
+/// [`check_type_defs`], so it is O(N + components) and cannot overflow (R3). Called once per module verify.
+fn compute_type_equatable(type_defs: &[TypeDef]) -> Vec<bool> {
+    let n = type_defs.len();
+    let mut eq: Vec<Option<bool>> = vec![None; n];
+    for start in 0..n {
+        if eq[start].is_some() {
+            continue;
+        }
+        let mut stack = vec![start];
+        while let Some(&i) = stack.last() {
+            if eq[i].is_some() {
+                stack.pop();
+                continue;
+            }
+            let comps = type_components(&type_defs[i]);
+            // Resolve any not-yet-computed composite child first (post-order); the acyclic guarantee means
+            // this terminates without a visiting/cycle guard.
+            let pending = comps.iter().find_map(|t| match t {
+                TypeTag::Composite(j) if eq[*j as usize].is_none() => Some(*j as usize),
+                _ => None,
+            });
+            if let Some(child) = pending {
+                stack.push(child);
+                continue;
+            }
+            // All composite children resolved: Equatable iff every component is Equatable (primitives are).
+            let result = comps.iter().all(|t| match t {
+                TypeTag::Composite(j) => eq[*j as usize] == Some(true),
+                _ => true,
+            });
+            eq[i] = Some(result);
+            stack.pop();
+        }
+    }
+    eq.into_iter().map(|o| o.unwrap_or(false)).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_function(
     func: &FunctionChunk,
@@ -704,6 +760,7 @@ fn verify_function(
     func_rets: &[ValTy],
     const_types: &[ValTy],
     type_defs: &[TypeDef],
+    type_equatable: &[bool],
     natives: &NativeRegistry,
     limits: &VerifyLimits,
     work: &mut u64,
@@ -757,6 +814,7 @@ fn verify_function(
         params,
         func_params,
         type_defs,
+        type_equatable,
         limits,
         work,
         obligations,
@@ -1042,7 +1100,8 @@ fn transfer(
         | Instr::IntCmp { dst, .. }
         | Instr::FloatCmp { dst, .. }
         | Instr::BoolEq { dst, .. }
-        | Instr::StrEq { dst, .. } => {
+        | Instr::StrEq { dst, .. }
+        | Instr::CompositeEq { dst, .. } => {
             out.insert(dst.0, AbsTy::Ty(ValTy::Bool));
         }
         Instr::Call { dst, func, .. } => {
@@ -1129,6 +1188,7 @@ fn check_composite_op(
     state: &FrameMap,
     params: &[ValTy],
     type_defs: &[TypeDef],
+    type_equatable: &[bool],
     fi: u32,
     pc: u32,
 ) -> Result<(), VerifyError> {
@@ -1247,6 +1307,18 @@ fn check_composite_op(
                 }
             }
         }
+        Instr::CompositeEq { a, b, .. } => {
+            // Both operands must be composites of the SAME module-local type (nominal compatibility,
+            // consistent with sema `lt == rt`), and that type must be Equatable (CP6).
+            let ta = composite_idx(a.0)?;
+            let tb = composite_idx(b.0)?;
+            if ta != tb {
+                return Err(err("CompositeEq operands are different composite types"));
+            }
+            if !type_equatable[ta as usize] {
+                return Err(err("CompositeEq on a non-Equatable composite type"));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1262,6 +1334,7 @@ fn check_reads_and_types(
     params: &[ValTy],
     func_params: &[Vec<ValTy>],
     type_defs: &[TypeDef],
+    type_equatable: &[bool],
     limits: &VerifyLimits,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
@@ -1298,8 +1371,9 @@ fn check_reads_and_types(
                 | Instr::GetTag { .. }
                 | Instr::GetPayload { .. }
                 | Instr::MatchDispatch { .. }
+                | Instr::CompositeEq { .. }
         ) {
-            check_composite_op(instr, state, params, type_defs, fi, pcu)?;
+            check_composite_op(instr, state, params, type_defs, type_equatable, fi, pcu)?;
             continue;
         }
         match *instr {
@@ -1391,7 +1465,8 @@ fn check_reads_and_types(
             | Instr::NewEnum { .. }
             | Instr::GetTag { .. }
             | Instr::GetPayload { .. }
-            | Instr::MatchDispatch { .. } => unreachable!("composite ops checked above"),
+            | Instr::MatchDispatch { .. }
+            | Instr::CompositeEq { .. } => unreachable!("composite ops checked above"),
         }
     }
     Ok(())
@@ -1600,7 +1675,8 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         Instr::IntCmp { dst, a, b, .. }
         | Instr::FloatCmp { dst, a, b, .. }
         | Instr::BoolEq { dst, a, b, .. }
-        | Instr::StrEq { dst, a, b, .. } => vec![dst.0, a.0, b.0],
+        | Instr::StrEq { dst, a, b, .. }
+        | Instr::CompositeEq { dst, a, b, .. } => vec![dst.0, a.0, b.0],
         Instr::Jump { .. } => vec![],
         Instr::JumpIfFalse { cond, .. } => vec![cond.0],
         Instr::Call { base, dst, .. } | Instr::CallNative { base, dst, .. } => vec![base.0, dst.0],
@@ -1763,6 +1839,107 @@ mod tests {
             Instr::Return { src: None },
         ];
         m.functions.push(f);
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CompositeContract { .. }
+        ));
+    }
+
+    #[test]
+    fn composite_eq_same_type_verifies() {
+        use crate::TypeDef;
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let ki = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 4;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(0), k: ki },
+            Instr::NewRecord {
+                dst: Reg(1),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::NewRecord {
+                dst: Reg(2),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::CompositeEq {
+                ne: false,
+                dst: Reg(3),
+                a: Reg(1),
+                b: Reg(2),
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert!(verify(&m, &empty_registry()).is_ok());
+    }
+
+    #[test]
+    fn composite_eq_different_types_is_rejected() {
+        use crate::TypeDef;
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "A".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        }); // 0
+        m.type_defs.push(TypeDef::Record {
+            name: "B".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        }); // 1 — different nominal type
+        let ki = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 4;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(0), k: ki },
+            Instr::NewRecord {
+                dst: Reg(1),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::NewRecord {
+                dst: Reg(2),
+                typedef: 1,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::CompositeEq {
+                ne: false,
+                dst: Reg(3),
+                a: Reg(1),
+                b: Reg(2),
+            }, // A vs B
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CompositeContract { .. }
+        ));
+    }
+
+    #[test]
+    fn composite_eq_on_non_composite_is_rejected() {
+        let m = int_const_module(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: crate::ConstIdx(0),
+                },
+                Instr::CompositeEq {
+                    ne: false,
+                    dst: Reg(1),
+                    a: Reg(0),
+                    b: Reg(0),
+                },
+                Instr::Return { src: None },
+            ],
+            2,
+        );
         assert!(matches!(
             verify(&m, &empty_registry()).unwrap_err(),
             VerifyError::CompositeContract { .. }

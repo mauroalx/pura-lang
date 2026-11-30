@@ -1,0 +1,7 @@
+record F { v: Float }
+fn main() {
+    let nan = 0.0 / 0.0
+    let a = F { v: nan }
+    print(a == a)
+    print(F { v: 1.5 } == F { v: 1.5 })
+}
