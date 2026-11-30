@@ -1,0 +1,13 @@
+record Point { x: Int, y: Int }
+enum Shape { Empty, At(Point) }
+fn sum(s: Shape) -> Int {
+    return match s {
+        Empty => 0,
+        At(p) => p.x + p.y
+    }
+}
+fn main() {
+    print(sum(Shape::At(Point { x: 3, y: 4 })))
+    print(sum(Shape::Empty))
+    print(Shape::At(Point { x: 1, y: 2 }))
+}

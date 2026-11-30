@@ -1,0 +1,15 @@
+enum Status { Offline, Online(Int) }
+record Server { name: String, status: Status }
+fn code(s: Server) -> Int {
+    return match s.status {
+        Offline => 0,
+        Online(c) => c
+    }
+}
+fn main() {
+    let s = Server { name: "core", status: Status::Online(65001) }
+    print(s.name)
+    print(code(s))
+    let d = Server { name: "edge", status: Status::Offline }
+    print(code(d))
+}

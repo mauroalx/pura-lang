@@ -1,0 +1,4 @@
+exit=0
+7
+0
+Shape::At(Point { x: 1, y: 2 })

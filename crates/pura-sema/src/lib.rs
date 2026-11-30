@@ -1641,7 +1641,21 @@ impl Analyzer {
                 }
             }
             BinOp::Eq | BinOp::Ne => {
-                if lt == rt && lt != Ty::Unit {
+                if matches!(lt, Ty::Record(_) | Ty::Enum(_)) && lt == rt {
+                    // Structural equality for records/enums is specified (Equatable, C-ALPHA-TYPE) and the
+                    // runtime engine exists, but there is no surface `==` opcode yet; reject fail-closed
+                    // rather than emit code the lowerer cannot produce. See KNOWN_LIMITATIONS (A1).
+                    self.error(
+                        codes::OPERAND_TYPE,
+                        format!(
+                            "equality on `{}` values is not supported in this build (structural \
+                             equality for records and enums is specified but not yet implemented)",
+                            lt.name()
+                        ),
+                        span,
+                    );
+                    Ty::Bool
+                } else if lt == rt && lt != Ty::Unit {
                     Ty::Bool
                 } else {
                     self.binop_error(op, lt, rt, span);
@@ -2424,6 +2438,20 @@ mod tests {
         err_has(
             "const K = match true { _ => 1 }\nfn main() {}",
             codes::NON_CONST,
+        );
+    }
+
+    #[test]
+    fn composite_equality_is_rejected_fail_closed() {
+        // Structural `==`/`!=` on records/enums is specified (Equatable) but has no surface opcode yet;
+        // sema rejects it cleanly (E0016) rather than letting lowering fail internally (KL-0015).
+        err_has(
+            "record P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }",
+            codes::OPERAND_TYPE,
+        );
+        err_has(
+            "enum E { A, B }\nfn main() { let c = E::A != E::B }",
+            codes::OPERAND_TYPE,
         );
     }
 
