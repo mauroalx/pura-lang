@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use pura_ast::{BinOp, Block, ElseBranch, Expr, FuncDecl, Item, Program, Stmt, UnOp};
+use pura_ast::{BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, Item, Program, Stmt, UnOp};
 use pura_bytecode::{
     BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr,
     NativeIdx, Reg, TypeTag,
@@ -41,6 +41,8 @@ fn ty_to_tag(ty: Ty) -> Option<TypeTag> {
         Ty::Int => Some(TypeTag::Int),
         Ty::Float => Some(TypeTag::Float),
         Ty::Str => Some(TypeTag::Str),
+        // A record type (A1.1) is a module-local composite, referenced by its type-def index.
+        Ty::Record(idx) => Some(TypeTag::Composite(idx)),
         Ty::Error => None,
     }
 }
@@ -85,6 +87,31 @@ pub fn lower_module_with_budget(
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
+    // Build the v3 type-definition section from the resolved record table, in declaration order so a
+    // record's index equals its `Ty::Record(index)` / `TypeTag::Composite(index)`.
+    for rd in model.record_defs() {
+        let mut fields = Vec::with_capacity(rd.fields.len());
+        for (fname, fty) in &rd.fields {
+            match ty_to_tag(*fty) {
+                Some(tag) => fields.push((fname.clone(), tag)),
+                None => {
+                    diagnostics.push(Diagnostic::error(
+                        Category::Semantic,
+                        codes::LOWERING_FAILED,
+                        format!(
+                            "internal: record `{}` field `{fname}` has no representable type",
+                            rd.name
+                        ),
+                        Span::new(0, 0),
+                    ));
+                }
+            }
+        }
+        module.type_defs.push(pura_bytecode::TypeDef::Record {
+            name: rd.name.clone(),
+            fields,
+        });
+    }
     for item in &program.items {
         if let Item::Func(f) = item {
             let (lowered, lw_had_errors) = {
@@ -411,10 +438,69 @@ impl<'a> Lowerer<'a> {
                 Some(dst)
             }
             Expr::Call { id, args, span, .. } => self.lower_call(*id, args, *span),
-            // Records (CP1) are rejected by semantic analysis for now, so a valid program never reaches
-            // here; lowering them is "not yet supported" (`None`), consistent with the method contract.
-            Expr::RecordLit { .. } | Expr::Field { .. } => None,
+            Expr::RecordLit {
+                id, fields, span, ..
+            } => self.lower_record_lit(*id, fields, *span),
+            Expr::Field {
+                base, field, span, ..
+            } => self.lower_field(base, field, *span),
         }
+    }
+
+    /// Lowers a record literal to `NewRecord`. Field values are emitted in **declaration order** (not
+    /// source order) so the object's slots line up with the type definition; sema has already checked
+    /// that every declared field is present exactly once with the right type.
+    fn lower_record_lit(
+        &mut self,
+        id: pura_ast::NodeId,
+        fields: &[pura_ast::FieldInit],
+        span: Span,
+    ) -> Option<Reg> {
+        let Ty::Record(idx) = self.model.expr_type(id)? else {
+            return None;
+        };
+        let decl_order: Vec<String> = self.model.record_defs()[idx as usize]
+            .fields
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut field_regs = Vec::with_capacity(decl_order.len());
+        for dname in &decl_order {
+            let fi = fields.iter().find(|fi| &fi.name.name == dname)?;
+            field_regs.push(self.lower_expr(&fi.value)?);
+        }
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::NewRecord {
+                dst,
+                typedef: idx,
+                field_regs,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
+    fn lower_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Option<Reg> {
+        let src = self.lower_expr(base)?;
+        let Ty::Record(idx) = self.model.expr_type(base.id())? else {
+            return None;
+        };
+        let slot = self.model.record_defs()[idx as usize]
+            .fields
+            .iter()
+            .position(|(n, _)| n == &field.name)?;
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::GetField {
+                dst,
+                src,
+                field_idx: slot as u16,
+            },
+            span,
+        );
+        Some(dst)
     }
 
     /// Lowers `&&`/`||` with **effective** short-circuit: the right operand is evaluated only on the

@@ -87,6 +87,12 @@ pub mod codes {
     /// type-checked by semantic analysis. Fail-closed — such a program is rejected, never mis-compiled.
     /// Replaced by the full record semantics (type-definition table + capability derivation) in CP1.
     pub const RECORD_SEMA_PENDING: &str = "E0023";
+    /// A record type is defined recursively (directly or indirectly through value-typed record fields).
+    /// Rejected in this batch (D-5): a finite representation needs an indirection/memory contract (later).
+    pub const RECURSIVE_RECORD: &str = "E0024";
+    /// A record-literal or field-access operation is not valid for the given type (unknown record type,
+    /// missing/unknown/duplicate field, wrong field count, or field access on a non-record).
+    pub const RECORD_SHAPE: &str = "E0025";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -98,6 +104,9 @@ pub enum Ty {
     Bool,
     Str,
     Unit,
+    /// A record type (A1.1), identified by its index into the analysis's record table. Nominal: two
+    /// distinct declarations are different types even if structurally identical (I2).
+    Record(u32),
     Error,
 }
 
@@ -110,6 +119,7 @@ impl Ty {
             Ty::Bool => "Bool",
             Ty::Str => "String",
             Ty::Unit => "Unit",
+            Ty::Record(_) => "record",
             Ty::Error => "<error>",
         }
     }
@@ -118,9 +128,19 @@ impl Ty {
         matches!(self, Ty::Int | Ty::Float)
     }
 
+    /// Printability of a **primitive** type. Record printability is derived recursively from fields by
+    /// the analyzer (it needs the record table), so a bare `Ty::Record` is not printable on its own.
     fn is_printable(self) -> bool {
         matches!(self, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)
     }
+}
+
+/// A resolved record type definition (A1.1): the declaration name and its ordered `(field, type)`
+/// pairs. Consumed by lowering to build the bytecode type-definition section.
+#[derive(Clone, Debug)]
+pub struct RecordDef {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
 }
 
 /// Signature of a declared function.
@@ -267,9 +287,17 @@ pub struct SemanticModel {
     functions: Vec<FuncInfo>,
     natives: Vec<NativeInfo>,
     scopes: Vec<ScopeInfo>,
+    /// Record type definitions, in declaration order (index = `Ty::Record(index)`). Lowering turns
+    /// these into the bytecode type-definition section (A1.1).
+    record_defs: Vec<RecordDef>,
 }
 
 impl SemanticModel {
+    /// The record type definitions, in declaration order; `Ty::Record(i)` refers to `record_defs()[i]`.
+    #[must_use]
+    pub fn record_defs(&self) -> &[RecordDef] {
+        &self.record_defs
+    }
     /// Type of the expression node `id`, if recorded.
     #[must_use]
     pub fn expr_type(&self, id: NodeId) -> Option<Ty> {
@@ -373,6 +401,12 @@ struct Analyzer {
     model: SemanticModel,
     /// Monotonic `SymbolId` counter.
     next_symbol: u32,
+    /// Record definitions in declaration order; `records[i]` ↔ `Ty::Record(i)`.
+    records: Vec<RecordDef>,
+    /// Record name → index into `records` (for name resolution).
+    record_index: HashMap<String, u32>,
+    /// Declaration span of each record (parallel to `records`), for diagnostics.
+    record_spans: Vec<Span>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -401,6 +435,9 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         const_depth: 0,
         model: SemanticModel::default(),
         next_symbol: 0,
+        records: Vec::new(),
+        record_index: HashMap::new(),
+        record_spans: Vec::new(),
     };
     // Global scope (ScopeId 0) and native-builtin identities.
     a.model.scopes.push(ScopeInfo {
@@ -489,10 +526,114 @@ impl Analyzer {
     }
 
     fn run(&mut self, program: &Program) {
+        self.collect_records(program); // records first: types must be known to resolve signatures
         self.collect_functions(program);
         self.collect_consts(program);
         self.check_bodies(program);
         self.check_main(program);
+        // Publish the record table to the model for lowering.
+        self.model.record_defs = self.records.clone();
+    }
+
+    /// First pass over record declarations: assign each a nominal index, resolve its field types, and
+    /// reject duplicate names, unknown field types, duplicate field names, and recursive definitions
+    /// (D-5; nominal identity, I2). Generic record parameters are not part of the grammar in this batch.
+    fn collect_records(&mut self, program: &Program) {
+        // (1) Register names first so field types may reference other records (mutual references are
+        // allowed as long as the type graph is acyclic — checked in step 3).
+        for item in &program.items {
+            let Item::Record(r) = item else { continue };
+            if self.record_index.contains_key(&r.name.name)
+                || self.functions.contains_key(&r.name.name)
+            {
+                self.error(
+                    codes::REDECLARATION,
+                    format!("`{}` is already declared", r.name.name),
+                    r.name.span,
+                );
+                continue;
+            }
+            let idx = self.records.len() as u32;
+            self.record_index.insert(r.name.name.clone(), idx);
+            self.records.push(RecordDef {
+                name: r.name.name.clone(),
+                fields: Vec::new(), // filled in step 2
+            });
+            self.record_spans.push(r.name.span);
+        }
+        // (2) Resolve field types (now that all record names are known), rejecting duplicates/unknowns.
+        for item in &program.items {
+            let Item::Record(r) = item else { continue };
+            let Some(&idx) = self.record_index.get(&r.name.name) else {
+                continue; // a duplicate-name record was skipped above
+            };
+            let mut fields: Vec<(String, Ty)> = Vec::new();
+            for fd in &r.fields {
+                if fields.iter().any(|(n, _)| n == &fd.name.name) {
+                    self.error(
+                        codes::REDECLARATION,
+                        format!(
+                            "duplicate field `{}` in record `{}`",
+                            fd.name.name, r.name.name
+                        ),
+                        fd.name.span,
+                    );
+                    continue;
+                }
+                let fty = self.resolve_type(&fd.ty);
+                fields.push((fd.name.name.clone(), fty));
+            }
+            self.records[idx as usize].fields = fields;
+        }
+        // (3) Reject recursive (direct or indirect) composite definitions (D-5).
+        self.reject_recursive_records();
+    }
+
+    /// Detects any cycle in the record type graph (a record reaching itself through value-typed record
+    /// fields) and reports it. Recursive composite definitions are rejected in this batch (D-5); a
+    /// finite representation would require an indirection/memory contract introduced later.
+    fn reject_recursive_records(&mut self) {
+        let n = self.records.len();
+        // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS.
+        let mut color = vec![0u8; n];
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            let mut stack = vec![(start, 0usize)];
+            color[start] = 1;
+            while let Some(&(node, fi)) = stack.last() {
+                let fields = &self.records[node].fields;
+                if fi < fields.len() {
+                    stack.last_mut().unwrap().1 += 1;
+                    if let Ty::Record(j) = fields[fi].1 {
+                        let j = j as usize;
+                        match color[j] {
+                            0 => {
+                                color[j] = 1;
+                                stack.push((j, 0));
+                            }
+                            1 => {
+                                let span = self.record_spans[j];
+                                self.error(
+                                    codes::RECURSIVE_RECORD,
+                                    format!(
+                                        "recursive record definition involving `{}` is not supported",
+                                        self.records[j].name
+                                    ),
+                                    span,
+                                );
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    color[node] = 2;
+                    stack.pop();
+                }
+            }
+        }
     }
 
     // ---- pass 1: function signatures (forward references) ------------------------------
@@ -713,13 +854,30 @@ impl Analyzer {
             "String" => Ty::Str,
             "Unit" => Ty::Unit,
             other => {
-                self.error(
-                    codes::UNKNOWN_TYPE,
-                    format!("unknown type `{other}`"),
-                    t.span,
-                );
-                Ty::Error
+                if let Some(&idx) = self.record_index.get(other) {
+                    Ty::Record(idx)
+                } else {
+                    self.error(
+                        codes::UNKNOWN_TYPE,
+                        format!("unknown type `{other}`"),
+                        t.span,
+                    );
+                    Ty::Error
+                }
             }
+        }
+    }
+
+    /// A type is printable if it is a printable primitive, or a record all of whose fields are printable
+    /// (recursive; the record graph is acyclic, so this terminates). `Error` is printable (poison).
+    fn ty_is_printable(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Record(idx) => self.records[idx as usize]
+                .fields
+                .iter()
+                .all(|(_, fty)| self.ty_is_printable(*fty)),
+            Ty::Error => true,
+            other => other.is_printable(),
         }
     }
 
@@ -923,24 +1081,120 @@ impl Analyzer {
             Expr::Call {
                 id, callee, args, ..
             } => self.infer_call(*id, callee, args),
-            // TRANSITIONAL (CP1): records parse but are not yet type-checked here. Fail-closed.
-            Expr::RecordLit { type_name, .. } => {
-                self.error(
-                    codes::RECORD_SEMA_PENDING,
-                    format!(
-                        "record literal `{}` is not yet supported by semantic analysis (CP1 in progress)",
-                        type_name.name
-                    ),
-                    e.span(),
-                );
-                Ty::Error
+            Expr::RecordLit {
+                type_name,
+                fields,
+                span,
+                ..
+            } => self.infer_record_lit(type_name, fields, *span),
+            Expr::Field {
+                base, field, span, ..
+            } => self.infer_field(base, field, *span),
+        }
+    }
+
+    /// Type-checks a record literal `TypeName { f: expr, … }`: the type must be a known record, every
+    /// declared field must be initialized exactly once with a value of the field's type, and no unknown
+    /// field may appear (named construction only, D-6). Result type is the record type.
+    fn infer_record_lit(
+        &mut self,
+        type_name: &Ident,
+        fields: &[pura_ast::FieldInit],
+        span: Span,
+    ) -> Ty {
+        // Infer every field value first (records the value types regardless of the type being valid).
+        let value_tys: Vec<(String, Ty, Span)> = fields
+            .iter()
+            .map(|fi| (fi.name.name.clone(), self.infer_expr(&fi.value), fi.span))
+            .collect();
+        let Some(&idx) = self.record_index.get(&type_name.name) else {
+            self.error(
+                codes::RECORD_SHAPE,
+                format!("`{}` is not a record type", type_name.name),
+                type_name.span,
+            );
+            return Ty::Error;
+        };
+        // Clone the declared fields to avoid borrowing `self` across the diagnostic calls below.
+        let declared: Vec<(String, Ty)> = self.records[idx as usize].fields.clone();
+        // Duplicate initializers.
+        for i in 0..value_tys.len() {
+            for j in (i + 1)..value_tys.len() {
+                if value_tys[i].0 == value_tys[j].0 {
+                    self.error(
+                        codes::RECORD_SHAPE,
+                        format!("duplicate field `{}` in record literal", value_tys[j].0),
+                        value_tys[j].2,
+                    );
+                }
             }
-            Expr::Field { base, .. } => {
-                let _ = self.infer_expr(base);
+        }
+        // Unknown fields.
+        for (fname, _, fspan) in &value_tys {
+            if !declared.iter().any(|(n, _)| n == fname) {
                 self.error(
-                    codes::RECORD_SEMA_PENDING,
-                    "field access is not yet supported by semantic analysis (CP1 in progress)",
-                    e.span(),
+                    codes::RECORD_SHAPE,
+                    format!("record `{}` has no field `{}`", type_name.name, fname),
+                    *fspan,
+                );
+            }
+        }
+        // Missing fields + type mismatches (each declared field must appear exactly once, right type).
+        for (dname, dty) in &declared {
+            match value_tys.iter().find(|(n, _, _)| n == dname) {
+                None => self.error(
+                    codes::RECORD_SHAPE,
+                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    span,
+                ),
+                Some((_, vty, vspan)) => {
+                    if *vty != Ty::Error && *dty != Ty::Error && vty != dty {
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!(
+                                "field `{}` expects `{}`, found `{}`",
+                                dname,
+                                dty.name(),
+                                vty.name()
+                            ),
+                            *vspan,
+                        );
+                    }
+                }
+            }
+        }
+        Ty::Record(idx)
+    }
+
+    /// Type-checks field access `base.field`: `base` must be a record that declares `field`; the result
+    /// is the field's type.
+    fn infer_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Ty {
+        let base_ty = self.infer_expr(base);
+        match base_ty {
+            Ty::Record(idx) => {
+                match self.records[idx as usize]
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == &field.name)
+                {
+                    Some((_, fty)) => *fty,
+                    None => {
+                        let rname = self.records[idx as usize].name.clone();
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!("record `{rname}` has no field `{}`", field.name),
+                            field.span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            Ty::Error => Ty::Error,
+            other => {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("field access requires a record, found `{}`", other.name()),
+                    span,
                 );
                 Ty::Error
             }
@@ -1154,7 +1408,7 @@ impl Analyzer {
         }
         if sig.variadic_printable {
             for (i, got) in arg_tys.iter().enumerate().skip(fixed) {
-                if *got != Ty::Error && !got.is_printable() {
+                if *got != Ty::Error && !self.ty_is_printable(*got) {
                     self.error(
                         codes::ARG_TYPE,
                         format!(
