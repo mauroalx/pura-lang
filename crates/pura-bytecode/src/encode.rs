@@ -404,6 +404,15 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     Ok(w.out)
 }
 
+/// Encode a serialized [`TypeTag`] (v3 §4): the discriminant byte, plus a trailing `u32` type-def
+/// index for the composite tag (`0x05`). Primitive tags are a single byte.
+fn enc_type_tag(w: &mut Writer, t: TypeTag) {
+    w.u8(t.to_byte());
+    if let TypeTag::Composite(idx) = t {
+        w.u32(idx);
+    }
+}
+
 /// Encode one composite type definition (v3 §3). `kind` byte: `0` record, `1` enum.
 fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
     match t {
@@ -413,7 +422,7 @@ fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
             w.u16(field_u16(fields.len(), "record field count")?);
             for (fname, fty) in fields {
                 w.bytes(fname.as_bytes(), "record field-name length")?;
-                w.u8(fty.to_byte());
+                enc_type_tag(w, *fty);
             }
         }
         TypeDef::Enum { name, variants } => {
@@ -424,7 +433,7 @@ fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
                 w.bytes(v.name.as_bytes(), "enum variant-name length")?;
                 w.u16(field_u16(v.payloads.len(), "enum payload count")?);
                 for p in &v.payloads {
-                    w.u8(p.to_byte());
+                    enc_type_tag(w, *p);
                 }
             }
         }
@@ -463,9 +472,9 @@ fn enc_function(w: &mut Writer, f: &FunctionChunk) -> Result<(), EncodeError> {
     // `num_registers` and before `code`.
     w.u16(field_u16(f.params.len(), "parameter count")?);
     for p in &f.params {
-        w.u8(p.to_byte());
+        enc_type_tag(w, *p);
     }
-    w.u8(f.ret.to_byte());
+    enc_type_tag(w, f.ret);
     w.u32(field_u32(f.code.len(), "code length")?);
     for i in &f.code {
         enc_instr(w, i);
@@ -674,6 +683,19 @@ pub fn decode_with_limits(
 /// (reserved/composite) `TypeTag` byte — the latter until composite field types land in a later step.
 /// Counts are checked against the limits **before** the entry loops; the vectors grow with real input
 /// bytes (BC-04), so a declared count cannot force an allocation larger than the input.
+/// Decode a serialized [`TypeTag`] (v3 §4): a primitive byte, or `0x05` + a `u32` type-def index for
+/// a composite. Unknown bytes are a controlled `BadTag`.
+fn dec_type_tag(r: &mut Reader) -> Result<TypeTag, DecodeError> {
+    let b = r.u8()?;
+    match b {
+        5 => Ok(TypeTag::Composite(r.u32()?)),
+        _ => TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
+            what: "type",
+            value: b,
+        }),
+    }
+}
+
 fn dec_type_def(
     r: &mut Reader,
     limits: &DecodeLimits,
@@ -692,11 +714,7 @@ fn dec_type_def(
             let mut fields = Vec::new();
             for _ in 0..n_fields {
                 let fname = dec_string_limited(r, limits, total)?;
-                let b = r.u8()?;
-                let fty = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
-                    what: "type",
-                    value: b,
-                })?;
+                let fty = dec_type_tag(r)?;
                 fields.push((fname, fty));
             }
             Ok(TypeDef::Record { name, fields })
@@ -720,12 +738,7 @@ fn dec_type_def(
                 }
                 let mut payloads = Vec::new();
                 for _ in 0..n_payloads {
-                    let b = r.u8()?;
-                    let p = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
-                        what: "type",
-                        value: b,
-                    })?;
-                    payloads.push(p);
+                    payloads.push(dec_type_tag(r)?);
                 }
                 variants.push(EnumVariant {
                     name: vname,
@@ -800,18 +813,9 @@ fn dec_function(
     // the same discipline the code vector already uses.
     let mut params = Vec::new();
     for _ in 0..n_params {
-        let b = r.u8()?;
-        let tag = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
-            what: "parameter TypeTag",
-            value: b,
-        })?;
-        params.push(tag);
+        params.push(dec_type_tag(r)?);
     }
-    let rb = r.u8()?;
-    let ret = TypeTag::from_byte(rb).ok_or(DecodeError::BadTag {
-        what: "return TypeTag",
-        value: rb,
-    })?;
+    let ret = dec_type_tag(r)?;
     let n_code = r.u32()?;
     if n_code > limits.max_code_len {
         return Err(DecodeError::LimitExceeded {
@@ -1527,6 +1531,11 @@ mod tests {
                 ("y".to_string(), TypeTag::Int),
             ],
         });
+        // A record with a composite-typed field (exercises the 0x05 + u32 TypeTag form): Line { from: Point }.
+        m.type_defs.push(TypeDef::Record {
+            name: "Line".to_string(),
+            fields: vec![("from".to_string(), TypeTag::Composite(0))],
+        });
         m.type_defs.push(TypeDef::Enum {
             name: "Status".to_string(),
             variants: vec![
@@ -1536,7 +1545,7 @@ mod tests {
                 },
                 EnumVariant {
                     name: "On".to_string(),
-                    payloads: vec![TypeTag::Bool, TypeTag::Str],
+                    payloads: vec![TypeTag::Bool, TypeTag::Str, TypeTag::Composite(0)],
                 },
             ],
         });

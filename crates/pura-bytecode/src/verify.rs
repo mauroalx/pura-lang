@@ -48,6 +48,9 @@ pub enum ValTy {
     Bool,
     Str,
     Unit,
+    /// A composite (record/enum) type, identified by its module-local type-definition index (v3).
+    /// Two composite values are the same verifier type iff their type-def indices are equal.
+    Composite(u32),
 }
 
 impl ValTy {
@@ -58,6 +61,7 @@ impl ValTy {
             ValTy::Bool => "Bool",
             ValTy::Str => "Str",
             ValTy::Unit => "Unit",
+            ValTy::Composite(_) => "composite",
         }
     }
 
@@ -73,6 +77,7 @@ impl ValTy {
             TypeTag::Int => ValTy::Int,
             TypeTag::Float => ValTy::Float,
             TypeTag::Str => ValTy::Str,
+            TypeTag::Composite(idx) => ValTy::Composite(idx),
         }
     }
 }

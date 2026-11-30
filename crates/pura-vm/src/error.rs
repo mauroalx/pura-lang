@@ -91,6 +91,7 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Bool => "Bool",
         ValTy::Str => "Str",
         ValTy::Unit => "Unit",
+        ValTy::Composite(_) => "composite",
     }
 }
 

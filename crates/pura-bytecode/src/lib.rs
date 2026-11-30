@@ -306,10 +306,15 @@ pub enum TypeTag {
     Int,
     Float,
     Str,
+    /// A composite (record/enum) type, referenced by its **module-local** index into the
+    /// type-definition section (bytecode v3; `BYTECODE_V3_CONTRACT.md` §4). Serialized as tag byte
+    /// `0x05` followed by a `u32` index (handled by the encoder/decoder, not [`TypeTag::to_byte`]).
+    Composite(u32),
 }
 
 impl TypeTag {
-    /// The serialized byte for this tag.
+    /// The serialized discriminant byte for this tag. For [`TypeTag::Composite`] this is `0x05`; the
+    /// `u32` type-def index is written separately by the encoder (`to_byte` cannot carry it).
     #[must_use]
     pub const fn to_byte(self) -> u8 {
         match self {
@@ -318,10 +323,13 @@ impl TypeTag {
             TypeTag::Int => 2,
             TypeTag::Float => 3,
             TypeTag::Str => 4,
+            TypeTag::Composite(_) => 5,
         }
     }
 
-    /// Decode a tag byte, or `None` for an unknown/reserved value (A1.0 accepts only primitives).
+    /// Decode a **primitive** tag byte, or `None` for an unknown/reserved value. The composite tag
+    /// (`0x05`) is **not** decoded here because it carries a trailing `u32` index — the decoder reads
+    /// it explicitly (`dec_type_tag`). A total 1:1 helper for primitives only.
     #[must_use]
     pub const fn from_byte(b: u8) -> Option<Self> {
         match b {
@@ -334,7 +342,8 @@ impl TypeTag {
         }
     }
 
-    /// Display name (matches the language's type names).
+    /// Display name (matches the language's type names). Composite types share one generic label here
+    /// (their declaration name lives in the module's type-definition table, not in the tag).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -343,6 +352,7 @@ impl TypeTag {
             TypeTag::Int => "Int",
             TypeTag::Float => "Float",
             TypeTag::Str => "String",
+            TypeTag::Composite(_) => "composite",
         }
     }
 }
