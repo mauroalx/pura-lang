@@ -1,0 +1,9 @@
+enum Light { Red, Green }
+fn main() {
+    var out = 0
+    match Light::Green {
+        Red => { out = 1 }
+        Green => { out = 2 }
+    }
+    print(out)
+}

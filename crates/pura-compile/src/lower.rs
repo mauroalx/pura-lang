@@ -17,7 +17,10 @@
 
 use std::collections::HashMap;
 
-use pura_ast::{BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, Item, Program, Stmt, UnOp};
+use pura_ast::{
+    BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, Pattern, Program,
+    Stmt, UnOp,
+};
 use pura_bytecode::{
     BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr,
     NativeIdx, Reg, TypeTag,
@@ -495,6 +498,12 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => self.lower_enum_ctor(*id, variant, args, *span),
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+                ..
+            } => self.lower_match(scrutinee, arms, *span),
         }
     }
 
@@ -531,6 +540,291 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        Some(dst)
+    }
+
+    /// Lowers a `match` expression. The scrutinee is evaluated **once** into a stable local. Arms are
+    /// tested in source order (first-match semantics): each non-final arm emits its pattern test, and on
+    /// failure jumps to the next arm; on success it binds, evaluates its body into the shared `result`
+    /// register, and jumps to the end. The final arm is emitted **without a test** — semantic analysis has
+    /// proven the match exhaustive, so any value reaching the last arm must match it (first-match +
+    /// exhaustiveness) — which both preserves first-match semantics and guarantees `result` is written on
+    /// every path reaching the end (no uninitialized read, no trap opcode needed).
+    fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Option<Reg> {
+        let scrut_ty = self.model.expr_type(scrutinee.id())?;
+        // Evaluate the scrutinee once into a stable local (survives temp resets inside block arm bodies).
+        let sv = self.lower_expr(scrutinee)?;
+        let scrut = self.alloc_local();
+        self.emit(
+            Instr::Move {
+                dst: scrut,
+                src: sv,
+            },
+            span,
+        );
+        let result = self.alloc_local();
+        let mut end_jumps: Vec<usize> = Vec::new();
+        let n = arms.len();
+        for (i, arm) in arms.iter().enumerate() {
+            let saved_nl = self.num_locals;
+            let saved_tt = self.temp_top;
+            let is_last = i + 1 == n;
+            let mut fail: Vec<usize> = Vec::new();
+            if is_last {
+                self.lower_pattern_bind(&arm.pattern, scrut, scrut_ty)?;
+            } else {
+                self.lower_pattern_test(&arm.pattern, scrut, scrut_ty, &mut fail)?;
+            }
+            self.lower_match_body(&arm.body, result)?;
+            if !is_last {
+                end_jumps.push(self.emit_jump(arm.span));
+            }
+            let next = self.here();
+            for fj in fail {
+                self.patch(fj, next);
+            }
+            // Free the arm's binding/payload locals for reuse by the next arm (scrut/result stay live).
+            self.num_locals = saved_nl;
+            self.temp_top = saved_tt;
+        }
+        let end = self.here();
+        for ej in end_jumps {
+            self.patch(ej, end);
+        }
+        Some(result)
+    }
+
+    fn lower_match_body(&mut self, body: &MatchBody, result: Reg) -> Option<()> {
+        match body {
+            MatchBody::Expr(e) => {
+                let r = self.lower_expr(e)?;
+                self.emit(
+                    Instr::Move {
+                        dst: result,
+                        src: r,
+                    },
+                    e.span(),
+                );
+            }
+            MatchBody::Block(b) => {
+                // A block arm yields `Unit` (no block-as-value in this batch).
+                self.lower_block(b)?;
+                let u = self.load_const(Const::Unit, b.span)?;
+                self.emit(
+                    Instr::Move {
+                        dst: result,
+                        src: u,
+                    },
+                    b.span,
+                );
+            }
+        }
+        Some(())
+    }
+
+    /// Emits a refutable test of `pat` against the value in `val` (of type `val_ty`): on a non-match it
+    /// jumps (the jump's patch index is pushed to `fail`, to be patched to the next arm); on a match it
+    /// binds any binding sub-patterns and falls through. Payload extraction (`GetPayload`) is emitted only
+    /// after the variant-tag test, so it never runs on a value of the wrong variant (its runtime guard).
+    fn lower_pattern_test(
+        &mut self,
+        pat: &Pattern,
+        val: Reg,
+        val_ty: Ty,
+        fail: &mut Vec<usize>,
+    ) -> Option<()> {
+        match pat {
+            Pattern::Wildcard { .. } => Some(()),
+            Pattern::Ident(ident) => {
+                if let Some(tag) = self.model.pattern_variant_tag(ident.id) {
+                    let fj = self.emit_tag_test(val, tag, ident.span)?;
+                    fail.push(fj);
+                    Some(())
+                } else if let Some(csym) = self.model.pattern_const(ident.id) {
+                    let cval = self.consts.get(csym)?.clone();
+                    let k = self.load_const(cval, ident.span)?;
+                    let cond = self.emit_value_eq(val_ty, val, k, ident.span)?;
+                    fail.push(self.emit_jump_if_false(cond, ident.span));
+                    Some(())
+                } else {
+                    self.bind_pattern_ident(ident, val);
+                    Some(())
+                }
+            }
+            Pattern::Variant {
+                id,
+                subpatterns,
+                span,
+                ..
+            } => {
+                let tag = self.model.pattern_variant_tag(*id)?;
+                let fj = self.emit_tag_test(val, tag, *span)?;
+                fail.push(fj);
+                self.lower_variant_subpatterns(val, val_ty, tag, subpatterns, *span, Some(fail))
+            }
+            Pattern::Int { value, span } => {
+                let k = self.load_const(Const::Int(*value), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+            Pattern::Bool { value, span } => {
+                let k = self.load_const(Const::Bool(*value), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+            Pattern::Str { value, span } => {
+                let k = self.load_const(Const::Str(value.clone()), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+            Pattern::Float { value, span } => {
+                let k = self.load_const(Const::Float(FloatBits::from_f64(*value)), *span)?;
+                let cond = self.emit_value_eq(val_ty, val, k, *span)?;
+                fail.push(self.emit_jump_if_false(cond, *span));
+                Some(())
+            }
+        }
+    }
+
+    /// Binds `pat` against `val` **without any test**, for the final (exhaustiveness-guaranteed) arm. Only
+    /// binding patterns produce code (`GetPayload` for the payloads they reach); literal / variant-tag
+    /// checks are omitted because the value is guaranteed to match.
+    fn lower_pattern_bind(&mut self, pat: &Pattern, val: Reg, val_ty: Ty) -> Option<()> {
+        match pat {
+            Pattern::Wildcard { .. }
+            | Pattern::Int { .. }
+            | Pattern::Bool { .. }
+            | Pattern::Str { .. }
+            | Pattern::Float { .. } => Some(()),
+            Pattern::Ident(ident) => {
+                if self.model.pattern_variant_tag(ident.id).is_some()
+                    || self.model.pattern_const(ident.id).is_some()
+                {
+                    Some(()) // a nullary variant or a constant binds nothing
+                } else {
+                    self.bind_pattern_ident(ident, val);
+                    Some(())
+                }
+            }
+            Pattern::Variant {
+                id,
+                subpatterns,
+                span,
+                ..
+            } => {
+                let tag = self.model.pattern_variant_tag(*id)?;
+                self.lower_variant_subpatterns(val, val_ty, tag, subpatterns, *span, None)
+            }
+        }
+    }
+
+    /// Extracts each payload of variant `tag` from `val` into a stable local and recurses into the
+    /// sub-pattern. `fail` selects the mode: `Some` → refutable test (sub-patterns may jump to the next
+    /// arm); `None` → irrefutable bind (final arm). Called only where `val`'s variant is `tag` (after the
+    /// tag test, or guaranteed by exhaustiveness), so `GetPayload`'s runtime variant guard always holds.
+    fn lower_variant_subpatterns(
+        &mut self,
+        val: Reg,
+        val_ty: Ty,
+        tag: u16,
+        subpatterns: &[Pattern],
+        span: Span,
+        mut fail: Option<&mut Vec<usize>>,
+    ) -> Option<()> {
+        let Ty::Enum(e) = val_ty else {
+            return None;
+        };
+        let payload_tys = self.model.enum_defs()[e as usize].variants[tag as usize]
+            .payloads
+            .clone();
+        for (i, sp) in subpatterns.iter().enumerate() {
+            let pay = self.alloc_local();
+            self.emit(
+                Instr::GetPayload {
+                    dst: pay,
+                    src: val,
+                    variant: tag,
+                    slot: i as u16,
+                },
+                span,
+            );
+            match &mut fail {
+                Some(f) => self.lower_pattern_test(sp, pay, payload_tys[i], f)?,
+                None => self.lower_pattern_bind(sp, pay, payload_tys[i])?,
+            }
+        }
+        Some(())
+    }
+
+    /// Binds a binding-pattern identifier to the register already holding its matched value. The value
+    /// register is a stable local (the scrutinee local or a payload local), so the binding aliases it; the
+    /// binding is immutable, so no copy is needed.
+    fn bind_pattern_ident(&mut self, ident: &Ident, val: Reg) {
+        if let Some(sym) = self.model.decl_symbol(ident.id) {
+            self.reg_of.insert(sym, val);
+        }
+    }
+
+    /// Emits `GetTag(val) == tag` and a `JumpIfFalse` on mismatch; returns the jump's patch index.
+    fn emit_tag_test(&mut self, val: Reg, tag: u16, span: Span) -> Option<usize> {
+        let tag_reg = self.alloc_temp();
+        self.emit(
+            Instr::GetTag {
+                dst: tag_reg,
+                src: val,
+            },
+            span,
+        );
+        let k = self.load_const(Const::Int(i64::from(tag)), span)?;
+        let cond = self.alloc_temp();
+        self.emit(
+            Instr::IntCmp {
+                op: CmpOp::Eq,
+                dst: cond,
+                a: tag_reg,
+                b: k,
+            },
+            span,
+        );
+        Some(self.emit_jump_if_false(cond, span))
+    }
+
+    /// Emits a value-equality test for a primitive `ty`, returning the boolean result register. Literal
+    /// and constant patterns only ever have primitive types (checked by sema), so a non-primitive type is
+    /// an internal error (`None` → lowering failure).
+    fn emit_value_eq(&mut self, ty: Ty, a: Reg, b: Reg, span: Span) -> Option<Reg> {
+        let dst = self.alloc_temp();
+        let instr = match ty {
+            Ty::Int => Instr::IntCmp {
+                op: CmpOp::Eq,
+                dst,
+                a,
+                b,
+            },
+            Ty::Float => Instr::FloatCmp {
+                op: CmpOp::Eq,
+                dst,
+                a,
+                b,
+            },
+            Ty::Bool => Instr::BoolEq {
+                ne: false,
+                dst,
+                a,
+                b,
+            },
+            Ty::Str => Instr::StrEq {
+                ne: false,
+                dst,
+                a,
+                b,
+            },
+            _ => return None,
+        };
+        self.emit(instr, span);
         Some(dst)
     }
 
@@ -968,6 +1262,41 @@ mod tests {
             r.module.type_defs.get(1),
             Some(pura_bytecode::TypeDef::Enum { .. })
         ));
+    }
+
+    #[test]
+    fn match_lowers_to_tag_test_payload_extract_and_branches() {
+        // A two-arm enum match: the first (non-final) arm emits a GetTag + IntCmp + JumpIfFalse; the
+        // payload binding arm (final) extracts via GetPayload with no further tag test.
+        let r = lower(
+            "enum Status { Offline, Online(Int) }\nfn f(s: Status) -> Int {\n  return match s {\n    Offline => 0,\n    Online(n) => n\n  }\n}\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.code.iter().any(|i| matches!(i, Instr::GetTag { .. })),
+            "a variant arm tests the tag: {:?}",
+            f.code
+        );
+        assert!(
+            f.code
+                .iter()
+                .any(|i| matches!(i, Instr::JumpIfFalse { .. })),
+            "a non-final arm branches on mismatch: {:?}",
+            f.code
+        );
+        assert!(
+            f.code.iter().any(|i| matches!(i, Instr::GetPayload { .. })),
+            "the payload binding is extracted: {:?}",
+            f.code
+        );
+        // The final arm emits no trailing tag test for itself: exactly one GetTag (for the first arm).
+        let tags = f
+            .code
+            .iter()
+            .filter(|i| matches!(i, Instr::GetTag { .. }))
+            .count();
+        assert_eq!(tags, 1, "only the non-final arm tests a tag: {:?}", f.code);
     }
 
     #[test]

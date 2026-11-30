@@ -29,6 +29,8 @@ pub enum TokenKind {
     KwRecord,
     /// `enum` (A1.2).
     KwEnum,
+    /// `match` (A1.2).
+    KwMatch,
     // Literals and names.
     Ident(String),
     Int(i64),
@@ -47,15 +49,16 @@ pub enum TokenKind {
     Colon,
     ColonColon, // :: (enum constructor, A1.2)
     Semi,
-    Dot,    // . (field access, A1.1)
-    Arrow,  // ->
-    Eq,     // =
-    EqEq,   // ==
-    BangEq, // !=
-    Lt,     // <
-    Le,     // <=
-    Gt,     // >
-    Ge,     // >=
+    Dot,      // . (field access, A1.1)
+    Arrow,    // ->
+    FatArrow, // => (match arm, A1.2)
+    Eq,       // =
+    EqEq,     // ==
+    BangEq,   // !=
+    Lt,       // <
+    Le,       // <=
+    Gt,       // >
+    Ge,       // >=
     Plus,
     Minus,
     Star,
@@ -262,6 +265,7 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::KwFalse,
             "record" => TokenKind::KwRecord,
             "enum" => TokenKind::KwEnum,
+            "match" => TokenKind::KwMatch,
             _ => TokenKind::Ident(text.to_string()),
         };
         Some(kind)
@@ -349,6 +353,11 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.bump();
                 TokenKind::EqEq
+            }
+            ('=', Some('>')) => {
+                self.bump();
+                self.bump();
+                TokenKind::FatArrow
             }
             ('!', Some('=')) => {
                 self.bump();

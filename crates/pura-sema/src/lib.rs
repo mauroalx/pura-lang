@@ -24,7 +24,8 @@
 use std::collections::HashMap;
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Program, Stmt, UnOp,
+    BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, NodeId,
+    Pattern, Program, Stmt, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_span::{SourceFile, Span};
@@ -97,6 +98,14 @@ pub mod codes {
     /// An enum constructor `Name::Variant(args)` is not valid (unknown enum type, `Name` is not an enum,
     /// unknown variant, wrong payload arity, or a payload argument of the wrong type).
     pub const ENUM_SHAPE: &str = "E0027";
+    /// A `match` is not exhaustive: some value of the scrutinee type is matched by no arm. Fail-closed —
+    /// add a wildcard `_` arm or cover every case (payload-aware exhaustiveness, C04).
+    pub const MATCH_NOT_EXHAUSTIVE: &str = "E0028";
+    /// The arms of a `match` expression disagree on a result type (all arm bodies must agree, R1.2-MATCH).
+    pub const MATCH_ARM_TYPE: &str = "E0029";
+    /// A `match` pattern is not valid for the scrutinee/payload type (variant pattern on a non-enum,
+    /// unknown variant, wrong payload arity, or a literal/constant pattern of a mismatched type).
+    pub const MATCH_PATTERN: &str = "E0030";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -163,6 +172,66 @@ pub struct EnumDef {
 pub struct EnumVariantDef {
     pub name: String,
     pub payloads: Vec<Ty>,
+}
+
+/// A pattern normalized for exhaustiveness analysis (A1.2). Bindings and wildcards collapse to `Wild`
+/// (both match anything); enum variants keep their tag and sub-patterns; `Bool` literals are kept
+/// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
+/// `Opaque` — a specific but non-enumerable value that can never complete a type's signature (so a match
+/// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed, C04).
+#[derive(Clone, Debug)]
+enum NPat {
+    Wild,
+    Variant(u16, Vec<NPat>),
+    Bool(bool),
+    Opaque,
+}
+
+/// The default matrix (Maranget): rows whose first column is a wildcard, with that column dropped. These
+/// are the rows that still match when the first value is a constructor not otherwise listed.
+fn default_matrix(matrix: &[Vec<NPat>]) -> Vec<Vec<NPat>> {
+    matrix
+        .iter()
+        .filter(|row| matches!(row[0], NPat::Wild))
+        .map(|row| row[1..].to_vec())
+        .collect()
+}
+
+/// Specializes the matrix for the `Bool(b)` constructor: keep rows whose first column is that literal or a
+/// wildcard, dropping the (arity-0) first column.
+fn specialize_bool(matrix: &[Vec<NPat>], b: bool) -> Vec<Vec<NPat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        match &row[0] {
+            NPat::Wild => out.push(row[1..].to_vec()),
+            NPat::Bool(bb) if *bb == b => out.push(row[1..].to_vec()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Specializes the matrix for an enum variant constructor `tag` of the given payload `arity`: a matching
+/// variant row contributes its sub-patterns; a wildcard row contributes `arity` wildcards; both prepend to
+/// the remaining columns. Rows headed by a different constructor are dropped.
+fn specialize_variant(matrix: &[Vec<NPat>], tag: u16, arity: usize) -> Vec<Vec<NPat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        match &row[0] {
+            NPat::Wild => {
+                let mut r = vec![NPat::Wild; arity];
+                r.extend_from_slice(&row[1..]);
+                out.push(r);
+            }
+            NPat::Variant(t, subs) if *t == tag => {
+                let mut r = subs.clone();
+                r.extend_from_slice(&row[1..]);
+                out.push(r);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The root binding of an lvalue expression (`x` in `x`, `x.a`, `x.a.b`, …), or `None` if the lvalue is
@@ -325,6 +394,11 @@ pub struct SemanticModel {
     /// Enum type definitions, in declaration order (index = `Ty::Enum(index)`). Lowering appends these
     /// to the bytecode type-definition section after the records (A1.2).
     enum_defs: Vec<EnumDef>,
+    /// Match-pattern node id → resolved enum variant tag (A1.2). Keyed by a `Variant`-form pattern's id,
+    /// or by a bare identifier's id when it resolved as a nullary variant.
+    pattern_variants: HashMap<NodeId, u16>,
+    /// Bare-identifier pattern node id → the constant symbol it matches by value (A1.2).
+    pattern_consts: HashMap<NodeId, SymbolId>,
 }
 
 impl SemanticModel {
@@ -362,6 +436,18 @@ impl SemanticModel {
     #[must_use]
     pub fn func_decl(&self, id: NodeId) -> Option<FuncId> {
         self.func_decls.get(&id).copied()
+    }
+    /// For a match pattern node `id` resolved to an enum variant (a `Variant`-form pattern, by its id, or
+    /// a bare identifier resolved as a nullary variant, by the identifier's id), its variant tag.
+    #[must_use]
+    pub fn pattern_variant_tag(&self, id: NodeId) -> Option<u16> {
+        self.pattern_variants.get(&id).copied()
+    }
+    /// For a bare-identifier pattern node `id` resolved to a constant (matched by value), the constant's
+    /// symbol.
+    #[must_use]
+    pub fn pattern_const(&self, id: NodeId) -> Option<SymbolId> {
+        self.pattern_consts.get(&id).copied()
     }
     #[must_use]
     pub fn symbol(&self, id: SymbolId) -> &SymbolInfo {
@@ -1292,6 +1378,12 @@ impl Analyzer {
                 args,
                 ..
             } => self.infer_enum_ctor(enum_name, variant, args),
+            Expr::Match {
+                scrutinee,
+                arms,
+                span,
+                ..
+            } => self.infer_match(scrutinee, arms, *span),
         }
     }
 
@@ -1564,6 +1656,300 @@ impl Analyzer {
                     Ty::Bool
                 }
             }
+        }
+    }
+
+    /// Type-checks a `match` expression (A1.2): the scrutinee is evaluated once; each arm's pattern is
+    /// resolved against the scrutinee type in its own scope (introducing any binding patterns), and every
+    /// arm body is checked in that scope. All (non-`Error`) arm bodies must agree on one result type
+    /// (block bodies have type `Unit`, R1.2-MATCH). The match must be exhaustive (payload-aware,
+    /// fail-closed, C04); otherwise `E0028` is reported.
+    fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Ty {
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a `match` is not a constant expression",
+                span,
+            );
+        }
+        let sty = self.infer_expr(scrutinee);
+        let mut result: Option<Ty> = None;
+        let mut npats: Vec<NPat> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            self.push_scope();
+            let np = self.resolve_pattern(&arm.pattern, sty);
+            let bty = self.infer_match_body(&arm.body);
+            self.pop_scope();
+            npats.push(np);
+            if bty != Ty::Error {
+                match result {
+                    None => result = Some(bty),
+                    Some(prev) if prev != Ty::Error && prev != bty => {
+                        self.error(
+                            codes::MATCH_ARM_TYPE,
+                            format!(
+                                "match arms have incompatible result types: `{}` and `{}`",
+                                prev.name(),
+                                bty.name()
+                            ),
+                            arm.span,
+                        );
+                        // Poison the result so later mismatches do not re-report against `prev`.
+                        result = Some(Ty::Error);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Exhaustiveness is only meaningful once the scrutinee type is known.
+        if sty != Ty::Error && !self.match_is_exhaustive(&npats, sty) {
+            self.error(
+                codes::MATCH_NOT_EXHAUSTIVE,
+                "non-exhaustive match: some value of the scrutinee type is not covered; \
+                 add a `_` arm or cover every case",
+                span,
+            );
+        }
+        result.unwrap_or(Ty::Unit)
+    }
+
+    fn infer_match_body(&mut self, body: &MatchBody) -> Ty {
+        match body {
+            MatchBody::Expr(e) => self.infer_expr(e),
+            MatchBody::Block(b) => {
+                self.check_block(b);
+                Ty::Unit
+            }
+        }
+    }
+
+    /// Resolves and type-checks a pattern against the expected (scrutinee / payload) type `ety`, declaring
+    /// any binding patterns in the current scope and recording variant/constant resolutions in the model.
+    /// Returns the pattern normalized for exhaustiveness analysis.
+    fn resolve_pattern(&mut self, pat: &Pattern, ety: Ty) -> NPat {
+        match pat {
+            Pattern::Wildcard { .. } => NPat::Wild,
+            Pattern::Ident(ident) => self.resolve_ident_pattern(ident, ety),
+            Pattern::Variant {
+                id,
+                name,
+                subpatterns,
+                span,
+            } => self.resolve_variant_pattern(*id, name, subpatterns, *span, ety),
+            Pattern::Int { span, .. } => {
+                self.expect_pat_type(ety, Ty::Int, "integer", *span);
+                NPat::Opaque
+            }
+            Pattern::Bool { value, span } => {
+                self.expect_pat_type(ety, Ty::Bool, "boolean", *span);
+                NPat::Bool(*value)
+            }
+            Pattern::Str { span, .. } => {
+                self.expect_pat_type(ety, Ty::Str, "string", *span);
+                NPat::Opaque
+            }
+            Pattern::Float { span, .. } => {
+                self.expect_pat_type(ety, Ty::Float, "float", *span);
+                NPat::Opaque
+            }
+        }
+    }
+
+    fn expect_pat_type(&mut self, ety: Ty, lit: Ty, litname: &str, span: Span) {
+        if ety != Ty::Error && ety != lit {
+            self.error(
+                codes::MATCH_PATTERN,
+                format!(
+                    "{litname} literal pattern does not match scrutinee type `{}`",
+                    ety.name()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Resolves a bare identifier pattern by the precedence **variant → constant → binding** (C04).
+    fn resolve_ident_pattern(&mut self, ident: &Ident, ety: Ty) -> NPat {
+        // (1) An enum variant of the scrutinee's enum type.
+        if let Ty::Enum(e) = ety {
+            let e = e as usize;
+            if let Some(tag) = self.enums[e]
+                .variants
+                .iter()
+                .position(|v| v.name == ident.name)
+            {
+                let arity = self.enums[e].variants[tag].payloads.len();
+                if arity != 0 {
+                    let ename = self.enums[e].name.clone();
+                    self.error(
+                        codes::MATCH_PATTERN,
+                        format!(
+                            "variant `{}::{}` has {arity} payload(s); write `{}(...)`",
+                            ename, ident.name, ident.name
+                        ),
+                        ident.span,
+                    );
+                    return NPat::Wild;
+                }
+                self.model.pattern_variants.insert(ident.id, tag as u16);
+                return NPat::Variant(tag as u16, Vec::new());
+            }
+        }
+        // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param.
+        if let Some(res) = self.resolve(&ident.name) {
+            if self.model.symbol(res.symbol).kind == SymbolKind::Const {
+                if ety != Ty::Error && res.ty != Ty::Error && res.ty != ety {
+                    self.error(
+                        codes::MATCH_PATTERN,
+                        format!(
+                            "constant `{}` of type `{}` does not match scrutinee type `{}`",
+                            ident.name,
+                            res.ty.name(),
+                            ety.name()
+                        ),
+                        ident.span,
+                    );
+                }
+                self.model.pattern_consts.insert(ident.id, res.symbol);
+                self.model.uses.insert(ident.id, res.symbol);
+                return NPat::Opaque;
+            }
+        }
+        // (3) A new immutable binding of the expected type.
+        self.declare(ident, ety, BindKind::Let);
+        NPat::Wild
+    }
+
+    fn resolve_variant_pattern(
+        &mut self,
+        id: NodeId,
+        name: &Ident,
+        subpatterns: &[Pattern],
+        span: Span,
+        ety: Ty,
+    ) -> NPat {
+        let Ty::Enum(e) = ety else {
+            if ety != Ty::Error {
+                self.error(
+                    codes::MATCH_PATTERN,
+                    format!(
+                        "variant pattern requires an enum scrutinee, found `{}`",
+                        ety.name()
+                    ),
+                    span,
+                );
+            }
+            for sp in subpatterns {
+                self.resolve_pattern(sp, Ty::Error);
+            }
+            return NPat::Wild;
+        };
+        let e = e as usize;
+        let Some(tag) = self.enums[e]
+            .variants
+            .iter()
+            .position(|v| v.name == name.name)
+        else {
+            let ename = self.enums[e].name.clone();
+            self.error(
+                codes::MATCH_PATTERN,
+                format!("enum `{}` has no variant `{}`", ename, name.name),
+                name.span,
+            );
+            for sp in subpatterns {
+                self.resolve_pattern(sp, Ty::Error);
+            }
+            return NPat::Wild;
+        };
+        let payloads = self.enums[e].variants[tag].payloads.clone();
+        if subpatterns.len() != payloads.len() {
+            let ename = self.enums[e].name.clone();
+            self.error(
+                codes::MATCH_PATTERN,
+                format!(
+                    "variant `{}::{}` takes {} payload pattern(s), found {}",
+                    ename,
+                    name.name,
+                    payloads.len(),
+                    subpatterns.len()
+                ),
+                span,
+            );
+            for sp in subpatterns {
+                self.resolve_pattern(sp, Ty::Error);
+            }
+            return NPat::Wild;
+        }
+        let mut subs = Vec::with_capacity(subpatterns.len());
+        for (sp, pty) in subpatterns.iter().zip(payloads.iter()) {
+            subs.push(self.resolve_pattern(sp, *pty));
+        }
+        self.model.pattern_variants.insert(id, tag as u16);
+        NPat::Variant(tag as u16, subs)
+    }
+
+    /// Whether the arms (as normalized patterns over the scrutinee type) cover every possible value. Uses
+    /// the standard usefulness/exhaustiveness matrix algorithm, specialized to this batch's pattern kinds.
+    fn match_is_exhaustive(&self, arms: &[NPat], sty: Ty) -> bool {
+        let matrix: Vec<Vec<NPat>> = arms.iter().map(|p| vec![p.clone()]).collect();
+        !self.matrix_non_exhaustive(&matrix, &[sty])
+    }
+
+    /// Returns `true` if the pattern `matrix` (rows = arms, columns = a value tuple of types `tys`) leaves
+    /// some value uncovered. A finite type's signature (`Bool` = {true,false}; an enum = its variants) is
+    /// checked constructor-by-constructor via specialization; any other type (infinite literals, records,
+    /// `Unit`) can only be covered by a wildcard, so it reduces to the default matrix (fail-closed).
+    fn matrix_non_exhaustive(&self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
+        let Some((&ty0, rest)) = tys.split_first() else {
+            // No columns left: a value is uncovered iff no row remains to match it.
+            return matrix.is_empty();
+        };
+        match ty0 {
+            Ty::Bool => {
+                let mut has_t = false;
+                let mut has_f = false;
+                for row in matrix {
+                    if let NPat::Bool(b) = row[0] {
+                        if b {
+                            has_t = true;
+                        } else {
+                            has_f = true;
+                        }
+                    }
+                }
+                if has_t && has_f {
+                    [true, false]
+                        .into_iter()
+                        .any(|b| self.matrix_non_exhaustive(&specialize_bool(matrix, b), rest))
+                } else {
+                    self.matrix_non_exhaustive(&default_matrix(matrix), rest)
+                }
+            }
+            Ty::Enum(e) => {
+                let variants = &self.enums[e as usize].variants;
+                let nv = variants.len();
+                let mut present = vec![false; nv];
+                for row in matrix {
+                    if let NPat::Variant(tag, _) = &row[0] {
+                        present[*tag as usize] = true;
+                    }
+                }
+                if nv > 0 && present.iter().all(|&p| p) {
+                    (0..nv).any(|tag| {
+                        let payloads = variants[tag].payloads.clone();
+                        let arity = payloads.len();
+                        let mut sub_tys = payloads;
+                        sub_tys.extend_from_slice(rest);
+                        self.matrix_non_exhaustive(
+                            &specialize_variant(matrix, tag as u16, arity),
+                            &sub_tys,
+                        )
+                    })
+                } else {
+                    self.matrix_non_exhaustive(&default_matrix(matrix), rest)
+                }
+            }
+            _ => self.matrix_non_exhaustive(&default_matrix(matrix), rest),
         }
     }
 
@@ -1937,6 +2323,114 @@ mod tests {
             "record R { e: E }\nenum E { V(R) }\nfn main() {}",
             codes::RECURSIVE_RECORD,
         );
+    }
+
+    // ---- A1.2 pattern matching: semantic checks (positive + negative) ----
+
+    #[test]
+    fn match_programs_analyze_cleanly() {
+        // Enum match: nullary + payload variant, binding the payload, used as an expression value.
+        ok("enum Status { Offline, Online(Int) }\nfn f(s: Status) -> Int { return match s { Offline => 0, Online(n) => n } }\nfn main() {}");
+        // Wildcard makes any scrutinee exhaustive (here an infinite Int).
+        ok("fn classify(n: Int) -> Int { return match n { 0 => 1, _ => 2 } }\nfn main() {}");
+        // Bool is exhaustive via true + false (no wildcard needed).
+        ok("fn g(b: Bool) -> Int { return match b { true => 1, false => 0 } }\nfn main() {}");
+        // A bare identifier that is neither a variant nor a constant is a binding (covers everything).
+        ok("fn main() { let r = match 7 { x => x + 1 } }");
+        // Nested variant patterns, fully covered.
+        ok("enum Inner { A(Int), B }\nenum Outer { One(Inner), Two }\nfn f(o: Outer) -> Int { return match o { One(A(n)) => n, One(B) => 0, Two => 0 } }\nfn main() {}");
+        // Statement-position match with block arms (each yields Unit, so they agree).
+        ok("enum L { Red, Green }\nfn main() { var o = 0\n match L::Green { Red => { o = 1 } Green => { o = 2 } } }");
+        // A constant pattern (matched by value) plus a wildcard.
+        ok("const K = 5\nfn f(n: Int) -> Int { return match n { K => 1, _ => 0 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn match_non_exhaustive_enum_is_rejected() {
+        err_has(
+            "enum Status { Offline, Online(Int) }\nfn main() { let x = match Status::Offline { Offline => 0 } }",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_payload_aware_non_exhaustive_is_rejected() {
+        // `Online(true) | Offline` leaves `Online(false)` uncovered (C04 payload-aware, fail-closed).
+        err_has(
+            "enum Status { Offline, Online(Bool) }\nfn main() { let x = match Status::Offline { Offline => 0, Online(true) => 1 } }",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_int_without_wildcard_is_rejected() {
+        err_has(
+            "fn main() { let x = match 1 { 0 => 1, 1 => 2 } }",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_bool_partial_is_rejected() {
+        err_has(
+            "fn f(b: Bool) -> Int { return match b { true => 1 } }\nfn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn match_arm_result_type_mismatch_is_rejected() {
+        err_has(
+            "fn main() { let x = match 1 { 1 => 10, _ => true } }",
+            codes::MATCH_ARM_TYPE,
+        );
+    }
+
+    #[test]
+    fn match_variant_pattern_on_non_enum_is_rejected() {
+        err_has(
+            "fn main() { let x = match 1 { Foo(n) => n, _ => 0 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_unknown_variant_form_is_rejected() {
+        err_has(
+            "enum Status { Offline, Online(Int) }\nfn main() { let x = match Status::Offline { Nope(n) => n, _ => 0 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_bare_payload_variant_is_rejected() {
+        // A payload-carrying variant written without its payload pattern.
+        err_has(
+            "enum Status { Offline, Online(Int) }\nfn main() { let x = match Status::Offline { Offline => 0, Online => 1 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_literal_pattern_type_mismatch_is_rejected() {
+        err_has(
+            "enum Status { Offline }\nfn main() { let x = match Status::Offline { 1 => 0, _ => 1 } }",
+            codes::MATCH_PATTERN,
+        );
+    }
+
+    #[test]
+    fn match_in_const_context_is_rejected() {
+        err_has(
+            "const K = match true { _ => 1 }\nfn main() {}",
+            codes::NON_CONST,
+        );
+    }
+
+    #[test]
+    fn match_payload_binding_is_usable_in_body() {
+        // The payload binding `n` is in scope and typed in the arm body.
+        ok("enum Box { Val(Int) }\nfn f(b: Box) -> Int { return match b { Val(n) => n + 1 } }\nfn main() {}");
     }
 
     #[test]
@@ -2363,6 +2857,44 @@ mod tests {
                         walk_expr(a, out);
                     }
                 }
+                Expr::Match {
+                    id,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    out.push(*id);
+                    walk_expr(scrutinee, out);
+                    for arm in arms {
+                        walk_pattern(&arm.pattern, out);
+                        match &arm.body {
+                            MatchBody::Expr(e) => walk_expr(e, out),
+                            MatchBody::Block(b) => walk_block(b, out),
+                        }
+                    }
+                }
+            }
+        }
+        fn walk_pattern(p: &Pattern, out: &mut Vec<NodeId>) {
+            match p {
+                Pattern::Ident(id) => out.push(id.id),
+                Pattern::Variant {
+                    id,
+                    name,
+                    subpatterns,
+                    ..
+                } => {
+                    out.push(*id);
+                    out.push(name.id);
+                    for sp in subpatterns {
+                        walk_pattern(sp, out);
+                    }
+                }
+                Pattern::Wildcard { .. }
+                | Pattern::Int { .. }
+                | Pattern::Bool { .. }
+                | Pattern::Str { .. }
+                | Pattern::Float { .. } => {}
             }
         }
         fn walk_block(b: &Block, out: &mut Vec<NodeId>) {

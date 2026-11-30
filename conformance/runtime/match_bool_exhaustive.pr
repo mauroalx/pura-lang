@@ -1,0 +1,10 @@
+fn flip(b: Bool) -> Int {
+    return match b {
+        true => 1,
+        false => 0
+    }
+}
+fn main() {
+    print(flip(true))
+    print(flip(false))
+}

@@ -10,7 +10,8 @@
 
 use pura_ast::{
     BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FuncDecl, Ident,
-    Item, NodeId, Param, Program, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl,
+    Item, MatchArm, MatchBody, NodeId, Param, Pattern, Program, RecordDecl, Stmt, TypeRef, UnOp,
+    VariantDecl,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -850,6 +851,7 @@ impl<'a> Parser<'a> {
                     Some(Expr::Name(ident))
                 }
             }
+            TokenKind::KwMatch => self.parse_match(),
             TokenKind::LParen => {
                 self.bump();
                 // Inside parentheses, record literals are unambiguous again (NA-04).
@@ -947,6 +949,183 @@ impl<'a> Parser<'a> {
             args,
             span,
         })
+    }
+
+    /// Parses `match scrutinee { pattern => body, … }` (A1.2). The scrutinee is parsed with record
+    /// literals restricted (NA-04): a bare `{` opens the match body, so a record-literal scrutinee must be
+    /// parenthesized. Arms are comma-separated; a trailing comma is allowed and a comma may be omitted
+    /// before the closing brace.
+    fn parse_match(&mut self) -> Option<Expr> {
+        let start = self.peek_span();
+        self.bump(); // match
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = true;
+        let scrutinee = self.parse_expr();
+        self.restrict_record_lit = saved;
+        let scrutinee = scrutinee?;
+        if !self.expect(&TokenKind::LBrace, "S0003", "{") {
+            return None;
+        }
+        let mut arms = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let arm = self.parse_match_arm()?;
+            arms.push(arm);
+            // Optional separator: a comma, or nothing before the closing brace / next arm.
+            self.eat(&TokenKind::Comma);
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBrace, "S0003", "}") {
+            return None;
+        }
+        let id = self.fresh();
+        Some(Expr::Match {
+            id,
+            scrutinee: Box::new(scrutinee),
+            arms,
+            span: start.to(end),
+        })
+    }
+
+    /// Parses one `pattern => (expr | block)` arm.
+    fn parse_match_arm(&mut self) -> Option<MatchArm> {
+        let pstart = self.peek_span();
+        let pattern = self.parse_pattern()?;
+        if !self.expect(&TokenKind::FatArrow, "S0003", "=>") {
+            return None;
+        }
+        let body = if matches!(self.peek(), TokenKind::LBrace) {
+            MatchBody::Block(self.parse_block()?)
+        } else {
+            // Arm body expression: record literals are unambiguous here (no NA-04 restriction).
+            let saved = self.restrict_record_lit;
+            self.restrict_record_lit = false;
+            let e = self.parse_expr();
+            self.restrict_record_lit = saved;
+            MatchBody::Expr(e?)
+        };
+        let end = match &body {
+            MatchBody::Expr(e) => e.span(),
+            MatchBody::Block(b) => b.span,
+        };
+        Some(MatchArm {
+            pattern,
+            body,
+            span: pstart.to(end),
+        })
+    }
+
+    /// Parses a pattern: `_` (wildcard), a literal (`42`, `-1`, `true`, `"s"`, `1.5`), a bare identifier
+    /// (nullary variant / constant / binding — resolved in sema), or a constructor form `Name(sub, …)`
+    /// with nested sub-patterns. Recursion is depth-guarded (T-O).
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        if !self.enter() {
+            return None;
+        }
+        let r = self.parse_pattern_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_pattern_inner(&mut self) -> Option<Pattern> {
+        let span = self.peek_span();
+        match self.peek().clone() {
+            TokenKind::Ident(name) => {
+                self.bump();
+                if name == "_" {
+                    return Some(Pattern::Wildcard { span });
+                }
+                let id = self.fresh();
+                let ident = Ident { id, name, span };
+                if matches!(self.peek(), TokenKind::LParen) {
+                    self.bump(); // (
+                    let mut subpatterns = Vec::new();
+                    if !matches!(self.peek(), TokenKind::RParen) {
+                        loop {
+                            subpatterns.push(self.parse_pattern()?);
+                            if self.eat(&TokenKind::Comma) {
+                                if matches!(self.peek(), TokenKind::RParen) {
+                                    break; // trailing comma
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    let end = self.peek_span();
+                    self.expect(&TokenKind::RParen, "S0003", ")");
+                    let vid = self.fresh();
+                    Some(Pattern::Variant {
+                        id: vid,
+                        name: ident,
+                        subpatterns,
+                        span: span.to(end),
+                    })
+                } else {
+                    Some(Pattern::Ident(ident))
+                }
+            }
+            TokenKind::Int(v) => {
+                self.bump();
+                Some(Pattern::Int { value: v, span })
+            }
+            TokenKind::Float(v) => {
+                self.bump();
+                Some(Pattern::Float { value: v, span })
+            }
+            TokenKind::KwTrue => {
+                self.bump();
+                Some(Pattern::Bool { value: true, span })
+            }
+            TokenKind::KwFalse => {
+                self.bump();
+                Some(Pattern::Bool { value: false, span })
+            }
+            TokenKind::Str(s) => {
+                self.bump();
+                Some(Pattern::Str { value: s, span })
+            }
+            // A negative numeric literal pattern: `-<int>` or `-<float>`. (Unary minus has no other role
+            // in a pattern, so this is unambiguous.)
+            TokenKind::Minus => {
+                self.bump();
+                let lit_span = self.peek_span();
+                match self.peek().clone() {
+                    TokenKind::Int(v) => {
+                        self.bump();
+                        Some(Pattern::Int {
+                            value: -v,
+                            span: span.to(lit_span),
+                        })
+                    }
+                    TokenKind::IntMinMag => {
+                        self.bump();
+                        Some(Pattern::Int {
+                            value: i64::MIN,
+                            span: span.to(lit_span),
+                        })
+                    }
+                    TokenKind::Float(v) => {
+                        self.bump();
+                        Some(Pattern::Float {
+                            value: -v,
+                            span: span.to(lit_span),
+                        })
+                    }
+                    _ => {
+                        self.error(
+                            "S0011",
+                            "expected a numeric literal after `-` in a pattern",
+                            self.peek_span(),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.error("S0011", "pattern expected", span);
+                None
+            }
+        }
     }
 
     /// Parses `TypeName { field: expr, … }` after the type name has been consumed.
@@ -1101,6 +1280,50 @@ mod tests {
         assert!(
             errors("enum E { V() }").contains(&"syntax:S0010".to_string()),
             "empty payload list must be S0010"
+        );
+    }
+
+    #[test]
+    fn match_expression_parses() {
+        let s = sexpr(
+            "enum Status { Offline, Online(Int) }\nfn main() {\n  let x = match Status::Offline {\n    Offline => 0,\n    Online(n) => n,\n    _ => -1\n  }\n}",
+        );
+        assert!(
+            s.contains("(match (enum-ctor Status::Offline)"),
+            "match head: {s}"
+        );
+        assert!(
+            s.contains("(arm (pat-ident Offline) => (int 0))"),
+            "nullary arm: {s}"
+        );
+        assert!(
+            s.contains("(arm (pat-variant Online (pat-ident n)) => (name n))"),
+            "variant arm with binding: {s}"
+        );
+        assert!(
+            s.contains("(arm _ => (unary - (int 1)))"),
+            "wildcard arm: {s}"
+        );
+    }
+
+    #[test]
+    fn negative_int_literal_pattern_parses() {
+        let s = sexpr("fn main() { match 0 { -1 => { } _ => { } } }");
+        assert!(
+            s.contains("(arm (pat-int -1) =>"),
+            "negative literal pattern: {s}"
+        );
+    }
+
+    #[test]
+    fn match_literal_and_block_arms_parse() {
+        let s = sexpr(
+            "fn main() {\n  var r = 0\n  match 2 {\n    1 => { r = 10 }\n    2 => { r = 20 }\n    _ => { r = 0 }\n  }\n}",
+        );
+        assert!(s.contains("(match (int 2)"), "literal match head: {s}");
+        assert!(
+            s.contains("(arm (pat-int 1) => (block (assign r (int 10))))"),
+            "literal arm with block body: {s}"
         );
     }
 

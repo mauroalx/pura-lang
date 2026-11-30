@@ -1,0 +1,7 @@
+enum Status { Offline, Online(Int) }
+fn main() {
+    let x = match Status::Offline {
+        Offline => 0,
+        Online => 1
+    }
+}

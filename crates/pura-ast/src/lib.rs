@@ -224,6 +224,85 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// A `match scrutinee { pattern => body, … }` expression (A1.2). First-match semantics, arm order
+    /// significant; the scrutinee is evaluated once. As an expression, all arm bodies agree on one result
+    /// type; in statement position the value is discarded (RFC-0001 §Alpha, R1.2-MATCH).
+    Match {
+        id: NodeId,
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+}
+
+/// One arm of a `match`: a pattern and the body evaluated when it matches.
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: MatchBody,
+    pub span: Span,
+}
+
+/// A match arm body: an expression (its value is the arm's value) or a block (a statement sequence,
+/// value `Unit`). No block-as-value exists in this batch, so a block arm has type `Unit`.
+#[derive(Clone, Debug)]
+pub enum MatchBody {
+    Expr(Expr),
+    Block(Block),
+}
+
+/// A pattern (A1.2). Bare identifiers are ambiguous at parse time (a nullary variant, a constant, or a
+/// new binding); semantic analysis resolves them by the precedence variant → constant → binding (C04).
+/// Deferred in this batch (D-3): guard clauses, or-patterns, range patterns, `@`-bindings, named-field
+/// (record) destructuring, binding mutability modifiers.
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    /// `_` — matches anything, binds nothing.
+    Wildcard {
+        span: Span,
+    },
+    /// A bare identifier: resolved in sema to a nullary variant, a constant, or a new binding.
+    Ident(Ident),
+    /// A constructor-form pattern `Name(sub, …)` — an enum variant with positional payload sub-patterns
+    /// (which may themselves be nested patterns).
+    Variant {
+        id: NodeId,
+        name: Ident,
+        subpatterns: Vec<Pattern>,
+        span: Span,
+    },
+    /// Literal patterns, matched by value equality against the scrutinee / payload.
+    Int {
+        value: i64,
+        span: Span,
+    },
+    Bool {
+        value: bool,
+        span: Span,
+    },
+    Str {
+        value: String,
+        span: Span,
+    },
+    Float {
+        value: f64,
+        span: Span,
+    },
+}
+
+impl Pattern {
+    #[must_use]
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Wildcard { span, .. }
+            | Pattern::Variant { span, .. }
+            | Pattern::Int { span, .. }
+            | Pattern::Bool { span, .. }
+            | Pattern::Str { span, .. }
+            | Pattern::Float { span, .. } => *span,
+            Pattern::Ident(id) => id.span,
+        }
+    }
 }
 
 /// One `field: expr` in a record literal.
@@ -247,7 +326,8 @@ impl Expr {
             | Expr::Call { span, .. }
             | Expr::RecordLit { span, .. }
             | Expr::Field { span, .. }
-            | Expr::EnumCtor { span, .. } => *span,
+            | Expr::EnumCtor { span, .. }
+            | Expr::Match { span, .. } => *span,
             Expr::Name(id) => id.span,
         }
     }
@@ -265,7 +345,8 @@ impl Expr {
             | Expr::Call { id, .. }
             | Expr::RecordLit { id, .. }
             | Expr::Field { id, .. }
-            | Expr::EnumCtor { id, .. } => *id,
+            | Expr::EnumCtor { id, .. }
+            | Expr::Match { id, .. } => *id,
             Expr::Name(ident) => ident.id,
         }
     }
@@ -532,5 +613,43 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             }
             s.push(')');
         }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            s.push_str("(match ");
+            expr_sexpr(scrutinee, s);
+            for arm in arms {
+                s.push_str(" (arm ");
+                pattern_sexpr(&arm.pattern, s);
+                s.push_str(" => ");
+                match &arm.body {
+                    MatchBody::Expr(e) => expr_sexpr(e, s),
+                    MatchBody::Block(b) => block_sexpr(b, s),
+                }
+                s.push(')');
+            }
+            s.push(')');
+        }
+    }
+}
+
+fn pattern_sexpr(p: &Pattern, s: &mut String) {
+    match p {
+        Pattern::Wildcard { .. } => s.push('_'),
+        Pattern::Ident(id) => s.push_str(&format!("(pat-ident {})", id.name)),
+        Pattern::Variant {
+            name, subpatterns, ..
+        } => {
+            s.push_str(&format!("(pat-variant {}", name.name));
+            for sp in subpatterns {
+                s.push(' ');
+                pattern_sexpr(sp, s);
+            }
+            s.push(')');
+        }
+        Pattern::Int { value, .. } => s.push_str(&format!("(pat-int {value})")),
+        Pattern::Bool { value, .. } => s.push_str(&format!("(pat-bool {value})")),
+        Pattern::Str { value, .. } => s.push_str(&format!("(pat-str {value:?})")),
+        Pattern::Float { value, .. } => s.push_str(&format!("(pat-float {value})")),
     }
 }

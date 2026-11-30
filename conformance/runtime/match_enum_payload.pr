@@ -1,0 +1,11 @@
+enum Status { Offline, Online(Int) }
+fn describe(s: Status) -> Int {
+    return match s {
+        Offline => 0,
+        Online(code) => code
+    }
+}
+fn main() {
+    print(describe(Status::Offline))
+    print(describe(Status::Online(65001)))
+}
