@@ -1,0 +1,13 @@
+enum Opt { None, Some(Bool) }
+fn f(o: Opt) -> Int {
+    return match o {
+        Some(true) => 1,
+        None => 2,
+        Some(false) => 3
+    }
+}
+fn main() {
+    print(f(Opt::Some(true)))
+    print(f(Opt::None))
+    print(f(Opt::Some(false)))
+}
