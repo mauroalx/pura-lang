@@ -790,6 +790,49 @@ mod tests {
     }
 
     #[test]
+    fn composite_eq_dst_aliases_operand_register() {
+        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        // Register aliasing (R4): `dst == a` (the result overwrites an operand register). Both operands are
+        // read before `dst` is written, so the comparison is well-defined — two equal records compare true.
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "P".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let k = m.consts.intern(Const::Int(5));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 3;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(0), k },
+            Instr::NewRecord {
+                dst: Reg(1),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::NewRecord {
+                dst: Reg(2),
+                typedef: 0,
+                field_regs: vec![Reg(0)],
+            },
+            Instr::CompositeEq {
+                ne: false,
+                dst: Reg(1), // dst aliases operand a
+                a: Reg(1),
+                b: Reg(2),
+            },
+            Instr::CallNative {
+                native: pura_bytecode::NativeIdx(0),
+                base: Reg(1),
+                argc: 1,
+                dst: Reg(0),
+            }, // print(result) ⇒ "true"
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert_eq!(run_capturing(&m), "true\n");
+    }
+
+    #[test]
     fn composite_eq_within_budget_runs_through_vm() {
         use pura_bytecode::{Reg, TypeDef, TypeTag};
         // The same comparison with an ample budget returns normally (sanity that the tiny-budget failure

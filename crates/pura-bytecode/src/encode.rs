@@ -1376,6 +1376,26 @@ mod tests {
     }
 
     #[test]
+    fn composite_eq_truncated_encoding_is_eof_not_panic() {
+        // Truncated instruction bytes (R4): dropping operand bytes after the opcode yields a controlled
+        // UnexpectedEof, never a panic.
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 3;
+        f.ret = TypeTag::Bool;
+        f.code = vec![Instr::CompositeEq {
+            ne: false,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        }];
+        m.functions.push(f);
+        let bytes = enc(&m);
+        let truncated = &bytes[..bytes.len() - 2]; // cut mid-instruction operand bytes
+        assert_eq!(decode(truncated).unwrap_err(), DecodeError::UnexpectedEof);
+    }
+
+    #[test]
     fn encoding_starts_with_magic_and_version() {
         let bytes = enc(&sample_module());
         assert_eq!(&bytes[0..4], &MAGIC);
