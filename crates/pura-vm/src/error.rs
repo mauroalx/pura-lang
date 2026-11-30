@@ -54,6 +54,27 @@ pub enum VmError {
         expected: ValTy,
         found: ValTy,
     },
+    /// A direct call passed an argument whose runtime type does not match the callee's declared
+    /// parameter type (v2 signature, ADR-0025). The call-boundary guarantee the verifier could not
+    /// settle statically (A1.0-F05/F06/F07; closes the Move/Return gap, C13).
+    ArgTypeMismatch {
+        func: u32,
+        pc: u32,
+        arg: u16,
+        expected: ValTy,
+        found: ValTy,
+    },
+    /// A `Return` produced a value whose runtime type does not match the function's declared return
+    /// type (v2 signature). Enforced at the return boundary so a value of the wrong type cannot pass
+    /// through `Move`/`Return` untyped.
+    ReturnTypeMismatch {
+        func: u32,
+        pc: u32,
+        expected: ValTy,
+        found: ValTy,
+    },
+    /// The entry point (`main`) does not have the required `() -> Unit` signature.
+    BadEntryPointSignature { arity: u16, ret: ValTy },
     /// An opcode whose execution belongs to a later batch (controlled, not a panic). Removed as the
     /// dispatcher is completed.
     NotYetImplemented {
@@ -138,6 +159,34 @@ impl fmt::Display for VmError {
                 ty_name(*found),
                 ty_name(*expected)
             ),
+            E::ArgTypeMismatch {
+                func,
+                pc,
+                arg,
+                expected,
+                found,
+            } => write!(
+                f,
+                "function {func} instr {pc}: call argument {arg} has type {} but the callee declares {}",
+                ty_name(*found),
+                ty_name(*expected)
+            ),
+            E::ReturnTypeMismatch {
+                func,
+                pc,
+                expected,
+                found,
+            } => write!(
+                f,
+                "function {func} instr {pc}: returned {} but the function declares {}",
+                ty_name(*found),
+                ty_name(*expected)
+            ),
+            E::BadEntryPointSignature { arity, ret } => write!(
+                f,
+                "entry point `main` must be `() -> Unit`, found arity {arity} returning {}",
+                ty_name(*ret)
+            ),
             E::NotYetImplemented { func, pc, opcode } => write!(
                 f,
                 "function {func} instr {pc}: opcode `{opcode}` not yet implemented (later batch)"
@@ -196,6 +245,23 @@ mod tests {
                 pc: 1,
                 expected: ValTy::Unit,
                 found: ValTy::Int,
+            },
+            VmError::ArgTypeMismatch {
+                func: 0,
+                pc: 1,
+                arg: 0,
+                expected: ValTy::Int,
+                found: ValTy::Str,
+            },
+            VmError::ReturnTypeMismatch {
+                func: 0,
+                pc: 1,
+                expected: ValTy::Int,
+                found: ValTy::Unit,
+            },
+            VmError::BadEntryPointSignature {
+                arity: 1,
+                ret: ValTy::Int,
             },
             VmError::NotYetImplemented {
                 func: 0,

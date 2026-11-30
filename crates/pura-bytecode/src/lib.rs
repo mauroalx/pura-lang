@@ -47,7 +47,10 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// not be confused with, the **language version**, the **edition**, and the **compiler version**
 /// (MILESTONE_0 §7): the same language version may emit different format versions over time, and a
 /// verifier rejects an incompatible format version. **[C]**
-pub const BYTECODE_FORMAT_VERSION: u16 = 1;
+///
+/// **v2 (ADR-0025):** carries authoritative per-function signatures (`params`/`ret` [`TypeTag`]s).
+/// The Alpha pipeline accepts v2 and rejects v1 (`UnsupportedVersion`); there is no dual runtime.
+pub const BYTECODE_FORMAT_VERSION: u16 = 2;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -286,24 +289,88 @@ pub enum Instr {
 
 // ---- Module / function model -----------------------------------------------------------
 
+/// Serialized function-signature type tag (bytecode v2; ADR-0025).
+///
+/// A compact 1-byte encoding of a parameter or return type. A1.0 represents only the primitive
+/// categories; higher byte values are **reserved** for future nominal/generic categories
+/// (A1.1–A1.3) and are rejected by the A1.0 decoder/verifier. The poison type is never encodable.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TypeTag {
+    Unit,
+    Bool,
+    Int,
+    Float,
+    Str,
+}
+
+impl TypeTag {
+    /// The serialized byte for this tag.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            TypeTag::Unit => 0,
+            TypeTag::Bool => 1,
+            TypeTag::Int => 2,
+            TypeTag::Float => 3,
+            TypeTag::Str => 4,
+        }
+    }
+
+    /// Decode a tag byte, or `None` for an unknown/reserved value (A1.0 accepts only primitives).
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(TypeTag::Unit),
+            1 => Some(TypeTag::Bool),
+            2 => Some(TypeTag::Int),
+            3 => Some(TypeTag::Float),
+            4 => Some(TypeTag::Str),
+            _ => None,
+        }
+    }
+
+    /// Display name (matches the language's type names).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            TypeTag::Unit => "Unit",
+            TypeTag::Bool => "Bool",
+            TypeTag::Int => "Int",
+            TypeTag::Float => "Float",
+            TypeTag::Str => "String",
+        }
+    }
+}
+
 /// One function's compiled body. `num_registers` is the size of the register window the function
 /// needs; it is filled by **register allocation in the compiler** (step 4), not here. Source
 /// mapping (instruction → span) is added in step 8.
+///
+/// v2 (ADR-0025): `params`/`ret` carry the authoritative signature; `params.len()` must equal
+/// `arity` (enforced by the verifier).
 #[derive(Clone, Debug)]
 pub struct FunctionChunk {
     pub name: String,
     pub arity: u16,
     pub num_registers: u32,
+    /// Ordered parameter types (v2). Length must equal `arity`.
+    pub params: Vec<TypeTag>,
+    /// Return type (v2).
+    pub ret: TypeTag,
     pub code: Vec<Instr>,
 }
 
 impl FunctionChunk {
+    /// Create an empty chunk with no parameters and a `Unit` return. Callers that lower a function
+    /// with parameters/return set `params`/`ret` (and `code`/`num_registers`) explicitly.
     #[must_use]
     pub fn new(name: impl Into<String>, arity: u16) -> Self {
         FunctionChunk {
             name: name.into(),
             arity,
             num_registers: 0,
+            params: Vec::new(),
+            ret: TypeTag::Unit,
             code: Vec::new(),
         }
     }
@@ -445,9 +512,33 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
+        // Current format is v2 (ADR-0025: authoritative per-function signatures). The historical v1
+        // identity is preserved in ADR-0023/ADR-0025 and the M0 acceptance record.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 1);
-        assert_eq!(BytecodeModule::new().format_version, 1);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 2);
+        assert_eq!(BytecodeModule::new().format_version, 2);
+    }
+
+    #[test]
+    fn type_tag_byte_roundtrip_and_reserved_rejection() {
+        // The five primitive tags round-trip through their stable byte encoding (ADR-0025).
+        for t in [
+            TypeTag::Unit,
+            TypeTag::Bool,
+            TypeTag::Int,
+            TypeTag::Float,
+            TypeTag::Str,
+        ] {
+            assert_eq!(TypeTag::from_byte(t.to_byte()), Some(t));
+        }
+        // Stable byte values are pinned (part of the format identity).
+        assert_eq!(TypeTag::Unit.to_byte(), 0);
+        assert_eq!(TypeTag::Str.to_byte(), 4);
+        // BC-03: every value above the primitive range is reserved and MUST NOT decode — the A1.0
+        // pipeline rejects reserved/unknown tags rather than guessing a future composite meaning.
+        for b in 5u8..=255 {
+            assert_eq!(TypeTag::from_byte(b), None, "tag byte {b} must be reserved");
+        }
     }
 
     #[test]

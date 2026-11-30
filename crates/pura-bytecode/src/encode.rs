@@ -23,7 +23,7 @@ use std::fmt;
 
 use crate::{
     BytecodeModule, CmpOp, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr, NativeIdx,
-    NumBinOp, Reg, BYTECODE_FORMAT_VERSION, MAGIC,
+    NumBinOp, Reg, TypeTag, BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -106,6 +106,11 @@ pub struct DecodeLimits {
     pub max_string_len: u32,
     /// Maximum aggregate string bytes across the whole module.
     pub max_total_string_bytes: u64,
+    /// Maximum parameter count per function signature (v2). Bounded by the `arity` width (`u16`) and
+    /// checked before the parameter-tag loop. The tag vector is **not** pre-allocated to this count
+    /// (BC-04): it grows as real input bytes are read, so a declared count cannot force an allocation
+    /// larger than the input (`max_input_len`).
+    pub max_params: u16,
 }
 
 impl Default for DecodeLimits {
@@ -120,6 +125,7 @@ impl Default for DecodeLimits {
             max_code_len: 1 << 20,            // 1,048,576 instructions/function
             max_string_len: 16 << 20,         // 16 MiB/string
             max_total_string_bytes: 64 << 20, // 64 MiB aggregate
+            max_params: u16::MAX, // parameter count is already bounded by the arity width
         }
     }
 }
@@ -281,6 +287,15 @@ fn field_u32(n: usize, what: &'static str) -> Result<u32, EncodeError> {
     })
 }
 
+/// A `usize` count that must fit `u16` (e.g. a function's parameter count, bounded by `arity`).
+fn field_u16(n: usize, what: &'static str) -> Result<u16, EncodeError> {
+    u16::try_from(n).map_err(|_| EncodeError::FieldTooLarge {
+        what,
+        value: n as u64,
+        max: u16::MAX as u64,
+    })
+}
+
 // ---- Reader (bounds-checked) -----------------------------------------------------------
 
 struct Reader<'a> {
@@ -393,6 +408,13 @@ fn enc_function(w: &mut Writer, f: &FunctionChunk) -> Result<(), EncodeError> {
     w.bytes(f.name.as_bytes(), "function-name length")?;
     w.u16(f.arity);
     w.u32(f.num_registers);
+    // v2 signature block (ADR-0025): parameter count + parameter tags + return tag, placed after
+    // `num_registers` and before `code`.
+    w.u16(field_u16(f.params.len(), "parameter count")?);
+    for p in &f.params {
+        w.u8(p.to_byte());
+    }
+    w.u8(f.ret.to_byte());
     w.u32(field_u32(f.code.len(), "code length")?);
     for i in &f.code {
         enc_instr(w, i);
@@ -632,6 +654,32 @@ fn dec_function(
     let name = dec_string_limited(r, limits, total)?;
     let arity = r.u16()?;
     let num_registers = r.u32()?;
+    // v2 signature block (ADR-0025): parameter count, parameter tags, return tag.
+    let n_params = r.u16()?;
+    if n_params > limits.max_params {
+        return Err(DecodeError::LimitExceeded {
+            what: "parameter count",
+        });
+    }
+    // BC-04/§12: do NOT pre-allocate `n_params` capacity. A declared count (up to `max_params`) across
+    // up to `max_functions` functions would otherwise reserve memory far exceeding `max_input_len`
+    // (an amplification attack) even though each tag must be a real input byte. Growing the vector as
+    // bytes are actually read keeps the aggregate signature allocation bounded by the input length —
+    // the same discipline the code vector already uses.
+    let mut params = Vec::new();
+    for _ in 0..n_params {
+        let b = r.u8()?;
+        let tag = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
+            what: "parameter TypeTag",
+            value: b,
+        })?;
+        params.push(tag);
+    }
+    let rb = r.u8()?;
+    let ret = TypeTag::from_byte(rb).ok_or(DecodeError::BadTag {
+        what: "return TypeTag",
+        value: rb,
+    })?;
     let n_code = r.u32()?;
     if n_code > limits.max_code_len {
         return Err(DecodeError::LimitExceeded {
@@ -647,6 +695,8 @@ fn dec_function(
         name,
         arity,
         num_registers,
+        params,
+        ret,
         code,
     })
 }
@@ -908,6 +958,8 @@ mod tests {
                 x.name == y.name
                     && x.arity == y.arity
                     && x.num_registers == y.num_registers
+                    && x.params == y.params
+                    && x.ret == y.ret
                     && x.code == y.code
             })
     }
@@ -971,6 +1023,25 @@ mod tests {
             decode(&bytes),
             Err(DecodeError::UnsupportedVersion { .. })
         ));
+    }
+
+    #[test]
+    fn historical_v1_format_is_rejected_by_the_alpha_pipeline() {
+        // ADR-0025: the historical Milestone-0 format is version 1. The Alpha pipeline runs a single
+        // runtime and does not accept v1 (no dual-format support). A module whose version word is the
+        // real historical `1` is rejected with the exact (found: 1, expected: 2) codes — this pins the
+        // v1-rejection contract independently of the generic unknown-version test above. (The historical
+        // v1 *byte layout* itself is preserved as documentation in ADR-0025.)
+        let mut bytes = enc(&sample_module());
+        bytes[4] = 0x01; // format version low byte = 1 (v1)
+        bytes[5] = 0x00;
+        assert_eq!(
+            decode(&bytes).unwrap_err(),
+            DecodeError::UnsupportedVersion {
+                found: 1,
+                expected: BYTECODE_FORMAT_VERSION,
+            }
+        );
     }
 
     #[test]
@@ -1123,18 +1194,19 @@ mod tests {
 
     // ---- VP10: independent binary-format fixtures (bytes authored by hand) -------------
     //
-    // These expected byte vectors are written by hand from the format spec (format version 1),
-    // *not* produced by the encoder under test. Each fixture is checked **both** ways: the encoder
-    // must emit exactly these bytes, and the decoder must accept exactly these bytes and rebuild
-    // the model. This pins magic, version, endianness, const tags, opcode identity, operand order
-    // and width, length/count fields, and the Float/Bool/Unit/UTF-8 representations.
+    // These expected byte vectors are written by hand from the format spec (format version 2;
+    // ADR-0025), *not* produced by the encoder under test. Each fixture is checked **both** ways: the
+    // encoder must emit exactly these bytes, and the decoder must accept exactly these bytes and
+    // rebuild the model. This pins magic, version, endianness, const tags, opcode identity, operand
+    // order and width, length/count fields, the per-function signature block (v2), and the
+    // Float/Bool/Unit/UTF-8 representations. (Historical v1 bytes are documented in ADR-0025.)
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // MAGIC + version(1) + n_consts(0) + n_funcs(0).
+        // MAGIC + version(2) + n_consts(0) + n_funcs(0). No functions ⇒ no signature block.
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x01, 0x00, // format version = 1 (u16 LE)
+            0x02, 0x00, // format version = 2 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_funcs = 0
         ];
@@ -1156,7 +1228,7 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x01, 0x00, // version 1
+            0x02, 0x00, // version 2 (ADR-0025)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1169,8 +1241,10 @@ mod tests {
             0x01, 0x00, 0x00, 0x00, // fn name "f": len(1) + 'f'
             0x01, 0x00, 0x00, 0x00, 0x66, // arity = 1 (u16 LE)
             0x01, 0x00, // num_registers = 3 (u32 LE)
+            0x03, 0x00, 0x00, 0x00, // num_registers = 3 (u32 LE)
+            0x01, 0x00, 0x02, 0x02, // v2 signature: n_params=1, param0=Int, ret=Int
             0x03, 0x00, 0x00, 0x00, // code length = 3
-            0x03, 0x00, 0x00, 0x00, // instr0 LoadConst: op 0 + dst reg 1 + k 0
+            // instr0 LoadConst: op 0 + dst reg 1 + k 0
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             // instr1 Jump: op 11 + target 1
             0x0B, 0x01, 0x00, 0x00, 0x00,
@@ -1187,6 +1261,8 @@ mod tests {
         m.consts.intern(Const::Unit);
         let mut f = FunctionChunk::new("f", 1);
         f.num_registers = 3;
+        f.params = vec![TypeTag::Int];
+        f.ret = TypeTag::Int;
         f.code = vec![
             Instr::LoadConst { dst: Reg(1), k: k0 },
             Instr::Jump {
@@ -1249,11 +1325,54 @@ mod tests {
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
         w.u32(0); // num_registers
+        w.u16(0); // v2 signature: n_params = 0
+        w.u8(0); // v2 signature: ret tag = Unit
         w.u32(u32::MAX); // code length
         assert_eq!(
             decode(&w.out).unwrap_err(),
             DecodeError::LimitExceeded {
                 what: "code length"
+            }
+        );
+    }
+
+    #[test]
+    fn huge_declared_param_count_is_rejected_not_oom() {
+        // A function header declaring u16::MAX parameters but providing no parameter bytes must fail by
+        // EOF — never by pre-allocating a parameter vector proportional to the declared count (BC-04).
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(1); // n_funcs
+        w.bytes(b"f", "test").unwrap(); // name
+        w.u16(0); // arity
+        w.u32(0); // num_registers
+        w.u16(u16::MAX); // n_params: enormous, but no param bytes follow
+        assert_eq!(decode(&w.out).unwrap_err(), DecodeError::UnexpectedEof);
+    }
+
+    #[test]
+    fn param_count_over_limit_is_rejected() {
+        // With a tightened `max_params`, a signature declaring more parameters is a controlled load
+        // limit, independent of whether the bytes are present.
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(1); // n_funcs
+        w.bytes(b"f", "test").unwrap(); // name
+        w.u16(0); // arity
+        w.u32(0); // num_registers
+        w.u16(4); // n_params = 4
+        let limits = DecodeLimits {
+            max_params: 2,
+            ..DecodeLimits::default()
+        };
+        assert_eq!(
+            decode_with_limits(&w.out, &limits).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "parameter count"
             }
         );
     }

@@ -9,19 +9,26 @@
 
 > **Alpha architecture status (2026-11-29).** The Alpha **architecture is ratified and adopted** (ADR-0024;
 > [architecture/ALPHA_NORMATIVE_BASELINE.md](architecture/ALPHA_NORMATIVE_BASELINE.md) and the RFCs' "Alpha subset"
-> sections). This changes **Spec** status only — **adopted is not implemented.** Every Alpha-feature row below remains
-> **`NOT_STARTED`**; the first implementation batch (A1: records, enums, generics with direct generic execution) has
-> **not begun**. Owning RFCs remain **Draft** overall even where an Alpha subset is adopted.
+> sections). This changes **Spec** status only — **adopted is not implemented.** Owning RFCs remain **Draft** overall
+> even where an Alpha subset is adopted.
+>
+> **A1.0 Foundations status (2026-11-29).** The first Alpha batch is the **A1.0 Foundations** — *internal* runtime and
+> compiler foundations, **not** public language features. These are implemented and tested as an **implementation
+> candidate under review** (not yet merged): semantic identity, **bytecode format v2 with authoritative function
+> signatures** (ADR-0025), a **signature-aware verifier** and **VM call/return boundary enforcement** (closing the
+> primitive-subset type-contract gap, KL-0013/KL-0014, for the v2 pipeline), a **compilation-wide diagnostic budget**,
+> and resource-limit accounting. The public **Alpha *features*** below (records, enums, generics, modules, collections,
+> error model, `using`/`defer`, stdlib, …) remain **`NOT_STARTED`**: the foundations do **not** implement them.
 
 | Feature | Subsystem | Spec | Implementation | Maturity | Notes |
 |---|---|---|---|---|---|
 | Base grammar / syntax (M0 subset) | Language Core | RFC-0001 | PARTIAL | EXPERIMENTAL | lexer + parser + AST; implementation-independent conformance fixtures |
-| Type system (local inference, M0 subset) | Language Core | RFC-0003 | PARTIAL | EXPERIMENTAL | name resolution + local inference + type/mutability/return checks; diagnostics `semantic:E0001`–`E0022` |
-| Bytecode model + compiler | Language Core/Runtime | RFC-0002 | PARTIAL | EXPERIMENTAL | ISA, constant pool, encode/decode, verifier, constant evaluation, lowering, register allocation, source mapping |
-| Bytecode VM (execution) | Runtime | RFC-0002 | PARTIAL | EXPERIMENTAL | register VM executes the M0 subset; no public path to run unverified bytecode; verified ≠ sandbox |
+| Type system (local inference, M0 subset) | Language Core | RFC-0003 | PARTIAL | EXPERIMENTAL | name resolution + local inference + type/mutability/return checks; diagnostics `semantic:E0001`–`E0022`. **A1.0 candidate (internal only):** the public source type `Ty` remains **primitive-only** (`Int`/`Float`/`Bool`/`String`/`Unit` + `Error`); the new **internal** identity layer (`TypeKey`, nominal + type-parameter + generic-instantiation identity, capability metadata, cross-table-safe scoped construction) supplies the extended representation for *future* composite types. **No public composite/generic type integration** — records/enums/generics are NOT_STARTED |
+| Bytecode model + compiler | Language Core/Runtime | RFC-0002 | PARTIAL | EXPERIMENTAL | ISA, constant pool, encode/decode, verifier, constant evaluation, lowering, register allocation, source mapping. **A1.0 candidate:** format v2 with authoritative per-function signatures (ADR-0025); compiler lowers signatures from the semantic model; v1 rejected by the Alpha pipeline |
+| Bytecode VM (execution) | Runtime | RFC-0002 | PARTIAL | EXPERIMENTAL | register VM executes the M0 subset; no public path to run unverified bytecode; verified ≠ sandbox. **A1.0 candidate:** argument/return type enforcement at the call boundary + `main() -> Unit` entry check (closes KL-0013/KL-0014 for the v2 primitive subset) |
 | CLI (`pura run`) | Toolchain | MILESTONE_0 | PARTIAL | EXPERIMENTAL | full pipeline + VM; stdout/stderr; exit codes; source-mapped diagnostics |
 | `print` built-in | Runtime/Native | RFC-0019 | PARTIAL | EXPERIMENTAL | variadic; space-separated; deterministic float formatting |
-| Memory management — local reference counting | Runtime | RFC-0004 | PARTIAL | EXPERIMENTAL | M0 uses local (non-atomic) reference counting for runtime values/strings; **the full memory model (cycle handling, worker isolation) is NOT_STARTED / PLANNED** |
+| Memory management — local reference counting | Runtime | RFC-0004 | PARTIAL | EXPERIMENTAL | M0 uses local (non-atomic) reference counting (`Rc<str>`) for runtime values/strings. **A1.0 candidate:** the internal heap-object memory foundation is implemented — local reference counting (`Rc`), **identity-based internal weak references** (upgrade while alive, expire after the last strong drop), and **cascade-safe deep-graph destruction** (an iterative teardown so a deep owned chain does not overflow the native stack). It is the internal substrate for future composite values (no public value variant or weak API yet). **Not** provided (documented): strong-cycle reclamation / cycle collector and bounded reclamation latency; **the full memory model (cycle policy, worker isolation) remains NOT_STARTED / PLANNED** |
 | Object model (records/classes) | Language Core | RFC-0005 | NOT_STARTED | — | PLANNED (Alpha-foundational subset: records/enums/composite types) |
 | Modules & resolution | Language Core | RFC-0007 | NOT_STARTED | — | PLANNED (Alpha) |
 | Generics (minimal subset) | Language Core | RFC-0003 | NOT_STARTED | — | PLANNED (Alpha-required direction) |

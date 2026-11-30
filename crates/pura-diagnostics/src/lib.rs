@@ -119,10 +119,72 @@ impl Diagnostic {
     }
 }
 
-/// A collection of diagnostics produced by a phase.
-#[derive(Clone, Debug, Default)]
+/// Provisional compilation-wide **diagnostic budget** (ratified *shape*, default value).
+///
+/// This is a **single aggregate** limit over **all** diagnostics (errors *and* warnings) recorded in
+/// one compilation — not a per-severity limit. The value is the previously adopted provisional limit
+/// and is **not** changed here (A1.0-F08 / BC-06); it is configurable via [`Diagnostics::with_budget`]
+/// so homologation can tighten it.
+pub const DEFAULT_DIAGNOSTIC_BUDGET: usize = 100;
+
+/// Reserved **terminal** diagnostic code emitted once when the error budget is exhausted. It marks
+/// the compilation **incomplete** and stops further diagnostic accumulation (bounded memory under
+/// adversarial input).
+///
+/// `E0098` is drawn from the reserved **compiler-internal band `E0090`–`E0099`**, kept separate from
+/// the frontend diagnostic range (lexer/parser/sema, currently `E0001`–`E0026`), so this terminal
+/// marker cannot collide with a real language diagnostic (verified: no other `E0098` exists in the
+/// workspace). See [`BUDGET_EXHAUSTED_CODE`] reservation test.
+pub const BUDGET_EXHAUSTED_CODE: &str = "E0098";
+
+/// A collection of diagnostics produced by a compilation, with a single compilation-wide **budget**.
+///
+/// The budget (A1.0-F08 / BC-06) makes adversarial or pathological input unable to produce an
+/// unbounded number of diagnostics / unbounded memory growth: once [`DEFAULT_DIAGNOSTIC_BUDGET`]
+/// diagnostics of **any** severity have been recorded, a single terminal diagnostic
+/// ([`BUDGET_EXHAUSTED_CODE`]) is emitted, the compilation is marked **incomplete**, and further
+/// diagnostics are dropped. Errors and warnings draw on the **same aggregate budget** — the terminal
+/// marker occupies one budget slot, so a program can never store more than `budget` diagnostics in
+/// **total, including** that terminal (at most `budget - 1` ordinary ones). Ordinary warnings
+/// remain **nonfatal** while under budget (a warning never sets [`Diagnostics::has_errors`]); they are
+/// **never** reinterpreted as errors — but they do count toward the aggregate so they cannot grow
+/// without bound.
+///
+/// This type is the generic bounded **collector**: each instance enforces the aggregate limit on the
+/// diagnostics *it* retains. The compilation-wide **production** bound (A1-R03) is enforced by the driver
+/// pipeline, which threads the **remaining** budget into each successive stage: the first stage is given
+/// the full [`DEFAULT_DIAGNOSTIC_BUDGET`]; each later stage is constructed with
+/// [`Diagnostics::with_budget`]`(remaining)`, where `remaining` is the full budget minus what the
+/// aggregate has already retained (or `0` once it is exhausted), and every stage's output is merged into
+/// the one aggregate via [`Diagnostics::absorb`]. Because no stage is ever granted more than the whole
+/// compilation has left, the **total** diagnostics produced across all stages cannot exceed one budget —
+/// it is not `budget` per stage. A zero budget is valid: nothing is stored and any attempt to record
+/// marks the compilation incomplete.
+///
+/// This budget bounds **retained diagnostics** (the count of stored [`Diagnostic`] items), which is what
+/// governs reporting size and diagnostic-memory growth. It is deliberately **not** a limit on total
+/// computational work, on wall-clock time, or on transient allocations a stage may make internally while
+/// analyzing a program; those are separate concerns with their own mechanisms (e.g. the VM work budget)
+/// and are not what this counter measures.
+#[derive(Clone, Debug)]
 pub struct Diagnostics {
     items: Vec<Diagnostic>,
+    budget: usize,
+    budget_exhausted: bool,
+    error_count: usize,
+    warning_count: usize,
+}
+
+impl Default for Diagnostics {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            budget: DEFAULT_DIAGNOSTIC_BUDGET,
+            budget_exhausted: false,
+            error_count: 0,
+            warning_count: 0,
+        }
+    }
 }
 
 impl Diagnostics {
@@ -131,8 +193,129 @@ impl Diagnostics {
         Self::default()
     }
 
+    /// Create a collection with an explicit aggregate budget (e.g. stricter homologation).
+    ///
+    /// A budget of `0` is valid (A1-R03): the collector retains no diagnostics at all — not even the
+    /// terminal marker — and any attempt to record one marks the compilation incomplete
+    /// ([`Diagnostics::budget_exhausted`]) without storing anything, so the total never exceeds zero.
+    #[must_use]
+    pub fn with_budget(budget: usize) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    /// Record a diagnostic, subject to the single compilation-wide aggregate budget.
+    ///
+    /// Once the aggregate count (errors + warnings) reaches the budget, a single terminal diagnostic
+    /// ([`BUDGET_EXHAUSTED_CODE`]) is emitted, the compilation is marked incomplete, and every
+    /// subsequent diagnostic (any severity) is dropped. Warnings count toward the budget but never set
+    /// [`Diagnostics::has_errors`]. Programs under budget behave exactly as before.
     pub fn push(&mut self, d: Diagnostic) {
+        if self.budget_exhausted {
+            return;
+        }
+        // Zero-budget edge (A1-R03): a configured budget of zero leaves no slot even for the terminal
+        // marker, so the stored total must stay at zero. A dropped diagnostic still means something was
+        // suppressed, so the compilation is INCOMPLETE — mark it exhausted (fail-closed) but store
+        // nothing. The total then never exceeds the configured budget, including the terminal.
+        if self.budget == 0 {
+            self.budget_exhausted = true;
+            return;
+        }
+        // The terminal marker occupies one of the `budget` slots, so the TOTAL stored (ordinary
+        // diagnostics + the terminal) never exceeds `budget` — the adopted contract is "100 including
+        // the terminal". At most `budget - 1` ordinary diagnostics are kept; the next one is replaced
+        // by the single terminal marker.
+        if self.count() + 1 >= self.budget {
+            self.push_terminal(d.span);
+            return;
+        }
+        match d.severity {
+            Severity::Error => self.error_count += 1,
+            Severity::Warning => self.warning_count += 1,
+        }
         self.items.push(d);
+    }
+
+    /// Emits the single terminal marker (idempotent) and marks the compilation incomplete.
+    fn push_terminal(&mut self, span: Span) {
+        if self.budget_exhausted {
+            return;
+        }
+        // A zero budget cannot hold even the terminal marker; the compilation is still incomplete.
+        if self.budget == 0 {
+            self.budget_exhausted = true;
+            return;
+        }
+        self.items.push(Diagnostic::error(
+            Category::Semantic,
+            BUDGET_EXHAUSTED_CODE,
+            format!(
+                "diagnostic budget of {} exhausted; compilation is incomplete",
+                self.budget
+            ),
+            span,
+        ));
+        self.budget_exhausted = true;
+    }
+
+    /// Merges another stage's diagnostics into this **aggregate** collector, under **this** collector's
+    /// budget, re-enforcing the compilation-wide limit on the *merged* total. This merge is the final
+    /// guard on the returned set; production is **also** bounded upstream, because the driver constructs
+    /// each stage with only the aggregate's remaining budget (see the type-level note), so the total
+    /// produced across all stages never exceeds one budget rather than one budget per stage. The other
+    /// collector's own terminal marker (if any) is not copied — the aggregate terminal is re-derived here.
+    /// Ordering is preserved.
+    ///
+    /// Incompleteness propagates: if the merged stage was itself budget-exhausted (its own output was
+    /// truncated), the whole compilation is incomplete, so this collector is marked exhausted with a
+    /// terminal marker even if its own count has not reached the aggregate budget — the merged stage
+    /// already dropped diagnostics, so the compilation cannot be reported as complete.
+    pub fn absorb(&mut self, other: &Diagnostics) {
+        for d in &other.items {
+            if self.budget_exhausted {
+                return;
+            }
+            if d.code == BUDGET_EXHAUSTED_CODE {
+                continue; // re-derive the terminal from this collector's own budget
+            }
+            self.push(d.clone());
+        }
+        if other.budget_exhausted && !self.budget_exhausted {
+            // The merged stage truncated its own diagnostics → the compilation is incomplete.
+            let span = other
+                .items
+                .iter()
+                .find(|d| d.code == BUDGET_EXHAUSTED_CODE)
+                .map_or_else(|| Span::new(0, 0), |d| d.span);
+            self.push_terminal(span);
+        }
+    }
+
+    /// Whether the budget was exhausted (the compilation is **incomplete**).
+    #[must_use]
+    pub fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted
+    }
+
+    /// Number of ordinary diagnostics recorded against the aggregate budget (excludes the terminal).
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.error_count + self.warning_count
+    }
+
+    /// Number of error diagnostics recorded against the budget (excludes the terminal marker).
+    #[must_use]
+    pub fn error_count(&self) -> usize {
+        self.error_count
+    }
+
+    /// Number of warning diagnostics recorded against the budget.
+    #[must_use]
+    pub fn warning_count(&self) -> usize {
+        self.warning_count
     }
 
     #[must_use]
@@ -211,5 +394,328 @@ mod tests {
         assert!(!ds.has_errors(), "a warning must not set has_errors");
         assert!(ds.has_warnings());
         assert_eq!(ds.semantic_ids(), vec!["semantic:E0019".to_string()]);
+    }
+
+    fn err(i: u32) -> Diagnostic {
+        Diagnostic::error(Category::Semantic, "E0001", "e", Span::new(i, i + 1))
+    }
+
+    #[test]
+    fn aggregate_budget_bounds_accumulation_and_emits_terminal_once() {
+        let mut ds = Diagnostics::with_budget(3);
+        for i in 0..100 {
+            ds.push(err(i)); // 100 errors pushed, far beyond the budget of 3
+        }
+        assert!(ds.budget_exhausted(), "budget must be marked exhausted");
+        // The terminal occupies one of the 3 budget slots: 2 ordinary + 1 terminal = 3 total.
+        assert_eq!(
+            ds.count(),
+            2,
+            "ordinary diagnostics are capped at budget - 1"
+        );
+        assert_eq!(
+            ds.len(),
+            3,
+            "total stored never exceeds the budget (incl. terminal)"
+        );
+        let terminal: Vec<_> = ds
+            .items()
+            .iter()
+            .filter(|d| d.code == BUDGET_EXHAUSTED_CODE)
+            .collect();
+        assert_eq!(terminal.len(), 1, "exactly one terminal diagnostic");
+        assert!(ds.has_errors());
+    }
+
+    #[test]
+    fn warnings_count_toward_the_aggregate_budget_but_stay_nonfatal() {
+        // Warnings draw on the SAME aggregate budget (so they cannot grow unbounded), yet while under
+        // budget they never set has_errors (nonfatal, never reinterpreted as errors).
+        let mut ds = Diagnostics::with_budget(5);
+        for i in 0..3 {
+            ds.push(warn(i));
+        }
+        assert_eq!(ds.warning_count(), 3);
+        assert_eq!(ds.count(), 3);
+        assert!(!ds.budget_exhausted());
+        assert!(!ds.has_errors(), "warnings under budget are nonfatal");
+        // One more ordinary diagnostic fits (budget 5 → 4 ordinary + terminal); the next triggers it.
+        ds.push(err(0));
+        assert_eq!(ds.count(), 4, "errors + warnings share one budget");
+        assert!(!ds.budget_exhausted());
+        // The 5th diagnostic crosses the aggregate budget (terminal takes the last slot) → terminal.
+        ds.push(warn(9));
+        assert!(ds.budget_exhausted());
+        assert_eq!(
+            ds.len(),
+            5,
+            "total never exceeds the budget including the terminal"
+        );
+        assert_eq!(
+            ds.warning_count(),
+            3,
+            "the overflowing warning is not counted"
+        );
+    }
+
+    #[test]
+    fn under_budget_behaviour_is_unchanged() {
+        let mut ds = Diagnostics::new(); // default aggregate budget 100
+        for i in 0..10 {
+            ds.push(err(i));
+        }
+        assert!(!ds.budget_exhausted());
+        assert_eq!(ds.count(), 10);
+        assert_eq!(ds.len(), 10);
+    }
+
+    fn warn(i: u32) -> Diagnostic {
+        Diagnostic::warning(Category::Semantic, "E0019", "w", Span::new(i, i + 1))
+    }
+
+    #[test]
+    fn warnings_only_exhaustion_is_bounded() {
+        // BC-06: warnings must not accumulate unboundedly even with no errors — they share the
+        // aggregate budget, so warnings-only input also reaches the terminal marker and is bounded.
+        let mut ds = Diagnostics::with_budget(3);
+        for i in 0..1000 {
+            ds.push(warn(i));
+        }
+        assert!(ds.budget_exhausted(), "warnings share the aggregate budget");
+        assert_eq!(ds.warning_count(), 2, "ordinary capped at budget - 1");
+        assert_eq!(
+            ds.len(),
+            3,
+            "2 warnings + one terminal marker = budget; bounded"
+        );
+        assert!(
+            ds.has_errors(),
+            "the terminal marker (incomplete compilation) is an error"
+        );
+    }
+
+    #[test]
+    fn mixed_errors_and_warnings_share_one_budget() {
+        // Errors and warnings draw on ONE aggregate budget; the terminal takes the last slot, so the
+        // total never exceeds the budget, and nothing accumulates afterwards.
+        let mut ds = Diagnostics::with_budget(4);
+        ds.push(warn(0));
+        ds.push(err(0));
+        ds.push(warn(1)); // 3 ordinary (budget 4 → 3 ordinary + terminal)
+        assert_eq!(ds.count(), 3);
+        assert!(!ds.budget_exhausted());
+        ds.push(err(1)); // the 4th diagnostic crosses the budget → terminal, incomplete
+        assert!(ds.budget_exhausted());
+        assert_eq!(ds.len(), 4, "3 ordinary + terminal = budget");
+        let before = ds.len();
+        ds.push(warn(9)); // dropped after exhaustion
+        ds.push(err(9)); // dropped after exhaustion
+        assert_eq!(ds.len(), before, "nothing accumulates after exhaustion");
+    }
+
+    #[test]
+    fn absorb_merges_stages_under_one_budget() {
+        // Two stage collectors are merged into one compilation-wide collector; the aggregate budget
+        // spans both stages (not one budget per stage), and the other stage's own terminal is not copied.
+        let mut stage_a = Diagnostics::new();
+        for i in 0..3 {
+            stage_a.push(warn(i));
+        }
+        let mut stage_b = Diagnostics::new();
+        for i in 0..3 {
+            stage_b.push(err(i));
+        }
+        let mut whole = Diagnostics::with_budget(4);
+        whole.absorb(&stage_a);
+        whole.absorb(&stage_b);
+        // Budget 4 → 3 ordinary + terminal, spanning both stages (3 warnings from A, then B's first
+        // error takes the terminal slot).
+        assert_eq!(
+            whole.count(),
+            3,
+            "budget spans both stages (ordinary capped at budget - 1)"
+        );
+        assert!(whole.budget_exhausted());
+        assert_eq!(
+            whole.len(),
+            4,
+            "total never exceeds the budget including the terminal"
+        );
+        assert_eq!(
+            whole
+                .items()
+                .iter()
+                .filter(|d| d.code == BUDGET_EXHAUSTED_CODE)
+                .count(),
+            1,
+            "exactly one terminal marker across the whole compilation"
+        );
+    }
+
+    #[test]
+    fn budget_is_compilation_wide_across_stages() {
+        // §21: the budget is compilation-wide — one `Diagnostics` holding every stage's diagnostics,
+        // not a per-stage counter. Errors from the lexical, syntax, and semantic planes all draw on the
+        // same aggregate budget, so their total (not any single stage) triggers the terminal marker.
+        // Budget 4 → 3 ordinary (one per stage) fit; the 4th crosses the compilation-wide budget.
+        let mut ds = Diagnostics::with_budget(4);
+        ds.push(Diagnostic::error(
+            Category::Lexical,
+            "E0001",
+            "lex",
+            Span::new(0, 1),
+        ));
+        ds.push(Diagnostic::error(
+            Category::Syntax,
+            "E0100",
+            "syn",
+            Span::new(1, 2),
+        ));
+        ds.push(Diagnostic::error(
+            Category::Semantic,
+            "E0010",
+            "sem",
+            Span::new(2, 3),
+        ));
+        assert_eq!(ds.error_count(), 3, "all three stages share one budget");
+        assert!(
+            !ds.budget_exhausted(),
+            "3 ordinary fit a budget of 4 (terminal slot reserved)"
+        );
+        // A fourth error from any stage crosses the compilation-wide budget.
+        ds.push(Diagnostic::error(
+            Category::Semantic,
+            "E0011",
+            "sem2",
+            Span::new(3, 4),
+        ));
+        assert!(ds.budget_exhausted(), "aggregate across stages is terminal");
+        assert_eq!(ds.error_count(), 3);
+        assert_eq!(ds.len(), 4, "3 ordinary + terminal = budget");
+    }
+
+    #[test]
+    fn exact_boundary_total_never_exceeds_budget_including_terminal() {
+        // Exact-boundary (adopted contract: total <= budget INCLUDING the terminal). With budget B,
+        // exactly B-1 ordinary diagnostics are accepted with no terminal; the B-th crosses the budget,
+        // and the terminal takes the last slot, so the total is exactly B (never B+1).
+        let budget = 5;
+        let mut ds = Diagnostics::with_budget(budget);
+        for i in 0..(budget as u32 - 1) {
+            ds.push(err(i));
+        }
+        assert_eq!(ds.count(), budget - 1, "B-1 ordinary diagnostics accepted");
+        assert!(!ds.budget_exhausted(), "no terminal at B-1");
+        assert_eq!(ds.len(), budget - 1, "no terminal marker yet");
+        assert!(!ds.items().iter().any(|d| d.code == BUDGET_EXHAUSTED_CODE));
+        // The B-th diagnostic crosses the boundary; the terminal takes the last slot.
+        ds.push(err(budget as u32));
+        assert!(ds.budget_exhausted());
+        assert_eq!(
+            ds.count(),
+            budget - 1,
+            "the overflowing diagnostic is not counted"
+        );
+        assert_eq!(
+            ds.len(),
+            budget,
+            "total is exactly the budget, including the terminal"
+        );
+        assert_eq!(
+            ds.items()
+                .iter()
+                .filter(|d| d.code == BUDGET_EXHAUSTED_CODE)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn budget_exhausted_code_is_reserved_and_collision_free() {
+        // §21 / E0098 registry check: the terminal marker is in the reserved compiler-internal band
+        // E0090–E0099, disjoint from the frontend diagnostic range, so it cannot shadow a real code.
+        assert_eq!(BUDGET_EXHAUSTED_CODE, "E0098");
+        let n: u32 = BUDGET_EXHAUSTED_CODE
+            .strip_prefix('E')
+            .and_then(|s| s.parse().ok())
+            .expect("code has the Ennnn shape");
+        assert!(
+            (90..=99).contains(&n),
+            "terminal code must live in the reserved internal band E0090-E0099"
+        );
+    }
+
+    #[test]
+    fn zero_budget_stores_nothing_and_marks_incomplete() {
+        // A1-R03 residual: a configured budget of zero must remain valid — the total (including the
+        // terminal) can never exceed zero, so NOTHING is stored, not even the terminal marker. A dropped
+        // diagnostic still makes the compilation incomplete (fail-closed), never a silent success.
+        let mut ds = Diagnostics::with_budget(0);
+        assert!(ds.is_empty());
+        assert!(
+            !ds.budget_exhausted(),
+            "an empty zero-budget collector is complete (nothing was dropped)"
+        );
+        ds.push(err(0));
+        assert_eq!(
+            ds.len(),
+            0,
+            "a zero budget stores no diagnostic, not even the terminal marker"
+        );
+        assert_eq!(ds.count(), 0);
+        assert!(
+            ds.budget_exhausted(),
+            "a dropped diagnostic marks the compilation incomplete"
+        );
+        assert!(
+            !ds.items().iter().any(|d| d.code == BUDGET_EXHAUSTED_CODE),
+            "no terminal marker fits in a zero budget"
+        );
+        // Further pushes remain dropped and bounded.
+        ds.push(warn(1));
+        ds.push(err(2));
+        assert_eq!(ds.len(), 0, "nothing accumulates under a zero budget");
+    }
+
+    #[test]
+    fn zero_budget_absorb_stores_nothing_and_marks_incomplete() {
+        // The zero-budget contract also holds across stage aggregation: absorbing a stage's diagnostics
+        // into a zero-budget aggregate stores nothing and marks the compilation incomplete.
+        let mut stage = Diagnostics::new();
+        for i in 0..3 {
+            stage.push(err(i));
+        }
+        let mut whole = Diagnostics::with_budget(0);
+        whole.absorb(&stage);
+        assert_eq!(whole.len(), 0, "a zero-budget aggregate holds nothing");
+        assert!(
+            whole.budget_exhausted(),
+            "suppressed stage diagnostics make the compilation incomplete"
+        );
+    }
+
+    #[test]
+    fn budget_of_one_holds_only_the_terminal() {
+        // Exact boundary at B = 1: no ordinary diagnostic fits (B - 1 = 0); the first push is replaced
+        // by the single terminal marker, and the total is exactly 1 (never 2).
+        let mut ds = Diagnostics::with_budget(1);
+        ds.push(err(0));
+        assert!(ds.budget_exhausted());
+        assert_eq!(ds.count(), 0, "no ordinary diagnostic fits a budget of 1");
+        assert_eq!(ds.len(), 1, "exactly the terminal marker; total == budget");
+        assert_eq!(
+            ds.items()
+                .iter()
+                .filter(|d| d.code == BUDGET_EXHAUSTED_CODE)
+                .count(),
+            1
+        );
+        assert!(
+            ds.has_errors(),
+            "the terminal marker (incomplete compilation) is an error"
+        );
+        // Nothing accumulates after exhaustion.
+        ds.push(err(1));
+        assert_eq!(ds.len(), 1);
     }
 }

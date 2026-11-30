@@ -42,7 +42,18 @@ discussion of KL-0013/KL-0014 and the runtime's security boundaries.
   on a cyclic structure is a controlled failure consistent with its `Bool` signature, never a wrong result. (See the
   type-system and memory-model Alpha subsets.)
 - **Historical M0 bytecode limitations preserved.** The Alpha verifier/call-boundary contract strengthens validation
-  but does **not** retroactively change the M0 results (KL-0013/KL-0014, ADR-0023); it is **not** claimed to close them
-  until implementation and conformance evidence establish that. External bytecode loading remains separately gated.
+  but does **not** retroactively change the M0 results (KL-0013/KL-0014, ADR-0023). The historical M0 format is
+  signatureless (v1) and its records stand unchanged. External bytecode loading remains **separately gated** —
+  that gate is **not** lifted by the type-contract closure below.
+- **Type-contract gap (KL-0013/KL-0014) closed for the v2 Alpha pipeline — primitive subset.** The A1.0 foundations
+  make function signatures **authoritative** in the bytecode (format v2; ADR-0025): the verifier types the parameter
+  baseline and call results from the declared signatures and rejects statically-provable mismatches, and the VM
+  enforces argument and return types at every call/return boundary (including the pass-through `identity(x) { return x }`
+  case). An incompatible value can therefore no longer traverse `Move`/`Return` undetected, even in a hand-built or
+  tampered v2 module. **Scope and caveats:** this covers the **primitive** type subset (`Int`/`Float`/`Bool`/`String`/
+  `Unit`) only — composite types are not implemented; the v1 (M0) format is **rejected** by the Alpha pipeline, so the
+  historical M0 records above remain the statement for v1; and this closure is **not** a sandbox and does **not**
+  authorize external bytecode loading (which stays **separately gated**). Native arguments remain checked at the native
+  boundary (variadic `print` accepts any printable value).
 - **Deferred by milestone:** public FFI, package manager, Windows/macOS backends, the Desktop SDK, JIT/AOT. Delivery is
   Linux-first.

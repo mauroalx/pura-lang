@@ -28,5 +28,6 @@ RFCs). Decisions are directional unless stated otherwise; details are validated 
 | 0021 | Hand-written lexer (zero dependencies) for M0.1 | Accepted |
 | 0023 | M0 bytecode type-contract clarification (point-of-use model, format v1) | Accepted |
 | 0024 | Alpha normative adoption (precedence, maturity taxonomy, ownership) | Accepted |
+| 0025 | Bytecode format v2: authoritative function signatures (v1 rejected by the Alpha pipeline) | Accepted |
 
 > **Numbering note:** the ADR sequence intentionally skips 0022.

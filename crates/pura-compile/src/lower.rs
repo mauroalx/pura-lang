@@ -20,14 +20,30 @@ use std::collections::HashMap;
 use pura_ast::{BinOp, Block, ElseBranch, Expr, FuncDecl, Item, Program, Stmt, UnOp};
 use pura_bytecode::{
     BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr,
-    NativeIdx, Reg,
+    NativeIdx, Reg, TypeTag,
 };
-use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::{Callable, SemanticModel, SymbolId, Ty};
 use pura_span::Span;
 
 use crate::source_map::{FunctionSpans, SourceMap};
 use crate::{cmp_op, codes, num_op, ConstValues};
+
+/// Map a resolved semantic type to its serialized bytecode signature tag (v2; ADR-0025).
+///
+/// Returns `None` for `Ty::Error` (the poison type, which never reaches a well-analyzed model) so a
+/// caller bails rather than lowering an unrepresentable type. Future nominal/generic categories are
+/// not representable in A1.0 and would return `None` here until their owning batch adds them.
+fn ty_to_tag(ty: Ty) -> Option<TypeTag> {
+    match ty {
+        Ty::Unit => Some(TypeTag::Unit),
+        Ty::Bool => Some(TypeTag::Bool),
+        Ty::Int => Some(TypeTag::Int),
+        Ty::Float => Some(TypeTag::Float),
+        Ty::Str => Some(TypeTag::Str),
+        Ty::Error => None,
+    }
+}
 
 /// The result of lowering a program: the bytecode module, the in-memory **source map** (optional
 /// diagnostic metadata — not part of the bytecode, not serialized), and any lowering diagnostics. A
@@ -50,9 +66,25 @@ pub fn lower_module(
     consts: &ConstValues,
     source: &str,
 ) -> LowerResult {
+    lower_module_with_budget(program, model, consts, source, DEFAULT_DIAGNOSTIC_BUDGET)
+}
+
+/// Lowers a module under an explicit compilation-wide diagnostic budget (A1-R03).
+///
+/// The pipeline threads the **remaining** shared budget into the lowering collector so its diagnostics
+/// draw on the single compilation-wide budget together with the other stages. `lower_module` is the
+/// default-budget form.
+#[must_use]
+pub fn lower_module_with_budget(
+    program: &Program,
+    model: &SemanticModel,
+    consts: &ConstValues,
+    source: &str,
+    budget: usize,
+) -> LowerResult {
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
-    let mut diagnostics = Diagnostics::new();
+    let mut diagnostics = Diagnostics::with_budget(budget);
     for item in &program.items {
         if let Item::Func(f) = item {
             let (lowered, lw_had_errors) = {
@@ -203,10 +235,23 @@ impl<'a> Lowerer<'a> {
         if !matches!(self.code.last(), Some(Instr::Return { .. })) {
             self.emit(Instr::Return { src: None }, f.body.span);
         }
+        // v2 signature (ADR-0025): the authoritative parameter/return types come from the semantic
+        // model (FuncInfo), never reconstructed from names. The model exists only for a
+        // well-analyzed program, so types are concrete (never `Ty::Error`); `ty_to_tag` bails
+        // defensively otherwise.
+        let fid = self.model.func_decl(f.name.id)?;
+        let sig = self.model.function(fid);
+        let mut params = Vec::with_capacity(sig.params.len());
+        for &pty in &sig.params {
+            params.push(ty_to_tag(pty)?);
+        }
+        let ret = ty_to_tag(sig.ret)?;
         let chunk = FunctionChunk {
             name: f.name.name.clone(),
             arity: f.params.len() as u16,
             num_registers: self.max_reg,
+            params,
+            ret,
             code: std::mem::take(&mut self.code),
         };
         Some((chunk, std::mem::take(&mut self.spans)))

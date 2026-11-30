@@ -12,8 +12,8 @@ use pura_ast::{
     BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, NodeId, Param, Program, Stmt,
     TypeRef, UnOp,
 };
-use pura_diagnostics::{Category, Diagnostic, Diagnostics};
-use pura_lexer::{lex, Token, TokenKind};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
+use pura_lexer::{lex_with_budget, Token, TokenKind};
 use pura_span::{SourceFile, Span};
 
 /// Result of parsing.
@@ -22,11 +22,25 @@ pub struct Parsed {
     pub diagnostics: Diagnostics,
 }
 
-/// Lexes and parses `src`, merging lexical and syntactic diagnostics.
+/// Lexes and parses `src`, merging lexical and syntactic diagnostics (default compilation budget).
 #[must_use]
 pub fn parse_source(name: impl Into<String>, src: impl Into<String>) -> (SourceFile, Parsed) {
+    parse_source_with_budget(name, src, DEFAULT_DIAGNOSTIC_BUDGET)
+}
+
+/// Lexes and parses `src` under an explicit compilation-wide diagnostic budget (A1-R03).
+///
+/// The lexer and parser already share one collector; this threads the **remaining** shared budget into
+/// it so the lex+parse stage draws on the single compilation-wide budget rather than a fresh per-stage
+/// one. `parse_source` is the default-budget form.
+#[must_use]
+pub fn parse_source_with_budget(
+    name: impl Into<String>,
+    src: impl Into<String>,
+    budget: usize,
+) -> (SourceFile, Parsed) {
     let sf = SourceFile::new(name, src);
-    let lexed = lex(&sf.src);
+    let lexed = lex_with_budget(&sf.src, budget);
     let mut diags = lexed.diagnostics;
     let program = Parser::new(&sf, lexed.tokens, &mut diags).parse_program();
     (

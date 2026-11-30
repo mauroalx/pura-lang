@@ -9,7 +9,7 @@
 //! integer (i64) and float (f64) numbers; UTF-8 strings with basic escapes; integer-literal
 //! overflow is a **lexical** diagnostic (T-B/T-C).
 
-use pura_diagnostics::{Category, Diagnostic, Diagnostics};
+use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_span::Span;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,12 +83,16 @@ struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     fn new(src: &'a str) -> Self {
+        Self::with_budget(src, DEFAULT_DIAGNOSTIC_BUDGET)
+    }
+
+    fn with_budget(src: &'a str, budget: usize) -> Self {
         let chars = src.char_indices().map(|(o, c)| (o as u32, c)).collect();
         Lexer {
             src,
             chars,
             i: 0,
-            diags: Diagnostics::new(),
+            diags: Diagnostics::with_budget(budget),
         }
     }
 
@@ -417,6 +421,16 @@ impl<'a> Lexer<'a> {
 #[must_use]
 pub fn lex(src: &str) -> Lexed {
     Lexer::new(src).run()
+}
+
+/// Tokenizes `src` under an explicit compilation-wide diagnostic budget (A1-R03).
+///
+/// The pipeline threads the **remaining** shared budget into the lexer so lexical diagnostics draw on
+/// the single compilation-wide budget together with later stages, rather than each stage getting a fresh
+/// per-stage budget. `lex` is the default-budget form.
+#[must_use]
+pub fn lex_with_budget(src: &str, budget: usize) -> Lexed {
+    Lexer::with_budget(src, budget).run()
 }
 
 #[cfg(test)]
