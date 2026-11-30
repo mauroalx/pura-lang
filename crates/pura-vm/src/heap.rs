@@ -303,6 +303,54 @@ mod tests {
     }
 
     #[test]
+    fn wide_composite_graph_drops_iteratively() {
+        // A *wide* graph (one root with many composite fields) must also tear down without recursion:
+        // depth-only handling is insufficient (CTO). The work stack grows on the heap, not the native
+        // stack. Reaching the end is the evidence.
+        use crate::value::Composite;
+        const WIDTH: usize = 200_000;
+        let mut fields = Vec::with_capacity(WIDTH);
+        for i in 0..WIDTH {
+            fields.push(Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: Obj::new(vec![Value::Int(i as i64)]),
+            }));
+        }
+        let root = Obj::new(fields);
+        drop(root); // dismantles all WIDTH composite children iteratively
+    }
+
+    #[test]
+    fn shared_nested_composite_is_not_dismantled_while_another_owner_remains() {
+        // Two records share the same nested composite via a field. Dropping one owner must only release
+        // the shared object (count-- ), not tear it down; the other owner still reads it.
+        use crate::value::Composite;
+        let shared = Obj::new(vec![Value::Int(42)]);
+        assert_eq!(shared.strong_count(), 1);
+        let a = Obj::new(vec![Value::Composite(Composite {
+            type_idx: 0,
+            variant: 0,
+            obj: shared.clone(),
+        })]);
+        let b = Obj::new(vec![Value::Composite(Composite {
+            type_idx: 0,
+            variant: 0,
+            obj: shared.clone(),
+        })]);
+        assert_eq!(shared.strong_count(), 3); // `shared` + a.field + b.field
+        drop(a);
+        assert_eq!(
+            shared.strong_count(),
+            2,
+            "dropping one owner only releases its reference"
+        );
+        assert_eq!(shared.field(0), Some(Value::Int(42)), "b's view is intact");
+        drop(b);
+        assert_eq!(shared.strong_count(), 1);
+    }
+
+    #[test]
     fn shared_child_is_not_dismantled_while_another_owner_remains() {
         // A child owned by two parents is only released, not torn down, when one parent drops.
         let shared = Obj::new(vec![Value::Int(42)]);

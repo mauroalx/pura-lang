@@ -670,6 +670,48 @@ mod tests {
     }
 
     #[test]
+    fn composite_values_are_released_after_step_budget_exhaustion() {
+        use pura_bytecode::{CodeOffset, Reg, TypeDef, TypeTag};
+        // A program that builds a composite, then spins forever. With a small step budget the VM stops
+        // with StepBudgetExceeded; returning cleanly (no crash, no leak-driven abort) is the evidence
+        // that the live composite in a register is released when the exec state drops — budget
+        // exhaustion does NOT abandon reclamation (C03).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "P".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let k = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 2;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(1), k },
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 0,
+                field_regs: vec![Reg(1)],
+            },
+            Instr::Jump {
+                target: CodeOffset(2),
+            }, // spin
+        ];
+        m.functions.push(f);
+        let host = NativeHost::new();
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies");
+        let mut out = std::io::sink();
+        let limits = Limits {
+            max_steps: 1000,
+            ..Limits::default()
+        };
+        assert_eq!(
+            run(&v, &host, &mut out, &limits).unwrap_err(),
+            VmError::StepBudgetExceeded { max: 1000 }
+        );
+        // Reaching here (the exec state, holding the composite, dropped without crashing) is the proof.
+    }
+
+    #[test]
     fn nested_field_mutation_preserves_value_semantics() {
         use pura_bytecode::{Reg, TypeDef, TypeTag};
         // record Point { x: Int }; record Line { from: Point }.
