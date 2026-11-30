@@ -670,6 +670,168 @@ mod tests {
     }
 
     #[test]
+    fn nested_field_mutation_preserves_value_semantics() {
+        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        // record Point { x: Int }; record Line { from: Point }.
+        // a = Line{from: Point{x:10}}; b = a; b.from.x = 50; print(a.from.x, b.from.x) ⇒ "10 50".
+        // Nested mutation: make b.from unique, set x, write back into b — a (and its Point) untouched.
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        m.type_defs.push(TypeDef::Record {
+            name: "Line".to_string(),
+            fields: vec![("from".to_string(), TypeTag::Composite(0))],
+        });
+        let k10 = m.consts.intern(Const::Int(10));
+        let k50 = m.consts.intern(Const::Int(50));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 8;
+        f.code = vec![
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: k10,
+            },
+            Instr::NewRecord {
+                dst: Reg(2),
+                typedef: 0,
+                field_regs: vec![Reg(1)],
+            }, // Point{x:10}
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 1,
+                field_regs: vec![Reg(2)],
+            }, // a = Line{from: Point}
+            Instr::Move {
+                dst: Reg(3),
+                src: Reg(0),
+            }, // b = a (alias)
+            // b.from.x = 50:
+            Instr::GetField {
+                dst: Reg(4),
+                src: Reg(3),
+                field_idx: 0,
+            }, // tmp = b.from
+            Instr::LoadConst {
+                dst: Reg(5),
+                k: k50,
+            },
+            Instr::SetField {
+                target: Reg(4),
+                field_idx: 0,
+                value: Reg(5),
+            }, // tmp.x = 50 (COW)
+            Instr::SetField {
+                target: Reg(3),
+                field_idx: 0,
+                value: Reg(4),
+            }, // b.from = tmp (COW)
+            // read a.from.x and b.from.x into contiguous regs r6, r7
+            Instr::GetField {
+                dst: Reg(5),
+                src: Reg(0),
+                field_idx: 0,
+            }, // a.from
+            Instr::GetField {
+                dst: Reg(6),
+                src: Reg(5),
+                field_idx: 0,
+            }, // a.from.x ⇒ 10
+            Instr::GetField {
+                dst: Reg(5),
+                src: Reg(3),
+                field_idx: 0,
+            }, // b.from
+            Instr::GetField {
+                dst: Reg(7),
+                src: Reg(5),
+                field_idx: 0,
+            }, // b.from.x ⇒ 50
+            Instr::CallNative {
+                native: pura_bytecode::NativeIdx(0),
+                base: Reg(6),
+                argc: 2,
+                dst: Reg(1),
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert_eq!(run_capturing(&m), "10 50\n");
+    }
+
+    #[test]
+    fn pass_by_value_isolates_callee_mutation() {
+        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        // fn bump(p: Point) -> Int { p.x = 50; return p.x }  // mutates its own copy
+        // main: a = Point{x:10}; r = bump(a); print(a.x, r) ⇒ "10 50" (caller's a unchanged).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let k10 = m.consts.intern(Const::Int(10));
+        let k50 = m.consts.intern(Const::Int(50));
+        // function 0: main
+        let mut main_f = FunctionChunk::new("main", 0);
+        main_f.num_registers = 3;
+        main_f.code = vec![
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: k10,
+            },
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 0,
+                field_regs: vec![Reg(1)],
+            },
+            Instr::Call {
+                func: FuncIdx(1),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(2),
+            }, // r2 = bump(a)
+            Instr::GetField {
+                dst: Reg(1),
+                src: Reg(0),
+                field_idx: 0,
+            }, // a.x ⇒ 10 (unchanged)
+            Instr::CallNative {
+                native: pura_bytecode::NativeIdx(0),
+                base: Reg(1),
+                argc: 2,
+                dst: Reg(0),
+            },
+            Instr::Return { src: None },
+        ];
+        // function 1: bump(p: Point) -> Int
+        let mut bump = FunctionChunk::new("bump", 1);
+        bump.params = vec![TypeTag::Composite(0)];
+        bump.ret = TypeTag::Int;
+        bump.num_registers = 3;
+        bump.code = vec![
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: k50,
+            },
+            Instr::SetField {
+                target: Reg(0),
+                field_idx: 0,
+                value: Reg(1),
+            }, // p.x = 50 (COW — caller still holds the record)
+            Instr::GetField {
+                dst: Reg(2),
+                src: Reg(0),
+                field_idx: 0,
+            }, // p.x ⇒ 50
+            Instr::Return { src: Some(Reg(2)) },
+        ];
+        m.functions.push(main_f);
+        m.functions.push(bump);
+        assert_eq!(run_capturing(&m), "10 50\n");
+    }
+
+    #[test]
     fn enum_match_and_payload_end_to_end() {
         use pura_bytecode::{EnumVariant, Reg, TypeDef, TypeTag};
         // enum E { A, B(Int) }; main: e = B(7); match e { A => print(0), B(n) => print(n) } ⇒ "7".

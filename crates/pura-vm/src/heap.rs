@@ -57,20 +57,35 @@ struct ObjInner {
     children: RefCell<Vec<Obj>>,
 }
 
+/// Moves every heap object reachable from `fields` (a composite record/enum value nests its children
+/// through `fields`, not `children`) onto `stack`, replacing each with `Unit` so the subsequent field
+/// drop finds nothing to recurse into. Keeps composite destruction **iterative** (C03).
+fn drain_composite_fields(fields: &mut [Value], stack: &mut Vec<Obj>) {
+    for v in fields.iter_mut() {
+        if matches!(v, Value::Composite(_)) {
+            if let Value::Composite(c) = std::mem::replace(v, Value::Unit) {
+                stack.push(c.obj);
+            }
+        }
+    }
+}
+
 impl Drop for ObjInner {
     fn drop(&mut self) {
         // Cascade-safe destruction: dismantle the owned subgraph with an explicit work stack instead
         // of letting `Rc`'s recursive drop walk a deep chain on the native stack (which overflows).
-        // We take exclusive ownership of each child that we hold the last reference to, move ITS
-        // children onto the stack, and then drop it with an already-emptied child list — so each
-        // nested `Drop` finds nothing to recurse into. Children still shared with another owner are
-        // simply released (their subgraph is not ours to dismantle).
+        // We take exclusive ownership of each object that we hold the last reference to, move ITS
+        // children AND its composite field objects onto the stack, and then drop it with emptied child
+        // and field lists — so each nested `Drop` finds nothing to recurse into. Objects still shared
+        // with another owner are simply released (their subgraph is not ours to dismantle).
         let mut stack: Vec<Obj> = self.children.borrow_mut().drain(..).collect();
+        drain_composite_fields(&mut self.fields.borrow_mut(), &mut stack);
         while let Some(obj) = stack.pop() {
             if let Ok(inner) = Rc::try_unwrap(obj.0) {
-                let grandchildren: Vec<Obj> = inner.children.borrow_mut().drain(..).collect();
-                stack.extend(grandchildren);
-                drop(inner); // child list already drained → its Drop recurses into nothing
+                let mut next: Vec<Obj> = inner.children.borrow_mut().drain(..).collect();
+                drain_composite_fields(&mut inner.fields.borrow_mut(), &mut next);
+                stack.extend(next);
+                drop(inner); // child + field lists already drained → its Drop recurses into nothing
             }
             // else: another owner remains; releasing this handle only decrements the count.
         }
@@ -267,6 +282,24 @@ mod tests {
         drop(cur); // release the tail handle; now every node is owned only by its parent's edge
         assert_eq!(root.child_count(), 1);
         drop(root); // dismantles the million-deep chain iteratively — must not overflow
+    }
+
+    #[test]
+    fn deep_nested_composite_graph_drops_without_overflow() {
+        // Records/enums nest through `fields` (as `Value::Composite`), NOT `children`. A deep chain
+        // built that way must also tear down iteratively (C03 / destruction must complete). Without the
+        // field-aware iterative drop this recurses once per level and overflows the native stack.
+        use crate::value::Composite;
+        const DEPTH: usize = 1_000_000;
+        let mut obj = Obj::new(vec![Value::Int(0)]);
+        for _ in 0..DEPTH {
+            obj = Obj::new(vec![Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj,
+            })]);
+        }
+        drop(obj); // dismantles the million-deep composite chain iteratively — must not overflow
     }
 
     #[test]

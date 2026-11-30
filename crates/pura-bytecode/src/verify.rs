@@ -1727,6 +1727,49 @@ mod tests {
     }
 
     #[test]
+    fn wrong_nominal_type_in_field_is_rejected() {
+        use crate::TypeDef;
+        // Two distinct record types with identical structure. Constructing `Holder { p: Point }` with a
+        // `Thing` value (a different nominal type, even structurally identical) is rejected — nominal
+        // identity, not structure, governs (I2). This is the composite-vs-composite mismatch case.
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        }); // index 0
+        m.type_defs.push(TypeDef::Record {
+            name: "Thing".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        }); // index 1 — same shape, different nominal type
+        m.type_defs.push(TypeDef::Record {
+            name: "Holder".to_string(),
+            fields: vec![("p".to_string(), TypeTag::Composite(0))],
+        }); // index 2: p: Point
+        let ki = m.consts.intern(Const::Int(1));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 3;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(1), k: ki },
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 1,
+                field_regs: vec![Reg(1)],
+            }, // a Thing (Composite(1))
+            Instr::NewRecord {
+                dst: Reg(2),
+                typedef: 2,
+                field_regs: vec![Reg(0)], // Holder.p expects Point(0), given Thing(1)
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CompositeContract { .. }
+        ));
+    }
+
+    #[test]
     fn get_field_on_non_record_is_rejected() {
         // GetField on an Int operand ⇒ composite contract violation (operand is not a composite).
         let m = int_const_module(
