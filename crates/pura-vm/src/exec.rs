@@ -23,9 +23,10 @@ use pura_bytecode::{ops, ops::ArithError, FuncIdx, Instr, Reg, TypeTag, ValTy, V
 
 use crate::error::VmError;
 use crate::frame::{ExecState, Frame};
+use crate::heap::Obj;
 use crate::limits::Limits;
 use crate::native::{NativeFailure, NativeHost};
-use crate::value::Value;
+use crate::value::{Composite, Value};
 
 fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
     match e {
@@ -366,56 +367,188 @@ pub(crate) fn execute(
                     .expect("caller frame")
                     .write(finished.return_dst, result);
             }
-            // Composite ops (v3): execution lands in the records/enums step. The verifier rejects
-            // these fail-closed, so a *verified* module never reaches here; this is defense in depth.
-            Instr::NewRecord { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "NewRecord",
-                })
+            // ---- Composite types (v3) ------------------------------------------------------------
+            Instr::NewRecord {
+                dst,
+                typedef,
+                field_regs,
+            } => {
+                let f = top(&mut state);
+                let mut fields = Vec::with_capacity(field_regs.len());
+                for r in &field_regs {
+                    fields.push(f.read(*r, pcu)?.clone());
+                }
+                let obj = Obj::new(fields);
+                f.write(
+                    dst,
+                    Value::Composite(Composite {
+                        type_idx: typedef,
+                        variant: 0,
+                        obj,
+                    }),
+                );
+                f.pc += 1;
             }
-            Instr::GetField { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "GetField",
-                })
+            Instr::GetField {
+                dst,
+                src,
+                field_idx,
+            } => {
+                let f = top(&mut state);
+                let v = {
+                    let sv = f.read(src, pcu)?;
+                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                        func: func_id,
+                        pc: pcu,
+                        what: "GetField on a non-composite",
+                    })?;
+                    c.obj
+                        .field(field_idx as usize)
+                        .ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "field index out of range",
+                        })?
+                };
+                f.write(dst, v);
+                f.pc += 1;
             }
-            Instr::SetField { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "SetField",
-                })
+            Instr::SetField {
+                target,
+                field_idx,
+                value,
+            } => {
+                let f = top(&mut state);
+                let newval = f.read(value, pcu)?.clone();
+                let idx = field_idx as usize;
+                // Decide copy-on-write vs in-place while borrowing the target; capture rebuild data.
+                let cow = {
+                    let tv = f.read(target, pcu)?;
+                    let c = tv.as_composite().ok_or(VmError::CompositeRuntime {
+                        func: func_id,
+                        pc: pcu,
+                        what: "SetField on a non-composite",
+                    })?;
+                    if idx >= c.obj.field_count() {
+                        return Err(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "field index out of range",
+                        });
+                    }
+                    if c.obj.strong_count() > 1 {
+                        // Aliased: clone the value portion into a fresh allocation (new ObjId) and
+                        // write it back below, leaving every other binding's value unchanged (C01).
+                        Some((c.type_idx, c.variant, c.obj.fields_ref().clone()))
+                    } else {
+                        // Uniquely owned: mutate in place via interior mutability (no new allocation).
+                        c.obj.set_field(idx, newval.clone());
+                        None
+                    }
+                };
+                if let Some((type_idx, variant, mut fields)) = cow {
+                    fields[idx] = newval;
+                    f.write(
+                        target,
+                        Value::Composite(Composite {
+                            type_idx,
+                            variant,
+                            obj: Obj::new(fields),
+                        }),
+                    );
+                }
+                f.pc += 1;
             }
-            Instr::NewEnum { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "NewEnum",
-                })
+            Instr::NewEnum {
+                dst,
+                typedef,
+                variant,
+                arg_regs,
+            } => {
+                let f = top(&mut state);
+                let mut payload = Vec::with_capacity(arg_regs.len());
+                for r in &arg_regs {
+                    payload.push(f.read(*r, pcu)?.clone());
+                }
+                let obj = Obj::new(payload);
+                f.write(
+                    dst,
+                    Value::Composite(Composite {
+                        type_idx: typedef,
+                        variant: u32::from(variant),
+                        obj,
+                    }),
+                );
+                f.pc += 1;
             }
-            Instr::GetTag { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "GetTag",
-                })
+            Instr::GetTag { dst, src } => {
+                let f = top(&mut state);
+                let tag = {
+                    let sv = f.read(src, pcu)?;
+                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                        func: func_id,
+                        pc: pcu,
+                        what: "GetTag on a non-composite",
+                    })?;
+                    i64::from(c.variant)
+                };
+                f.write(dst, Value::Int(tag));
+                f.pc += 1;
             }
-            Instr::GetPayload { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "GetPayload",
-                })
+            Instr::GetPayload {
+                dst,
+                src,
+                variant,
+                slot,
+            } => {
+                let f = top(&mut state);
+                let v = {
+                    let sv = f.read(src, pcu)?;
+                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                        func: func_id,
+                        pc: pcu,
+                        what: "GetPayload on a non-composite",
+                    })?;
+                    // Runtime guard (CTO C02): the value must actually hold the named variant.
+                    if c.variant != u32::from(variant) {
+                        return Err(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "GetPayload variant tag mismatch",
+                        });
+                    }
+                    c.obj
+                        .field(slot as usize)
+                        .ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "payload slot out of range",
+                        })?
+                };
+                f.write(dst, v);
+                f.pc += 1;
             }
-            Instr::MatchDispatch { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "MatchDispatch",
-                })
+            Instr::MatchDispatch {
+                scrutinee,
+                arms,
+                default,
+            } => {
+                let f = top(&mut state);
+                let tag = {
+                    let sv = f.read(scrutinee, pcu)?;
+                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                        func: func_id,
+                        pc: pcu,
+                        what: "match on a non-composite",
+                    })?;
+                    c.variant
+                };
+                // First arm whose tag matches, else the default. Targets were range-checked by decode.
+                let target = arms
+                    .iter()
+                    .find(|(t, _)| u32::from(*t) == tag)
+                    .map_or(default.0, |(_, off)| off.0);
+                f.pc = target as usize;
             }
         }
     }
@@ -465,6 +598,137 @@ mod tests {
     fn trivial_main_runs_to_unit() {
         let m = main_only(vec![Instr::Return { src: None }], 0);
         assert_eq!(verified_run(&m, &Limits::default()).unwrap(), Value::Unit);
+    }
+
+    /// Runs `main` with a `print`-capable host and returns the captured stdout.
+    fn run_capturing(m: &BytecodeModule) -> String {
+        let host = NativeHost::with_print();
+        let reg = host.registry();
+        let v = verify(m, &reg).expect("module verifies");
+        let mut out: Vec<u8> = Vec::new();
+        run(&v, &host, &mut out, &Limits::default()).expect("runs");
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn record_cow_preserves_value_semantics_end_to_end() {
+        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        // record Point { x: Int }; main: build p{x:10}; q = p (alias); p.x = 50;
+        // print(q.x, p.x) ⇒ "10 50" — the alias is unaffected by the COW mutation (C01).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let k10 = m.consts.intern(Const::Int(10));
+        let k50 = m.consts.intern(Const::Int(50));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 6;
+        f.code = vec![
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: k10,
+            },
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 0,
+                field_regs: vec![Reg(1)],
+            },
+            Instr::Move {
+                dst: Reg(2),
+                src: Reg(0),
+            }, // alias: shares the same Obj
+            Instr::LoadConst {
+                dst: Reg(3),
+                k: k50,
+            },
+            Instr::SetField {
+                target: Reg(0),
+                field_idx: 0,
+                value: Reg(3),
+            }, // COW
+            Instr::GetField {
+                dst: Reg(4),
+                src: Reg(2),
+                field_idx: 0,
+            }, // alias's x ⇒ 10
+            Instr::GetField {
+                dst: Reg(5),
+                src: Reg(0),
+                field_idx: 0,
+            }, // mutated x ⇒ 50
+            Instr::CallNative {
+                native: pura_bytecode::NativeIdx(0),
+                base: Reg(4),
+                argc: 2,
+                dst: Reg(1),
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert_eq!(run_capturing(&m), "10 50\n");
+    }
+
+    #[test]
+    fn enum_match_and_payload_end_to_end() {
+        use pura_bytecode::{EnumVariant, Reg, TypeDef, TypeTag};
+        // enum E { A, B(Int) }; main: e = B(7); match e { A => print(0), B(n) => print(n) } ⇒ "7".
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Enum {
+            name: "E".to_string(),
+            variants: vec![
+                EnumVariant {
+                    name: "A".to_string(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "B".to_string(),
+                    payloads: vec![TypeTag::Int],
+                },
+            ],
+        });
+        let k7 = m.consts.intern(Const::Int(7));
+        let k0 = m.consts.intern(Const::Int(0));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 4;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(1), k: k7 }, // 0
+            Instr::NewEnum {
+                dst: Reg(0),
+                typedef: 0,
+                variant: 1,
+                arg_regs: vec![Reg(1)],
+            }, // 1: e = B(7)
+            Instr::MatchDispatch {
+                scrutinee: Reg(0),
+                arms: vec![(0, CodeOffset(3)), (1, CodeOffset(5))],
+                default: CodeOffset(3),
+            }, // 2
+            // arm A (tag 0) at pc 3..=4: print(0); jump to end
+            Instr::LoadConst { dst: Reg(2), k: k0 }, // 3
+            Instr::Jump {
+                target: CodeOffset(7),
+            }, // 4 -> print
+            // arm B (tag 1) at pc 5..=6: n = payload(1,0); fallthrough to print
+            Instr::GetPayload {
+                dst: Reg(2),
+                src: Reg(0),
+                variant: 1,
+                slot: 0,
+            }, // 5
+            Instr::Jump {
+                target: CodeOffset(7),
+            }, // 6
+            Instr::CallNative {
+                native: pura_bytecode::NativeIdx(0),
+                base: Reg(2),
+                argc: 1,
+                dst: Reg(3),
+            }, // 7: print(r2)
+            Instr::Return { src: None }, // 8
+        ];
+        m.functions.push(f);
+        assert_eq!(run_capturing(&m), "7\n");
     }
 
     #[test]

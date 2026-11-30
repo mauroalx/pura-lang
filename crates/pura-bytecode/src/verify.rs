@@ -34,7 +34,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::{
-    const_in_range, func_in_range, offset_in_range, BytecodeModule, FunctionChunk, Instr, TypeTag,
+    const_in_range, func_in_range, offset_in_range, BytecodeModule, FunctionChunk, Instr, TypeDef,
+    TypeTag,
 };
 
 // ---- Native registry (injected; no frontend dependency, no per-name logic) --------------
@@ -223,10 +224,21 @@ pub enum VerifyError {
     },
     /// A `Return` with no value (`src: None`) in a function whose declared return type is not `Unit`.
     MissingReturnValue { func: u32, pc: u32 },
-    /// A composite-type instruction (v3) was encountered before the composite verifier rules are
-    /// enabled. Rejected **fail-closed** — the verifier never admits an instruction it cannot fully
-    /// check. (Transitional: the full composite rules land in the records/enums verification step.)
-    CompositeNotYetVerified { func: u32, pc: u32 },
+    /// A composite-type instruction (v3) violated a bytecode contract: `what` names it (e.g. the operand
+    /// is not a composite of the expected kind, a type-def/field/variant/payload index is out of range,
+    /// a constructor arity differs from the definition, or a field/payload value's static type differs
+    /// from the declared one). This is a **bytecode-level** check only — binding mutability (`let`/`var`)
+    /// is a semantic-analysis concern and is **not** represented in the format, so the verifier never
+    /// presumes it.
+    CompositeContract {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
+    /// The module's type-definition section is malformed (`what` names it): a composite field/payload
+    /// references a type-def index out of range, or the type-def graph is **recursive** (direct or
+    /// indirect) — recursive composite definitions are rejected in this batch (D-5).
+    TypeDefMalformed { what: &'static str },
 }
 
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
@@ -345,10 +357,12 @@ impl fmt::Display for VerifyError {
                 f,
                 "function {func} instr {pc}: missing return value for a non-Unit function"
             ),
-            E::CompositeNotYetVerified { func, pc } => write!(
-                f,
-                "function {func} instr {pc}: composite-type instruction rejected (composite verifier not yet enabled)"
-            ),
+            E::CompositeContract { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: composite contract violated ({what})")
+            }
+            E::TypeDefMalformed { what } => {
+                write!(f, "malformed type-definition section ({what})")
+            }
         }
     }
 }
@@ -555,6 +569,11 @@ pub fn verify_with_limits<'a>(
         });
     }
 
+    // Type-definition section well-formedness: composite references in range, and the definition graph
+    // is a DAG (no recursive composite types — D-5). Done once, before the per-function analyses.
+    check_type_defs(&module.type_defs)?;
+    let n_type_defs = module.type_defs.len();
+
     // Function arities, for validating `Call` against its callee (independent of call order).
     let func_arities: Vec<u16> = module.functions.iter().map(|f| f.arity).collect();
     // The static type of each constant (used to type `LoadConst` results).
@@ -575,6 +594,17 @@ pub fn verify_with_limits<'a>(
                 arity: u32::from(func.arity),
             });
         }
+        // A composite in a signature must reference a valid local type-def (opacity: no forged/foreign
+        // nominal id — the index is the only nominal reference and must be in range).
+        for t in func.params.iter().chain(std::iter::once(&func.ret)) {
+            if let TypeTag::Composite(idx) = t {
+                if (*idx as usize) >= n_type_defs {
+                    return Err(VerifyError::TypeDefMalformed {
+                        what: "signature references a composite type-def out of range",
+                    });
+                }
+            }
+        }
         func_params.push(func.params.iter().copied().map(ValTy::from_tag).collect());
         func_rets.push(ValTy::from_tag(func.ret));
     }
@@ -590,6 +620,7 @@ pub fn verify_with_limits<'a>(
             &func_params,
             &func_rets,
             &const_types,
+            &module.type_defs,
             natives,
             limits,
             &mut work,
@@ -604,6 +635,65 @@ pub fn verify_with_limits<'a>(
     })
 }
 
+/// Validates the type-definition section: every composite field/payload reference is in range, and the
+/// definition graph is a **DAG** (no direct or indirect recursion — D-5). Iterative DFS (3-color) so a
+/// deep but acyclic chain cannot overflow the stack.
+fn check_type_defs(type_defs: &[TypeDef]) -> Result<(), VerifyError> {
+    let n = type_defs.len();
+    // Adjacency: def i → the type-def indices it references through composite fields/payloads.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, d) in type_defs.iter().enumerate() {
+        let tags: Vec<&TypeTag> = match d {
+            TypeDef::Record { fields, .. } => fields.iter().map(|(_, t)| t).collect(),
+            TypeDef::Enum { variants, .. } => {
+                variants.iter().flat_map(|v| v.payloads.iter()).collect()
+            }
+        };
+        for t in tags {
+            if let TypeTag::Composite(j) = t {
+                let j = *j as usize;
+                if j >= n {
+                    return Err(VerifyError::TypeDefMalformed {
+                        what: "composite reference index out of range",
+                    });
+                }
+                adj[i].push(j);
+            }
+        }
+    }
+    // 0 = white (unvisited), 1 = gray (on the current path), 2 = black (finished).
+    let mut color = vec![0u8; n];
+    for start in 0..n {
+        if color[start] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        color[start] = 1;
+        while let Some(&(node, idx)) = stack.last() {
+            if idx < adj[node].len() {
+                stack.last_mut().unwrap().1 += 1;
+                let c = adj[node][idx];
+                match color[c] {
+                    0 => {
+                        color[c] = 1;
+                        stack.push((c, 0));
+                    }
+                    1 => {
+                        return Err(VerifyError::TypeDefMalformed {
+                            what: "recursive (cyclic) type definition",
+                        })
+                    }
+                    _ => {}
+                }
+            } else {
+                color[node] = 2;
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_function(
     func: &FunctionChunk,
@@ -613,6 +703,7 @@ fn verify_function(
     func_params: &[Vec<ValTy>],
     func_rets: &[ValTy],
     const_types: &[ValTy],
+    type_defs: &[TypeDef],
     natives: &NativeRegistry,
     limits: &VerifyLimits,
     work: &mut u64,
@@ -652,6 +743,7 @@ fn verify_function(
         params,
         const_types,
         func_rets,
+        type_defs,
         natives,
         limits,
         work,
@@ -664,6 +756,7 @@ fn verify_function(
         &in_states,
         params,
         func_params,
+        type_defs,
         limits,
         work,
         obligations,
@@ -853,6 +946,7 @@ fn init_fixpoint(
     params: &[ValTy],
     const_types: &[ValTy],
     func_rets: &[ValTy],
+    type_defs: &[TypeDef],
     natives: &NativeRegistry,
     limits: &VerifyLimits,
     work: &mut u64,
@@ -885,6 +979,7 @@ fn init_fixpoint(
             params,
             const_types,
             func_rets,
+            type_defs,
             natives,
         );
         let visit_cost = 1 + (out.len() as u64) * (successors(&func.code[pc], pc).len() as u64);
@@ -918,6 +1013,7 @@ fn transfer(
     params: &[ValTy],
     const_types: &[ValTy],
     func_rets: &[ValTy],
+    type_defs: &[TypeDef],
     natives: &NativeRegistry,
 ) -> FrameMap {
     let mut out = in_map.clone();
@@ -975,9 +1071,44 @@ fn transfer(
         Instr::GetTag { dst, .. } => {
             out.insert(dst.0, AbsTy::Ty(ValTy::Int));
         }
-        // The precise field/payload type is resolved by the composite verifier; conservative here.
-        Instr::GetField { dst, .. } | Instr::GetPayload { dst, .. } => {
-            out.insert(dst.0, AbsTy::Unknown);
+        Instr::GetField {
+            dst,
+            src,
+            field_idx,
+        } => {
+            // Result type = the declared field type, when `src` is a record of a known type and the
+            // field index is in range; otherwise `Unknown` (the read/type pass reports the violation).
+            let ty = match classify(&out, src.0, params) {
+                Some(AbsTy::Ty(ValTy::Composite(ti))) => type_defs
+                    .get(ti as usize)
+                    .and_then(|d| match d {
+                        TypeDef::Record { fields, .. } => fields.get(field_idx as usize),
+                        TypeDef::Enum { .. } => None,
+                    })
+                    .map_or(AbsTy::Unknown, |(_, t)| AbsTy::Ty(ValTy::from_tag(*t))),
+                _ => AbsTy::Unknown,
+            };
+            out.insert(dst.0, ty);
+        }
+        Instr::GetPayload {
+            dst,
+            src,
+            variant,
+            slot,
+        } => {
+            let ty = match classify(&out, src.0, params) {
+                Some(AbsTy::Ty(ValTy::Composite(ti))) => type_defs
+                    .get(ti as usize)
+                    .and_then(|d| match d {
+                        TypeDef::Enum { variants, .. } => variants
+                            .get(variant as usize)
+                            .and_then(|v| v.payloads.get(slot as usize)),
+                        TypeDef::Record { .. } => None,
+                    })
+                    .map_or(AbsTy::Unknown, |t| AbsTy::Ty(ValTy::from_tag(*t))),
+                _ => AbsTy::Unknown,
+            };
+            out.insert(dst.0, ty);
         }
         Instr::SetField { .. } | Instr::MatchDispatch { .. } => {}
     }
@@ -985,6 +1116,141 @@ fn transfer(
 }
 
 // ---- (3)+(4) Read legality and static type checks ---------------------------------------
+
+/// Verifies one composite-type instruction against the **bytecode** contract: the operand is a composite
+/// of the expected kind, every type-def/field/variant/payload index is in range, a constructor's arity
+/// matches its definition, and each field/payload value's static type matches the declared one. It does
+/// **not** check binding mutability (`let`/`var`) — that is a semantic-analysis concern and is not
+/// represented in the bytecode, so the verifier never presumes it (CTO note). `GetPayload`'s actual
+/// variant-tag match is a runtime guard (the value may hold any variant); the verifier checks only that
+/// the named variant/slot exist.
+fn check_composite_op(
+    instr: &Instr,
+    state: &FrameMap,
+    params: &[ValTy],
+    type_defs: &[TypeDef],
+    fi: u32,
+    pc: u32,
+) -> Result<(), VerifyError> {
+    let err = |what: &'static str| VerifyError::CompositeContract { func: fi, pc, what };
+    // The type-def index of an initialized composite register, or a contract error.
+    let composite_idx = |reg: u32| -> Result<u32, VerifyError> {
+        require_init(state, params, reg, fi, pc)?;
+        match classify(state, reg, params) {
+            Some(AbsTy::Ty(ValTy::Composite(ti))) => Ok(ti),
+            Some(AbsTy::Ty(_)) => Err(err("operand is not a composite")),
+            _ => Err(err("operand type is unknown")),
+        }
+    };
+    let check_value_ty = |reg: u32, declared: TypeTag| -> Result<(), VerifyError> {
+        require_init(state, params, reg, fi, pc)?;
+        if classify(state, reg, params) == Some(AbsTy::Ty(ValTy::from_tag(declared))) {
+            Ok(())
+        } else {
+            Err(err("field/payload value has the wrong type"))
+        }
+    };
+    match instr {
+        Instr::NewRecord {
+            typedef,
+            field_regs,
+            ..
+        } => {
+            let def = type_defs
+                .get(*typedef as usize)
+                .ok_or_else(|| err("type-def index out of range"))?;
+            let TypeDef::Record { fields, .. } = def else {
+                return Err(err("NewRecord on a non-record type"));
+            };
+            if field_regs.len() != fields.len() {
+                return Err(err("record constructor arity mismatch"));
+            }
+            for (reg, (_, declared)) in field_regs.iter().zip(fields.iter()) {
+                check_value_ty(reg.0, *declared)?;
+            }
+        }
+        Instr::GetField { src, field_idx, .. } => {
+            let ti = composite_idx(src.0)?;
+            let TypeDef::Record { fields, .. } = &type_defs[ti as usize] else {
+                return Err(err("GetField on a non-record"));
+            };
+            if (*field_idx as usize) >= fields.len() {
+                return Err(err("field index out of range"));
+            }
+        }
+        Instr::SetField {
+            target,
+            field_idx,
+            value,
+        } => {
+            let ti = composite_idx(target.0)?;
+            let TypeDef::Record { fields, .. } = &type_defs[ti as usize] else {
+                return Err(err("SetField on a non-record"));
+            };
+            let (_, declared) = fields
+                .get(*field_idx as usize)
+                .ok_or_else(|| err("field index out of range"))?;
+            check_value_ty(value.0, *declared)?;
+        }
+        Instr::NewEnum {
+            typedef,
+            variant,
+            arg_regs,
+            ..
+        } => {
+            let def = type_defs
+                .get(*typedef as usize)
+                .ok_or_else(|| err("type-def index out of range"))?;
+            let TypeDef::Enum { variants, .. } = def else {
+                return Err(err("NewEnum on a non-enum type"));
+            };
+            let var = variants
+                .get(*variant as usize)
+                .ok_or_else(|| err("variant index out of range"))?;
+            if arg_regs.len() != var.payloads.len() {
+                return Err(err("enum constructor arity mismatch"));
+            }
+            for (reg, declared) in arg_regs.iter().zip(var.payloads.iter()) {
+                check_value_ty(reg.0, *declared)?;
+            }
+        }
+        Instr::GetTag { src, .. } => {
+            let ti = composite_idx(src.0)?;
+            if !matches!(&type_defs[ti as usize], TypeDef::Enum { .. }) {
+                return Err(err("GetTag on a non-enum"));
+            }
+        }
+        Instr::GetPayload {
+            src, variant, slot, ..
+        } => {
+            let ti = composite_idx(src.0)?;
+            let TypeDef::Enum { variants, .. } = &type_defs[ti as usize] else {
+                return Err(err("GetPayload on a non-enum"));
+            };
+            let var = variants
+                .get(*variant as usize)
+                .ok_or_else(|| err("variant index out of range"))?;
+            if (*slot as usize) >= var.payloads.len() {
+                return Err(err("payload slot out of range"));
+            }
+        }
+        Instr::MatchDispatch {
+            scrutinee, arms, ..
+        } => {
+            let ti = composite_idx(scrutinee.0)?;
+            let TypeDef::Enum { variants, .. } = &type_defs[ti as usize] else {
+                return Err(err("match on a non-enum"));
+            };
+            for (tag, _) in arms {
+                if (*tag as usize) >= variants.len() {
+                    return Err(err("match arm tag out of range"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn check_reads_and_types(
@@ -995,6 +1261,7 @@ fn check_reads_and_types(
     in_states: &[Option<FrameMap>],
     params: &[ValTy],
     func_params: &[Vec<ValTy>],
+    type_defs: &[TypeDef],
     limits: &VerifyLimits,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
@@ -1021,6 +1288,20 @@ fn check_reads_and_types(
         // A reachable node always has a computed in-state; fall back conservatively otherwise.
         let state = in_states[pc].as_ref().unwrap_or(&empty);
         let pcu = pc as u32;
+        // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
+        if matches!(
+            instr,
+            Instr::NewRecord { .. }
+                | Instr::GetField { .. }
+                | Instr::SetField { .. }
+                | Instr::NewEnum { .. }
+                | Instr::GetTag { .. }
+                | Instr::GetPayload { .. }
+                | Instr::MatchDispatch { .. }
+        ) {
+            check_composite_op(instr, state, params, type_defs, fi, pcu)?;
+            continue;
+        }
         match *instr {
             Instr::LoadConst { .. } | Instr::Jump { .. } => {}
             Instr::Return { src } => {
@@ -1102,17 +1383,15 @@ fn check_reads_and_types(
                 }
                 // The native result type is known from the registry → no obligation.
             }
-            // Composite ops (v3): rejected fail-closed until the composite verifier rules are enabled
-            // (records/enums verification step). The verifier never admits an op it cannot fully check.
+            // Composite ops (v3) carry operand vectors and are checked by `check_composite_op` before
+            // this match; they never reach here.
             Instr::NewRecord { .. }
             | Instr::GetField { .. }
             | Instr::SetField { .. }
             | Instr::NewEnum { .. }
             | Instr::GetTag { .. }
             | Instr::GetPayload { .. }
-            | Instr::MatchDispatch { .. } => {
-                return Err(VerifyError::CompositeNotYetVerified { func: fi, pc: pcu });
-            }
+            | Instr::MatchDispatch { .. } => unreachable!("composite ops checked above"),
         }
     }
     Ok(())
@@ -1383,6 +1662,114 @@ mod tests {
         f.code = code;
         m.functions.push(f);
         m
+    }
+
+    #[test]
+    fn cyclic_type_def_is_rejected() {
+        use crate::TypeDef;
+        // record Node { next: Node } — direct self-reference is rejected (D-5).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Node".to_string(),
+            fields: vec![("next".to_string(), TypeTag::Composite(0))],
+        });
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::TypeDefMalformed { .. }
+        ));
+    }
+
+    #[test]
+    fn indirect_cyclic_type_def_is_rejected() {
+        use crate::TypeDef;
+        // A → B → A (indirect recursion) is rejected (D-5).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "A".to_string(),
+            fields: vec![("b".to_string(), TypeTag::Composite(1))],
+        });
+        m.type_defs.push(TypeDef::Record {
+            name: "B".to_string(),
+            fields: vec![("a".to_string(), TypeTag::Composite(0))],
+        });
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::TypeDefMalformed { .. }
+        ));
+    }
+
+    #[test]
+    fn new_record_wrong_field_type_is_rejected() {
+        use crate::TypeDef;
+        // record P { x: Int } but the constructor supplies a Bool ⇒ composite contract violation.
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "P".to_string(),
+            fields: vec![("x".to_string(), TypeTag::Int)],
+        });
+        let kb = m.consts.intern(Const::Bool(true));
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 2;
+        f.code = vec![
+            Instr::LoadConst { dst: Reg(1), k: kb },
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 0,
+                field_regs: vec![Reg(1)], // Bool, but field x is Int
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CompositeContract { .. }
+        ));
+    }
+
+    #[test]
+    fn get_field_on_non_record_is_rejected() {
+        // GetField on an Int operand ⇒ composite contract violation (operand is not a composite).
+        let m = int_const_module(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: crate::ConstIdx(0),
+                },
+                Instr::GetField {
+                    dst: Reg(1),
+                    src: Reg(0),
+                    field_idx: 0,
+                },
+                Instr::Return { src: None },
+            ],
+            2,
+        );
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CompositeContract { .. }
+        ));
+    }
+
+    #[test]
+    fn new_record_bad_typedef_index_is_rejected() {
+        // NewRecord referencing a non-existent type-def ⇒ rejected (opacity: no forged nominal id).
+        // (The decoder also rejects this; here it is built directly to exercise the verifier path.)
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("main", 0);
+        f.num_registers = 1;
+        f.code = vec![
+            Instr::NewRecord {
+                dst: Reg(0),
+                typedef: 5, // no type-defs exist
+                field_regs: vec![],
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions.push(f);
+        assert!(matches!(
+            verify(&m, &empty_registry()).unwrap_err(),
+            VerifyError::CompositeContract { .. }
+        ));
     }
 
     /// Sets the v2 signature (ADR-0025) of the module's first function, keeping `arity` consistent

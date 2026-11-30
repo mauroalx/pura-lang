@@ -49,6 +49,15 @@ pub enum VmError {
     NotPrintable { func: u32, pc: u32, found: ValTy },
     /// Formatting a composite value for `print` exceeded the depth/total-work limit (D-10). Controlled.
     FormatLimitExceeded { func: u32, pc: u32 },
+    /// A composite-type instruction hit a runtime condition the verifier guarantees cannot occur in a
+    /// *verified* module (e.g. an operand that is not a composite, a field/payload index out of range,
+    /// or a `GetPayload` whose value holds a different variant than named). Defense in depth: reported
+    /// as a controlled error, never undefined behavior. `what` names the condition.
+    CompositeRuntime {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
     /// A native implementation returned a value whose type violates its declared return contract (R7).
     NativeReturnContract {
         func: u32,
@@ -155,6 +164,9 @@ impl fmt::Display for VmError {
                 f,
                 "function {func} instr {pc}: composite value too deep/large to format for print"
             ),
+            E::CompositeRuntime { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: composite runtime error ({what})")
+            }
             E::NativeReturnContract {
                 func,
                 pc,
