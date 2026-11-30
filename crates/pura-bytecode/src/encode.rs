@@ -22,8 +22,8 @@
 use std::fmt;
 
 use crate::{
-    BytecodeModule, CmpOp, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr, NativeIdx,
-    NumBinOp, Reg, TypeTag, BYTECODE_FORMAT_VERSION, MAGIC,
+    BytecodeModule, CmpOp, Const, ConstPool, EnumVariant, FloatBits, FuncIdx, FunctionChunk, Instr,
+    NativeIdx, NumBinOp, Reg, TypeDef, TypeTag, BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -75,6 +75,8 @@ pub enum DecodeError {
     BadOpcode(u8),
     /// An out-of-range tag for a small enum (named by `what`).
     BadTag { what: &'static str, value: u8 },
+    /// A composite type-definition `kind` byte was neither `0` (record) nor `1` (enum).
+    BadTypeDefKind { kind: u8 },
     /// A string field was not valid UTF-8.
     BadUtf8,
     /// A same-module reference index is out of range (named by `what`).
@@ -111,6 +113,14 @@ pub struct DecodeLimits {
     /// (BC-04): it grows as real input bytes are read, so a declared count cannot force an allocation
     /// larger than the input (`max_input_len`).
     pub max_params: u16,
+    /// Maximum number of composite type definitions in the type-definition section (v3).
+    pub max_type_defs: u32,
+    /// Maximum fields in a single record definition (v3).
+    pub max_record_fields: u16,
+    /// Maximum variants in a single enum definition (v3).
+    pub max_enum_variants: u16,
+    /// Maximum positional payloads in a single enum variant (v3).
+    pub max_variant_payloads: u16,
 }
 
 impl Default for DecodeLimits {
@@ -126,6 +136,10 @@ impl Default for DecodeLimits {
             max_string_len: 16 << 20,         // 16 MiB/string
             max_total_string_bytes: 64 << 20, // 64 MiB aggregate
             max_params: u16::MAX, // parameter count is already bounded by the arity width
+            max_type_defs: 1 << 16, // 65,536 composite definitions per module
+            max_record_fields: u16::MAX, // bounded by the u16 field-count width
+            max_enum_variants: u16::MAX, // bounded by the u16 variant-count width
+            max_variant_payloads: u16::MAX, // bounded by the u16 payload-count width
         }
     }
 }
@@ -143,6 +157,9 @@ impl fmt::Display for DecodeError {
             DecodeError::UnexpectedEof => write!(f, "unexpected end of input (truncated)"),
             DecodeError::BadOpcode(op) => write!(f, "unknown opcode {op}"),
             DecodeError::BadTag { what, value } => write!(f, "invalid {what} tag {value}"),
+            DecodeError::BadTypeDefKind { kind } => {
+                write!(f, "invalid type-definition kind byte {kind}")
+            }
             DecodeError::BadUtf8 => write!(f, "invalid UTF-8 in a string constant"),
             DecodeError::IndexOutOfRange { what } => write!(f, "{what} index out of range"),
             DecodeError::TrailingBytes => write!(f, "trailing bytes after the module"),
@@ -373,12 +390,46 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     for c in module.consts.entries() {
         enc_const(&mut w, c)?;
     }
+    // Type-definition section (v3; BYTECODE_V3_CONTRACT.md §3). Placed after the constant pool and
+    // before the function table so signatures referencing composites resolve in one forward pass.
+    w.u32(field_u32(module.type_defs.len(), "type-definition count")?);
+    for t in &module.type_defs {
+        enc_type_def(&mut w, t)?;
+    }
     // Functions.
     w.u32(field_u32(module.functions.len(), "function-table count")?);
     for f in &module.functions {
         enc_function(&mut w, f)?;
     }
     Ok(w.out)
+}
+
+/// Encode one composite type definition (v3 §3). `kind` byte: `0` record, `1` enum.
+fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
+    match t {
+        TypeDef::Record { name, fields } => {
+            w.u8(0);
+            w.bytes(name.as_bytes(), "type-definition name length")?;
+            w.u16(field_u16(fields.len(), "record field count")?);
+            for (fname, fty) in fields {
+                w.bytes(fname.as_bytes(), "record field-name length")?;
+                w.u8(fty.to_byte());
+            }
+        }
+        TypeDef::Enum { name, variants } => {
+            w.u8(1);
+            w.bytes(name.as_bytes(), "type-definition name length")?;
+            w.u16(field_u16(variants.len(), "enum variant count")?);
+            for v in variants {
+                w.bytes(v.name.as_bytes(), "enum variant-name length")?;
+                w.u16(field_u16(v.payloads.len(), "enum payload count")?);
+                for p in &v.payloads {
+                    w.u8(p.to_byte());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn enc_const(w: &mut Writer, c: &Const) -> Result<(), EncodeError> {
@@ -582,6 +633,18 @@ pub fn decode_with_limits(
     }
     let consts = ConstPool::from_entries(consts);
 
+    // Type-definition section (v3). Read before the function table (signatures may reference it).
+    let n_type_defs = r.u32()?;
+    if n_type_defs > limits.max_type_defs {
+        return Err(DecodeError::LimitExceeded {
+            what: "type-definition count",
+        });
+    }
+    let mut type_defs = Vec::new();
+    for _ in 0..n_type_defs {
+        type_defs.push(dec_type_def(&mut r, limits, &mut total_str)?);
+    }
+
     let n_funcs = r.u32()?;
     if n_funcs > limits.max_functions {
         return Err(DecodeError::LimitExceeded {
@@ -600,10 +663,79 @@ pub fn decode_with_limits(
     let module = BytecodeModule {
         format_version,
         consts,
+        type_defs,
         functions,
     };
     check_well_formed(&module)?;
     Ok(module)
+}
+
+/// Decode one composite type definition (v3 §3). Rejects an unknown `kind` byte and an unknown
+/// (reserved/composite) `TypeTag` byte — the latter until composite field types land in a later step.
+/// Counts are checked against the limits **before** the entry loops; the vectors grow with real input
+/// bytes (BC-04), so a declared count cannot force an allocation larger than the input.
+fn dec_type_def(
+    r: &mut Reader,
+    limits: &DecodeLimits,
+    total: &mut u64,
+) -> Result<TypeDef, DecodeError> {
+    let kind = r.u8()?;
+    match kind {
+        0 => {
+            let name = dec_string_limited(r, limits, total)?;
+            let n_fields = r.u16()?;
+            if n_fields > limits.max_record_fields {
+                return Err(DecodeError::LimitExceeded {
+                    what: "record field count",
+                });
+            }
+            let mut fields = Vec::new();
+            for _ in 0..n_fields {
+                let fname = dec_string_limited(r, limits, total)?;
+                let b = r.u8()?;
+                let fty = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
+                    what: "type",
+                    value: b,
+                })?;
+                fields.push((fname, fty));
+            }
+            Ok(TypeDef::Record { name, fields })
+        }
+        1 => {
+            let name = dec_string_limited(r, limits, total)?;
+            let n_variants = r.u16()?;
+            if n_variants > limits.max_enum_variants {
+                return Err(DecodeError::LimitExceeded {
+                    what: "enum variant count",
+                });
+            }
+            let mut variants = Vec::new();
+            for _ in 0..n_variants {
+                let vname = dec_string_limited(r, limits, total)?;
+                let n_payloads = r.u16()?;
+                if n_payloads > limits.max_variant_payloads {
+                    return Err(DecodeError::LimitExceeded {
+                        what: "enum payload count",
+                    });
+                }
+                let mut payloads = Vec::new();
+                for _ in 0..n_payloads {
+                    let b = r.u8()?;
+                    let p = TypeTag::from_byte(b).ok_or(DecodeError::BadTag {
+                        what: "type",
+                        value: b,
+                    })?;
+                    payloads.push(p);
+                }
+                variants.push(EnumVariant {
+                    name: vname,
+                    payloads,
+                });
+            }
+            Ok(TypeDef::Enum { name, variants })
+        }
+        other => Err(DecodeError::BadTypeDefKind { kind: other }),
+    }
 }
 
 /// Reads a length-prefixed UTF-8 string, enforcing the per-string and aggregate string-byte limits
@@ -1203,11 +1335,12 @@ mod tests {
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // MAGIC + version(2) + n_consts(0) + n_funcs(0). No functions ⇒ no signature block.
+        // MAGIC + version(3) + n_consts(0) + n_typedefs(0) + n_funcs(0). No functions ⇒ no signature block.
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x02, 0x00, // format version = 2 (u16 LE)
+            0x03, 0x00, // format version = 3 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
+            0x00, 0x00, 0x00, 0x00, // n_typedefs = 0 (v3)
             0x00, 0x00, 0x00, 0x00, // n_funcs = 0
         ];
         let m = BytecodeModule::new();
@@ -1228,7 +1361,7 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x02, 0x00, // version 2 (ADR-0025)
+            0x03, 0x00, // version 3 (Alpha Batch 02)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1237,7 +1370,9 @@ mod tests {
             // const2 Str("Oi"): tag 2 + len(2) + 'O','i'
             0x02, 0x02, 0x00, 0x00, 0x00, 0x4F, 0x69, // const3 Bool(true): tag 3 + 1
             0x03, 0x01, // const4 Unit: tag 4
-            0x04, // function table: count = 1
+            0x04, // type-definition section (v3): count = 0
+            0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
+            // function table: count = 1
             0x01, 0x00, 0x00, 0x00, // fn name "f": len(1) + 'f'
             0x01, 0x00, 0x00, 0x00, 0x66, // arity = 1 (u16 LE)
             0x01, 0x00, // num_registers = 3 (u32 LE)
@@ -1306,6 +1441,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(u32::MAX); // n_funcs
         assert_eq!(
             decode(&w.out).unwrap_err(),
@@ -1321,6 +1457,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -1344,6 +1481,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -1360,6 +1498,7 @@ mod tests {
         w.out.extend_from_slice(&MAGIC);
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
+        w.u32(0); // n_typedefs (v3)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -1373,6 +1512,88 @@ mod tests {
             decode_with_limits(&w.out, &limits).unwrap_err(),
             DecodeError::LimitExceeded {
                 what: "parameter count"
+            }
+        );
+    }
+
+    #[test]
+    fn v3_type_def_section_roundtrips() {
+        // A module carrying a record and an enum type-def round-trips through encode→decode (v3 §3).
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "Point".to_string(),
+            fields: vec![
+                ("x".to_string(), TypeTag::Int),
+                ("y".to_string(), TypeTag::Int),
+            ],
+        });
+        m.type_defs.push(TypeDef::Enum {
+            name: "Status".to_string(),
+            variants: vec![
+                EnumVariant {
+                    name: "Off".to_string(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "On".to_string(),
+                    payloads: vec![TypeTag::Bool, TypeTag::Str],
+                },
+            ],
+        });
+        let bytes = enc(&m);
+        let back = decode(&bytes).expect("v3 module with type-defs decodes");
+        assert_eq!(back.format_version, 3);
+        assert_eq!(back.type_defs, m.type_defs);
+    }
+
+    #[test]
+    fn v1_and_v2_are_rejected_only_v3_accepted() {
+        // The active pipeline accepts only v3 (D-9): both v1 and v2 headers are UnsupportedVersion.
+        for bad in [1u16, 2u16] {
+            let mut w = Writer::default();
+            w.out.extend_from_slice(&MAGIC);
+            w.u16(bad);
+            w.u32(0); // n_consts
+            w.u32(0); // (would-be) next section
+            w.u32(0);
+            assert_eq!(
+                decode(&w.out).unwrap_err(),
+                DecodeError::UnsupportedVersion {
+                    found: bad,
+                    expected: 3,
+                },
+                "version {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_type_def_kind_is_rejected() {
+        // A type-def kind byte other than 0 (record) or 1 (enum) is a controlled decode error.
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(1); // n_typedefs = 1
+        w.u8(9); // invalid kind
+        assert_eq!(
+            decode(&w.out).unwrap_err(),
+            DecodeError::BadTypeDefKind { kind: 9 }
+        );
+    }
+
+    #[test]
+    fn huge_declared_type_def_count_is_rejected_not_oom() {
+        // A declared type-def count beyond the limit is a controlled LimitExceeded, never an OOM.
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(u32::MAX); // n_typedefs: enormous
+        assert_eq!(
+            decode(&w.out).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "type-definition count"
             }
         );
     }

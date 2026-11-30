@@ -48,9 +48,14 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// (MILESTONE_0 §7): the same language version may emit different format versions over time, and a
 /// verifier rejects an incompatible format version. **[C]**
 ///
-/// **v2 (ADR-0025):** carries authoritative per-function signatures (`params`/`ret` [`TypeTag`]s).
-/// The Alpha pipeline accepts v2 and rejects v1 (`UnsupportedVersion`); there is no dual runtime.
-pub const BYTECODE_FORMAT_VERSION: u16 = 2;
+/// **v2 (ADR-0025):** carried authoritative per-function signatures (`params`/`ret` [`TypeTag`]s).
+///
+/// **v3 (Alpha Batch 02; `BYTECODE_V3_CONTRACT.md`):** adds a **type-definition section** (records/enums)
+/// between the constant pool and the function table, for composite types. The active pipeline accepts
+/// **only v3** and **rejects both v1 and v2** (`UnsupportedVersion`); there is no dual runtime. Historical
+/// v1/v2 layouts are preserved in Git/ADR-0025; M0 source-level behavior is unchanged (M0 programs recompile
+/// to v3 with an empty type-definition section).
+pub const BYTECODE_FORMAT_VERSION: u16 = 3;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -376,12 +381,53 @@ impl FunctionChunk {
     }
 }
 
-/// A compiled module: the format version, the constant pool, and the function table. This is the
-/// in-memory model; the on-disk/wire encoding is step 6, and verification is step 7.
+/// One variant of an enum type definition (bytecode v3). Payloads are **positional** (D-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariant {
+    /// Variant name (unique within the enum). Diagnostics only — identity is the ordinal.
+    pub name: String,
+    /// Positional payload types, in declaration order.
+    pub payloads: Vec<TypeTag>,
+}
+
+/// A composite type definition carried in a v3 module's **type-definition section**
+/// (`BYTECODE_V3_CONTRACT.md` §3). A composite is referenced elsewhere by its **index into this
+/// module's `type_defs` table** (`TypeDefIdx`) — a deterministic **module-local** identity; the
+/// in-memory `NominalTypeId` is never serialized, and no package/module-system reference is used
+/// (A4 is not implemented). The `name` is non-authoritative (diagnostics only); identity is the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeDef {
+    /// A record: ordered `(field-name, field-type)` pairs, in declaration order.
+    Record {
+        name: String,
+        fields: Vec<(String, TypeTag)>,
+    },
+    /// An enum: ordered variants, each with positional payloads.
+    Enum {
+        name: String,
+        variants: Vec<EnumVariant>,
+    },
+}
+
+impl TypeDef {
+    /// The declaration name (non-authoritative; identity is the module-local index).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name,
+        }
+    }
+}
+
+/// A compiled module: the format version, the constant pool, the **type-definition section** (v3),
+/// and the function table. This is the in-memory model; the on-disk/wire encoding is step 6, and
+/// verification is step 7.
 #[derive(Clone, Debug)]
 pub struct BytecodeModule {
     pub format_version: u16,
     pub consts: ConstPool,
+    /// Composite type definitions (v3). Empty for M0/primitive-only modules. Referenced by index.
+    pub type_defs: Vec<TypeDef>,
     pub functions: Vec<FunctionChunk>,
 }
 
@@ -390,6 +436,7 @@ impl Default for BytecodeModule {
         BytecodeModule {
             format_version: BYTECODE_FORMAT_VERSION,
             consts: ConstPool::new(),
+            type_defs: Vec::new(),
             functions: Vec::new(),
         }
     }
@@ -512,11 +559,11 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v2 (ADR-0025: authoritative per-function signatures). The historical v1
-        // identity is preserved in ADR-0023/ADR-0025 and the M0 acceptance record.
+        // Current format is v3 (Alpha Batch 02: composite type-definition section). Historical v1/v2
+        // identities are preserved in ADR-0023/ADR-0025 and the M0/A1.0 acceptance records.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 2);
-        assert_eq!(BytecodeModule::new().format_version, 2);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 3);
+        assert_eq!(BytecodeModule::new().format_version, 3);
     }
 
     #[test]
