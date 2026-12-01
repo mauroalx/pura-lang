@@ -744,6 +744,10 @@ struct Analyzer {
     current_generic_names: Vec<String>,
     /// Concrete generic instantiations (A1.3); `instances[i]` ↔ `Ty::Instance(i)`.
     instances: Vec<InstanceData>,
+    /// The semantic instantiation **depth** of each concrete instance (parallel to `instances`):
+    /// `1 + the deepest concrete-instance argument's depth`. Lets the L4 depth limit be enforced at the
+    /// single concrete-instance creation point, reflecting inference/substitution nesting, not only syntax.
+    instance_depths: Vec<u32>,
     /// Structural interning key `(base, args)` → index into `instances`.
     instance_index: HashMap<(GenericBase, Vec<Ty>), u32>,
     /// Ratified generics resource limits.
@@ -906,6 +910,7 @@ impl Analyzer {
             current_generic_bounds: Vec::new(),
             current_generic_names: Vec::new(),
             instances: Vec::new(),
+            instance_depths: Vec::new(),
             instance_index: HashMap::new(),
             generics_limits,
             caps_memo: HashMap::new(),
@@ -1742,9 +1747,9 @@ impl Analyzer {
     /// each argument must satisfy its parameter's declared bounds (capability gating, via `caps_sym`).
     /// Returns a structurally-interned [`Ty::Instance`], or `Ty::Error` (fail-closed) on any violation.
     fn resolve_generic_application(&mut self, t: &pura_ast::TypeRef) -> Ty {
-        // Resolve arguments first (closed; nested applications resolve recursively).
-        let args: Vec<Ty> = t.args.iter().map(|a| self.resolve_type(a)).collect();
-        // Depth of this application (1 + deepest argument), bounded by L4.
+        // L4 (explicit syntax): reject an over-deep application **before** recursively resolving its
+        // arguments (the guarded descent). Inference-/substitution-produced depth is enforced centrally at
+        // the concrete-instance creation point (`intern_instance`).
         let depth = 1 + t.args.iter().map(Self::type_app_depth).max().unwrap_or(0);
         if self.generics_limits.check_depth(depth).is_err() {
             self.error(
@@ -1757,6 +1762,8 @@ impl Analyzer {
             );
             return Ty::Error;
         }
+        // Resolve arguments (closed; nested applications resolve recursively).
+        let args: Vec<Ty> = t.args.iter().map(|a| self.resolve_type(a)).collect();
         let (base, bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
             (
                 GenericBase::Record(gid),
@@ -2581,9 +2588,48 @@ impl Analyzer {
     /// `(base, args)` reuse one index (so `Pair<Int,String>` is one type; swapped args are distinct).
     /// Enforces the aggregate distinct-instantiation limit (L3) fail-closed. On exceeding the limit it
     /// reports a controlled diagnostic at `span` and returns `Ty::Error`.
+    /// Interns a generic application into the **concrete** instance universe — the single, central
+    /// enforcement point for the closed-universe and depth invariants on every concrete-instance creation
+    /// path (explicit annotation, construction, inference, and substitution).
+    ///
+    /// - **Closed-universe invariant:** the concrete universe holds ONLY closed concrete arguments.
+    ///   If any argument is a body-scoped symbolic type (`Ty::Param`/`Ty::OpenApp`), this is a *symbolic*
+    ///   application and is routed to the symbolic open-application representation — it NEVER enters
+    ///   `instances`.
+    /// - **Depth limit (L4):** the semantic instantiation depth is checked **before** the instance is
+    ///   created, so inference-/substitution-produced nesting (not only explicit syntax) is bounded.
     fn intern_instance(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
+        // Closed-universe invariant, centralized: a symbolic argument routes to the open-application table.
+        if args
+            .iter()
+            .any(|a| matches!(a, Ty::Param(_) | Ty::OpenApp(_)))
+        {
+            return self.intern_open_app(base, args);
+        }
         if let Some(&id) = self.instance_index.get(&(base, args.clone())) {
-            return Ty::Instance(id);
+            return Ty::Instance(id); // already interned; its depth was checked at creation
+        }
+        // Semantic depth (L4) BEFORE creating the concrete instance. Depth is `1 + the deepest
+        // concrete-instance argument's depth`, read from the interned arguments — so a chain produced by
+        // inference (`Box{..Box{..}}`) or substitution is bounded, not only explicit nesting.
+        let depth = 1 + args
+            .iter()
+            .map(|a| match a {
+                Ty::Instance(j) => self.instance_depths[*j as usize],
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic instantiation nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
         }
         if self.instances.len() as u64
             >= u64::from(self.generics_limits.max_distinct_instantiations)
@@ -2603,6 +2649,7 @@ impl Analyzer {
             base,
             args: args.clone(),
         });
+        self.instance_depths.push(depth);
         self.instance_index.insert((base, args), id);
         Ty::Instance(id)
     }
@@ -4893,6 +4940,116 @@ mod tests {
             m.instances().is_empty(),
             "an open application alone must not create a concrete instance; got {:?}",
             m.instances()
+        );
+    }
+
+    // ---- Concrete-universe closedness: the universe holds ONLY closed args (symbolic construction stays symbolic) ----
+    /// Asserts no concrete instance in the model carries a symbolic (`Param`/`OpenApp`) argument.
+    fn assert_no_symbolic_instances(m: &SemanticModel) {
+        for inst in m.instances() {
+            for &a in &inst.args {
+                assert!(
+                    !matches!(a, Ty::Param(_) | Ty::OpenApp(_)),
+                    "concrete instance universe must never hold a symbolic argument; found {a:?} in {inst:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_construction_in_generic_body_stays_symbolic() {
+        // A generic construction `Box::<T>{..}` inside a generic body is a SYMBOLIC application (`Box<T>`),
+        // not a concrete instance — it is routed to the open-application representation and never interned
+        // into the frozen concrete universe. (This is also why the body type-checks against the `Box<T>`
+        // return type rather than reporting an open-vs-instance mismatch.)
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn make<T>(value: T) -> Box<T> { return Box::<T>{ value: value } }\nfn main() {}\n",
+        );
+        assert!(
+            m.instances().is_empty(),
+            "a symbolic construction must not create a concrete instance; got {:?}",
+            m.instances()
+        );
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn symbolic_and_concrete_construction_separated() {
+        // The same base built symbolically in a generic body AND concretely in `main` keeps the universes
+        // separate: only the concrete `Box<Int>` is interned; the symbolic `Box<T>` is not.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn make<T>(value: T) -> Box<T> { return Box::<T>{ value: value } }\n\
+             fn main() { let c = Box { value: 1 } }\n",
+        );
+        assert_eq!(
+            m.instances().len(),
+            1,
+            "only the concrete Box<Int> is interned"
+        );
+        assert_eq!(m.instances()[0].args, vec![Ty::Int]);
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn symbolic_local_annotation_in_generic_body_stays_symbolic() {
+        // A local annotation `Box<T>` inside a generic body resolves to a symbolic application, not a
+        // concrete instance.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn id<T>(x: Box<T>) -> Box<T> { let y: Box<T> = x\n return y }\nfn main() {}\n",
+        );
+        assert!(m.instances().is_empty(), "got {:?}", m.instances());
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn symbolic_identities_do_not_collide_across_generic_functions() {
+        // Two generic functions each construct `Box<T>` with their own `T`; neither becomes a concrete
+        // instance, and the concrete universe stays empty.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn a<T>(v: T) -> Box<T> { return Box::<T>{ value: v } }\n\
+             fn b<U>(v: U) -> Box<U> { return Box::<U>{ value: v } }\nfn main() {}\n",
+        );
+        assert!(m.instances().is_empty(), "got {:?}", m.instances());
+        assert_no_symbolic_instances(&m);
+    }
+
+    // ---- Semantic instantiation depth (L4) enforced on inferred/substituted nesting ----
+    #[test]
+    fn instantiation_depth_limit_enforced_on_inferred_nesting() {
+        // A `Box{ value: previous }` chain produces ever-deeper concrete instances purely by inference,
+        // without any deeply-nested type syntax. The semantic depth (L4 = 32) is enforced at the concrete
+        // creation point: a chain of depth 32 is accepted; depth 33 is rejected with a controlled error.
+        fn chain(n: usize) -> String {
+            let mut s = String::from(
+                "record Box<T> { value: T }\nfn main() {\n  let v0 = Box { value: 1 }\n",
+            );
+            for i in 1..n {
+                s.push_str(&format!("  let v{i} = Box {{ value: v{} }}\n", i - 1));
+            }
+            s.push_str("}\n");
+            s
+        }
+        // Depth 32 (v0..v31): accepted at sema (no depth error; generics still fail-closed at lowering).
+        let (_, p32) = pura_parser::parse_source("t.pr", chain(32));
+        let ids32 = analyze_for_test(&p32.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .semantic_ids();
+        assert!(
+            !ids32.iter().any(|g| g == "semantic:E0031"),
+            "depth 32 must be accepted; got {ids32:?}"
+        );
+        // Depth 33 (v0..v32): rejected with the controlled depth diagnostic.
+        let (_, p33) = pura_parser::parse_source("t.pr", chain(33));
+        let ids33 = analyze_for_test(&p33.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .semantic_ids();
+        assert!(
+            ids33.iter().any(|g| g == "semantic:E0031"),
+            "depth 33 must be rejected by L4; got {ids33:?}"
         );
     }
 
