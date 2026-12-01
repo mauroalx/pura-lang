@@ -233,14 +233,24 @@ pub struct GenericEnumDef {
 }
 
 /// A generic function definition (A1.3): the declaration name, the ordered parameter bounds, the open
-/// value-parameter types and the open return type (`Param(k)` | closed). Minimal generic functions
-/// only: no closures. The body is verified once with each parameter as an abstract `Ty::Param`.
+/// value-parameter types and the open return type (`Param(k)` | closed). Minimal generic functions:
+/// no closures. The body is verified once with each parameter as an abstract `Ty::Param`.
+///
+/// `open_apps` is this function's **declaration-scoped** open-application table: a `Ty::OpenApp(i)` that
+/// appears in an expression within THIS function's body (in the resolved model's `expr_types` or a
+/// `generic_calls` type argument) denotes `open_apps[i]`. The table is retained on the definition (not a
+/// transient per-body arena), so these symbolic identities are **stable for the life of the model** and
+/// **self-contained** — a later phase resolves them from the owning declaration without re-inferring or
+/// reconstructing types from the AST. Indices are scoped to the owning function, so the same index `i` in
+/// two different generic functions refers to each function's own `open_apps[i]`.
 #[derive(Clone, Debug)]
 pub struct GenericFuncDef {
     pub name: String,
     pub params: Vec<crate::identity::CapabilitySet>,
     pub param_types: Vec<FieldTy>,
     pub ret: FieldTy,
+    /// Declaration-scoped open-application table; `Ty::OpenApp(i)` in this function's body ↔ `open_apps[i]`.
+    pub open_apps: Vec<OpenAppData>,
 }
 
 /// The generic base of a concrete instantiation: either a generic record or a generic enum.
@@ -1427,6 +1437,7 @@ impl Analyzer {
                     params,
                     param_types,
                     ret,
+                    open_apps: Vec::new(), // filled when the body is checked (check_generic_func)
                 });
                 continue;
             }
@@ -1597,6 +1608,11 @@ impl Analyzer {
                 f.name.span,
             );
         }
+        // Persist this body's open-application arena onto the declaration, so the symbolic identities
+        // (`Ty::OpenApp(i)`) recorded in the resolved model for this function's expressions remain
+        // resolvable for the life of the model — declaration-scoped and self-contained, not a transient
+        // arena that the next generic body overwrites.
+        self.generic_funcs[geid as usize].open_apps = self.open_apps.clone();
         self.scopes.clear();
         self.current_generic_bounds.clear();
         self.current_generic_names.clear();
@@ -5015,6 +5031,40 @@ mod tests {
         );
         assert!(m.instances().is_empty(), "got {:?}", m.instances());
         assert_no_symbolic_instances(&m);
+    }
+
+    // ---- Resolved model: open applications are exported per owning declaration (stable, self-contained) ----
+    #[test]
+    fn open_application_arena_is_exported_per_generic_function() {
+        // Two generic functions each have an open application `Box<T>` / `Box<U>` at local arena index 0.
+        // The former implementation cleared and reused a single transient arena between bodies and did not
+        // export it, so a `Ty::OpenApp(0)` recorded for one function was meaningless after the next. Now
+        // each function's open-application table is retained ON its definition and exported, so index 0 is
+        // resolved against the owning function — the two do not collide and both survive in the model.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn a<T>(x: Box<T>) -> Box<T> { return x }\n\
+             fn b<U>(y: Box<U>) -> Box<U> { return y }\nfn main() {}\n",
+        );
+        let funcs = m.generic_funcs();
+        assert_eq!(funcs.len(), 2);
+        // Each function retained its own open-application entry at index 0 (not lost, not shared).
+        for (i, f) in funcs.iter().enumerate() {
+            assert_eq!(
+                f.open_apps.len(),
+                1,
+                "generic function #{i} must export its open-application table"
+            );
+            assert!(matches!(f.open_apps[0].base, GenericBase::Record(_)));
+            assert_eq!(f.open_apps[0].args.len(), 1, "Box<_> has one open argument");
+            assert!(
+                matches!(f.open_apps[0].args[0], Ty::Param(0)),
+                "the open argument is the owning function's own parameter"
+            );
+        }
+        // The exported `Ty::OpenApp(i)` identities used by the model resolve within an owning function's
+        // table (index in bounds for the function that owns it). A concrete universe is not involved here.
+        assert!(m.instances().is_empty());
     }
 
     // ---- Semantic instantiation depth (L4) enforced on inferred/substituted nesting ----
