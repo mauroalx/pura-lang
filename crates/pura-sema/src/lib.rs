@@ -746,6 +746,14 @@ struct Analyzer {
     generic_funcs: Vec<GenericFuncDef>,
     /// Generic-function name → index into `generic_funcs`.
     generic_func_index: HashMap<String, u32>,
+    /// Precomputed conservative structural cost of each generic declaration (parallel to
+    /// `generic_records`/`generic_enums`/`generic_funcs`), computed once after the declarations are built.
+    /// A generic construction/call charges this O(1) value (plus its argument count) **before** the
+    /// operation, so the pre-work charge never re-traverses the declaration's metadata. For functions the
+    /// cost is the **signature** only (params + param_types + return), never the exported body arena.
+    generic_record_cost: Vec<u64>,
+    generic_enum_cost: Vec<u64>,
+    generic_func_cost: Vec<u64>,
     /// The parameter bounds of the generic function whose body is currently being checked (empty when not
     /// inside a generic body). `Ty::Param(k)` draws its capabilities from `current_generic_bounds[k]`.
     current_generic_bounds: Vec<crate::identity::CapabilitySet>,
@@ -780,6 +788,16 @@ struct Analyzer {
     /// interning index. Cleared at the start of each generic function body (open apps are body-scoped).
     open_apps: Vec<OpenAppData>,
     open_app_index: HashMap<(GenericBase, Vec<Ty>), u32>,
+    /// The semantic nesting **depth** of each open application (parallel to `open_apps`), so the symbolic
+    /// universe enforces the same depth limit (L4) as the concrete universe — covering nesting produced by
+    /// inference and substitution inside a generic body, not only explicit syntax.
+    open_app_depths: Vec<u32>,
+    /// Aggregate count of **generated** `TypeExpr` nodes retained as symbolic open applications, charged
+    /// against L5 (`max_type_expr_nodes`). The per-expression node check at declaration resolution bounds
+    /// explicit syntax; this bounds the symbolic nodes created by inference/substitution across the module.
+    type_expr_nodes: u64,
+    /// Set once the L5 retained-node budget is exceeded: symbolic-application creation then fails **closed**.
+    type_expr_exhausted: bool,
     /// Deferred symbolic bound-entailment obligations for open-application arguments, validated after
     /// member resolution (so derivation never runs over an incomplete declaration).
     deferred_open_app_checks: Vec<DeferredOpenAppBound>,
@@ -917,6 +935,9 @@ impl Analyzer {
             generic_enum_spans: Vec::new(),
             generic_funcs: Vec::new(),
             generic_func_index: HashMap::new(),
+            generic_record_cost: Vec::new(),
+            generic_enum_cost: Vec::new(),
+            generic_func_cost: Vec::new(),
             current_generic_bounds: Vec::new(),
             current_generic_names: Vec::new(),
             instances: Vec::new(),
@@ -929,6 +950,9 @@ impl Analyzer {
             recursive_reported: Vec::new(),
             open_apps: Vec::new(),
             open_app_index: HashMap::new(),
+            open_app_depths: Vec::new(),
+            type_expr_nodes: 0,
+            type_expr_exhausted: false,
             deferred_open_app_checks: Vec::new(),
             caps_work: 0,
             caps_exhausted: false,
@@ -1003,6 +1027,9 @@ impl Analyzer {
         self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
         self.collect_functions(program);
         self.collect_consts(program);
+        // Generic declarations are now fully built; precompute their structural costs once so later
+        // per-construction/per-call resource charges read an O(1) value instead of re-traversing metadata.
+        self.precompute_generic_costs();
         self.check_bodies(program);
         // A second occurs-check sweep now that body analysis has interned any use-site instances (e.g.
         // `Bad<Int>` from a signature/annotation): a recursive generic instantiated only at a use site is
@@ -1560,7 +1587,7 @@ impl Analyzer {
     /// only inside the generic body; never interned into the concrete universe.
     fn field_to_abstract(&mut self, fty: &FieldTy, n_params: usize) -> Ty {
         let ident: Vec<Ty> = (0..n_params as u32).map(Ty::Param).collect();
-        self.subst_field_open(fty, &ident)
+        self.subst_field_open(fty, &ident, Span::point(0))
     }
 
     /// Checks a **generic** function body once, with each type parameter as an abstract `Ty::Param` bounded
@@ -1583,6 +1610,7 @@ impl Analyzer {
         // `Ty::OpenApp` indices (and their `Param(k)`) are scoped to this function's parameters.
         self.open_apps.clear();
         self.open_app_index.clear();
+        self.open_app_depths.clear();
         // Capabilities of `Ty::Param`/`Ty::OpenApp` depend on THIS body's bounds and arena, so purge any
         // memoized body-scoped capability entries from a previous body (concrete-type caps are stable and
         // kept). Without this, e.g. an unbounded `T` would inherit a prior body's `T: Equatable` caps.
@@ -2080,7 +2108,7 @@ impl Analyzer {
                 // declaration/body.
                 let n = encl_bounds.len();
                 let ident: Vec<Ty> = (0..n as u32).map(Ty::Param).collect();
-                let open_ty = self.subst_field_open(fty, &ident);
+                let open_ty = self.subst_field_open(fty, &ident, Span::point(0));
                 let saved =
                     std::mem::replace(&mut self.current_generic_bounds, encl_bounds.to_vec());
                 self.caps_memo
@@ -2160,7 +2188,7 @@ impl Analyzer {
         };
         slots
             .iter()
-            .map(|f| self.subst_field_open(f, &args))
+            .map(|f| self.subst_field_open(f, &args, Span::point(0)))
             .collect()
     }
 
@@ -2306,10 +2334,17 @@ impl Analyzer {
     /// Returns whether work may continue; on exceed, sets `subst_exhausted` once and emits one controlled
     /// diagnostic. The occurs-check fails **closed** once exhausted (treats the type as unverifiable).
     fn charge_subst_work(&mut self) -> bool {
+        self.charge_subst_work_n(1)
+    }
+
+    /// Charges `n` units of L7 substitution/traversal work at once (used to meter all component edges of a
+    /// node up front, including non-generic Record/Enum components whose materialization does no
+    /// substitution). Fails **closed** on exhaustion.
+    fn charge_subst_work_n(&mut self, n: u64) -> bool {
         if self.subst_exhausted {
             return false;
         }
-        self.subst_work = self.subst_work.saturating_add(1);
+        self.subst_work = self.subst_work.saturating_add(n);
         if self.subst_work > self.generics_limits.max_substitution_work {
             self.subst_exhausted = true;
             self.error(
@@ -2350,9 +2385,104 @@ impl Analyzer {
         true
     }
 
+    /// Charges `n` generated symbolic `TypeExpr` nodes against the aggregate L5 (`max_type_expr_nodes`)
+    /// budget **before** they are retained. On exceed (or saturation), sets `type_expr_exhausted` once,
+    /// emits one controlled diagnostic, and returns `false` so the caller fails **closed**.
+    fn charge_type_expr_nodes(&mut self, n: u64) -> bool {
+        if self.type_expr_exhausted {
+            return false;
+        }
+        self.type_expr_nodes = self.type_expr_nodes.saturating_add(n);
+        if self.type_expr_nodes > u64::from(self.generics_limits.max_type_expr_nodes) {
+            self.type_expr_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type expressions exceed the node limit ({})",
+                    self.generics_limits.max_type_expr_nodes
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Number of nodes in an open type expression (`FieldTy`): a leaf is 1, an application is 1 + the
+    /// nodes of its arguments. Depth is already bounded (L4) at construction, so this recursion is bounded.
+    fn field_ty_nodes(f: &FieldTy) -> u64 {
+        match f {
+            FieldTy::Param(_) | FieldTy::Closed(_) => 1,
+            FieldTy::App(_, sub) => 1 + sub.iter().map(Self::field_ty_nodes).sum::<u64>(),
+        }
+    }
+
+    /// Precomputes the conservative structural cost of every generic declaration **once**, after the
+    /// declarations are built (member resolution + function collection) and before body checking. A later
+    /// per-construction/per-call L8 charge reads this O(1) value instead of re-traversing the declaration's
+    /// metadata. Function cost is the signature only (params + param_types + return), never the body arena.
+    fn precompute_generic_costs(&mut self) {
+        self.generic_record_cost = self
+            .generic_records
+            .iter()
+            .map(|d| {
+                (d.params.len() + d.fields.len()) as u64
+                    + d.fields
+                        .iter()
+                        .map(|(_, f)| Self::field_ty_nodes(f))
+                        .sum::<u64>()
+            })
+            .collect();
+        self.generic_enum_cost = self
+            .generic_enums
+            .iter()
+            .map(|d| {
+                (d.params.len() + d.variants.len()) as u64
+                    + d.variants
+                        .iter()
+                        .flat_map(|(_, payloads)| payloads.iter())
+                        .map(Self::field_ty_nodes)
+                        .sum::<u64>()
+            })
+            .collect();
+        self.generic_func_cost = self
+            .generic_funcs
+            .iter()
+            .map(|d| {
+                (d.params.len() + d.param_types.len()) as u64
+                    + d.param_types.iter().map(Self::field_ty_nodes).sum::<u64>()
+                    + Self::field_ty_nodes(&d.ret)
+            })
+            .collect();
+    }
+
     /// Whether a composite type is a value-typed component (occurs-check only descends these).
     fn is_occurs_composite(ty: Ty) -> bool {
         matches!(ty, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_))
+    }
+
+    /// The number of value-typed components an occurs-check composite expands into, computed WITHOUT
+    /// materializing (or substituting) them — so the occurs-check can charge the component edges of a node
+    /// (including non-generic Record/Enum components, whose materialization does no substitution) **before**
+    /// traversing them.
+    fn occurs_component_count(&self, ty: Ty) -> u64 {
+        match ty {
+            Ty::Record(i) => self.records[i as usize].fields.len() as u64,
+            Ty::Enum(i) => self.enums[i as usize]
+                .variants
+                .iter()
+                .map(|v| v.payloads.len() as u64)
+                .sum(),
+            Ty::Instance(id) => match self.instances[id as usize].base {
+                GenericBase::Record(r) => self.generic_records[r as usize].fields.len() as u64,
+                GenericBase::Enum(e) => self.generic_enums[e as usize]
+                    .variants
+                    .iter()
+                    .map(|(_, p)| p.len() as u64)
+                    .sum(),
+            },
+            _ => 0,
+        }
     }
 
     /// Whether a type's structural expansion is **infinite** — i.e. it can reach a cycle through
@@ -2396,7 +2526,12 @@ impl Analyzer {
                     infinite.insert(ty);
                     continue;
                 }
-                if !self.charge_subst_work() {
+                // Charge this node's component EDGES against L7 **before** materializing/traversing them
+                // (≥ 1 so a leaf composite is still metered). This meters non-generic Record/Enum component
+                // traversal — whose materialization performs no L7-charged substitution — in addition to the
+                // substitution of generic instances (which `structural_components` charges internally).
+                let edges = self.occurs_component_count(ty).max(1);
+                if !self.charge_subst_work_n(edges) {
                     return true; // L7 exhausted: fail closed (root treated as unverifiable)
                 }
                 on_path.insert(ty);
@@ -2535,26 +2670,59 @@ impl Analyzer {
     /// Interns a body-scoped open application into the open-application arena, returning its
     /// `Ty::OpenApp` index. Equal `(base, args)` reuse one index (structural identity, for the
     /// parameter pass-through rule). Never enters the concrete instance universe.
-    fn intern_open_app(&mut self, base: GenericBase, args: Vec<Ty>) -> Ty {
+    /// Interns a **symbolic** open application (at least one argument is `Ty::Param`/`Ty::OpenApp`). Like the
+    /// concrete universe, it enforces the depth limit (L4) and the aggregate retained-node budget (L5) —
+    /// scope-appropriately: L3 (distinct concrete instances) does **not** apply to symbolic applications.
+    /// Checks precede retention; both fail **closed**.
+    fn intern_open_app(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
         if let Some(&i) = self.open_app_index.get(&(base, args.clone())) {
-            return Ty::OpenApp(i);
+            return Ty::OpenApp(i); // already interned; its depth/nodes were charged at creation
+        }
+        // L4 depth (symbolic): `1 + the deepest argument's depth` (open-app or concrete), covering nesting
+        // produced by inference/substitution, not only explicit syntax.
+        let depth = 1 + args
+            .iter()
+            .map(|a| match a {
+                Ty::OpenApp(j) => self.open_app_depths[*j as usize],
+                Ty::Instance(j) => self.instance_depths[*j as usize],
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        // L5 retained nodes (aggregate, generated symbolic): charge this new node + its argument slots
+        // before retaining it.
+        if !self.charge_type_expr_nodes(1 + args.len() as u64) {
+            return Ty::Error;
         }
         let i = self.open_apps.len() as u32;
         self.open_apps.push(OpenAppData {
             base,
             args: args.clone(),
         });
+        self.open_app_depths.push(depth);
         self.open_app_index.insert((base, args), i);
         Ty::OpenApp(i)
     }
 
-    /// Substitutes a slot's open type expression with a generic BODY's abstract arguments: a parameter
-    /// `Param(k)` becomes `args[k]` (an abstract `Ty::Param`), a closed type is itself, and an open
-    /// application becomes a body-scoped `Ty::OpenApp` (**never** interned into the concrete universe).
-    /// This is the open (body-scoped) counterpart of [`Analyzer::subst_field`] (the closed/interning path).
-    fn subst_field_open(&mut self, fty: &FieldTy, args: &[Ty]) -> Ty {
-        // Charged against the same aggregate L7 budget as the closed path (open substitution is the
-        // body-scoped counterpart of `subst_field`; fail closed to `Ty::Error` on exhaustion).
+    /// Substitutes a slot's open type expression with a generic BODY's arguments: a parameter `Param(k)`
+    /// becomes `args[k]`, a closed type is itself, and an application is **canonicalized** through
+    /// [`Analyzer::intern_instance`] — so if the substituted arguments turn out fully concrete it becomes a
+    /// concrete `Ty::Instance` (canonical identity), and only a genuinely symbolic result becomes a
+    /// body-scoped `Ty::OpenApp`. An application is therefore symbolic because it *is* symbolic, not merely
+    /// because substitution happened inside a generic context.
+    fn subst_field_open(&mut self, fty: &FieldTy, args: &[Ty], span: Span) -> Ty {
+        // Charged against the same aggregate L7 budget as the closed path (fail closed on exhaustion).
         if !self.charge_subst_work() {
             return Ty::Error;
         }
@@ -2562,11 +2730,16 @@ impl Analyzer {
             FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
             FieldTy::Closed(t) => *t,
             FieldTy::App(base, sub) => {
-                let sargs: Vec<Ty> = sub.iter().map(|s| self.subst_field_open(s, args)).collect();
+                let sargs: Vec<Ty> = sub
+                    .iter()
+                    .map(|s| self.subst_field_open(s, args, span))
+                    .collect();
                 if sargs.contains(&Ty::Error) {
                     return Ty::Error;
                 }
-                self.intern_open_app(*base, sargs)
+                // Canonical routing: `intern_instance` sends fully-concrete args to the concrete universe
+                // and symbolic args to the open-application universe, each depth/limit-checked.
+                self.intern_instance(*base, sargs, span)
             }
         }
     }
@@ -2632,7 +2805,7 @@ impl Analyzer {
             .iter()
             .any(|a| matches!(a, Ty::Param(_) | Ty::OpenApp(_)))
         {
-            return self.intern_open_app(base, args);
+            return self.intern_open_app(base, args, span);
         }
         if let Some(&id) = self.instance_index.get(&(base, args.clone())) {
             return Ty::Instance(id); // already interned; its depth was checked at creation
@@ -3056,19 +3229,11 @@ impl Analyzer {
     ) -> Ty {
         let geid = self.generic_enum_index[&enum_name.name];
         // Bound the COMPLETE construction-inference operation against L8 **before** the metadata clone and
-        // the variant scan: finding the variant, cloning the declaration's variant/payload metadata, the
-        // payload inference, and the per-parameter bound checks are together bounded by the declaration's
-        // total payload nodes + type parameters + provided arguments. Charge up front (read the counts
-        // without cloning) and fail closed.
-        let n_payload_nodes: u64 = self.generic_enums[geid as usize]
-            .variants
-            .iter()
-            .map(|(_, p)| p.len() as u64)
-            .sum();
-        let n_params_decl = self.generic_enums[geid as usize].params.len() as u64;
-        let infer_cost = n_payload_nodes
-            .saturating_add(n_params_decl)
-            .saturating_add(arg_tys.len() as u64);
+        // the variant scan. The charge is the enum's precomputed structural cost — which includes the
+        // number of variants (so payload-free variants are accounted) and every payload's nested TypeExpr
+        // nodes, read O(1) with no re-traversal — plus the provided arguments. It covers the declaration
+        // clone, the variant lookup, and the payload inference + bound checks. Fail closed on exhaustion.
+        let infer_cost = self.generic_enum_cost[geid as usize].saturating_add(arg_tys.len() as u64);
         if !self.charge_infer_work(infer_cost) {
             return Ty::Error;
         }
@@ -3308,15 +3473,13 @@ impl Analyzer {
     ) -> Ty {
         let gid = self.generic_record_index[&type_name.name];
         // Bound the COMPLETE construction-inference operation against L8 **before** doing any of it,
-        // including before cloning the declaration. Once the provided values are indexed by name (below),
-        // every step — the inference scan, the per-parameter bound checks, and the field-set validation —
-        // is linear in `declared fields + provided fields + type parameters`. Charge that bound up front
-        // (checked, saturating) and fail closed; the field count is read without cloning.
-        let n_fields = self.generic_records[gid as usize].fields.len();
-        let n_params_decl = self.generic_records[gid as usize].params.len();
-        let infer_cost = (n_fields as u64)
-            .saturating_add(value_tys.len() as u64)
-            .saturating_add(n_params_decl as u64);
+        // including before cloning the declaration. The charge is the record's precomputed structural cost
+        // (declared fields + their nested TypeExpr nodes + type parameters, read O(1) with no re-traversal)
+        // plus the provided fields. Once the provided values are indexed by name (below), every step — the
+        // inference scan, the per-parameter bound checks, and the field-set validation — is linear, so this
+        // bound is faithful and covers the declaration clone. Charge up front (saturating) and fail closed.
+        let infer_cost =
+            self.generic_record_cost[gid as usize].saturating_add(value_tys.len() as u64);
         if !self.charge_infer_work(infer_cost) {
             return Ty::Error;
         }
@@ -3585,7 +3748,7 @@ impl Analyzer {
                     .find(|(n, _)| n == &field.name)
                     .map(|(_, t)| t.clone());
                 match fty {
-                    Some(ft) => self.subst_field_open(&ft, &open.args),
+                    Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -4110,24 +4273,27 @@ impl Analyzer {
         arg_spans: &[Span],
     ) -> Ty {
         let geid = self.generic_func_index[&callee.name];
-        let def = self.generic_funcs[geid as usize].clone();
-        let nparams = def.params.len();
-
-        // Bound the COMPLETE inference operation against the aggregate L8 budget before doing it: the
-        // inference is a single linear scan of the value parameters (matching only top-level `Param(k)`
-        // positions — no nested unification, no recursion) plus one bound-entailment check per type
-        // parameter. Its size is `value params + type params`; charge that up front and fail closed on
-        // exhaustion. (Substitution of the parameter/return types is separately metered by L7.)
-        let infer_cost = (def.param_types.len() + def.params.len()) as u64;
+        // Bound the COMPLETE inference operation against the aggregate L8 budget **before** doing it,
+        // including before cloning any metadata. The charge is the precomputed **signature** structural
+        // cost (params + param_types + return — read O(1), no re-traversal) plus the provided arguments; it
+        // covers the signature clone and the inference scan + bound checks. Call resolution needs ONLY the
+        // signature — never the retained open-application arena kept for model export — so that
+        // body metadata is NOT cloned here. (Parameter/return-type substitution is separately metered by L7.)
+        let infer_cost = self.generic_func_cost[geid as usize].saturating_add(arg_tys.len() as u64);
         if !self.charge_infer_work(infer_cost) {
             return Ty::Error;
         }
+        // Clone ONLY the signature pieces, never the body's `open_apps` arena.
+        let params = self.generic_funcs[geid as usize].params.clone();
+        let param_types = self.generic_funcs[geid as usize].param_types.clone();
+        let ret = self.generic_funcs[geid as usize].ret.clone();
+        let nparams = params.len();
 
         // Concrete type arguments: turbofish, else inferred from the arguments at `Param` positions.
         let targs: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
-            if arg_tys.len() == def.param_types.len() {
-                for (pty, &aty) in def.param_types.iter().zip(arg_tys.iter()) {
+            if arg_tys.len() == param_types.len() {
+                for (pty, &aty) in param_types.iter().zip(arg_tys.iter()) {
                     let FieldTy::Param(k) = pty else { continue };
                     match inferred[*k as usize] {
                         None => inferred[*k as usize] = Some(aty),
@@ -4196,7 +4362,7 @@ impl Analyzer {
         // Bound entailment: each type argument must provide its parameter's declared bounds. A concrete
         // argument provides its derived capabilities; an open argument (a `Ty::Param` from the enclosing
         // generic body) provides only the caller's declared bounds for that parameter.
-        for (i, (&targ, &need)) in targs.iter().zip(def.params.iter()).enumerate() {
+        for (i, (&targ, &need)) in targs.iter().zip(params.iter()).enumerate() {
             if targ == Ty::Error {
                 continue;
             }
@@ -4218,19 +4384,19 @@ impl Analyzer {
         }
 
         // Value-argument arity + per-argument type check against the substituted parameter types.
-        if arg_tys.len() != def.param_types.len() {
+        if arg_tys.len() != param_types.len() {
             self.error(
                 codes::ARITY,
                 format!(
                     "function `{}` expects {} argument(s), found {}",
                     callee.name,
-                    def.param_types.len(),
+                    param_types.len(),
                     arg_tys.len()
                 ),
                 callee.span,
             );
         } else {
-            for (i, (pty, &aty)) in def.param_types.iter().zip(arg_tys.iter()).enumerate() {
+            for (i, (pty, &aty)) in param_types.iter().zip(arg_tys.iter()).enumerate() {
                 let expected = self.subst_field(pty, &targs, Span::point(0));
                 if aty != Ty::Error && expected != Ty::Error && aty != expected {
                     let (ev, av) = (self.ty_display(expected), self.ty_display(aty));
@@ -4247,7 +4413,7 @@ impl Analyzer {
             }
         }
 
-        self.subst_field(&def.ret, &targs, Span::point(0))
+        self.subst_field(&ret, &targs, Span::point(0))
     }
 
     /// Checks a call against a native-builtin signature (the one place native argument rules
@@ -5184,6 +5350,137 @@ mod tests {
         assert!(
             ids33.iter().any(|g| g == "semantic:E0031"),
             "depth 33 must be rejected by L4; got {ids33:?}"
+        );
+    }
+
+    #[test]
+    fn symbolic_instantiation_depth_limit_enforced_in_generic_body() {
+        // The SYMBOLIC universe enforces the same depth limit (L4=32) as the concrete universe. A
+        // `Box{ value: previous }` chain INSIDE a generic body (over the body's parameter `T`) produces
+        // ever-deeper SYMBOLIC applications (`Box<T>`, `Box<Box<T>>`, …) by inference — depth 32 accepted,
+        // depth 33 rejected — covering inferred symbolic nesting, not only explicit type syntax.
+        fn body_chain(n: usize) -> String {
+            let mut s = String::from(
+                "record Box<T> { value: T }\nfn build<T>(value: T) {\n  let v0 = Box { value: value }\n",
+            );
+            for i in 1..n {
+                s.push_str(&format!("  let v{i} = Box {{ value: v{} }}\n", i - 1));
+            }
+            s.push_str("}\nfn main() {}\n");
+            s
+        }
+        let ids = |n: usize| -> Vec<String> {
+            let (_, p) = pura_parser::parse_source("t.pr", body_chain(n));
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+                .diagnostics
+                .semantic_ids()
+        };
+        assert!(
+            !ids(32).iter().any(|g| g == "semantic:E0031"),
+            "symbolic depth 32 must be accepted"
+        );
+        assert!(
+            ids(33).iter().any(|g| g == "semantic:E0031"),
+            "symbolic depth 33 must be rejected by L4"
+        );
+    }
+
+    #[test]
+    fn concrete_construction_in_a_generic_body_is_canonical() {
+        // A fully-concrete construction inside a generic body (`Box{ value: 1 }`) is canonically a CONCRETE
+        // instance (`Box<Int>`), not a body-scoped symbolic application — it is interned in the concrete
+        // universe even though it occurs in a generic context.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn f<T>(x: T) { let c = Box { value: 1 } }\nfn main() {}\n",
+        );
+        assert_eq!(m.instances().len(), 1, "the concrete Box<Int> is interned");
+        assert_eq!(m.instances()[0].args, vec![Ty::Int]);
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn enum_constructor_charge_accounts_for_empty_payload_variants() {
+        // A generic enum constructor's L8 charge accounts for the number of variants (declaration
+        // traversal + clone + variant lookup), including PAYLOAD-FREE variants. An enum with 2N empty
+        // variants charges roughly twice an enum with N — payload-free variants are not free.
+        fn program(k: usize) -> String {
+            let variants = std::iter::once("Some(T)".to_string())
+                .chain((0..k).map(|i| format!("E{i}")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("enum Opt<T> {{ {variants} }}\nfn main() {{ let o = Opt::Some(3) }}\n")
+        }
+        let work = |k: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", program(k));
+            assert!(!p.diagnostics.has_errors());
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).infer_work
+        };
+        let (w_n, w_2n) = (work(50), work(100));
+        assert!(
+            w_n > 0 && w_2n > 0,
+            "empty-payload variants must be charged"
+        );
+        assert!(
+            w_2n >= w_n + 40,
+            "doubling the empty variants must increase the charge by ~the variant count: {w_n} -> {w_2n}"
+        );
+    }
+
+    #[test]
+    fn generic_call_charge_is_signature_only_not_body_metadata() {
+        // Call resolution charges the SIGNATURE cost only, independent of the (now exported) body
+        // open-application arena — body metadata is not cloned on the call path. We measure the L8 charge a
+        // single call ADDS (with-call minus without-call) for a function with a trivial body and for one
+        // with a large open-application body of the SAME signature; the per-call delta must be equal.
+        fn func(body_lets: usize) -> String {
+            let mut b = String::from("  let u0: Box<T> = x\n");
+            for i in 1..body_lets {
+                b.push_str(&format!("  let u{i}: Box<T> = u0\n"));
+            }
+            format!("record Box<T> {{ value: T }}\nfn f<T>(x: Box<T>) -> Box<T> {{\n{b}  return x\n}}\n")
+        }
+        let infer = |src: String| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            assert!(!p.diagnostics.has_errors(), "parse");
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).infer_work
+        };
+        // Small body (1 open app) vs large body (many): the per-call delta must match.
+        let small = func(1);
+        let big = func(40);
+        let call = "fn main() { let r = f(mkbox()) }\nfn mkbox() -> Box<Int> { return Box { value: 1 } }\n";
+        let nocall = "fn main() {}\nfn mkbox() -> Box<Int> { return Box { value: 1 } }\n";
+        let d_small = infer(format!("{small}{call}")) - infer(format!("{small}{nocall}"));
+        let d_big = infer(format!("{big}{call}")) - infer(format!("{big}{nocall}"));
+        assert_eq!(
+            d_small, d_big,
+            "the per-call L8 charge must be signature-only (body-size-independent): small={d_small}, big={d_big}"
+        );
+    }
+
+    #[test]
+    fn occurs_check_meters_non_generic_record_component_edges() {
+        // L7: the occurs-check charges per component EDGE, so a wide non-generic record whose fields are all
+        // traversed (via a generic instance root) is metered proportionally to its field count — a node with
+        // 2N fields charges more L7 than one with N (the materialization of non-generic components does no
+        // substitution, so a per-node-only charge would miss these edges).
+        fn program(fields: usize) -> String {
+            let fs = (0..fields)
+                .map(|i| format!("f{i}: Int"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // A generic instance root (`W<Int>`) whose only field is the wide non-generic record `R`.
+            format!("record R {{ {fs} }}\nrecord W<T> {{ r: R, t: T }}\nfn f(x: W<Int>) {{}}\nfn main() {{}}\n")
+        }
+        let subst = |fields: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", program(fields));
+            assert!(!p.diagnostics.has_errors());
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).subst_work
+        };
+        let (s_n, s_2n) = (subst(100), subst(200));
+        assert!(
+            s_2n > s_n,
+            "a record with twice the fields must charge more occurs-check work: {s_n} -> {s_2n}"
         );
     }
 
