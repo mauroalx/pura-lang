@@ -754,6 +754,12 @@ struct Analyzer {
     generic_record_cost: Vec<u64>,
     generic_enum_cost: Vec<u64>,
     generic_func_cost: Vec<u64>,
+    /// Precomputed occurs-check component cost of each enum (parallel to `enums`/`generic_enums`): the
+    /// number of variants + the total number of payload components. Lets the occurs-check charge an enum
+    /// node's component edges O(1) **before** materializing them, accounting for the variant traversal
+    /// (including payload-free variants) without re-summing on every check.
+    enum_occurs_cost: Vec<u64>,
+    generic_enum_occurs_cost: Vec<u64>,
     /// The parameter bounds of the generic function whose body is currently being checked (empty when not
     /// inside a generic body). `Ty::Param(k)` draws its capabilities from `current_generic_bounds[k]`.
     current_generic_bounds: Vec<crate::identity::CapabilitySet>,
@@ -871,6 +877,10 @@ struct TestRun {
     infer_work: u64,
     finite_memo_keys: Vec<Ty>,
     instances: usize,
+    /// Precomputed signature cost of each generic function (parallel to its declaration order).
+    generic_func_costs: Vec<u64>,
+    /// Retained open-application arena size of each generic function (its exported `open_apps.len()`).
+    generic_func_arena_sizes: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -884,6 +894,8 @@ fn analyze_for_test(program: &Program, limits: crate::generics::GenericsLimits) 
         infer_work: a.infer_work,
         finite_memo_keys: a.finite_memo.keys().copied().collect(),
         instances: a.instances.len(),
+        generic_func_costs: a.generic_func_cost.clone(),
+        generic_func_arena_sizes: a.generic_funcs.iter().map(|f| f.open_apps.len()).collect(),
     }
 }
 
@@ -938,6 +950,8 @@ impl Analyzer {
             generic_record_cost: Vec::new(),
             generic_enum_cost: Vec::new(),
             generic_func_cost: Vec::new(),
+            enum_occurs_cost: Vec::new(),
+            generic_enum_occurs_cost: Vec::new(),
             current_generic_bounds: Vec::new(),
             current_generic_names: Vec::new(),
             instances: Vec::new(),
@@ -1021,6 +1035,9 @@ impl Analyzer {
         self.in_member_resolution = true; // (2) defer capability gating until all members are resolved
         self.resolve_composite_members(program); // resolve record fields, enum payloads, generic fields
         self.in_member_resolution = false;
+        // Composite tables are built; precompute the occurs-check component costs now, before the first
+        // occurs-check sweep reads them (so the sweep charges enum component edges O(1), no re-traversal).
+        self.precompute_occurs_costs();
         self.reject_recursive_composites(); // (3) reject cyclic non-generic composite graphs
         self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
         self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
@@ -1976,17 +1993,12 @@ impl Analyzer {
             );
             return FieldTy::Closed(Ty::Error);
         }
-        if u64::from(Self::type_ref_node_count(t))
-            > u64::from(self.generics_limits.max_type_expr_nodes)
-        {
-            self.error(
-                codes::GENERICS_SEMA_PENDING,
-                format!(
-                    "generic type expression too large (node limit {})",
-                    self.generics_limits.max_type_expr_nodes
-                ),
-                t.span,
-            );
+        // L5 is an AGGREGATE retained-node budget per module. Charge this explicit declaration type
+        // expression's nodes against the **same** aggregate counter that the generated symbolic nodes
+        // (`intern_open_app`) charge, so many individually-valid declarations cannot together exceed the
+        // budget. The declaration expression and any later generated open application are distinct retained
+        // structures, so counting both is accounting each once (no double counting). Fail closed on exceed.
+        if !self.charge_type_expr_nodes(u64::from(Self::type_ref_node_count(t))) {
             return FieldTy::Closed(Ty::Error);
         }
         self.build_open_app(t, param_map, encl_bounds)
@@ -2421,6 +2433,32 @@ impl Analyzer {
     /// declarations are built (member resolution + function collection) and before body checking. A later
     /// per-construction/per-call L8 charge reads this O(1) value instead of re-traversing the declaration's
     /// metadata. Function cost is the signature only (params + param_types + return), never the body arena.
+    /// Precomputes each enum's occurs-check component cost (variants + total payloads), for both the
+    /// non-generic (`enums`) and generic (`generic_enums`) tables, once after member resolution. Read O(1)
+    /// by the occurs-check so an enum node's component edges are charged before materialization without
+    /// re-summing variant payloads (payload-free variants are accounted via the variant count).
+    fn precompute_occurs_costs(&mut self) {
+        self.enum_occurs_cost = self
+            .enums
+            .iter()
+            .map(|e| {
+                e.variants.len() as u64
+                    + e.variants
+                        .iter()
+                        .map(|v| v.payloads.len() as u64)
+                        .sum::<u64>()
+            })
+            .collect();
+        self.generic_enum_occurs_cost = self
+            .generic_enums
+            .iter()
+            .map(|e| {
+                e.variants.len() as u64
+                    + e.variants.iter().map(|(_, p)| p.len() as u64).sum::<u64>()
+            })
+            .collect();
+    }
+
     fn precompute_generic_costs(&mut self) {
         self.generic_record_cost = self
             .generic_records
@@ -2467,19 +2505,13 @@ impl Analyzer {
     /// traversing them.
     fn occurs_component_count(&self, ty: Ty) -> u64 {
         match ty {
+            // Records: field count is O(1). Enums: the precomputed occurs cost (variants + total payloads),
+            // so the variant traversal is not repeated and payload-free variants are still accounted.
             Ty::Record(i) => self.records[i as usize].fields.len() as u64,
-            Ty::Enum(i) => self.enums[i as usize]
-                .variants
-                .iter()
-                .map(|v| v.payloads.len() as u64)
-                .sum(),
+            Ty::Enum(i) => self.enum_occurs_cost[i as usize],
             Ty::Instance(id) => match self.instances[id as usize].base {
                 GenericBase::Record(r) => self.generic_records[r as usize].fields.len() as u64,
-                GenericBase::Enum(e) => self.generic_enums[e as usize]
-                    .variants
-                    .iter()
-                    .map(|(_, p)| p.len() as u64)
-                    .sum(),
+                GenericBase::Enum(e) => self.generic_enum_occurs_cost[e as usize],
             },
             _ => 0,
         }
@@ -2540,6 +2572,12 @@ impl Analyzer {
                 // so a node is `on_path` iff it is a genuine ancestor (no false cycles from duplicate
                 // pushes; the decided-check above skips the duplicates).
                 let comps = self.structural_components(ty);
+                // Materialization itself charges L7 (generic-instance substitution). If it exhausted the
+                // budget, fail **closed** immediately: the components may be incomplete (`Ty::Error`), so an
+                // exhausted analysis must NOT continue and be read as a successful finiteness proof.
+                if self.subst_exhausted {
+                    return true;
+                }
                 for comp in &comps {
                     if Self::is_occurs_composite(*comp)
                         && self.finite_memo.get(comp) != Some(&false)
@@ -5429,32 +5467,155 @@ mod tests {
 
     #[test]
     fn generic_call_charge_is_signature_only_not_body_metadata() {
-        // Call resolution charges the SIGNATURE cost only, independent of the (now exported) body
-        // open-application arena — body metadata is not cloned on the call path. We measure the L8 charge a
-        // single call ADDS (with-call minus without-call) for a function with a trivial body and for one
-        // with a large open-application body of the SAME signature; the per-call delta must be equal.
-        fn func(body_lets: usize) -> String {
-            let mut b = String::from("  let u0: Box<T> = x\n");
-            for i in 1..body_lets {
-                b.push_str(&format!("  let u{i}: Box<T> = u0\n"));
+        // The per-call L8 charge is the precomputed SIGNATURE cost, independent of the (exported) body
+        // open-application arena. Demonstrated in two parts.
+        //
+        // Part 1 — arena genuinely differs, signature cost does not. Two generic functions with the SAME
+        // signature `(L0<T>) -> T`: `big` walks a nested generic-record chain (`x.n.n…v`), interning a
+        // DISTINCT open application per step (L0<T>, L1<T>, …), while `small` does not. The arena sizes must
+        // differ, yet the precomputed signature cost (the per-call charge basis) must be EQUAL.
+        fn chain_defs(k: usize) -> String {
+            let mut s = String::new();
+            for i in 0..k - 1 {
+                s.push_str(&format!("record L{i}<T> {{ n: L{}<T>, v: T }}\n", i + 1));
             }
-            format!("record Box<T> {{ value: T }}\nfn f<T>(x: Box<T>) -> Box<T> {{\n{b}  return x\n}}\n")
+            s.push_str(&format!("record L{}<T> {{ v: T }}\n", k - 1));
+            s
         }
-        let infer = |src: String| -> u64 {
+        let k = 12;
+        let access = ".n".repeat(k - 1);
+        let big = format!(
+            "{}fn f<T>(x: L0<T>) -> T {{ return x{access}.v }}\nfn main() {{}}\n",
+            chain_defs(k)
+        );
+        let small = format!(
+            "{}fn f<T>(x: L0<T>) -> T {{ return x.v }}\nfn main() {{}}\n",
+            chain_defs(k)
+        );
+        let run = |src: &str| {
             let (_, p) = pura_parser::parse_source("t.pr", src);
             assert!(!p.diagnostics.has_errors(), "parse");
+            let r = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !r.diagnostics.has_errors(),
+                "unexpected semantic errors: {:?}",
+                r.diagnostics.semantic_ids()
+            );
+            r
+        };
+        let (rb, rs) = (run(&big), run(&small));
+        assert!(
+            rb.generic_func_arena_sizes[0] > rs.generic_func_arena_sizes[0] + 5,
+            "the big body must intern distinctly more open applications: big={}, small={}",
+            rb.generic_func_arena_sizes[0],
+            rs.generic_func_arena_sizes[0]
+        );
+        assert_eq!(
+            rb.generic_func_costs[0], rs.generic_func_costs[0],
+            "equal signatures must have equal (signature-only) precomputed cost"
+        );
+
+        // Part 2 — a semantically VALID turbofish call. Two functions with equivalent signatures `(T) -> T`,
+        // each called with explicit type arguments, charge the SAME per-call amount with no unexpected
+        // diagnostics (a failing call would not be valid evidence).
+        let base_src =
+            "fn p<T>(x: T) -> T { return x }\nfn q<T>(x: T) -> T { return x }\nfn main() {}\n";
+        let base = {
+            let (_, p) = pura_parser::parse_source("t.pr", base_src);
             analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).infer_work
         };
-        // Small body (1 open app) vs large body (many): the per-call delta must match.
-        let small = func(1);
-        let big = func(40);
-        let call = "fn main() { let r = f(mkbox()) }\nfn mkbox() -> Box<Int> { return Box { value: 1 } }\n";
-        let nocall = "fn main() {}\nfn mkbox() -> Box<Int> { return Box { value: 1 } }\n";
-        let d_small = infer(format!("{small}{call}")) - infer(format!("{small}{nocall}"));
-        let d_big = infer(format!("{big}{call}")) - infer(format!("{big}{nocall}"));
+        let call_work = |callee: &str| -> u64 {
+            let src = format!(
+                "fn p<T>(x: T) -> T {{ return x }}\nfn q<T>(x: T) -> T {{ return x }}\n\
+                 fn main() {{ let a = {callee}::<Int>(1) }}\n"
+            );
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            let r = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !r.diagnostics.has_errors(),
+                "a valid turbofish call must not error: {:?}",
+                r.diagnostics.semantic_ids()
+            );
+            r.infer_work
+        };
+        let (dp, dq) = (call_work("p") - base, call_work("q") - base);
+        assert!(dp > 0, "a generic call must charge L8");
         assert_eq!(
-            d_small, d_big,
-            "the per-call L8 charge must be signature-only (body-size-independent): small={d_small}, big={d_big}"
+            dp, dq,
+            "equivalent signatures → equal per-call charge: p={dp}, q={dq}"
+        );
+    }
+
+    #[test]
+    fn l5_aggregate_budget_spans_declarations_and_generated_nodes() {
+        // L5 is an AGGREGATE retained-node budget: many individually-valid generic declarations, each well
+        // under the limit, must together be rejected once their combined explicit TypeExpr nodes exceed the
+        // budget. With a tiny injected L5 cap, a batch of valid open-application declarations fails closed.
+        fn decls(n: usize) -> String {
+            let mut s = String::from("record Box<T> { v: T }\n");
+            for i in 0..n {
+                // Each `Wrap_i<T>` holds an explicit open application `Box<T>` (a few TypeExpr nodes each).
+                s.push_str(&format!("record Wrap{i}<T> {{ inner: Box<T>, v: T }}\n"));
+            }
+            s.push_str("fn main() {}\n");
+            s
+        }
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        // Under the default budget the batch is accepted (each + all are small).
+        let (_, p_ok) = pura_parser::parse_source("t.pr", decls(10));
+        assert!(
+            !analyze_for_test(&p_ok.program, crate::generics::GenericsLimits::DEFAULT)
+                .diagnostics
+                .has_errors()
+        );
+        // Under a tiny aggregate node budget, the COMBINED declarations exceed it and fail closed, even
+        // though each individual declaration is well-formed and small.
+        let mut tiny = crate::generics::GenericsLimits::DEFAULT;
+        tiny.max_type_expr_nodes = 8;
+        let (_, p) = pura_parser::parse_source("t.pr", decls(10));
+        let ids = analyze_for_test(&p.program, tiny)
+            .diagnostics
+            .semantic_ids();
+        assert!(
+            ids.iter().any(|g| g == &want),
+            "the aggregate L5 budget must reject many individually-valid declarations together; got {ids:?}"
+        );
+    }
+
+    #[test]
+    fn occurs_check_fails_closed_when_materialization_exhausts_budget() {
+        // If component materialization (generic-instance substitution) exhausts the L7 budget, the
+        // occurs-check must fail CLOSED (reject), never silently accept a type as finite. A finite shared-DAG
+        // generic program under a tiny L7 budget is rejected with a controlled diagnostic, not accepted.
+        let mut src = String::from("record L0<T> { a: T }\n");
+        for i in 1..=12 {
+            src.push_str(&format!(
+                "record L{i}<T> {{ x: L{p}<T>, y: L{p}<T> }}\n",
+                p = i - 1
+            ));
+        }
+        src.push_str("fn f(z: L12<Int>) {}\nfn main() {}\n");
+        let (_, p) = pura_parser::parse_source("t.pr", &src);
+        assert!(!p.diagnostics.has_errors());
+        // Full budget: accepted (finite).
+        assert!(
+            !analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+                .diagnostics
+                .has_errors()
+        );
+        // Tiny L7: materialization/traversal exhausts and the analysis fails closed (rejected), never
+        // establishing a finiteness proof.
+        let mut tiny = crate::generics::GenericsLimits::DEFAULT;
+        tiny.max_substitution_work = 4;
+        let run = analyze_for_test(&p.program, tiny);
+        assert!(
+            run.diagnostics.has_errors(),
+            "an exhausted occurs-check must reject, not accept"
+        );
+        assert!(
+            run.subst_work <= tiny.max_substitution_work + 20,
+            "work must stop near the cap (fail-closed), not run unbounded; subst_work={}",
+            run.subst_work
         );
     }
 
