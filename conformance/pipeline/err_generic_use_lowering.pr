@@ -1,0 +1,2 @@
+record Box<T> { v: T }
+fn main() { let b: Box<Int> = Box::<Int> { v: 1 } }

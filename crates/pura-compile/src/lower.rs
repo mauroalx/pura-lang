@@ -51,6 +51,11 @@ fn ty_to_tag(ty: Ty, enum_offset: u32) -> Option<TypeTag> {
         Ty::Record(idx) => Some(TypeTag::Composite(idx)),
         // An enum type (A1.2) follows the records in the type-def section.
         Ty::Enum(idx) => Some(TypeTag::Composite(enum_offset + idx)),
+        // A generic instantiation (A1.3) is not representable in the current bytecode format; the generic
+        // canonical-instance encoding is introduced with bytecode v4 (a later checkpoint). Until then a
+        // generic program is **fail-closed** at lowering (the caller reports a controlled error), never
+        // emitted with a wrong tag.
+        Ty::Instance(_) => None,
         Ty::Error => None,
     }
 }
