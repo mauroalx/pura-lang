@@ -55,7 +55,7 @@ fn ty_to_tag(ty: Ty, enum_offset: u32) -> Option<TypeTag> {
         // bytecode format; the generic encoding (canonical instances + type parameters) is introduced with
         // bytecode v4 (a later checkpoint). Until then a generic program is **fail-closed** at lowering (the
         // caller reports a controlled error), never emitted with a wrong tag.
-        Ty::Instance(_) | Ty::Param(_) => None,
+        Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) => None,
         Ty::Error => None,
     }
 }

@@ -140,6 +140,11 @@ pub enum Ty {
     /// declared bounds (via the analyzer's current generic context). At a call site a concrete type
     /// argument is substituted for it.
     Param(u32),
+    /// An **open** generic application used as a body type (A1.3): an index into the analyzer's
+    /// body-scoped open-application arena (`open_apps`), e.g. `Box<T>` inside `fn f<T>(x: Box<T>)`. Like
+    /// `Param`, it is valid **only** inside a generic function body; it is never interned into the frozen
+    /// concrete instance universe and is fail-closed at lowering. Its arguments may be `Param`/`OpenApp`.
+    OpenApp(u32),
     Error,
 }
 
@@ -156,6 +161,7 @@ impl Ty {
             Ty::Enum(_) => "enum",
             Ty::Instance(_) => "generic instance",
             Ty::Param(_) => "type parameter",
+            Ty::OpenApp(_) => "open generic application",
             Ty::Error => "<error>",
         }
     }
@@ -249,6 +255,15 @@ pub enum GenericBase {
 /// (`Pair<Int,String>` ≠ `Pair<String,Int>`; same args ⇒ same id).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InstanceData {
+    pub base: GenericBase,
+    pub args: Vec<Ty>,
+}
+
+/// A body-scoped **open** generic application (A1.3): the generic base and its open argument types
+/// (which may be `Ty::Param`/`Ty::OpenApp`). Interned within one generic function body for structural
+/// identity; **never** interned into the frozen concrete instance universe.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OpenAppData {
     pub base: GenericBase,
     pub args: Vec<Ty>,
 }
@@ -660,6 +675,10 @@ struct Analyzer {
     /// Generic bases already reported as recursively instantiated (so the member-resolution and the
     /// post-body occurs-check sweeps report each offending base at most once).
     recursive_reported: Vec<GenericBase>,
+    /// Body-scoped arena of open generic applications (`Ty::OpenApp(i)` indexes this), with a structural
+    /// interning index. Cleared at the start of each generic function body (open apps are body-scoped).
+    open_apps: Vec<OpenAppData>,
+    open_app_index: HashMap<(GenericBase, Vec<Ty>), u32>,
     /// Aggregate capability-derivation work charged so far (L9). Every query (including a memoized hit and
     /// every edge traversed) charges this counter, so the total derivation work is
     /// globally bounded, not just per path.
@@ -718,6 +737,8 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         in_member_resolution: false,
         deferred_bound_checks: Vec::new(),
         recursive_reported: Vec::new(),
+        open_apps: Vec::new(),
+        open_app_index: HashMap::new(),
         caps_work: 0,
         caps_exhausted: false,
     };
@@ -1232,10 +1253,10 @@ impl Analyzer {
                 let param_types: Vec<FieldTy> = f
                     .params
                     .iter()
-                    .map(|p| self.resolve_generic_field(&p.ty, &param_map, &params, false))
+                    .map(|p| self.resolve_generic_field(&p.ty, &param_map, &params, true))
                     .collect();
                 let ret = f.ret.as_ref().map_or(FieldTy::Closed(Ty::Unit), |t| {
-                    self.resolve_generic_field(t, &param_map, &params, false)
+                    self.resolve_generic_field(t, &param_map, &params, true)
                 });
                 let geid = self.generic_funcs.len() as u32;
                 self.generic_func_index.insert(f.name.name.clone(), geid);
@@ -1361,16 +1382,12 @@ impl Analyzer {
     }
 
     /// The abstract body type of an open function parameter/return type: a type parameter becomes the
-    /// abstract `Ty::Param(k)` (valid only inside this body); a closed type is itself.
-    fn field_to_abstract(fty: &FieldTy) -> Ty {
-        match fty {
-            FieldTy::Param(k) => Ty::Param(*k),
-            FieldTy::Closed(t) => *t,
-            // Open applications in a generic *function* signature/body are a later checkpoint (the body
-            // type-checker works with concrete `Ty`, which cannot hold an open application). The function
-            // resolver fail-closes on such a parameter, so this arm is not reached in this checkpoint.
-            FieldTy::App(..) => Ty::Error,
-        }
+    /// abstract `Ty::Param(k)`, a closed type is itself, and an open application becomes a body-scoped
+    /// `Ty::OpenApp` (via [`Analyzer::subst_field_open`] with identity arguments `Param(0..n)`). Valid
+    /// only inside the generic body; never interned into the concrete universe.
+    fn field_to_abstract(&mut self, fty: &FieldTy, n_params: usize) -> Ty {
+        let ident: Vec<Ty> = (0..n_params as u32).map(Ty::Param).collect();
+        self.subst_field_open(fty, &ident)
     }
 
     /// Checks a **generic** function body once, with each type parameter as an abstract `Ty::Param` bounded
@@ -1389,11 +1406,16 @@ impl Analyzer {
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        self.current_ret = Self::field_to_abstract(&def.ret);
+        // Open applications are body-scoped: start this body with a fresh open-application arena so
+        // `Ty::OpenApp` indices (and their `Param(k)`) are scoped to this function's parameters.
+        self.open_apps.clear();
+        self.open_app_index.clear();
+        let n = def.params.len();
+        self.current_ret = self.field_to_abstract(&def.ret, n);
         self.scopes.clear();
         self.push_scope();
         for (p, pty) in f.params.iter().zip(def.param_types.iter()) {
-            let ty = Self::field_to_abstract(pty);
+            let ty = self.field_to_abstract(pty, n);
             self.declare(&p.name, ty, BindKind::Param);
         }
         let terminates = self.check_block(&f.body);
@@ -1887,8 +1909,33 @@ impl Analyzer {
                 .flat_map(|v| v.payloads.iter().copied())
                 .collect(),
             Ty::Instance(id) => self.instance_field_types(id),
+            Ty::OpenApp(id) => self.open_app_component_types(id),
             _ => Vec::new(),
         }
+    }
+
+    /// The component types of a body-scoped open application `OpenApp(base, args)`: the base's fields (or
+    /// every variant payload) substituted with the open `args` via the open (non-interning) substitution,
+    /// so the components may themselves be `Param`/`OpenApp`. Used by the symbolic capability derivation.
+    fn open_app_component_types(&mut self, id: u32) -> Vec<Ty> {
+        let base = self.open_apps[id as usize].base;
+        let args = self.open_apps[id as usize].args.clone();
+        let slots: Vec<FieldTy> = match base {
+            GenericBase::Record(r) => self.generic_records[r as usize]
+                .fields
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize]
+                .variants
+                .iter()
+                .flat_map(|(_, payloads)| payloads.iter().cloned())
+                .collect(),
+        };
+        slots
+            .iter()
+            .map(|f| self.subst_field_open(f, &args))
+            .collect()
     }
 
     /// Charges one unit of capability-derivation work against the aggregate budget (L9). Charged on **every**
@@ -1957,7 +2004,10 @@ impl Analyzer {
             if self.caps_memo.contains_key(&ty) {
                 continue;
             }
-            let is_composite = matches!(ty, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_));
+            let is_composite = matches!(
+                ty,
+                Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_)
+            );
             if !expanded {
                 if !is_composite {
                     let leaf = match ty {
@@ -2126,6 +2176,40 @@ impl Analyzer {
                     return Ty::Error;
                 }
                 self.intern_instance(*base, sargs, span)
+            }
+        }
+    }
+
+    /// Interns a body-scoped open application into the open-application arena, returning its
+    /// `Ty::OpenApp` index. Equal `(base, args)` reuse one index (structural identity, for the
+    /// parameter pass-through rule). Never enters the concrete instance universe.
+    fn intern_open_app(&mut self, base: GenericBase, args: Vec<Ty>) -> Ty {
+        if let Some(&i) = self.open_app_index.get(&(base, args.clone())) {
+            return Ty::OpenApp(i);
+        }
+        let i = self.open_apps.len() as u32;
+        self.open_apps.push(OpenAppData {
+            base,
+            args: args.clone(),
+        });
+        self.open_app_index.insert((base, args), i);
+        Ty::OpenApp(i)
+    }
+
+    /// Substitutes a slot's open type expression with a generic BODY's abstract arguments: a parameter
+    /// `Param(k)` becomes `args[k]` (an abstract `Ty::Param`), a closed type is itself, and an open
+    /// application becomes a body-scoped `Ty::OpenApp` (**never** interned into the concrete universe).
+    /// This is the open (body-scoped) counterpart of [`Analyzer::subst_field`] (the closed/interning path).
+    fn subst_field_open(&mut self, fty: &FieldTy, args: &[Ty]) -> Ty {
+        match fty {
+            FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
+            FieldTy::Closed(t) => *t,
+            FieldTy::App(base, sub) => {
+                let sargs: Vec<Ty> = sub.iter().map(|s| self.subst_field_open(s, args)).collect();
+                if sargs.contains(&Ty::Error) {
+                    return Ty::Error;
+                }
+                self.intern_open_app(*base, sargs)
             }
         }
     }
@@ -2963,6 +3047,20 @@ impl Analyzer {
                 format!("{base}<{args}>")
             }
             Ty::Instance(_) => "<recursive>".to_string(),
+            Ty::OpenApp(id) if budget > 0 => {
+                let open = &self.open_apps[id as usize];
+                let base = match open.base {
+                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                };
+                let args = open
+                    .args
+                    .iter()
+                    .map(|&a| self.ty_display_b(a, budget - 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{base}<{args}>")
+            }
             Ty::Record(idx) => self.records[idx as usize].name.clone(),
             Ty::Enum(idx) => self.enums[idx as usize].name.clone(),
             Ty::Param(k) => self
@@ -3018,6 +3116,40 @@ impl Analyzer {
                     .map(|(_, t)| t.clone());
                 match fty {
                     Some(ft) => self.subst_field(&ft, &inst.args, span),
+                    None => {
+                        let rname = self.generic_records[r as usize].name.clone();
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!("record `{rname}` has no field `{}`", field.name),
+                            field.span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            Ty::OpenApp(id) => {
+                // Field access on a body-scoped open application (`x.v` where `x: Box<T>`): substitute
+                // the base record's field with the open args (open substitution), yielding an open or
+                // concrete component type.
+                let open = self.open_apps[id as usize].clone();
+                let GenericBase::Record(r) = open.base else {
+                    self.error(
+                        codes::RECORD_SHAPE,
+                        format!(
+                            "field access requires a record, found `{}`",
+                            self.ty_display(base_ty)
+                        ),
+                        span,
+                    );
+                    return Ty::Error;
+                };
+                let fty = self.generic_records[r as usize]
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == &field.name)
+                    .map(|(_, t)| t.clone());
+                match fty {
+                    Some(ft) => self.subst_field_open(&ft, &open.args),
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -4199,6 +4331,56 @@ mod tests {
         err_has(
             "record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
              fn f(o: Opt<Int>) -> Bool { return match o { None => false, Some(b) => b == 0 } }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    // ---- TypeExpr Inc-3: open applications in generic function signatures (body types) ----
+    #[test]
+    fn open_app_function_param_passthrough() {
+        // A generic function with an open-application parameter/return; pass-through type-checks
+        // (`Ty::OpenApp` has structural identity).
+        ok("record Box<T> { v: T }\nfn id<T>(x: Box<T>) -> Box<T> { return x }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_app_function_field_access_yields_component() {
+        // Field access on an open-application parameter yields the substituted component type (`T`).
+        ok("record Box<T> { v: T }\nfn get<T>(x: Box<T>) -> T { return x.v }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_app_function_equatable_bound_allows_eq() {
+        // `Box<T>` is Equatable iff `T` is: a bounded parameter permits `==` (symbolic capability).
+        ok("record Box<T> { v: T }\n\
+            fn eq<T: Equatable>(a: Box<T>, b: Box<T>) -> Bool { return a == b }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_app_function_unbounded_eq_is_rejected() {
+        // Without the bound, `Box<T>` is not Equatable -> `==` is rejected (fail-closed).
+        err_has(
+            "record Box<T> { v: T }\nfn eq<T>(a: Box<T>, b: Box<T>) -> Bool { return a == b }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn open_app_function_wrong_application_return_is_rejected() {
+        // Returning a different open application than declared is a type error (pass-through identity).
+        err_has(
+            "record Box<T> { v: T }\nrecord Cup<T> { v: T }\n\
+             fn f<T>(x: Box<T>) -> Cup<T> { return x }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn open_app_function_recursive_caps_terminate_and_reject() {
+        // Capability derivation over a recursive open application terminates (cycle fail-closed) and `==`
+        // is rejected.
+        err_has(
+            "record Bad<T> { n: Bad<T> }\nfn f<T>(x: Bad<T>) -> Bool { return x == x }\nfn main() {}",
             codes::OPERAND_TYPE,
         );
     }
