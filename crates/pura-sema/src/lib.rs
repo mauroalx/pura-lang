@@ -642,10 +642,6 @@ struct Analyzer {
     /// cached, so shared DAG descendants are visited once (no exponential re-traversal). Valid only after a
     /// type's structure is final (records/enums after member resolution; instances at creation).
     caps_memo: HashMap<Ty, crate::identity::CapabilitySet>,
-    /// Types currently on the derivation stack, for explicit cycle detection: a cycle is an
-    /// ill-formed type (rejected by the occurs-check); derivation fails **closed** (no capabilities), never
-    /// treating an incomplete traversal as capability satisfaction.
-    caps_visiting: Vec<Ty>,
     /// True while resolving composite members: capability gating is **deferred** during this phase
     /// because a referenced declaration may not have its members resolved yet (its emptiness is not a valid
     /// empty declaration). Instances interned during this phase are validated by a dedicated later pass.
@@ -653,6 +649,13 @@ struct Analyzer {
     /// Bound checks deferred during member resolution: `(base, args, span)`. Validated once every
     /// declaration's members are resolved, so capability derivation never runs over an incomplete type.
     deferred_bound_checks: Vec<(GenericBase, Vec<Ty>, Span)>,
+    /// Aggregate capability-derivation work charged so far (L9). Every query (including a memoized hit and
+    /// every edge traversed) charges this counter, so the total derivation work is
+    /// globally bounded, not just per path.
+    caps_work: u64,
+    /// Set once the capability-derivation budget (L9) is exceeded: derivation then fails **closed** (no
+    /// capabilities) and one controlled diagnostic is emitted. An exhausted analysis is never satisfaction.
+    caps_exhausted: bool,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -701,9 +704,10 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         instance_index: HashMap::new(),
         generics_limits: crate::generics::GenericsLimits::DEFAULT,
         caps_memo: HashMap::new(),
-        caps_visiting: Vec::new(),
         in_member_resolution: false,
         deferred_bound_checks: Vec::new(),
+        caps_work: 0,
+        caps_exhausted: false,
     };
     // Global scope (ScopeId 0) and native-builtin identities.
     a.model.scopes.push(ScopeInfo {
@@ -1591,7 +1595,7 @@ impl Analyzer {
         if args.contains(&Ty::Error) {
             return Ty::Error;
         }
-        // Capability gating: deferred during member resolution — a referenced declaration may not
+        // Capability gating is deferred during member resolution — a referenced declaration may not
         // have its members resolved yet, so its capabilities are not derivable without risking vacuous
         // truth over an empty declaration. Such instances are validated by `validate_deferred_bounds` once
         // all members are resolved. Outside member resolution (function bodies / annotations), gate now.
@@ -1730,54 +1734,112 @@ impl Analyzer {
         }
     }
 
-    /// The effective capability set a type provides — the **memoized, cycle-safe** structural derivation
-    /// — each distinct type is computed once and cached (`caps_memo`), so shared DAG descendants are
-    /// visited once (no exponential re-traversal). Cycles are detected explicitly (`caps_visiting`) and fail
-    /// **closed** (no capabilities): a type whose derivation cannot complete is **never** reported as
-    /// satisfying a bound. `Error` is poison (all capabilities, to avoid cascading a prior diagnostic).
+    /// Charges one unit of capability-derivation work against the aggregate budget (L9). Charged on **every**
+    /// query and every edge traversed, **including memoized hits**, so repeated or
+    /// shared lookups cannot escape the global budget. On exceed, sets `caps_exhausted` once (one controlled
+    /// diagnostic) and derivation thereafter fails closed. Returns whether work may continue.
+    fn charge_caps_work(&mut self) -> bool {
+        if self.caps_exhausted {
+            return false;
+        }
+        self.caps_work = self.caps_work.saturating_add(1);
+        if self.caps_work > self.generics_limits.max_capability_derivation_work {
+            self.caps_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "capability-derivation work limit exceeded (limit {})",
+                    self.generics_limits.max_capability_derivation_work
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// The effective capability set a type provides — the **memoized, iterative, cycle-safe, globally
+    /// budgeted** structural derivation. Each distinct type is computed
+    /// once (`caps_memo`); a bounded explicit work-stack keeps derivation **stack-safe** regardless of
+    /// nesting depth; cycles fail **closed** (no capabilities); every query/edge charges the aggregate L9
+    /// budget. An exhausted or cyclic derivation is **never** reported as satisfying a bound. `Error` is
+    /// poison (all capabilities, so a prior diagnostic does not cascade into a spurious bound violation).
     fn ty_capabilities(&mut self, ty: Ty) -> crate::identity::CapabilitySet {
         use crate::identity::CapabilitySet;
+        if !self.charge_caps_work() {
+            return CapabilitySet::EMPTY; // budget exhausted: fail closed (not satisfaction)
+        }
         if let Some(&c) = self.caps_memo.get(&ty) {
             return c;
         }
-        if ty == Ty::Error {
-            return CapabilitySet::all();
-        }
-        if self.caps_visiting.contains(&ty) {
-            // On a cycle the type is ill-formed (the occurs-check rejects it separately); derivation fails
-            // closed — an incomplete traversal is NOT evidence of capability satisfaction.
-            return CapabilitySet::EMPTY;
-        }
-        self.caps_visiting.push(ty);
-        let result = self.compute_caps(ty);
-        self.caps_visiting.pop();
-        self.caps_memo.insert(ty, result);
-        result
+        self.ensure_caps(ty);
+        self.caps_memo
+            .get(&ty)
+            .copied()
+            .unwrap_or(CapabilitySet::EMPTY)
     }
 
-    /// Computes a type's capabilities structurally (helper for the memoized [`Self::ty_capabilities`]).
-    fn compute_caps(&mut self, ty: Ty) -> crate::identity::CapabilitySet {
+    /// Fills `caps_memo` for `root` and all its dependencies **iteratively** (explicit work-stack, no native
+    /// recursion — stack-safe for any nesting depth). Post-order: a composite is computed only once every
+    /// component is memoized. Cycles (a type reachable from itself) fail closed. Charges L9 per edge.
+    fn ensure_caps(&mut self, root: Ty) {
         use crate::identity::{primitive_capabilities, Capability, CapabilitySet};
-        match ty {
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit => primitive_capabilities(ty),
-            Ty::Param(k) => self.param_bound(k),
-            Ty::Error => CapabilitySet::all(),
-            Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {
-                // A composite structurally supports Equatable/Hashable/Printable (never Comparable — no
-                // aggregate ordering), and only keeps a capability every component also provides.
-                let base_supported = CapabilitySet::from_slice(&[
-                    Capability::Equatable,
-                    Capability::Hashable,
-                    Capability::Printable,
-                ]);
-                let mut result = base_supported;
+        if self.caps_memo.contains_key(&root) {
+            return;
+        }
+        let composite_supported = CapabilitySet::from_slice(&[
+            Capability::Equatable,
+            Capability::Hashable,
+            Capability::Printable,
+        ]);
+        // Stack frames: (type, expanded?). `on_path` holds composites currently being expanded, for cycle
+        // detection. `expanded == false` pushes children; `true` computes after children are memoized.
+        let mut stack: Vec<(Ty, bool)> = vec![(root, false)];
+        let mut on_path: Vec<Ty> = Vec::new();
+        while let Some((ty, expanded)) = stack.pop() {
+            if self.caps_memo.contains_key(&ty) {
+                continue;
+            }
+            let is_composite = matches!(ty, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_));
+            if !expanded {
+                if !is_composite {
+                    let leaf = match ty {
+                        Ty::Param(k) => self.param_bound(k),
+                        Ty::Error => CapabilitySet::all(),
+                        prim => primitive_capabilities(prim),
+                    };
+                    self.caps_memo.insert(ty, leaf);
+                    continue;
+                }
+                if on_path.contains(&ty) {
+                    // Cycle: ill-formed (occurs-check rejects it); fail closed — never "satisfies".
+                    self.caps_memo.insert(ty, CapabilitySet::EMPTY);
+                    continue;
+                }
+                on_path.push(ty);
+                stack.push((ty, true));
                 for comp in self.structural_components(ty) {
-                    result = result.intersect(self.ty_capabilities(comp));
-                    if result == CapabilitySet::EMPTY {
-                        break; // nothing left to lose
+                    if !self.charge_caps_work() {
+                        // Budget exhausted mid-traversal: fail closed for everything still on the path.
+                        self.caps_memo.insert(ty, CapabilitySet::EMPTY);
+                        return;
+                    }
+                    if !self.caps_memo.contains_key(&comp) {
+                        stack.push((comp, false));
                     }
                 }
-                result
+            } else {
+                on_path.retain(|&t| t != ty);
+                let mut result = composite_supported;
+                for comp in self.structural_components(ty) {
+                    let cc = self
+                        .caps_memo
+                        .get(&comp)
+                        .copied()
+                        .unwrap_or(CapabilitySet::EMPTY);
+                    result = result.intersect(cc);
+                }
+                self.caps_memo.insert(ty, result);
             }
         }
     }
@@ -3593,6 +3655,21 @@ mod tests {
             src.push_str(&format!("record L{i} {{ x: L{p}, y: L{p} }}\n", p = i - 1));
         }
         // `==` over the top type forces Equatable derivation across the whole shared DAG.
+        src.push_str(&format!(
+            "fn f(p: L{n}, q: L{n}) -> Bool {{ return p == q }}\nfn main() {{}}\n"
+        ));
+        ok(&src);
+    }
+
+    #[test]
+    fn capability_derivation_is_stack_safe_for_deep_nesting() {
+        // A 12_000-deep linear record chain. Derivation uses an explicit heap work-stack, so it completes
+        // regardless of depth; a native-recursive derivation would overflow the call stack at this depth.
+        let n = 12_000;
+        let mut src = String::from("record L0 { a: Int }\n");
+        for i in 1..=n {
+            src.push_str(&format!("record L{i} {{ x: L{} }}\n", i - 1));
+        }
         src.push_str(&format!(
             "fn f(p: L{n}, q: L{n}) -> Bool {{ return p == q }}\nfn main() {{}}\n"
         ));
