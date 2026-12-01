@@ -107,6 +107,12 @@ pub mod codes {
     /// A `match` pattern is not valid for the scrutinee/payload type (variant pattern on a non-enum,
     /// unknown variant, wrong payload arity, or a literal/constant pattern of a mismatched type).
     pub const MATCH_PATTERN: &str = "E0030";
+    /// Generics diagnostic: a generic construct — a generic declaration (`record`/`enum`/`fn` with
+    /// `<…>` type parameters), a generic type application (`Pair<Int>`) or an expression turbofish
+    /// (`f::<Int>(…)`) — that semantic analysis rejects: an unsupported form, an unsatisfied bound, a
+    /// failed inference or an exceeded generics resource limit. Fail-closed: such a program is rejected
+    /// with this diagnostic, never silently mis-compiled. The code and its name are stable.
+    pub const GENERICS_SEMA_PENDING: &str = "E0031";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -683,6 +689,10 @@ impl Analyzer {
         for item in &program.items {
             match item {
                 Item::Record(r) => {
+                    if !r.generic_params.is_empty() {
+                        self.reject_generic_decl("record", &r.name);
+                        continue;
+                    }
                     if self.is_composite_name(&r.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -700,6 +710,10 @@ impl Analyzer {
                     self.record_spans.push(r.name.span);
                 }
                 Item::Enum(e) => {
+                    if !e.generic_params.is_empty() {
+                        self.reject_generic_decl("enum", &e.name);
+                        continue;
+                    }
                     if self.is_composite_name(&e.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -723,6 +737,20 @@ impl Analyzer {
 
     fn is_composite_name(&self, name: &str) -> bool {
         self.record_index.contains_key(name) || self.enum_index.contains_key(name)
+    }
+
+    /// Staged fail-closed gate: a generic `record`/`enum`/`fn` declaration is parsed but not yet supported by
+    /// semantic analysis. Emit a controlled diagnostic and skip registering the declaration, so the program
+    /// is rejected (never mis-compiled) without cascading. Replaced by the full generic semantics in a later stage.
+    fn reject_generic_decl(&mut self, kind: &str, name: &pura_ast::Ident) {
+        self.error(
+            codes::GENERICS_SEMA_PENDING,
+            format!(
+                "generic {kind} `{}` is not yet supported (A1.3 in progress)",
+                name.name
+            ),
+            name.span,
+        );
     }
 
     /// Resolves record field types and enum variant payload types now that every composite name is known,
@@ -876,6 +904,10 @@ impl Analyzer {
     fn collect_functions(&mut self, program: &Program) {
         for item in &program.items {
             let Item::Func(f) = item else { continue };
+            if !f.generic_params.is_empty() {
+                self.reject_generic_decl("function", &f.name);
+                continue;
+            }
             let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
             let ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
             if native_builtin(&f.name.name).is_some() {
@@ -1082,6 +1114,19 @@ impl Analyzer {
     // ---- types -------------------------------------------------------------------------
 
     fn resolve_type(&mut self, t: &pura_ast::TypeRef) -> Ty {
+        // A1.3 generics, staged fail-closed: a type application `Name<…>` is parsed but not yet resolved by
+        // semantic analysis. Reject explicitly (never mis-resolve to the bare base). Replaced in a later stage.
+        if !t.args.is_empty() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type application `{}` is not yet supported (A1.3 in progress)",
+                    t.render()
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
         match t.name.as_str() {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
@@ -1370,6 +1415,24 @@ impl Analyzer {
     }
 
     fn infer_expr_inner(&mut self, e: &Expr) -> Ty {
+        // A1.3 generics, staged fail-closed: expression-position turbofish type arguments (`f::<Int>(…)`,
+        // `Pair::<Int,String>{…}`, `Opt::<Int>::None`) are parsed but not yet supported. Emit a controlled
+        // diagnostic; sub-expressions are still inferred by the normal path below (so their node types are
+        // recorded), and the program is rejected. Replaced by real instantiation/inference in a later stage.
+        match e {
+            Expr::Call { type_args, .. }
+            | Expr::RecordLit { type_args, .. }
+            | Expr::EnumCtor { type_args, .. }
+                if !type_args.is_empty() =>
+            {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    "explicit type arguments (turbofish) are not yet supported (A1.3 in progress)",
+                    e.span(),
+                );
+            }
+            _ => {}
+        }
         match e {
             Expr::Int { .. } => Ty::Int,
             Expr::Float { .. } => Ty::Float,
@@ -2181,6 +2244,56 @@ mod tests {
         let got = ids(src);
         let want = format!("semantic:{code}");
         assert!(got.iter().any(|g| g == &want), "want {want}; got {got:?}");
+    }
+
+    // ---- A1.3 generics: fail-closed sema (parsed, not yet type-checked) ----
+
+    #[test]
+    fn generic_record_decl_is_fail_closed() {
+        err_has(
+            "record Pair<T> { first: T }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn generic_enum_decl_is_fail_closed() {
+        err_has(
+            "enum Opt<T> { None, Some(T) }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn generic_fn_decl_is_fail_closed() {
+        err_has(
+            "fn id<T>(x: T) -> T { return x }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn generic_type_application_is_fail_closed() {
+        // A non-generic record whose field is a type application is still rejected.
+        err_has(
+            "record R { p: Pair<Int> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn expression_turbofish_is_fail_closed() {
+        err_has(
+            "fn main() { let a = foo::<Int>(5) }",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn non_generic_programs_unaffected() {
+        // The gate must not disturb ordinary non-generic programs.
+        ok("record P { x: Int }\nfn main() { let p = P { x: 1 }\n print(p) }");
+        ok("enum E { A, B(Int) }\nfn main() { let e = E::B(1)\n print(e) }");
     }
 
     // ---- A1.1 records: semantic checks (positive + negative) ----

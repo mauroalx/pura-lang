@@ -1,0 +1,2 @@
+record Pair<T> { first: T }
+fn main() {}

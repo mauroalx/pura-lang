@@ -24,11 +24,46 @@ pub struct Ident {
     pub span: Span,
 }
 
-/// Reference to a named type (M0: Int/Float/Bool/String/Unit). Semantic validation is a
-/// later phase (M0.2); the parser only records the name.
+/// Reference to a named type. Semantic validation is a later phase; the parser only records the name
+/// (and, for A1.3 generics, any angle-bracket type arguments). `args` is empty for a non-generic type
+/// (`Int`, `Foo`) and holds the ordered arguments of a type application in **type position**
+/// (`Pair<Int, Opt<Bool>>`). Nested applications recurse through `args`.
 #[derive(Clone, Debug)]
 pub struct TypeRef {
     pub name: String,
+    /// Type arguments in type position (A1.3). Empty ⇒ non-generic. A bare type parameter use (`T`) is
+    /// a `TypeRef` with `name = "T"` and no args; sema resolves it against the enclosing generic scope.
+    pub args: Vec<TypeRef>,
+    pub span: Span,
+}
+
+impl TypeRef {
+    /// Renders the type for the deterministic S-expr form: `name` when non-generic, `name<a, b>` with
+    /// arguments. Backward-compatible: a non-generic `TypeRef` renders exactly as its `name`.
+    #[must_use]
+    pub fn render(&self) -> String {
+        if self.args.is_empty() {
+            self.name.clone()
+        } else {
+            let inner = self
+                .args
+                .iter()
+                .map(TypeRef::render)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}<{}>", self.name, inner)
+        }
+    }
+}
+
+/// A declared generic **type parameter** with its (possibly empty) list of declared bounds (A1.3).
+/// The parser records names only; sema validates the bound names against the closed capability set
+/// (`Equatable`/`Hashable`/`Comparable`/`Printable`) and checks parameter scope.
+#[derive(Clone, Debug)]
+pub struct GenericParam {
+    pub name: Ident,
+    /// Declared bounds (`T: Equatable + Printable`). Empty ⇒ unconstrained.
+    pub bounds: Vec<Ident>,
     pub span: Span,
 }
 
@@ -50,6 +85,8 @@ pub enum Item {
 #[derive(Clone, Debug)]
 pub struct RecordDecl {
     pub name: Ident,
+    /// Generic type parameters (A1.3). Empty ⇒ non-generic record.
+    pub generic_params: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -67,6 +104,8 @@ pub struct FieldDecl {
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
     pub name: Ident,
+    /// Generic type parameters (A1.3). Empty ⇒ non-generic enum.
+    pub generic_params: Vec<GenericParam>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -82,6 +121,8 @@ pub struct VariantDecl {
 #[derive(Clone, Debug)]
 pub struct FuncDecl {
     pub name: Ident,
+    /// Generic type parameters (A1.3). Empty ⇒ non-generic function.
+    pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeRef>,
     pub body: Block,
@@ -198,13 +239,17 @@ pub enum Expr {
     Call {
         id: NodeId,
         callee: Ident,
+        /// Turbofish type arguments `callee::<…>(args)` (A1.3). Empty ⇒ inferred / non-generic.
+        type_args: Vec<TypeRef>,
         args: Vec<Expr>,
         span: Span,
     },
-    /// A record literal `TypeName { field: expr, … }` (A1.1). Fields in source order.
+    /// A record literal `TypeName { field: expr, … }` (A1.1), optionally `TypeName::<…> { … }` (A1.3).
     RecordLit {
         id: NodeId,
         type_name: Ident,
+        /// Turbofish type arguments (A1.3). Empty ⇒ inferred / non-generic.
+        type_args: Vec<TypeRef>,
         fields: Vec<FieldInit>,
         span: Span,
     },
@@ -220,6 +265,8 @@ pub enum Expr {
     EnumCtor {
         id: NodeId,
         enum_name: Ident,
+        /// Turbofish type arguments `EnumName::<…>::Variant(args)` (A1.3). Empty ⇒ inferred / non-generic.
+        type_args: Vec<TypeRef>,
         variant: Ident,
         args: Vec<Expr>,
         span: Span,
@@ -420,18 +467,50 @@ pub fn to_sexpr(program: &Program) -> String {
     s
 }
 
+/// Renders a generic-parameter list for the S-expr form, or `""` when there are none (so non-generic
+/// declarations render exactly as before — backward-compatible golden output).
+fn generics_sexpr(params: &[GenericParam]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(" (generics");
+    for p in params {
+        out.push_str(&format!(" ({}", p.name.name));
+        for b in &p.bounds {
+            out.push_str(&format!(" {}", b.name));
+        }
+        out.push(')');
+    }
+    out.push(')');
+    out
+}
+
+/// Renders turbofish type arguments for the S-expr form, or `""` when there are none.
+fn type_args_sexpr(args: &[TypeRef]) -> String {
+    if args.is_empty() {
+        return String::new();
+    }
+    let inner = args
+        .iter()
+        .map(TypeRef::render)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" (type-args {inner})")
+}
+
 fn item_sexpr(item: &Item, s: &mut String) {
     match item {
         Item::Func(f) => {
             s.push_str("(fn ");
             s.push_str(&f.name.name);
+            s.push_str(&generics_sexpr(&f.generic_params));
             s.push_str(" (params");
             for p in &f.params {
-                s.push_str(&format!(" ({}:{})", p.name.name, p.ty.name));
+                s.push_str(&format!(" ({}:{})", p.name.name, p.ty.render()));
             }
             s.push(')');
             if let Some(r) = &f.ret {
-                s.push_str(&format!(" (ret {})", r.name));
+                s.push_str(&format!(" (ret {})", r.render()));
             }
             s.push(' ');
             block_sexpr(&f.body, s);
@@ -441,20 +520,22 @@ fn item_sexpr(item: &Item, s: &mut String) {
         Item::Record(r) => {
             s.push_str("(record ");
             s.push_str(&r.name.name);
+            s.push_str(&generics_sexpr(&r.generic_params));
             s.push_str(" (fields");
             for fd in &r.fields {
-                s.push_str(&format!(" ({}:{})", fd.name.name, fd.ty.name));
+                s.push_str(&format!(" ({}:{})", fd.name.name, fd.ty.render()));
             }
             s.push_str("))");
         }
         Item::Enum(e) => {
             s.push_str("(enum ");
             s.push_str(&e.name.name);
+            s.push_str(&generics_sexpr(&e.generic_params));
             s.push_str(" (variants");
             for v in &e.variants {
                 s.push_str(&format!(" ({}", v.name.name));
                 for p in &v.payloads {
-                    s.push_str(&format!(" {}", p.name));
+                    s.push_str(&format!(" {}", p.render()));
                 }
                 s.push(')');
             }
@@ -467,7 +548,7 @@ fn const_sexpr(c: &ConstDecl, s: &mut String) {
     s.push_str("(const ");
     s.push_str(&c.name.name);
     if let Some(t) = &c.ty {
-        s.push_str(&format!(":{}", t.name));
+        s.push_str(&format!(":{}", t.render()));
     }
     s.push(' ');
     expr_sexpr(&c.init, s);
@@ -495,7 +576,7 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
             s.push_str(if *mutable { "(var " } else { "(let " });
             s.push_str(&name.name);
             if let Some(t) = ty {
-                s.push_str(&format!(":{}", t.name));
+                s.push_str(&format!(":{}", t.render()));
             }
             s.push(' ');
             expr_sexpr(init, s);
@@ -576,8 +657,14 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             expr_sexpr(rhs, s);
             s.push(')');
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
             s.push_str(&format!("(call {}", callee.name));
+            s.push_str(&type_args_sexpr(type_args));
             for a in args {
                 s.push(' ');
                 expr_sexpr(a, s);
@@ -585,9 +672,13 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             s.push(')');
         }
         Expr::RecordLit {
-            type_name, fields, ..
+            type_name,
+            type_args,
+            fields,
+            ..
         } => {
             s.push_str(&format!("(record-lit {}", type_name.name));
+            s.push_str(&type_args_sexpr(type_args));
             for fi in fields {
                 s.push_str(&format!(" ({} ", fi.name.name));
                 expr_sexpr(&fi.value, s);
@@ -602,11 +693,13 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
         }
         Expr::EnumCtor {
             enum_name,
+            type_args,
             variant,
             args,
             ..
         } => {
             s.push_str(&format!("(enum-ctor {}::{}", enum_name.name, variant.name));
+            s.push_str(&type_args_sexpr(type_args));
             for a in args {
                 s.push(' ');
                 expr_sexpr(a, s);

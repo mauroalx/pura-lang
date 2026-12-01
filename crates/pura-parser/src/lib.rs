@@ -9,9 +9,9 @@
 //! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FuncDecl, Ident,
-    Item, MatchArm, MatchBody, NodeId, Param, Pattern, Program, RecordDecl, Stmt, TypeRef, UnOp,
-    VariantDecl,
+    BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FuncDecl,
+    GenericParam, Ident, Item, MatchArm, MatchBody, NodeId, Param, Pattern, Program, RecordDecl,
+    Stmt, TypeRef, UnOp, VariantDecl,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -300,19 +300,109 @@ impl<'a> Parser<'a> {
 
     fn parse_type(&mut self) -> Option<TypeRef> {
         if let TokenKind::Ident(name) = self.peek().clone() {
-            let span = self.peek_span();
+            let start = self.peek_span();
             self.bump();
-            Some(TypeRef { name, span })
+            // Type-position generic application `Name<T, U>` (A1.3). Angle brackets in type position are
+            // unambiguous (there is no comparison here). `?` is not in the grammar (optionals are A3).
+            let (args, span) = if matches!(self.peek(), TokenKind::Lt) {
+                let (args, close) = self.parse_type_args_angle()?;
+                (args, start.to(close))
+            } else {
+                (Vec::new(), start)
+            };
+            Some(TypeRef { name, args, span })
         } else {
             self.error("S0006", "type expected", self.peek_span());
             None
         }
     }
 
+    /// Parses a `< Type (, Type)* >` argument list, with the opening `<` as the current token. Shared by
+    /// type-position applications and expression-position turbofish. Nested `>>` is two `Gt` tokens, so it
+    /// closes two lists naturally. An empty `<>` is rejected.
+    fn parse_type_args_angle(&mut self) -> Option<(Vec<TypeRef>, Span)> {
+        self.bump(); // <
+        if matches!(self.peek(), TokenKind::Gt) {
+            self.error("S0006", "empty type argument list", self.peek_span());
+            return None;
+        }
+        let mut args = Vec::new();
+        loop {
+            let ty = self.parse_type()?;
+            args.push(ty);
+            if self.eat(&TokenKind::Comma) {
+                if matches!(self.peek(), TokenKind::Gt) {
+                    break; // trailing comma
+                }
+                continue;
+            }
+            break;
+        }
+        let close = self.peek_span();
+        if !self.expect(&TokenKind::Gt, "S0003", ">") {
+            return None;
+        }
+        Some((args, close))
+    }
+
+    /// Parses an optional generic-parameter list `< ident [: bound (+ bound)*] (, …)* >` after a
+    /// declaration name (A1.3). Returns an empty vector when there is no `<`. Bound names are recorded
+    /// as-is; sema validates them against the closed capability set and checks parameter scope.
+    /// Higher-kinded parameters (`T<…>`) are rejected here (not supported — HKT is out of the A1 subset).
+    fn parse_generic_params(&mut self) -> Option<Vec<GenericParam>> {
+        if !matches!(self.peek(), TokenKind::Lt) {
+            return Some(Vec::new());
+        }
+        self.bump(); // <
+        if matches!(self.peek(), TokenKind::Gt) {
+            self.error("S0006", "empty generic parameter list", self.peek_span());
+            return None;
+        }
+        let mut params = Vec::new();
+        loop {
+            let name = self.expect_ident("S0002")?;
+            // Reject a higher-kinded parameter `T<…>`: a type parameter is not itself applied here.
+            if matches!(self.peek(), TokenKind::Lt) {
+                self.error(
+                    "S0006",
+                    "higher-kinded type parameters are not supported",
+                    self.peek_span(),
+                );
+                return None;
+            }
+            let mut span = name.span;
+            let mut bounds = Vec::new();
+            if self.eat(&TokenKind::Colon) {
+                loop {
+                    let b = self.expect_ident("S0002")?;
+                    span = span.to(b.span);
+                    bounds.push(b);
+                    if self.eat(&TokenKind::Plus) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            params.push(GenericParam { name, bounds, span });
+            if self.eat(&TokenKind::Comma) {
+                if matches!(self.peek(), TokenKind::Gt) {
+                    break; // trailing comma
+                }
+                continue;
+            }
+            break;
+        }
+        if !self.expect(&TokenKind::Gt, "S0003", ">") {
+            return None;
+        }
+        Some(params)
+    }
+
     fn parse_func(&mut self) -> Option<FuncDecl> {
         let start = self.peek_span();
         self.bump(); // fn
         let name = self.expect_ident("S0002")?;
+        let generic_params = self.parse_generic_params()?;
         if !self.expect(&TokenKind::LParen, "S0003", "(") {
             return None;
         }
@@ -351,6 +441,7 @@ impl<'a> Parser<'a> {
         let span = start.to(body.span);
         Some(FuncDecl {
             name,
+            generic_params,
             params,
             ret,
             body,
@@ -385,6 +476,7 @@ impl<'a> Parser<'a> {
         let start = self.peek_span();
         self.bump(); // record
         let name = self.expect_ident("S0002")?;
+        let generic_params = self.parse_generic_params()?;
         if !self.expect(&TokenKind::LBrace, "S0003", "{") {
             return None;
         }
@@ -417,6 +509,7 @@ impl<'a> Parser<'a> {
         }
         Some(RecordDecl {
             name,
+            generic_params,
             fields,
             span: start.to(end),
         })
@@ -429,6 +522,7 @@ impl<'a> Parser<'a> {
         let start = self.peek_span();
         self.bump(); // enum
         let name = self.expect_ident("S0002")?;
+        let generic_params = self.parse_generic_params()?;
         if !self.expect(&TokenKind::LBrace, "S0003", "{") {
             return None;
         }
@@ -485,6 +579,7 @@ impl<'a> Parser<'a> {
         }
         Some(EnumDecl {
             name,
+            generic_params,
             variants,
             span: start.to(end),
         })
@@ -839,14 +934,40 @@ impl<'a> Parser<'a> {
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
                 if matches!(self.peek(), TokenKind::ColonColon) {
-                    // Enum constructor `EnumName::Variant` / `EnumName::Variant(args)` (A1.2).
-                    self.parse_enum_ctor(ident)
+                    self.bump(); // ::
+                    if matches!(self.peek(), TokenKind::Lt) {
+                        // Expression-position **turbofish** `Name::<T, …>` (A1.3). This is the only
+                        // way to pass explicit type arguments in expression position — a bare `<` after a
+                        // name is a comparison, never type arguments. The turbofish is then followed by
+                        // `::Variant` (enum ctor), `(` (call), or `{` (record literal).
+                        let (type_args, _close) = self.parse_type_args_angle()?;
+                        if matches!(self.peek(), TokenKind::ColonColon) {
+                            self.bump(); // :: → Name::<T>::Variant
+                            self.parse_enum_ctor_tail(ident, type_args)
+                        } else if matches!(self.peek(), TokenKind::LParen) {
+                            self.parse_call(ident, type_args)
+                        } else if matches!(self.peek(), TokenKind::LBrace)
+                            && !self.restrict_record_lit
+                        {
+                            self.parse_record_lit(ident, type_args)
+                        } else {
+                            self.error(
+                                "S0004",
+                                "expected `::Variant`, `(`, or `{` after type arguments",
+                                self.peek_span(),
+                            );
+                            None
+                        }
+                    } else {
+                        // Enum constructor `EnumName::Variant` / `EnumName::Variant(args)` (A1.2).
+                        self.parse_enum_ctor_tail(ident, Vec::new())
+                    }
                 } else if matches!(self.peek(), TokenKind::LParen) {
-                    self.parse_call(ident)
+                    self.parse_call(ident, Vec::new())
                 } else if matches!(self.peek(), TokenKind::LBrace) && !self.restrict_record_lit {
                     // Record literal `TypeName { field: expr, … }`. Disabled (NA-04) in an `if`/`while`
                     // head, where `{` opens the block; a record literal there must be parenthesized.
-                    self.parse_record_lit(ident)
+                    self.parse_record_lit(ident, Vec::new())
                 } else {
                     Some(Expr::Name(ident))
                 }
@@ -870,7 +991,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_call(&mut self, callee: Ident) -> Option<Expr> {
+    fn parse_call(&mut self, callee: Ident, type_args: Vec<TypeRef>) -> Option<Expr> {
         self.bump(); // (
                      // Inside parentheses, record literals are unambiguous again.
         let saved = self.restrict_record_lit;
@@ -901,15 +1022,16 @@ impl<'a> Parser<'a> {
         Some(Expr::Call {
             id,
             callee: callee.clone(),
+            type_args,
             args,
             span: callee.span.to(end),
         })
     }
 
-    /// Parses `EnumName::Variant` or `EnumName::Variant(args)` after the enum name and `::` lookahead.
-    /// A nullary variant has no parentheses; an argument list, when present, holds ordinary expressions.
-    fn parse_enum_ctor(&mut self, enum_name: Ident) -> Option<Expr> {
-        self.bump(); // ::
+    /// Parses `Variant` or `Variant(args)` of an enum constructor after the enum name and the `::` have
+    /// already been consumed (the variant name is the current token). `type_args` carries any turbofish
+    /// type arguments from `EnumName::<…>::Variant`. A nullary variant has no parentheses.
+    fn parse_enum_ctor_tail(&mut self, enum_name: Ident, type_args: Vec<TypeRef>) -> Option<Expr> {
         let variant = self.expect_ident("S0002")?;
         let mut args = Vec::new();
         let mut end = variant.span;
@@ -945,6 +1067,7 @@ impl<'a> Parser<'a> {
         Some(Expr::EnumCtor {
             id,
             enum_name,
+            type_args,
             variant,
             args,
             span,
@@ -1129,7 +1252,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `TypeName { field: expr, … }` after the type name has been consumed.
-    fn parse_record_lit(&mut self, type_name: Ident) -> Option<Expr> {
+    fn parse_record_lit(&mut self, type_name: Ident, type_args: Vec<TypeRef>) -> Option<Expr> {
         self.bump(); // {
                      // Field values are ordinary expressions; record literals are unambiguous inside the braces.
         let saved = self.restrict_record_lit;
@@ -1177,6 +1300,7 @@ impl<'a> Parser<'a> {
         Some(Expr::RecordLit {
             id,
             type_name: type_name.clone(),
+            type_args,
             fields,
             span: type_name.span.to(end),
         })
@@ -1235,6 +1359,77 @@ mod tests {
     fn errors(src: &str) -> Vec<String> {
         let (_, p) = parse_source("t.pr", src);
         p.diagnostics.semantic_ids()
+    }
+
+    // ---- A1.3 generics: grammar / AST / parser ----------------------------------------
+
+    #[test]
+    fn generic_record_and_enum_decls_parse() {
+        assert_eq!(
+            sexpr("record Pair<T, U> { first: T, second: U }"),
+            "(program (record Pair (generics (T) (U)) (fields (first:T) (second:U))))"
+        );
+        assert_eq!(
+            sexpr("enum Opt<T> { None, Some(T) }"),
+            "(program (enum Opt (generics (T)) (variants (None) (Some T))))"
+        );
+    }
+
+    #[test]
+    fn generic_param_bounds_parse() {
+        assert_eq!(
+            sexpr("record W<T: Equatable + Printable, U: Hashable> { a: T, b: U }"),
+            "(program (record W (generics (T Equatable Printable) (U Hashable)) (fields (a:T) (b:U))))"
+        );
+    }
+
+    #[test]
+    fn nested_type_application_in_type_position_parses() {
+        // `Pair<Int, Opt<Bool>>` — the `>>` closes two lists (two `Gt` tokens).
+        assert_eq!(
+            sexpr("record R { p: Pair<Int, Opt<Bool>> }"),
+            "(program (record R (fields (p:Pair<Int, Opt<Bool>>))))"
+        );
+    }
+
+    #[test]
+    fn generic_fn_decl_and_turbofish_call_parse() {
+        let s = sexpr("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id::<Int>(5) }");
+        assert!(
+            s.contains("(fn id (generics (T)) (params (x:T)) (ret T)"),
+            "{s}"
+        );
+        assert!(s.contains("(call id (type-args Int) (int 5))"), "{s}");
+    }
+
+    #[test]
+    fn turbofish_record_lit_and_enum_ctor_parse() {
+        let s = sexpr(
+            "fn main() { let p = Pair::<Int, String> { first: 1, second: \"x\" }\n  let o = Opt::<Int>::None }",
+        );
+        assert!(
+            s.contains("(record-lit Pair (type-args Int, String) (first (int 1))"),
+            "{s}"
+        );
+        assert!(s.contains("(enum-ctor Opt::None (type-args Int))"), "{s}");
+    }
+
+    #[test]
+    fn bare_angle_in_expression_position_is_comparison_not_type_args() {
+        // `a < b` stays a comparison; only `::<` introduces type args (disambiguation).
+        let s = sexpr("fn main() { let c = a < b }");
+        assert!(s.contains("(binary < (name a) (name b))"), "{s}");
+    }
+
+    #[test]
+    fn empty_angles_rejected() {
+        assert!(errors("record R<> { x: Int }").contains(&"syntax:S0006".to_string()));
+        assert!(errors("record R { x: Pair<> }").contains(&"syntax:S0006".to_string()));
+    }
+
+    #[test]
+    fn higher_kinded_param_rejected() {
+        assert!(errors("record R<T<Int>> { x: Int }").contains(&"syntax:S0006".to_string()));
     }
 
     #[test]
