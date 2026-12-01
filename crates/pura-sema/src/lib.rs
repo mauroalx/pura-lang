@@ -133,8 +133,13 @@ pub enum Ty {
     /// structurally-interned instance table. Equal `(base, args)` share one index, so `Pair<Int, String>`
     /// built twice is one type while `Pair<Int, String>` and `Pair<String, Int>` are distinct.
     /// A generic record is used only through such concrete instances in this subset; an open type
-    /// parameter as a value type appears only inside generic function bodies (a later checkpoint).
+    /// parameter as a value type appears only inside generic function bodies (`Ty::Param`).
     Instance(u32),
+    /// An abstract type **parameter** (A1.3): the k-th parameter of the generic function whose body is
+    /// currently being checked. Valid only inside that body; its capabilities come from the parameter's
+    /// declared bounds (via the analyzer's current generic context). At a call site a concrete type
+    /// argument is substituted for it.
+    Param(u32),
     Error,
 }
 
@@ -150,6 +155,7 @@ impl Ty {
             Ty::Record(_) => "record",
             Ty::Enum(_) => "enum",
             Ty::Instance(_) => "generic instance",
+            Ty::Param(_) => "type parameter",
             Ty::Error => "<error>",
         }
     }
@@ -216,6 +222,17 @@ pub struct GenericEnumDef {
     pub name: String,
     pub params: Vec<crate::identity::CapabilitySet>,
     pub variants: Vec<(String, Vec<FieldTy>)>,
+}
+
+/// A generic function definition (A1.3): the declaration name, the ordered parameter bounds, the open
+/// value-parameter types and the open return type (`Param(k)` | closed). Minimal generic functions
+/// only: no closures. The body is verified once with each parameter as an abstract `Ty::Param`.
+#[derive(Clone, Debug)]
+pub struct GenericFuncDef {
+    pub name: String,
+    pub params: Vec<crate::identity::CapabilitySet>,
+    pub param_types: Vec<FieldTy>,
+    pub ret: FieldTy,
 }
 
 /// The generic base of a concrete instantiation: either a generic record or a generic enum.
@@ -611,6 +628,16 @@ struct Analyzer {
     generic_enum_index: HashMap<String, u32>,
     /// Declaration span of each generic enum (parallel to `generic_enums`).
     generic_enum_spans: Vec<Span>,
+    /// Generic function definitions (A1.3).
+    generic_funcs: Vec<GenericFuncDef>,
+    /// Generic-function name → index into `generic_funcs`.
+    generic_func_index: HashMap<String, u32>,
+    /// The parameter bounds of the generic function whose body is currently being checked (empty when not
+    /// inside a generic body). `Ty::Param(k)` draws its capabilities from `current_generic_bounds[k]`.
+    current_generic_bounds: Vec<crate::identity::CapabilitySet>,
+    /// The source names of the current generic body's parameters (parallel to `current_generic_bounds`),
+    /// for diagnostics only.
+    current_generic_names: Vec<String>,
     /// Concrete generic instantiations (A1.3); `instances[i]` ↔ `Ty::Instance(i)`.
     instances: Vec<InstanceData>,
     /// Structural interning key `(base, args)` → index into `instances`.
@@ -657,6 +684,10 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         generic_enums: Vec::new(),
         generic_enum_index: HashMap::new(),
         generic_enum_spans: Vec::new(),
+        generic_funcs: Vec::new(),
+        generic_func_index: HashMap::new(),
+        current_generic_bounds: Vec::new(),
+        current_generic_names: Vec::new(),
         instances: Vec::new(),
         instance_index: HashMap::new(),
         generics_limits: crate::generics::GenericsLimits::DEFAULT,
@@ -893,20 +924,6 @@ impl Analyzer {
         out
     }
 
-    /// Staged fail-closed gate: a generic `record`/`enum`/`fn` declaration is parsed but not yet supported by
-    /// semantic analysis. Emit a controlled diagnostic and skip registering the declaration, so the program
-    /// is rejected (never mis-compiled) without cascading. Replaced by the full generic semantics in a later stage.
-    fn reject_generic_decl(&mut self, kind: &str, name: &pura_ast::Ident) {
-        self.error(
-            codes::GENERICS_SEMA_PENDING,
-            format!(
-                "generic {kind} `{}` is not yet supported (A1.3 in progress)",
-                name.name
-            ),
-            name.span,
-        );
-    }
-
     /// Resolves record field types and enum variant payload types now that every composite name is known,
     /// rejecting duplicate field names and duplicate variant names. Unknown member types are diagnosed by
     /// [`Self::resolve_type`].
@@ -1122,7 +1139,47 @@ impl Analyzer {
         for item in &program.items {
             let Item::Func(f) = item else { continue };
             if !f.generic_params.is_empty() {
-                self.reject_generic_decl("function", &f.name);
+                if native_builtin(&f.name.name).is_some() {
+                    self.error(
+                        codes::RESERVED_NATIVE,
+                        format!("`{}` is a reserved native function name", f.name.name),
+                        f.name.span,
+                    );
+                    continue;
+                }
+                if self.functions.contains_key(&f.name.name)
+                    || self.generic_func_index.contains_key(&f.name.name)
+                {
+                    self.error(
+                        codes::DUP_FUNCTION,
+                        format!("function `{}` is declared more than once", f.name.name),
+                        f.name.span,
+                    );
+                    continue;
+                }
+                let params = self.resolve_param_bounds(&f.generic_params);
+                let param_map: HashMap<String, u32> = f
+                    .generic_params
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| (p.name.name.clone(), k as u32))
+                    .collect();
+                let param_types: Vec<FieldTy> = f
+                    .params
+                    .iter()
+                    .map(|p| self.resolve_generic_field(&p.ty, &param_map))
+                    .collect();
+                let ret = f.ret.as_ref().map_or(FieldTy::Closed(Ty::Unit), |t| {
+                    self.resolve_generic_field(t, &param_map)
+                });
+                let geid = self.generic_funcs.len() as u32;
+                self.generic_func_index.insert(f.name.name.clone(), geid);
+                self.generic_funcs.push(GenericFuncDef {
+                    name: f.name.name.clone(),
+                    params,
+                    param_types,
+                    ret,
+                });
                 continue;
             }
             let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
@@ -1135,7 +1192,9 @@ impl Analyzer {
                 );
                 continue;
             }
-            if self.functions.contains_key(&f.name.name) {
+            if self.functions.contains_key(&f.name.name)
+                || self.generic_func_index.contains_key(&f.name.name)
+            {
                 self.error(
                     codes::DUP_FUNCTION,
                     format!("function `{}` is declared more than once", f.name.name),
@@ -1210,6 +1269,10 @@ impl Analyzer {
     }
 
     fn check_func(&mut self, f: &FuncDecl) {
+        if !f.generic_params.is_empty() {
+            self.check_generic_func(f);
+            return;
+        }
         self.current_ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
         self.scopes.clear();
         self.push_scope(); // parameter scope
@@ -1230,6 +1293,56 @@ impl Analyzer {
             );
         }
         self.scopes.clear();
+    }
+
+    /// The abstract body type of an open function parameter/return type: a type parameter becomes the
+    /// abstract `Ty::Param(k)` (valid only inside this body); a closed type is itself.
+    fn field_to_abstract(fty: FieldTy) -> Ty {
+        match fty {
+            FieldTy::Param(k) => Ty::Param(k),
+            FieldTy::Closed(t) => t,
+        }
+    }
+
+    /// Checks a **generic** function body once, with each type parameter as an abstract `Ty::Param` bounded
+    /// by its declared capabilities (the "verify once, generically" rule). Capability-gated operations on a
+    /// parameter are allowed only if the bound provides the capability; type-agnostic operations preserve
+    /// the parameter's identity, so returning the wrong parameter is a type error (the pass-through
+    /// class). Call-site substitution (`infer_generic_call`) checks concrete arguments separately.
+    fn check_generic_func(&mut self, f: &FuncDecl) {
+        let Some(&geid) = self.generic_func_index.get(&f.name.name) else {
+            return; // a duplicate/native-named generic function was skipped at collection
+        };
+        let def = self.generic_funcs[geid as usize].clone();
+        self.current_generic_bounds = def.params.clone();
+        self.current_generic_names = f
+            .generic_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        self.current_ret = Self::field_to_abstract(def.ret);
+        self.scopes.clear();
+        self.push_scope();
+        for (p, &pty) in f.params.iter().zip(def.param_types.iter()) {
+            let ty = Self::field_to_abstract(pty);
+            self.declare(&p.name, ty, BindKind::Param);
+        }
+        let terminates = self.check_block(&f.body);
+        if self.current_ret != Ty::Unit && !terminates {
+            self.error(
+                codes::MISSING_RETURN,
+                format!(
+                    "function `{}` must return a value of type `{}` on all paths",
+                    f.name.name,
+                    self.ty_display(self.current_ret)
+                ),
+                f.name.span,
+            );
+        }
+        self.scopes.clear();
+        self.current_generic_bounds.clear();
+        self.current_generic_names.clear();
+        self.current_ret = Ty::Unit;
     }
 
     // ---- entry point check (§1) --------------------------------------------------------
@@ -1342,7 +1455,10 @@ impl Analyzer {
             "String" => Ty::Str,
             "Unit" => Ty::Unit,
             other => {
-                if let Some(&idx) = self.record_index.get(other) {
+                if let Some(k) = self.current_generic_names.iter().position(|n| n == other) {
+                    // A reference to the enclosing generic body's own type parameter (e.g. `::<U>`).
+                    Ty::Param(k as u32)
+                } else if let Some(&idx) = self.record_index.get(other) {
                     Ty::Record(idx)
                 } else if let Some(&idx) = self.enum_index.get(other) {
                     Ty::Enum(idx)
@@ -1530,6 +1646,9 @@ impl Analyzer {
                 .instance_field_types(id)
                 .iter()
                 .all(|&fty| self.printable_b(fty, budget - 1)),
+            Ty::Param(k) => self
+                .param_bound(k)
+                .contains(crate::identity::Capability::Printable),
             Ty::Error => true,
             other => other.is_printable(),
         }
@@ -1539,6 +1658,15 @@ impl Analyzer {
     /// composite/instance at most once, so this bound is only exceeded by a cycle.
     fn structural_budget(&self) -> usize {
         self.records.len() + self.enums.len() + self.instances.len() + 2
+    }
+
+    /// The declared bounds of the k-th parameter of the generic function body currently being checked
+    /// (empty outside a generic body, or for an out-of-range index — fail-safe).
+    fn param_bound(&self, k: u32) -> crate::identity::CapabilitySet {
+        self.current_generic_bounds
+            .get(k as usize)
+            .copied()
+            .unwrap_or(crate::identity::CapabilitySet::EMPTY)
     }
 
     /// Whether a type's structural expansion is **infinite** (its field/payload graph reaches itself). An
@@ -1627,6 +1755,9 @@ impl Analyzer {
                 .instance_field_types(id)
                 .iter()
                 .all(|&fty| self.equatable_b(fty, budget - 1)),
+            Ty::Param(k) => self
+                .param_bound(k)
+                .contains(crate::identity::Capability::Equatable),
             Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => true,
         }
     }
@@ -1657,6 +1788,7 @@ impl Analyzer {
                 .instance_field_types(id)
                 .iter()
                 .all(|&fty| self.hashable_b(fty, budget - 1)),
+            Ty::Param(k) => self.param_bound(k).contains(Capability::Hashable),
             Ty::Error => true,
             other => primitive_capabilities(other).contains(Capability::Hashable),
         }
@@ -1669,6 +1801,7 @@ impl Analyzer {
         use crate::identity::{primitive_capabilities, Capability};
         match ty {
             Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => false,
+            Ty::Param(k) => self.param_bound(k).contains(Capability::Comparable),
             Ty::Error => true,
             other => primitive_capabilities(other).contains(Capability::Comparable),
         }
@@ -2026,19 +2159,6 @@ impl Analyzer {
     }
 
     fn infer_expr_inner(&mut self, e: &Expr) -> Ty {
-        // A1.3 generics: expression-position turbofish on a **call** is not yet supported (generic functions
-        // are a later checkpoint). Record-literal and enum-constructor turbofish are handled (generic records
-        // / enums). Emit a controlled diagnostic for the unsupported case; sub-expressions are still inferred
-        // below so their node types are recorded, and the program is rejected.
-        if let Expr::Call { type_args, .. } = e {
-            if !type_args.is_empty() {
-                self.error(
-                    codes::GENERICS_SEMA_PENDING,
-                    "explicit type arguments (turbofish) are not yet supported here (A1.3 in progress)",
-                    e.span(),
-                );
-            }
-        }
         match e {
             Expr::Int { .. } => Ty::Int,
             Expr::Float { .. } => Ty::Float,
@@ -2050,8 +2170,12 @@ impl Analyzer {
                 op, lhs, rhs, span, ..
             } => self.infer_binary(*op, lhs, rhs, *span),
             Expr::Call {
-                id, callee, args, ..
-            } => self.infer_call(*id, callee, args),
+                id,
+                callee,
+                type_args,
+                args,
+                ..
+            } => self.infer_call(*id, callee, type_args, args),
             Expr::RecordLit {
                 type_name,
                 type_args,
@@ -2571,6 +2695,11 @@ impl Analyzer {
             Ty::Instance(_) => "<recursive>".to_string(),
             Ty::Record(idx) => self.records[idx as usize].name.clone(),
             Ty::Enum(idx) => self.enums[idx as usize].name.clone(),
+            Ty::Param(k) => self
+                .current_generic_names
+                .get(k as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("<type parameter {k}>")),
             other => other.name().to_string(),
         }
     }
@@ -2709,7 +2838,10 @@ impl Analyzer {
                 }
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if lt.is_numeric() && lt == rt {
+                // Ordering is defined over the Comparable domain `{Int, Float, String}`, and over a
+                // type parameter bounded `Comparable` inside a generic body. Both operands must be the same
+                // type. (The concrete op lowers to `ValueCmp`/`IntCmp`/`FloatCmp` in a later checkpoint.)
+                if lt == rt && self.ty_is_comparable(lt) {
                     Ty::Bool
                 } else {
                     self.binop_error(op, lt, rt, span);
@@ -2717,24 +2849,20 @@ impl Analyzer {
                 }
             }
             BinOp::Eq | BinOp::Ne => {
-                if matches!(lt, Ty::Record(_) | Ty::Enum(_)) && lt == rt {
-                    // Structural equality for records/enums (A1.2 / CP6, ratified). Requires the type to be
-                    // Equatable (all component types Equatable) — always true in A1, enforced for the future.
+                // Equality requires both operands the same type and that type Equatable (primitives always;
+                // composites/instances structurally; a type parameter iff its bound includes Equatable).
+                // `Unit` has no `==`.
+                if lt == rt && lt != Ty::Unit {
                     if self.ty_is_equatable(lt) {
                         Ty::Bool
                     } else {
                         self.error(
                             codes::OPERAND_TYPE,
-                            format!(
-                                "`{}` is not Equatable (a field/payload component type is not Equatable)",
-                                lt.name()
-                            ),
+                            format!("`{}` is not Equatable", self.ty_display(lt)),
                             span,
                         );
                         Ty::Bool
                     }
-                } else if lt == rt && lt != Ty::Unit {
-                    Ty::Bool
                 } else {
                     self.binop_error(op, lt, rt, span);
                     Ty::Bool
@@ -3038,12 +3166,33 @@ impl Analyzer {
         }
     }
 
-    fn infer_call(&mut self, call_id: NodeId, callee: &Ident, args: &[Expr]) -> Ty {
+    fn infer_call(
+        &mut self,
+        call_id: NodeId,
+        callee: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        args: &[Expr],
+    ) -> Ty {
+        let arg_spans: Vec<Span> = args.iter().map(pura_ast::Expr::span).collect();
         let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a)).collect();
         if self.const_depth > 0 {
             self.error(
                 codes::NON_CONST,
                 "a function call is not a constant expression",
+                callee.span,
+            );
+        }
+        // A1.3: a call to a generic function (`id(5)` inferred, or `id::<Int>(5)` turbofish).
+        if self.generic_func_index.contains_key(&callee.name) {
+            return self.infer_generic_call(callee, type_args, &arg_tys, &arg_spans);
+        }
+        if !type_args.is_empty() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "function `{}` is not generic and takes no type arguments",
+                    callee.name
+                ),
                 callee.span,
             );
         }
@@ -3106,6 +3255,136 @@ impl Analyzer {
             callee.span,
         );
         Ty::Error
+    }
+
+    /// Type-checks a call to a **generic** function: resolve or infer the concrete type arguments, check
+    /// bound entailment (each argument satisfies its parameter's bounds — concretely, or, inside another
+    /// generic body, against the caller's declared bounds, the bound-entailment rule), check the value arguments against
+    /// the substituted parameter types, and return the substituted return type.
+    fn infer_generic_call(
+        &mut self,
+        callee: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        arg_tys: &[Ty],
+        arg_spans: &[Span],
+    ) -> Ty {
+        let geid = self.generic_func_index[&callee.name];
+        let def = self.generic_funcs[geid as usize].clone();
+        let nparams = def.params.len();
+
+        // Concrete type arguments: turbofish, else inferred from the arguments at `Param` positions.
+        let targs: Vec<Ty> = if type_args.is_empty() {
+            let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            if arg_tys.len() == def.param_types.len() {
+                for (pty, &aty) in def.param_types.iter().zip(arg_tys.iter()) {
+                    let FieldTy::Param(k) = pty else { continue };
+                    match inferred[*k as usize] {
+                        None => inferred[*k as usize] = Some(aty),
+                        Some(prev) if prev != aty && prev != Ty::Error && aty != Ty::Error => {
+                            self.error(
+                                codes::GENERICS_SEMA_PENDING,
+                                format!(
+                                    "conflicting types for type parameter #{} of `{}`",
+                                    *k + 1,
+                                    callee.name
+                                ),
+                                callee.span,
+                            );
+                            inferred[*k as usize] = Some(Ty::Error);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (0..nparams)
+                .map(|k| {
+                    inferred[k].unwrap_or_else(|| {
+                        self.error(
+                            codes::GENERICS_SEMA_PENDING,
+                            format!(
+                                "cannot infer type argument #{} of `{}`; use turbofish `{}::<…>`",
+                                k + 1,
+                                callee.name,
+                                callee.name
+                            ),
+                            callee.span,
+                        );
+                        Ty::Error
+                    })
+                })
+                .collect()
+        } else {
+            if type_args.len() != nparams {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic function `{}` expects {} type argument(s), found {}",
+                        callee.name,
+                        nparams,
+                        type_args.len()
+                    ),
+                    callee.span,
+                );
+                return Ty::Error;
+            }
+            type_args.iter().map(|t| self.resolve_type(t)).collect()
+        };
+
+        // Bound entailment: each type argument must provide its parameter's declared bounds. A concrete
+        // argument provides its derived capabilities; an open argument (a `Ty::Param` from the enclosing
+        // generic body) provides only the caller's declared bounds for that parameter.
+        for (i, (&targ, &need)) in targs.iter().zip(def.params.iter()).enumerate() {
+            if targ == Ty::Error {
+                continue;
+            }
+            let provided = match targ {
+                Ty::Param(kk) => self.param_bound(kk),
+                other => self.ty_capabilities(other),
+            };
+            if !need.is_subset_of(provided) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        callee.name
+                    ),
+                    callee.span,
+                );
+            }
+        }
+
+        // Value-argument arity + per-argument type check against the substituted parameter types.
+        if arg_tys.len() != def.param_types.len() {
+            self.error(
+                codes::ARITY,
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    callee.name,
+                    def.param_types.len(),
+                    arg_tys.len()
+                ),
+                callee.span,
+            );
+        } else {
+            for (i, (pty, &aty)) in def.param_types.iter().zip(arg_tys.iter()).enumerate() {
+                let expected = Self::subst_field(*pty, &targs);
+                if aty != Ty::Error && expected != Ty::Error && aty != expected {
+                    let (ev, av) = (self.ty_display(expected), self.ty_display(aty));
+                    self.error(
+                        codes::ARG_TYPE,
+                        format!(
+                            "argument {} of `{}` expects `{ev}`, found `{av}`",
+                            i + 1,
+                            callee.name
+                        ),
+                        arg_spans[i],
+                    );
+                }
+            }
+        }
+
+        Self::subst_field(def.ret, &targs)
     }
 
     /// Checks a call against a native-builtin signature (the one place native argument rules
@@ -3371,29 +3650,87 @@ mod tests {
         );
     }
 
-    // ---- A1.3 generics: still fail-closed (later checkpoints) ----
+    // ---- A1.3 generics: minimal generic functions ----
 
     #[test]
-    fn generic_fn_decl_is_fail_closed() {
+    fn generic_fn_decl_and_identity_ok() {
+        ok("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id(5)\n let b = id::<String>(\"x\") }");
+    }
+
+    #[test]
+    fn generic_fn_pass_through_laundering_rejected() {
+        // A value of `Param(1)` returned where `Param(0)` is declared is a type error, even though it
+        // only passes through `return`.
         err_has(
-            "fn id<T>(x: T) -> T { return x }\nfn main() {}",
+            "fn bad<T, U>(x: T, y: U) -> T { return y }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_fn_capability_body_op_gated() {
+        // `==` on an unbounded parameter is rejected; with `Equatable` it is accepted.
+        err_has(
+            "fn eq<T>(a: T, b: T) -> Bool { return a == b }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+        ok("fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_fn_comparable_body_op_gated() {
+        ok("fn max<T: Comparable>(a: T, b: T) -> T { if a < b { return b }\n return a }\nfn main() {}");
+        err_has(
+            "fn bad<T>(a: T, b: T) -> Bool { return a < b }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_fn_printable_body_op_gated() {
+        ok("fn show<T: Printable>(x: T) { print(x) }\nfn main() {}");
+        err_has(
+            "fn show<T>(x: T) { print(x) }\nfn main() {}",
+            codes::ARG_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_call_bound_entailment_negative() {
+        // An unconstrained caller parameter cannot satisfy a constrained callee parameter.
+        err_has(
+            "fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\nfn compare<U>(a: U, b: U) -> Bool { return eq::<U>(a, b) }\nfn main() {}",
             codes::GENERICS_SEMA_PENDING,
         );
     }
+
+    #[test]
+    fn generic_call_bound_entailment_positive() {
+        ok("fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\nfn pair_eq<U: Equatable>(a: U, b: U) -> Bool { return eq::<U>(a, b) }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_call_arg_type_mismatch_rejected() {
+        // `id::<String>(5)`: the argument `5` (Int) does not match the substituted parameter type String.
+        err_has(
+            "fn id<T>(x: T) -> T { return x }\nfn main() { let a = id::<String>(5) }",
+            codes::ARG_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_call_result_is_substituted() {
+        // `id::<Int>(5)` has type `Int`, usable in arithmetic.
+        ok("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id::<Int>(5) + 1 }");
+    }
+
+    // ---- A1.3 generics: still fail-closed (later checkpoints) ----
 
     #[test]
     fn parameter_dependent_field_is_fail_closed() {
         // A field that is an open application of a parameter (`Box<T>`) is not yet supported.
         err_has(
             "record Box<T> { v: T }\nrecord Wrap<T> { b: Box<T> }\nfn main() {}",
-            codes::GENERICS_SEMA_PENDING,
-        );
-    }
-
-    #[test]
-    fn expression_turbofish_on_call_is_fail_closed() {
-        err_has(
-            "fn main() { let a = foo::<Int>(5) }",
             codes::GENERICS_SEMA_PENDING,
         );
     }

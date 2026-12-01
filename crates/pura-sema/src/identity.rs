@@ -354,9 +354,9 @@ pub fn primitive_capabilities(ty: Ty) -> CapabilitySet {
         Ty::Bool => CapabilitySet::from_slice(&[Equatable, Hashable, Printable]),
         Ty::Float => CapabilitySet::from_slice(&[Equatable, Comparable, Printable]),
         Ty::Unit => CapabilitySet::from_slice(&[Equatable]),
-        // Records, enums and generic instances are not primitives: their capabilities are *derived*
-        // structurally (from fields / variant payloads), not provided here. Returns none.
-        Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => CapabilitySet::EMPTY,
+        // Records, enums, generic instances and abstract type parameters are not primitives: their
+        // capabilities come from structural derivation or declared bounds, not from this dictionary.
+        Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) | Ty::Param(_) => CapabilitySet::EMPTY,
         Ty::Error => CapabilitySet::EMPTY,
     }
 }

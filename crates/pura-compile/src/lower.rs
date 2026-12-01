@@ -51,11 +51,11 @@ fn ty_to_tag(ty: Ty, enum_offset: u32) -> Option<TypeTag> {
         Ty::Record(idx) => Some(TypeTag::Composite(idx)),
         // An enum type (A1.2) follows the records in the type-def section.
         Ty::Enum(idx) => Some(TypeTag::Composite(enum_offset + idx)),
-        // A generic instantiation (A1.3) is not representable in the current bytecode format; the generic
-        // canonical-instance encoding is introduced with bytecode v4 (a later checkpoint). Until then a
-        // generic program is **fail-closed** at lowering (the caller reports a controlled error), never
-        // emitted with a wrong tag.
-        Ty::Instance(_) => None,
+        // A generic instantiation or an abstract type parameter (A1.3) is not representable in the current
+        // bytecode format; the generic encoding (canonical instances + type parameters) is introduced with
+        // bytecode v4 (a later checkpoint). Until then a generic program is **fail-closed** at lowering (the
+        // caller reports a controlled error), never emitted with a wrong tag.
+        Ty::Instance(_) | Ty::Param(_) => None,
         Ty::Error => None,
     }
 }
@@ -160,6 +160,13 @@ pub fn lower_module_with_budget(
     }
     for item in &program.items {
         if let Item::Func(f) = item {
+            // A1.3: a generic function declaration is a template, not an emittable body — it is lowered
+            // per concrete instantiation under the generics bytecode encoding (a later checkpoint), not as
+            // a standalone function here. Skip it; a *call* to a generic function is fail-closed separately
+            // (its result/arguments involve a generic type that the current format cannot encode).
+            if !f.generic_params.is_empty() {
+                continue;
+            }
             let (lowered, lw_had_errors) = {
                 let mut lw = Lowerer::new(model, consts, &mut module.consts);
                 let c = lw.lower_function(f);
