@@ -4172,6 +4172,37 @@ mod tests {
         );
     }
 
+    // ---- TypeExpr Inc-2: generic enum payloads that are open applications (cross-feature) ----
+    #[test]
+    fn open_application_enum_match_bind_and_field_access() {
+        // Instantiate a generic enum with an open-application payload, match it, bind the payload
+        // (`Box<Int>`), and access its field — the substituted payload type flows through match + field
+        // access. (Lowering of the generic instance is a later checkpoint.)
+        ok("record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
+            fn unwrap(o: Opt<Int>) -> Int { return match o { None => 0, Some(b) => b.v } }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_enum_non_exhaustive_match_is_rejected() {
+        // Omitting the `None` arm leaves the generic enum's signature uncovered — fail-closed.
+        err_has(
+            "record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
+             fn f(o: Opt<Int>) -> Int { return match o { Some(b) => b.v } }\nfn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn open_application_enum_payload_type_mismatch_is_rejected() {
+        // The bound payload `b` is `Box<Int>` (a composite), not `Int`; `b == 0` is a type error — the
+        // substituted payload type is enforced on the real path.
+        err_has(
+            "record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
+             fn f(o: Opt<Int>) -> Bool { return match o { None => false, Some(b) => b == 0 } }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
     #[test]
     fn non_generic_programs_unaffected() {
         // The gate must not disturb ordinary non-generic programs.
