@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### Changed (implementation candidate — branch `feat/alpha-a1-generics`, not yet merged)
+
+- **`Unit` is `Equatable`.** `() == ()` is `true` and `() != ()` is `false`; operand evaluation order and
+  side effects are preserved. Direct, generic (a parameter bounded `Equatable`), and structural equality
+  (a `Unit` field/payload) are now consistent. `Unit` remains **not** `Hashable` and **not** `Comparable`.
+  (Normative: RFC-0003 "Equality and hashing".)
+
 ### Added (implementation candidate — branch `feat/alpha-a1-composite-types`, not yet merged)
 
 - **Composite types (Alpha A1.1 + A1.2)** on **bytecode v3**:

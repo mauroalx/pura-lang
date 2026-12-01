@@ -2929,8 +2929,10 @@ impl Analyzer {
             BinOp::Eq | BinOp::Ne => {
                 // Equality requires both operands the same type and that type Equatable (primitives always;
                 // composites/instances structurally; a type parameter iff its bound includes Equatable).
-                // `Unit` has no `==`.
-                if lt == rt && lt != Ty::Unit {
+                // `Unit` is Equatable: `()==()` is `true` and `()!=()` is `false` (the single Unit value),
+                // consistent with structural equality over a `Unit` field and with a generic `==` over a
+                // parameter bounded `Equatable`. `Unit` remains non-Hashable and non-Comparable.
+                if lt == rt {
                     if self.ty_is_equatable(lt) {
                         Ty::Bool
                     } else {
@@ -3587,6 +3589,26 @@ mod tests {
         let got = ids(src);
         let want = format!("semantic:{code}");
         assert!(got.iter().any(|g| g == &want), "want {want}; got {got:?}");
+    }
+
+    // ---- Unit equality: Unit is Equatable; direct and structural `==` are consistent ----
+    #[test]
+    fn unit_equality_is_accepted() {
+        // `() == ()` and `() != ()` type-check (Unit is Equatable; the result is Bool).
+        ok("fn u() {}\nfn main() { let a = u() == u(); let b = u() != u(); }\n");
+    }
+
+    #[test]
+    fn unit_is_not_comparable() {
+        // Unit remains non-Comparable: `<` (ordering) is rejected.
+        err_has("fn u() {}\nfn main() { let a = u() < u(); }\n", codes::OPERAND_TYPE);
+    }
+
+    #[test]
+    fn record_with_unit_field_is_equatable() {
+        // Structural equality over a Unit field is accepted, consistent with direct `==`.
+        ok("fn u() {}\nrecord R { a: Int, z: Unit }\n\
+            fn main() { let x = R { a: 1, z: u() }; let y = R { a: 1, z: u() }; let b = x == y; }\n");
     }
 
     // ---- A1.3 generics: generic records (type-checked at the sema level) ----

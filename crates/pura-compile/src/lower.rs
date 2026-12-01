@@ -491,6 +491,14 @@ impl<'a> Lowerer<'a> {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
                 let lty = self.model.expr_type(lhs.id())?;
+                // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
+                // above, preserving evaluation order and side effects; the single `Unit` value makes the
+                // result constant (`()==()` → true, `()!=()` → false), so load it directly — there is no
+                // `Unit` comparison opcode and none is needed.
+                if matches!(op, BinOp::Eq | BinOp::Ne) && lty == Ty::Unit {
+                    let _ = (a, b);
+                    return self.load_const(Const::Bool(matches!(op, BinOp::Eq)), *span);
+                }
                 let dst = self.alloc_temp();
                 let instr = self.binary_instr(*op, lty, dst, a, b)?;
                 self.emit(instr, *span);
@@ -1143,6 +1151,34 @@ mod tests {
         assert!(matches!(f.code.last(), Some(Instr::Return { src: None })));
         // 1 and 2 are interned.
         assert!(r.module.consts.len() >= 2);
+    }
+
+    #[test]
+    fn unit_equality_lowers_to_a_constant_bool() {
+        // `() == ()` lowers end-to-end (no E0026): both operands are evaluated (the two calls to `u`),
+        // then the constant result is loaded — there is no Unit comparison opcode.
+        let r = lower("fn u() {}\nfn main() { let b = u() == u(); }");
+        assert!(!r.diagnostics.has_errors(), "unexpected: {:?}", r.diagnostics);
+        let main = (0..)
+            .map_while(|i| r.module.function(FuncIdx(i)))
+            .find(|f| f.name == "main")
+            .expect("main");
+        // Both operands evaluated: two calls to `u`.
+        assert_eq!(
+            main.code
+                .iter()
+                .filter(|i| matches!(i, Instr::Call { .. }))
+                .count(),
+            2,
+            "both Unit operands must be evaluated (side effects preserved): {:?}",
+            main.code
+        );
+        // Result is a loaded constant, not a comparison opcode.
+        assert!(
+            main.code.iter().any(|i| matches!(i, Instr::LoadConst { .. })),
+            "Unit `==` loads a constant Bool: {:?}",
+            main.code
+        );
     }
 
     #[test]
