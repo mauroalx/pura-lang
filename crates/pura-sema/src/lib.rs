@@ -484,6 +484,23 @@ pub struct ScopeInfo {
     pub parent: Option<ScopeId>,
 }
 
+/// Identity of a generic function declaration (A1.3): its index into the model's generic-function table
+/// (`generic_funcs()`), in declaration order. Unique within one analysis.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct GenericFuncId(pub u32);
+
+/// The resolved generic information at a generic **call** site (A1.3): which generic function it resolves
+/// to and the ordered **concrete** type arguments (explicit turbofish or inferred). This is the resolved
+/// model a later phase consumes so it **never re-infers** at lowering: with `func` + `type_args` the callee
+/// and the substituted signature are fully determined. `type_args` are concrete [`Ty`] (never `Param`/
+/// `OpenApp`) at a top-level call site; inside a generic body a call's arguments may be the enclosing
+/// body's `Ty::Param`, which is why this is a symbolic resolution, not a monomorphization.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GenericCallResolution {
+    pub func: GenericFuncId,
+    pub type_args: Vec<Ty>,
+}
+
 /// The resolved semantic model consumed by the bytecode compiler (M0.3). All information the
 /// lowering needs — node types, resolved references, symbol/function/native identities,
 /// mutability, scopes and spans — without any re-resolution.
@@ -509,6 +526,23 @@ pub struct SemanticModel {
     pattern_variants: HashMap<NodeId, u16>,
     /// Bare-identifier pattern node id → the constant symbol it matches by value (A1.2).
     pattern_consts: HashMap<NodeId, SymbolId>,
+    // ---- Resolved generic model (A1.3) — exported for lowering, so later phases consume the
+    // resolved model and never re-infer. All ordered tables are `Vec`s indexed by their identity
+    // (`Ty::Instance(i)` ↔ `instances[i]`; `GenericBase::Record(g)` ↔ `generic_records[g]`;
+    // `GenericBase::Enum(g)` ↔ `generic_enums[g]`; `GenericFuncId(g)` ↔ `generic_funcs[g]`), so any
+    // iteration is deterministic. `generic_calls` is a per-node lookup, never iterated for codegen.
+    /// Generic record declarations, in declaration order (`GenericBase::Record(i)` ↔ `generic_records[i]`).
+    generic_records: Vec<GenericRecordDef>,
+    /// Generic enum declarations, in declaration order (`GenericBase::Enum(i)` ↔ `generic_enums[i]`).
+    generic_enums: Vec<GenericEnumDef>,
+    /// Generic function declarations, in declaration order (`GenericFuncId(i)` ↔ `generic_funcs[i]`).
+    generic_funcs: Vec<GenericFuncDef>,
+    /// The **frozen concrete instance universe** (`Ty::Instance(i)` ↔ `instances[i]`): each a generic base
+    /// applied to ordered **closed** concrete type arguments. The deterministic concrete-identity mapping;
+    /// open applications never enter this table.
+    instances: Vec<InstanceData>,
+    /// Generic call node id → its resolved `(generic function, concrete type arguments)`.
+    generic_calls: HashMap<NodeId, GenericCallResolution>,
 }
 
 impl SemanticModel {
@@ -583,6 +617,43 @@ impl SemanticModel {
     #[must_use]
     pub fn scopes(&self) -> &[ScopeInfo] {
         &self.scopes
+    }
+
+    // ---- Resolved generic model (A1.3) ------------------------------------------------------
+    /// Generic record declarations, in declaration order; `GenericBase::Record(i)` refers to index `i`.
+    #[must_use]
+    pub fn generic_records(&self) -> &[GenericRecordDef] {
+        &self.generic_records
+    }
+    /// Generic enum declarations, in declaration order; `GenericBase::Enum(i)` refers to index `i`.
+    #[must_use]
+    pub fn generic_enums(&self) -> &[GenericEnumDef] {
+        &self.generic_enums
+    }
+    /// Generic function declarations, in declaration order; `GenericFuncId(i)` refers to index `i`.
+    #[must_use]
+    pub fn generic_funcs(&self) -> &[GenericFuncDef] {
+        &self.generic_funcs
+    }
+    /// A generic function by identity.
+    #[must_use]
+    pub fn generic_func(&self, id: GenericFuncId) -> &GenericFuncDef {
+        &self.generic_funcs[id.0 as usize]
+    }
+    /// The frozen concrete instance universe, in interning order; `Ty::Instance(i)` refers to index `i`.
+    #[must_use]
+    pub fn instances(&self) -> &[InstanceData] {
+        &self.instances
+    }
+    /// The instantiation a `Ty::Instance(i)` denotes (its generic base and ordered concrete arguments).
+    #[must_use]
+    pub fn instance(&self, index: u32) -> &InstanceData {
+        &self.instances[index as usize]
+    }
+    /// The resolved `(generic function, concrete type arguments)` at a generic call node `id`, if any.
+    #[must_use]
+    pub fn generic_call(&self, id: NodeId) -> Option<&GenericCallResolution> {
+        self.generic_calls.get(&id)
     }
 }
 
@@ -926,6 +997,14 @@ impl Analyzer {
         // Publish the composite tables to the model for lowering.
         self.model.record_defs = self.records.clone();
         self.model.enum_defs = self.enums.clone();
+        // Publish the resolved generic model: the generic declarations and the frozen concrete
+        // instance universe, so lowering consumes the resolved model and never re-infers. `generic_calls`
+        // was recorded per node during checking. All tables keep their declaration/interning order so the
+        // identities (`GenericBase`/`GenericFuncId`/`Ty::Instance`) index them directly.
+        self.model.generic_records = self.generic_records.clone();
+        self.model.generic_enums = self.generic_enums.clone();
+        self.model.generic_funcs = self.generic_funcs.clone();
+        self.model.instances = self.instances.clone();
     }
 
     /// Registers every record and enum declaration with a nominal index. A name may be declared only
@@ -3831,7 +3910,7 @@ impl Analyzer {
         }
         // A1.3: a call to a generic function (`id(5)` inferred, or `id::<Int>(5)` turbofish).
         if self.generic_func_index.contains_key(&callee.name) {
-            return self.infer_generic_call(callee, type_args, &arg_tys, &arg_spans);
+            return self.infer_generic_call(call_id, callee, type_args, &arg_tys, &arg_spans);
         }
         if !type_args.is_empty() {
             self.error(
@@ -3910,6 +3989,7 @@ impl Analyzer {
     /// the substituted parameter types, and return the substituted return type.
     fn infer_generic_call(
         &mut self,
+        call_id: NodeId,
         callee: &Ident,
         type_args: &[pura_ast::TypeRef],
         arg_tys: &[Ty],
@@ -3986,6 +4066,18 @@ impl Analyzer {
             }
             type_args.iter().map(|t| self.resolve_type(t)).collect()
         };
+
+        // Record the resolved generic model for this call site: the resolved generic function and
+        // its concrete type arguments, so lowering consumes the resolution and never re-infers. Recorded
+        // regardless of later bound/arg errors (a model is only surfaced when the whole analysis is
+        // error-free, so a resolution with any `Ty::Error` argument is never observed).
+        self.model.generic_calls.insert(
+            call_id,
+            GenericCallResolution {
+                func: GenericFuncId(geid),
+                type_args: targs.clone(),
+            },
+        );
 
         // Bound entailment: each type argument must provide its parameter's declared bounds. A concrete
         // argument provides its derived capabilities; an open argument (a `Ty::Param` from the enclosing
@@ -4694,6 +4786,98 @@ mod tests {
             run.infer_work >= 2 && run.infer_work < (1 << 16),
             "inference work must be charged and bounded; infer_work = {}",
             run.infer_work
+        );
+    }
+
+    #[test]
+    fn resolved_model_exports_generic_declarations() {
+        // Resolved-model export: the generic declarations (decl identities + bounds + arity), in order.
+        let m = model_of(
+            "record Box<T> { v: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+             enum Opt<T> { None, Some(T) }\nfn id<T>(x: T) -> T { return x }\nfn main() {}\n",
+        );
+        let gr: Vec<&str> = m
+            .generic_records()
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(gr, vec!["Box", "Pair"]);
+        assert_eq!(m.generic_records()[1].params.len(), 2); // Pair has two type parameters
+        assert_eq!(
+            m.generic_enums()
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Opt"]
+        );
+        assert_eq!(
+            m.generic_funcs()
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id"]
+        );
+    }
+
+    #[test]
+    fn resolved_model_exports_frozen_concrete_instance_universe() {
+        // Resolved-model export + scoped-identity invariant: `Ty::Instance(i)` ↔ `instances[i]`; the
+        // universe holds only CLOSED concrete instances (nested open apps canonicalize on substitution).
+        let m = model_of(
+            "record Box<T> { v: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+             fn f(p: Pair<Int, Box<Bool>>) {}\nfn main() {}\n",
+        );
+        // Pair<Int, Box<Bool>> and Box<Bool> are both interned (closed).
+        assert_eq!(m.instances().len(), 2);
+        for inst in m.instances() {
+            for &arg in &inst.args {
+                assert!(
+                    !matches!(arg, Ty::Param(_) | Ty::OpenApp(_)),
+                    "the concrete universe must never hold open/body-scoped args; found {arg:?}"
+                );
+            }
+        }
+        // There is an instance whose args are [Int, Instance(Box<Bool>)].
+        let has_pair = m.instances().iter().any(|i| {
+            matches!(i.base, GenericBase::Record(_))
+                && i.args.len() == 2
+                && i.args[0] == Ty::Int
+                && matches!(i.args[1], Ty::Instance(_))
+        });
+        assert!(has_pair, "Pair<Int, Box<Bool>> instance must be exported");
+    }
+
+    #[test]
+    fn resolved_model_records_generic_call_resolution() {
+        // Resolved-model export: a generic call records its resolved (function, concrete type args) so
+        // lowering never re-infers. Both an inferred call and a turbofish call resolve to concrete `Int`.
+        let m = model_of(
+            "fn id<T>(x: T) -> T { return x }\n\
+             fn main() { let a = id(3); let b = id::<Int>(7); }\n",
+        );
+        let resolutions: Vec<&GenericCallResolution> = m.generic_calls.values().collect();
+        assert_eq!(resolutions.len(), 2, "two generic call sites resolved");
+        let id_fid = GenericFuncId(0);
+        for r in resolutions {
+            assert_eq!(r.func, id_fid);
+            assert_eq!(r.type_args, vec![Ty::Int]);
+        }
+        assert_eq!(m.generic_func(id_fid).name, "id");
+    }
+
+    #[test]
+    fn open_applications_never_enter_the_concrete_universe() {
+        // Scoped-identity invariant, observable through the export: an open application (`Box<T>`) in a generic
+        // function body is body-scoped (`Ty::OpenApp`) and is NEVER interned as a concrete instance; with
+        // no concrete instantiation present the frozen universe stays empty.
+        let m = model_of(
+            "record Box<T> { v: T }\n\
+             fn wrap<T>(x: Box<T>) -> Box<T> { return x }\nfn main() {}\n",
+        );
+        assert!(
+            m.instances().is_empty(),
+            "an open application alone must not create a concrete instance; got {:?}",
+            m.instances()
         );
     }
 
