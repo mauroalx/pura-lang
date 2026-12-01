@@ -4881,6 +4881,117 @@ mod tests {
         );
     }
 
+    // ---- Audit: generic-record field mutation (value semantics / nested mutation at sema level) ----
+    #[test]
+    fn generic_record_field_mutation_type_checks() {
+        // A field assignment on a concrete generic instance is checked against the SUBSTITUTED field type.
+        // (Runtime copy-on-write for generic instances is a later checkpoint; this audits the sema path.)
+        ok("record Pair<A, B> { a: A, b: B }\n\
+            fn f() { var p = Pair { a: 1, b: true }\n p.a = 5 }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_record_field_mutation_wrong_type_rejected() {
+        // Field-assignment mismatch on a generic instance is the field-assignment code (ASSIGN_TYPE),
+        // checked against the substituted field type `a : Int`.
+        err_has(
+            "record Pair<A, B> { a: A, b: B }\n\
+             fn f() { var p = Pair { a: 1, b: true }\n p.a = true }\nfn main() {}",
+            codes::ASSIGN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_record_nested_field_mutation_type_checks() {
+        // Nested mutation through a generic instance whose field is another generic instance: the inner
+        // substituted field type (`Box<Int>.v : Int`) is enforced on the write path. `Wrap` uses turbofish
+        // because its type argument cannot be inferred through the open-application field `Box<T>` (see
+        // `generic_record_literal_inference_through_open_app_is_fail_closed`).
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+            fn f() { var w = Wrap::<Int> { inner: Box { v: 7 } }\n w.inner.v = 9 }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_record_nested_field_mutation_wrong_type_rejected() {
+        err_has(
+            "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+             fn f() { var w = Wrap::<Int> { inner: Box { v: 7 } }\n w.inner.v = true }\nfn main() {}",
+            codes::ASSIGN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_record_literal_inference_through_open_app_is_fail_closed() {
+        // Known limitation, explicit (never silently wrong): type-argument inference for a generic record
+        // literal matches only top-level `Param` fields, so a type argument that appears ONLY inside an
+        // open-application field (`Wrap<T> { inner: Box<T> }`) cannot be inferred — this is rejected with a
+        // controlled diagnostic directing the user to turbofish, consistent with generic-call inference.
+        err_has(
+            "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+             fn f() { var w = Wrap { inner: Box { v: 7 } } }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    // ---- Audit: all-primitive / Unit generic call is consistent at sema (fail-closed only at lowering) --
+    #[test]
+    fn unit_generic_call_is_accepted_at_sema() {
+        // After the ratified `Unit` is Equatable: a generic `eq<T: Equatable>` instantiated at `Unit`
+        // type-checks (consistent with direct and composite `Unit` equality). Generic lowering is
+        // fail-closed at a later checkpoint; it is never silently miscompiled.
+        ok(
+            "fn u() {}\nfn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+            fn main() { let r = eq::<Unit>(u(), u()) }",
+        );
+    }
+
+    #[test]
+    fn all_primitive_generic_call_is_accepted_at_sema() {
+        ok(
+            "fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+            fn main() { let r = eq::<Int>(1, 2)\n let s = eq::<Bool>(true, false) }",
+        );
+    }
+
+    // ---- Audit: late-discovered recursive instances (interned only at a use site) ----
+    #[test]
+    fn open_self_referential_generic_uninstantiated_is_accepted() {
+        // A directly self-referential generic via an OPEN application (`tail: List<T>`) is well-formed as a
+        // declaration — the open application is body/decl-scoped and never interned — so with no concrete
+        // instantiation there is no infinite concrete type to reject.
+        ok("record List<T> { head: T, tail: List<T> }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_self_referential_generic_rejected_once_instantiated_late() {
+        // The SAME declaration becomes an infinite concrete type the moment it is instantiated — here only
+        // at a use site inside a function signature (`List<Int>`). The late occurs-check sweep (after body
+        // analysis) rejects it at the semantic level, not merely fail-closed at lowering.
+        err_has(
+            "record List<T> { head: T, tail: List<T> }\nfn f(l: List<Int>) {}\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    // ---- Audit: nested generic-enum match exhaustiveness ----
+    #[test]
+    fn nested_generic_enum_match_exhaustive_ok() {
+        ok("enum Opt<T> { None, Some(T) }\n\
+            fn f(o: Opt<Opt<Int>>) -> Int { return match o { None => 0, Some(None) => 1, Some(Some(n)) => n } }\n\
+            fn main() {}");
+    }
+
+    #[test]
+    fn nested_generic_enum_match_non_exhaustive_rejected() {
+        // Omitting the `Some(Some(_))` case leaves the nested generic enum signature uncovered — fail-closed.
+        err_has(
+            "enum Opt<T> { None, Some(T) }\n\
+             fn f(o: Opt<Opt<Int>>) -> Int { return match o { None => 0, Some(None) => 1 } }\n\
+             fn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
     #[test]
     fn inference_work_fails_closed_when_l8_budget_is_exhausted() {
         // Resource safety: a tiny injected L8 budget makes generic-call inference fail **closed** with a

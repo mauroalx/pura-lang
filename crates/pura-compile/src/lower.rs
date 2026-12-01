@@ -1188,6 +1188,41 @@ mod tests {
     }
 
     #[test]
+    fn generic_instance_construction_fails_closed_at_lowering() {
+        // Audit (fail-closed lowering): a generic program type-checks at sema but the generics bytecode
+        // encoding is a later checkpoint, so lowering MUST fail closed (E0026) — never silently emit a
+        // wrong or partial body for an unrepresentable generic type.
+        let r =
+            lower("record Box<T> { v: T }\nfn f(b: Box<Int>) -> Int { return b.v }\nfn main() {}");
+        assert!(
+            r.diagnostics
+                .semantic_ids()
+                .iter()
+                .any(|id| id == "semantic:E0026"),
+            "a generic instance must fail closed at lowering: {:?}",
+            r.diagnostics.semantic_ids()
+        );
+    }
+
+    #[test]
+    fn generic_function_call_fails_closed_at_lowering() {
+        // A call to a generic function (even over all-primitive / Unit arguments) is fail-closed at
+        // lowering, consistent with E0026 for every generic category — not a silent miscompile.
+        let r = lower(
+            "fn u() {}\nfn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+             fn main() { let r = eq::<Unit>(u(), u()) }",
+        );
+        assert!(
+            r.diagnostics
+                .semantic_ids()
+                .iter()
+                .any(|id| id == "semantic:E0026"),
+            "a generic call must fail closed at lowering: {:?}",
+            r.diagnostics.semantic_ids()
+        );
+    }
+
+    #[test]
     fn params_occupy_leading_registers_and_return_value() {
         let r = lower("fn add(a: Int, b: Int) -> Int { return a + b }\nfn main() {}");
         assert!(!r.diagnostics.has_errors());
