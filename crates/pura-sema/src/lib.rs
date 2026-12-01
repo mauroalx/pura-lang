@@ -268,6 +268,22 @@ pub struct OpenAppData {
     pub args: Vec<Ty>,
 }
 
+/// A deferred **symbolic** bound-entailment obligation for an open-application argument, recorded while
+/// resolving a generic declaration's members and validated only AFTER all members are resolved (so the
+/// capability derivation never runs over an incomplete declaration — avoids vacuous acceptance).
+#[derive(Clone, Debug)]
+struct DeferredOpenAppBound {
+    /// The base parameter's required capabilities (the bound to satisfy).
+    need: crate::identity::CapabilitySet,
+    /// The open argument whose symbolic capabilities must satisfy `need`.
+    arg: FieldTy,
+    /// The enclosing declaration's parameter bounds (for a `Param(k)` argument).
+    encl_bounds: Vec<crate::identity::CapabilitySet>,
+    span: Span,
+    base_name: String,
+    position: usize,
+}
+
 /// A pattern normalized for exhaustiveness analysis (A1.2). Bindings and wildcards collapse to `Wild`
 /// (both match anything); enum variants keep their tag and sub-patterns; `Bool` literals are kept
 /// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
@@ -679,6 +695,9 @@ struct Analyzer {
     /// interning index. Cleared at the start of each generic function body (open apps are body-scoped).
     open_apps: Vec<OpenAppData>,
     open_app_index: HashMap<(GenericBase, Vec<Ty>), u32>,
+    /// Deferred symbolic bound-entailment obligations for open-application arguments, validated after
+    /// member resolution (so derivation never runs over an incomplete declaration).
+    deferred_open_app_checks: Vec<DeferredOpenAppBound>,
     /// Aggregate capability-derivation work charged so far (L9). Every query (including a memoized hit and
     /// every edge traversed) charges this counter, so the total derivation work is
     /// globally bounded, not just per path.
@@ -739,6 +758,7 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         recursive_reported: Vec::new(),
         open_apps: Vec::new(),
         open_app_index: HashMap::new(),
+        deferred_open_app_checks: Vec::new(),
         caps_work: 0,
         caps_exhausted: false,
     };
@@ -837,6 +857,7 @@ impl Analyzer {
         self.reject_recursive_composites(); // (3) reject cyclic non-generic composite graphs
         self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
         self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
+        self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
         self.collect_functions(program);
         self.collect_consts(program);
         self.check_bodies(program);
@@ -1838,21 +1859,43 @@ impl Analyzer {
             .iter()
             .map(|a| self.resolve_generic_field(a, param_map, encl_bounds, true))
             .collect();
+        // Defer the symbolic bound entailment: the referenced declarations' members may still be
+        // incomplete during this resolution pass, so deriving an argument's capabilities now could be
+        // vacuous. Validate after member resolution (`validate_deferred_open_app_bounds`).
         for (i, (arg, need)) in sub.iter().zip(base_bounds.iter()).enumerate() {
-            let provided = self.field_symbolic_caps(arg, encl_bounds);
-            if !need.is_subset_of(provided) {
+            if *need == crate::identity::CapabilitySet::EMPTY {
+                continue; // an unbounded parameter position needs no entailment
+            }
+            self.deferred_open_app_checks.push(DeferredOpenAppBound {
+                need: *need,
+                arg: arg.clone(),
+                encl_bounds: encl_bounds.to_vec(),
+                span: t.args[i].span,
+                base_name: t.name.clone(),
+                position: i,
+            });
+        }
+        FieldTy::App(base, sub)
+    }
+
+    /// Validates every deferred open-application bound-entailment obligation now that all declaration
+    /// members are resolved (so symbolic capability derivation is performed over complete declarations).
+    fn validate_deferred_open_app_bounds(&mut self) {
+        let checks = std::mem::take(&mut self.deferred_open_app_checks);
+        for c in checks {
+            let provided = self.field_symbolic_caps(&c.arg, &c.encl_bounds);
+            if !c.need.is_subset_of(provided) {
                 self.error(
                     codes::GENERICS_SEMA_PENDING,
                     format!(
                         "type argument #{} of `{}` does not satisfy its declared bounds",
-                        i + 1,
-                        t.name
+                        c.position + 1,
+                        c.base_name
                     ),
-                    t.args[i].span,
+                    c.span,
                 );
             }
         }
-        FieldTy::App(base, sub)
     }
 
     /// The **symbolic** capability set an open type expression provides at declaration time: a `Param(k)`
@@ -1869,7 +1912,26 @@ impl Analyzer {
                 .copied()
                 .unwrap_or(crate::identity::CapabilitySet::EMPTY),
             FieldTy::Closed(t) => self.ty_capabilities(*t),
-            FieldTy::App(..) => crate::identity::CapabilitySet::EMPTY,
+            FieldTy::App(..) => {
+                // A nested open application's symbolic capabilities = those of the open application built
+                // with abstract arguments `Param(k)` carrying the enclosing declaration's bounds. Reuses
+                // the memoized, cycle-safe, aggregate-budgeted derivation (termination + L9 bound). The
+                // body-scoped memo (`Ty::Param`/`Ty::OpenApp`) is purged BEFORE and AFTER so this
+                // declaration-time computation neither reads nor leaves capabilities scoped to a different
+                // declaration/body.
+                let n = encl_bounds.len();
+                let ident: Vec<Ty> = (0..n as u32).map(Ty::Param).collect();
+                let open_ty = self.subst_field_open(fty, &ident);
+                let saved =
+                    std::mem::replace(&mut self.current_generic_bounds, encl_bounds.to_vec());
+                self.caps_memo
+                    .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+                let caps = self.ty_capabilities(open_ty);
+                self.current_generic_bounds = saved;
+                self.caps_memo
+                    .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+                caps
+            }
         }
     }
 
@@ -4404,6 +4466,58 @@ mod tests {
             "fn b<T>(x: T, y: T) -> Bool { return x == y }\n\
              fn a<T: Equatable>(x: T, y: T) -> Bool { return x == y }\nfn main() {}",
             codes::OPERAND_TYPE,
+        );
+    }
+
+    // ---- TypeExpr Inc-4: nested open-application symbolic bound entailment (deferred) ----
+    #[test]
+    fn nested_open_app_entailment_accepts_sufficient_bound() {
+        // `Pair<U, U>` is `Hashable` iff `U` is; `U: Hashable` satisfies `Box<X: Hashable>`.
+        ok(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+            record Outer<U: Hashable> { o: Box<Pair<U, U>> }\nfn main() {}",
+        );
+    }
+
+    #[test]
+    fn nested_open_app_entailment_rejects_insufficient_bound() {
+        // `U: Equatable` is insufficient: `Pair<U, U>` is not `Hashable`, so `Box<Pair<U, U>>` is rejected.
+        err_has(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+             record Outer<U: Equatable> { o: Box<Pair<U, U>> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn nested_open_app_entailment_declaration_order_independent() {
+        // The deferred validation runs after all members resolve, so declaration order does not matter.
+        err_has(
+            "record Outer<U: Equatable> { o: Box<Pair<U, U>> }\nrecord Box<X: Hashable> { b: X }\n\
+             record Pair<A, B> { x: A, y: B }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn nested_open_app_caps_do_not_leak_between_declarations() {
+        // `Ok` computes `Pair<U, U>` caps with `U: Hashable`; a later `Bad` with `U: Equatable` must NOT
+        // inherit the earlier `Hashable` result (declaration-time memo isolation) and is rejected.
+        err_has(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+             record Ok<U: Hashable> { o: Box<Pair<U, U>> }\n\
+             record Bad<U: Equatable> { o: Box<Pair<U, U>> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn nested_open_app_entailment_terminates_on_recursion() {
+        // Deferred symbolic derivation over a self-referential nested application TERMINATES (cycle fails
+        // closed), so the `Hashable` bound is not satisfied and the declaration is rejected.
+        err_has(
+            "record Box<X: Hashable> { b: X }\nrecord Loop<T: Hashable> { n: Box<Loop<T>> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
         );
     }
 
