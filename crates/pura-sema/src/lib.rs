@@ -2999,6 +2999,13 @@ impl Analyzer {
             return Ty::Error;
         };
 
+        // Bound the complete construction-inference operation against L8 (as for a generic call / record
+        // literal): payloads scanned to infer + per-parameter bound checks. Charge up front, fail closed.
+        let infer_cost = (open_payloads.len() + def.params.len()) as u64;
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
+
         // Concrete type arguments: turbofish when given, else inferred from the payload argument types.
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
@@ -3217,6 +3224,14 @@ impl Analyzer {
         let gid = self.generic_record_index[&type_name.name];
         let def = self.generic_records[gid as usize].clone();
         let nparams = def.params.len();
+
+        // Bound the complete construction-inference operation against L8 (same aggregate budget as a
+        // generic call): scanning the fields to infer + the per-parameter bound checks. Charge up front
+        // and fail closed on exhaustion.
+        let infer_cost = (def.fields.len() + def.params.len()) as u64;
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
 
         // Concrete type arguments: turbofish when given, else inferred from the field values.
         let args: Vec<Ty> = if type_args.is_empty() {
@@ -5007,6 +5022,45 @@ mod tests {
         assert!(
             ids.iter().any(|g| g == &want),
             "L8 exhaustion must fail closed with a controlled diagnostic; got {ids:?}"
+        );
+    }
+
+    #[test]
+    fn inference_work_is_charged_for_generic_construction_too() {
+        // Resource safety: L8 is charged for generic record-literal AND enum-constructor inference, not
+        // only for generic function calls (those are alternative inference paths). A tiny budget makes a
+        // generic construction fail closed, same as a call.
+        let rec =
+            "record Pair<A, B> { a: A, b: B }\nfn main() { let p = Pair { a: 1, b: true } }\n";
+        let (_, pr) = pura_parser::parse_source("t.pr", rec);
+        assert!(!pr.diagnostics.has_errors());
+        let ok_run = analyze_for_test(&pr.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !ok_run.diagnostics.has_errors(),
+            "{:?}",
+            ok_run.diagnostics.semantic_ids()
+        );
+        assert!(
+            ok_run.infer_work >= 2,
+            "construction inference must charge L8"
+        );
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        let mut tiny = crate::generics::GenericsLimits::DEFAULT;
+        tiny.max_inference_work = 1;
+        let rec_fc = analyze_for_test(&pr.program, tiny);
+        assert!(
+            rec_fc.diagnostics.semantic_ids().iter().any(|g| g == &want),
+            "record-literal inference must fail closed under a tiny L8 budget"
+        );
+        let enm = "enum Opt<T> { None, Some(T) }\nfn main() { let o = Opt::Some(3) }\n";
+        let (_, pe) = pura_parser::parse_source("t.pr", enm);
+        assert!(!pe.diagnostics.has_errors());
+        let mut tiny2 = crate::generics::GenericsLimits::DEFAULT;
+        tiny2.max_inference_work = 1;
+        let enm_fc = analyze_for_test(&pe.program, tiny2);
+        assert!(
+            enm_fc.diagnostics.semantic_ids().iter().any(|g| g == &want),
+            "enum-constructor inference must fail closed under a tiny L8 budget"
         );
     }
 
