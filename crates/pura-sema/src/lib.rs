@@ -21,7 +21,7 @@
 //! Diagnostic codes are documented at [`codes`]. This phase evaluates nothing: constant
 //! folding and overflow checking belong to the bytecode/VM phases (M0.3/M0.4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pura_ast::{
     BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, NodeId,
@@ -730,56 +730,7 @@ pub fn analyze(program: &Program) -> Analysis {
 /// `analyze` is the default-budget form.
 #[must_use]
 pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
-    let mut a = Analyzer {
-        diags: Diagnostics::with_budget(budget),
-        functions: HashMap::new(),
-        func_ids: HashMap::new(),
-        native_ids: HashMap::new(),
-        global_consts: HashMap::new(),
-        global_const_ids: HashMap::new(),
-        scopes: Vec::new(),
-        current_ret: Ty::Unit,
-        const_depth: 0,
-        model: SemanticModel::default(),
-        next_symbol: 0,
-        records: Vec::new(),
-        record_index: HashMap::new(),
-        record_spans: Vec::new(),
-        enums: Vec::new(),
-        enum_index: HashMap::new(),
-        enum_spans: Vec::new(),
-        generic_records: Vec::new(),
-        generic_record_index: HashMap::new(),
-        generic_record_spans: Vec::new(),
-        generic_enums: Vec::new(),
-        generic_enum_index: HashMap::new(),
-        generic_enum_spans: Vec::new(),
-        generic_funcs: Vec::new(),
-        generic_func_index: HashMap::new(),
-        current_generic_bounds: Vec::new(),
-        current_generic_names: Vec::new(),
-        instances: Vec::new(),
-        instance_index: HashMap::new(),
-        generics_limits: crate::generics::GenericsLimits::DEFAULT,
-        caps_memo: HashMap::new(),
-        in_member_resolution: false,
-        deferred_bound_checks: Vec::new(),
-        recursive_reported: Vec::new(),
-        open_apps: Vec::new(),
-        open_app_index: HashMap::new(),
-        deferred_open_app_checks: Vec::new(),
-        caps_work: 0,
-        caps_exhausted: false,
-        finite_memo: HashMap::new(),
-        subst_work: 0,
-        subst_exhausted: false,
-    };
-    // Global scope (ScopeId 0) and native-builtin identities.
-    a.model.scopes.push(ScopeInfo {
-        id: ScopeId(0),
-        parent: None,
-    });
-    a.register_natives();
+    let mut a = Analyzer::new(budget, crate::generics::GenericsLimits::DEFAULT);
     a.run(program);
     let model = if a.diags.has_errors() {
         None
@@ -796,6 +747,31 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
 #[must_use]
 pub fn analyze_program(program: &Program) -> Diagnostics {
     analyze(program).diagnostics
+}
+
+/// Test-only analysis that injects custom generics limits and exposes the final aggregate work counters
+/// and the finiteness-cache keys, so resource-safety properties can be asserted **deterministically**
+/// (bounded work, fail-closed exhaustion, cache contents) rather than by wall-clock or non-overflow.
+#[cfg(test)]
+struct TestRun {
+    diagnostics: Diagnostics,
+    subst_work: u64,
+    caps_work: u64,
+    finite_memo_keys: Vec<Ty>,
+    instances: usize,
+}
+
+#[cfg(test)]
+fn analyze_for_test(program: &Program, limits: crate::generics::GenericsLimits) -> TestRun {
+    let mut a = Analyzer::new(DEFAULT_DIAGNOSTIC_BUDGET, limits);
+    a.run(program);
+    TestRun {
+        diagnostics: a.diags,
+        subst_work: a.subst_work,
+        caps_work: a.caps_work,
+        finite_memo_keys: a.finite_memo.keys().copied().collect(),
+        instances: a.instances.len(),
+    }
 }
 
 /// Convenience: lex, parse, and (only if the front end produced no errors) run semantic
@@ -815,6 +791,63 @@ pub fn check_source(name: impl Into<String>, src: impl Into<String>) -> (SourceF
 }
 
 impl Analyzer {
+    /// Constructs a fresh analyzer with the given diagnostic budget and generics resource limits, the
+    /// global scope registered and the native builtins seeded. The generics limits are a parameter so
+    /// tests can inject small budgets and exercise the fail-closed exhaustion paths deterministically
+    /// (production always uses [`crate::generics::GenericsLimits::DEFAULT`]).
+    fn new(budget: usize, generics_limits: crate::generics::GenericsLimits) -> Self {
+        let mut a = Analyzer {
+            diags: Diagnostics::with_budget(budget),
+            functions: HashMap::new(),
+            func_ids: HashMap::new(),
+            native_ids: HashMap::new(),
+            global_consts: HashMap::new(),
+            global_const_ids: HashMap::new(),
+            scopes: Vec::new(),
+            current_ret: Ty::Unit,
+            const_depth: 0,
+            model: SemanticModel::default(),
+            next_symbol: 0,
+            records: Vec::new(),
+            record_index: HashMap::new(),
+            record_spans: Vec::new(),
+            enums: Vec::new(),
+            enum_index: HashMap::new(),
+            enum_spans: Vec::new(),
+            generic_records: Vec::new(),
+            generic_record_index: HashMap::new(),
+            generic_record_spans: Vec::new(),
+            generic_enums: Vec::new(),
+            generic_enum_index: HashMap::new(),
+            generic_enum_spans: Vec::new(),
+            generic_funcs: Vec::new(),
+            generic_func_index: HashMap::new(),
+            current_generic_bounds: Vec::new(),
+            current_generic_names: Vec::new(),
+            instances: Vec::new(),
+            instance_index: HashMap::new(),
+            generics_limits,
+            caps_memo: HashMap::new(),
+            in_member_resolution: false,
+            deferred_bound_checks: Vec::new(),
+            recursive_reported: Vec::new(),
+            open_apps: Vec::new(),
+            open_app_index: HashMap::new(),
+            deferred_open_app_checks: Vec::new(),
+            caps_work: 0,
+            caps_exhausted: false,
+            finite_memo: HashMap::new(),
+            subst_work: 0,
+            subst_exhausted: false,
+        };
+        a.model.scopes.push(ScopeInfo {
+            id: ScopeId(0),
+            parent: None,
+        });
+        a.register_natives();
+        a
+    }
+
     fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
         self.diags
             .push(Diagnostic::error(Category::Semantic, code, msg, span));
@@ -2172,35 +2205,81 @@ impl Analyzer {
         true
     }
 
-    /// Whether a type's structural expansion is **infinite** (reaches itself through value-typed
-    /// components). Memoized on proven-finite types so a shared component graph is visited once (not
-    /// exponentially); a cycle is detected via the on-path `visiting` set. Charges the aggregate L7
-    /// budget per edge and fails **closed** (treats the type as potentially infinite) once exhausted.
-    fn type_is_infinite(&mut self, ty: Ty, visiting: &mut Vec<Ty>) -> bool {
-        match ty {
-            Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {}
-            _ => return false,
+    /// Whether a composite type is a value-typed component (occurs-check only descends these).
+    fn is_occurs_composite(ty: Ty) -> bool {
+        matches!(ty, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_))
+    }
+
+    /// Whether a type's structural expansion is **infinite** — i.e. it can reach a cycle through
+    /// value-typed components (`record Loop<T> { x: Loop<Int> }`). A finite value representation cannot
+    /// hold such a type, so it is rejected (the generic analogue of the non-generic record recursion ban).
+    ///
+    /// Implemented as an **iterative, explicit-stack** post-order DFS — stack safety does **not** depend
+    /// on native recursion depth or on memoization, so a deep acyclic chain (e.g. 20 000 nested distinct
+    /// records reached through one instance) is handled in constant native stack. A back-edge to a node on
+    /// the current DFS path (`on_path`) is a cycle (the node, and every ancestor that reaches it, is
+    /// infinite). Proven-finite nodes are memoized (`finite_memo`) so a shared DAG is visited once, not
+    /// exponentially. Every node expansion charges the aggregate L7 budget; on exhaustion the check fails
+    /// **closed** (treats the root as unverifiable → infinite) and **never caches a node as finite**
+    /// (`finite_memo` is written only for a node proven finite with the budget intact).
+    ///
+    /// `finite_memo` / `infinite` keys are only `Record`/`Enum`/`Instance` — all **module-global canonical**
+    /// identities. Body-scoped `Param`/`OpenApp` are non-composite here and never descended, so no
+    /// body-scoped identity is ever cached (the cache lives for the whole analysis, which is sound only
+    /// for path-independent, module-stable identities).
+    fn type_is_infinite(&mut self, root: Ty) -> bool {
+        if !Self::is_occurs_composite(root) {
+            return false;
         }
-        if self.finite_memo.get(&ty) == Some(&false) {
+        if self.finite_memo.get(&root) == Some(&false) {
             return false; // proven finite earlier — do not re-traverse a shared subgraph
         }
-        if visiting.contains(&ty) {
-            return true; // back-edge to a type on the current path: a cycle
+        // `false` phase = pre-visit (discover + push children); `true` phase = post-visit (decide).
+        let mut stack: Vec<(Ty, bool)> = vec![(root, false)];
+        let mut on_path: HashSet<Ty> = HashSet::new();
+        let mut infinite: HashSet<Ty> = HashSet::new();
+        while let Some((ty, post)) = stack.pop() {
+            if self.finite_memo.get(&ty) == Some(&false) || infinite.contains(&ty) {
+                continue; // already decided (finite or infinite) — skip duplicate pushes
+            }
+            if !post {
+                if on_path.contains(&ty) {
+                    // Back-edge to a node on the current DFS path: it reaches itself → infinite.
+                    infinite.insert(ty);
+                    continue;
+                }
+                if !self.charge_subst_work() {
+                    return true; // L7 exhausted: fail closed (root treated as unverifiable)
+                }
+                on_path.insert(ty);
+                stack.push((ty, true));
+                // Single-stack LIFO DFS fully blackens a shared descendant before any sibling reaches it,
+                // so a node is `on_path` iff it is a genuine ancestor (no false cycles from duplicate
+                // pushes; the decided-check above skips the duplicates).
+                for comp in self.structural_components(ty) {
+                    if Self::is_occurs_composite(comp)
+                        && self.finite_memo.get(&comp) != Some(&false)
+                        && !infinite.contains(&comp)
+                    {
+                        stack.push((comp, false));
+                    }
+                }
+            } else {
+                on_path.remove(&ty);
+                let inf = self
+                    .structural_components(ty)
+                    .into_iter()
+                    .any(|c| infinite.contains(&c));
+                if inf {
+                    infinite.insert(ty);
+                } else if !self.subst_exhausted {
+                    // Cache finite ONLY when proven with the budget intact: an exhausted or incomplete
+                    // analysis never becomes cached proof of finiteness.
+                    self.finite_memo.insert(ty, false);
+                }
+            }
         }
-        if !self.charge_subst_work() {
-            return true; // budget exhausted: fail closed (cannot prove finiteness)
-        }
-        visiting.push(ty);
-        let infinite = self
-            .structural_components(ty)
-            .into_iter()
-            .any(|c| self.type_is_infinite(c, visiting));
-        visiting.pop();
-        if !infinite {
-            // Finiteness is intrinsic and path-independent; cache it so shared references reuse it.
-            self.finite_memo.insert(ty, false);
-        }
-        infinite
+        infinite.contains(&root)
     }
 
     /// Rejects recursive generic instantiations (one controlled diagnostic per offending generic base).
@@ -2212,8 +2291,7 @@ impl Analyzer {
         // those are checked too. Interning is bounded by L3 (fail-closed), so the loop terminates.
         let mut id = 0usize;
         while id < self.instances.len() {
-            let mut visiting = Vec::new();
-            if self.type_is_infinite(Ty::Instance(id as u32), &mut visiting) {
+            if self.type_is_infinite(Ty::Instance(id as u32)) {
                 let base = self.instances[id].base;
                 if !seen_bases.contains(&base) {
                     seen_bases.push(base);
@@ -2280,6 +2358,13 @@ impl Analyzer {
     /// application never leaves an un-interned open type in the concrete universe. If any
     /// substituted argument is `Ty::Error`, the application collapses to `Ty::Error`.
     fn subst_field(&mut self, fty: &FieldTy, args: &[Ty], span: Span) -> Ty {
+        // Every substitution step is charged against the aggregate L7 budget (not only the occurs-check),
+        // so repeated re-substitution of an instance's slots across traversals cannot do unbounded
+        // aggregate work. On exhaustion, fail **closed**: collapse to `Ty::Error` (poison) rather than
+        // continue building a type on an exhausted analysis.
+        if !self.charge_subst_work() {
+            return Ty::Error;
+        }
         match fty {
             FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
             FieldTy::Closed(t) => *t,
@@ -2317,6 +2402,11 @@ impl Analyzer {
     /// application becomes a body-scoped `Ty::OpenApp` (**never** interned into the concrete universe).
     /// This is the open (body-scoped) counterpart of [`Analyzer::subst_field`] (the closed/interning path).
     fn subst_field_open(&mut self, fty: &FieldTy, args: &[Ty]) -> Ty {
+        // Charged against the same aggregate L7 budget as the closed path (open substitution is the
+        // body-scoped counterpart of `subst_field`; fail closed to `Ty::Error` on exhaustion).
+        if !self.charge_subst_work() {
+            return Ty::Error;
+        }
         match fty {
             FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
             FieldTy::Closed(t) => *t,
@@ -4421,11 +4511,12 @@ mod tests {
     }
 
     #[test]
-    fn occurs_check_is_not_exponential_on_shared_dag() {
+    fn occurs_check_shared_dag_work_is_bounded_not_exponential() {
         // A deep shared-DAG generic instantiation (each level references the previous twice) must be
-        // checked in LINEAR time via finiteness memoization; without it the occurs-check is 2^N and the
-        // compiler hangs. The structure is finite, so sema accepts it (this test hangs if the memoization
-        // regresses). The L7 aggregate budget additionally bounds the traversal fail-closed.
+        // checked in LINEAR, memoized time; without finiteness memoization the occurs-check is 2^N. We
+        // assert the *outcome deterministically* (accepted, finite) AND that the aggregate occurs-check
+        // work (`subst_work`) stays far below exponential — a deterministic work-budget assertion, not a
+        // wall-clock/hang check. 2^40 ≈ 1.1e12; the bound here is 1<<16.
         let mut src = String::from("record L0<T> { a: T }\n");
         for i in 1..=40 {
             src.push_str(&format!(
@@ -4434,7 +4525,107 @@ mod tests {
             ));
         }
         src.push_str("fn f(z: L40<Int>) {}\nfn main() {}\n");
-        ok(&src);
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !run.diagnostics.has_errors(),
+            "shared DAG is finite and must be accepted; got {:?}",
+            run.diagnostics.semantic_ids()
+        );
+        assert_eq!(run.instances, 41, "L0..L40 interned once each");
+        assert!(
+            run.subst_work < (1 << 16),
+            "occurs-check work must be near-linear, not exponential; subst_work = {}",
+            run.subst_work
+        );
+        assert!(
+            run.caps_work < (1 << 16),
+            "capability derivation (L9) must also be near-linear; caps_work = {}",
+            run.caps_work
+        );
+    }
+
+    #[test]
+    fn occurs_check_is_stack_safe_on_deep_distinct_chain() {
+        // Resource safety: a deep chain of DISTINCT, finite composites reached
+        // through one generic instance (`G<Int>` → C0 → C1 → … → C_{N-1}) must be occurs-checked without
+        // native-recursion stack growth. The chain is all-distinct and finite, so memoization cannot
+        // shorten the first descent — only the iterative explicit-stack traversal keeps it safe. This test
+        // runs on the default ~2MB test-thread stack; the previous native-recursive occurs-check
+        // overflowed (SIGABRT) here at this depth. Asserting a clean ACCEPT is a deterministic
+        // pass/fail (no wall-clock), and a stack overflow would abort the process.
+        let n = 20_000usize;
+        let mut src = String::new();
+        src.push_str(&format!("record C{} {{ x: Int }}\n", n - 1));
+        for i in 0..n - 1 {
+            src.push_str(&format!("record C{i} {{ x: C{} }}\n", i + 1));
+        }
+        src.push_str("record G<T> { x: C0, t: T }\nfn f(a: G<Int>) {}\nfn main() {}\n");
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !run.diagnostics.has_errors(),
+            "deep finite chain must be accepted; got {:?}",
+            run.diagnostics.semantic_ids()
+        );
+    }
+
+    #[test]
+    fn substitution_work_fails_closed_when_l7_budget_is_exhausted() {
+        // Resource safety: aggregate substitution/occurs-check work is bounded by L7 across
+        // ALL paths. With a tiny injected L7 budget, a modest shared-DAG deterministically exhausts the
+        // budget and fails **closed** with a controlled diagnostic (GENERICS_SEMA_PENDING) — never a hang,
+        // panic, or silent acceptance. (Deterministic: same program + same tiny cap ⇒ same rejection.)
+        let mut src = String::from("record L0<T> { a: T }\n");
+        for i in 1..=20 {
+            src.push_str(&format!(
+                "record L{i}<T> {{ x: L{p}<T>, y: L{p}<T> }}\n",
+                p = i - 1
+            ));
+        }
+        src.push_str("fn f(z: L20<Int>) {}\nfn main() {}\n");
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        assert!(!parsed.diagnostics.has_errors());
+        let mut limits = crate::generics::GenericsLimits::DEFAULT;
+        limits.max_substitution_work = 8; // tiny: exhausted almost immediately
+        let run = analyze_for_test(&parsed.program, limits);
+        let ids = run.diagnostics.semantic_ids();
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        assert!(
+            ids.iter().any(|g| g == &want),
+            "L7 exhaustion must fail closed with a controlled diagnostic; got {ids:?}"
+        );
+        assert!(
+            run.subst_work <= 9,
+            "work must stop at the cap (fail-closed), not run unbounded; subst_work = {}",
+            run.subst_work
+        );
+    }
+
+    #[test]
+    fn finiteness_cache_never_holds_body_scoped_identities() {
+        // Resource safety: the finiteness cache's lifetime is the whole analysis, which is
+        // sound only because its keys are module-global canonical identities (Record/Enum/Instance).
+        // Body-scoped `Param`/`OpenApp` must NEVER be cached (they would be unsound across function bodies).
+        // Exercise generic bodies (Param + OpenApp) AND concrete instances together.
+        let src = "record Box<T> { v: T }\n\
+                   record Pair<A, B> { a: A, b: B }\n\
+                   fn id<T>(x: T) -> T { return x }\n\
+                   fn wrap<T>(x: Box<T>) -> Box<T> { return x }\n\
+                   fn f(p: Pair<Int, Box<Bool>>) {}\n\
+                   fn main() {}\n";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(!run.diagnostics.has_errors());
+        for k in &run.finite_memo_keys {
+            assert!(
+                matches!(k, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_)),
+                "finite_memo must hold only module-global identities; found {k:?}"
+            );
+        }
     }
 
     #[test]
