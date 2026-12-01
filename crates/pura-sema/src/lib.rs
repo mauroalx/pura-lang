@@ -209,12 +209,28 @@ pub struct GenericRecordDef {
     pub fields: Vec<(String, FieldTy)>,
 }
 
-/// A concrete generic instantiation (A1.3): the generic base (index into `generic_records`) and its
-/// ordered, already-resolved concrete type arguments. Structurally interned so equal `(base, args)`
-/// share one [`Ty::Instance`] index (`Pair<Int,String>` ≠ `Pair<String,Int>`; same args ⇒ same id).
+/// A generic enum definition (A1.3): the declaration name, the ordered parameter bounds, and its ordered
+/// variants as `(name, open payload types)`. Instantiated by substituting concrete type arguments.
+#[derive(Clone, Debug)]
+pub struct GenericEnumDef {
+    pub name: String,
+    pub params: Vec<crate::identity::CapabilitySet>,
+    pub variants: Vec<(String, Vec<FieldTy>)>,
+}
+
+/// The generic base of a concrete instantiation: either a generic record or a generic enum.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum GenericBase {
+    Record(u32),
+    Enum(u32),
+}
+
+/// A concrete generic instantiation (A1.3): the generic base and its ordered, already-resolved concrete
+/// type arguments. Structurally interned so equal `(base, args)` share one [`Ty::Instance`] index
+/// (`Pair<Int,String>` ≠ `Pair<String,Int>`; same args ⇒ same id).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InstanceData {
-    pub base: u32,
+    pub base: GenericBase,
     pub args: Vec<Ty>,
 }
 
@@ -589,10 +605,16 @@ struct Analyzer {
     generic_record_index: HashMap<String, u32>,
     /// Declaration span of each generic record (parallel to `generic_records`).
     generic_record_spans: Vec<Span>,
+    /// Generic enum definitions (A1.3), in declaration order.
+    generic_enums: Vec<GenericEnumDef>,
+    /// Generic-enum name → index into `generic_enums`.
+    generic_enum_index: HashMap<String, u32>,
+    /// Declaration span of each generic enum (parallel to `generic_enums`).
+    generic_enum_spans: Vec<Span>,
     /// Concrete generic instantiations (A1.3); `instances[i]` ↔ `Ty::Instance(i)`.
     instances: Vec<InstanceData>,
     /// Structural interning key `(base, args)` → index into `instances`.
-    instance_index: HashMap<(u32, Vec<Ty>), u32>,
+    instance_index: HashMap<(GenericBase, Vec<Ty>), u32>,
     /// Ratified generics resource limits.
     generics_limits: crate::generics::GenericsLimits,
 }
@@ -632,6 +654,9 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         generic_records: Vec::new(),
         generic_record_index: HashMap::new(),
         generic_record_spans: Vec::new(),
+        generic_enums: Vec::new(),
+        generic_enum_index: HashMap::new(),
+        generic_enum_spans: Vec::new(),
         instances: Vec::new(),
         instance_index: HashMap::new(),
         generics_limits: crate::generics::GenericsLimits::DEFAULT,
@@ -776,10 +801,6 @@ impl Analyzer {
                     }
                 }
                 Item::Enum(e) => {
-                    if !e.generic_params.is_empty() {
-                        self.reject_generic_decl("enum", &e.name);
-                        continue;
-                    }
                     if self.is_composite_name(&e.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -788,13 +809,26 @@ impl Analyzer {
                         );
                         continue;
                     }
-                    let idx = self.enums.len() as u32;
-                    self.enum_index.insert(e.name.name.clone(), idx);
-                    self.enums.push(EnumDef {
-                        name: e.name.name.clone(),
-                        variants: Vec::new(), // filled by resolve_composite_members
-                    });
-                    self.enum_spans.push(e.name.span);
+                    if e.generic_params.is_empty() {
+                        let idx = self.enums.len() as u32;
+                        self.enum_index.insert(e.name.name.clone(), idx);
+                        self.enums.push(EnumDef {
+                            name: e.name.name.clone(),
+                            variants: Vec::new(), // filled by resolve_composite_members
+                        });
+                        self.enum_spans.push(e.name.span);
+                    } else {
+                        // Generic enum (A1.3): register parameter bounds; variants resolved in pass 2.
+                        let params = self.resolve_param_bounds(&e.generic_params);
+                        let geid = self.generic_enums.len() as u32;
+                        self.generic_enum_index.insert(e.name.name.clone(), geid);
+                        self.generic_enums.push(GenericEnumDef {
+                            name: e.name.name.clone(),
+                            params,
+                            variants: Vec::new(), // filled by resolve_composite_members
+                        });
+                        self.generic_enum_spans.push(e.name.span);
+                    }
                 }
                 _ => {}
             }
@@ -805,6 +839,7 @@ impl Analyzer {
         self.record_index.contains_key(name)
             || self.enum_index.contains_key(name)
             || self.generic_record_index.contains_key(name)
+            || self.generic_enum_index.contains_key(name)
     }
 
     /// Resolves the declared bounds of a generic parameter list into an ordered `Vec<CapabilitySet>`,
@@ -930,7 +965,7 @@ impl Analyzer {
                     }
                     self.generic_records[gid as usize].fields = fields;
                 }
-                Item::Enum(e) => {
+                Item::Enum(e) if e.generic_params.is_empty() => {
                     let Some(&idx) = self.enum_index.get(&e.name.name) else {
                         continue; // a duplicate-name enum was skipped above
                     };
@@ -955,6 +990,39 @@ impl Analyzer {
                         });
                     }
                     self.enums[idx as usize].variants = variants;
+                }
+                Item::Enum(e) => {
+                    // Generic enum (A1.3): resolve each variant's payloads to open field types.
+                    let Some(&geid) = self.generic_enum_index.get(&e.name.name) else {
+                        continue;
+                    };
+                    let param_map: HashMap<String, u32> = e
+                        .generic_params
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .collect();
+                    let mut variants: Vec<(String, Vec<FieldTy>)> = Vec::new();
+                    for v in &e.variants {
+                        if variants.iter().any(|(n, _)| n == &v.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate variant `{}` in enum `{}`",
+                                    v.name.name, e.name.name
+                                ),
+                                v.name.span,
+                            );
+                            continue;
+                        }
+                        let payloads: Vec<FieldTy> = v
+                            .payloads
+                            .iter()
+                            .map(|p| self.resolve_generic_field(p, &param_map))
+                            .collect();
+                        variants.push((v.name.name.clone(), payloads));
+                    }
+                    self.generic_enums[geid as usize].variants = variants;
                 }
                 _ => {}
             }
@@ -1278,7 +1346,9 @@ impl Analyzer {
                     Ty::Record(idx)
                 } else if let Some(&idx) = self.enum_index.get(other) {
                     Ty::Enum(idx)
-                } else if self.generic_record_index.contains_key(other) {
+                } else if self.generic_record_index.contains_key(other)
+                    || self.generic_enum_index.contains_key(other)
+                {
                     // A generic type used without type arguments: missing instantiation.
                     self.error(
                         codes::GENERICS_SEMA_PENDING,
@@ -1318,8 +1388,17 @@ impl Analyzer {
             );
             return Ty::Error;
         }
-        let Some(&gid) = self.generic_record_index.get(&t.name) else {
-            // Applying type args to a non-generic type, a generic enum (later), or an unknown name.
+        let (base, bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
+            (
+                GenericBase::Record(gid),
+                self.generic_records[gid as usize].params.clone(),
+            )
+        } else if let Some(&geid) = self.generic_enum_index.get(&t.name) {
+            (
+                GenericBase::Enum(geid),
+                self.generic_enums[geid as usize].params.clone(),
+            )
+        } else {
             if self.record_index.contains_key(&t.name) || self.enum_index.contains_key(&t.name) {
                 self.error(
                     codes::GENERICS_SEMA_PENDING,
@@ -1331,17 +1410,13 @@ impl Analyzer {
                 );
             } else {
                 self.error(
-                    codes::GENERICS_SEMA_PENDING,
-                    format!(
-                        "generic application `{}` is not yet supported (A1.3 in progress)",
-                        t.render()
-                    ),
+                    codes::UNKNOWN_TYPE,
+                    format!("unknown generic type `{}`", t.name),
                     t.span,
                 );
             }
             return Ty::Error;
         };
-        let bounds = self.generic_records[gid as usize].params.clone();
         if args.len() != bounds.len() {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
@@ -1378,7 +1453,7 @@ impl Analyzer {
         if !ok {
             return Ty::Error;
         }
-        self.intern_instance(gid, args, t.span)
+        self.intern_instance(base, args, t.span)
     }
 
     /// Syntactic `App`-nesting depth of a type reference (0 for a leaf, 1 + deepest arg for an application).
@@ -1495,7 +1570,7 @@ impl Analyzer {
     /// Runs after member resolution so every instance's substituted field graph is known.
     fn reject_infinite_instances(&mut self) {
         let budget = self.structural_budget();
-        let mut seen_bases: Vec<u32> = Vec::new();
+        let mut seen_bases: Vec<GenericBase> = Vec::new();
         for id in 0..self.instances.len() as u32 {
             if self.type_is_infinite(Ty::Instance(id), budget) {
                 let base = self.instances[id as usize].base;
@@ -1505,12 +1580,20 @@ impl Analyzer {
             }
         }
         for base in seen_bases {
-            let span = self.generic_record_spans[base as usize];
+            let (span, name) = match base {
+                GenericBase::Record(r) => (
+                    self.generic_record_spans[r as usize],
+                    self.generic_records[r as usize].name.clone(),
+                ),
+                GenericBase::Enum(e) => (
+                    self.generic_enum_spans[e as usize],
+                    self.generic_enums[e as usize].name.clone(),
+                ),
+            };
             self.error(
                 codes::RECURSIVE_RECORD,
                 format!(
-                    "generic type `{}` is instantiated recursively; a finite value representation is required",
-                    self.generic_records[base as usize].name
+                    "generic type `{name}` is instantiated recursively; a finite value representation is required"
                 ),
                 span,
             );
@@ -1621,14 +1704,25 @@ impl Analyzer {
         caps
     }
 
-    /// The concrete (substituted) field types of a generic instance, in declaration order.
+    /// The concrete (substituted) component types of a generic instance: a record's fields, or every
+    /// payload of every variant of an enum. Used by the structural capability derivations and the
+    /// occurs-check; order is deterministic.
     fn instance_field_types(&self, id: u32) -> Vec<Ty> {
         let inst = &self.instances[id as usize];
-        let def = &self.generic_records[inst.base as usize];
-        def.fields
-            .iter()
-            .map(|(_, fty)| Self::subst_field(*fty, &inst.args))
-            .collect()
+        match inst.base {
+            GenericBase::Record(r) => self.generic_records[r as usize]
+                .fields
+                .iter()
+                .map(|(_, fty)| Self::subst_field(*fty, &inst.args))
+                .collect(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize]
+                .variants
+                .iter()
+                .flat_map(|(_, payloads)| {
+                    payloads.iter().map(|&p| Self::subst_field(p, &inst.args))
+                })
+                .collect(),
+        }
     }
 
     /// Substitutes concrete type arguments into an open field type.
@@ -1639,11 +1733,47 @@ impl Analyzer {
         }
     }
 
+    /// The variant list of an enum-typed `ety` — a concrete `Ty::Enum` or a generic-enum `Ty::Instance` —
+    /// as ordered `(variant name, substituted payload types)`. `None` when `ety` is not an enum type. Used
+    /// by pattern resolution and exhaustiveness so both concrete and generic enums share one code path.
+    fn enum_view(&self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
+        match ety {
+            Ty::Enum(e) => Some(
+                self.enums[e as usize]
+                    .variants
+                    .iter()
+                    .map(|v| (v.name.clone(), v.payloads.clone()))
+                    .collect(),
+            ),
+            Ty::Instance(id) => {
+                let inst = &self.instances[id as usize];
+                let GenericBase::Enum(ge) = inst.base else {
+                    return None;
+                };
+                Some(
+                    self.generic_enums[ge as usize]
+                        .variants
+                        .iter()
+                        .map(|(n, pls)| {
+                            (
+                                n.clone(),
+                                pls.iter()
+                                    .map(|&p| Self::subst_field(p, &inst.args))
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
     /// Structurally interns a concrete generic instantiation, returning its [`Ty::Instance`] index. Equal
     /// `(base, args)` reuse one index (so `Pair<Int,String>` is one type; swapped args are distinct).
     /// Enforces the aggregate distinct-instantiation limit (L3) fail-closed. On exceeding the limit it
     /// reports a controlled diagnostic at `span` and returns `Ty::Error`.
-    fn intern_instance(&mut self, base: u32, args: Vec<Ty>, span: Span) -> Ty {
+    fn intern_instance(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
         if let Some(&id) = self.instance_index.get(&(base, args.clone())) {
             return Ty::Instance(id);
         }
@@ -1896,21 +2026,18 @@ impl Analyzer {
     }
 
     fn infer_expr_inner(&mut self, e: &Expr) -> Ty {
-        // A1.3 generics: expression-position turbofish on a **call** or **enum constructor** is not yet
-        // supported (generic functions / generic enums are later checkpoints). Record-literal turbofish is
-        // handled (generic records). Emit a controlled diagnostic for the unsupported cases; sub-expressions
-        // are still inferred below so their node types are recorded, and the program is rejected.
-        match e {
-            Expr::Call { type_args, .. } | Expr::EnumCtor { type_args, .. }
-                if !type_args.is_empty() =>
-            {
+        // A1.3 generics: expression-position turbofish on a **call** is not yet supported (generic functions
+        // are a later checkpoint). Record-literal and enum-constructor turbofish are handled (generic records
+        // / enums). Emit a controlled diagnostic for the unsupported case; sub-expressions are still inferred
+        // below so their node types are recorded, and the program is rejected.
+        if let Expr::Call { type_args, .. } = e {
+            if !type_args.is_empty() {
                 self.error(
                     codes::GENERICS_SEMA_PENDING,
                     "explicit type arguments (turbofish) are not yet supported here (A1.3 in progress)",
                     e.span(),
                 );
             }
-            _ => {}
         }
         match e {
             Expr::Int { .. } => Ty::Int,
@@ -1937,10 +2064,11 @@ impl Analyzer {
             } => self.infer_field(base, field, *span),
             Expr::EnumCtor {
                 enum_name,
+                type_args,
                 variant,
                 args,
                 ..
-            } => self.infer_enum_ctor(enum_name, variant, args),
+            } => self.infer_enum_ctor(enum_name, type_args, variant, args),
             Expr::Match {
                 scrutinee,
                 arms,
@@ -1954,11 +2082,32 @@ impl Analyzer {
     /// `Variant` one of its variants, and the arguments must match the variant's positional payload arity
     /// and types (checked at sema, R1.2-CONSTR). Result type is the enum type. Argument expressions are
     /// always inferred first so their node types are recorded even when the constructor is ill-formed.
-    fn infer_enum_ctor(&mut self, enum_name: &Ident, variant: &Ident, args: &[Expr]) -> Ty {
+    fn infer_enum_ctor(
+        &mut self,
+        enum_name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        variant: &Ident,
+        args: &[Expr],
+    ) -> Ty {
         let arg_tys: Vec<(Ty, Span)> = args
             .iter()
             .map(|a| (self.infer_expr(a), a.span()))
             .collect();
+        // A1.3: a generic enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish).
+        if self.generic_enum_index.contains_key(&enum_name.name) {
+            return self.infer_generic_enum_ctor(enum_name, type_args, variant, &arg_tys);
+        }
+        if !type_args.is_empty() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type `{}` is not generic and takes no type arguments",
+                    enum_name.name
+                ),
+                enum_name.span,
+            );
+            return Ty::Error;
+        }
         let Some(&idx) = self.enum_index.get(&enum_name.name) else {
             // Distinguish "not an enum at all" from "exists but is a record" for a clearer message.
             let msg = if self.record_index.contains_key(&enum_name.name) {
@@ -2019,6 +2168,152 @@ impl Analyzer {
             }
         }
         Ty::Enum(idx)
+    }
+
+    /// Type-checks a **generic** enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish):
+    /// resolve or infer the concrete type arguments, gate them against the parameters' bounds, check the
+    /// payload arguments against the substituted payload types, and return the interned instance type.
+    fn infer_generic_enum_ctor(
+        &mut self,
+        enum_name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        variant: &Ident,
+        arg_tys: &[(Ty, Span)],
+    ) -> Ty {
+        let geid = self.generic_enum_index[&enum_name.name];
+        let def = self.generic_enums[geid as usize].clone();
+        let nparams = def.params.len();
+        let Some((_, open_payloads)) = def
+            .variants
+            .iter()
+            .find(|(n, _)| n == &variant.name)
+            .cloned()
+        else {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    enum_name.name, variant.name
+                ),
+                variant.span,
+            );
+            return Ty::Error;
+        };
+
+        // Concrete type arguments: turbofish when given, else inferred from the payload argument types.
+        let args: Vec<Ty> = if type_args.is_empty() {
+            let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            if arg_tys.len() == open_payloads.len() {
+                for (pfty, (vty, vspan)) in open_payloads.iter().zip(arg_tys.iter()) {
+                    let FieldTy::Param(k) = pfty else { continue };
+                    match inferred[*k as usize] {
+                        None => inferred[*k as usize] = Some(*vty),
+                        Some(prev) if prev != *vty && prev != Ty::Error && *vty != Ty::Error => {
+                            self.error(
+                                codes::GENERICS_SEMA_PENDING,
+                                format!(
+                                    "conflicting types for type parameter #{} of `{}`",
+                                    *k + 1,
+                                    enum_name.name
+                                ),
+                                *vspan,
+                            );
+                            inferred[*k as usize] = Some(Ty::Error);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (0..nparams)
+                .map(|k| {
+                    inferred[k].unwrap_or_else(|| {
+                        self.error(
+                            codes::GENERICS_SEMA_PENDING,
+                            format!(
+                                "cannot infer type argument #{} of `{}`; use turbofish `{}::<…>::{}`",
+                                k + 1,
+                                enum_name.name,
+                                enum_name.name,
+                                variant.name
+                            ),
+                            variant.span,
+                        );
+                        Ty::Error
+                    })
+                })
+                .collect()
+        } else {
+            if type_args.len() != nparams {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic type `{}` expects {} type argument(s), found {}",
+                        enum_name.name,
+                        nparams,
+                        type_args.len()
+                    ),
+                    enum_name.span,
+                );
+                return Ty::Error;
+            }
+            type_args.iter().map(|t| self.resolve_type(t)).collect()
+        };
+
+        // Capability gating.
+        let mut ok = !args.contains(&Ty::Error);
+        for (i, (&arg, &need)) in args.iter().zip(def.params.iter()).enumerate() {
+            if arg == Ty::Error {
+                continue;
+            }
+            if !need.is_subset_of(self.ty_capabilities(arg)) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        enum_name.name
+                    ),
+                    enum_name.span,
+                );
+                ok = false;
+            }
+        }
+
+        // Payload arity + per-payload type check against the substituted payload types.
+        if arg_tys.len() != open_payloads.len() {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "variant `{}::{}` takes {} payload argument(s), found {}",
+                    enum_name.name,
+                    variant.name,
+                    open_payloads.len(),
+                    arg_tys.len()
+                ),
+                variant.span,
+            );
+            ok = false;
+        } else {
+            for (i, (pfty, (aty, aspan))) in open_payloads.iter().zip(arg_tys.iter()).enumerate() {
+                let expected = Self::subst_field(*pfty, &args);
+                if *aty != Ty::Error && expected != Ty::Error && *aty != expected {
+                    let (ev, av) = (self.ty_display(expected), self.ty_display(*aty));
+                    self.error(
+                        codes::ENUM_SHAPE,
+                        format!(
+                            "payload {i} of `{}::{}` expects `{ev}`, found `{av}`",
+                            enum_name.name, variant.name
+                        ),
+                        *aspan,
+                    );
+                }
+            }
+        }
+
+        if !ok {
+            return Ty::Error;
+        }
+        self.intern_instance(GenericBase::Enum(geid), args, enum_name.span)
     }
 
     /// Type-checks a record literal `TypeName { f: expr, … }`: the type must be a known record, every
@@ -2248,7 +2543,7 @@ impl Analyzer {
         if !ok || args.contains(&Ty::Error) {
             return Ty::Error;
         }
-        self.intern_instance(gid, args, span)
+        self.intern_instance(GenericBase::Record(gid), args, span)
     }
 
     /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Bounded
@@ -2261,7 +2556,10 @@ impl Analyzer {
         match ty {
             Ty::Instance(id) if budget > 0 => {
                 let inst = &self.instances[id as usize];
-                let base = self.generic_records[inst.base as usize].name.clone();
+                let base = match inst.base {
+                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                };
                 let args = inst
                     .args
                     .iter()
@@ -2302,7 +2600,19 @@ impl Analyzer {
             }
             Ty::Instance(id) => {
                 let inst = self.instances[id as usize].clone();
-                let fty = self.generic_records[inst.base as usize]
+                let GenericBase::Record(r) = inst.base else {
+                    // Field access on a generic enum instance is not valid (enums are matched, not accessed).
+                    self.error(
+                        codes::RECORD_SHAPE,
+                        format!(
+                            "field access requires a record, found `{}`",
+                            self.ty_display(base_ty)
+                        ),
+                        span,
+                    );
+                    return Ty::Error;
+                };
+                let fty = self.generic_records[r as usize]
                     .fields
                     .iter()
                     .find(|(n, _)| n == &field.name)
@@ -2310,7 +2620,7 @@ impl Analyzer {
                 match fty {
                     Some(ft) => Self::subst_field(ft, &inst.args),
                     None => {
-                        let rname = self.generic_records[inst.base as usize].name.clone();
+                        let rname = self.generic_records[r as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
                             format!("record `{rname}` has no field `{}`", field.name),
@@ -2552,22 +2862,18 @@ impl Analyzer {
 
     /// Resolves a bare identifier pattern by the precedence **variant → constant → binding** (C04).
     fn resolve_ident_pattern(&mut self, ident: &Ident, ety: Ty) -> NPat {
-        // (1) An enum variant of the scrutinee's enum type.
-        if let Ty::Enum(e) = ety {
-            let e = e as usize;
-            if let Some(tag) = self.enums[e]
-                .variants
-                .iter()
-                .position(|v| v.name == ident.name)
-            {
-                let arity = self.enums[e].variants[tag].payloads.len();
+        // (1) A nullary enum variant of the scrutinee's enum type (concrete or generic instance).
+        if let Some(variants) = self.enum_view(ety) {
+            if let Some(tag) = variants.iter().position(|(n, _)| n == &ident.name) {
+                let arity = variants[tag].1.len();
                 if arity != 0 {
-                    let ename = self.enums[e].name.clone();
                     self.error(
                         codes::MATCH_PATTERN,
                         format!(
                             "variant `{}::{}` has {arity} payload(s); write `{}(...)`",
-                            ename, ident.name, ident.name
+                            self.ty_display(ety),
+                            ident.name,
+                            ident.name
                         ),
                         ident.span,
                     );
@@ -2610,13 +2916,13 @@ impl Analyzer {
         span: Span,
         ety: Ty,
     ) -> NPat {
-        let Ty::Enum(e) = ety else {
+        let Some(variants) = self.enum_view(ety) else {
             if ety != Ty::Error {
                 self.error(
                     codes::MATCH_PATTERN,
                     format!(
                         "variant pattern requires an enum scrutinee, found `{}`",
-                        ety.name()
+                        self.ty_display(ety)
                     ),
                     span,
                 );
@@ -2626,16 +2932,14 @@ impl Analyzer {
             }
             return NPat::Wild;
         };
-        let e = e as usize;
-        let Some(tag) = self.enums[e]
-            .variants
-            .iter()
-            .position(|v| v.name == name.name)
-        else {
-            let ename = self.enums[e].name.clone();
+        let Some(tag) = variants.iter().position(|(n, _)| n == &name.name) else {
             self.error(
                 codes::MATCH_PATTERN,
-                format!("enum `{}` has no variant `{}`", ename, name.name),
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    self.ty_display(ety),
+                    name.name
+                ),
                 name.span,
             );
             for sp in subpatterns {
@@ -2643,14 +2947,13 @@ impl Analyzer {
             }
             return NPat::Wild;
         };
-        let payloads = self.enums[e].variants[tag].payloads.clone();
+        let payloads = variants[tag].1.clone();
         if subpatterns.len() != payloads.len() {
-            let ename = self.enums[e].name.clone();
             self.error(
                 codes::MATCH_PATTERN,
                 format!(
                     "variant `{}::{}` takes {} payload pattern(s), found {}",
-                    ename,
+                    self.ty_display(ety),
                     name.name,
                     payloads.len(),
                     subpatterns.len()
@@ -2707,8 +3010,8 @@ impl Analyzer {
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
-            Ty::Enum(e) => {
-                let variants = &self.enums[e as usize].variants;
+            Ty::Enum(_) | Ty::Instance(_) if self.enum_view(ty0).is_some() => {
+                let variants = self.enum_view(ty0).expect("enum view");
                 let nv = variants.len();
                 let mut present = vec![false; nv];
                 for row in matrix {
@@ -2718,7 +3021,7 @@ impl Analyzer {
                 }
                 if nv > 0 && present.iter().all(|&p| p) {
                     (0..nv).any(|tag| {
-                        let payloads = variants[tag].payloads.clone();
+                        let payloads = variants[tag].1.clone();
                         let arity = payloads.len();
                         let mut sub_tys = payloads;
                         sub_tys.extend_from_slice(rest);
@@ -3014,15 +3317,61 @@ mod tests {
         ok("record Pair<T, U> { first: T, second: U }\nfn main() { let a = Pair { first: 1, second: 2 }\n let b = Pair { first: 1, second: 2 }\n let c = a == b\n print(a) }");
     }
 
-    // ---- A1.3 generics: still fail-closed (later checkpoints) ----
+    // ---- A1.3 generics: generic enums + pattern matching ----
 
     #[test]
-    fn generic_enum_decl_is_fail_closed() {
+    fn generic_enum_decl_alone_is_ok() {
+        ok("enum Opt<T> { None, Some(T) }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_enum_ctor_inferred_and_turbofish_ok() {
+        ok("enum Opt<T> { None, Some(T) }\nfn main() { let a = Opt::Some(1)\n let b = Opt::<Int>::None }");
+    }
+
+    #[test]
+    fn generic_enum_match_exhaustive_ok() {
+        ok("enum Opt<T> { None, Some(T) }\nfn f(o: Opt<Int>) -> Int { return match o { Some(n) => n, None => 0 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_enum_match_non_exhaustive_rejected() {
         err_has(
-            "enum Opt<T> { None, Some(T) }\nfn main() {}",
+            "enum Opt<T> { None, Some(T) }\nfn f(o: Opt<Int>) -> Int { return match o { Some(n) => n } }\nfn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn generic_enum_match_binds_substituted_payload() {
+        ok("enum Opt<T> { None, Some(T) }\nfn f(o: Opt<String>) -> String { return match o { Some(s) => s, None => \"\" } }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_enum_payload_type_mismatch_rejected() {
+        err_has(
+            "enum Opt<T> { None, Some(T) }\nfn main() { let a = Opt::<Int>::Some(\"x\") }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn distinct_generic_enum_instances_not_interchangeable() {
+        err_has(
+            "enum Opt<T> { None, Some(T) }\nfn f(o: Opt<Int>) -> Opt<String> { return o }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_enum_bound_violation_rejected() {
+        err_has(
+            "enum Keyed<K: Hashable> { V(K) }\nfn main() { let a = Keyed::<Float>::V(1.0) }",
             codes::GENERICS_SEMA_PENDING,
         );
     }
+
+    // ---- A1.3 generics: still fail-closed (later checkpoints) ----
 
     #[test]
     fn generic_fn_decl_is_fail_closed() {
