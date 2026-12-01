@@ -1410,6 +1410,11 @@ impl Analyzer {
         // `Ty::OpenApp` indices (and their `Param(k)`) are scoped to this function's parameters.
         self.open_apps.clear();
         self.open_app_index.clear();
+        // Capabilities of `Ty::Param`/`Ty::OpenApp` depend on THIS body's bounds and arena, so purge any
+        // memoized body-scoped capability entries from a previous body (concrete-type caps are stable and
+        // kept). Without this, e.g. an unbounded `T` would inherit a prior body's `T: Equatable` caps.
+        self.caps_memo
+            .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
         let n = def.params.len();
         self.current_ret = self.field_to_abstract(&def.ret, n);
         self.scopes.clear();
@@ -4381,6 +4386,23 @@ mod tests {
         // is rejected.
         err_has(
             "record Bad<T> { n: Bad<T> }\nfn f<T>(x: Bad<T>) -> Bool { return x == x }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_body_capabilities_do_not_leak_across_functions() {
+        // Regression: a parameter's capabilities are scoped to its own generic body. An unbounded `T`
+        // must be rejected for `==` even when another generic function declared `T: Equatable` — no stale
+        // memoized body-scoped capabilities. Checked in both declaration orders.
+        err_has(
+            "fn a<T: Equatable>(x: T, y: T) -> Bool { return x == y }\n\
+             fn b<T>(x: T, y: T) -> Bool { return x == y }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+        err_has(
+            "fn b<T>(x: T, y: T) -> Bool { return x == y }\n\
+             fn a<T: Equatable>(x: T, y: T) -> Bool { return x == y }\nfn main() {}",
             codes::OPERAND_TYPE,
         );
     }
