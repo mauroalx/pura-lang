@@ -881,6 +881,8 @@ struct TestRun {
     generic_func_costs: Vec<u64>,
     /// Retained open-application arena size of each generic function (its exported `open_apps.len()`).
     generic_func_arena_sizes: Vec<usize>,
+    /// Aggregate L5 retained TypeExpr nodes charged (declaration + generated).
+    type_expr_nodes: u64,
 }
 
 #[cfg(test)]
@@ -896,6 +898,7 @@ fn analyze_for_test(program: &Program, limits: crate::generics::GenericsLimits) 
         instances: a.instances.len(),
         generic_func_costs: a.generic_func_cost.clone(),
         generic_func_arena_sizes: a.generic_funcs.iter().map(|f| f.open_apps.len()).collect(),
+        type_expr_nodes: a.type_expr_nodes,
     }
 }
 
@@ -1957,6 +1960,14 @@ impl Analyzer {
         encl_bounds: &[crate::identity::CapabilitySet],
         allow_open_app: bool,
     ) -> FieldTy {
+        // L5 (semantic defensive retained-node budget): charge **exactly one** node for the `FieldTy` node
+        // produced at THIS level, before branching. `build_open_app` resolves every argument through this
+        // same function, so each node of the type expression is charged exactly once — no recursive double
+        // charging, and standalone leaves (`Param`/`Closed`) are counted. This is the semantic defensive
+        // budget; the normative L5 enforcement is at bytecode decode/verify, a separate later obligation.
+        if !self.charge_type_expr_nodes(1) {
+            return FieldTy::Closed(Ty::Error);
+        }
         if t.args.is_empty() {
             if let Some(&k) = param_map.get(&t.name) {
                 return FieldTy::Param(k);
@@ -1991,14 +2002,6 @@ impl Analyzer {
                 ),
                 t.span,
             );
-            return FieldTy::Closed(Ty::Error);
-        }
-        // L5 is an AGGREGATE retained-node budget per module. Charge this explicit declaration type
-        // expression's nodes against the **same** aggregate counter that the generated symbolic nodes
-        // (`intern_open_app`) charge, so many individually-valid declarations cannot together exceed the
-        // budget. The declaration expression and any later generated open application are distinct retained
-        // structures, so counting both is accounting each once (no double counting). Fail closed on exceed.
-        if !self.charge_type_expr_nodes(u64::from(Self::type_ref_node_count(t))) {
             return FieldTy::Closed(Ty::Error);
         }
         self.build_open_app(t, param_map, encl_bounds)
@@ -2132,13 +2135,6 @@ impl Analyzer {
                 caps
             }
         }
-    }
-
-    /// Total node count of a type reference (1 per node, summed over arguments), saturating.
-    fn type_ref_node_count(t: &pura_ast::TypeRef) -> u32 {
-        t.args.iter().fold(1u32, |acc, a| {
-            acc.saturating_add(Self::type_ref_node_count(a))
-        })
     }
 
     /// Whether a type reference mentions any of the enclosing declaration's type parameters (a bare
@@ -5543,6 +5539,42 @@ mod tests {
         assert_eq!(
             dp, dq,
             "equivalent signatures → equal per-call charge: p={dp}, q={dq}"
+        );
+    }
+
+    #[test]
+    fn l5_charges_each_typeexpr_node_exactly_once() {
+        // Exact retained-node accounting: each `FieldTy` node is charged once (no recursive double
+        // charging of nested applications, and standalone leaves are counted). Programs use only generic
+        // record declarations + an empty `main` (no bodies ⇒ no generated open applications), so the total
+        // is exactly the declaration node count.
+        let nodes = |src: &str| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            let r = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !r.diagnostics.has_errors(),
+                "{:?}",
+                r.diagnostics.semantic_ids()
+            );
+            r.type_expr_nodes
+        };
+        // Standalone leaf: `v: T` is one `Param` node.
+        assert_eq!(nodes("record Box<T> { v: T }\nfn main() {}"), 1);
+        // Nested explicit application: Box.v(1) + P.x(1) + P.y(1) + Deep.d(`P<T, Box<T>>` =
+        // App(P,[Param, App(Box,[Param])]) = 4) = 7. The buggy subtree+recursive charge would give 9;
+        // exactly 7 proves no double counting.
+        assert_eq!(
+            nodes(
+                "record Box<T> { v: T }\nrecord P<A, B> { x: A, y: B }\n\
+                 record Deep<T> { d: P<T, Box<T>> }\nfn main() {}"
+            ),
+            7
+        );
+        // Generated applications are counted on the same aggregate: Box.v(1) + f signature
+        // (`Box<T>`=2 + ret `T`=1 = 3) + the generated body open application `Box<T>` (node + 1 arg = 2) = 6.
+        assert_eq!(
+            nodes("record Box<T> { v: T }\nfn f<T>(x: Box<T>) -> T { return x.v }\nfn main() {}"),
+            6
         );
     }
 
