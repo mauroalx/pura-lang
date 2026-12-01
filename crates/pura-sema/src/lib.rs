@@ -714,6 +714,14 @@ struct Analyzer {
     /// Set once the L7 substitution/traversal budget is exceeded: the occurs-check then fails **closed**
     /// (treats the type as potentially infinite / unverifiable) with one controlled diagnostic.
     subst_exhausted: bool,
+    /// Aggregate generic-call inference work charged so far (L8). Each generic call charges the size of its
+    /// complete inference operation (value parameters scanned + type parameters bound-checked) **before**
+    /// doing it, so total inference work across all call sites is globally bounded — not merely bounded
+    /// per call by L1.
+    infer_work: u64,
+    /// Set once the L8 inference-work budget is exceeded: generic-call inference then fails **closed**
+    /// (the call resolves to `Ty::Error`) with one controlled diagnostic.
+    infer_exhausted: bool,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -757,6 +765,7 @@ struct TestRun {
     diagnostics: Diagnostics,
     subst_work: u64,
     caps_work: u64,
+    infer_work: u64,
     finite_memo_keys: Vec<Ty>,
     instances: usize,
 }
@@ -769,6 +778,7 @@ fn analyze_for_test(program: &Program, limits: crate::generics::GenericsLimits) 
         diagnostics: a.diags,
         subst_work: a.subst_work,
         caps_work: a.caps_work,
+        infer_work: a.infer_work,
         finite_memo_keys: a.finite_memo.keys().copied().collect(),
         instances: a.instances.len(),
     }
@@ -839,6 +849,8 @@ impl Analyzer {
             finite_memo: HashMap::new(),
             subst_work: 0,
             subst_exhausted: false,
+            infer_work: 0,
+            infer_exhausted: false,
         };
         a.model.scopes.push(ScopeInfo {
             id: ScopeId(0),
@@ -2197,6 +2209,31 @@ impl Analyzer {
                 format!(
                     "generic finiteness analysis exceeded its work budget (limit {})",
                     self.generics_limits.max_substitution_work
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Charges `n` units of generic-call inference work against the aggregate L8 budget **before** the
+    /// inference is performed. On exceed (or `u64` saturation), sets `infer_exhausted` once, emits one
+    /// controlled diagnostic, and returns `false` so the caller fails **closed** (resolves the call to
+    /// `Ty::Error`). Charging the whole operation's size up front bounds the *complete* inference
+    /// operation, not merely each per-call step.
+    fn charge_infer_work(&mut self, n: u64) -> bool {
+        if self.infer_exhausted {
+            return false;
+        }
+        self.infer_work = self.infer_work.saturating_add(n);
+        if self.infer_work > self.generics_limits.max_inference_work {
+            self.infer_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic inference work limit exceeded (limit {})",
+                    self.generics_limits.max_inference_work
                 ),
                 Span::point(0),
             );
@@ -3882,6 +3919,16 @@ impl Analyzer {
         let def = self.generic_funcs[geid as usize].clone();
         let nparams = def.params.len();
 
+        // Bound the COMPLETE inference operation against the aggregate L8 budget before doing it: the
+        // inference is a single linear scan of the value parameters (matching only top-level `Param(k)`
+        // positions — no nested unification, no recursion) plus one bound-entailment check per type
+        // parameter. Its size is `value params + type params`; charge that up front and fail closed on
+        // exhaustion. (Substitution of the parameter/return types is separately metered by L7.)
+        let infer_cost = (def.param_types.len() + def.params.len()) as u64;
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
+
         // Concrete type arguments: turbofish, else inferred from the arguments at `Param` positions.
         let targs: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
@@ -4626,6 +4673,46 @@ mod tests {
                 "finite_memo must hold only module-global identities; found {k:?}"
             );
         }
+    }
+
+    #[test]
+    fn inference_work_is_charged_on_the_real_path_and_bounded() {
+        // Resource safety: generic-call inference charges the aggregate L8 budget on the real call path
+        // (not merely "bounded by L1"). Two inferred generic calls charge a small, deterministic amount.
+        let src = "fn id<T>(x: T) -> T { return x }\n\
+                   fn main() { let a = id(3); let b = id(true); }\n";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !run.diagnostics.has_errors(),
+            "{:?}",
+            run.diagnostics.semantic_ids()
+        );
+        // Each call: 1 value param + 1 type param = 2 units; two calls ⇒ 4. Charged and bounded.
+        assert!(
+            run.infer_work >= 2 && run.infer_work < (1 << 16),
+            "inference work must be charged and bounded; infer_work = {}",
+            run.infer_work
+        );
+    }
+
+    #[test]
+    fn inference_work_fails_closed_when_l8_budget_is_exhausted() {
+        // Resource safety: a tiny injected L8 budget makes generic-call inference fail **closed** with a
+        // controlled diagnostic (the complete operation is charged up front, before the inference runs).
+        let src = "fn id<T>(x: T) -> T { return x }\nfn main() { let a = id(3); }\n";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let mut limits = crate::generics::GenericsLimits::DEFAULT;
+        limits.max_inference_work = 1; // a single call's cost (2) exceeds this
+        let run = analyze_for_test(&parsed.program, limits);
+        let ids = run.diagnostics.semantic_ids();
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        assert!(
+            ids.iter().any(|g| g == &want),
+            "L8 exhaustion must fail closed with a controlled diagnostic; got {ids:?}"
+        );
     }
 
     #[test]
