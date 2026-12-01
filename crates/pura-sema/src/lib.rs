@@ -705,6 +705,15 @@ struct Analyzer {
     /// Set once the capability-derivation budget (L9) is exceeded: derivation then fails **closed** (no
     /// capabilities) and one controlled diagnostic is emitted. An exhausted analysis is never satisfaction.
     caps_exhausted: bool,
+    /// Memoizes types **proven finite** by the occurs-check so a shared component graph (DAG) is visited
+    /// once, not exponentially re-traversed. A type's finiteness is intrinsic (path-independent), so only
+    /// `false` (finite) is cached; a cycle is detected via the on-path set.
+    finite_memo: HashMap<Ty, bool>,
+    /// Aggregate occurs-check (substitution/traversal) work charged so far (L7).
+    subst_work: u64,
+    /// Set once the L7 substitution/traversal budget is exceeded: the occurs-check then fails **closed**
+    /// (treats the type as potentially infinite / unverifiable) with one controlled diagnostic.
+    subst_exhausted: bool,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -761,6 +770,9 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         deferred_open_app_checks: Vec::new(),
         caps_work: 0,
         caps_exhausted: false,
+        finite_memo: HashMap::new(),
+        subst_work: 0,
+        subst_exhausted: false,
     };
     // Global scope (ScopeId 0) and native-builtin identities.
     a.model.scopes.push(ScopeInfo {
@@ -2137,13 +2149,46 @@ impl Analyzer {
     /// cycle detection via an on-path set `visiting`: a type revisited on the current path is
     /// infinite. Used to reject recursive generic instantiations (`record Loop<T>{x:Loop<Int>}`), which a
     /// finite value representation cannot hold (the generic analogue of the non-generic recursion ban).
+    /// Charges one unit of occurs-check (substitution/traversal) work against the aggregate L7 budget.
+    /// Returns whether work may continue; on exceed, sets `subst_exhausted` once and emits one controlled
+    /// diagnostic. The occurs-check fails **closed** once exhausted (treats the type as unverifiable).
+    fn charge_subst_work(&mut self) -> bool {
+        if self.subst_exhausted {
+            return false;
+        }
+        self.subst_work = self.subst_work.saturating_add(1);
+        if self.subst_work > self.generics_limits.max_substitution_work {
+            self.subst_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic finiteness analysis exceeded its work budget (limit {})",
+                    self.generics_limits.max_substitution_work
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Whether a type's structural expansion is **infinite** (reaches itself through value-typed
+    /// components). Memoized on proven-finite types so a shared component graph is visited once (not
+    /// exponentially); a cycle is detected via the on-path `visiting` set. Charges the aggregate L7
+    /// budget per edge and fails **closed** (treats the type as potentially infinite) once exhausted.
     fn type_is_infinite(&mut self, ty: Ty, visiting: &mut Vec<Ty>) -> bool {
         match ty {
             Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {}
             _ => return false,
         }
+        if self.finite_memo.get(&ty) == Some(&false) {
+            return false; // proven finite earlier — do not re-traverse a shared subgraph
+        }
         if visiting.contains(&ty) {
-            return true;
+            return true; // back-edge to a type on the current path: a cycle
+        }
+        if !self.charge_subst_work() {
+            return true; // budget exhausted: fail closed (cannot prove finiteness)
         }
         visiting.push(ty);
         let infinite = self
@@ -2151,6 +2196,10 @@ impl Analyzer {
             .into_iter()
             .any(|c| self.type_is_infinite(c, visiting));
         visiting.pop();
+        if !infinite {
+            // Finiteness is intrinsic and path-independent; cache it so shared references reuse it.
+            self.finite_memo.insert(ty, false);
+        }
         infinite
     }
 
@@ -4369,6 +4418,23 @@ mod tests {
             &format!("record Box<T> {{ v: T }}\nrecord Deep<T> {{ d: {ty} }}\nfn main() {{}}"),
             codes::GENERICS_SEMA_PENDING,
         );
+    }
+
+    #[test]
+    fn occurs_check_is_not_exponential_on_shared_dag() {
+        // A deep shared-DAG generic instantiation (each level references the previous twice) must be
+        // checked in LINEAR time via finiteness memoization; without it the occurs-check is 2^N and the
+        // compiler hangs. The structure is finite, so sema accepts it (this test hangs if the memoization
+        // regresses). The L7 aggregate budget additionally bounds the traversal fail-closed.
+        let mut src = String::from("record L0<T> { a: T }\n");
+        for i in 1..=40 {
+            src.push_str(&format!(
+                "record L{i}<T> {{ x: L{p}<T>, y: L{p}<T> }}\n",
+                p = i - 1
+            ));
+        }
+        src.push_str("fn f(z: L40<Int>) {}\nfn main() {}\n");
+        ok(&src);
     }
 
     #[test]
