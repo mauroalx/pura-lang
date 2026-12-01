@@ -333,6 +333,19 @@ impl CapabilitySet {
         self.0 & other.0 == self.0
     }
 
+    /// The intersection of two capability sets (capabilities present in both).
+    #[must_use]
+    pub const fn intersect(self, other: CapabilitySet) -> Self {
+        CapabilitySet(self.0 & other.0)
+    }
+
+    /// A full set of all closed-Alpha capabilities (used as the poison value so a prior error does not
+    /// cascade into a bound violation).
+    #[must_use]
+    pub const fn all() -> Self {
+        CapabilitySet(1 | 2 | 4 | 8)
+    }
+
     /// Builds a set from a list of capabilities.
     #[must_use]
     pub fn from_slice(caps: &[Capability]) -> Self {

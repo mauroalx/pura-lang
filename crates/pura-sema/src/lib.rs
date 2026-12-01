@@ -163,12 +163,6 @@ impl Ty {
     fn is_numeric(self) -> bool {
         matches!(self, Ty::Int | Ty::Float)
     }
-
-    /// Printability of a **primitive** type. Record printability is derived recursively from fields by
-    /// the analyzer (it needs the record table), so a bare `Ty::Record` is not printable on its own.
-    fn is_printable(self) -> bool {
-        matches!(self, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)
-    }
 }
 
 /// A resolved record type definition (A1.1): the declaration name and its ordered `(field, type)`
@@ -644,6 +638,21 @@ struct Analyzer {
     instance_index: HashMap<(GenericBase, Vec<Ty>), u32>,
     /// Ratified generics resource limits.
     generics_limits: crate::generics::GenericsLimits,
+    /// Memoized capability derivation: each type's effective `CapabilitySet` is computed once and
+    /// cached, so shared DAG descendants are visited once (no exponential re-traversal). Valid only after a
+    /// type's structure is final (records/enums after member resolution; instances at creation).
+    caps_memo: HashMap<Ty, crate::identity::CapabilitySet>,
+    /// Types currently on the derivation stack, for explicit cycle detection: a cycle is an
+    /// ill-formed type (rejected by the occurs-check); derivation fails **closed** (no capabilities), never
+    /// treating an incomplete traversal as capability satisfaction.
+    caps_visiting: Vec<Ty>,
+    /// True while resolving composite members: capability gating is **deferred** during this phase
+    /// because a referenced declaration may not have its members resolved yet (its emptiness is not a valid
+    /// empty declaration). Instances interned during this phase are validated by a dedicated later pass.
+    in_member_resolution: bool,
+    /// Bound checks deferred during member resolution: `(base, args, span)`. Validated once every
+    /// declaration's members are resolved, so capability derivation never runs over an incomplete type.
+    deferred_bound_checks: Vec<(GenericBase, Vec<Ty>, Span)>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -691,6 +700,10 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         instances: Vec::new(),
         instance_index: HashMap::new(),
         generics_limits: crate::generics::GenericsLimits::DEFAULT,
+        caps_memo: HashMap::new(),
+        caps_visiting: Vec::new(),
+        in_member_resolution: false,
+        deferred_bound_checks: Vec::new(),
     };
     // Global scope (ScopeId 0) and native-builtin identities.
     a.model.scopes.push(ScopeInfo {
@@ -781,9 +794,12 @@ impl Analyzer {
     fn run(&mut self, program: &Program) {
         // Composite types first: their names must be known to resolve signatures and each other's members.
         self.collect_composite_names(program); // (1) register all record + enum names (+ generic records)
-        self.resolve_composite_members(program); // (2) resolve record fields, enum payloads, generic fields
+        self.in_member_resolution = true; // (2) defer capability gating until all members are resolved
+        self.resolve_composite_members(program); // resolve record fields, enum payloads, generic fields
+        self.in_member_resolution = false;
         self.reject_recursive_composites(); // (3) reject cyclic non-generic composite graphs
         self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
+        self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
         self.collect_functions(program);
         self.collect_consts(program);
         self.check_bodies(program);
@@ -898,7 +914,33 @@ impl Analyzer {
             }
         }
         let mut out = Vec::with_capacity(params.len());
+        let mut seen: Vec<&str> = Vec::new();
         for p in params {
+            // A type parameter name must be unique within the declaration (a `HashMap` of names
+            // would otherwise silently let a duplicate shadow an earlier one) and must not collide with a
+            // primitive type name (which would make the name ambiguous in the body/signatures).
+            if seen.contains(&p.name.name.as_str()) {
+                self.error(
+                    codes::REDECLARATION,
+                    format!("duplicate type parameter `{}`", p.name.name),
+                    p.name.span,
+                );
+            } else {
+                seen.push(p.name.name.as_str());
+            }
+            if matches!(
+                p.name.name.as_str(),
+                "Int" | "Float" | "Bool" | "String" | "Unit"
+            ) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type parameter `{}` collides with a primitive type name",
+                        p.name.name
+                    ),
+                    p.name.span,
+                );
+            }
             let mut set = CapabilitySet::EMPTY;
             for b in &p.bounds {
                 let cap = match b.name.as_str() {
@@ -1546,30 +1588,70 @@ impl Analyzer {
             );
             return Ty::Error;
         }
-        // Capability gating: each concrete argument must satisfy its parameter's declared bounds.
-        let mut ok = true;
-        for (i, (&arg, &need)) in args.iter().zip(bounds.iter()).enumerate() {
-            if arg == Ty::Error {
-                ok = false; // a prior error already reported; fail closed without a cascade
-                continue;
-            }
-            if !need.is_subset_of(self.ty_capabilities(arg)) {
-                self.error(
-                    codes::GENERICS_SEMA_PENDING,
-                    format!(
-                        "type argument #{} of `{}` does not satisfy its declared bounds",
-                        i + 1,
-                        t.name
-                    ),
-                    t.args[i].span,
-                );
-                ok = false;
-            }
-        }
-        if !ok {
+        if args.contains(&Ty::Error) {
             return Ty::Error;
         }
+        // Capability gating: deferred during member resolution — a referenced declaration may not
+        // have its members resolved yet, so its capabilities are not derivable without risking vacuous
+        // truth over an empty declaration. Such instances are validated by `validate_deferred_bounds` once
+        // all members are resolved. Outside member resolution (function bodies / annotations), gate now.
+        if self.in_member_resolution {
+            self.deferred_bound_checks
+                .push((base, args.clone(), t.span));
+        } else {
+            let mut ok = true;
+            for (i, (&arg, &need)) in args.iter().zip(bounds.iter()).enumerate() {
+                if !need.is_subset_of(self.ty_capabilities(arg)) {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "type argument #{} of `{}` does not satisfy its declared bounds",
+                            i + 1,
+                            t.name
+                        ),
+                        t.args[i].span,
+                    );
+                    ok = false;
+                }
+            }
+            if !ok {
+                return Ty::Error;
+            }
+        }
         self.intern_instance(base, args, t.span)
+    }
+
+    /// Validates the capability bounds of every instantiation whose gating was deferred during member
+    /// resolution. Runs after all composite members are resolved, so capability derivation is
+    /// performed over complete declarations only (never vacuously over an empty field/payload list).
+    fn validate_deferred_bounds(&mut self) {
+        let checks = std::mem::take(&mut self.deferred_bound_checks);
+        for (base, args, span) in checks {
+            let bounds = match base {
+                GenericBase::Record(r) => self.generic_records[r as usize].params.clone(),
+                GenericBase::Enum(e) => self.generic_enums[e as usize].params.clone(),
+            };
+            let name = match base {
+                GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+                GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+            };
+            for (i, (&arg, &need)) in args.iter().zip(bounds.iter()).enumerate() {
+                if arg == Ty::Error {
+                    continue;
+                }
+                if !need.is_subset_of(self.ty_capabilities(arg)) {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "type argument #{} of `{}` does not satisfy its declared bounds",
+                            i + 1,
+                            name
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
     }
 
     /// Syntactic `App`-nesting depth of a type reference (0 for a leaf, 1 + deepest arg for an application).
@@ -1619,47 +1701,6 @@ impl Analyzer {
                 .any(|a| Self::type_ref_mentions_param(a, param_map))
     }
 
-    /// A type is printable if it is a printable primitive, or a record all of whose fields are printable
-    /// (recursive; the record graph is acyclic, so this terminates). `Error` is printable (poison).
-    fn ty_is_printable(&self, ty: Ty) -> bool {
-        self.printable_b(ty, self.structural_budget())
-    }
-
-    /// A node-count budget bounds traversal through generic instances. Record/enum graphs are already
-    /// acyclic (`reject_recursive_composites`); a cyclic/over-deep generic instance (rejected separately by
-    /// the occurs-check) exhausts the budget and returns a poison-safe `true` instead of overflowing.
-    fn printable_b(&self, ty: Ty, budget: usize) -> bool {
-        if budget == 0 {
-            return true;
-        }
-        match ty {
-            Ty::Record(idx) => self.records[idx as usize]
-                .fields
-                .iter()
-                .all(|(_, fty)| self.printable_b(*fty, budget - 1)),
-            Ty::Enum(idx) => self.enums[idx as usize].variants.iter().all(|v| {
-                v.payloads
-                    .iter()
-                    .all(|pty| self.printable_b(*pty, budget - 1))
-            }),
-            Ty::Instance(id) => self
-                .instance_field_types(id)
-                .iter()
-                .all(|&fty| self.printable_b(fty, budget - 1)),
-            Ty::Param(k) => self
-                .param_bound(k)
-                .contains(crate::identity::Capability::Printable),
-            Ty::Error => true,
-            other => other.is_printable(),
-        }
-    }
-
-    /// Node-count budget for cycle-safe structural traversal: an acyclic walk visits each distinct
-    /// composite/instance at most once, so this bound is only exceeded by a cycle.
-    fn structural_budget(&self) -> usize {
-        self.records.len() + self.enums.len() + self.instances.len() + 2
-    }
-
     /// The declared bounds of the k-th parameter of the generic function body currently being checked
     /// (empty outside a generic body, or for an out-of-range index — fail-safe).
     fn param_bound(&self, k: u32) -> crate::identity::CapabilitySet {
@@ -1669,15 +1710,11 @@ impl Analyzer {
             .unwrap_or(crate::identity::CapabilitySet::EMPTY)
     }
 
-    /// Whether a type's structural expansion is **infinite** (its field/payload graph reaches itself). An
-    /// acyclic walk visits each distinct composite/instance once, so exceeding the node-count budget means a
-    /// cycle. Used to reject recursive generic instantiations (`record Loop<T> { x: Loop<Int> }`), which a
-    /// finite value representation cannot hold (the generic analogue of the non-generic recursion ban).
-    fn type_is_infinite(&self, ty: Ty, budget: usize) -> bool {
-        if budget == 0 {
-            return true;
-        }
-        let next: Vec<Ty> = match ty {
+    /// The structural component types of a composite: a record's field types, every payload of every
+    /// variant of an enum, or a generic instance's substituted components. Primitives/params/`Error` have
+    /// none. Deterministic order.
+    fn structural_components(&self, ty: Ty) -> Vec<Ty> {
+        match ty {
             Ty::Record(i) => self.records[i as usize]
                 .fields
                 .iter()
@@ -1689,18 +1726,105 @@ impl Analyzer {
                 .flat_map(|v| v.payloads.iter().copied())
                 .collect(),
             Ty::Instance(id) => self.instance_field_types(id),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The effective capability set a type provides — the **memoized, cycle-safe** structural derivation
+    /// — each distinct type is computed once and cached (`caps_memo`), so shared DAG descendants are
+    /// visited once (no exponential re-traversal). Cycles are detected explicitly (`caps_visiting`) and fail
+    /// **closed** (no capabilities): a type whose derivation cannot complete is **never** reported as
+    /// satisfying a bound. `Error` is poison (all capabilities, to avoid cascading a prior diagnostic).
+    fn ty_capabilities(&mut self, ty: Ty) -> crate::identity::CapabilitySet {
+        use crate::identity::CapabilitySet;
+        if let Some(&c) = self.caps_memo.get(&ty) {
+            return c;
+        }
+        if ty == Ty::Error {
+            return CapabilitySet::all();
+        }
+        if self.caps_visiting.contains(&ty) {
+            // On a cycle the type is ill-formed (the occurs-check rejects it separately); derivation fails
+            // closed — an incomplete traversal is NOT evidence of capability satisfaction.
+            return CapabilitySet::EMPTY;
+        }
+        self.caps_visiting.push(ty);
+        let result = self.compute_caps(ty);
+        self.caps_visiting.pop();
+        self.caps_memo.insert(ty, result);
+        result
+    }
+
+    /// Computes a type's capabilities structurally (helper for the memoized [`Self::ty_capabilities`]).
+    fn compute_caps(&mut self, ty: Ty) -> crate::identity::CapabilitySet {
+        use crate::identity::{primitive_capabilities, Capability, CapabilitySet};
+        match ty {
+            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit => primitive_capabilities(ty),
+            Ty::Param(k) => self.param_bound(k),
+            Ty::Error => CapabilitySet::all(),
+            Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {
+                // A composite structurally supports Equatable/Hashable/Printable (never Comparable — no
+                // aggregate ordering), and only keeps a capability every component also provides.
+                let base_supported = CapabilitySet::from_slice(&[
+                    Capability::Equatable,
+                    Capability::Hashable,
+                    Capability::Printable,
+                ]);
+                let mut result = base_supported;
+                for comp in self.structural_components(ty) {
+                    result = result.intersect(self.ty_capabilities(comp));
+                    if result == CapabilitySet::EMPTY {
+                        break; // nothing left to lose
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    fn ty_is_equatable(&mut self, ty: Ty) -> bool {
+        self.ty_capabilities(ty)
+            .contains(crate::identity::Capability::Equatable)
+    }
+
+    fn ty_is_printable(&mut self, ty: Ty) -> bool {
+        self.ty_capabilities(ty)
+            .contains(crate::identity::Capability::Printable)
+    }
+
+    fn ty_is_comparable(&mut self, ty: Ty) -> bool {
+        self.ty_capabilities(ty)
+            .contains(crate::identity::Capability::Comparable)
+    }
+
+    /// Whether a type's structural expansion is **infinite** (its component graph reaches itself). Explicit
+    /// cycle detection via an on-path set `visiting`: a type revisited on the current path is
+    /// infinite. Used to reject recursive generic instantiations (`record Loop<T>{x:Loop<Int>}`), which a
+    /// finite value representation cannot hold (the generic analogue of the non-generic recursion ban).
+    fn type_is_infinite(&self, ty: Ty, visiting: &mut Vec<Ty>) -> bool {
+        match ty {
+            Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {}
             _ => return false,
-        };
-        next.iter().any(|&s| self.type_is_infinite(s, budget - 1))
+        }
+        if visiting.contains(&ty) {
+            return true;
+        }
+        visiting.push(ty);
+        let infinite = self
+            .structural_components(ty)
+            .into_iter()
+            .any(|c| self.type_is_infinite(c, visiting));
+        visiting.pop();
+        infinite
     }
 
     /// Rejects recursive generic instantiations (one controlled diagnostic per offending generic base).
-    /// Runs after member resolution so every instance's substituted field graph is known.
+    /// Runs after member resolution so every instance's substituted component graph is known.
     fn reject_infinite_instances(&mut self) {
-        let budget = self.structural_budget();
         let mut seen_bases: Vec<GenericBase> = Vec::new();
         for id in 0..self.instances.len() as u32 {
-            if self.type_is_infinite(Ty::Instance(id), budget) {
+            let mut visiting = Vec::new();
+            if self.type_is_infinite(Ty::Instance(id), &mut visiting) {
                 let base = self.instances[id as usize].base;
                 if !seen_bases.contains(&base) {
                     seen_bases.push(base);
@@ -1726,115 +1850,6 @@ impl Analyzer {
                 span,
             );
         }
-    }
-
-    /// Whether `ty` is `Equatable` (A1.2 / CP6): every primitive is Equatable (Int/Bool/Str/Unit, and
-    /// Float via IEEE); a composite is Equatable iff **all** its field / variant-payload component types are
-    /// Equatable (recursive; the composite graph is acyclic so this terminates). `Error` is Equatable
-    /// (poison). This is the **same rule** the bytecode verifier derives over the type-def section (CP6/R3),
-    /// keeping semantic analysis and verification consistent.
-    fn ty_is_equatable(&self, ty: Ty) -> bool {
-        self.equatable_b(ty, self.structural_budget())
-    }
-
-    fn equatable_b(&self, ty: Ty, budget: usize) -> bool {
-        if budget == 0 {
-            return true;
-        }
-        match ty {
-            Ty::Record(idx) => self.records[idx as usize]
-                .fields
-                .iter()
-                .all(|(_, fty)| self.equatable_b(*fty, budget - 1)),
-            Ty::Enum(idx) => self.enums[idx as usize].variants.iter().all(|v| {
-                v.payloads
-                    .iter()
-                    .all(|pty| self.equatable_b(*pty, budget - 1))
-            }),
-            Ty::Instance(id) => self
-                .instance_field_types(id)
-                .iter()
-                .all(|&fty| self.equatable_b(fty, budget - 1)),
-            Ty::Param(k) => self
-                .param_bound(k)
-                .contains(crate::identity::Capability::Equatable),
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => true,
-        }
-    }
-
-    /// Whether `ty` is `Hashable` (A1.3): `Int`/`Bool`/`Str` are Hashable primitives; `Float`/`Unit` are
-    /// not; a composite/instance is Hashable iff **all** its component types are Hashable (so a `Float`
-    /// anywhere makes it non-Hashable). `Error` is Hashable (poison). Mirrors `primitive_capabilities`.
-    fn ty_is_hashable(&self, ty: Ty) -> bool {
-        self.hashable_b(ty, self.structural_budget())
-    }
-
-    fn hashable_b(&self, ty: Ty, budget: usize) -> bool {
-        use crate::identity::{primitive_capabilities, Capability};
-        if budget == 0 {
-            return true;
-        }
-        match ty {
-            Ty::Record(idx) => self.records[idx as usize]
-                .fields
-                .iter()
-                .all(|(_, fty)| self.hashable_b(*fty, budget - 1)),
-            Ty::Enum(idx) => self.enums[idx as usize].variants.iter().all(|v| {
-                v.payloads
-                    .iter()
-                    .all(|pty| self.hashable_b(*pty, budget - 1))
-            }),
-            Ty::Instance(id) => self
-                .instance_field_types(id)
-                .iter()
-                .all(|&fty| self.hashable_b(fty, budget - 1)),
-            Ty::Param(k) => self.param_bound(k).contains(Capability::Hashable),
-            Ty::Error => true,
-            other => primitive_capabilities(other).contains(Capability::Hashable),
-        }
-    }
-
-    /// Whether `ty` is `Comparable` (A1.3): exactly the primitive domain `{Int, Float, String}`.
-    /// `Bool`, `Unit`, records, enums and generic instances are **not** Comparable (no composite/aggregate
-    /// ordering in this subset). `Error` is Comparable (poison).
-    fn ty_is_comparable(&self, ty: Ty) -> bool {
-        use crate::identity::{primitive_capabilities, Capability};
-        match ty {
-            Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => false,
-            Ty::Param(k) => self.param_bound(k).contains(Capability::Comparable),
-            Ty::Error => true,
-            other => primitive_capabilities(other).contains(Capability::Comparable),
-        }
-    }
-
-    /// The effective capability set a concrete type provides (structural capability derivation restricted to
-    /// closed types). Used for bound entailment at instantiation: a type argument may be supplied for a
-    /// bounded parameter iff its derived capabilities include the parameter's bounds.
-    fn ty_capabilities(&self, ty: Ty) -> crate::identity::CapabilitySet {
-        use crate::identity::{Capability, CapabilitySet};
-        if ty == Ty::Error {
-            // Poison: provides everything so a prior error does not cascade into a bound violation.
-            return CapabilitySet::from_slice(&[
-                Capability::Equatable,
-                Capability::Hashable,
-                Capability::Comparable,
-                Capability::Printable,
-            ]);
-        }
-        let mut caps = CapabilitySet::EMPTY;
-        if self.ty_is_equatable(ty) {
-            caps = caps.with(Capability::Equatable);
-        }
-        if self.ty_is_hashable(ty) {
-            caps = caps.with(Capability::Hashable);
-        }
-        if self.ty_is_comparable(ty) {
-            caps = caps.with(Capability::Comparable);
-        }
-        if self.ty_is_printable(ty) {
-            caps = caps.with(Capability::Printable);
-        }
-        caps
     }
 
     /// The concrete (substituted) component types of a generic instance: a record's fields, or every
@@ -2670,10 +2685,11 @@ impl Analyzer {
         self.intern_instance(GenericBase::Record(gid), args, span)
     }
 
-    /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Bounded
-    /// against the structural budget so a (separately-rejected) cyclic instance cannot diverge here.
+    /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Depth-
+    /// capped so a (separately-rejected) cyclic instance cannot diverge here. 64 exceeds the ratified max
+    /// instantiation depth (L4=32), so a well-formed type always renders fully.
     fn ty_display(&self, ty: Ty) -> String {
-        self.ty_display_b(ty, self.structural_budget())
+        self.ty_display_b(ty, 64)
     }
 
     fn ty_display_b(&self, ty: Ty, budget: usize) -> String {
@@ -3563,6 +3579,79 @@ mod tests {
     fn bound_satisfied_ok() {
         // `Int` is `Hashable`, so it satisfies the bound.
         ok("record Keyed<K: Hashable> { k: K }\nfn main() { let x = Keyed::<Int> { k: 1 } }");
+    }
+
+    // ---- memoized, cycle-safe capability derivation ----
+
+    #[test]
+    fn shared_dag_capability_derivation_is_not_exponential() {
+        // A diamond-shared record DAG N levels deep. With memoization each level's capabilities are
+        // computed once (linear). A per-path traversal would attempt ~2^N visits and this test would hang.
+        let n = 26;
+        let mut src = String::from("record L0 { a: Int }\n");
+        for i in 1..=n {
+            src.push_str(&format!("record L{i} {{ x: L{p}, y: L{p} }}\n", p = i - 1));
+        }
+        // `==` over the top type forces Equatable derivation across the whole shared DAG.
+        src.push_str(&format!(
+            "fn f(p: L{n}, q: L{n}) -> Bool {{ return p == q }}\nfn main() {{}}\n"
+        ));
+        ok(&src);
+    }
+
+    #[test]
+    fn exhausted_or_cyclic_derivation_is_not_capability_satisfaction() {
+        // A recursive generic instantiation is rejected (occurs-check) and its derivation fails
+        // closed — it must never be accepted as satisfying a bound via an incomplete/cyclic traversal.
+        err_has(
+            "record Node<T: Hashable> { v: T }\nrecord Loop<T> { n: Loop<Int> }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    // ---- capability derivation over complete declarations only ----
+
+    #[test]
+    fn capability_not_derived_over_incomplete_declaration() {
+        // `Box<Int>` contains a `Float`, so it is NOT Hashable; `Key<Box<Int>>` must be rejected
+        // regardless of declaration order (derivation runs over resolved members, never empty ones).
+        let bad = codes::GENERICS_SEMA_PENDING;
+        err_has(
+            "record Consumer { key: Key<Box<Int>> }\nrecord Key<T: Hashable> { value: T }\nrecord Box<T> { value: Float }\nfn main() {}",
+            bad,
+        );
+        // Permutation: a different declaration order gives the same rejection.
+        err_has(
+            "record Box<T> { value: Float }\nrecord Key<T: Hashable> { value: T }\nrecord Consumer { key: Key<Box<Int>> }\nfn main() {}",
+            bad,
+        );
+    }
+
+    #[test]
+    fn deferred_bound_valid_case_still_accepted() {
+        // A field-position instantiation whose argument DOES satisfy the bound is accepted (the deferred
+        // validation must not reject a valid program).
+        ok("record Holder { k: Key<Int> }\nrecord Key<T: Hashable> { value: T }\nfn main() {}");
+    }
+
+    // ---- generic parameter declaration validation ----
+
+    #[test]
+    fn duplicate_type_parameter_rejected() {
+        err_has(
+            "record Pair<T, T> { first: T, second: T }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+        err_has("fn f<T, T>(x: T) {}\nfn main() {}", codes::REDECLARATION);
+        err_has("enum E<T, T> { V(T) }\nfn main() {}", codes::REDECLARATION);
+    }
+
+    #[test]
+    fn type_parameter_colliding_with_primitive_rejected() {
+        err_has(
+            "record R<Int> { x: Int }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
     }
 
     #[test]
