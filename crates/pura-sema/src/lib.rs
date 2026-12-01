@@ -4371,6 +4371,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn type_params_per_decl_limit_integration() {
+        // L1 (positive + negative, integration): exactly the limit (16) of type parameters on one
+        // declaration is accepted; the limit + 1 (17) is rejected through the analyzer.
+        let ps16 = (0..16)
+            .map(|i| format!("P{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ok(&format!("record R<{ps16}> {{ x: Int }}\nfn main() {{}}"));
+        let ps17 = (0..17)
+            .map(|i| format!("P{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        err_has(
+            &format!("record R<{ps17}> {{ x: Int }}\nfn main() {{}}"),
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
     // ---- TypeExpr Inc-2: generic enum payloads that are open applications (cross-feature) ----
     #[test]
     fn open_application_enum_match_bind_and_field_access() {
