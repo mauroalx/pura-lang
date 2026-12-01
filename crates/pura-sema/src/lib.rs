@@ -5092,6 +5092,19 @@ mod tests {
     }
 
     #[test]
+    fn nested_symbolic_application_stays_symbolic() {
+        // A nested symbolic application (`Box<T>` inside `Pair<T, Box<T>>`) inside a generic body must stay
+        // symbolic at every level — neither the outer `Pair<..>` nor the inner `Box<T>` enters the concrete
+        // universe.
+        let m = model_of(
+            "record Box<T> { value: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+             fn f<T>(x: Pair<T, Box<T>>) -> Pair<T, Box<T>> { return x }\nfn main() {}\n",
+        );
+        assert!(m.instances().is_empty(), "got {:?}", m.instances());
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
     fn symbolic_identities_do_not_collide_across_generic_functions() {
         // Two generic functions each construct `Box<T>` with their own `T`; neither becomes a concrete
         // instance, and the concrete universe stays empty.
