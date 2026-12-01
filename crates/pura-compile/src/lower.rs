@@ -1158,7 +1158,11 @@ mod tests {
         // `() == ()` lowers end-to-end (no E0026): both operands are evaluated (the two calls to `u`),
         // then the constant result is loaded — there is no Unit comparison opcode.
         let r = lower("fn u() {}\nfn main() { let b = u() == u(); }");
-        assert!(!r.diagnostics.has_errors(), "unexpected: {:?}", r.diagnostics);
+        assert!(
+            !r.diagnostics.has_errors(),
+            "unexpected: {:?}",
+            r.diagnostics
+        );
         let main = (0..)
             .map_while(|i| r.module.function(FuncIdx(i)))
             .find(|f| f.name == "main")
@@ -1175,7 +1179,9 @@ mod tests {
         );
         // Result is a loaded constant, not a comparison opcode.
         assert!(
-            main.code.iter().any(|i| matches!(i, Instr::LoadConst { .. })),
+            main.code
+                .iter()
+                .any(|i| matches!(i, Instr::LoadConst { .. })),
             "Unit `==` loads a constant Bool: {:?}",
             main.code
         );

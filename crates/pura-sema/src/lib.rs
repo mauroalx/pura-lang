@@ -188,15 +188,23 @@ pub struct EnumVariantDef {
     pub payloads: Vec<Ty>,
 }
 
-/// An open field type of a generic record definition (A1.3): either the k-th type parameter of the
-/// enclosing declaration, or a fully closed (parameter-free) resolved type. A parameter-dependent nested
-/// application (`Box<T>`) is **not** represented here — such a field is fail-closed in this checkpoint.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// An open type expression in a generic declaration (A1.3) — the semantic `TypeExpr` model. A slot
+/// (record field, enum payload, or generic-function parameter/return) is one of:
+/// `Param(k)` (the k-th type parameter of the enclosing scope), `Closed(ty)` (a fully parameter-free
+/// resolved type — the closed leaf, including an already-interned closed instance), or
+/// `App(base, args)` (an **open** application such as `Box<T>` = `App(Box, [Param(0)])`, where at least
+/// one argument mentions a parameter). A *closed* application (`Box<Int>`) canonicalizes eagerly to
+/// `Closed(Ty::Instance(..))`; only open applications use `App`. Substitution of concrete arguments
+/// turns a `TypeExpr` into a concrete [`Ty`] (see [`Analyzer::subst_field`]). Node count and `App`
+/// nesting depth are bounded (L5 / L4) at construction.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum FieldTy {
-    /// The k-th type parameter of the enclosing generic declaration.
+    /// The k-th type parameter of the enclosing generic declaration/function.
     Param(u32),
-    /// A closed (parameter-free) resolved type.
+    /// A closed (parameter-free) resolved type — the closed leaf.
     Closed(Ty),
+    /// An **open** generic application `base<args...>` where at least one argument mentions a parameter.
+    App(GenericBase, Vec<FieldTy>),
 }
 
 /// A generic record definition (A1.3): the declaration name, the ordered bounds of its type parameters,
@@ -649,6 +657,9 @@ struct Analyzer {
     /// Bound checks deferred during member resolution: `(base, args, span)`. Validated once every
     /// declaration's members are resolved, so capability derivation never runs over an incomplete type.
     deferred_bound_checks: Vec<(GenericBase, Vec<Ty>, Span)>,
+    /// Generic bases already reported as recursively instantiated (so the member-resolution and the
+    /// post-body occurs-check sweeps report each offending base at most once).
+    recursive_reported: Vec<GenericBase>,
     /// Aggregate capability-derivation work charged so far (L9). Every query (including a memoized hit and
     /// every edge traversed) charges this counter, so the total derivation work is
     /// globally bounded, not just per path.
@@ -706,6 +717,7 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
         caps_memo: HashMap::new(),
         in_member_resolution: false,
         deferred_bound_checks: Vec::new(),
+        recursive_reported: Vec::new(),
         caps_work: 0,
         caps_exhausted: false,
     };
@@ -807,6 +819,10 @@ impl Analyzer {
         self.collect_functions(program);
         self.collect_consts(program);
         self.check_bodies(program);
+        // A second occurs-check sweep now that body analysis has interned any use-site instances (e.g.
+        // `Bad<Int>` from a signature/annotation): a recursive generic instantiated only at a use site is
+        // rejected at the semantic level, not merely fail-closed at lowering. Deduplicated by base.
+        self.reject_infinite_instances();
         self.check_main(program);
         // Publish the composite tables to the model for lowering.
         self.model.record_defs = self.records.clone();
@@ -1010,6 +1026,7 @@ impl Analyzer {
                         .enumerate()
                         .map(|(k, p)| (p.name.name.clone(), k as u32))
                         .collect();
+                    let encl_bounds = self.generic_records[gid as usize].params.clone();
                     let mut fields: Vec<(String, FieldTy)> = Vec::new();
                     for fd in &r.fields {
                         if fields.iter().any(|(n, _)| n == &fd.name.name) {
@@ -1023,7 +1040,8 @@ impl Analyzer {
                             );
                             continue;
                         }
-                        let fty = self.resolve_generic_field(&fd.ty, &param_map);
+                        let fty =
+                            self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
                         fields.push((fd.name.name.clone(), fty));
                     }
                     self.generic_records[gid as usize].fields = fields;
@@ -1065,6 +1083,7 @@ impl Analyzer {
                         .enumerate()
                         .map(|(k, p)| (p.name.name.clone(), k as u32))
                         .collect();
+                    let encl_bounds = self.generic_enums[geid as usize].params.clone();
                     let mut variants: Vec<(String, Vec<FieldTy>)> = Vec::new();
                     for v in &e.variants {
                         if variants.iter().any(|(n, _)| n == &v.name.name) {
@@ -1081,7 +1100,7 @@ impl Analyzer {
                         let payloads: Vec<FieldTy> = v
                             .payloads
                             .iter()
-                            .map(|p| self.resolve_generic_field(p, &param_map))
+                            .map(|p| self.resolve_generic_field(p, &param_map, &encl_bounds, true))
                             .collect();
                         variants.push((v.name.name.clone(), payloads));
                     }
@@ -1213,10 +1232,10 @@ impl Analyzer {
                 let param_types: Vec<FieldTy> = f
                     .params
                     .iter()
-                    .map(|p| self.resolve_generic_field(&p.ty, &param_map))
+                    .map(|p| self.resolve_generic_field(&p.ty, &param_map, &params, false))
                     .collect();
                 let ret = f.ret.as_ref().map_or(FieldTy::Closed(Ty::Unit), |t| {
-                    self.resolve_generic_field(t, &param_map)
+                    self.resolve_generic_field(t, &param_map, &params, false)
                 });
                 let geid = self.generic_funcs.len() as u32;
                 self.generic_func_index.insert(f.name.name.clone(), geid);
@@ -1343,10 +1362,14 @@ impl Analyzer {
 
     /// The abstract body type of an open function parameter/return type: a type parameter becomes the
     /// abstract `Ty::Param(k)` (valid only inside this body); a closed type is itself.
-    fn field_to_abstract(fty: FieldTy) -> Ty {
+    fn field_to_abstract(fty: &FieldTy) -> Ty {
         match fty {
-            FieldTy::Param(k) => Ty::Param(k),
-            FieldTy::Closed(t) => t,
+            FieldTy::Param(k) => Ty::Param(*k),
+            FieldTy::Closed(t) => *t,
+            // Open applications in a generic *function* signature/body are a later checkpoint (the body
+            // type-checker works with concrete `Ty`, which cannot hold an open application). The function
+            // resolver fail-closes on such a parameter, so this arm is not reached in this checkpoint.
+            FieldTy::App(..) => Ty::Error,
         }
     }
 
@@ -1366,10 +1389,10 @@ impl Analyzer {
             .iter()
             .map(|p| p.name.name.clone())
             .collect();
-        self.current_ret = Self::field_to_abstract(def.ret);
+        self.current_ret = Self::field_to_abstract(&def.ret);
         self.scopes.clear();
         self.push_scope();
-        for (p, &pty) in f.params.iter().zip(def.param_types.iter()) {
+        for (p, pty) in f.params.iter().zip(def.param_types.iter()) {
             let ty = Self::field_to_abstract(pty);
             self.declare(&p.name, ty, BindKind::Param);
         }
@@ -1667,13 +1690,20 @@ impl Analyzer {
         }
     }
 
-    /// Resolves a field type of a **generic** record declaration into an open [`FieldTy`]. A bare parameter
-    /// name becomes `Param(k)`; a fully closed type becomes `Closed(ty)`. A **parameter-dependent** nested
-    /// application (e.g. `Box<T>`) is not represented in this checkpoint and is fail-closed.
+    /// Resolves a declaration slot (record field, enum payload, or generic-function parameter/return)
+    /// into an open [`FieldTy`] — the `TypeExpr` model. A bare parameter name → `Param(k)`; a fully
+    /// closed type → `Closed(ty)`; an **open** application (`Box<T>`, mentioning a parameter) →
+    /// `App(base, args)` when `allow_open_app` (records/enums). `encl_bounds` are the enclosing
+    /// declaration's parameter bounds, used for the symbolic bound entailment of open applications.
+    /// In a generic **function** signature (`!allow_open_app`) an open application is fail-closed (the
+    /// body type-checker works with concrete `Ty`, which cannot hold an open application — a later
+    /// checkpoint). `App` nesting depth (L4) and node count (L5) are enforced before construction.
     fn resolve_generic_field(
         &mut self,
         t: &pura_ast::TypeRef,
         param_map: &HashMap<String, u32>,
+        encl_bounds: &[crate::identity::CapabilitySet],
+        allow_open_app: bool,
     ) -> FieldTy {
         if t.args.is_empty() {
             if let Some(&k) = param_map.get(&t.name) {
@@ -1681,19 +1711,146 @@ impl Analyzer {
             }
             return FieldTy::Closed(self.resolve_type(t));
         }
-        if Self::type_ref_mentions_param(t, param_map) {
+        // Application. A CLOSED application (no parameter mentioned) resolves eagerly to a concrete type.
+        if !Self::type_ref_mentions_param(t, param_map) {
+            return FieldTy::Closed(self.resolve_type(t));
+        }
+        // OPEN application (mentions a parameter).
+        if !allow_open_app {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
                 format!(
-                    "parameter-dependent generic field type `{}` is not yet supported (A1.3 in progress)",
+                    "parameter-dependent generic type `{}` is not yet supported in a generic function signature (A1.3 in progress)",
                     t.render()
                 ),
                 t.span,
             );
-            FieldTy::Closed(Ty::Error)
-        } else {
-            FieldTy::Closed(self.resolve_type(t))
+            return FieldTy::Closed(Ty::Error);
         }
+        // Enforce the App-nesting depth (L4) and node-count (L5) limits BEFORE building (checks precede
+        // construction and interning).
+        let depth = Self::type_app_depth(t);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                t.span,
+            );
+            return FieldTy::Closed(Ty::Error);
+        }
+        if u64::from(Self::type_ref_node_count(t))
+            > u64::from(self.generics_limits.max_type_expr_nodes)
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type expression too large (node limit {})",
+                    self.generics_limits.max_type_expr_nodes
+                ),
+                t.span,
+            );
+            return FieldTy::Closed(Ty::Error);
+        }
+        self.build_open_app(t, param_map, encl_bounds)
+    }
+
+    /// Builds an open application `TypeExpr` (`App(base, args)`), resolving the base to a generic
+    /// record/enum, checking arity, recursing into arguments, and discharging the **symbolic** bound
+    /// entailment: each argument's symbolic capabilities (a `Param(k)` provides the enclosing
+    /// declaration's k-th bound; a closed type its derived capabilities; a nested open application is
+    /// conservatively treated as providing nothing — fail-closed, refined in a later checkpoint) must
+    /// satisfy the base parameter's declared bound. Depth/node limits were already enforced by the caller.
+    fn build_open_app(
+        &mut self,
+        t: &pura_ast::TypeRef,
+        param_map: &HashMap<String, u32>,
+        encl_bounds: &[crate::identity::CapabilitySet],
+    ) -> FieldTy {
+        let (base, base_bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
+            (
+                GenericBase::Record(gid),
+                self.generic_records[gid as usize].params.clone(),
+            )
+        } else if let Some(&geid) = self.generic_enum_index.get(&t.name) {
+            (
+                GenericBase::Enum(geid),
+                self.generic_enums[geid as usize].params.clone(),
+            )
+        } else {
+            let msg = if self.record_index.contains_key(&t.name)
+                || self.enum_index.contains_key(&t.name)
+            {
+                format!(
+                    "type `{}` is not generic and takes no type arguments",
+                    t.name
+                )
+            } else {
+                format!("unknown generic type `{}`", t.name)
+            };
+            self.error(codes::GENERICS_SEMA_PENDING, msg, t.span);
+            return FieldTy::Closed(Ty::Error);
+        };
+        if t.args.len() != base_bounds.len() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type `{}` expects {} type argument(s), found {}",
+                    t.name,
+                    base_bounds.len(),
+                    t.args.len()
+                ),
+                t.span,
+            );
+            return FieldTy::Closed(Ty::Error);
+        }
+        let sub: Vec<FieldTy> = t
+            .args
+            .iter()
+            .map(|a| self.resolve_generic_field(a, param_map, encl_bounds, true))
+            .collect();
+        for (i, (arg, need)) in sub.iter().zip(base_bounds.iter()).enumerate() {
+            let provided = self.field_symbolic_caps(arg, encl_bounds);
+            if !need.is_subset_of(provided) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        t.name
+                    ),
+                    t.args[i].span,
+                );
+            }
+        }
+        FieldTy::App(base, sub)
+    }
+
+    /// The **symbolic** capability set an open type expression provides at declaration time: a `Param(k)`
+    /// provides the enclosing declaration's declared k-th bound; a closed type its derived capabilities; a
+    /// nested open application provides nothing (conservative / fail-closed — refined in a later checkpoint).
+    fn field_symbolic_caps(
+        &mut self,
+        fty: &FieldTy,
+        encl_bounds: &[crate::identity::CapabilitySet],
+    ) -> crate::identity::CapabilitySet {
+        match fty {
+            FieldTy::Param(k) => encl_bounds
+                .get(*k as usize)
+                .copied()
+                .unwrap_or(crate::identity::CapabilitySet::EMPTY),
+            FieldTy::Closed(t) => self.ty_capabilities(*t),
+            FieldTy::App(..) => crate::identity::CapabilitySet::EMPTY,
+        }
+    }
+
+    /// Total node count of a type reference (1 per node, summed over arguments), saturating.
+    fn type_ref_node_count(t: &pura_ast::TypeRef) -> u32 {
+        t.args.iter().fold(1u32, |acc, a| {
+            acc.saturating_add(Self::type_ref_node_count(a))
+        })
     }
 
     /// Whether a type reference mentions any of the enclosing declaration's type parameters (a bare
@@ -1717,7 +1874,7 @@ impl Analyzer {
     /// The structural component types of a composite: a record's field types, every payload of every
     /// variant of an enum, or a generic instance's substituted components. Primitives/params/`Error` have
     /// none. Deterministic order.
-    fn structural_components(&self, ty: Ty) -> Vec<Ty> {
+    fn structural_components(&mut self, ty: Ty) -> Vec<Ty> {
         match ty {
             Ty::Record(i) => self.records[i as usize]
                 .fields
@@ -1863,7 +2020,7 @@ impl Analyzer {
     /// cycle detection via an on-path set `visiting`: a type revisited on the current path is
     /// infinite. Used to reject recursive generic instantiations (`record Loop<T>{x:Loop<Int>}`), which a
     /// finite value representation cannot hold (the generic analogue of the non-generic recursion ban).
-    fn type_is_infinite(&self, ty: Ty, visiting: &mut Vec<Ty>) -> bool {
+    fn type_is_infinite(&mut self, ty: Ty, visiting: &mut Vec<Ty>) -> bool {
         match ty {
             Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {}
             _ => return false,
@@ -1884,16 +2041,26 @@ impl Analyzer {
     /// Runs after member resolution so every instance's substituted component graph is known.
     fn reject_infinite_instances(&mut self) {
         let mut seen_bases: Vec<GenericBase> = Vec::new();
-        for id in 0..self.instances.len() as u32 {
+        // Checking an instance substitutes its open-application fields, which can intern NEW closed
+        // instances (e.g. checking `Wrap<Int>` interns `Box<Int>`). Re-read the length each iteration so
+        // those are checked too. Interning is bounded by L3 (fail-closed), so the loop terminates.
+        let mut id = 0usize;
+        while id < self.instances.len() {
             let mut visiting = Vec::new();
-            if self.type_is_infinite(Ty::Instance(id), &mut visiting) {
-                let base = self.instances[id as usize].base;
+            if self.type_is_infinite(Ty::Instance(id as u32), &mut visiting) {
+                let base = self.instances[id].base;
                 if !seen_bases.contains(&base) {
                     seen_bases.push(base);
                 }
             }
+            id += 1;
         }
         for base in seen_bases {
+            // Report each offending base at most once across all occurs-check sweeps.
+            if self.recursive_reported.contains(&base) {
+                continue;
+            }
+            self.recursive_reported.push(base);
             let (span, name) = match base {
                 GenericBase::Record(r) => (
                     self.generic_record_spans[r as usize],
@@ -1917,36 +2084,56 @@ impl Analyzer {
     /// The concrete (substituted) component types of a generic instance: a record's fields, or every
     /// payload of every variant of an enum. Used by the structural capability derivations and the
     /// occurs-check; order is deterministic.
-    fn instance_field_types(&self, id: u32) -> Vec<Ty> {
-        let inst = &self.instances[id as usize];
-        match inst.base {
+    fn instance_field_types(&mut self, id: u32) -> Vec<Ty> {
+        let base = self.instances[id as usize].base;
+        let args = self.instances[id as usize].args.clone();
+        // Clone the open slots out first (dropping the immutable borrow of `self`), then substitute —
+        // substitution needs `&mut self` to intern nested closed applications.
+        let slots: Vec<FieldTy> = match base {
             GenericBase::Record(r) => self.generic_records[r as usize]
                 .fields
                 .iter()
-                .map(|(_, fty)| Self::subst_field(*fty, &inst.args))
+                .map(|(_, f)| f.clone())
                 .collect(),
             GenericBase::Enum(e) => self.generic_enums[e as usize]
                 .variants
                 .iter()
-                .flat_map(|(_, payloads)| {
-                    payloads.iter().map(|&p| Self::subst_field(p, &inst.args))
-                })
+                .flat_map(|(_, payloads)| payloads.iter().cloned())
                 .collect(),
-        }
+        };
+        slots
+            .iter()
+            .map(|f| self.subst_field(f, &args, Span::point(0)))
+            .collect()
     }
 
-    /// Substitutes concrete type arguments into an open field type.
-    fn subst_field(fty: FieldTy, args: &[Ty]) -> Ty {
+    /// Substitutes concrete type arguments into an open type expression, yielding a concrete [`Ty`].
+    /// `Param(k)` → the k-th argument; `Closed(t)` → `t`; `App(base, sub)` → the interned
+    /// `Ty::Instance` of `base` applied to the substituted sub-expressions (so an open application such as
+    /// `Box<T>` becomes `Box<Int>` when `T = Int`). Substitution interns (O(1) per node), so an open
+    /// application never leaves an un-interned open type in the concrete universe. If any
+    /// substituted argument is `Ty::Error`, the application collapses to `Ty::Error`.
+    fn subst_field(&mut self, fty: &FieldTy, args: &[Ty], span: Span) -> Ty {
         match fty {
-            FieldTy::Param(k) => args.get(k as usize).copied().unwrap_or(Ty::Error),
-            FieldTy::Closed(t) => t,
+            FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
+            FieldTy::Closed(t) => *t,
+            FieldTy::App(base, sub) => {
+                let sargs: Vec<Ty> = sub
+                    .iter()
+                    .map(|s| self.subst_field(s, args, span))
+                    .collect();
+                if sargs.contains(&Ty::Error) {
+                    return Ty::Error;
+                }
+                self.intern_instance(*base, sargs, span)
+            }
         }
     }
 
     /// The variant list of an enum-typed `ety` — a concrete `Ty::Enum` or a generic-enum `Ty::Instance` —
     /// as ordered `(variant name, substituted payload types)`. `None` when `ety` is not an enum type. Used
     /// by pattern resolution and exhaustiveness so both concrete and generic enums share one code path.
-    fn enum_view(&self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
+    fn enum_view(&mut self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
         match ety {
             Ty::Enum(e) => Some(
                 self.enums[e as usize]
@@ -1956,21 +2143,26 @@ impl Analyzer {
                     .collect(),
             ),
             Ty::Instance(id) => {
-                let inst = &self.instances[id as usize];
-                let GenericBase::Enum(ge) = inst.base else {
+                let base = self.instances[id as usize].base;
+                let args = self.instances[id as usize].args.clone();
+                let GenericBase::Enum(ge) = base else {
                     return None;
                 };
+                // Clone the variant slots out first, then substitute (needs `&mut self` to intern).
+                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
+                    .variants
+                    .iter()
+                    .map(|(n, pls)| (n.clone(), pls.clone()))
+                    .collect();
                 Some(
-                    self.generic_enums[ge as usize]
-                        .variants
-                        .iter()
+                    variants
+                        .into_iter()
                         .map(|(n, pls)| {
-                            (
-                                n.clone(),
-                                pls.iter()
-                                    .map(|&p| Self::subst_field(p, &inst.args))
-                                    .collect(),
-                            )
+                            let tys = pls
+                                .iter()
+                                .map(|p| self.subst_field(p, &args, Span::point(0)))
+                                .collect();
+                            (n, tys)
                         })
                         .collect(),
                 )
@@ -2496,7 +2688,7 @@ impl Analyzer {
             ok = false;
         } else {
             for (i, (pfty, (aty, aspan))) in open_payloads.iter().zip(arg_tys.iter()).enumerate() {
-                let expected = Self::subst_field(*pfty, &args);
+                let expected = self.subst_field(pfty, &args, *aspan);
                 if *aty != Ty::Error && expected != Ty::Error && *aty != expected {
                     let (ev, av) = (self.ty_display(expected), self.ty_display(*aty));
                     self.error(
@@ -2721,7 +2913,7 @@ impl Analyzer {
             }
         }
         for (dname, dfty) in &def.fields {
-            let expected = Self::subst_field(*dfty, &args);
+            let expected = self.subst_field(dfty, &args, Span::point(0));
             match value_tys.iter().find(|(n, _, _)| n == dname) {
                 None => self.error(
                     codes::RECORD_SHAPE,
@@ -2823,9 +3015,9 @@ impl Analyzer {
                     .fields
                     .iter()
                     .find(|(n, _)| n == &field.name)
-                    .map(|(_, t)| *t);
+                    .map(|(_, t)| t.clone());
                 match fty {
-                    Some(ft) => Self::subst_field(ft, &inst.args),
+                    Some(ft) => self.subst_field(&ft, &inst.args, span),
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -3183,7 +3375,7 @@ impl Analyzer {
 
     /// Whether the arms (as normalized patterns over the scrutinee type) cover every possible value. Uses
     /// the standard usefulness/exhaustiveness matrix algorithm, specialized to this batch's pattern kinds.
-    fn match_is_exhaustive(&self, arms: &[NPat], sty: Ty) -> bool {
+    fn match_is_exhaustive(&mut self, arms: &[NPat], sty: Ty) -> bool {
         let matrix: Vec<Vec<NPat>> = arms.iter().map(|p| vec![p.clone()]).collect();
         !self.matrix_non_exhaustive(&matrix, &[sty])
     }
@@ -3192,7 +3384,7 @@ impl Analyzer {
     /// some value uncovered. A finite type's signature (`Bool` = {true,false}; an enum = its variants) is
     /// checked constructor-by-constructor via specialization; any other type (infinite literals, records,
     /// `Unit`) can only be covered by a wildcard, so it reduces to the default matrix (fail-closed).
-    fn matrix_non_exhaustive(&self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
+    fn matrix_non_exhaustive(&mut self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
         let Some((&ty0, rest)) = tys.split_first() else {
             // No columns left: a value is uncovered iff no row remains to match it.
             return matrix.is_empty();
@@ -3448,7 +3640,7 @@ impl Analyzer {
             );
         } else {
             for (i, (pty, &aty)) in def.param_types.iter().zip(arg_tys.iter()).enumerate() {
-                let expected = Self::subst_field(*pty, &targs);
+                let expected = self.subst_field(pty, &targs, Span::point(0));
                 if aty != Ty::Error && expected != Ty::Error && aty != expected {
                     let (ev, av) = (self.ty_display(expected), self.ty_display(aty));
                     self.error(
@@ -3464,7 +3656,7 @@ impl Analyzer {
             }
         }
 
-        Self::subst_field(def.ret, &targs)
+        self.subst_field(&def.ret, &targs, Span::point(0))
     }
 
     /// Checks a call against a native-builtin signature (the one place native argument rules
@@ -3601,7 +3793,10 @@ mod tests {
     #[test]
     fn unit_is_not_comparable() {
         // Unit remains non-Comparable: `<` (ordering) is rejected.
-        err_has("fn u() {}\nfn main() { let a = u() < u(); }\n", codes::OPERAND_TYPE);
+        err_has(
+            "fn u() {}\nfn main() { let a = u() < u(); }\n",
+            codes::OPERAND_TYPE,
+        );
     }
 
     #[test]
@@ -3915,10 +4110,64 @@ mod tests {
     // ---- A1.3 generics: still fail-closed (later checkpoints) ----
 
     #[test]
-    fn parameter_dependent_field_is_fail_closed() {
-        // A field that is an open application of a parameter (`Box<T>`) is not yet supported.
+    fn open_application_record_field_is_accepted() {
+        // A record field that is an OPEN application of a parameter (`Box<T>`) is now represented as a
+        // `TypeExpr::App` and type-checks (previously fail-closed). `Box` is unbounded, so the symbolic
+        // bound entailment is trivially satisfied.
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { b: Box<T> }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_enum_payload_is_accepted() {
+        ok("record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_instantiates_and_derives_capabilities() {
+        // `Wrap<Int>` substitutes the open field `Box<T>` to the concrete instance `Box<Int>`, is
+        // Equatable (every component is), and equates — exercising substitution + interning + derivation
+        // of the open application on the real path (not just the declaration).
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { b: Box<T> }\n\
+            fn eq(a: Wrap<Int>, c: Wrap<Int>) -> Bool { return a == c }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_nested_recursion_is_rejected() {
+        // `Bad<T> { n: Bad<T> }` via an open application has no finite representation. Instantiated at a
+        // use site (`Bad<Int>`), it is rejected at the semantic level (the post-body occurs-check sweep).
         err_has(
-            "record Box<T> { v: T }\nrecord Wrap<T> { b: Box<T> }\nfn main() {}",
+            "record Bad<T> { n: Bad<T> }\nfn f(x: Bad<Int>) {}\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    #[test]
+    fn open_application_bound_entailment_is_enforced() {
+        // `Keyed<T>` requires `T: Hashable`; a field `Keyed<U>` where `U` is only `Equatable` must be
+        // rejected (symbolic entailment: U's bound does not satisfy Keyed's T: Hashable).
+        err_has(
+            "record Keyed<T: Hashable> { k: T }\nrecord Holder<U: Equatable> { h: Keyed<U> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn open_application_bound_entailment_accepts_sufficient_bound() {
+        // When the enclosing parameter's bound is sufficient (`U: Hashable` for `Keyed<T: Hashable>`),
+        // the open-application field is accepted.
+        ok("record Keyed<T: Hashable> { k: T }\nrecord Holder<U: Hashable> { h: Keyed<U> }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_depth_limit_is_enforced() {
+        // A deeply nested open application exceeding the L4 instantiation-depth limit (32) is rejected
+        // before construction.
+        let mut ty = String::from("T");
+        for _ in 0..40 {
+            ty = format!("Box<{ty}>");
+        }
+        err_has(
+            &format!("record Box<T> {{ v: T }}\nrecord Deep<T> {{ d: {ty} }}\nfn main() {{}}"),
             codes::GENERICS_SEMA_PENDING,
         );
     }
