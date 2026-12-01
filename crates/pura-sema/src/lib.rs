@@ -2222,10 +2222,14 @@ impl Analyzer {
             Capability::Hashable,
             Capability::Printable,
         ]);
-        // Stack frames: (type, expanded?). `on_path` holds composites currently being expanded, for cycle
-        // detection. `expanded == false` pushes children; `true` computes after children are memoized.
+        // Stack frames: (type, expanded?). `on_path` (a set → O(1) membership) holds composites currently
+        // being expanded, for cycle detection. `expanded == false` pushes children; `true` computes after
+        // children are memoized. Each composite's structural components are materialized **once** (cached in
+        // `components`) and reused at the compute step, so the substitution work they entail is done — and
+        // charged — once per node, not twice.
         let mut stack: Vec<(Ty, bool)> = vec![(root, false)];
-        let mut on_path: Vec<Ty> = Vec::new();
+        let mut on_path: HashSet<Ty> = HashSet::new();
+        let mut components: HashMap<Ty, Vec<Ty>> = HashMap::new();
         while let Some((ty, expanded)) = stack.pop() {
             if self.caps_memo.contains_key(&ty) {
                 continue;
@@ -2249,25 +2253,27 @@ impl Analyzer {
                     self.caps_memo.insert(ty, CapabilitySet::EMPTY);
                     continue;
                 }
-                on_path.push(ty);
+                on_path.insert(ty);
                 stack.push((ty, true));
-                for comp in self.structural_components(ty) {
+                let comps = self.structural_components(ty);
+                for comp in &comps {
                     if !self.charge_caps_work() {
                         // Budget exhausted mid-traversal: fail closed for everything still on the path.
                         self.caps_memo.insert(ty, CapabilitySet::EMPTY);
                         return;
                     }
-                    if !self.caps_memo.contains_key(&comp) {
-                        stack.push((comp, false));
+                    if !self.caps_memo.contains_key(comp) {
+                        stack.push((*comp, false));
                     }
                 }
+                components.insert(ty, comps);
             } else {
-                on_path.retain(|&t| t != ty);
+                on_path.remove(&ty);
                 let mut result = composite_supported;
-                for comp in self.structural_components(ty) {
+                for comp in components.get(&ty).into_iter().flatten() {
                     let cc = self
                         .caps_memo
-                        .get(&comp)
+                        .get(comp)
                         .copied()
                         .unwrap_or(CapabilitySet::EMPTY);
                     result = result.intersect(cc);
@@ -2373,10 +2379,13 @@ impl Analyzer {
         if self.finite_memo.get(&root) == Some(&false) {
             return false; // proven finite earlier — do not re-traverse a shared subgraph
         }
-        // `false` phase = pre-visit (discover + push children); `true` phase = post-visit (decide).
+        // `false` phase = pre-visit (discover + push children); `true` phase = post-visit (decide). Each
+        // composite's components are materialized **once** (cached in `components`) and reused at the decide
+        // step, so their substitution work is done — and charged to L7 — once per node, not twice.
         let mut stack: Vec<(Ty, bool)> = vec![(root, false)];
         let mut on_path: HashSet<Ty> = HashSet::new();
         let mut infinite: HashSet<Ty> = HashSet::new();
+        let mut components: HashMap<Ty, Vec<Ty>> = HashMap::new();
         while let Some((ty, post)) = stack.pop() {
             if self.finite_memo.get(&ty) == Some(&false) || infinite.contains(&ty) {
                 continue; // already decided (finite or infinite) — skip duplicate pushes
@@ -2395,20 +2404,23 @@ impl Analyzer {
                 // Single-stack LIFO DFS fully blackens a shared descendant before any sibling reaches it,
                 // so a node is `on_path` iff it is a genuine ancestor (no false cycles from duplicate
                 // pushes; the decided-check above skips the duplicates).
-                for comp in self.structural_components(ty) {
-                    if Self::is_occurs_composite(comp)
-                        && self.finite_memo.get(&comp) != Some(&false)
-                        && !infinite.contains(&comp)
+                let comps = self.structural_components(ty);
+                for comp in &comps {
+                    if Self::is_occurs_composite(*comp)
+                        && self.finite_memo.get(comp) != Some(&false)
+                        && !infinite.contains(comp)
                     {
-                        stack.push((comp, false));
+                        stack.push((*comp, false));
                     }
                 }
+                components.insert(ty, comps);
             } else {
                 on_path.remove(&ty);
-                let inf = self
-                    .structural_components(ty)
+                let inf = components
+                    .get(&ty)
                     .into_iter()
-                    .any(|c| infinite.contains(&c));
+                    .flatten()
+                    .any(|c| infinite.contains(c));
                 if inf {
                     infinite.insert(ty);
                 } else if !self.subst_exhausted {
@@ -4784,6 +4796,41 @@ mod tests {
             run.caps_work < (1 << 16),
             "capability derivation (L9) must also be near-linear; caps_work = {}",
             run.caps_work
+        );
+    }
+
+    #[test]
+    fn capability_derivation_work_is_linear_on_a_deep_chain() {
+        // Capability derivation over a deep record chain (R0 → R1 → … → R_{N-1}) must do work LINEAR in N
+        // (each node materialized + charged once; the on-path membership is a set, not a linear scan). A
+        // re-traversal or quadratic on-path cost would make the charged work grow super-linearly. We assert
+        // the charged L9 work for N and 2N scales ~linearly, deterministically (no wall-clock).
+        fn chain_eq(n: usize) -> String {
+            let mut s = String::new();
+            s.push_str(&format!("record R{} {{ v: Int }}\n", n - 1));
+            for i in 0..n - 1 {
+                s.push_str(&format!("record R{i} {{ x: R{} }}\n", i + 1));
+            }
+            // `a == b` on R0 triggers equality-capability derivation over the whole chain.
+            s.push_str("fn f(a: R0, b: R0) -> Bool { return a == b }\nfn main() {}\n");
+            s
+        }
+        let caps = |n: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", chain_eq(n));
+            assert!(!p.diagnostics.has_errors());
+            let run = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !run.diagnostics.has_errors(),
+                "{:?}",
+                run.diagnostics.semantic_ids()
+            );
+            run.caps_work
+        };
+        let (c_n, c_2n) = (caps(200), caps(400));
+        assert!(c_n > 0 && c_2n > 0);
+        assert!(
+            c_2n <= 3 * c_n,
+            "capability-derivation work must scale ~linearly with chain depth: caps(200)={c_n}, caps(400)={c_2n}"
         );
     }
 
