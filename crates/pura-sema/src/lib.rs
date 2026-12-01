@@ -3043,6 +3043,23 @@ impl Analyzer {
         arg_tys: &[(Ty, Span)],
     ) -> Ty {
         let geid = self.generic_enum_index[&enum_name.name];
+        // Bound the COMPLETE construction-inference operation against L8 **before** the metadata clone and
+        // the variant scan: finding the variant, cloning the declaration's variant/payload metadata, the
+        // payload inference, and the per-parameter bound checks are together bounded by the declaration's
+        // total payload nodes + type parameters + provided arguments. Charge up front (read the counts
+        // without cloning) and fail closed.
+        let n_payload_nodes: u64 = self.generic_enums[geid as usize]
+            .variants
+            .iter()
+            .map(|(_, p)| p.len() as u64)
+            .sum();
+        let n_params_decl = self.generic_enums[geid as usize].params.len() as u64;
+        let infer_cost = n_payload_nodes
+            .saturating_add(n_params_decl)
+            .saturating_add(arg_tys.len() as u64);
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
         let def = self.generic_enums[geid as usize].clone();
         let nparams = def.params.len();
         let Some((_, open_payloads)) = def
@@ -3061,13 +3078,6 @@ impl Analyzer {
             );
             return Ty::Error;
         };
-
-        // Bound the complete construction-inference operation against L8 (as for a generic call / record
-        // literal): payloads scanned to infer + per-parameter bound checks. Charge up front, fail closed.
-        let infer_cost = (open_payloads.len() + def.params.len()) as u64;
-        if !self.charge_infer_work(infer_cost) {
-            return Ty::Error;
-        }
 
         // Concrete type arguments: turbofish when given, else inferred from the payload argument types.
         let args: Vec<Ty> = if type_args.is_empty() {
@@ -3285,26 +3295,49 @@ impl Analyzer {
         span: Span,
     ) -> Ty {
         let gid = self.generic_record_index[&type_name.name];
-        let def = self.generic_records[gid as usize].clone();
-        let nparams = def.params.len();
-
-        // Bound the complete construction-inference operation against L8 (same aggregate budget as a
-        // generic call): scanning the fields to infer + the per-parameter bound checks. Charge up front
-        // and fail closed on exhaustion.
-        let infer_cost = (def.fields.len() + def.params.len()) as u64;
+        // Bound the COMPLETE construction-inference operation against L8 **before** doing any of it,
+        // including before cloning the declaration. Once the provided values are indexed by name (below),
+        // every step — the inference scan, the per-parameter bound checks, and the field-set validation —
+        // is linear in `declared fields + provided fields + type parameters`. Charge that bound up front
+        // (checked, saturating) and fail closed; the field count is read without cloning.
+        let n_fields = self.generic_records[gid as usize].fields.len();
+        let n_params_decl = self.generic_records[gid as usize].params.len();
+        let infer_cost = (n_fields as u64)
+            .saturating_add(value_tys.len() as u64)
+            .saturating_add(n_params_decl as u64);
         if !self.charge_infer_work(infer_cost) {
             return Ty::Error;
         }
+        let def = self.generic_records[gid as usize].clone();
+        let nparams = def.params.len();
+
+        // Index the provided values by field name ONCE (O(provided)), so no step performs a repeated linear
+        // scan. Duplicate provided fields are reported here (the quadratic pairwise comparison is gone); the
+        // first occurrence is kept (matching the previous first-match behavior).
+        let mut value_index: HashMap<&str, (Ty, Span)> = HashMap::with_capacity(value_tys.len());
+        for (n, t, sp) in value_tys {
+            if value_index.contains_key(n.as_str()) {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("duplicate field `{n}` in record literal"),
+                    *sp,
+                );
+            } else {
+                value_index.insert(n.as_str(), (*t, *sp));
+            }
+        }
+        // Declared field names, for the O(1) unknown-field check.
+        let declared_names: HashSet<&str> = def.fields.iter().map(|(n, _)| n.as_str()).collect();
 
         // Concrete type arguments: turbofish when given, else inferred from the field values.
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
             for (fname, fty) in &def.fields {
                 let FieldTy::Param(k) = fty else { continue };
-                if let Some((_, vty, vspan)) = value_tys.iter().find(|(n, _, _)| n == fname) {
+                if let Some(&(vty, vspan)) = value_index.get(fname.as_str()) {
                     match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(*vty),
-                        Some(prev) if prev != *vty && prev != Ty::Error && *vty != Ty::Error => {
+                        None => inferred[*k as usize] = Some(vty),
+                        Some(prev) if prev != vty && prev != Ty::Error && vty != Ty::Error => {
                             self.error(
                                 codes::GENERICS_SEMA_PENDING,
                                 format!(
@@ -3312,7 +3345,7 @@ impl Analyzer {
                                     *k + 1,
                                     type_name.name
                                 ),
-                                *vspan,
+                                vspan,
                             );
                             inferred[*k as usize] = Some(Ty::Error);
                         }
@@ -3375,20 +3408,11 @@ impl Analyzer {
             }
         }
 
-        // Field-set validation against the generic declaration, each value vs the SUBSTITUTED field type.
-        for i in 0..value_tys.len() {
-            for j in (i + 1)..value_tys.len() {
-                if value_tys[i].0 == value_tys[j].0 {
-                    self.error(
-                        codes::RECORD_SHAPE,
-                        format!("duplicate field `{}` in record literal", value_tys[j].0),
-                        value_tys[j].2,
-                    );
-                }
-            }
-        }
+        // Field-set validation against the generic declaration (each via the O(1) name index): unknown
+        // provided fields, then missing fields and each provided value vs the SUBSTITUTED field type.
+        // (Duplicate provided fields were already reported while building the index.)
         for (fname, _, fspan) in value_tys {
-            if !def.fields.iter().any(|(n, _)| n == fname) {
+            if !declared_names.contains(fname.as_str()) {
                 self.error(
                     codes::RECORD_SHAPE,
                     format!("record `{}` has no field `{}`", type_name.name, fname),
@@ -3398,19 +3422,19 @@ impl Analyzer {
         }
         for (dname, dfty) in &def.fields {
             let expected = self.subst_field(dfty, &args, Span::point(0));
-            match value_tys.iter().find(|(n, _, _)| n == dname) {
+            match value_index.get(dname.as_str()) {
                 None => self.error(
                     codes::RECORD_SHAPE,
                     format!("missing field `{}` for record `{}`", dname, type_name.name),
                     span,
                 ),
-                Some((_, vty, vspan)) => {
-                    if *vty != Ty::Error && expected != Ty::Error && *vty != expected {
-                        let (ev, vv) = (self.ty_display(expected), self.ty_display(*vty));
+                Some(&(vty, vspan)) => {
+                    if vty != Ty::Error && expected != Ty::Error && vty != expected {
+                        let (ev, vv) = (self.ty_display(expected), self.ty_display(vty));
                         self.error(
                             codes::RECORD_SHAPE,
                             format!("field `{dname}` expects `{ev}`, found `{vv}`"),
-                            *vspan,
+                            vspan,
                         );
                     }
                 }
@@ -5268,6 +5292,41 @@ mod tests {
         assert!(
             enm_fc.diagnostics.semantic_ids().iter().any(|g| g == &want),
             "enum-constructor inference must fail closed under a tiny L8 budget"
+        );
+    }
+
+    #[test]
+    fn inference_work_scales_linearly_with_field_count() {
+        // The L8 charge must have a demonstrable relation to the real work. Record-literal construction is
+        // now linear in the field count (value lookups are indexed; no repeated linear scan and no
+        // quadratic duplicate-field pass). Doubling the field count must roughly double the charged work —
+        // a quadratic relation would roughly quadruple it. Deterministic (no wall-clock).
+        fn program(k: usize) -> String {
+            // A GENERIC record (so construction runs the generic record-literal inference path that charges
+            // L8): field f0 is the type parameter, the rest are Int.
+            let fields = std::iter::once("f0: T".to_string())
+                .chain((1..k).map(|i| format!("f{i}: Int")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let inits = (0..k)
+                .map(|i| format!("f{i}: {i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("record R<T> {{ {fields} }}\nfn main() {{ let r = R {{ {inits} }} }}\n")
+        }
+        // Measure the charged inference work for K and 2K fields.
+        let work = |k: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", program(k));
+            assert!(!p.diagnostics.has_errors());
+            let run = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            run.infer_work
+        };
+        let (w_k, w_2k) = (work(20), work(40));
+        assert!(w_k > 0 && w_2k > 0, "inference work must be charged");
+        assert!(
+            w_2k <= 3 * w_k,
+            "charged work must scale ~linearly with field count (quadratic would be ~4x): \
+             work(20)={w_k}, work(40)={w_2k}"
         );
     }
 
