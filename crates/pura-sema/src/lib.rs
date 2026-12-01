@@ -33,6 +33,7 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+pub mod generics;
 pub mod identity;
 
 /// Stable semantic diagnostic codes (MILESTONE_0 §10/T-Q). The textual message may evolve;
