@@ -417,6 +417,166 @@ impl TypeTag {
     }
 }
 
+// ---- Generics type model (bytecode v4; A1.3) -------------------------------------------
+//
+// The v4 format (`docs/internals/bytecode-encoding.md`) extends v3
+// with generic type definitions, a canonical module instance table, function-owned open-`TypeExpr`
+// tables, and `TypeRef` operands. These types are the **in-memory** model; the exact little-endian
+// wire encoding and all staged structural/reference validation live in `encode`/`verify`. Identity is
+// positional (a def/instance is its index), never its name.
+
+/// A primitive leaf of a [`TypeExpr`] or [`InstanceArg`] (format v4). The five M0 primitive categories,
+/// with the **same** stable discriminant bytes as the primitive [`TypeTag`]s (`0x00..=0x04`), so v4
+/// primitives and v3 signature primitives share one byte encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PrimTy {
+    Unit,
+    Bool,
+    Int,
+    Float,
+    Str,
+}
+
+impl PrimTy {
+    /// The stable discriminant byte (`Unit=0 … Str=4`), identical to the primitive [`TypeTag`] bytes.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            PrimTy::Unit => 0,
+            PrimTy::Bool => 1,
+            PrimTy::Int => 2,
+            PrimTy::Float => 3,
+            PrimTy::Str => 4,
+        }
+    }
+
+    /// Decode a primitive byte, or `None` for a non-primitive/reserved value.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(PrimTy::Unit),
+            1 => Some(PrimTy::Bool),
+            2 => Some(PrimTy::Int),
+            3 => Some(PrimTy::Float),
+            4 => Some(PrimTy::Str),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            PrimTy::Unit => "Unit",
+            PrimTy::Bool => "Bool",
+            PrimTy::Int => "Int",
+            PrimTy::Float => "Float",
+            PrimTy::Str => "String",
+        }
+    }
+}
+
+/// A capability bitset (format v4): the static capabilities a type parameter is bounded by, or a type
+/// supports. `bit0 Equatable | bit1 Hashable | bit2 Comparable | bit3 Printable`; **bits 4..=7 are
+/// reserved and MUST be zero** (a set reserved bit is malformed bytecode). A bound of `0` is the
+/// unconstrained parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct CapabilityBits(pub u8);
+
+impl CapabilityBits {
+    pub const EQUATABLE: CapabilityBits = CapabilityBits(1 << 0);
+    pub const HASHABLE: CapabilityBits = CapabilityBits(1 << 1);
+    pub const COMPARABLE: CapabilityBits = CapabilityBits(1 << 2);
+    pub const PRINTABLE: CapabilityBits = CapabilityBits(1 << 3);
+    /// Bits that must be zero in a well-formed `CapabilityBits` (the reserved high nibble).
+    pub const RESERVED_MASK: u8 = 0xF0;
+
+    /// The empty (unconstrained) set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        CapabilityBits(0)
+    }
+
+    /// True iff no reserved bit is set (decode validity, format v4).
+    #[must_use]
+    pub const fn is_well_formed(self) -> bool {
+        self.0 & Self::RESERVED_MASK == 0
+    }
+
+    /// True iff every capability in `needed` is present in `self` (bound entailment: `needed ⊆ self`).
+    #[must_use]
+    pub const fn contains(self, needed: CapabilityBits) -> bool {
+        self.0 & needed.0 == needed.0
+    }
+
+    /// The union of two capability sets.
+    #[must_use]
+    pub const fn union(self, other: CapabilityBits) -> Self {
+        CapabilityBits(self.0 | other.0)
+    }
+
+    /// The intersection of two capability sets.
+    #[must_use]
+    pub const fn intersect(self, other: CapabilityBits) -> Self {
+        CapabilityBits(self.0 & other.0)
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// An **open** type expression (format v4): the form used in generic def slots, function signatures, and
+/// function-owned open-`TypeExpr` tables. It may contain `Param(k)` (the k-th parameter of the
+/// enclosing generic scope) and an inline `App` (a generic application whose arguments may themselves
+/// be open). A fully closed `TypeExpr` (no `Param`) canonicalizes to an [`InstanceEntry`]. Wire tags:
+/// `0x00..=0x04` prim, `0x06` `Param`, `0x07` `App` (`0x05` and `≥0x08` are rejected at decode).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum TypeExpr {
+    /// A primitive leaf.
+    Prim(PrimTy),
+    /// The k-th type parameter of the enclosing generic declaration/function.
+    Param(u16),
+    /// A generic application `base<args...>`: `base` indexes the module typedef table; `args.len()`
+    /// must equal `typedefs[base].n_params` (checked at decode/verify). `App` nesting depth is bounded
+    /// by L4 (`max_instantiation_depth`).
+    App { base: u32, args: Vec<TypeExpr> },
+}
+
+/// A **closed, canonical** argument of an [`InstanceEntry`] (format v4): a primitive, or a reference to a
+/// strictly-earlier canonical instance (giving structural sharing + the acyclic/occurs-check
+/// guarantee). It contains **no** `Param` and **no** inline `App`. Wire tags: `0x00..=0x04` prim,
+/// `0x08` `InstanceRef` (`instance_idx < this entry's index`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum InstanceArg {
+    Prim(PrimTy),
+    /// A nested composite argument: an earlier canonical instance (`idx < this entry's index`).
+    InstanceRef(u32),
+}
+
+/// A **closed canonical instance** in the module instance table (format v4): a generic base applied to
+/// ordered closed canonical arguments. The table is structurally interned (duplicate-free) and
+/// topologically ordered (every `InstanceRef` points to a strictly-earlier index). Its position is its
+/// `TypeInstanceId`; runtime composite values carry that id.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct InstanceEntry {
+    /// The generic base typedef index (`< n_typedefs`).
+    pub base: u32,
+    /// Ordered closed canonical arguments (`len == typedefs[base].n_params`).
+    pub args: Vec<InstanceArg>,
+}
+
+/// A construction/operand **type reference** (format v4), used by `NewRecord`/`NewEnum`. Either a closed
+/// canonical module instance, or an open expression resolved against the current activation's `tenv`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TypeRef {
+    /// Index into the MODULE `instances` table (closed, canonical). Non-generic code uses only this.
+    Instance(u32),
+    /// Index into the ENCLOSING FUNCTION's `type_exprs` table (open; resolved against `tenv`). Barred
+    /// in a non-generic function.
+    Open(u32),
+}
+
 /// One function's compiled body. `num_registers` is the size of the register window the function
 /// needs; it is filled by **register allocation in the compiler** (step 4), not here. Source
 /// mapping (instruction → span) is added in step 8.
