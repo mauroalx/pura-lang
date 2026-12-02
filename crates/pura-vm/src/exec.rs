@@ -19,7 +19,10 @@
 
 use std::io::Write;
 
-use pura_bytecode::{ops, ops::ArithError, FuncIdx, Instr, Reg, TypeTag, ValTy, Verified};
+use pura_bytecode::{
+    ops, ops::ArithError, FuncIdx, Instr, PrimTy, Reg, TypeExpr, TypeRef, TypeResolver, ValTy,
+    Verified,
+};
 
 use crate::error::VmError;
 use crate::frame::{ExecState, Frame};
@@ -27,6 +30,20 @@ use crate::heap::Obj;
 use crate::limits::Limits;
 use crate::native::{NativeFailure, NativeHost};
 use crate::value::{Composite, Value};
+
+/// The canonical `TypeInstanceId` a construction `TypeRef` names. In a verified module (non-generic subset), all
+/// constructions use `TypeRef::Instance`; `TypeRef::Open` is gate-rejected until value-polymorphic generics are implemented, so it is a
+/// verifier-guaranteed-unreachable state here.
+fn instance_of_type_ref(ty: TypeRef) -> u32 {
+    match ty {
+        TypeRef::Instance(i) => i,
+        TypeRef::Open(_) => {
+            unreachable!(
+                "verified non-generic module: construction uses TypeRef::Instance (Open is a later addition)"
+            )
+        }
+    }
+}
 
 fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
     match e {
@@ -81,10 +98,12 @@ pub fn run(
     // The entry point must be `() -> Unit` (ADR-0025 / F07): no parameters to supply at startup, and a
     // Unit result. Validated before execution so a malformed entry signature is a controlled failure.
     let main_fn = &module.functions[main_idx];
-    if !main_fn.params.is_empty() || main_fn.ret != TypeTag::Unit {
+    if !main_fn.params_ty.is_empty() || main_fn.ret_ty != TypeExpr::Prim(PrimTy::Unit) {
         return Err(VmError::BadEntryPointSignature {
             arity: main_fn.arity,
-            ret: ValTy::from_tag(main_fn.ret),
+            ret: TypeResolver::new(module)
+                .resolve(&main_fn.ret_ty)
+                .unwrap_or(ValTy::Unit),
         });
     }
     execute(verified, host, FuncIdx(main_idx as u32), &[], out, limits)
@@ -103,6 +122,10 @@ pub(crate) fn execute(
     limits: &Limits,
 ) -> Result<Value, VmError> {
     let module = verified.module();
+    // One shared type resolver over the module's frozen instance table (v4): resolves closed signature
+    // `TypeExpr`s to `ValTy` at the call/return/entry boundaries. Identical resolution to the verifier's
+    // (same `pura_bytecode` implementation), so the static and runtime type models never diverge.
+    let resolver = TypeResolver::new(module);
     // The host's contracts must match the registry the module was verified against — the executed
     // native implementation and the verified contract are then provably the same (no divergence).
     if host.registry() != *verified.natives() {
@@ -128,8 +151,14 @@ pub(crate) fn execute(
     // (Supplying fewer arguments than parameters leaves the remaining parameter registers
     // uninitialized, which is itself a controlled read error if the body uses them.)
     for (i, v) in args.iter().enumerate() {
-        if let Some(&tag) = entry_fn.params.get(i) {
-            let expected = ValTy::from_tag(tag);
+        // A verified module's closed signature always resolves; an unresolvable entry (impossible for a
+        // `Verified` module) leaves the verifier's static guarantee in force — the runtime re-check is
+        // simply skipped, it is never a new acceptance path.
+        if let Some(expected) = entry_fn
+            .params_ty
+            .get(i)
+            .and_then(|te| resolver.resolve(te))
+        {
             if v.ty() != expected {
                 return Err(VmError::ArgTypeMismatch {
                     func: entry.0,
@@ -252,6 +281,12 @@ pub(crate) fn execute(
                 f.write(dst, Value::Bool(eq_ne(equal, ne)));
                 f.pc += 1;
             }
+            // v4 value-polymorphic ops are rejected by the verifier (transitional generic gate) until a later change implements them, so a `Verified` module never contains them here. Their execution (reusing
+            // `structural_eq` for `ValueEq`; ordering over {Int,Float,String} for `ValueCmp`) lands with
+            // its verification and tests later.
+            Instr::ValueEq { .. } | Instr::ValueCmp { .. } => {
+                unreachable!("verified module: ValueEq/ValueCmp are gate-rejected until value-polymorphic generics are implemented")
+            }
             Instr::Jump { target } => {
                 top(&mut state).pc = target.0 as usize;
             }
@@ -265,6 +300,9 @@ pub(crate) fn execute(
                 base,
                 argc,
                 dst,
+                // v4 `targs` are empty for non-generic calls (the only kind a verified module currently
+                // contains — generic calls are gate-rejected until value-polymorphic generics are implemented). Not consumed by execution yet.
+                ..
             } => {
                 let callee = module
                     .functions
@@ -293,15 +331,21 @@ pub(crate) fn execute(
                 // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
                 // equals `argc` (arity verified; signature/arity consistency verified).
                 for (i, v) in argvals.iter().enumerate() {
-                    let expected = ValTy::from_tag(callee.params[i]);
-                    if v.ty() != expected {
-                        return Err(VmError::ArgTypeMismatch {
-                            func: func_id,
-                            pc: pcu,
-                            arg: i as u16,
-                            expected,
-                            found: v.ty(),
-                        });
+                    // Resolve the callee's declared parameter type (v4, closed) and re-check at runtime.
+                    // A verified module always resolves; skipping an unresolvable entry (impossible here)
+                    // leaves the verifier's guarantee in force rather than creating an acceptance path.
+                    if let Some(expected) =
+                        callee.params_ty.get(i).and_then(|te| resolver.resolve(te))
+                    {
+                        if v.ty() != expected {
+                            return Err(VmError::ArgTypeMismatch {
+                                func: func_id,
+                                pc: pcu,
+                                arg: i as u16,
+                                expected,
+                                found: v.ty(),
+                            });
+                        }
                     }
                 }
                 // The caller resumes after the call; advance its pc before entering the callee.
@@ -339,7 +383,13 @@ pub(crate) fn execute(
                 }
                 // Dispatch generically via the host (no per-native dispatcher change, no print
                 // opcode). A missing implementation is a controlled error, never a silent success.
-                let result = match host.call(native.0 as usize, &argvals, &module.type_defs, out) {
+                let result = match host.call(
+                    native.0 as usize,
+                    &argvals,
+                    &module.type_defs,
+                    &module.instances,
+                    out,
+                ) {
                     None => {
                         return Err(VmError::NativeNotFound {
                             func: func_id,
@@ -365,14 +415,18 @@ pub(crate) fn execute(
                 // Return boundary (F07): the result must match this function's declared return type
                 // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
                 // so a wrong-typed value cannot leave a function undetected.
-                let ret_ty = ValTy::from_tag(module.functions[func_id as usize].ret);
-                if result.ty() != ret_ty {
-                    return Err(VmError::ReturnTypeMismatch {
-                        func: func_id,
-                        pc: pcu,
-                        expected: ret_ty,
-                        found: result.ty(),
-                    });
+                // Resolve this function's declared return type (v4, closed) and re-check. A verified
+                // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
+                // guarantee in force rather than creating an acceptance path.
+                if let Some(ret_ty) = resolver.resolve(&module.functions[func_id as usize].ret_ty) {
+                    if result.ty() != ret_ty {
+                        return Err(VmError::ReturnTypeMismatch {
+                            func: func_id,
+                            pc: pcu,
+                            expected: ret_ty,
+                            found: result.ty(),
+                        });
+                    }
                 }
                 let finished = state.pop().expect("returning frame"); // releases its references
                 if state.stack.is_empty() {
@@ -386,12 +440,15 @@ pub(crate) fn execute(
                     .expect("caller frame")
                     .write(finished.return_dst, result);
             }
-            // ---- Composite types (v3) ------------------------------------------------------------
+            // ---- Composite types (v4) ------------------------------------------------------------
             Instr::NewRecord {
                 dst,
-                typedef,
+                ty,
                 field_regs,
             } => {
+                // v4: the construction names a canonical module instance; its `TypeInstanceId` is the
+                // value's runtime type tag. `Open` is gate-rejected in a verified module until a later change.
+                let type_idx = instance_of_type_ref(ty);
                 let f = top(&mut state);
                 let mut fields = Vec::with_capacity(field_regs.len());
                 for r in &field_regs {
@@ -401,7 +458,7 @@ pub(crate) fn execute(
                 f.write(
                     dst,
                     Value::Composite(Composite {
-                        type_idx: typedef,
+                        type_idx,
                         variant: 0,
                         obj,
                     }),
@@ -480,10 +537,11 @@ pub(crate) fn execute(
             }
             Instr::NewEnum {
                 dst,
-                typedef,
+                ty,
                 variant,
                 arg_regs,
             } => {
+                let type_idx = instance_of_type_ref(ty);
                 let f = top(&mut state);
                 let mut payload = Vec::with_capacity(arg_regs.len());
                 for r in &arg_regs {
@@ -493,7 +551,7 @@ pub(crate) fn execute(
                 f.write(
                     dst,
                     Value::Composite(Composite {
-                        type_idx: typedef,
+                        type_idx,
                         variant: u32::from(variant),
                         obj,
                     }),
@@ -593,8 +651,24 @@ mod tests {
     use super::*;
     use crate::{Limits, NativeHost};
     use pura_bytecode::{
-        verify, BytecodeModule, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk, NativeRegistry,
+        verify, BytecodeModule, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk, InstanceEntry,
+        NativeRegistry,
     };
+
+    /// Seeds the v4 module instance table: one canonical `App(i, [])` per (non-generic) type def, so a
+    /// `TypeRef::Instance(i)` construction resolves (instance id == type-def index). Idempotent; a no-op
+    /// for a module with no type defs. Call it after the type defs are pushed and before verify.
+    fn seed_instances(m: &mut BytecodeModule) {
+        if !m.instances.is_empty() {
+            return;
+        }
+        for i in 0..m.type_defs.len() as u32 {
+            m.instances.push(InstanceEntry {
+                base: i,
+                args: vec![],
+            });
+        }
+    }
 
     fn verified_run(m: &BytecodeModule, limits: &Limits) -> Result<Value, VmError> {
         let host = NativeHost::new();
@@ -609,6 +683,7 @@ mod tests {
         let mut f = FunctionChunk::new("main", 0);
         f.num_registers = num_registers;
         f.code = code;
+        seed_instances(&mut m);
         m.functions.push(f);
         m
     }
@@ -631,13 +706,14 @@ mod tests {
 
     #[test]
     fn record_cow_preserves_value_semantics_end_to_end() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // record Point { x: Int }; main: build p{x:10}; q = p (alias); p.x = 50;
         // print(q.x, p.x) ⇒ "10 50" — the alias is unaffected by the COW mutation (C01).
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -650,7 +726,7 @@ mod tests {
             },
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
             Instr::Move {
@@ -684,13 +760,14 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "10 50\n");
     }
 
     #[test]
     fn composite_values_are_released_after_step_budget_exhaustion() {
-        use pura_bytecode::{CodeOffset, Reg, TypeDef, TypeTag};
+        use pura_bytecode::{CodeOffset, Reg, TypeDef};
         // A program that builds a composite, then spins forever. With a small step budget the VM stops
         // with StepBudgetExceeded; returning cleanly (no crash, no leak-driven abort) is the evidence
         // that the live composite in a register is released when the exec state drops — budget
@@ -698,7 +775,8 @@ mod tests {
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -707,13 +785,14 @@ mod tests {
             Instr::LoadConst { dst: Reg(1), k },
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
             Instr::Jump {
                 target: CodeOffset(2),
             }, // spin
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
@@ -732,7 +811,7 @@ mod tests {
 
     #[test]
     fn composite_eq_budget_exhaustion_through_vm_for_eq_and_ne() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // Through actual VM execution: a CompositeEq whose comparison exceeds `max_eq_work` fails with a
         // controlled EqLimitExceeded — for BOTH `==` (ne=false) and `!=` (ne=true), so resource exhaustion
         // is never silently turned into a Bool. Record with 3 fields ⇒ required work = 1 + 3 = 4; budget 2.
@@ -740,26 +819,27 @@ mod tests {
             let mut m = BytecodeModule::new();
             m.type_defs.push(TypeDef::Record {
                 name: "P".to_string(),
+                params: vec![],
                 fields: vec![
-                    ("a".to_string(), TypeTag::Int),
-                    ("b".to_string(), TypeTag::Int),
-                    ("c".to_string(), TypeTag::Int),
+                    ("a".to_string(), TypeExpr::Prim(PrimTy::Int)),
+                    ("b".to_string(), TypeExpr::Prim(PrimTy::Int)),
+                    ("c".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
             });
             let k = m.consts.intern(Const::Int(1));
             let mut f = FunctionChunk::new("main", 0);
             f.num_registers = 4;
-            f.ret = TypeTag::Unit;
+            f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
             f.code = vec![
                 Instr::LoadConst { dst: Reg(0), k },
                 Instr::NewRecord {
                     dst: Reg(1),
-                    typedef: 0,
+                    ty: TypeRef::Instance(0),
                     field_regs: vec![Reg(0), Reg(0), Reg(0)],
                 },
                 Instr::NewRecord {
                     dst: Reg(2),
-                    typedef: 0,
+                    ty: TypeRef::Instance(0),
                     field_regs: vec![Reg(0), Reg(0), Reg(0)],
                 },
                 Instr::CompositeEq {
@@ -770,6 +850,7 @@ mod tests {
                 },
                 Instr::Return { src: None },
             ];
+            seed_instances(&mut m);
             m.functions.push(f);
             let host = NativeHost::new();
             let reg = host.registry();
@@ -791,13 +872,14 @@ mod tests {
 
     #[test]
     fn composite_eq_dst_aliases_operand_register() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // Register aliasing (R4): `dst == a` (the result overwrites an operand register). Both operands are
         // read before `dst` is written, so the comparison is well-defined — two equal records compare true.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k = m.consts.intern(Const::Int(5));
         let mut f = FunctionChunk::new("main", 0);
@@ -806,12 +888,12 @@ mod tests {
             Instr::LoadConst { dst: Reg(0), k },
             Instr::NewRecord {
                 dst: Reg(1),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::NewRecord {
                 dst: Reg(2),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::CompositeEq {
@@ -828,34 +910,36 @@ mod tests {
             }, // print(result) ⇒ "true"
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "true\n");
     }
 
     #[test]
     fn composite_eq_within_budget_runs_through_vm() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // The same comparison with an ample budget returns normally (sanity that the tiny-budget failure
         // above is the budget, not a structural error).
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
         f.num_registers = 4;
-        f.ret = TypeTag::Unit;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.code = vec![
             Instr::LoadConst { dst: Reg(0), k },
             Instr::NewRecord {
                 dst: Reg(1),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::NewRecord {
                 dst: Reg(2),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::CompositeEq {
@@ -866,24 +950,33 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(verified_run(&m, &Limits::default()).unwrap(), Value::Unit);
     }
 
     #[test]
     fn nested_field_mutation_preserves_value_semantics() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // record Point { x: Int }; record Line { from: Point }.
         // a = Line{from: Point{x:10}}; b = a; b.from.x = 50; print(a.from.x, b.from.x) ⇒ "10 50".
         // Nested mutation: make b.from unique, set x, write back into b — a (and its Point) untouched.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         m.type_defs.push(TypeDef::Record {
             name: "Line".to_string(),
-            fields: vec![("from".to_string(), TypeTag::Composite(0))],
+            params: vec![],
+            fields: vec![(
+                "from".to_string(),
+                TypeExpr::App {
+                    base: 0,
+                    args: vec![],
+                },
+            )],
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -896,12 +989,12 @@ mod tests {
             },
             Instr::NewRecord {
                 dst: Reg(2),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             }, // Point{x:10}
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 1,
+                ty: TypeRef::Instance(1),
                 field_regs: vec![Reg(2)],
             }, // a = Line{from: Point}
             Instr::Move {
@@ -957,19 +1050,21 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "10 50\n");
     }
 
     #[test]
     fn pass_by_value_isolates_callee_mutation() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // fn bump(p: Point) -> Int { p.x = 50; return p.x }  // mutates its own copy
         // main: a = Point{x:10}; r = bump(a); print(a.x, r) ⇒ "10 50" (caller's a unchanged).
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -983,7 +1078,7 @@ mod tests {
             },
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
             Instr::Call {
@@ -991,6 +1086,8 @@ mod tests {
                 base: Reg(0),
                 argc: 1,
                 dst: Reg(2),
+
+                targs: Vec::new(),
             }, // r2 = bump(a)
             Instr::GetField {
                 dst: Reg(1),
@@ -1007,8 +1104,11 @@ mod tests {
         ];
         // function 1: bump(p: Point) -> Int
         let mut bump = FunctionChunk::new("bump", 1);
-        bump.params = vec![TypeTag::Composite(0)];
-        bump.ret = TypeTag::Int;
+        bump.params_ty = vec![TypeExpr::App {
+            base: 0,
+            args: vec![],
+        }];
+        bump.ret_ty = TypeExpr::Prim(PrimTy::Int);
         bump.num_registers = 3;
         bump.code = vec![
             Instr::LoadConst {
@@ -1027,6 +1127,7 @@ mod tests {
             }, // p.x ⇒ 50
             Instr::Return { src: Some(Reg(2)) },
         ];
+        seed_instances(&mut m);
         m.functions.push(main_f);
         m.functions.push(bump);
         assert_eq!(run_capturing(&m), "10 50\n");
@@ -1034,11 +1135,12 @@ mod tests {
 
     #[test]
     fn enum_match_and_payload_end_to_end() {
-        use pura_bytecode::{EnumVariant, Reg, TypeDef, TypeTag};
+        use pura_bytecode::{EnumVariant, Reg, TypeDef};
         // enum E { A, B(Int) }; main: e = B(7); match e { A => print(0), B(n) => print(n) } ⇒ "7".
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Enum {
             name: "E".to_string(),
+            params: vec![],
             variants: vec![
                 EnumVariant {
                     name: "A".to_string(),
@@ -1046,7 +1148,7 @@ mod tests {
                 },
                 EnumVariant {
                     name: "B".to_string(),
-                    payloads: vec![TypeTag::Int],
+                    payloads: vec![TypeExpr::Prim(PrimTy::Int)],
                 },
             ],
         });
@@ -1058,7 +1160,7 @@ mod tests {
             Instr::LoadConst { dst: Reg(1), k: k7 }, // 0
             Instr::NewEnum {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 variant: 1,
                 arg_regs: vec![Reg(1)],
             }, // 1: e = B(7)
@@ -1090,6 +1192,7 @@ mod tests {
             }, // 7: print(r2)
             Instr::Return { src: None }, // 8
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "7\n");
     }
@@ -1100,6 +1203,7 @@ mod tests {
         let mut f = FunctionChunk::new("notmain", 0);
         f.num_registers = 0;
         f.code = vec![Instr::Return { src: None }];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(
             verified_run(&m, &Limits::default()).unwrap_err(),
@@ -1142,6 +1246,7 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1164,7 +1269,7 @@ mod tests {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
                 ret: pura_bytecode::ValTy::Unit,
             },
-            |_args, _type_defs, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
+            |_args, _type_defs, _instances, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
         );
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("main", 0);
@@ -1178,6 +1283,7 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1214,10 +1320,11 @@ mod tests {
         // `main` must be `() -> Unit`. A `main(x: Int)` is rejected before execution.
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("main", 1);
-        f.params = vec![TypeTag::Int];
-        f.ret = TypeTag::Unit;
+        f.params_ty = vec![TypeExpr::Prim(PrimTy::Int)];
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.num_registers = 1;
         f.code = vec![Instr::Return { src: None }];
+        seed_instances(&mut m);
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
@@ -1240,8 +1347,8 @@ mod tests {
         m.consts.intern(Const::Int(1)); // 0: Int
         m.consts.intern(Const::Str("s".to_string())); // 1: Str
         let mut f = FunctionChunk::new("f", 1);
-        f.params = vec![TypeTag::Bool];
-        f.ret = TypeTag::Int;
+        f.params_ty = vec![TypeExpr::Prim(PrimTy::Bool)];
+        f.ret_ty = TypeExpr::Prim(PrimTy::Int);
         f.num_registers = 2;
         f.code = vec![
             Instr::JumpIfFalse {
@@ -1261,6 +1368,7 @@ mod tests {
             },
             Instr::Return { src: Some(Reg(1)) },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         m
     }
@@ -1319,7 +1427,7 @@ mod tests {
         let mut m = BytecodeModule::new();
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
-        f.ret = TypeTag::Unit;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.num_registers = K + 1;
         let mut code: Vec<Instr> = (0..K)
             .map(|i| Instr::LoadConst { dst: Reg(i), k })
@@ -1332,6 +1440,7 @@ mod tests {
         });
         code.push(Instr::Return { src: None });
         f.code = code;
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1374,7 +1483,10 @@ mod tests {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
                 ret: pura_bytecode::ValTy::Unit,
             },
-            move |_args, _type_defs: &[pura_bytecode::TypeDef], out: &mut dyn std::io::Write| {
+            move |_args,
+                  _type_defs: &[pura_bytecode::TypeDef],
+                  _instances: &[pura_bytecode::InstanceEntry],
+                  out: &mut dyn std::io::Write| {
                 calls_c.set(calls_c.get() + 1);
                 out.write_all(b"SIDE_EFFECT")
                     .map_err(|_| crate::native::NativeFailure::OutputWrite)?;
@@ -1384,7 +1496,7 @@ mod tests {
         let mut m = BytecodeModule::new();
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
-        f.ret = TypeTag::Unit;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.num_registers = K + 1;
         let mut code: Vec<Instr> = (0..K)
             .map(|i| Instr::LoadConst { dst: Reg(i), k })
@@ -1397,6 +1509,7 @@ mod tests {
         });
         code.push(Instr::Return { src: None });
         f.code = code;
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1428,8 +1541,8 @@ mod tests {
         m.consts.intern(Const::Int(1)); // 0: Int
         m.consts.intern(Const::Str("s".to_string())); // 1: Str
         let mut caller = FunctionChunk::new("caller", 1);
-        caller.params = vec![TypeTag::Bool];
-        caller.ret = TypeTag::Int;
+        caller.params_ty = vec![TypeExpr::Prim(PrimTy::Bool)];
+        caller.ret_ty = TypeExpr::Prim(PrimTy::Int);
         caller.num_registers = 2;
         caller.code = vec![
             Instr::JumpIfFalse {
@@ -1452,12 +1565,14 @@ mod tests {
                 base: Reg(1),
                 argc: 1,
                 dst: Reg(1),
+
+                targs: Vec::new(),
             },
             Instr::Return { src: Some(Reg(1)) },
         ];
         let mut callee = FunctionChunk::new("callee", 1);
-        callee.params = vec![TypeTag::Int];
-        callee.ret = TypeTag::Int;
+        callee.params_ty = vec![TypeExpr::Prim(PrimTy::Int)];
+        callee.ret_ty = TypeExpr::Prim(PrimTy::Int);
         callee.num_registers = 1;
         callee.code = vec![Instr::Return { src: Some(Reg(0)) }];
         m.functions.push(caller);

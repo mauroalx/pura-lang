@@ -14,7 +14,7 @@
 
 use std::io::Write;
 
-use pura_bytecode::{NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy};
+use pura_bytecode::{InstanceEntry, NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy};
 
 use crate::value::Value;
 
@@ -42,7 +42,8 @@ pub enum NativeFailure {
     FormatLimitExceeded,
 }
 
-type NativeFn = dyn Fn(&[Value], &[TypeDef], &mut dyn Write) -> Result<Value, NativeFailure>;
+type NativeFn =
+    dyn Fn(&[Value], &[TypeDef], &[InstanceEntry], &mut dyn Write) -> Result<Value, NativeFailure>;
 
 /// One native: its name (for diagnostics only — never used for dispatch), its contract, and its
 /// implementation.
@@ -98,7 +99,13 @@ impl NativeHost {
         &mut self,
         name: &'static str,
         sig: NativeSig,
-        func: impl Fn(&[Value], &[TypeDef], &mut dyn Write) -> Result<Value, NativeFailure> + 'static,
+        func: impl Fn(
+                &[Value],
+                &[TypeDef],
+                &[InstanceEntry],
+                &mut dyn Write,
+            ) -> Result<Value, NativeFailure>
+            + 'static,
     ) {
         self.entries.push(NativeEntry {
             name,
@@ -134,10 +141,11 @@ impl NativeHost {
         idx: usize,
         args: &[Value],
         type_defs: &[TypeDef],
+        instances: &[InstanceEntry],
         out: &mut dyn Write,
     ) -> Option<Result<Value, NativeFailure>> {
         self.entries.get(idx).map(|e| {
-            let v = (e.func)(args, type_defs, out)?;
+            let v = (e.func)(args, type_defs, instances, out)?;
             if v.ty() == e.sig.ret {
                 Ok(v)
             } else {
@@ -158,6 +166,7 @@ impl NativeHost {
 fn print_impl(
     args: &[Value],
     type_defs: &[TypeDef],
+    instances: &[InstanceEntry],
     out: &mut dyn Write,
 ) -> Result<Value, NativeFailure> {
     for (i, a) in args.iter().enumerate() {
@@ -165,7 +174,7 @@ fn print_impl(
             out.write_all(b" ")
                 .map_err(|_| NativeFailure::OutputWrite)?;
         }
-        let s = format_printable(a, type_defs)?;
+        let s = format_printable(a, type_defs, instances)?;
         out.write_all(s.as_bytes())
             .map_err(|_| NativeFailure::OutputWrite)?;
     }
@@ -179,14 +188,18 @@ fn print_impl(
 /// exactly as required). A top-level `String` is rendered **unquoted** (M0 behavior); `String`s
 /// **nested inside** a composite are quoted and escaped. A composite renders structurally via its
 /// module-local type definition. Bare `Unit` is not printable at top level (M0).
-fn format_printable(v: &Value, type_defs: &[TypeDef]) -> Result<String, NativeFailure> {
+fn format_printable(
+    v: &Value,
+    type_defs: &[TypeDef],
+    instances: &[InstanceEntry],
+) -> Result<String, NativeFailure> {
     match v {
         Value::Str(s) => Ok(s.to_string()), // top-level string: unquoted (M0)
         Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
         _ => {
             let mut buf = String::new();
             let mut work: u64 = 0;
-            format_nested(v, type_defs, 0, &mut work, &mut buf)?;
+            format_nested(v, type_defs, instances, 0, &mut work, &mut buf)?;
             Ok(buf)
         }
     }
@@ -198,6 +211,7 @@ fn format_printable(v: &Value, type_defs: &[TypeDef]) -> Result<String, NativeFa
 fn format_nested(
     v: &Value,
     type_defs: &[TypeDef],
+    instances: &[InstanceEntry],
     depth: u32,
     work: &mut u64,
     buf: &mut String,
@@ -216,18 +230,24 @@ fn format_nested(
         Value::Str(s) => push_quoted(s, buf),
         Value::Unit => buf.push_str("()"),
         Value::Composite(c) => {
-            // The type-def index is module-local and was validated at decode/verify; a value whose
-            // index is out of range is a corrupted value, reported as a controlled not-printable.
-            let def = type_defs
+            // v4: a composite's `type_idx` is its canonical `TypeInstanceId`. Map it through the module
+            // instance table to the backing type definition; an out-of-range id is a corrupted value,
+            // reported as a controlled not-printable (never a panic).
+            let base = instances
                 .get(c.type_idx as usize)
                 .ok_or(NativeFailure::NotPrintable {
                     found: ValTy::Composite(c.type_idx),
-                })?;
+                })?
+                .base as usize;
+            let def = type_defs.get(base).ok_or(NativeFailure::NotPrintable {
+                found: ValTy::Composite(c.type_idx),
+            })?;
             let fields = c.obj.fields_ref();
             match def {
                 TypeDef::Record {
                     name,
                     fields: fdefs,
+                    ..
                 } => {
                     buf.push_str(name);
                     buf.push_str(" { ");
@@ -240,11 +260,11 @@ fn format_nested(
                         let fv = fields.get(i).ok_or(NativeFailure::NotPrintable {
                             found: ValTy::Composite(c.type_idx),
                         })?;
-                        format_nested(fv, type_defs, depth + 1, work, buf)?;
+                        format_nested(fv, type_defs, instances, depth + 1, work, buf)?;
                     }
                     buf.push_str(" }");
                 }
-                TypeDef::Enum { name, variants } => {
+                TypeDef::Enum { name, variants, .. } => {
                     let var =
                         variants
                             .get(c.variant as usize)
@@ -263,7 +283,7 @@ fn format_nested(
                             let pv = fields.get(i).ok_or(NativeFailure::NotPrintable {
                                 found: ValTy::Composite(c.type_idx),
                             })?;
-                            format_nested(pv, type_defs, depth + 1, work, buf)?;
+                            format_nested(pv, type_defs, instances, depth + 1, work, buf)?;
                         }
                         buf.push(')');
                     }
@@ -294,11 +314,12 @@ fn push_quoted(s: &str, buf: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pura_bytecode::{InstanceEntry, PrimTy, TypeExpr};
     use std::rc::Rc;
 
     fn print_to_string(args: &[Value]) -> Result<String, NativeFailure> {
         let mut buf: Vec<u8> = Vec::new();
-        print_impl(args, &[], &mut buf)?;
+        print_impl(args, &[], &[], &mut buf)?;
         Ok(String::from_utf8(buf).unwrap())
     }
 
@@ -306,17 +327,19 @@ mod tests {
     fn composite_printable_structural_form() {
         use crate::heap::Obj;
         use crate::value::Composite;
-        use pura_bytecode::{EnumVariant, TypeDef, TypeTag};
+        use pura_bytecode::{EnumVariant, TypeDef};
         let type_defs = vec![
             TypeDef::Record {
                 name: "Router".to_string(),
+                params: vec![],
                 fields: vec![
-                    ("hostname".to_string(), TypeTag::Str),
-                    ("asn".to_string(), TypeTag::Int),
+                    ("hostname".to_string(), TypeExpr::Prim(PrimTy::Str)),
+                    ("asn".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
             },
             TypeDef::Enum {
                 name: "Status".to_string(),
+                params: vec![],
                 variants: vec![
                     EnumVariant {
                         name: "Off".to_string(),
@@ -324,9 +347,21 @@ mod tests {
                     },
                     EnumVariant {
                         name: "On".to_string(),
-                        payloads: vec![TypeTag::Int],
+                        payloads: vec![TypeExpr::Prim(PrimTy::Int)],
                     },
                 ],
+            },
+        ];
+        // v4: a composite's type_idx is its TypeInstanceId; map each via the module instance table
+        // (one App(i, []) per type def, so instance id == type-def index).
+        let instances = vec![
+            InstanceEntry {
+                base: 0,
+                args: vec![],
+            },
+            InstanceEntry {
+                base: 1,
+                args: vec![],
             },
         ];
         // Record: fields in declaration order; nested String is quoted+escaped.
@@ -336,7 +371,7 @@ mod tests {
             obj: Obj::new(vec![Value::Str(Rc::from("CORE-01")), Value::Int(65001)]),
         });
         assert_eq!(
-            format_printable(&rec, &type_defs).unwrap(),
+            format_printable(&rec, &type_defs, &instances).unwrap(),
             "Router { hostname: \"CORE-01\", asn: 65001 }"
         );
         // Enum with payload / without payload.
@@ -345,16 +380,22 @@ mod tests {
             variant: 1,
             obj: Obj::new(vec![Value::Int(7)]),
         });
-        assert_eq!(format_printable(&on, &type_defs).unwrap(), "Status::On(7)");
+        assert_eq!(
+            format_printable(&on, &type_defs, &instances).unwrap(),
+            "Status::On(7)"
+        );
         let off = Value::Composite(Composite {
             type_idx: 1,
             variant: 0,
             obj: Obj::new(vec![]),
         });
-        assert_eq!(format_printable(&off, &type_defs).unwrap(), "Status::Off");
+        assert_eq!(
+            format_printable(&off, &type_defs, &instances).unwrap(),
+            "Status::Off"
+        );
         // A top-level String stays unquoted (M0), while nested is quoted (above).
         assert_eq!(
-            format_printable(&Value::Str(Rc::from("x\"y")), &type_defs).unwrap(),
+            format_printable(&Value::Str(Rc::from("x\"y")), &type_defs, &instances).unwrap(),
             "x\"y"
         );
     }
@@ -416,12 +457,12 @@ mod tests {
             Value::Str(Rc::from("")),
         ] {
             assert!(
-                format_printable(&v, &[]).is_ok(),
+                format_printable(&v, &[], &[]).is_ok(),
                 "{v:?} is printable per §9.1"
             );
         }
         assert_eq!(
-            format_printable(&Value::Unit, &[]).unwrap_err(),
+            format_printable(&Value::Unit, &[], &[]).unwrap_err(),
             NativeFailure::NotPrintable { found: ValTy::Unit }
         );
     }
@@ -435,7 +476,7 @@ mod tests {
         // First position: nothing written yet.
         let mut first: Vec<u8> = Vec::new();
         assert_eq!(
-            print_impl(&[Value::Unit, Value::Int(1)], &[], &mut first).unwrap_err(),
+            print_impl(&[Value::Unit, Value::Int(1)], &[], &[], &mut first).unwrap_err(),
             NativeFailure::NotPrintable { found: ValTy::Unit }
         );
         assert!(
@@ -450,7 +491,7 @@ mod tests {
         ] {
             let mut buf: Vec<u8> = Vec::new();
             assert_eq!(
-                print_impl(&args, &[], &mut buf).unwrap_err(),
+                print_impl(&args, &[], &[], &mut buf).unwrap_err(),
                 NativeFailure::NotPrintable { found: ValTy::Unit }
             );
             assert!(
@@ -514,6 +555,7 @@ mod tests {
         print_impl(
             &[Value::Str(Rc::from("héllo")), Value::Int(42)],
             &[],
+            &[],
             &mut w,
         )
         .unwrap();
@@ -524,7 +566,7 @@ mod tests {
     fn interrupted_writes_are_retried() {
         // write_all retries on ErrorKind::Interrupted → output completes correctly.
         let mut w = flaky(2, true, None);
-        print_impl(&[Value::Str(Rc::from("日本"))], &[], &mut w).unwrap();
+        print_impl(&[Value::Str(Rc::from("日本"))], &[], &[], &mut w).unwrap();
         assert_eq!(String::from_utf8(w.buf.clone()).unwrap(), "日本\n");
     }
 
@@ -534,7 +576,7 @@ mod tests {
         // (never a silent success / infinite loop).
         let mut w = flaky(0, false, None);
         assert_eq!(
-            print_impl(&[Value::Int(1)], &[], &mut w).unwrap_err(),
+            print_impl(&[Value::Int(1)], &[], &[], &mut w).unwrap_err(),
             NativeFailure::OutputWrite
         );
     }
@@ -544,7 +586,7 @@ mod tests {
         // Fails after the first 3 bytes → controlled OutputWrite; bytes already written are kept
         // (external effects are not rolled back — documented).
         let mut w = flaky(3, false, Some(3));
-        let err = print_impl(&[Value::Str(Rc::from("abcdef"))], &[], &mut w).unwrap_err();
+        let err = print_impl(&[Value::Str(Rc::from("abcdef"))], &[], &[], &mut w).unwrap_err();
         assert_eq!(err, NativeFailure::OutputWrite);
         assert_eq!(
             &w.buf, b"abc",
@@ -566,7 +608,7 @@ mod tests {
         }
         let mut w = FailWriter;
         assert_eq!(
-            print_impl(&[Value::Int(1)], &[], &mut w).unwrap_err(),
+            print_impl(&[Value::Int(1)], &[], &[], &mut w).unwrap_err(),
             NativeFailure::OutputWrite
         );
     }
@@ -578,8 +620,8 @@ mod tests {
         // unreachable, but the host enforces it defensively.
         let host = NativeHost::with_print();
         let mut sink = std::io::sink();
-        assert!(host.call(0, &[], &[], &mut sink).is_some()); // print exists
-        assert!(host.call(5, &[], &[], &mut sink).is_none()); // out of range → no silent success
+        assert!(host.call(0, &[], &[], &[], &mut sink).is_some()); // print exists
+        assert!(host.call(5, &[], &[], &[], &mut sink).is_none()); // out of range → no silent success
     }
 
     #[test]

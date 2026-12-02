@@ -22,8 +22,8 @@ use pura_ast::{
     Stmt, UnOp,
 };
 use pura_bytecode::{
-    BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk, Instr,
-    NativeIdx, Reg, TypeTag,
+    BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk,
+    InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::{Callable, SemanticModel, SymbolId, Ty};
@@ -40,23 +40,34 @@ use crate::{cmp_op, codes, num_op, ConstValues};
 /// Maps a resolved semantic type to a bytecode type tag. Composite types are module-local, referenced by
 /// their type-def index (C02). The type-def section lists records first (indices `0..enum_offset`), then
 /// enums, so an enum's tag index is `enum_offset + Ty::Enum(idx)`; `enum_offset` is the record count.
-fn ty_to_tag(ty: Ty, enum_offset: u32) -> Option<TypeTag> {
+/// The module-local type-definition index of a non-generic composite `Ty` (records first, then enums).
+fn composite_typedef_idx(ty: Ty, enum_offset: u32) -> Option<u32> {
     match ty {
-        Ty::Unit => Some(TypeTag::Unit),
-        Ty::Bool => Some(TypeTag::Bool),
-        Ty::Int => Some(TypeTag::Int),
-        Ty::Float => Some(TypeTag::Float),
-        Ty::Str => Some(TypeTag::Str),
-        // A record type (A1.1) is a module-local composite, referenced by its type-def index.
-        Ty::Record(idx) => Some(TypeTag::Composite(idx)),
-        // An enum type (A1.2) follows the records in the type-def section.
-        Ty::Enum(idx) => Some(TypeTag::Composite(enum_offset + idx)),
-        // A generic instantiation or an abstract type parameter (A1.3) is not representable in the current
-        // bytecode format; the generic encoding (canonical instances + type parameters) is introduced with
-        // bytecode v4 (a later checkpoint). Until then a generic program is **fail-closed** at lowering (the
-        // caller reports a controlled error), never emitted with a wrong tag.
-        Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) => None,
-        Ty::Error => None,
+        Ty::Record(idx) => Some(idx),
+        Ty::Enum(idx) => Some(enum_offset + idx),
+        _ => None,
+    }
+}
+
+/// Converts a resolved **non-generic** `Ty` to a v4 open `TypeExpr` (a closed one in this subset): a
+/// primitive leaf, or a zero-argument application `App(typedef_idx, [])` for a composite. A generic
+/// instantiation / type parameter / open application is **not** emitted by the non-generic lowering path
+/// (the non-generic lowering path keeps generics fail-closed): it returns `None`, and the caller reports a controlled error,
+/// never a wrong type.
+fn ty_to_type_expr(ty: Ty, enum_offset: u32) -> Option<TypeExpr> {
+    match ty {
+        Ty::Unit => Some(TypeExpr::Prim(PrimTy::Unit)),
+        Ty::Bool => Some(TypeExpr::Prim(PrimTy::Bool)),
+        Ty::Int => Some(TypeExpr::Prim(PrimTy::Int)),
+        Ty::Float => Some(TypeExpr::Prim(PrimTy::Float)),
+        Ty::Str => Some(TypeExpr::Prim(PrimTy::Str)),
+        Ty::Record(_) | Ty::Enum(_) => {
+            composite_typedef_idx(ty, enum_offset).map(|base| TypeExpr::App {
+                base,
+                args: Vec::new(),
+            })
+        }
+        Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) | Ty::Error => None,
     }
 }
 
@@ -108,8 +119,8 @@ pub fn lower_module_with_budget(
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields.len());
         for (fname, fty) in &rd.fields {
-            match ty_to_tag(*fty, enum_offset) {
-                Some(tag) => fields.push((fname.clone(), tag)),
+            match ty_to_type_expr(*fty, enum_offset) {
+                Some(te) => fields.push((fname.clone(), te)),
                 None => {
                     diagnostics.push(Diagnostic::error(
                         Category::Semantic,
@@ -125,6 +136,8 @@ pub fn lower_module_with_budget(
         }
         module.type_defs.push(pura_bytecode::TypeDef::Record {
             name: rd.name.clone(),
+            // Non-generic: no type parameters. (Generic records are a later checkpoint.)
+            params: Vec::new(),
             fields,
         });
     }
@@ -133,8 +146,8 @@ pub fn lower_module_with_budget(
         for v in &ed.variants {
             let mut payloads = Vec::with_capacity(v.payloads.len());
             for pty in &v.payloads {
-                match ty_to_tag(*pty, enum_offset) {
-                    Some(tag) => payloads.push(tag),
+                match ty_to_type_expr(*pty, enum_offset) {
+                    Some(te) => payloads.push(te),
                     None => {
                         diagnostics.push(Diagnostic::error(
                             Category::Semantic,
@@ -155,7 +168,19 @@ pub fn lower_module_with_budget(
         }
         module.type_defs.push(pura_bytecode::TypeDef::Enum {
             name: ed.name.clone(),
+            params: Vec::new(),
             variants,
+        });
+    }
+
+    // Module instance table (format v4): the non-generic frozen universe. Each composite type definition has
+    // exactly one canonical instance `App(typedef_idx, [])`, emitted in type-def order, so a type
+    // definition's index equals its `TypeInstanceId`. Constructions reference instances via
+    // `TypeRef::Instance(typedef_idx)`. Generic instantiations (closure-generated) are a later checkpoint.
+    for i in 0..module.type_defs.len() as u32 {
+        module.instances.push(InstanceEntry {
+            base: i,
+            args: Vec::new(),
         });
     }
     for item in &program.items {
@@ -322,17 +347,22 @@ impl<'a> Lowerer<'a> {
         let fid = self.model.func_decl(f.name.id)?;
         let sig = self.model.function(fid);
         let enum_offset = self.model.record_defs().len() as u32;
-        let mut params = Vec::with_capacity(sig.params.len());
+        // v4 signature: parameter/return types are open `TypeExpr`s (closed in this non-generic
+        // path) from the semantic model, never reconstructed from names. This path lowers only non-generic
+        // functions (generic ones are skipped above), so `generic_params`/`type_exprs` are empty.
+        let mut params_ty = Vec::with_capacity(sig.params.len());
         for &pty in &sig.params {
-            params.push(ty_to_tag(pty, enum_offset)?);
+            params_ty.push(ty_to_type_expr(pty, enum_offset)?);
         }
-        let ret = ty_to_tag(sig.ret, enum_offset)?;
+        let ret_ty = ty_to_type_expr(sig.ret, enum_offset)?;
         let chunk = FunctionChunk {
             name: f.name.name.clone(),
             arity: f.params.len() as u16,
             num_registers: self.max_reg,
-            params,
-            ret,
+            generic_params: Vec::new(),
+            params_ty,
+            ret_ty,
+            type_exprs: Vec::new(),
             code: std::mem::take(&mut self.code),
         };
         Some((chunk, std::mem::take(&mut self.spans)))
@@ -541,6 +571,7 @@ impl<'a> Lowerer<'a> {
         let Ty::Enum(idx) = self.model.expr_type(id)? else {
             return None;
         };
+        // The type-def index equals the canonical `TypeInstanceId` (one `App(idx, [])` per type def).
         let typedef = self.model.record_defs().len() as u32 + idx;
         let variant_tag = self.model.enum_defs()[idx as usize]
             .variants
@@ -554,7 +585,7 @@ impl<'a> Lowerer<'a> {
         self.emit(
             Instr::NewEnum {
                 dst,
-                typedef,
+                ty: TypeRef::Instance(typedef),
                 variant: variant_tag,
                 arg_regs,
             },
@@ -886,7 +917,9 @@ impl<'a> Lowerer<'a> {
         self.emit(
             Instr::NewRecord {
                 dst,
-                typedef: idx,
+                // A record's type-def index equals its canonical `TypeInstanceId` (records are first in
+                // the type-def section, one `App(idx, [])` instance each).
+                ty: TypeRef::Instance(idx),
                 field_regs,
             },
             span,
@@ -1064,6 +1097,8 @@ impl<'a> Lowerer<'a> {
                 base: Reg(base),
                 argc: argc as u16,
                 dst,
+                // Non-generic call: no type arguments (generic calls are a later checkpoint).
+                targs: Vec::new(),
             },
             Callable::Native(nid) => Instr::CallNative {
                 native: NativeIdx(nid.0),
@@ -1340,13 +1375,17 @@ mod tests {
             .code
             .iter()
             .filter_map(|i| match i {
+                // v4: NewEnum carries a TypeRef; non-generic construction uses Instance(id), and the
+                // instance id equals the enum's type-def index (one App(idx, []) per type def).
                 Instr::NewEnum {
-                    typedef, variant, ..
-                } => Some((*typedef, *variant)),
+                    ty: pura_bytecode::TypeRef::Instance(idx),
+                    variant,
+                    ..
+                } => Some((*idx, *variant)),
                 _ => None,
             })
             .collect();
-        // Offline → (typedef 1, variant 0); Online → (typedef 1, variant 1).
+        // Offline → (instance 1, variant 0); Online → (instance 1, variant 1).
         assert_eq!(news, vec![(1, 0), (1, 1)], "code: {:?}", f.code);
         // Two enum type-defs? No — one record then one enum, so the enum is type-def index 1.
         assert!(matches!(
