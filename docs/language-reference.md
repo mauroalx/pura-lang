@@ -277,9 +277,12 @@ exactly its declared bound.
 ### 12.2 Using generic types and functions
 
 - **Type applications** name concrete instances: `Box<Int>`, `Pair<Int, Opt<Bool>>`.
-- **Type arguments** are inferred from the arguments or the construction (`Box { v: 1 }`, `max(1, 2)`,
-  `Opt::Some(3)`), or written explicitly with the turbofish: `max::<Int>(1, 2)`, `Box::<Int> { v: 1 }`,
-  `Opt::<Int>::None`. A nullary variant needs the turbofish when nothing else determines its arguments.
+- **Type arguments** are inferred from the construction (`Box { v: 1 }`, `Opt::Some(3)`) or, for a generic
+  function, from the arguments passed for parameters whose declared type is a type parameter itself (`max(1, 2)`
+  with `fn max<T: Comparable>(a: T, b: T)`), or written explicitly with the turbofish: `max::<Int>(1, 2)`,
+  `Box::<Int> { v: 1 }`, `Opt::<Int>::None`. A parameter such as `p: Pair<A, B>` does not determine `A` and `B`:
+  such a call needs the turbofish (`semantic:E0031` otherwise). A nullary variant needs the turbofish when nothing
+  else determines its arguments.
 - Every type argument must satisfy the parameter's bound (`semantic:E0031` otherwise); the number of type
   arguments must match.
 - Equal applications are one type (`Pair<Int, String>` built twice); `Pair<Int, String>` and
@@ -309,7 +312,10 @@ exactly its declared bound.
 ### 12.4 Limitations
 
 No generic methods or classes, no default type arguments, no variance annotations, no `match` on open
-applications, no hashing surface, and no higher-kinded types. See [`known-limitations.md`](known-limitations.md)
+applications, no hashing surface, no higher-kinded types, and no inference of a generic function's type arguments
+from structured parameter types (§12.2). Closures, the postfix `?` operator, `using` and user-facing `List`,
+`Map` and `Set` are not part of the language at this stage and are rejected. A runnable example is
+[`examples/generics.pr`](../examples/generics.pr). See [`known-limitations.md`](known-limitations.md)
 (KL-A1-06).
 
 ## References

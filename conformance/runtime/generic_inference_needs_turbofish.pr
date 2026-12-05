@@ -1,0 +1,8 @@
+record Pair<A, B> { a: A, b: B }
+fn flip<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair::<B, A> { a: p.b, b: p.a } }
+fn main() {
+    // Type arguments are inferred only from arguments passed for a parameter declared as a bare type
+    // parameter (`x: T`); `p: Pair<A, B>` does not determine A and B, so the turbofish is required.
+    let ab: Pair<Int, String> = Pair::<Int, String> { a: 1, b: "one" }
+    print(flip(ab))
+}

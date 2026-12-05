@@ -68,6 +68,13 @@
     verifier does.
   - A function without type parameters was accepted with a non-empty open-type table, which the format does not
     allow. The decoder and the verifier now reject it (`OpenTableInNonGeneric`).
+  - Type arguments on a name that does not exist (`Nope::<Int> { … }`, `Nope::<Int>::V(…)`, `nope::<Int>(…)`) were
+    reported as "not generic and takes no type arguments", as if the type or function existed; they now get the
+    unknown-record, unknown-enum or not-callable diagnostic. Existing non-generic names keep the "not generic"
+    diagnostic.
+  - The language reference said type arguments are inferred from the arguments in general; a generic function
+    infers them only from parameters declared as a bare type parameter, and the reference and known limitations now
+    say so.
   - A generic record or enum whose definition refers to itself (directly, indirectly or through a type
     argument) was accepted by semantic analysis when never instantiated and then rejected only by bytecode
     verification as a cyclic type definition; semantic analysis now rejects it at the declaration

@@ -3255,7 +3255,9 @@ impl Analyzer {
         if self.generic_enum_index.contains_key(&enum_name.name) {
             return self.infer_generic_enum_ctor(enum_name, type_args, variant, &arg_tys);
         }
-        if !type_args.is_empty() {
+        // Type arguments on a known non-generic enum. An unknown name falls through to the "not an enum"
+        // diagnostic below, so it is never reported as an existing type.
+        if !type_args.is_empty() && self.enum_index.contains_key(&enum_name.name) {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
                 format!(
@@ -3502,7 +3504,9 @@ impl Analyzer {
         if self.generic_record_index.contains_key(&type_name.name) {
             return self.infer_generic_record_lit(type_name, type_args, &value_tys, span);
         }
-        if !type_args.is_empty() {
+        // Type arguments on a known non-generic record. An unknown name falls through to the "not a record
+        // type" diagnostic below, so it is never reported as an existing type.
+        if !type_args.is_empty() && self.record_index.contains_key(&type_name.name) {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
                 format!(
@@ -4300,7 +4304,11 @@ impl Analyzer {
         if self.generic_func_index.contains_key(&callee.name) {
             return self.infer_generic_call(call_id, callee, type_args, &arg_tys, &arg_spans);
         }
-        if !type_args.is_empty() {
+        // Type arguments on a known non-generic function or native. An unknown callee is reported by the
+        // not-callable diagnostic below instead of being described as an existing function.
+        if !type_args.is_empty()
+            && (self.functions.contains_key(&callee.name) || native_builtin(&callee.name).is_some())
+        {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
                 format!(
@@ -6012,6 +6020,226 @@ mod tests {
             &format!("record R<{ps17}> {{ x: Int }}\nfn main() {{}}"),
             codes::GENERICS_SEMA_PENDING,
         );
+    }
+
+    /// `(code, message)` of every semantic diagnostic for `src` under the default generics limits.
+    fn diags_of(src: &str) -> Vec<(&'static str, String)> {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "{src}");
+        analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .items()
+            .iter()
+            .map(|d| (d.code, d.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn type_arguments_on_an_unknown_name_report_the_unknown_name() {
+        // Type arguments on a name that does not exist are reported as the unknown name (record literal,
+        // enum constructor, call), never as "not generic", which would describe an existing type.
+        let says_not_generic =
+            |d: &[(&str, String)]| d.iter().any(|(_, m)| m.contains("is not generic"));
+        let rec = diags_of("fn main() { let s = Nope::<Int> { v: 1 } }");
+        assert!(
+            rec.iter().any(
+                |(c, m)| *c == codes::RECORD_SHAPE && m.contains("`Nope` is not a record type")
+            ),
+            "{rec:?}"
+        );
+        assert!(!says_not_generic(&rec), "{rec:?}");
+        let enm = diags_of("fn main() { let s = Nope::<Int>::V(1) }");
+        assert!(
+            enm.iter()
+                .any(|(c, m)| *c == codes::ENUM_SHAPE && m.contains("`Nope` is not an enum type")),
+            "{enm:?}"
+        );
+        assert!(!says_not_generic(&enm), "{enm:?}");
+        let call = diags_of("fn main() { let x = nope::<Int>(1) }");
+        assert!(
+            call.iter().any(|(c, _)| *c == codes::NOT_CALLABLE),
+            "{call:?}"
+        );
+        assert!(!says_not_generic(&call), "{call:?}");
+        // Type arguments on an existing non-generic record, enum, function or native keep that diagnostic.
+        for src in [
+            "record R { v: Int }\nfn main() { let s = R::<Int> { v: 1 } }",
+            "enum E { A(Int) }\nfn main() { let s = E::<Int>::A(1) }",
+            "fn f(x: Int) -> Int { return x }\nfn main() { let x = f::<Int>(1) }",
+            "fn main() { print::<Int>(1) }",
+        ] {
+            let d = diags_of(src);
+            assert!(
+                d.iter().any(|(c, m)| *c == codes::GENERICS_SEMA_PENDING
+                    && m.contains("is not generic and takes no type arguments")),
+                "{src}: {d:?}"
+            );
+        }
+    }
+
+    /// A program that exercises every semantic generics budget: inferred and turbofish calls, a generic record
+    /// literal and enum constructor, nested applications, a bound and capability derivation.
+    const BUDGET_PROGRAM: &str = "record Box<T> { v: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+        enum Opt<T> { None, Some(T) }\n\
+        fn id<T>(x: T) -> T { return x }\n\
+        fn same<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+        fn wrap<T>(x: T) -> Box<T> { return Box::<T> { v: x } }\n\
+        fn main() {\n\
+            let a = id(3)\n\
+            let b = id::<Bool>(true)\n\
+            let p = Pair { a: wrap(1), b: Opt::Some(wrap(true)) }\n\
+            let e = same(Box { v: 1 }, Box { v: 2 })\n\
+            print(e)\n\
+        }\n";
+
+    #[test]
+    fn semantic_generics_budgets_are_exact_at_the_charged_amount() {
+        // On the production analyzer (only the limits are configured): a limit equal to the work this program
+        // actually charges is accepted with no diagnostic; one less is exactly one controlled E0031 naming that
+        // limit. The defaults (2^20 work units, 65,536 nodes, 4,096 instances) are pinned separately.
+        use crate::generics::GenericsLimits;
+        let (_, parsed) = pura_parser::parse_source("t.pr", BUDGET_PROGRAM);
+        assert!(!parsed.diagnostics.has_errors());
+        let base = analyze_for_test(&parsed.program, GenericsLimits::DEFAULT);
+        assert!(
+            base.diagnostics.items().is_empty(),
+            "{:?}",
+            base.diagnostics.semantic_ids()
+        );
+        type SetLimit = fn(&mut GenericsLimits, u64);
+        let cases: [(&str, u64, SetLimit, &str); 5] = [
+            (
+                "L3",
+                base.instances as u64,
+                |l, v| l.max_distinct_instantiations = u32::try_from(v).unwrap(),
+                "too many distinct generic instantiations",
+            ),
+            (
+                "L5",
+                base.type_expr_nodes,
+                |l, v| l.max_type_expr_nodes = u32::try_from(v).unwrap(),
+                "generic type expressions exceed the node limit",
+            ),
+            (
+                "L7",
+                base.subst_work,
+                |l, v| l.max_substitution_work = v,
+                "generic finiteness analysis exceeded its work budget",
+            ),
+            (
+                "L8",
+                base.infer_work,
+                |l, v| l.max_inference_work = v,
+                "generic inference work limit exceeded",
+            ),
+            (
+                "L9",
+                base.caps_work,
+                |l, v| l.max_capability_derivation_work = v,
+                "capability-derivation work limit exceeded",
+            ),
+        ];
+        for (name, charged, set, message) in cases {
+            assert!(charged > 0, "{name}: the program must charge this budget");
+            let mut at = GenericsLimits::DEFAULT;
+            set(&mut at, charged);
+            let run = analyze_for_test(&parsed.program, at);
+            assert!(
+                run.diagnostics.items().is_empty(),
+                "{name} = {charged} (the charged amount) must be accepted: {:?}",
+                run.diagnostics.semantic_ids()
+            );
+            let mut below = GenericsLimits::DEFAULT;
+            set(&mut below, charged - 1);
+            let run = analyze_for_test(&parsed.program, below);
+            let hits: Vec<_> = run
+                .diagnostics
+                .items()
+                .iter()
+                .filter(|d| d.message.contains(message))
+                .collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "{name} = {} must give exactly one `{message}` diagnostic: {:?}",
+                charged - 1,
+                run.diagnostics.items()
+            );
+            assert_eq!(hits[0].code, codes::GENERICS_SEMA_PENDING, "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_inference_is_charged_and_its_interning_stays_bounded() {
+        // A call whose inference fails (conflicting arguments for one type parameter) is charged to L8 before
+        // it runs, and whatever it interns goes through the bounded interning path: the instance count it
+        // reaches is enforced by L3 exactly like any other.
+        use crate::generics::GenericsLimits;
+        let prefix = "record Box<T> { v: T }\nfn two<T>(a: T, b: T) -> Box<T> { return Box::<T> { v: a } }\n";
+        let good = format!("{prefix}fn main() {{ let x = two(1, 2) }}\n");
+        // The failing call differs from the successful one only in its conflicting second argument, and no other
+        // inference (no generic literal or constructor) is involved, so any extra charge is the failed call's.
+        let bad = format!("{prefix}fn main() {{\n let x = two(1, 2)\n let y = two(1, true)\n}}\n");
+        let run_of = |src: &str, limits| {
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            assert!(!p.diagnostics.has_errors());
+            analyze_for_test(&p.program, limits)
+        };
+        let g = run_of(&good, GenericsLimits::DEFAULT);
+        assert!(g.diagnostics.items().is_empty());
+        let b = run_of(&bad, GenericsLimits::DEFAULT);
+        assert!(
+            b.diagnostics
+                .items()
+                .iter()
+                .any(|d| d.message.contains("conflicting types for type parameter")),
+            "{:?}",
+            b.diagnostics.items()
+        );
+        // A generic call is charged its function's cost plus its argument count, before inference runs; the
+        // failing call adds exactly that to the successful program's total.
+        let call_cost = g.generic_func_costs[0] + 2;
+        assert!(
+            call_cost > 2 && g.infer_work >= call_cost,
+            "{call_cost} / {}",
+            g.infer_work
+        );
+        assert_eq!(
+            b.infer_work,
+            g.infer_work + call_cost,
+            "the failing call must be charged its full cost before it runs"
+        );
+        // One unit below what the failing program charges: the L8 diagnostic, exactly once.
+        let mut l8 = GenericsLimits::DEFAULT;
+        l8.max_inference_work = b.infer_work - 1;
+        let r = run_of(&bad, l8);
+        let hits = r
+            .diagnostics
+            .items()
+            .iter()
+            .filter(|d| d.message.contains("generic inference work limit exceeded"))
+            .count();
+        assert_eq!(hits, 1, "{:?}", r.diagnostics.items());
+        // The failed inference interns nothing speculatively: its conflicting parameter becomes the error type
+        // and no instance is created from it, so the instance set is exactly the successful program's.
+        assert_eq!(b.instances, g.instances);
+        // Every instance still goes through the L3-checked interning path: with one less, the program is
+        // rejected with the controlled L3 diagnostic (the first over-limit instance may be reported at more
+        // than one resolution site), and with the exact count it is not.
+        let mut l3 = GenericsLimits::DEFAULT;
+        l3.max_distinct_instantiations = u32::try_from(b.instances).unwrap();
+        assert!(!run_of(&bad, l3).diagnostics.items().iter().any(|d| d
+            .message
+            .contains("too many distinct generic instantiations")));
+        l3.max_distinct_instantiations = u32::try_from(b.instances - 1).unwrap();
+        let r = run_of(&bad, l3);
+        assert!(r
+            .diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == codes::GENERICS_SEMA_PENDING
+                && d.message
+                    .contains("too many distinct generic instantiations")));
     }
 
     // ---- TypeExpr Inc-2: generic enum payloads that are open applications (cross-feature) ----

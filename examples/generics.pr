@@ -1,0 +1,23 @@
+// Generic records, enums and functions: bounds, inference, the turbofish and pattern matching.
+record Pair<A, B> { first: A, second: B }
+enum Opt<T> { None, Some(T) }
+
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair::<B, A> { first: p.second, second: p.first } }
+fn largest<T: Comparable>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+fn describe(o: Opt<Int>) -> String {
+    return match o { Some(_) => "some", None => "none" }
+}
+
+fn main() {
+    let p = Pair { first: 1, second: "one" }
+    print(p)
+    print(swap::<Int, String>(p))
+    print(largest(3, 8))
+    print(largest("pear", "apple"))
+    print(describe(Opt::Some(5)))
+    print(describe(Opt::<Int>::None))
+    print(Pair { first: Opt::Some(true), second: 2.5 })
+}

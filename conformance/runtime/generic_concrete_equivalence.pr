@@ -1,0 +1,36 @@
+record Box<T> { v: T }
+record IntBox { v: Int }
+enum Opt<T> { None, Some(T) }
+enum OptBool { None, Some(Bool) }
+fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }
+fn lt<T: Comparable>(a: T, b: T) -> Bool { return a < b }
+fn max<T: Comparable>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+fn show<T: Printable>(x: T) { print(x) }
+fn main() {
+    let zero: Float = 0.0
+    let nan: Float = zero / zero
+    // Each pair of lines: the generic operation, then the same operation on concrete operands.
+    print(eq::<Int>(4, 4))
+    print(4 == 4)
+    print(eq::<Float>(nan, nan))
+    print(nan == nan)
+    print(eq::<Box<Int>>(Box::<Int> { v: 2 }, Box::<Int> { v: 3 }))
+    print(IntBox { v: 2 } == IntBox { v: 3 })
+    print(eq::<Opt<Bool>>(Opt::<Bool>::Some(true), Opt::<Bool>::Some(true)))
+    print(OptBool::Some(true) == OptBool::Some(true))
+    print(lt::<String>("Z", "a"))
+    print("Z" < "a")
+    print(lt::<String>("ab", "a"))
+    print("ab" < "a")
+    print(max::<String>("b", "ab"))
+    if "b" > "ab" { print("b") } else { print("ab") }
+    show::<Box<Int>>(Box::<Int> { v: 5 })
+    print(Box::<Int> { v: 5 })
+    show::<Opt<Bool>>(Opt::<Bool>::None)
+    print(Opt::<Bool>::None)
+    show::<Float>(1.5)
+    print(1.5)
+}

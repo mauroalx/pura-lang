@@ -1,0 +1,2 @@
+fn same<T>(a: T, b: T) -> Bool { return a == b }
+fn main() { print(same::<Int>(1, 1)) }

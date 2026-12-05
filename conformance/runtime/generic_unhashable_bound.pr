@@ -1,0 +1,5 @@
+record Keyed<K: Hashable> { k: K }
+fn main() {
+    let x = Keyed::<Float> { k: 1.5 }
+    print(1)
+}

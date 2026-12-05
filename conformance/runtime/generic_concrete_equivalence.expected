@@ -1,0 +1,21 @@
+exit=0
+true
+true
+false
+false
+false
+false
+true
+true
+true
+true
+false
+false
+b
+b
+Box { v: 5 }
+Box { v: 5 }
+Opt::None
+Opt::None
+1.5
+1.5

@@ -1,0 +1,2 @@
+fn show<T>(x: T) { print(x) }
+fn main() { show::<Int>(1) }

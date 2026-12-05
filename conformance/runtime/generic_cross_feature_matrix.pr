@@ -1,0 +1,32 @@
+record Box<T> { v: T }
+record Pair<A, B> { a: A, b: B }
+enum Opt<T> { None, Some(T) }
+fn id<T>(x: T) -> T { return x }
+fn flip<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair::<B, A> { a: p.b, b: p.a } }
+fn flag(p: Pair<Int, Opt<Bool>>) -> String {
+    return match p.b { Some(true) => "yes", Some(false) => "no", None => "unset" }
+}
+fn total(o: Opt<Pair<Int, Int>>) -> Int {
+    return match o { Some(q) => q.a + q.b, None => 0 }
+}
+fn main() {
+    // Distinct instantiations of one base: Pair<Int, String> and Pair<String, Int>.
+    let ab: Pair<Int, String> = Pair::<Int, String> { a: 1, b: "one" }
+    let ba: Pair<String, Int> = flip::<Int, String>(ab)
+    print(ab)
+    print(ba)
+    // Nested application Pair<Int, Opt<Bool>>, inferred and with turbofish; exhaustive generic match.
+    print(flag(Pair { a: 7, b: Opt::Some(true) }))
+    print(flag(Pair::<Int, Opt<Bool>> { a: 7, b: Opt::<Bool>::None }))
+    // Copy-on-write through a nested field of a generic record: the copy keeps the old value.
+    var p: Pair<Box<Int>, Int> = Pair { a: Box { v: 1 }, b: 2 }
+    let q: Pair<Box<Int>, Int> = p
+    p.a.v = 9
+    print(p.a.v)
+    print(q.a.v)
+    // A generic record inside a generic enum payload, matched and destructured.
+    print(total(Opt::Some(Pair { a: 3, b: 4 })))
+    print(total(Opt::<Pair<Int, Int>>::None))
+    // Inference around an explicit turbofish.
+    print(id(id::<Box<String>>(Box { v: "n" })))
+}
