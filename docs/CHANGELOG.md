@@ -66,6 +66,8 @@
     them against the signature verification resolved once (`Verified::closed_signature`).
   - The decoder applies the application-depth limit to instance-table entries built through references, as the
     verifier does.
+  - A function without type parameters was accepted with a non-empty open-type table, which the format does not
+    allow. The decoder and the verifier now reject it (`OpenTableInNonGeneric`).
   - A generic record or enum whose definition refers to itself (directly, indirectly or through a type
     argument) was accepted by semantic analysis when never instantiated and then rejected only by bytecode
     verification as a cyclic type definition; semantic analysis now rejects it at the declaration

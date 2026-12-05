@@ -414,6 +414,11 @@ pub(crate) fn prepass(
         if f.generic_params.len() > l1 {
             return Err(VerifyError::TooManyTypeParams { what: "function" });
         }
+        // A non-generic function has no type environment to resolve open types against, so its open-TypeExpr
+        // table must be empty (v4 function layout: `n_type_exprs = 0`). Checked before the table is traversed.
+        if f.generic_params.is_empty() && !f.type_exprs.is_empty() {
+            return Err(VerifyError::OpenTableInNonGeneric { func: fi as u32 });
+        }
         if f.params_ty.len() != f.arity as usize {
             return Err(VerifyError::SignatureArityMismatch {
                 func: fi as u32,

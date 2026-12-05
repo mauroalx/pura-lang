@@ -1466,7 +1466,7 @@ fn field_projection_and_open_construction_on_symbolic_types() {
 #[test]
 fn open_construction_in_a_non_generic_function_is_rejected() {
     let boxd = rec("Box", vec![NONE], vec![p(0)]);
-    let mut f = func(
+    let f = func(
         "f",
         vec![],
         vec![int()],
@@ -1481,7 +1481,7 @@ fn open_construction_in_a_non_generic_function_is_rejected() {
             ret_unit(),
         ],
     );
-    f.type_exprs = vec![app(0, vec![int()])];
+    // No open table on the non-generic function (that is its own, earlier error): the construction alone.
     assert_eq!(
         err(&module(vec![boxd], vec![f])),
         VerifyError::CompositeContract {
@@ -2433,4 +2433,34 @@ fn symbolic_application_depth_exact_boundary() {
     };
     assert_eq!(ok(&mk(31)), 0);
     assert_eq!(err(&mk(32)), VerifyError::InstantiationTooDeep);
+}
+
+#[test]
+fn non_generic_function_open_table_must_be_empty() {
+    // v4 function layout: a function without type parameters has `n_type_exprs = 0`, also for a module built
+    // directly (not decoded). An empty table verifies; one entry is rejected, naming the function.
+    let boxd = rec("Box", vec![NONE], vec![p(0)]);
+    let main = func("main", vec![], vec![], unit(), 1, vec![ret_unit()]);
+    let f = func("f", vec![], vec![int()], unit(), 1, vec![ret_unit()]);
+    assert_eq!(
+        ok(&module(vec![boxd.clone()], vec![main.clone(), f.clone()])),
+        0
+    );
+    for table in [
+        vec![app(0, vec![int()])],
+        vec![int()],
+        // An entry that would itself be malformed (unknown base): the table is rejected first.
+        vec![app(99, vec![])],
+    ] {
+        let mut g = f.clone();
+        g.type_exprs = table;
+        assert_eq!(
+            err(&module(vec![boxd.clone()], vec![main.clone(), g])),
+            VerifyError::OpenTableInNonGeneric { func: 1 }
+        );
+    }
+    // A generic function keeps its open table: the same entry on `mk<T>`, named by an open construction.
+    let mut generic = module(vec![boxd], vec![generic_with_closed_open_construction()]);
+    generic.consts.intern(crate::Const::Int(1));
+    assert_eq!(ok(&generic), 0);
 }

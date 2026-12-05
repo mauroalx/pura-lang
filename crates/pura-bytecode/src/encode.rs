@@ -134,6 +134,9 @@ pub enum DecodeError {
     UnknownTypeRefTag { value: u8 },
     /// A non-generic function emitted a `TypeRef::Open` (it has no `tenv` to resolve against) (format v4).
     OpenInNonGeneric,
+    /// A non-generic function declared a non-empty open-`TypeExpr` table (v4 function layout:
+    /// `n_type_exprs = 0` for a function without type parameters).
+    OpenTableInNonGeneric,
 }
 
 /// Configurable **decoder load limits**: bounds enforced **during** decoding, **before**
@@ -279,6 +282,9 @@ impl fmt::Display for DecodeError {
             }
             DecodeError::OpenInNonGeneric => {
                 write!(f, "TypeRef::Open used in a non-generic function")
+            }
+            DecodeError::OpenTableInNonGeneric => {
+                write!(f, "open type-expression table in a non-generic function")
             }
         }
     }
@@ -1399,6 +1405,11 @@ fn dec_function(
     // Function-owned open-`TypeExpr` table. The count is a u32; L5 bounds the aggregate node
     // count, so a hostile count trips the L5 budget rather than forcing a large allocation (BC-04 growth).
     let n_type_exprs = r.u32()?;
+    // A function without type parameters has no type environment: its open table must be empty (v4 function
+    // layout). Rejected before any table entry is decoded.
+    if generic_params.is_empty() && n_type_exprs != 0 {
+        return Err(DecodeError::OpenTableInNonGeneric);
+    }
     let mut type_exprs = Vec::new();
     for _ in 0..n_type_exprs {
         type_exprs.push(dec_type_expr(r, acct, 0)?);
@@ -2848,8 +2859,8 @@ mod tests {
 
     #[test]
     fn decode_rejects_open_construction_in_a_non_generic_function() {
+        // No open table on the non-generic function (that is its own, earlier error): the construction alone.
         let mut m = generic_module(vec![box_int()], CapabilityBits::empty());
-        m.functions[0].type_exprs = vec![box_of(int_te())];
         m.functions[0].code = vec![
             Instr::NewRecord {
                 dst: Reg(1),
@@ -2860,6 +2871,39 @@ mod tests {
         ];
         let bytes = encode(&m).unwrap();
         assert_eq!(decode(&bytes).unwrap_err(), DecodeError::OpenInNonGeneric);
+    }
+
+    #[test]
+    fn decode_rejects_an_open_table_in_a_non_generic_function() {
+        // v4 function layout: a function without type parameters has `n_type_exprs = 0`. The empty table of
+        // the non-generic `f` and the one-entry table of the generic `g` decode unchanged.
+        let m = generic_module(vec![box_int()], CapabilityBits::empty());
+        let base = encode(&m).unwrap();
+        let back = decode(&base).unwrap();
+        assert!(back.functions[0].type_exprs.is_empty());
+        assert_eq!(
+            back.functions[1].type_exprs,
+            vec![box_of(TypeExpr::Param(0))]
+        );
+        // One entry (a closed primitive that no construction names) on `f`: rejected for that reason.
+        let mut one = m.clone();
+        one.functions[0].type_exprs = vec![int_te()];
+        let bytes = encode(&one).unwrap();
+        assert_eq!(
+            decode(&bytes).unwrap_err(),
+            DecodeError::OpenTableInNonGeneric
+        );
+        // Rejected before any entry is read: a hostile count with no entries behind it is the same error,
+        // not a truncation or node-budget error. The first byte that differs from the empty-table encoding is
+        // the low byte of `f`'s little-endian table count.
+        let at = (0..base.len()).find(|&i| base[i] != bytes[i]).unwrap();
+        assert_eq!(&base[at..at + 4], &[0, 0, 0, 0]);
+        let mut hostile = base.clone();
+        hostile[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode(&hostile).unwrap_err(),
+            DecodeError::OpenTableInNonGeneric
+        );
     }
 
     #[test]

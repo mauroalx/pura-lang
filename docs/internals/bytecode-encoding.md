@@ -51,7 +51,9 @@ this order:
 5. **Functions:** `u32` count, then each function: `name`, `arity: u16` (the parameter count; at most
    `max_params`), `num_registers: u32`, `n_generic_params: u16` (L1) + one capability byte per generic
    parameter, `arity` parameter `TypeExpr`s, the return `TypeExpr`, the function-owned open-type table
-   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions.
+   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions. A function without type parameters must
+   have an empty open-type table: a non-zero count is `OpenTableInNonGeneric`, reported before any entry is
+   read.
 
 **`TypeExpr`** (open type expression): a primitive tag `0x00` Unit, `0x01` Bool, `0x02` Int, `0x03` Float,
 `0x04` String; `0x06` + `u16` = type parameter `k` of the enclosing declaration; `0x07` + `base: u32` +

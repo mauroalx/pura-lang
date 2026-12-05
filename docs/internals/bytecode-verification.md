@@ -142,6 +142,8 @@ A generic module is verified in a fixed order; every step fails closed with a sp
    expression — parameter scope, base range, exact application arity, `App` nesting depth (L4) —
    validated **iteratively** before anything recurses over it. Call targets and type-argument counts,
    and construction `TypeRef`s (an open reference is barred in a non-generic function), are checked here.
+   A non-generic function must have an empty open-type table (`OpenTableInNonGeneric`, also for modules
+   built directly rather than decoded); this is checked before the table is traversed.
 2. **Definitions.** The definition graph must be acyclic, counting bases nested inside application
    arguments (`Box<Node>` inside `Node` is recursion). Every type application in a field/payload slot
    must **entail** its base's declared bounds, using the definition's own parameter bounds.

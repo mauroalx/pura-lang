@@ -284,6 +284,9 @@ pub enum VerifyError {
     /// matching capabilities), or a generic function body reads a register whose type is a conflicting
     /// control-flow join. `what` names the op.
     OperandTypeMismatch { what: &'static str },
+    /// A function without type parameters carries a non-empty open-`TypeExpr` table (v4 function layout:
+    /// `n_type_exprs = 0` for a non-generic function).
+    OpenTableInNonGeneric { func: u32 },
     /// The frozen instance universe exceeded `max_distinct_instantiations` (L3, verify side).
     InstantiationBudget,
     /// The aggregate type-expression node count (serialized + generated) exceeded `max_type_expr_nodes` (L5).
@@ -482,6 +485,9 @@ impl fmt::Display for VerifyError {
             }
             E::OperandTypeMismatch { what } => {
                 write!(f, "operands are not the same type ({what})")
+            }
+            E::OpenTableInNonGeneric { func } => {
+                write!(f, "function {func}: open type-expression table in a non-generic function")
             }
             E::InstantiationBudget => write!(f, "distinct-instantiation budget exceeded (L3)"),
             E::UnsupportedLimit {
@@ -925,10 +931,10 @@ fn verify_generic_and_functions(
         }
     }
     std::mem::swap(&mut gen.budget, budget);
-    // The signatures were borrowed by the per-function phase; the witness keeps its own copy (one clone of
-    // the non-generic signatures per verification).
-    let signatures = nongen.clone();
-    res.map(|()| (gen.uni.frozen.entries, signatures))
+    // The per-function phase only borrowed the signatures; the witness takes ownership of them (moving the
+    // frozen entries out of `gen` first ends that borrow, so no copy is made).
+    let entries = gen.uni.frozen.entries;
+    res.map(|()| (entries, nongen))
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or
