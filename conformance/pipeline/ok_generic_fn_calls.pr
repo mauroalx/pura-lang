@@ -1,0 +1,14 @@
+record Box<T> { v: T }
+fn id<T>(x: T) -> T { return x }
+fn twice<T>(x: T) -> Box<Box<T>> { return Box::<Box<T>> { v: Box::<T> { v: id::<T>(x) } } }
+fn count<T>(x: T, n: Int) -> Int {
+    if n == 0 { return 0 }
+    return 1 + count::<T>(x, n - 1)
+}
+fn main() {
+    print(id::<Int>(1))
+    print(id::<String>("two"))
+    print(id::<Box<Int>>(Box::<Int> { v: 3 }))
+    print(twice::<Bool>(true))
+    print(count::<String>("z", 4))
+}

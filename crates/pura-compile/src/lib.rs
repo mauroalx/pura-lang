@@ -73,7 +73,7 @@ pub fn evaluate_consts(program: &Program, model: &SemanticModel) -> ConstValues 
     evaluate_consts_with_budget(program, model, DEFAULT_DIAGNOSTIC_BUDGET)
 }
 
-/// Evaluates all constants under an explicit compilation-wide diagnostic budget (A1-R03).
+/// Evaluates all constants under an explicit compilation-wide diagnostic budget.
 ///
 /// The pipeline threads the **remaining** shared budget here so const-evaluation diagnostics draw on the
 /// single compilation-wide budget together with the other stages. `evaluate_consts` is the

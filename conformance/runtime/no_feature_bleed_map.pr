@@ -1,0 +1,2 @@
+fn count(m: Map<String, Int>) -> Int { return 0 }
+fn main() { print(1) }

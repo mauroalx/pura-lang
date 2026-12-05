@@ -38,7 +38,7 @@ pub mod exit {
 }
 
 /// The remaining slots of the single compilation-wide diagnostic budget, given the aggregate collected
-/// so far (A1-R03). Threaded into the next stage so no stage can produce more than the whole compilation
+/// so far. Threaded into the next stage so no stage can produce more than the whole compilation
 /// has left: total diagnostics PRODUCED across all stages is bounded by one budget, not one per stage.
 /// Returns `0` once the aggregate budget is exhausted (the compilation is already incomplete).
 fn remaining_budget(aggregate: &Diagnostics) -> usize {
@@ -55,7 +55,7 @@ fn remaining_budget(aggregate: &Diagnostics) -> usize {
 pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let sf = SourceFile::new(name, src);
 
-    // Compilation-wide diagnostics (A1.0-F08 / BC-06, A1-R03): a SINGLE shared PRODUCTION budget across
+    // Compilation-wide diagnostics (A1.0-F08 / BC-06): a SINGLE shared PRODUCTION budget across
     // the whole pipeline. Each stage is run with the budget REMAINING after the previous stages
     // (`remaining_budget`), so no stage can produce more than the whole compilation has left — the total
     // diagnostics produced across all stages is bounded by one budget, not one budget per stage. `diags`
@@ -102,7 +102,7 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
         return exit::COMPILE_ERROR;
     }
 
-    // Compilation-wide incompleteness gate (A1.0-F08 / BC-06, A1-R03): if the *aggregate* diagnostic
+    // Compilation-wide incompleteness gate (A1.0-F08 / BC-06): if the *aggregate* diagnostic
     // budget was exhausted anywhere across the stages, the compilation is INCOMPLETE and must NOT be
     // verified or executed — an exhausted global budget can never yield successful execution or program
     // output. This is enforced on the aggregate collector explicitly, not merely per stage.
@@ -124,7 +124,7 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
 
     match run(&verified, &host, out, &Limits::default()) {
         Ok(_) => {
-            // Output finalization (R13): the CLI owns the final flush of program output. A detectable
+            // Output finalization: the CLI owns the final flush of program output. A detectable
             // flush failure is NOT a silent success — it is reported and yields a non-zero exit.
             // (Already-emitted bytes are not rolled back; external effects are not reverted.)
             if let Err(io_err) = out.flush() {
@@ -142,7 +142,7 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
 
 /// Runs the compile stages (lexer → parser → semantic analysis → constant evaluation → lowering) and
 /// returns **one** aggregate [`Diagnostics`]. A SINGLE compilation-wide PRODUCTION budget is shared
-/// across the stages (A1.0-F08 / BC-06, A1-R03): each stage runs with the budget remaining after the
+/// across the stages (A1.0-F08 / BC-06): each stage runs with the budget remaining after the
 /// previous stages, so the total diagnostics produced across the whole compilation is bounded by one
 /// budget, not one per stage. No verification or execution is performed. The pipeline is fail-fast: once
 /// a stage reports errors (its output is then invalid for later stages) the accumulated diagnostics are

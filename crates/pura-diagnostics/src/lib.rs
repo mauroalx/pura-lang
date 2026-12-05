@@ -151,7 +151,7 @@ pub const BUDGET_EXHAUSTED_CODE: &str = "E0098";
 /// without bound.
 ///
 /// This type is the generic bounded **collector**: each instance enforces the aggregate limit on the
-/// diagnostics *it* retains. The compilation-wide **production** bound (A1-R03) is enforced by the driver
+/// diagnostics *it* retains. The compilation-wide **production** bound is enforced by the driver
 /// pipeline, which threads the **remaining** budget into each successive stage: the first stage is given
 /// the full [`DEFAULT_DIAGNOSTIC_BUDGET`]; each later stage is constructed with
 /// [`Diagnostics::with_budget`]`(remaining)`, where `remaining` is the full budget minus what the
@@ -195,7 +195,7 @@ impl Diagnostics {
 
     /// Create a collection with an explicit aggregate budget (e.g. stricter homologation).
     ///
-    /// A budget of `0` is valid (A1-R03): the collector retains no diagnostics at all — not even the
+    /// A budget of `0` is valid: the collector retains no diagnostics at all — not even the
     /// terminal marker — and any attempt to record one marks the compilation incomplete
     /// ([`Diagnostics::budget_exhausted`]) without storing anything, so the total never exceeds zero.
     #[must_use]
@@ -216,7 +216,7 @@ impl Diagnostics {
         if self.budget_exhausted {
             return;
         }
-        // Zero-budget edge (A1-R03): a configured budget of zero leaves no slot even for the terminal
+        // Zero-budget edge: a configured budget of zero leaves no slot even for the terminal
         // marker, so the stored total must stay at zero. A dropped diagnostic still means something was
         // suppressed, so the compilation is INCOMPLETE — mark it exhausted (fail-closed) but store
         // nothing. The total then never exceeds the configured budget, including the terminal.
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn zero_budget_stores_nothing_and_marks_incomplete() {
-        // A1-R03 residual: a configured budget of zero must remain valid — the total (including the
+        // Residual edge: a configured budget of zero must remain valid — the total (including the
         // terminal) can never exceed zero, so NOTHING is stored, not even the terminal marker. A dropped
         // diagnostic still makes the compilation incomplete (fail-closed), never a silent success.
         let mut ds = Diagnostics::with_budget(0);

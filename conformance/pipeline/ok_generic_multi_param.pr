@@ -1,0 +1,8 @@
+record Pair<A, B> { a: A, b: B }
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair::<B, A> { a: p.b, b: p.a } }
+fn twice_swap<A, B>(p: Pair<A, B>) -> Pair<A, B> { return swap::<B, A>(swap::<A, B>(p)) }
+fn main() {
+    let p: Pair<Int, String> = Pair::<Int, String> { a: 1, b: "one" }
+    print(swap::<Int, String>(p))
+    print(twice_swap::<Int, String>(p))
+}

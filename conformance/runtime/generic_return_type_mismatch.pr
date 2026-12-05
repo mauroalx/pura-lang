@@ -1,0 +1,5 @@
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let s: String = id::<Int>(1)
+    print(s)
+}

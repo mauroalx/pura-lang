@@ -1,0 +1,2 @@
+fn has(s: Set<Int>) -> Bool { return false }
+fn main() { print(1) }

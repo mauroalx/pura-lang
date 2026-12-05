@@ -29,13 +29,15 @@ use std::collections::HashMap;
 pub mod encode;
 pub use encode::{
     decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError, MAX_FORMAT_FIELD,
+    MAX_SUPPORTED_INSTANTIATION_DEPTH,
 };
 
 pub mod verify;
 pub use verify::{
-    verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig, ValTy, Verified,
-    VerifyError, VerifyLimits, VmObligation,
+    first_generic_construct, verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig,
+    TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
 };
+mod verify_generic;
 
 // ---- Versioned format identity (MILESTONE_0 §7) ----------------------------------------
 
@@ -50,12 +52,19 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 ///
 /// **v2 (ADR-0025):** carried authoritative per-function signatures (`params`/`ret` [`TypeTag`]s).
 ///
-/// **v3 (Alpha Batch 02; `BYTECODE_V3_CONTRACT.md`):** adds a **type-definition section** (records/enums)
-/// between the constant pool and the function table, for composite types. The active pipeline accepts
-/// **only v3** and **rejects both v1 and v2** (`UnsupportedVersion`); there is no dual runtime. Historical
-/// v1/v2 layouts are preserved in Git/ADR-0025; M0 source-level behavior is unchanged (M0 programs recompile
-/// to v3 with an empty type-definition section).
-pub const BYTECODE_FORMAT_VERSION: u16 = 3;
+/// **v3 (Alpha Batch 02):** added a **type-definition section** (records/enums)
+/// between the constant pool and the function table, for composite types.
+///
+/// **v4 (Alpha Batch 03, A1.3 generics):** generalizes the type-definition
+/// section to generic `TypeDefV4` (type-parameter bounds + open `TypeExpr` slots), inserts a canonical
+/// **module instance table** (closed canonical instantiations) between the type-definition section and
+/// the function table, extends `FunctionChunk` with generic parameters + a function-owned
+/// open-`TypeExpr` table, changes the `Call`/`NewRecord`/`NewEnum` operand encodings, and appends the
+/// `ValueEq`/`ValueCmp` opcodes. The active pipeline accepts **only v4** and **rejects v1, v2, AND v3**
+/// (`UnsupportedVersion`); there is no dual runtime. Historical v1/v2/v3 layouts are preserved in
+/// Git/ADRs; M0 source-level behavior is unchanged (M0 programs recompile to v4; a non-generic composite
+/// `Foo` becomes the single instance `App(Foo, [])`).
+pub const BYTECODE_FORMAT_VERSION: u16 = 4;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -276,11 +285,16 @@ pub enum Instr {
 
     /// Call Pura function `func`: arguments occupy registers `[base, base + argc)`, the result is
     /// written to `dst`. **[C]** calling convention. Pre: arity matches, args initialized.
+    ///
+    /// v4 (A1.3): `targs` are the generic type arguments at this call site, scoped to the **caller's**
+    /// generic parameters. `targs.len()` must equal `funcs[func].generic_params.len()` (`0` for a
+    /// non-generic callee). Each `targs[j]` is discharged against the callee's bound `generic_params[j]`.
     Call {
         func: FuncIdx,
         base: Reg,
         argc: u16,
         dst: Reg,
+        targs: Vec<TypeExpr>,
     },
     /// Call native function `native` via the generic native-call path (RFC-0019); same convention
     /// as `Call`. The native identity is resolved/validated at runtime (no Rust pointers in the
@@ -295,18 +309,20 @@ pub enum Instr {
     Return { src: Option<Reg> },
 
     // ---- Composite types (bytecode v3; A1.1–A1.2) --------------------------------------------
-    /// `dst := Record<typedef>{ fields[0]=f0, … }`. Constructs a record value from `field_regs` (in
-    /// declaration order). Pre: `typedef` is a record def; `field_regs.len()` equals its field count;
-    /// each field reg's type matches. Writes `dst`.
+    /// `dst := Record<ty>{ fields[0]=f0, … }`. Constructs a record value from `field_regs` (in
+    /// declaration order). v4 (A1.3): `ty` is a [`TypeRef`] — `Instance(i)` names a closed canonical
+    /// module instance directly; `Open(e)` names this function's `type_exprs[e]`, resolved against the
+    /// activation's `tenv` at runtime. Pre: the resolved instance's base is a record; `field_regs.len()`
+    /// equals its field count; each field reg's type matches the substituted field type. Writes `dst`.
     NewRecord {
         dst: Reg,
-        typedef: u32,
+        ty: TypeRef,
         field_regs: Vec<Reg>,
     },
     /// `dst := src.field[field_idx]`. Reads a record field. Pre: `src` is a composite of the matching
     /// record type; `field_idx` in range. Writes `dst`.
     GetField { dst: Reg, src: Reg, field_idx: u16 },
-    /// `target.field[field_idx] := value` with **copy-on-write** value semantics (C01): the target is
+    /// `target.field[field_idx] := value` with **copy-on-write** value semantics: the target is
     /// made uniquely owned before the write (a shared value is cloned with a fresh allocation stamp),
     /// so other bindings are unaffected. Pre: `target` is a composite record; `field_idx` in range;
     /// `value` type matches the field.
@@ -315,11 +331,13 @@ pub enum Instr {
         field_idx: u16,
         value: Reg,
     },
-    /// `dst := Enum<typedef>::variant(arg_regs…)`. Constructs an enum value. Pre: `typedef` is an enum
-    /// def; `variant` in range; `arg_regs.len()` equals that variant's payload count; types match.
+    /// `dst := Enum<ty>::variant(arg_regs…)`. Constructs an enum value. v4 (A1.3): `ty` is a [`TypeRef`]
+    /// (see [`Instr::NewRecord`]). Pre: the resolved instance's base is an enum; `variant` in range;
+    /// `arg_regs.len()` equals that variant's payload count; each payload reg's type matches the
+    /// substituted payload type. Writes `dst`.
     NewEnum {
         dst: Reg,
-        typedef: u32,
+        ty: TypeRef,
         variant: u16,
         arg_regs: Vec<Reg>,
     },
@@ -343,13 +361,27 @@ pub enum Instr {
         arms: Vec<(u16, CodeOffset)>,
         default: CodeOffset,
     },
-    /// `dst := (a == b)` (or `a != b` when `ne`) by **structural** equality of two composites (A1.2 /
-    /// CP6). Pre: `a` and `b` are composites of the **same** module-local type (verifier), and that type is
+    /// `dst := (a == b)` (or `a != b` when `ne`) by **structural** equality of two composites
+    /// (A1.2). Pre: `a` and `b` are composites of the **same** module-local type (verifier), and that type is
     /// `Equatable`. Equality is computed by the single fallible, resource-bounded engine
     /// (`structural_eq` + `EqBudget`); exceeding the work budget is a controlled runtime error for **both**
     /// `==` and `!=`, never a silent result. No allocation-identity shortcut (IEEE `NaN` preserved). Writes
     /// `dst` with a `Bool`.
     CompositeEq { ne: bool, dst: Reg, a: Reg, b: Reg },
+
+    // ---- Generic value-polymorphic ops (bytecode v4; A1.3) -----------------------------------
+    /// `dst := (a == b)` (or `a != b` when `ne`) by **value-polymorphic structural** equality
+    /// (opcode 24). Operands may be any value type, including a generic `Param`-typed register; the
+    /// verifier requires the two operands to have the **same** static type and the operand type to be
+    /// `Equatable`. Computed by the single resource-bounded structural-equality engine (IEEE `NaN`
+    /// preserved: `NaN ≠ NaN`); exceeding the work budget is a controlled runtime error for both `==`
+    /// and `!=`. Writes `dst` with a `Bool`.
+    ValueEq { ne: bool, dst: Reg, a: Reg, b: Reg },
+    /// `dst := (a <op> b) : Bool` (opcode 25), ordering over `{Int, Float, String}` only. `Int`
+    /// signed; `Float` per IEEE-754 (any ordered comparison with `NaN` is false); `String`
+    /// lexicographic by Unicode scalar value. The verifier requires both operands to have the **same**
+    /// static type and that type to be `Comparable`. Writes `dst` with a `Bool`.
+    ValueCmp { op: CmpOp, dst: Reg, a: Reg, b: Reg },
 }
 
 // ---- Module / function model -----------------------------------------------------------
@@ -367,7 +399,7 @@ pub enum TypeTag {
     Float,
     Str,
     /// A composite (record/enum) type, referenced by its **module-local** index into the
-    /// type-definition section (bytecode v3; `BYTECODE_V3_CONTRACT.md` §4). Serialized as tag byte
+    /// type-definition section (bytecode v3). Serialized as tag byte
     /// `0x05` followed by a `u32` index (handled by the encoder/decoder, not [`TypeTag::to_byte`]).
     Composite(u32),
 }
@@ -417,64 +449,248 @@ impl TypeTag {
     }
 }
 
+// ---- Generics type model (bytecode v4; A1.3) -------------------------------------------
+//
+// The v4 format (`docs/internals/bytecode-encoding.md`) extends v3
+// with generic type definitions, a canonical module instance table, function-owned open-`TypeExpr`
+// tables, and `TypeRef` operands. These types are the **in-memory** model; the exact little-endian
+// wire encoding and all staged structural/reference validation live in `encode`/`verify`. Identity is
+// positional (a def/instance is its index), never its name.
+
+/// A primitive leaf of a [`TypeExpr`] or [`InstanceArg`] (format v4). The five M0 primitive categories,
+/// with the **same** stable discriminant bytes as the primitive [`TypeTag`]s (`0x00..=0x04`), so v4
+/// primitives and v3 signature primitives share one byte encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PrimTy {
+    Unit,
+    Bool,
+    Int,
+    Float,
+    Str,
+}
+
+impl PrimTy {
+    /// The stable discriminant byte (`Unit=0 … Str=4`), identical to the primitive [`TypeTag`] bytes.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            PrimTy::Unit => 0,
+            PrimTy::Bool => 1,
+            PrimTy::Int => 2,
+            PrimTy::Float => 3,
+            PrimTy::Str => 4,
+        }
+    }
+
+    /// Decode a primitive byte, or `None` for a non-primitive/reserved value.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(PrimTy::Unit),
+            1 => Some(PrimTy::Bool),
+            2 => Some(PrimTy::Int),
+            3 => Some(PrimTy::Float),
+            4 => Some(PrimTy::Str),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            PrimTy::Unit => "Unit",
+            PrimTy::Bool => "Bool",
+            PrimTy::Int => "Int",
+            PrimTy::Float => "Float",
+            PrimTy::Str => "String",
+        }
+    }
+}
+
+/// A capability bitset (format v4): the static capabilities a type parameter is bounded by, or a type
+/// supports. `bit0 Equatable | bit1 Hashable | bit2 Comparable | bit3 Printable`; **bits 4..=7 are
+/// reserved and MUST be zero** (a set reserved bit is malformed bytecode). A bound of `0` is the
+/// unconstrained parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct CapabilityBits(pub u8);
+
+impl CapabilityBits {
+    pub const EQUATABLE: CapabilityBits = CapabilityBits(1 << 0);
+    pub const HASHABLE: CapabilityBits = CapabilityBits(1 << 1);
+    pub const COMPARABLE: CapabilityBits = CapabilityBits(1 << 2);
+    pub const PRINTABLE: CapabilityBits = CapabilityBits(1 << 3);
+    /// Bits that must be zero in a well-formed `CapabilityBits` (the reserved high nibble).
+    pub const RESERVED_MASK: u8 = 0xF0;
+
+    /// The empty (unconstrained) set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        CapabilityBits(0)
+    }
+
+    /// True iff no reserved bit is set (decode validity, format v4).
+    #[must_use]
+    pub const fn is_well_formed(self) -> bool {
+        self.0 & Self::RESERVED_MASK == 0
+    }
+
+    /// True iff every capability in `needed` is present in `self` (bound entailment: `needed ⊆ self`).
+    #[must_use]
+    pub const fn contains(self, needed: CapabilityBits) -> bool {
+        self.0 & needed.0 == needed.0
+    }
+
+    /// The union of two capability sets.
+    #[must_use]
+    pub const fn union(self, other: CapabilityBits) -> Self {
+        CapabilityBits(self.0 | other.0)
+    }
+
+    /// The intersection of two capability sets.
+    #[must_use]
+    pub const fn intersect(self, other: CapabilityBits) -> Self {
+        CapabilityBits(self.0 & other.0)
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// An **open** type expression (format v4): the form used in generic def slots, function signatures, and
+/// function-owned open-`TypeExpr` tables. It may contain `Param(k)` (the k-th parameter of the
+/// enclosing generic scope) and an inline `App` (a generic application whose arguments may themselves
+/// be open). A fully closed `TypeExpr` (no `Param`) canonicalizes to an [`InstanceEntry`]. Wire tags:
+/// `0x00..=0x04` prim, `0x06` `Param`, `0x07` `App` (`0x05` and `≥0x08` are rejected at decode).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum TypeExpr {
+    /// A primitive leaf.
+    Prim(PrimTy),
+    /// The k-th type parameter of the enclosing generic declaration/function.
+    Param(u16),
+    /// A generic application `base<args...>`: `base` indexes the module typedef table; `args.len()`
+    /// must equal `typedefs[base].n_params` (checked at decode/verify). `App` nesting depth is bounded
+    /// by L4 (`max_instantiation_depth`).
+    App { base: u32, args: Vec<TypeExpr> },
+}
+
+/// A **closed, canonical** argument of an [`InstanceEntry`] (format v4): a primitive, or a reference to a
+/// strictly-earlier canonical instance (giving structural sharing + the acyclic/occurs-check
+/// guarantee). It contains **no** `Param` and **no** inline `App`. Wire tags: `0x00..=0x04` prim,
+/// `0x08` `InstanceRef` (`instance_idx < this entry's index`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum InstanceArg {
+    Prim(PrimTy),
+    /// A nested composite argument: an earlier canonical instance (`idx < this entry's index`).
+    InstanceRef(u32),
+}
+
+/// A **closed canonical instance** in the module instance table (format v4): a generic base applied to
+/// ordered closed canonical arguments. The table is structurally interned (duplicate-free) and
+/// topologically ordered (every `InstanceRef` points to a strictly-earlier index). Its position is its
+/// `TypeInstanceId`; runtime composite values carry that id.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct InstanceEntry {
+    /// The generic base typedef index (`< n_typedefs`).
+    pub base: u32,
+    /// Ordered closed canonical arguments (`len == typedefs[base].n_params`).
+    pub args: Vec<InstanceArg>,
+}
+
+/// A construction/operand **type reference** (format v4), used by `NewRecord`/`NewEnum`. Either a closed
+/// canonical module instance, or an open expression resolved against the current activation's `tenv`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TypeRef {
+    /// Index into the MODULE `instances` table (closed, canonical). Non-generic code uses only this.
+    Instance(u32),
+    /// Index into the ENCLOSING FUNCTION's `type_exprs` table (open; resolved against `tenv`). Barred
+    /// in a non-generic function.
+    Open(u32),
+}
+
 /// One function's compiled body. `num_registers` is the size of the register window the function
 /// needs; it is filled by **register allocation in the compiler** (step 4), not here. Source
 /// mapping (instruction → span) is added in step 8.
 ///
-/// v2 (ADR-0025): `params`/`ret` carry the authoritative signature; `params.len()` must equal
-/// `arity` (enforced by the verifier).
+/// v4 (`FunctionChunkV4`): `params_ty`/`ret_ty` carry the authoritative signature as open
+/// [`TypeExpr`]s (`params_ty.len()` must equal `arity`, enforced by the verifier). `generic_params`
+/// holds the type-parameter bounds (empty for a non-generic function); `type_exprs` is this function's
+/// **function-owned** open-`TypeExpr` table, indexed by `TypeRef::Open`. A non-generic
+/// function has `generic_params`/`type_exprs` empty and all-closed `params_ty`/`ret_ty`, and may not
+/// emit `TypeRef::Open`.
 #[derive(Clone, Debug)]
 pub struct FunctionChunk {
     pub name: String,
     pub arity: u16,
     pub num_registers: u32,
-    /// Ordered parameter types (v2). Length must equal `arity`.
-    pub params: Vec<TypeTag>,
-    /// Return type (v2).
-    pub ret: TypeTag,
+    /// Type-parameter capability bounds (v4). Empty for a non-generic function.
+    pub generic_params: Vec<CapabilityBits>,
+    /// Ordered parameter types (v4), scoped to `generic_params`. Length must equal `arity`.
+    pub params_ty: Vec<TypeExpr>,
+    /// Return type (v4), scoped to `generic_params`.
+    pub ret_ty: TypeExpr,
+    /// Function-owned open-`TypeExpr` table (format v4); `TypeRef::Open(i)` indexes `type_exprs[i]`. Each
+    /// `Param(k)` within it requires `k < generic_params.len()`. Empty for a non-generic function.
+    pub type_exprs: Vec<TypeExpr>,
     pub code: Vec<Instr>,
 }
 
 impl FunctionChunk {
-    /// Create an empty chunk with no parameters and a `Unit` return. Callers that lower a function
-    /// with parameters/return set `params`/`ret` (and `code`/`num_registers`) explicitly.
+    /// Create an empty non-generic chunk with `arity` parameters (defaulted to `Unit`) and a `Unit`
+    /// return. The v4 signature invariant `params_ty.len() == arity` holds by construction (the decoder
+    /// reads exactly `arity` parameter `TypeExpr`s, so a chunk must always carry that many). Callers that
+    /// need specific parameter/return/generic types override the signature fields, keeping
+    /// `params_ty.len() == arity`.
     #[must_use]
     pub fn new(name: impl Into<String>, arity: u16) -> Self {
         FunctionChunk {
             name: name.into(),
             arity,
             num_registers: 0,
-            params: Vec::new(),
-            ret: TypeTag::Unit,
+            generic_params: Vec::new(),
+            params_ty: vec![TypeExpr::Prim(PrimTy::Unit); arity as usize],
+            ret_ty: TypeExpr::Prim(PrimTy::Unit),
+            type_exprs: Vec::new(),
             code: Vec::new(),
         }
     }
+
+    /// True iff this function declares type parameters (is generic).
+    #[must_use]
+    pub fn is_generic(&self) -> bool {
+        !self.generic_params.is_empty()
+    }
 }
 
-/// One variant of an enum type definition (bytecode v3). Payloads are **positional** (D-2).
+/// One variant of an enum type definition (bytecode v4). Payloads are **positional** and are
+/// open [`TypeExpr`]s scoped to the enclosing def's type parameters (format v4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumVariant {
     /// Variant name (unique within the enum). Diagnostics only — identity is the ordinal.
     pub name: String,
-    /// Positional payload types, in declaration order.
-    pub payloads: Vec<TypeTag>,
+    /// Positional payload types, in declaration order (open `TypeExpr`, scoped to the def's params).
+    pub payloads: Vec<TypeExpr>,
 }
 
-/// A composite type definition carried in a v3 module's **type-definition section**
-/// (`BYTECODE_V3_CONTRACT.md` §3). A composite is referenced elsewhere by its **index into this
-/// module's `type_defs` table** (`TypeDefIdx`) — a deterministic **module-local** identity; the
-/// in-memory `NominalTypeId` is never serialized, and no package/module-system reference is used
-/// (A4 is not implemented). The `name` is non-authoritative (diagnostics only); identity is the index.
+/// A composite type definition carried in a v4 module's **type-definition section** (`TypeDefV4`,
+/// v4 format). A composite is referenced by its **index into this
+/// module's `type_defs` table** — a deterministic module-local identity (the `name` is diagnostics
+/// only). `params` are the type parameters' capability bounds (empty for a non-generic def, which has
+/// all-closed slots). Slots are open [`TypeExpr`]s scoped to `params`; a `Param(k)` is valid only when
+/// `k < params.len()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeDef {
-    /// A record: ordered `(field-name, field-type)` pairs, in declaration order.
+    /// A record: the type-parameter bounds and ordered `(field-name, open field-type)` pairs.
     Record {
         name: String,
-        fields: Vec<(String, TypeTag)>,
+        params: Vec<CapabilityBits>,
+        fields: Vec<(String, TypeExpr)>,
     },
-    /// An enum: ordered variants, each with positional payloads.
+    /// An enum: the type-parameter bounds and ordered variants, each with positional open payloads.
     Enum {
         name: String,
+        params: Vec<CapabilityBits>,
         variants: Vec<EnumVariant>,
     },
 }
@@ -487,6 +703,20 @@ impl TypeDef {
             TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name,
         }
     }
+
+    /// The type-parameter capability bounds (empty for a non-generic def).
+    #[must_use]
+    pub fn params(&self) -> &[CapabilityBits] {
+        match self {
+            TypeDef::Record { params, .. } | TypeDef::Enum { params, .. } => params,
+        }
+    }
+
+    /// The number of type parameters (`n_params`; the required arity of any application of this base).
+    #[must_use]
+    pub fn n_params(&self) -> usize {
+        self.params().len()
+    }
 }
 
 /// A compiled module: the format version, the constant pool, the **type-definition section** (v3),
@@ -496,8 +726,13 @@ impl TypeDef {
 pub struct BytecodeModule {
     pub format_version: u16,
     pub consts: ConstPool,
-    /// Composite type definitions (v3). Empty for M0/primitive-only modules. Referenced by index.
+    /// Composite type definitions (v4). Empty for M0/primitive-only modules. Referenced by index.
     pub type_defs: Vec<TypeDef>,
+    /// The canonical module **instance table** (format v4): closed canonical generic instantiations,
+    /// structurally interned and topologically ordered. `TypeInstanceId(i)` ≡ `instances[i]`. Empty
+    /// for a module with no composite instantiations. A non-generic composite `Foo` appears here as the
+    /// single instance `App(Foo, [])`.
+    pub instances: Vec<InstanceEntry>,
     pub functions: Vec<FunctionChunk>,
 }
 
@@ -507,6 +742,7 @@ impl Default for BytecodeModule {
             format_version: BYTECODE_FORMAT_VERSION,
             consts: ConstPool::new(),
             type_defs: Vec::new(),
+            instances: Vec::new(),
             functions: Vec::new(),
         }
     }
@@ -629,11 +865,12 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v3 (Alpha Batch 02: composite type-definition section). Historical v1/v2
-        // identities are preserved in ADR-0023/ADR-0025 and the M0/A1.0 acceptance records.
+        // Current format is v4 (Alpha Batch 03: generics — generic type defs, canonical instance table,
+        // generic function chunks, ValueEq/ValueCmp). Historical v1/v2/v3 identities are preserved in
+        // ADR-0023/ADR-0025 and in the Git history of this test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 3);
-        assert_eq!(BytecodeModule::new().format_version, 3);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 4);
+        assert_eq!(BytecodeModule::new().format_version, 4);
     }
 
     #[test]

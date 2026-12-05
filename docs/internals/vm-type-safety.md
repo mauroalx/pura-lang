@@ -1,5 +1,11 @@
 # VM Type Safety — tag strategy sufficiency (M0.4 Batch 1, §3 clarification)
 
+> **Historical scope.** This document records the M0 analysis of the signatureless version-1 format. The current
+> pipeline accepts only bytecode **version 4**, whose function signatures are authoritative: the verifier types
+> parameters and call results from them and the VM checks call boundaries (see
+> [bytecode-verification.md](bytecode-verification.md) and [vm-runtime.md](vm-runtime.md)). The VM is still
+> **not** a sandbox.
+
 > Mandatory preliminary clarification required before implementing the public execution boundary
 > (Batch 1 authorization §3). It establishes exactly what the "intrinsic value tag, checked at the
 > point of use" strategy guarantees — **without** trusting advisory `ModuleSignatures` and **without**
@@ -22,7 +28,7 @@
    reaches a **typed** instruction. A mismatch consumed only by **type-agnostic** operations is **not**
    a `TypeError` (see the correction below).
 
-### Correction (R1): not every mismatch is inert
+### Correction: not every mismatch is inert
 
 Only typed instructions (`IntArith`, `FloatCmp`, `JumpIfFalse`, …) check tags. Several operations are
 **type-agnostic by contract** and copy/forward/emit a value of **any** type without a type check:
@@ -96,7 +102,7 @@ is inert.
   is operationally safe but **not** inert. Only an entirely unused mismatch is inert. This is exactly
   the limitation recorded as **KL-0013** (v1 carries no signatures).
 
-**Distinguish the four points (R1):** (a) type conformance of compiler-produced source programs is
+**Distinguish the four points:** (a) type conformance of compiler-produced source programs is
 guaranteed; (b) VM **operational** instruction safety is unconditional; (c) for tampered/direct
 bytecode only (a)+(b) hold — the source-level type contract is **not** enforced for values consumed by
 type-agnostic operations; (d) this gap stems from the **absence of signatures in v1** (KL-0013). No

@@ -11,7 +11,7 @@
 //! existing semantic model and the (future) A4 resolver; runtime object identity is a VM concern.
 //! This module does not conflate them and introduces no cross-context global registry.
 //!
-//! ## Ownership is structural, not by convention (A1-R05)
+//! ## Ownership is structural, not by convention
 //!
 //! An identity minted by one [`IdentityTable`] must never be reinterpreted by another, even when the
 //! two tables assign the **same bare numeric id** (both start at `0`). This is enforced *structurally*,
@@ -71,7 +71,7 @@ pub struct TableId(u64);
 /// [`IdentityTable::intern_instance`], which reject a scoped id whose origin is not this table — even
 /// when the numeric id is in range here.
 ///
-/// **Opaque (A1-R05):** both fields are crate-private, so external code can neither fabricate one from
+/// **Opaque:** both fields are crate-private, so external code can neither fabricate one from
 /// raw numbers nor re-brand an existing one by overwriting its origin. The only read exposed is the
 /// origin ([`ScopedInstanceId::table`]); the bare identifier is never exposed. The following each fail to
 /// compile from an external crate (real negative tests, not comments):
@@ -122,7 +122,7 @@ impl ScopedInstanceId {
 /// [`IdentityTable::fresh_nominal`] and consumed at the construction boundary so a nominal **base** from
 /// another table cannot be reinterpreted here.
 ///
-/// **Opaque (A1-R05):** both fields are crate-private — external code cannot fabricate or re-brand one.
+/// **Opaque:** both fields are crate-private — external code cannot fabricate or re-brand one.
 /// Only the origin ([`ScopedNominalId::table`]) is readable. These fail to compile externally:
 ///
 /// ```compile_fail
@@ -171,7 +171,7 @@ impl ScopedNominalId {
 /// [`IdentityTable::fresh_type_param`] and consumed at the construction boundary so a type **parameter**
 /// from another table cannot be reinterpreted here.
 ///
-/// **Opaque (A1-R05):** both fields are crate-private — external code cannot fabricate or re-brand one.
+/// **Opaque:** both fields are crate-private — external code cannot fabricate or re-brand one.
 /// Only the origin ([`ScopedParamId::table`]) is readable. These fail to compile externally:
 ///
 /// ```compile_fail
@@ -333,6 +333,19 @@ impl CapabilitySet {
         self.0 & other.0 == self.0
     }
 
+    /// The intersection of two capability sets (capabilities present in both).
+    #[must_use]
+    pub const fn intersect(self, other: CapabilitySet) -> Self {
+        CapabilitySet(self.0 & other.0)
+    }
+
+    /// A full set of all closed-Alpha capabilities (used as the poison value so a prior error does not
+    /// cascade into a bound violation).
+    #[must_use]
+    pub const fn all() -> Self {
+        CapabilitySet(1 | 2 | 4 | 8)
+    }
+
     /// Builds a set from a list of capabilities.
     #[must_use]
     pub fn from_slice(caps: &[Capability]) -> Self {
@@ -354,9 +367,11 @@ pub fn primitive_capabilities(ty: Ty) -> CapabilitySet {
         Ty::Bool => CapabilitySet::from_slice(&[Equatable, Hashable, Printable]),
         Ty::Float => CapabilitySet::from_slice(&[Equatable, Comparable, Printable]),
         Ty::Unit => CapabilitySet::from_slice(&[Equatable]),
-        // Records and enums are not primitives: their capabilities are *derived* structurally (from
-        // fields / variant payloads), not provided here. This primitive-metadata function returns none.
-        Ty::Record(_) | Ty::Enum(_) => CapabilitySet::EMPTY,
+        // Records, enums, generic instances and abstract type parameters are not primitives: their
+        // capabilities come from structural derivation or declared bounds, not from this dictionary.
+        Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) => {
+            CapabilitySet::EMPTY
+        }
         Ty::Error => CapabilitySet::EMPTY,
     }
 }
@@ -470,7 +485,7 @@ impl IdentityTable {
     //
     // These stamp a freshly minted, table-local bare id with this table's origin. They are called only
     // at mint sites (where the bare id provably belongs to this table) and are never exposed, so there
-    // is no accessible path that re-brands an arbitrary/foreign bare id (A1-R05).
+    // is no accessible path that re-brands an arbitrary/foreign bare id.
 
     const fn brand_instance(&self, instance: TypeInstanceId) -> ScopedInstanceId {
         ScopedInstanceId {
@@ -632,7 +647,7 @@ impl IdentityTable {
             .unwrap_or(CapabilitySet::EMPTY)
     }
 
-    // ---- Public construction boundary (A1-R05) ------------------------------------------------
+    // ---- Public construction boundary ------------------------------------------------
     //
     // All referential inputs crossing into a table — nominal bases, type parameters and instance
     // arguments — are supplied as **origin-scoped** ids (the only form the creation methods hand out) and
@@ -823,7 +838,7 @@ mod tests {
 
     #[test]
     fn creation_returns_origin_carrying_ids() {
-        // A1-R05: every mint stamps the id with this table's origin at the moment of creation.
+        // Every mint stamps the id with this table's origin at the moment of creation.
         let mut t = IdentityTable::new();
         let n = t.fresh_nominal().unwrap();
         let p = t.fresh_type_param(CapabilitySet::EMPTY).unwrap();
@@ -1073,7 +1088,7 @@ mod tests {
 
     #[test]
     fn construction_boundary_rejects_foreign_base_param_and_argument() {
-        // A1-R05: two tables allocate numerically-identical local ids. The public construction boundary
+        // Two tables allocate numerically-identical local ids. The public construction boundary
         // must reject a nominal BASE, a type PARAMETER, and an instance ARGUMENT that belong to another
         // table — even though each is numerically in range here — not merely recommend a safer API.
         let mut a = IdentityTable::new();

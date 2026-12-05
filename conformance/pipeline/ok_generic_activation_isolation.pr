@@ -1,0 +1,11 @@
+record Box<T> { v: T }
+fn inner<U>(u: U) -> U { return u }
+fn outer<T>(x: T) -> Box<T> {
+    let b: Box<T> = Box::<T> { v: x }
+    let _nested: Box<Box<T>> = inner::<Box<Box<T>>>(Box::<Box<T>> { v: b })
+    return Box::<T> { v: x }
+}
+fn main() {
+    print(outer::<Int>(1))
+    print(outer::<String>("s"))
+}

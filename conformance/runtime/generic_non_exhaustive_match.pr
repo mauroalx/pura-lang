@@ -1,0 +1,5 @@
+enum Opt<T> { None, Some(T) }
+fn get(o: Opt<Int>) -> Int {
+    return match o { Some(v) => v }
+}
+fn main() { print(get(Opt::<Int>::Some(1))) }

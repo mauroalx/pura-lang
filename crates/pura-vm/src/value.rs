@@ -14,12 +14,12 @@ use pura_bytecode::{Const, ValTy};
 use crate::heap::Obj;
 
 /// A runtime **composite value** (record or enum; bytecode v3 / A1.1–A1.2). Records and enums share
-/// one representation (F04): the field values (record) or the selected variant's payload values
+/// one representation: the field values (record) or the selected variant's payload values
 /// (enum) live in a heap [`Obj`], in declaration order. `type_idx` is the **module-local**
 /// type-definition index (the nominal type → [`ValTy::Composite`]); `variant` is the enum variant
 /// tag (records use `0`, a single shape). **Allocation identity ([`Obj::id`]) is NOT the value's
 /// identity:** records/enums are **values** with **structural** equality (see [`Value`]'s `PartialEq`),
-/// never pointer identity. A COW mutation produces a **new** `Obj` with a fresh stamp (C01).
+/// never pointer identity. A COW mutation produces a **new** `Obj` with a fresh stamp.
 #[derive(Clone, Debug)]
 pub struct Composite {
     pub type_idx: u32,
@@ -41,7 +41,7 @@ pub enum Value {
 }
 
 /// Maximum work (comparisons + worklist pushes + per-char string cost) one structural-equality call may
-/// spend (A1.2 / CP6, ratified §6b). Mirrors `MAX_PRINT_WORK = 1 << 20`. Exceeding it is a controlled
+/// spend (A1.2). Mirrors `MAX_PRINT_WORK = 1 << 20`. Exceeding it is a controlled
 /// [`EqError::LimitExceeded`], never a wrong result. Because every worklist push is charged, the worklist
 /// length (hence auxiliary memory) is bounded by this value too.
 pub const MAX_EQ_WORK: u64 = 1 << 20;
@@ -54,7 +54,7 @@ pub enum EqError {
 }
 
 /// The resource budget for one [`structural_eq`] call: a single countdown bounding **both** total
-/// comparison work and auxiliary (worklist) memory (CP6 / R2). Overflow-safe (`checked_sub`).
+/// comparison work and auxiliary (worklist) memory. Overflow-safe (`checked_sub`).
 pub struct EqBudget {
     remaining: u64,
 }
@@ -64,26 +64,15 @@ impl EqBudget {
     pub fn new(max: u64) -> Self {
         Self { remaining: max }
     }
-    /// Charges `n` units; fails closed (`LimitExceeded`) if the budget cannot cover it. Checked, so the
-    /// counter can never wrap. Called **before** the work/allocation it accounts for.
-    fn charge(&mut self, n: u64) -> Result<(), EqError> {
-        match self.remaining.checked_sub(n) {
-            Some(r) => {
-                self.remaining = r;
-                Ok(())
-            }
-            None => Err(EqError::LimitExceeded),
-        }
-    }
 }
 
-/// The single authoritative **structural** equality engine for runtime values (CP6). Returns
+/// The single authoritative **structural** equality engine for runtime values. Returns
 /// `Ok(true)`/`Ok(false)` for equal/unequal, or `Err(EqError::LimitExceeded)` when the budget is exhausted
-/// — the three outcomes are distinct, so resource exhaustion is never confused with inequality (R1).
+/// — the three outcomes are distinct, so resource exhaustion is never confused with inequality.
 ///
 /// Properties: **iterative** explicit-stack worklist (no native recursion over value depth — stack-safe);
 /// **resource-bounded** via [`EqBudget`] — see the charging model below — so time and auxiliary memory are
-/// both O(budget) (R2); **no allocation-identity shortcut and no memoization** — distinct allocations with
+/// both O(budget); **no allocation-identity shortcut and no memoization** — distinct allocations with
 /// equal contents are equal, and a value containing `NaN` is unequal even to itself (IEEE preserved).
 ///
 /// **Charging model (exact, no double-counting):** [`eq_pair`] charges **1 for every visited value pair**,
@@ -92,8 +81,86 @@ impl EqBudget {
 /// `min(len_a, len_b)` (so its cost is proportional to length). A composite pair is seeded onto the worklist
 /// and its fields are later visited as their own `eq_pair` calls (each charged 1) — the composite is **not**
 /// charged again on pop, so nothing is double-counted. Because every push is preceded by a charge, the
-/// worklist length is ≤ the budget spent, bounding auxiliary memory (see §6b of the amendment).
+/// worklist length is ≤ the budget spent, bounding auxiliary memory.
 pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool, EqError> {
+    // No global step meter here (unbounded room): only the per-operation budget can fail.
+    let mut cmp = CmpBudget::new(budget.remaining, u64::MAX);
+    let r = structural_eq_metered(a, b, &mut cmp).map_err(|_| EqError::LimitExceeded);
+    budget.remaining = budget.remaining.saturating_sub(cmp.consumed());
+    r
+}
+
+/// Comparison work units per global VM step (D-CMP): a comparison instruction of `U` work units costs
+/// `max(1, ceil(U / 64))` steps in total, its base step included, so comparisons of at most 64 units (and a
+/// zero-work comparison) cost one step.
+pub(crate) const CMP_UNITS_PER_STEP: u64 = 64;
+
+/// The largest unit total `U` of one comparison whose additional steps `floor((U - 1) / 64)` fit in
+/// `room` global steps: exactly `U <= 64 * (room + 1)` (saturating, so a huge room never wraps).
+pub(crate) fn max_units_for_room(room: u64) -> u64 {
+    room.saturating_add(1).saturating_mul(CMP_UNITS_PER_STEP)
+}
+
+/// Additional global steps of a comparison of `units` work units: `max(1, ceil(U / 64)) - 1`, i.e.
+/// `floor((U - 1) / 64)` for `U >= 1` and 0 for `U = 0`.
+pub(crate) fn extra_steps(units: u64) -> u64 {
+    units.saturating_sub(1) / CMP_UNITS_PER_STEP
+}
+
+/// Why a metered comparison stopped without a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CmpFail {
+    /// The per-operation equality budget (`max_eq_work`) was exhausted.
+    EqWork,
+    /// The global step budget could not cover the work.
+    Steps,
+}
+
+/// The per-operation budget of one metered structural comparison (D-CMP): a single countdown of
+/// `min(max_eq_work, units the global step room allows)`, charged before the work it accounts for (one
+/// checked subtraction per charge, as the equality budget alone). A failing charge is attributed to the
+/// equality budget whenever it alone would have failed (the per-operation limit is checked first),
+/// otherwise to the step budget.
+pub(crate) struct CmpBudget {
+    remaining: u64,
+    initial: u64,
+    eq_max: u64,
+}
+
+impl CmpBudget {
+    pub(crate) fn new(eq_max: u64, step_room: u64) -> Self {
+        let initial = eq_max.min(max_units_for_room(step_room));
+        Self {
+            remaining: initial,
+            initial,
+            eq_max,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, n: u64) -> Result<(), CmpFail> {
+        match self.remaining.checked_sub(n) {
+            Some(r) => {
+                self.remaining = r;
+                Ok(())
+            }
+            None if self.consumed().saturating_add(n) > self.eq_max => Err(CmpFail::EqWork),
+            None => Err(CmpFail::Steps),
+        }
+    }
+
+    /// The work units consumed so far.
+    pub(crate) fn consumed(&self) -> u64 {
+        self.initial - self.remaining // remaining <= initial always
+    }
+}
+
+/// [`structural_eq`] with every work unit also charged to the global step room (D-CMP).
+pub(crate) fn structural_eq_metered(
+    a: &Value,
+    b: &Value,
+    budget: &mut CmpBudget,
+) -> Result<bool, CmpFail> {
     // The worklist holds pairs of composite heap objects still to compare. Each entry is two `Obj`
     // (reference-counted handles, 2 × 8 bytes) — a shallow clone that shares the allocation, never a deep
     // copy. The field guards (`fields_ref`) are borrowed only transiently per iteration, so no borrow
@@ -125,9 +192,9 @@ pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool
 fn eq_pair(
     x: &Value,
     y: &Value,
-    budget: &mut EqBudget,
+    budget: &mut CmpBudget,
     work: &mut Vec<(Obj, Obj)>,
-) -> Result<bool, EqError> {
+) -> Result<bool, CmpFail> {
     budget.charge(1)?; // every visited value pair is charged before its comparison
     match (x, y) {
         (Value::Int(p), Value::Int(q)) => Ok(p == q),
@@ -154,7 +221,7 @@ fn eq_pair(
 }
 
 /// Test-only value equality for ergonomic assertions. **Production code has no `PartialEq` for `Value`**
-/// (CP6 / R1: the authoritative engine is the fallible [`structural_eq`]); this `#[cfg(test)]` impl routes
+/// (the authoritative engine is the fallible [`structural_eq`]); this `#[cfg(test)]` impl routes
 /// composites through that one engine under a generous test budget, so a test never has a second equality
 /// path. A budget-exceed here is a controlled test failure (`expect`), never a production path.
 #[cfg(test)]
@@ -245,7 +312,7 @@ pub enum Slot {
     Value(Value),
 }
 
-/// Test-only `Slot` equality (production has none, since `Value` has none — CP6/R1). Routes held values
+/// Test-only `Slot` equality (production has none, since `Value` has none). Routes held values
 /// through the single structural-equality engine via `Value`'s `#[cfg(test)]` `PartialEq`.
 #[cfg(test)]
 impl PartialEq for Slot {
@@ -268,6 +335,50 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_step_conversion_is_max_one_ceil_units_over_64() {
+        // Total steps = max(1, ceil(U / 64)); the additional charge is that minus the base step.
+        let total = |u: u64| 1 + extra_steps(u);
+        for (u, steps) in [
+            (0u64, 1u64),
+            (1, 1),
+            (63, 1),
+            (64, 1),
+            (65, 2),
+            (128, 2),
+            (129, 3),
+        ] {
+            assert_eq!(total(u), steps, "U = {u}");
+            assert_eq!(total(u), 1.max(u.div_ceil(64)), "formula at U = {u}");
+        }
+        assert_eq!(extra_steps(u64::MAX), (u64::MAX - 1) / 64, "no overflow");
+        // The unit cap for a step room: floor((U - 1) / 64) <= room exactly when U <= 64 * (room + 1).
+        for room in [0u64, 1, 7] {
+            let cap = max_units_for_room(room);
+            assert!(
+                extra_steps(cap) <= room && extra_steps(cap + 1) > room,
+                "room {room}"
+            );
+        }
+        assert_eq!(max_units_for_room(u64::MAX), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn metered_budget_attributes_exhaustion_by_priority() {
+        // Equality budget 10, step room 0 (cap 64 units): the equality budget binds first.
+        let mut b = CmpBudget::new(10, 0);
+        assert_eq!(b.charge(10), Ok(()));
+        assert_eq!(b.charge(1), Err(CmpFail::EqWork));
+        // Equality budget 1000, step room 0 (cap 64): the step room binds at unit 65.
+        let mut b = CmpBudget::new(1000, 0);
+        assert_eq!(b.charge(64), Ok(()));
+        assert_eq!(b.consumed(), 64);
+        assert_eq!(b.charge(1), Err(CmpFail::Steps));
+        // One charge exceeding both: the equality budget is reported.
+        let mut b = CmpBudget::new(100, 0);
+        assert_eq!(b.charge(101), Err(CmpFail::EqWork));
+    }
     use pura_bytecode::FloatBits;
 
     #[test]
@@ -336,7 +447,7 @@ mod tests {
                 obj: Obj::new(fields),
             })
         };
-        // Distinct allocations with equal fields are structurally equal (C05: no pointer identity).
+        // Distinct allocations with equal fields are structurally equal (no pointer identity).
         assert_eq!(
             mk(0, 0, vec![Value::Int(10), Value::Int(20)]),
             mk(0, 0, vec![Value::Int(10), Value::Int(20)])
@@ -380,7 +491,7 @@ mod tests {
         );
     }
 
-    // ---- CP6 structural_eq engine: §9b synthetic internal stress fixtures ----
+    // ---- structural_eq engine: synthetic internal stress fixtures ----
 
     fn comp(ti: u32, var: u32, fields: Vec<Value>) -> Value {
         Value::Composite(Composite {
@@ -566,7 +677,7 @@ mod tests {
     #[test]
     fn structural_eq_self_comparison_respects_nan() {
         // Self-comparison (same value) is true for a NaN-free value, but false when a NaN is present — no
-        // register/allocation identity shortcut (aliasing R4).
+        // register/allocation identity shortcut.
         let ok = comp(0, 0, vec![Value::Int(1), Value::Bool(true)]);
         assert_eq!(
             structural_eq(&ok, &ok, &mut EqBudget::new(MAX_EQ_WORK)),
@@ -589,7 +700,7 @@ mod tests {
 
     #[test]
     fn value_and_slot_sizes_are_small_and_bounded() {
-        // R2: report the real sizes in the test environment (64-bit). `Str(Rc<str>)` is a fat
+        // Report the real sizes in the test environment (64-bit). `Str(Rc<str>)` is a fat
         // pointer (16 bytes) + discriminant; `Slot` adds at most a niche-free discriminant.
         let v = std::mem::size_of::<Value>();
         let s = std::mem::size_of::<Slot>();

@@ -19,14 +19,178 @@
 
 use std::io::Write;
 
-use pura_bytecode::{ops, ops::ArithError, FuncIdx, Instr, Reg, TypeTag, ValTy, Verified};
+use pura_bytecode::{
+    ops, ops::ArithError, CmpOp, FuncIdx, InstanceArg, InstanceEntry, Instr, PrimTy, Reg, TypeExpr,
+    TypeRef, TypeResolver, ValTy, Verified,
+};
 
 use crate::error::VmError;
 use crate::frame::{ExecState, Frame};
 use crate::heap::Obj;
 use crate::limits::Limits;
 use crate::native::{NativeFailure, NativeHost};
-use crate::value::{Composite, Value};
+use crate::value::{
+    extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite, Value,
+};
+
+/// Meters **one** runtime type-resolution site execution (L13). Every unit — a type-expression node
+/// substituted, or a frozen-table lookup — is charged to this site's budget **and** to the global step
+/// budget, both checked **before** the unit of work is done. A new meter is created for each site
+/// execution (the per-site scope of L13); the global step counter is never reset.
+pub(crate) struct ResolveMeter {
+    used: u64,
+    func: u32,
+    pc: u32,
+}
+
+impl ResolveMeter {
+    pub(crate) fn new(func: u32, pc: u32) -> Self {
+        ResolveMeter { used: 0, func, pc }
+    }
+
+    fn charge(&mut self, steps: &mut u64, limits: &Limits) -> Result<(), VmError> {
+        self.used = self.used.saturating_add(1);
+        if self.used > limits.max_resolve_work {
+            return Err(VmError::ResolveLimitExceeded {
+                func: self.func,
+                pc: self.pc,
+                max: limits.max_resolve_work,
+            });
+        }
+        *steps = steps.saturating_add(1);
+        if *steps > limits.max_steps {
+            return Err(VmError::StepBudgetExceeded {
+                max: limits.max_steps,
+            });
+        }
+        Ok(())
+    }
+
+    fn not_found(&self) -> VmError {
+        VmError::InstanceNotFound {
+            func: self.func,
+            pc: self.pc,
+        }
+    }
+}
+
+/// **Lookup-only** runtime type resolution: substitute the activation's environment `tenv` into a
+/// verified type expression and canonicalize, looking every resulting application up in the verified
+/// frozen universe. Nothing is ever inserted: an absent structure (or a parameter outside `tenv`) is the
+/// controlled `InstanceNotFound`. Recursion follows the expression, whose depth the verifier bounded (L4).
+pub(crate) fn resolve_arg(
+    te: &TypeExpr,
+    tenv: &[InstanceArg],
+    resolver: &TypeResolver,
+    meter: &mut ResolveMeter,
+    steps: &mut u64,
+    limits: &Limits,
+) -> Result<InstanceArg, VmError> {
+    meter.charge(steps, limits)?; // substitute/canonicalize this node
+    match te {
+        TypeExpr::Prim(p) => Ok(InstanceArg::Prim(*p)),
+        TypeExpr::Param(k) => tenv
+            .get(*k as usize)
+            .cloned()
+            .ok_or_else(|| meter.not_found()),
+        TypeExpr::App { base, args } => {
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args {
+                cargs.push(resolve_arg(a, tenv, resolver, meter, steps, limits)?);
+            }
+            meter.charge(steps, limits)?; // the frozen-table lookup
+            resolver
+                .lookup(&InstanceEntry {
+                    base: *base,
+                    args: cargs,
+                })
+                .map(InstanceArg::InstanceRef)
+                .ok_or_else(|| meter.not_found())
+        }
+    }
+}
+
+/// The runtime type a resolved canonical argument denotes.
+fn arg_ty(a: &InstanceArg) -> ValTy {
+    match a {
+        InstanceArg::Prim(PrimTy::Unit) => ValTy::Unit,
+        InstanceArg::Prim(PrimTy::Bool) => ValTy::Bool,
+        InstanceArg::Prim(PrimTy::Int) => ValTy::Int,
+        InstanceArg::Prim(PrimTy::Float) => ValTy::Float,
+        InstanceArg::Prim(PrimTy::Str) => ValTy::Str,
+        InstanceArg::InstanceRef(id) => ValTy::Composite(*id),
+    }
+}
+
+/// D-CMP: charges the additional global steps of a comparison of `units` work units — `max(1, ceil(units / 64))`
+/// steps in total, the instruction's base step (already charged) included — **before** the comparison.
+fn charge_comparison(steps: &mut u64, limits: &Limits, units: u64) -> Result<(), VmError> {
+    let room = limits.max_steps.saturating_sub(*steps);
+    if units > max_units_for_room(room) {
+        return Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        });
+    }
+    *steps += extra_steps(units); // `extra <= room`: cannot pass the budget or overflow
+    if *steps > limits.max_steps {
+        // Release-enforced invariant (not a debug assertion): a comparison never leaves the global step
+        // counter above the budget. Unreachable while the pre-work caps hold; fails closed otherwise.
+        return Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        });
+    }
+    Ok(())
+}
+
+/// Work units of comparing two strings (D-CMP): the pair visit plus `min(len_a, len_b)` bytes, as in the
+/// structural engine.
+fn string_pair_units(a: &str, b: &str) -> u64 {
+    1u64.saturating_add(a.len().min(b.len()) as u64)
+}
+
+/// Structural equality through the single engine, with the per-operation budget and the global step
+/// meter (D-CMP); the additional steps are added to `steps` on completion.
+fn metered_structural_eq(
+    av: &Value,
+    bv: &Value,
+    steps: &mut u64,
+    limits: &Limits,
+    func: u32,
+    pc: u32,
+) -> Result<bool, VmError> {
+    let mut budget = CmpBudget::new(limits.max_eq_work, limits.max_steps.saturating_sub(*steps));
+    match structural_eq_metered(av, bv, &mut budget) {
+        Ok(equal) => {
+            *steps += extra_steps(budget.consumed()); // within the room the budget was capped to
+            if *steps > limits.max_steps {
+                // Release-enforced invariant (see `charge_comparison`).
+                return Err(VmError::StepBudgetExceeded {
+                    max: limits.max_steps,
+                });
+            }
+            Ok(equal)
+        }
+        Err(CmpFail::EqWork) => Err(VmError::EqLimitExceeded { func, pc }),
+        Err(CmpFail::Steps) => Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        }),
+    }
+}
+
+/// Ordering over strings: lexicographic by Unicode scalar value (Rust's `str` ordering compares UTF-8
+/// bytes, which orders exactly as the scalar values do).
+fn str_cmp(op: CmpOp, a: &str, b: &str) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let o = a.cmp(b);
+    match op {
+        CmpOp::Lt => o == Less,
+        CmpOp::Le => o != Greater,
+        CmpOp::Gt => o == Greater,
+        CmpOp::Ge => o != Less,
+        CmpOp::Eq => o == Equal,
+        CmpOp::Ne => o != Equal,
+    }
+}
 
 fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
     match e {
@@ -78,13 +242,16 @@ pub fn run(
         .iter()
         .position(|f| f.name == "main")
         .ok_or(VmError::NoEntryPoint)?;
-    // The entry point must be `() -> Unit` (ADR-0025 / F07): no parameters to supply at startup, and a
+    // The entry point must be `() -> Unit` (ADR-0025): no parameters to supply at startup, and a
     // Unit result. Validated before execution so a malformed entry signature is a controlled failure.
     let main_fn = &module.functions[main_idx];
-    if !main_fn.params.is_empty() || main_fn.ret != TypeTag::Unit {
+    if !main_fn.params_ty.is_empty() || main_fn.ret_ty != TypeExpr::Prim(PrimTy::Unit) {
         return Err(VmError::BadEntryPointSignature {
             arity: main_fn.arity,
-            ret: ValTy::from_tag(main_fn.ret),
+            ret: verified
+                .type_resolver()
+                .resolve(&main_fn.ret_ty)
+                .unwrap_or(ValTy::Unit),
         });
     }
     execute(verified, host, FuncIdx(main_idx as u32), &[], out, limits)
@@ -103,12 +270,18 @@ pub(crate) fn execute(
     limits: &Limits,
 ) -> Result<Value, VmError> {
     let module = verified.module();
+    // One lookup-only resolver over the **verified frozen universe** taken from the same witness (the
+    // serialized table plus the closure-generated instances): it resolves closed types at the call/return/
+    // entry boundaries and every runtime generic resolution. The witness borrows the module immutably, so
+    // this universe belongs to exactly this module; it cannot be extended during execution.
+    let resolver = verified.type_resolver();
+    let instances = verified.frozen_instances();
     // The host's contracts must match the registry the module was verified against — the executed
     // native implementation and the verified contract are then provably the same (no divergence).
     if host.registry() != *verified.natives() {
         return Err(VmError::NativeRegistryMismatch);
     }
-    // Materialize the constant pool once (R5): `LoadConst` then clones a value (an `Rc` bump for a
+    // Materialize the constant pool once: `LoadConst` then clones a value (an `Rc` bump for a
     // string, a `Copy` for scalars) rather than re-allocating per execution of the instruction.
     let consts: Vec<Value> = module
         .consts
@@ -121,15 +294,29 @@ pub(crate) fn execute(
         .functions
         .get(entry.0 as usize)
         .ok_or(VmError::NoEntryPoint)?;
+    // An entry activation has no caller to supply type arguments, and the verifier's closure roots only
+    // non-generic entry points, so a generic entry function is refused before anything executes.
+    if entry_fn.is_generic() {
+        return Err(VmError::UnsupportedGenerics {
+            what: "generic entry point",
+        });
+    }
 
-    // Entry boundary (F07): each supplied argument must match the entry function's declared parameter
+    // Entry boundary: each supplied argument must match the entry function's declared parameter
     // type (v2). Every function entry — a direct `Call` *and* this initial frame — is type-checked, so
     // the verifier's assumption that a parameter register holds its declared type is always honored.
     // (Supplying fewer arguments than parameters leaves the remaining parameter registers
     // uninitialized, which is itself a controlled read error if the body uses them.)
+    // The entry function is non-generic (refused above otherwise): its parameter types are the ones the
+    // verifier resolved in the frozen universe, read without re-resolving them.
+    let (entry_params, _) = verified
+        .closed_signature(entry)
+        .ok_or(VmError::InstanceNotFound {
+            func: entry.0,
+            pc: 0,
+        })?;
     for (i, v) in args.iter().enumerate() {
-        if let Some(&tag) = entry_fn.params.get(i) {
-            let expected = ValTy::from_tag(tag);
+        if let Some(&expected) = entry_params.get(i) {
             if v.ty() != expected {
                 return Err(VmError::ArgTypeMismatch {
                     func: entry.0,
@@ -230,26 +417,64 @@ pub(crate) fn execute(
             Instr::StrEq { ne, dst, a, b } => {
                 let f = top(&mut state);
                 let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
+                charge_comparison(&mut state.steps, limits, string_pair_units(&av, &bv))?;
+                let f = top(&mut state);
                 f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
                 f.pc += 1;
             }
             Instr::CompositeEq { ne, dst, a, b } => {
-                let f = top(&mut state);
                 // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
                 // well-defined). The single fallible engine computes structural equality; a budget exhaust
                 // is a controlled error for BOTH `==` and `!=`, never a silent result.
+                let (f, steps) = top_and_steps(&mut state);
                 let av = f.read(a, pcu)?;
                 let bv = f.read(b, pcu)?;
-                let equal = crate::value::structural_eq(
-                    av,
-                    bv,
-                    &mut crate::value::EqBudget::new(limits.max_eq_work),
-                )
-                .map_err(|_| VmError::EqLimitExceeded {
-                    func: func_id,
-                    pc: pcu,
-                })?;
+                let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
                 f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                f.pc += 1;
+            }
+            Instr::ValueEq { ne, dst, a, b } => {
+                // Value-polymorphic structural equality through the single resource-bounded engine (IEEE
+                // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
+                // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
+                // types are a controlled error (defense in depth). Both operands are read before `dst`.
+                let (f, steps) = top_and_steps(&mut state);
+                let av = f.read(a, pcu)?;
+                let bv = f.read(b, pcu)?;
+                if av.ty() != bv.ty() {
+                    return Err(VmError::TypeError {
+                        func: func_id,
+                        pc: pcu,
+                        expected: av.ty(),
+                        found: bv.ty(),
+                    });
+                }
+                let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
+                f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                f.pc += 1;
+            }
+            Instr::ValueCmp { op, dst, a, b } => {
+                // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
+                // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
+                // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
+                let (f, steps) = top_and_steps(&mut state);
+                let r = match (f.read(a, pcu)?, f.read(b, pcu)?) {
+                    (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
+                    (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
+                    (Value::Str(x), Value::Str(y)) => {
+                        charge_comparison(steps, limits, string_pair_units(x, y))?;
+                        str_cmp(op, x, y)
+                    }
+                    (x, y) => {
+                        return Err(VmError::TypeError {
+                            func: func_id,
+                            pc: pcu,
+                            expected: if x.ty() == y.ty() { ValTy::Int } else { x.ty() },
+                            found: y.ty(),
+                        })
+                    }
+                };
+                f.write(dst, Value::Bool(r));
                 f.pc += 1;
             }
             Instr::Jump { target } => {
@@ -265,12 +490,13 @@ pub(crate) fn execute(
                 base,
                 argc,
                 dst,
+                targs,
             } => {
                 let callee = module
                     .functions
                     .get(func.0 as usize)
                     .expect("verified: callee index in range");
-                // BC-04 / A1-R04: account for the argument-window work of this call, and CHECK the
+                // BC-04: account for the argument-window work of this call, and CHECK the
                 // budget **before** processing the arguments — an over-budget call is rejected before
                 // doing the work, not on the next dispatch iteration.
                 state.steps = state.steps.saturating_add(u64::from(argc));
@@ -287,27 +513,95 @@ pub(crate) fn execute(
                         argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
                     }
                 }
-                // Call boundary (F07): each argument's runtime type must match the callee's declared
+                // A generic callee: resolve the call's type arguments in the caller's activation
+                // environment — the callee's environment — and its declared parameter types under it. One
+                // resolution site (L13), every unit also charged to the global step budget, all before the
+                // callee frame exists.
+                let mut callee_tenv: Vec<InstanceArg> = Vec::new();
+                let mut generic_params: Option<Vec<ValTy>> = None;
+                if callee.is_generic() || !targs.is_empty() {
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    if targs.len() != callee.generic_params.len() {
+                        return Err(meter.not_found());
+                    }
+                    // Borrow the caller's environment (no copy: copying it would be uncharged work
+                    // proportional to its type-parameter count) alongside the step counter.
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    for t in &targs {
+                        callee_tenv.push(resolve_arg(
+                            t,
+                            caller_tenv,
+                            &resolver,
+                            &mut meter,
+                            steps,
+                            limits,
+                        )?);
+                    }
+                    let mut ps = Vec::with_capacity(callee.params_ty.len());
+                    for t in &callee.params_ty {
+                        ps.push(arg_ty(&resolve_arg(
+                            t,
+                            &callee_tenv,
+                            &resolver,
+                            &mut meter,
+                            steps,
+                            limits,
+                        )?));
+                    }
+                    generic_params = Some(ps);
+                }
+                // Call boundary: each argument's runtime type must match the callee's declared
                 // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
                 // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
                 // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
                 // equals `argc` (arity verified; signature/arity consistency verified).
+                // A non-generic callee's concrete parameter types were resolved once by verification in the
+                // frozen universe: each argument check is a constant-time comparison, with no per-call
+                // resolution work (the argument window itself is charged to the step budget above).
+                let closed_params = match &generic_params {
+                    Some(_) => None,
+                    None => Some(
+                        verified
+                            .closed_signature(func)
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?
+                            .0,
+                    ),
+                };
                 for (i, v) in argvals.iter().enumerate() {
-                    let expected = ValTy::from_tag(callee.params[i]);
-                    if v.ty() != expected {
-                        return Err(VmError::ArgTypeMismatch {
+                    // A generic callee's parameter types were substituted above; a non-generic callee's come
+                    // from its verified signature. Both are always checked.
+                    let expected = match (&generic_params, closed_params) {
+                        (Some(ps), _) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
                             func: func_id,
                             pc: pcu,
-                            arg: i as u16,
-                            expected,
-                            found: v.ty(),
-                        });
+                        })?),
+                        (None, Some(ps)) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                            func: func_id,
+                            pc: pcu,
+                        })?),
+                        (None, None) => None,
+                    };
+                    if let Some(expected) = expected {
+                        if v.ty() != expected {
+                            return Err(VmError::ArgTypeMismatch {
+                                func: func_id,
+                                pc: pcu,
+                                arg: i as u16,
+                                expected,
+                                found: v.ty(),
+                            });
+                        }
                     }
                 }
                 // The caller resumes after the call; advance its pc before entering the callee.
                 top(&mut state).pc = pc + 1;
                 // Validate the callee frame size before allocation; `dst` is where its result lands.
                 let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
+                callee_frame.tenv = callee_tenv;
                 for (i, v) in argvals.into_iter().enumerate() {
                     callee_frame.write(Reg(i as u32), v);
                 }
@@ -320,7 +614,7 @@ pub(crate) fn execute(
                 argc,
                 dst,
             } => {
-                // BC-04 / A1-R04: account for the native call's argument-window work and CHECK the
+                // BC-04: account for the native call's argument-window work and CHECK the
                 // budget **before** evaluating arguments and **before invoking the host**, so an
                 // over-budget native call produces no external effects (no host call, no output).
                 state.steps = state.steps.saturating_add(u64::from(argc));
@@ -339,7 +633,13 @@ pub(crate) fn execute(
                 }
                 // Dispatch generically via the host (no per-native dispatcher change, no print
                 // opcode). A missing implementation is a controlled error, never a silent success.
-                let result = match host.call(native.0 as usize, &argvals, &module.type_defs, out) {
+                let result = match host.call(
+                    native.0 as usize,
+                    &argvals,
+                    &module.type_defs,
+                    instances,
+                    out,
+                ) {
                     None => {
                         return Err(VmError::NativeNotFound {
                             func: func_id,
@@ -362,17 +662,56 @@ pub(crate) fn execute(
                         None => Value::Unit,
                     }
                 };
-                // Return boundary (F07): the result must match this function's declared return type
+                // Return boundary: the result must match this function's declared return type
                 // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
                 // so a wrong-typed value cannot leave a function undetected.
-                let ret_ty = ValTy::from_tag(module.functions[func_id as usize].ret);
-                if result.ty() != ret_ty {
-                    return Err(VmError::ReturnTypeMismatch {
-                        func: func_id,
-                        pc: pcu,
-                        expected: ret_ty,
-                        found: result.ty(),
-                    });
+                // Resolve this function's declared return type (v4, closed) and re-check. A verified
+                // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
+                // guarantee in force rather than creating an acceptance path.
+                let this_fn = module
+                    .functions
+                    .get(func_id as usize)
+                    .ok_or(VmError::NoEntryPoint)?;
+                // A generic function's declared return type is resolved under this activation's
+                // environment (its own L13 site, charged to the global step budget too) and always checked.
+                let generic_ret = if this_fn.is_generic() {
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    Some(arg_ty(&resolve_arg(
+                        &this_fn.ret_ty,
+                        tenv,
+                        &resolver,
+                        &mut meter,
+                        steps,
+                        limits,
+                    )?))
+                } else {
+                    None
+                };
+                // A generic function's return type was resolved (metered) above; a non-generic function's is
+                // its verified signature's, read without re-resolving it.
+                let ret_ty = match generic_ret {
+                    Some(t) => Some(t),
+                    None => Some(
+                        verified
+                            .closed_signature(FuncIdx(func_id))
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?
+                            .1,
+                    ),
+                };
+                if let Some(ret_ty) = ret_ty {
+                    if result.ty() != ret_ty {
+                        return Err(VmError::ReturnTypeMismatch {
+                            func: func_id,
+                            pc: pcu,
+                            expected: ret_ty,
+                            found: result.ty(),
+                        });
+                    }
                 }
                 let finished = state.pop().expect("returning frame"); // releases its references
                 if state.stack.is_empty() {
@@ -386,12 +725,16 @@ pub(crate) fn execute(
                     .expect("caller frame")
                     .write(finished.return_dst, result);
             }
-            // ---- Composite types (v3) ------------------------------------------------------------
+            // ---- Composite types (v4) ------------------------------------------------------------
             Instr::NewRecord {
                 dst,
-                typedef,
+                ty,
                 field_regs,
             } => {
+                // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
+                // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
+                let type_idx =
+                    construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
                 let f = top(&mut state);
                 let mut fields = Vec::with_capacity(field_regs.len());
                 for r in &field_regs {
@@ -401,7 +744,7 @@ pub(crate) fn execute(
                 f.write(
                     dst,
                     Value::Composite(Composite {
-                        type_idx: typedef,
+                        type_idx,
                         variant: 0,
                         obj,
                     }),
@@ -457,7 +800,7 @@ pub(crate) fn execute(
                     }
                     if c.obj.strong_count() > 1 {
                         // Aliased: clone the value portion into a fresh allocation (new ObjId) and
-                        // write it back below, leaving every other binding's value unchanged (C01).
+                        // write it back below, leaving every other binding's value unchanged.
                         Some((c.type_idx, c.variant, c.obj.fields_ref().clone()))
                     } else {
                         // Uniquely owned: mutate in place via interior mutability (no new allocation).
@@ -480,10 +823,12 @@ pub(crate) fn execute(
             }
             Instr::NewEnum {
                 dst,
-                typedef,
+                ty,
                 variant,
                 arg_regs,
             } => {
+                let type_idx =
+                    construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
                 let f = top(&mut state);
                 let mut payload = Vec::with_capacity(arg_regs.len());
                 for r in &arg_regs {
@@ -493,7 +838,7 @@ pub(crate) fn execute(
                 f.write(
                     dst,
                     Value::Composite(Composite {
-                        type_idx: typedef,
+                        type_idx,
                         variant: u32::from(variant),
                         obj,
                     }),
@@ -528,7 +873,7 @@ pub(crate) fn execute(
                         pc: pcu,
                         what: "GetPayload on a non-composite",
                     })?;
-                    // Runtime guard (CTO C02): the value must actually hold the named variant.
+                    // Runtime guard: the value must actually hold the named variant.
                     if c.variant != u32::from(variant) {
                         return Err(VmError::CompositeRuntime {
                             func: func_id,
@@ -573,6 +918,55 @@ pub(crate) fn execute(
     }
 }
 
+/// The `TypeInstanceId` a construction operand names: a frozen instance directly, or the lookup of the
+/// function's open expression under the current activation's environment (one L13 site, also charged to
+/// the global step budget). The result must be a composite instance.
+#[allow(clippy::too_many_arguments)]
+fn construction_type(
+    module: &pura_bytecode::BytecodeModule,
+    resolver: &TypeResolver,
+    state: &mut ExecState,
+    ty: TypeRef,
+    func_id: u32,
+    pc: u32,
+    limits: &Limits,
+) -> Result<u32, VmError> {
+    match ty {
+        TypeRef::Instance(i) => Ok(i),
+        TypeRef::Open(e) => {
+            let te = module
+                .functions
+                .get(func_id as usize)
+                .and_then(|f| f.type_exprs.get(e as usize))
+                .ok_or(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc,
+                    what: "open-TypeExpr index out of range",
+                })?;
+            let ExecState { stack, steps, .. } = state;
+            let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+            let mut meter = ResolveMeter::new(func_id, pc);
+            match resolve_arg(te, tenv, resolver, &mut meter, steps, limits)? {
+                InstanceArg::InstanceRef(id) => Ok(id),
+                InstanceArg::Prim(_) => Err(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc,
+                    what: "open construction does not name a composite type",
+                }),
+            }
+        }
+    }
+}
+
+/// The running frame and the global step counter, borrowed together (same invariant as [`top`]).
+fn top_and_steps(state: &mut ExecState) -> (&mut Frame, &mut u64) {
+    let ExecState { stack, steps, .. } = state;
+    (
+        stack.last_mut().expect("non-empty stack while running"),
+        steps,
+    )
+}
+
 fn top(state: &mut ExecState) -> &mut Frame {
     state
         .stack
@@ -593,8 +987,24 @@ mod tests {
     use super::*;
     use crate::{Limits, NativeHost};
     use pura_bytecode::{
-        verify, BytecodeModule, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk, NativeRegistry,
+        verify, BytecodeModule, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk, InstanceEntry,
+        NativeRegistry,
     };
+
+    /// Seeds the v4 module instance table: one canonical `App(i, [])` per (non-generic) type def, so a
+    /// `TypeRef::Instance(i)` construction resolves (instance id == type-def index). Idempotent; a no-op
+    /// for a module with no type defs. Call it after the type defs are pushed and before verify.
+    fn seed_instances(m: &mut BytecodeModule) {
+        if !m.instances.is_empty() {
+            return;
+        }
+        for i in 0..m.type_defs.len() as u32 {
+            m.instances.push(InstanceEntry {
+                base: i,
+                args: vec![],
+            });
+        }
+    }
 
     fn verified_run(m: &BytecodeModule, limits: &Limits) -> Result<Value, VmError> {
         let host = NativeHost::new();
@@ -609,6 +1019,7 @@ mod tests {
         let mut f = FunctionChunk::new("main", 0);
         f.num_registers = num_registers;
         f.code = code;
+        seed_instances(&mut m);
         m.functions.push(f);
         m
     }
@@ -631,13 +1042,14 @@ mod tests {
 
     #[test]
     fn record_cow_preserves_value_semantics_end_to_end() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // record Point { x: Int }; main: build p{x:10}; q = p (alias); p.x = 50;
-        // print(q.x, p.x) ⇒ "10 50" — the alias is unaffected by the COW mutation (C01).
+        // print(q.x, p.x) ⇒ "10 50" — the alias is unaffected by the COW mutation.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -650,7 +1062,7 @@ mod tests {
             },
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
             Instr::Move {
@@ -684,21 +1096,23 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "10 50\n");
     }
 
     #[test]
     fn composite_values_are_released_after_step_budget_exhaustion() {
-        use pura_bytecode::{CodeOffset, Reg, TypeDef, TypeTag};
+        use pura_bytecode::{CodeOffset, Reg, TypeDef};
         // A program that builds a composite, then spins forever. With a small step budget the VM stops
         // with StepBudgetExceeded; returning cleanly (no crash, no leak-driven abort) is the evidence
         // that the live composite in a register is released when the exec state drops — budget
-        // exhaustion does NOT abandon reclamation (C03).
+        // exhaustion does NOT abandon reclamation.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -707,13 +1121,14 @@ mod tests {
             Instr::LoadConst { dst: Reg(1), k },
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
             Instr::Jump {
                 target: CodeOffset(2),
             }, // spin
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
@@ -732,7 +1147,7 @@ mod tests {
 
     #[test]
     fn composite_eq_budget_exhaustion_through_vm_for_eq_and_ne() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // Through actual VM execution: a CompositeEq whose comparison exceeds `max_eq_work` fails with a
         // controlled EqLimitExceeded — for BOTH `==` (ne=false) and `!=` (ne=true), so resource exhaustion
         // is never silently turned into a Bool. Record with 3 fields ⇒ required work = 1 + 3 = 4; budget 2.
@@ -740,26 +1155,27 @@ mod tests {
             let mut m = BytecodeModule::new();
             m.type_defs.push(TypeDef::Record {
                 name: "P".to_string(),
+                params: vec![],
                 fields: vec![
-                    ("a".to_string(), TypeTag::Int),
-                    ("b".to_string(), TypeTag::Int),
-                    ("c".to_string(), TypeTag::Int),
+                    ("a".to_string(), TypeExpr::Prim(PrimTy::Int)),
+                    ("b".to_string(), TypeExpr::Prim(PrimTy::Int)),
+                    ("c".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
             });
             let k = m.consts.intern(Const::Int(1));
             let mut f = FunctionChunk::new("main", 0);
             f.num_registers = 4;
-            f.ret = TypeTag::Unit;
+            f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
             f.code = vec![
                 Instr::LoadConst { dst: Reg(0), k },
                 Instr::NewRecord {
                     dst: Reg(1),
-                    typedef: 0,
+                    ty: TypeRef::Instance(0),
                     field_regs: vec![Reg(0), Reg(0), Reg(0)],
                 },
                 Instr::NewRecord {
                     dst: Reg(2),
-                    typedef: 0,
+                    ty: TypeRef::Instance(0),
                     field_regs: vec![Reg(0), Reg(0), Reg(0)],
                 },
                 Instr::CompositeEq {
@@ -770,6 +1186,7 @@ mod tests {
                 },
                 Instr::Return { src: None },
             ];
+            seed_instances(&mut m);
             m.functions.push(f);
             let host = NativeHost::new();
             let reg = host.registry();
@@ -791,13 +1208,14 @@ mod tests {
 
     #[test]
     fn composite_eq_dst_aliases_operand_register() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
-        // Register aliasing (R4): `dst == a` (the result overwrites an operand register). Both operands are
+        use pura_bytecode::{Reg, TypeDef};
+        // Register aliasing: `dst == a` (the result overwrites an operand register). Both operands are
         // read before `dst` is written, so the comparison is well-defined — two equal records compare true.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k = m.consts.intern(Const::Int(5));
         let mut f = FunctionChunk::new("main", 0);
@@ -806,12 +1224,12 @@ mod tests {
             Instr::LoadConst { dst: Reg(0), k },
             Instr::NewRecord {
                 dst: Reg(1),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::NewRecord {
                 dst: Reg(2),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::CompositeEq {
@@ -828,34 +1246,36 @@ mod tests {
             }, // print(result) ⇒ "true"
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "true\n");
     }
 
     #[test]
     fn composite_eq_within_budget_runs_through_vm() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // The same comparison with an ample budget returns normally (sanity that the tiny-budget failure
         // above is the budget, not a structural error).
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
         f.num_registers = 4;
-        f.ret = TypeTag::Unit;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.code = vec![
             Instr::LoadConst { dst: Reg(0), k },
             Instr::NewRecord {
                 dst: Reg(1),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::NewRecord {
                 dst: Reg(2),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(0)],
             },
             Instr::CompositeEq {
@@ -866,24 +1286,33 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(verified_run(&m, &Limits::default()).unwrap(), Value::Unit);
     }
 
     #[test]
     fn nested_field_mutation_preserves_value_semantics() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // record Point { x: Int }; record Line { from: Point }.
         // a = Line{from: Point{x:10}}; b = a; b.from.x = 50; print(a.from.x, b.from.x) ⇒ "10 50".
         // Nested mutation: make b.from unique, set x, write back into b — a (and its Point) untouched.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         m.type_defs.push(TypeDef::Record {
             name: "Line".to_string(),
-            fields: vec![("from".to_string(), TypeTag::Composite(0))],
+            params: vec![],
+            fields: vec![(
+                "from".to_string(),
+                TypeExpr::App {
+                    base: 0,
+                    args: vec![],
+                },
+            )],
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -896,12 +1325,12 @@ mod tests {
             },
             Instr::NewRecord {
                 dst: Reg(2),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             }, // Point{x:10}
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 1,
+                ty: TypeRef::Instance(1),
                 field_regs: vec![Reg(2)],
             }, // a = Line{from: Point}
             Instr::Move {
@@ -957,19 +1386,21 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "10 50\n");
     }
 
     #[test]
     fn pass_by_value_isolates_callee_mutation() {
-        use pura_bytecode::{Reg, TypeDef, TypeTag};
+        use pura_bytecode::{Reg, TypeDef};
         // fn bump(p: Point) -> Int { p.x = 50; return p.x }  // mutates its own copy
         // main: a = Point{x:10}; r = bump(a); print(a.x, r) ⇒ "10 50" (caller's a unchanged).
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
-            fields: vec![("x".to_string(), TypeTag::Int)],
+            params: vec![],
+            fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -983,7 +1414,7 @@ mod tests {
             },
             Instr::NewRecord {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
             Instr::Call {
@@ -991,6 +1422,8 @@ mod tests {
                 base: Reg(0),
                 argc: 1,
                 dst: Reg(2),
+
+                targs: Vec::new(),
             }, // r2 = bump(a)
             Instr::GetField {
                 dst: Reg(1),
@@ -1007,8 +1440,11 @@ mod tests {
         ];
         // function 1: bump(p: Point) -> Int
         let mut bump = FunctionChunk::new("bump", 1);
-        bump.params = vec![TypeTag::Composite(0)];
-        bump.ret = TypeTag::Int;
+        bump.params_ty = vec![TypeExpr::App {
+            base: 0,
+            args: vec![],
+        }];
+        bump.ret_ty = TypeExpr::Prim(PrimTy::Int);
         bump.num_registers = 3;
         bump.code = vec![
             Instr::LoadConst {
@@ -1027,6 +1463,7 @@ mod tests {
             }, // p.x ⇒ 50
             Instr::Return { src: Some(Reg(2)) },
         ];
+        seed_instances(&mut m);
         m.functions.push(main_f);
         m.functions.push(bump);
         assert_eq!(run_capturing(&m), "10 50\n");
@@ -1034,11 +1471,12 @@ mod tests {
 
     #[test]
     fn enum_match_and_payload_end_to_end() {
-        use pura_bytecode::{EnumVariant, Reg, TypeDef, TypeTag};
+        use pura_bytecode::{EnumVariant, Reg, TypeDef};
         // enum E { A, B(Int) }; main: e = B(7); match e { A => print(0), B(n) => print(n) } ⇒ "7".
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Enum {
             name: "E".to_string(),
+            params: vec![],
             variants: vec![
                 EnumVariant {
                     name: "A".to_string(),
@@ -1046,7 +1484,7 @@ mod tests {
                 },
                 EnumVariant {
                     name: "B".to_string(),
-                    payloads: vec![TypeTag::Int],
+                    payloads: vec![TypeExpr::Prim(PrimTy::Int)],
                 },
             ],
         });
@@ -1058,7 +1496,7 @@ mod tests {
             Instr::LoadConst { dst: Reg(1), k: k7 }, // 0
             Instr::NewEnum {
                 dst: Reg(0),
-                typedef: 0,
+                ty: TypeRef::Instance(0),
                 variant: 1,
                 arg_regs: vec![Reg(1)],
             }, // 1: e = B(7)
@@ -1090,6 +1528,7 @@ mod tests {
             }, // 7: print(r2)
             Instr::Return { src: None }, // 8
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(run_capturing(&m), "7\n");
     }
@@ -1100,6 +1539,7 @@ mod tests {
         let mut f = FunctionChunk::new("notmain", 0);
         f.num_registers = 0;
         f.code = vec![Instr::Return { src: None }];
+        seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(
             verified_run(&m, &Limits::default()).unwrap_err(),
@@ -1142,6 +1582,7 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1163,8 +1604,9 @@ mod tests {
             pura_bytecode::NativeSig {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
                 ret: pura_bytecode::ValTy::Unit,
+                arg_caps: pura_bytecode::CapabilityBits::empty(),
             },
-            |_args, _type_defs, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
+            |_args, _type_defs, _instances, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
         );
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("main", 0);
@@ -1178,6 +1620,7 @@ mod tests {
             },
             Instr::Return { src: None },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1207,17 +1650,18 @@ mod tests {
         );
     }
 
-    // ---- F07: call/return boundary enforcement (v2, ADR-0025) ---------------------------
+    // ---- call/return boundary enforcement (v2, ADR-0025) ---------------------------
 
     #[test]
     fn bad_entry_point_signature_is_rejected() {
         // `main` must be `() -> Unit`. A `main(x: Int)` is rejected before execution.
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("main", 1);
-        f.params = vec![TypeTag::Int];
-        f.ret = TypeTag::Unit;
+        f.params_ty = vec![TypeExpr::Prim(PrimTy::Int)];
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.num_registers = 1;
         f.code = vec![Instr::Return { src: None }];
+        seed_instances(&mut m);
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
@@ -1240,8 +1684,8 @@ mod tests {
         m.consts.intern(Const::Int(1)); // 0: Int
         m.consts.intern(Const::Str("s".to_string())); // 1: Str
         let mut f = FunctionChunk::new("f", 1);
-        f.params = vec![TypeTag::Bool];
-        f.ret = TypeTag::Int;
+        f.params_ty = vec![TypeExpr::Prim(PrimTy::Bool)];
+        f.ret_ty = TypeExpr::Prim(PrimTy::Int);
         f.num_registers = 2;
         f.code = vec![
             Instr::JumpIfFalse {
@@ -1261,6 +1705,7 @@ mod tests {
             },
             Instr::Return { src: Some(Reg(1)) },
         ];
+        seed_instances(&mut m);
         m.functions.push(f);
         m
     }
@@ -1310,7 +1755,7 @@ mod tests {
 
     #[test]
     fn native_call_argument_window_is_charged_to_the_step_budget() {
-        // BC-04 / A1-R04: a native call with many arguments charges its argument count to the step
+        // BC-04: a native call with many arguments charges its argument count to the step
         // budget, so it cannot escape accounting by being "one instruction". With a budget that admits
         // the K load instructions plus the call/return instruction steps but NOT the +K argument-window
         // charge, execution is rejected with a controlled StepBudgetExceeded.
@@ -1319,7 +1764,7 @@ mod tests {
         let mut m = BytecodeModule::new();
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
-        f.ret = TypeTag::Unit;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.num_registers = K + 1;
         let mut code: Vec<Instr> = (0..K)
             .map(|i| Instr::LoadConst { dst: Reg(i), k })
@@ -1332,6 +1777,7 @@ mod tests {
         });
         code.push(Instr::Return { src: None });
         f.code = code;
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1359,7 +1805,7 @@ mod tests {
 
     #[test]
     fn over_budget_native_call_invokes_no_host_and_emits_no_output() {
-        // A1-R04: a native call rejected by the step budget must be rejected BEFORE invoking the host,
+        // A native call rejected by the step budget must be rejected BEFORE invoking the host,
         // so it produces no external effects (no host call, no output). Uses a tracking native that
         // records invocations and would write a side-effect marker if ever called.
         use std::cell::Cell;
@@ -1373,8 +1819,12 @@ mod tests {
             pura_bytecode::NativeSig {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
                 ret: pura_bytecode::ValTy::Unit,
+                arg_caps: pura_bytecode::CapabilityBits::empty(),
             },
-            move |_args, _type_defs: &[pura_bytecode::TypeDef], out: &mut dyn std::io::Write| {
+            move |_args,
+                  _type_defs: &[pura_bytecode::TypeDef],
+                  _instances: &[pura_bytecode::InstanceEntry],
+                  out: &mut dyn std::io::Write| {
                 calls_c.set(calls_c.get() + 1);
                 out.write_all(b"SIDE_EFFECT")
                     .map_err(|_| crate::native::NativeFailure::OutputWrite)?;
@@ -1384,7 +1834,7 @@ mod tests {
         let mut m = BytecodeModule::new();
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
-        f.ret = TypeTag::Unit;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
         f.num_registers = K + 1;
         let mut code: Vec<Instr> = (0..K)
             .map(|i| Instr::LoadConst { dst: Reg(i), k })
@@ -1397,6 +1847,7 @@ mod tests {
         });
         code.push(Instr::Return { src: None });
         f.code = code;
+        seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
@@ -1428,8 +1879,8 @@ mod tests {
         m.consts.intern(Const::Int(1)); // 0: Int
         m.consts.intern(Const::Str("s".to_string())); // 1: Str
         let mut caller = FunctionChunk::new("caller", 1);
-        caller.params = vec![TypeTag::Bool];
-        caller.ret = TypeTag::Int;
+        caller.params_ty = vec![TypeExpr::Prim(PrimTy::Bool)];
+        caller.ret_ty = TypeExpr::Prim(PrimTy::Int);
         caller.num_registers = 2;
         caller.code = vec![
             Instr::JumpIfFalse {
@@ -1452,12 +1903,14 @@ mod tests {
                 base: Reg(1),
                 argc: 1,
                 dst: Reg(1),
+
+                targs: Vec::new(),
             },
             Instr::Return { src: Some(Reg(1)) },
         ];
         let mut callee = FunctionChunk::new("callee", 1);
-        callee.params = vec![TypeTag::Int];
-        callee.ret = TypeTag::Int;
+        callee.params_ty = vec![TypeExpr::Prim(PrimTy::Int)];
+        callee.ret_ty = TypeExpr::Prim(PrimTy::Int);
         callee.num_registers = 1;
         callee.code = vec![Instr::Return { src: Some(Reg(0)) }];
         m.functions.push(caller);
@@ -1502,5 +1955,114 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    // ---- generic modules at the execution boundary --------------------------------------------
+
+    /// Verify with the standard host registry and run, returning the run result.
+    fn verify_then_run(m: &BytecodeModule) -> Result<Value, VmError> {
+        let host = NativeHost::with_print();
+        let reg = host.registry();
+        let v = verify(m, &reg).expect("the module verifies");
+        let mut out = std::io::sink();
+        run(&v, &host, &mut out, &Limits::default())
+    }
+
+    #[test]
+    fn verified_generic_module_executes() {
+        // id<T>(x: T) -> T; main calls id::<Int>(1). (Before runtime generic support this module was refused
+        // before execution; it now runs to completion.)
+        let mut m = BytecodeModule::new();
+        m.consts.intern(Const::Int(1));
+        let mut id = FunctionChunk::new("id", 1);
+        id.generic_params = vec![pura_bytecode::CapabilityBits::empty()];
+        id.params_ty = vec![TypeExpr::Param(0)];
+        id.ret_ty = TypeExpr::Param(0);
+        id.num_registers = 1;
+        id.code = vec![Instr::Return { src: Some(Reg(0)) }];
+        let mut main = FunctionChunk::new("main", 0);
+        main.num_registers = 2;
+        main.code = vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(0),
+            },
+            Instr::Call {
+                func: FuncIdx(0),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(1),
+                targs: vec![TypeExpr::Prim(PrimTy::Int)],
+            },
+            Instr::Return { src: None },
+        ];
+        m.functions = vec![id, main];
+        assert_eq!(verify_then_run(&m), Ok(Value::Unit));
+    }
+
+    #[test]
+    fn generic_entry_point_is_refused_before_execution() {
+        // An entry activation has no caller to supply type arguments: refused, never run with no tenv.
+        let mut m = BytecodeModule::new();
+        let mut main = FunctionChunk::new("main", 0);
+        main.generic_params = vec![pura_bytecode::CapabilityBits::empty()];
+        main.num_registers = 1;
+        main.code = vec![Instr::Return { src: None }];
+        m.functions = vec![main];
+        assert_eq!(
+            verify_then_run(&m).unwrap_err(),
+            VmError::UnsupportedGenerics {
+                what: "generic entry point"
+            }
+        );
+    }
+
+    #[test]
+    fn closure_generated_instances_are_executable() {
+        // A non-generic record `Foo` named only through a helper's signature, with an empty serialized
+        // instance table: the verifier's closure generates `Foo`'s instance. The executor resolves types
+        // against the verified frozen universe, so the module runs. (Previously refused.)
+        let mut m = BytecodeModule::new();
+        m.type_defs = vec![pura_bytecode::TypeDef::Record {
+            name: "Foo".into(),
+            params: vec![],
+            fields: vec![],
+        }];
+        let mut helper = FunctionChunk::new("helper", 1);
+        helper.params_ty = vec![TypeExpr::App {
+            base: 0,
+            args: vec![],
+        }];
+        helper.num_registers = 1;
+        helper.code = vec![Instr::Return { src: None }];
+        let mut main = FunctionChunk::new("main", 0);
+        main.num_registers = 1;
+        main.code = vec![Instr::Return { src: None }];
+        m.functions = vec![helper, main];
+        assert!(pura_bytecode::first_generic_construct(&m).is_none());
+        assert_eq!(verify_then_run(&m), Ok(Value::Unit));
+    }
+
+    #[test]
+    fn value_eq_in_non_generic_code_executes() {
+        // ValueEq on two Ints verifies (same type, Equatable) and executes. (Previously refused.)
+        let mut m = main_only(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(0),
+                },
+                Instr::ValueEq {
+                    ne: false,
+                    dst: Reg(1),
+                    a: Reg(0),
+                    b: Reg(0),
+                },
+                Instr::Return { src: None },
+            ],
+            2,
+        );
+        m.consts.intern(Const::Int(7));
+        assert_eq!(verify_then_run(&m), Ok(Value::Unit));
     }
 }

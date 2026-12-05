@@ -64,6 +64,7 @@ fn registry_for(m: &BytecodeModule) -> NativeRegistry {
             .map(|_| NativeSig {
                 arity: NativeArity::AtLeast(0),
                 ret: ValTy::Unit,
+                arg_caps: pura_bytecode::CapabilityBits::PRINTABLE,
             })
             .collect(),
     )

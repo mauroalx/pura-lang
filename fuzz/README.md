@@ -16,17 +16,37 @@
 | `parse` | `pura_parser::parse_source` | parser (incl. the deep/degenerate class) |
 | `decode` | `pura_bytecode::decode(&[u8])` | bytecode decoder (DecodeLimits) |
 | `verify` | `decode` then `pura_bytecode::verify` (standard `print` registry) | bytecode verifier (VerifyLimits) |
+| `exec` | `decode`, `verify`, then `pura_vm::run` under tight `Limits` | execution of verified modules (VM limits) |
 
 Each target must **never** panic / hit UB / OOM / hang on arbitrary input — only produce a controlled
-result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`).
+result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`/`VmError`).
 
 ## Seeds (tracked in `seeds/`, used as the initial corpus)
 
 Valid, invalid, truncated, deep, and structurally adversarial inputs, plus the **the deep/degenerate class
 historical reproduction** (`seeds/parse/deep_blocks_bkl072.pr`, ~300 nested blocks) and deep
 parentheses. Bytecode seeds include a valid 252-byte module, a truncated module, empty, zeros, and a
-bad-magic/huge-counts blob. The fuzzer's expanded working corpus (`corpus/`) is regenerable and
-git-ignored; `seeds/` is the reproducible starting point.
+bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so they stop at the version
+check. The fuzzer's expanded working corpus (`corpus/`) is regenerable and git-ignored; `seeds/` is the
+reproducible starting point.
+
+### Format-v4 bytecode corpus (generated, not stored)
+
+Seeds that reach v4 decoding, verification and execution are generated from public conformance programs
+by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
+in its `corpus.rs` with the production pipeline and writes `v4_<name>.bc`. Generation is deterministic,
+so no binary seed is stored: `seeds/v4-corpus.sha256` is the manifest of the expected files. The
+`fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
+exactly the generated seeds, and that the corpus covers generic definitions, applied instances, open-type
+tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, verifier rejection
+and execution.
+
+```
+# from the repository root
+cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v4
+(cd fuzz/corpus/v4 && sha256sum -c ../../seeds/v4-corpus.sha256)
+# then pass fuzz/corpus/v4 as an extra corpus directory to decode, verify or exec
+```
 
 ## Reproduction
 
@@ -39,7 +59,7 @@ cargo install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz build
 
 # run a target (seed the corpus from seeds/ first, or pass seeds/ as an extra corpus dir)
-cargo +nightly fuzz run <lex|parse|decode|verify> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
+cargo +nightly fuzz run <lex|parse|decode|verify|exec> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
 ```
 
 ## Campaign — 2026-11-28 (initial, bounded)
@@ -78,4 +98,54 @@ sole evidence of quality, and **no universal absence of defects is claimed**. Th
 hang, UB, OOM, or unbounded growth was observed at the four untrusted-input boundaries under this corpus
 and budget. Longer campaigns, a larger corpus, and regression of any future finding (with a reproducible
 test) are future continuous-fuzzing work. Any crash would be minimized (`cargo +nightly fuzz tmin`), added as
-a regression, and — if it required a normative/architectural change — escalated per ADR-0022.
+a regression, and — if it required a normative/architectural change — escalated for an architectural decision.
+
+## Campaign — 2026-12-05 (generic bytecode v4, bounded)
+
+Environment as above (same machine, nightly toolchain, `cargo-fuzz 0.13.2`, ASan + SanitizerCoverage).
+The three bytecode targets ran in parallel for 600 s each (2026-12-05T12:43:24Z–12:53:26Z) with
+`-max_total_time=600 -max_len=16384 -rss_limit_mb=2048 -timeout=10`. Each corpus started from 14 untracked
+format-v4 modules: the 11 generic runtime conformance programs that compile (positive fixtures, the
+prohibited-growth module and the generic entry-point module) plus `eq_record`, `match_nested` and
+`factorial`, compiled and encoded with `pura_bytecode::encode`. These are byte-identical to the corpus the
+`fuzz_seeds` generator produces (same SHA-256 as `seeds/v4-corpus.sha256`).
+
+| Target | Executions | exec/s | Coverage cov (start → end) | ft (end) | Peak RSS | Crashes / timeouts / OOM |
+|--------|-----------:|-------:|----------------------------|---------:|---------:|--------------------------|
+| `decode` | 18,062,884 | 30,054 | 765 → 1784 | 6472 | 545 MB | **none** |
+| `verify` | 12,280,364 | 20,433 | 2959 → 4573 | 15698 | 556 MB | **none** |
+| `exec` | 11,007,499 | 18,315 | 3824 → 5675 | 20560 | 518 MB | **none** |
+
+All three runs exited `0` (`DONE`); the artifact directories contain no files. The same scope limits as
+the initial campaign apply: this is a bounded single-machine campaign, not evidence of the absence of
+defects. The `exec` target uses deliberately small runtime limits (`max_steps` 20,000, call depth 64), so
+it explores many short executions rather than long-running ones.
+
+## Campaign — 2026-12-05 (source targets, after the type-application depth guard)
+
+Same environment and flags; `lex` and `parse` in parallel for 600 s each (2026-12-05T13:03:38Z–13:13:43Z), seeded from
+`seeds/lex/` and `seeds/parse/` (the latter now includes generic declarations and a 300-level type application).
+
+| Target | Executions | exec/s | Coverage cov (start → end) | ft (end) | Peak RSS | Crashes / timeouts / OOM |
+|--------|-----------:|-------:|----------------------------|---------:|---------:|--------------------------|
+| `lex` | 4,602,841 | 7,658 | 216 → 393 | 2369 | 534 MB | **none** |
+| `parse` | 1,752,636 | 2,916 | 1029 → 2031 | 12672 | 577 MB | **none** |
+
+Both runs exited `0`; the artifact directories contain no files. libFuzzer's adaptive input-length cap for `parse` had grown
+to 3,368 bytes by the end, so generated inputs stayed well below `-max_len`; the deep cases are covered by the seed and by
+the structural-robustness tests.
+
+## Campaign — 2026-12-05 (targeted, after the instantiation-budget, depth-ceiling and comparison-accounting changes)
+
+Same environment and flags; `decode`, `verify` and `exec` in parallel for 300 s each (2026-12-05T13:57:15Z–14:02:22Z),
+each starting from a fresh corpus seeded only with the generated format-v4 corpus (`fuzz/corpus/v4`, verified against
+`seeds/v4-corpus.sha256`). This run targets the changed paths (instance-table counting and the declared-size bound,
+depth-configuration validation, comparison charging); it does not repeat the earlier campaigns.
+
+| Target | Executions | exec/s | Coverage cov (start → end) | ft (end) | RSS (end) | Crashes / timeouts / OOM |
+|--------|-----------:|-------:|----------------------------|---------:|----------:|--------------------------|
+| `decode` | 10,965,646 | 36,430 | 792 → 1875 | 6642 | 564 MB | **none** |
+| `verify` | 6,083,685 | 20,211 | 2996 → 4570 | 15183 | 506 MB | **none** |
+| `exec` | 5,777,997 | 19,196 | 3878 → 5740 | 20355 | 508 MB | **none** |
+
+All three runs exited `0`; the artifact directories contain no files. Bounded campaign; no claim of absence of defects.

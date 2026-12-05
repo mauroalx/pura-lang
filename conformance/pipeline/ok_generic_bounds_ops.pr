@@ -1,0 +1,22 @@
+record Box<T> { v: T }
+fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }
+fn ne<T: Equatable>(a: T, b: T) -> Bool { return a != b }
+fn max<T: Comparable>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+fn lt<T: Comparable>(a: T, b: T) -> Bool { return a < b }
+fn main() {
+    print(eq::<Int>(2, 2))
+    print(eq::<String>("a", "b"))
+    let zero: Float = 0.0
+    let nan: Float = zero / zero
+    print(eq::<Float>(nan, nan))
+    print(ne::<Float>(nan, nan))
+    print(lt::<Float>(nan, 1.5))
+    print(eq::<Box<Int>>(Box::<Int> { v: 1 }, Box::<Int> { v: 1 }))
+    print(eq::<Box<Float>>(Box::<Float> { v: nan }, Box::<Float> { v: nan }))
+    print(max::<Int>(-3, 2))
+    print(max::<String>("b", "ab"))
+    print(lt::<String>("Z", "a"))
+}

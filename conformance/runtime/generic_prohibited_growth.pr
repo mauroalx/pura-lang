@@ -1,0 +1,3 @@
+record Box<T> { v: T }
+fn f<T>(x: T) { f::<Box<T>>(Box::<T> { v: x }) }
+fn main() { f::<Int>(1) }

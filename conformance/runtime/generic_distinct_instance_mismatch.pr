@@ -1,0 +1,6 @@
+record Pair<A, B> { a: A, b: B }
+fn first(p: Pair<Int, String>) -> Int { return p.a }
+fn main() {
+    let q: Pair<String, Int> = Pair::<String, Int> { a: "x", b: 1 }
+    print(first(q))
+}

@@ -1,0 +1,4 @@
+fn main() {
+    let add_one = fn(x: Int) -> Int { return x + 1 }
+    print(1)
+}

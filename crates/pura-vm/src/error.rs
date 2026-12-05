@@ -19,7 +19,7 @@ pub enum VmError {
     FrameTooLarge { func: u32, requested: u32, max: u32 },
     /// The call stack grew past the allowed depth.
     CallDepthExceeded { max: u32 },
-    /// The aggregate register count across all active frames would exceed the allowed total (R2).
+    /// The aggregate register count across all active frames would exceed the allowed total.
     TotalFrameRegistersExceeded { max: u64 },
     /// The instruction-step budget was exhausted (e.g. a non-terminating loop under a budget).
     StepBudgetExceeded { max: u64 },
@@ -47,9 +47,9 @@ pub enum VmError {
     NativeRegistryMismatch,
     /// A native received an argument of a non-printable / unsupported type.
     NotPrintable { func: u32, pc: u32, found: ValTy },
-    /// Formatting a composite value for `print` exceeded the depth/total-work limit (D-10). Controlled.
+    /// Formatting a composite value for `print` exceeded the depth/total-work limit. Controlled.
     FormatLimitExceeded { func: u32, pc: u32 },
-    /// A structural-equality comparison (`CompositeEq`) exceeded its work budget (`MAX_EQ_WORK`, A1.2/CP6).
+    /// A structural-equality comparison (`CompositeEq`) exceeded its work budget (`MAX_EQ_WORK`, A1.2).
     /// Controlled: raised for **both** `==` and `!=`, so resource exhaustion is never silently equal/unequal.
     EqLimitExceeded { func: u32, pc: u32 },
     /// A composite-type instruction hit a runtime condition the verifier guarantees cannot occur in a
@@ -61,7 +61,7 @@ pub enum VmError {
         pc: u32,
         what: &'static str,
     },
-    /// A native implementation returned a value whose type violates its declared return contract (R7).
+    /// A native implementation returned a value whose type violates its declared return contract.
     NativeReturnContract {
         func: u32,
         pc: u32,
@@ -89,6 +89,17 @@ pub enum VmError {
     },
     /// The entry point (`main`) does not have the required `() -> Unit` signature.
     BadEntryPointSignature { arity: u16, ret: ValTy },
+    /// The module asks for generic execution this executor does not support (`what` names it) — currently
+    /// a **generic entry point**, which has no caller to supply its type arguments. Refused before execution
+    /// starts: a controlled rejection, never a partial or unchecked execution.
+    UnsupportedGenerics { what: &'static str },
+    /// A runtime type resolution produced a closed structure that is absent from the verified frozen
+    /// instance universe (or referenced a type parameter outside the activation's environment). Execution
+    /// never creates instances, so this is a controlled contract failure — impossible for a module whose
+    /// closure was computed completely, kept as defense in depth.
+    InstanceNotFound { func: u32, pc: u32 },
+    /// One runtime type-resolution site execution exceeded `max_resolve_work` (L13).
+    ResolveLimitExceeded { func: u32, pc: u32, max: u64 },
     /// An opcode whose execution belongs to a later batch (controlled, not a panic). Removed as the
     /// dispatcher is completed.
     NotYetImplemented {
@@ -213,6 +224,18 @@ impl fmt::Display for VmError {
                 "entry point `main` must be `() -> Unit`, found arity {arity} returning {}",
                 ty_name(*ret)
             ),
+            E::InstanceNotFound { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: resolved type is not in the frozen instance universe"
+            ),
+            E::ResolveLimitExceeded { func, pc, max } => write!(
+                f,
+                "function {func} instr {pc}: type-resolution work exceeded the limit of {max}"
+            ),
+            E::UnsupportedGenerics { what } => write!(
+                f,
+                "unsupported generic execution ({what})"
+            ),
             E::NotYetImplemented { func, pc, opcode } => write!(
                 f,
                 "function {func} instr {pc}: opcode `{opcode}` not yet implemented (later batch)"
@@ -288,6 +311,15 @@ mod tests {
             VmError::BadEntryPointSignature {
                 arity: 1,
                 ret: ValTy::Int,
+            },
+            VmError::UnsupportedGenerics {
+                what: "generic entry point",
+            },
+            VmError::InstanceNotFound { func: 0, pc: 1 },
+            VmError::ResolveLimitExceeded {
+                func: 0,
+                pc: 1,
+                max: 9,
             },
             VmError::NotYetImplemented {
                 func: 0,

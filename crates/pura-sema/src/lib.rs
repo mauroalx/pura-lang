@@ -21,7 +21,7 @@
 //! Diagnostic codes are documented at [`codes`]. This phase evaluates nothing: constant
 //! folding and overflow checking belong to the bytecode/VM phases (M0.3/M0.4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pura_ast::{
     BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, NodeId,
@@ -33,6 +33,7 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+pub mod generics;
 pub mod identity;
 
 /// Stable semantic diagnostic codes (MILESTONE_0 §10/T-Q). The textual message may evolve;
@@ -84,12 +85,12 @@ pub mod codes {
     pub const REDECLARATION: &str = "E0021";
     /// A function/const declaration collides with a reserved native-builtin name.
     pub const RESERVED_NATIVE: &str = "E0022";
-    /// TRANSITIONAL (CP1 in progress): record declarations/literals/field access are parsed but not yet
-    /// type-checked by semantic analysis. Fail-closed — such a program is rejected, never mis-compiled.
-    /// Replaced by the full record semantics (type-definition table + capability derivation) in CP1.
+    /// Not emitted by semantic analysis: record declarations, literals and field access are type-checked.
+    /// Kept for code stability; the same code is the constant-evaluation integer-overflow diagnostic
+    /// (`CONST_INT_OVERFLOW` in `pura-compile`).
     pub const RECORD_SEMA_PENDING: &str = "E0023";
     /// A composite type (record or enum) is defined recursively, directly or indirectly through
-    /// value-typed record fields or enum variant payloads. Rejected in this batch (D-5): a finite
+    /// value-typed record fields or enum variant payloads. Rejected in this batch: a finite
     /// representation needs an indirection/memory contract (later). (Code name is historical.)
     pub const RECURSIVE_RECORD: &str = "E0024";
     /// A record-literal or field-access operation is not valid for the given type (unknown record type,
@@ -99,13 +100,19 @@ pub mod codes {
     /// unknown variant, wrong payload arity, or a payload argument of the wrong type).
     pub const ENUM_SHAPE: &str = "E0027";
     /// A `match` is not exhaustive: some value of the scrutinee type is matched by no arm. Fail-closed —
-    /// add a wildcard `_` arm or cover every case (payload-aware exhaustiveness, C04).
+    /// add a wildcard `_` arm or cover every case (payload-aware exhaustiveness).
     pub const MATCH_NOT_EXHAUSTIVE: &str = "E0028";
-    /// The arms of a `match` expression disagree on a result type (all arm bodies must agree, R1.2-MATCH).
+    /// The arms of a `match` expression disagree on a result type (all arm bodies must agree).
     pub const MATCH_ARM_TYPE: &str = "E0029";
     /// A `match` pattern is not valid for the scrutinee/payload type (variant pattern on a non-enum,
     /// unknown variant, wrong payload arity, or a literal/constant pattern of a mismatched type).
     pub const MATCH_PATTERN: &str = "E0030";
+    /// Generics diagnostic: a generic construct — a generic declaration (`record`/`enum`/`fn` with
+    /// `<…>` type parameters), a generic type application (`Pair<Int>`) or an expression turbofish
+    /// (`f::<Int>(…)`) — that semantic analysis rejects: an unsupported form, an unsatisfied bound, a
+    /// failed inference or an exceeded generics resource limit. Fail-closed: such a program is rejected
+    /// with this diagnostic, never silently mis-compiled. The code and its name are stable.
+    pub const GENERICS_SEMA_PENDING: &str = "E0031";
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
@@ -122,6 +129,23 @@ pub enum Ty {
     Record(u32),
     /// An enum type (A1.2), identified by its index into the analysis's enum table. Nominal, like records.
     Enum(u32),
+    /// A concrete generic **instantiation** (A1.3), identified by its index into the analysis's
+    /// structurally-interned instance table. Equal `(base, args)` share one index, so `Pair<Int, String>`
+    /// built twice is one type while `Pair<Int, String>` and `Pair<String, Int>` are distinct.
+    /// A generic record is used only through such concrete instances in this subset; an open type
+    /// parameter as a value type appears only inside generic function bodies (`Ty::Param`).
+    Instance(u32),
+    /// An abstract type **parameter** (A1.3): the k-th parameter of the generic function whose body is
+    /// currently being checked. Valid only inside that body; its capabilities come from the parameter's
+    /// declared bounds (via the analyzer's current generic context). At a call site a concrete type
+    /// argument is substituted for it.
+    Param(u32),
+    /// An **open** generic application used as a body type (A1.3): an index into the analyzer's
+    /// body-scoped open-application arena (`open_apps`), e.g. `Box<T>` inside `fn f<T>(x: Box<T>)`. Like
+    /// `Param`, it is valid **only** inside a generic function body; it is never interned into the frozen
+    /// concrete instance universe; lowering emits it through the function's open-type table. Its arguments
+    /// may be `Param`/`OpenApp`.
+    OpenApp(u32),
     Error,
 }
 
@@ -136,18 +160,15 @@ impl Ty {
             Ty::Unit => "Unit",
             Ty::Record(_) => "record",
             Ty::Enum(_) => "enum",
+            Ty::Instance(_) => "generic instance",
+            Ty::Param(_) => "type parameter",
+            Ty::OpenApp(_) => "open generic application",
             Ty::Error => "<error>",
         }
     }
 
     fn is_numeric(self) -> bool {
         matches!(self, Ty::Int | Ty::Float)
-    }
-
-    /// Printability of a **primitive** type. Record printability is derived recursively from fields by
-    /// the analyzer (it needs the record table), so a bare `Ty::Record` is not printable on its own.
-    fn is_printable(self) -> bool {
-        matches!(self, Ty::Int | Ty::Float | Ty::Bool | Ty::Str)
     }
 }
 
@@ -174,11 +195,111 @@ pub struct EnumVariantDef {
     pub payloads: Vec<Ty>,
 }
 
+/// An open type expression in a generic declaration (A1.3) — the semantic `TypeExpr` model. A slot
+/// (record field, enum payload, or generic-function parameter/return) is one of:
+/// `Param(k)` (the k-th type parameter of the enclosing scope), `Closed(ty)` (a fully parameter-free
+/// resolved type — the closed leaf, including an already-interned closed instance), or
+/// `App(base, args)` (an **open** application such as `Box<T>` = `App(Box, [Param(0)])`, where at least
+/// one argument mentions a parameter). A *closed* application (`Box<Int>`) canonicalizes eagerly to
+/// `Closed(Ty::Instance(..))`; only open applications use `App`. Substitution of concrete arguments
+/// turns a `TypeExpr` into a concrete [`Ty`] (see [`Analyzer::subst_field`]). Node count and `App`
+/// nesting depth are bounded (L5 / L4) at construction.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FieldTy {
+    /// The k-th type parameter of the enclosing generic declaration/function.
+    Param(u32),
+    /// A closed (parameter-free) resolved type — the closed leaf.
+    Closed(Ty),
+    /// An **open** generic application `base<args...>` where at least one argument mentions a parameter.
+    App(GenericBase, Vec<FieldTy>),
+}
+
+/// A generic record definition (A1.3): the declaration name, the ordered bounds of its type parameters,
+/// and its fields as open field types. Instantiated to concrete field types by substituting concrete
+/// type arguments for the parameters (see [`Analyzer::subst_field`]).
+#[derive(Clone, Debug)]
+pub struct GenericRecordDef {
+    pub name: String,
+    pub params: Vec<crate::identity::CapabilitySet>,
+    pub fields: Vec<(String, FieldTy)>,
+}
+
+/// A generic enum definition (A1.3): the declaration name, the ordered parameter bounds, and its ordered
+/// variants as `(name, open payload types)`. Instantiated by substituting concrete type arguments.
+#[derive(Clone, Debug)]
+pub struct GenericEnumDef {
+    pub name: String,
+    pub params: Vec<crate::identity::CapabilitySet>,
+    pub variants: Vec<(String, Vec<FieldTy>)>,
+}
+
+/// A generic function definition (A1.3): the declaration name, the ordered parameter bounds, the open
+/// value-parameter types and the open return type (`Param(k)` | closed). Minimal generic functions:
+/// no closures. The body is verified once with each parameter as an abstract `Ty::Param`.
+///
+/// `open_apps` is this function's **declaration-scoped** open-application table: a `Ty::OpenApp(i)` that
+/// appears in an expression within THIS function's body (in the resolved model's `expr_types` or a
+/// `generic_calls` type argument) denotes `open_apps[i]`. The table is retained on the definition (not a
+/// transient per-body arena), so these symbolic identities are **stable for the life of the model** and
+/// **self-contained** — a later phase resolves them from the owning declaration without re-inferring or
+/// reconstructing types from the AST. Indices are scoped to the owning function, so the same index `i` in
+/// two different generic functions refers to each function's own `open_apps[i]`.
+#[derive(Clone, Debug)]
+pub struct GenericFuncDef {
+    pub name: String,
+    pub params: Vec<crate::identity::CapabilitySet>,
+    pub param_types: Vec<FieldTy>,
+    pub ret: FieldTy,
+    /// Declaration-scoped open-application table; `Ty::OpenApp(i)` in this function's body ↔ `open_apps[i]`.
+    pub open_apps: Vec<OpenAppData>,
+}
+
+/// The generic base of a concrete instantiation: either a generic record or a generic enum.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum GenericBase {
+    Record(u32),
+    Enum(u32),
+}
+
+/// A concrete generic instantiation (A1.3): the generic base and its ordered, already-resolved concrete
+/// type arguments. Structurally interned so equal `(base, args)` share one [`Ty::Instance`] index
+/// (`Pair<Int,String>` ≠ `Pair<String,Int>`; same args ⇒ same id).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InstanceData {
+    pub base: GenericBase,
+    pub args: Vec<Ty>,
+}
+
+/// A body-scoped **open** generic application (A1.3): the generic base and its open argument types
+/// (which may be `Ty::Param`/`Ty::OpenApp`). Interned within one generic function body for structural
+/// identity; **never** interned into the frozen concrete instance universe.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OpenAppData {
+    pub base: GenericBase,
+    pub args: Vec<Ty>,
+}
+
+/// A deferred **symbolic** bound-entailment obligation for an open-application argument, recorded while
+/// resolving a generic declaration's members and validated only AFTER all members are resolved (so the
+/// capability derivation never runs over an incomplete declaration — avoids vacuous acceptance).
+#[derive(Clone, Debug)]
+struct DeferredOpenAppBound {
+    /// The base parameter's required capabilities (the bound to satisfy).
+    need: crate::identity::CapabilitySet,
+    /// The open argument whose symbolic capabilities must satisfy `need`.
+    arg: FieldTy,
+    /// The enclosing declaration's parameter bounds (for a `Param(k)` argument).
+    encl_bounds: Vec<crate::identity::CapabilitySet>,
+    span: Span,
+    base_name: String,
+    position: usize,
+}
+
 /// A pattern normalized for exhaustiveness analysis (A1.2). Bindings and wildcards collapse to `Wild`
 /// (both match anything); enum variants keep their tag and sub-patterns; `Bool` literals are kept
 /// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
 /// `Opaque` — a specific but non-enumerable value that can never complete a type's signature (so a match
-/// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed, C04).
+/// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed).
 #[derive(Clone, Debug)]
 enum NPat {
     Wild,
@@ -374,6 +495,23 @@ pub struct ScopeInfo {
     pub parent: Option<ScopeId>,
 }
 
+/// Identity of a generic function declaration (A1.3): its index into the model's generic-function table
+/// (`generic_funcs()`), in declaration order. Unique within one analysis.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct GenericFuncId(pub u32);
+
+/// The resolved generic information at a generic **call** site (A1.3): which generic function it resolves
+/// to and the ordered **concrete** type arguments (explicit turbofish or inferred). This is the resolved
+/// model a later phase consumes so it **never re-infers** at lowering: with `func` + `type_args` the callee
+/// and the substituted signature are fully determined. `type_args` are concrete [`Ty`] (never `Param`/
+/// `OpenApp`) at a top-level call site; inside a generic body a call's arguments may be the enclosing
+/// body's `Ty::Param`, which is why this is a symbolic resolution, not a monomorphization.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GenericCallResolution {
+    pub func: GenericFuncId,
+    pub type_args: Vec<Ty>,
+}
+
 /// The resolved semantic model consumed by the bytecode compiler (M0.3). All information the
 /// lowering needs — node types, resolved references, symbol/function/native identities,
 /// mutability, scopes and spans — without any re-resolution.
@@ -399,6 +537,23 @@ pub struct SemanticModel {
     pattern_variants: HashMap<NodeId, u16>,
     /// Bare-identifier pattern node id → the constant symbol it matches by value (A1.2).
     pattern_consts: HashMap<NodeId, SymbolId>,
+    // ---- Resolved generic model (A1.3) — exported for lowering, so later phases consume the
+    // resolved model and never re-infer. All ordered tables are `Vec`s indexed by their identity
+    // (`Ty::Instance(i)` ↔ `instances[i]`; `GenericBase::Record(g)` ↔ `generic_records[g]`;
+    // `GenericBase::Enum(g)` ↔ `generic_enums[g]`; `GenericFuncId(g)` ↔ `generic_funcs[g]`), so any
+    // iteration is deterministic. `generic_calls` is a per-node lookup, never iterated for codegen.
+    /// Generic record declarations, in declaration order (`GenericBase::Record(i)` ↔ `generic_records[i]`).
+    generic_records: Vec<GenericRecordDef>,
+    /// Generic enum declarations, in declaration order (`GenericBase::Enum(i)` ↔ `generic_enums[i]`).
+    generic_enums: Vec<GenericEnumDef>,
+    /// Generic function declarations, in declaration order (`GenericFuncId(i)` ↔ `generic_funcs[i]`).
+    generic_funcs: Vec<GenericFuncDef>,
+    /// The **frozen concrete instance universe** (`Ty::Instance(i)` ↔ `instances[i]`): each a generic base
+    /// applied to ordered **closed** concrete type arguments. The deterministic concrete-identity mapping;
+    /// open applications never enter this table.
+    instances: Vec<InstanceData>,
+    /// Generic call node id → its resolved `(generic function, concrete type arguments)`.
+    generic_calls: HashMap<NodeId, GenericCallResolution>,
 }
 
 impl SemanticModel {
@@ -474,6 +629,43 @@ impl SemanticModel {
     pub fn scopes(&self) -> &[ScopeInfo] {
         &self.scopes
     }
+
+    // ---- Resolved generic model (A1.3) ------------------------------------------------------
+    /// Generic record declarations, in declaration order; `GenericBase::Record(i)` refers to index `i`.
+    #[must_use]
+    pub fn generic_records(&self) -> &[GenericRecordDef] {
+        &self.generic_records
+    }
+    /// Generic enum declarations, in declaration order; `GenericBase::Enum(i)` refers to index `i`.
+    #[must_use]
+    pub fn generic_enums(&self) -> &[GenericEnumDef] {
+        &self.generic_enums
+    }
+    /// Generic function declarations, in declaration order; `GenericFuncId(i)` refers to index `i`.
+    #[must_use]
+    pub fn generic_funcs(&self) -> &[GenericFuncDef] {
+        &self.generic_funcs
+    }
+    /// A generic function by identity.
+    #[must_use]
+    pub fn generic_func(&self, id: GenericFuncId) -> &GenericFuncDef {
+        &self.generic_funcs[id.0 as usize]
+    }
+    /// The frozen concrete instance universe, in interning order; `Ty::Instance(i)` refers to index `i`.
+    #[must_use]
+    pub fn instances(&self) -> &[InstanceData] {
+        &self.instances
+    }
+    /// The instantiation a `Ty::Instance(i)` denotes (its generic base and ordered concrete arguments).
+    #[must_use]
+    pub fn instance(&self, index: u32) -> &InstanceData {
+        &self.instances[index as usize]
+    }
+    /// The resolved `(generic function, concrete type arguments)` at a generic call node `id`, if any.
+    #[must_use]
+    pub fn generic_call(&self, id: NodeId) -> Option<&GenericCallResolution> {
+        self.generic_calls.get(&id)
+    }
 }
 
 /// Result of a full analysis: the diagnostics plus, **only when there are no errors**, the
@@ -539,6 +731,107 @@ struct Analyzer {
     enum_index: HashMap<String, u32>,
     /// Declaration span of each enum (parallel to `enums`), for diagnostics.
     enum_spans: Vec<Span>,
+    /// Generic record definitions (A1.3), in declaration order.
+    generic_records: Vec<GenericRecordDef>,
+    /// Generic-record name → index into `generic_records`.
+    generic_record_index: HashMap<String, u32>,
+    /// Declaration span of each generic record (parallel to `generic_records`).
+    generic_record_spans: Vec<Span>,
+    /// Generic enum definitions (A1.3), in declaration order.
+    generic_enums: Vec<GenericEnumDef>,
+    /// Generic-enum name → index into `generic_enums`.
+    generic_enum_index: HashMap<String, u32>,
+    /// Declaration span of each generic enum (parallel to `generic_enums`).
+    generic_enum_spans: Vec<Span>,
+    /// Generic function definitions (A1.3).
+    generic_funcs: Vec<GenericFuncDef>,
+    /// Generic-function name → index into `generic_funcs`.
+    generic_func_index: HashMap<String, u32>,
+    /// Precomputed conservative structural cost of each generic declaration (parallel to
+    /// `generic_records`/`generic_enums`/`generic_funcs`), computed once after the declarations are built.
+    /// A generic construction/call charges this O(1) value (plus its argument count) **before** the
+    /// operation, so the pre-work charge never re-traverses the declaration's metadata. For functions the
+    /// cost is the **signature** only (params + param_types + return), never the exported body arena.
+    generic_record_cost: Vec<u64>,
+    generic_enum_cost: Vec<u64>,
+    generic_func_cost: Vec<u64>,
+    /// Precomputed occurs-check component cost of each enum (parallel to `enums`/`generic_enums`): the
+    /// number of variants + the total number of payload components. Lets the occurs-check charge an enum
+    /// node's component edges O(1) **before** materializing them, accounting for the variant traversal
+    /// (including payload-free variants) without re-summing on every check.
+    enum_occurs_cost: Vec<u64>,
+    generic_enum_occurs_cost: Vec<u64>,
+    /// The parameter bounds of the generic function whose body is currently being checked (empty when not
+    /// inside a generic body). `Ty::Param(k)` draws its capabilities from `current_generic_bounds[k]`.
+    current_generic_bounds: Vec<crate::identity::CapabilitySet>,
+    /// The source names of the current generic body's parameters (parallel to `current_generic_bounds`),
+    /// for diagnostics only.
+    current_generic_names: Vec<String>,
+    /// Concrete generic instantiations (A1.3); `instances[i]` ↔ `Ty::Instance(i)`.
+    instances: Vec<InstanceData>,
+    /// The semantic instantiation **depth** of each concrete instance (parallel to `instances`):
+    /// `1 + the deepest concrete-instance argument's depth`. Lets the L4 depth limit be enforced at the
+    /// single concrete-instance creation point, reflecting inference/substitution nesting, not only syntax.
+    instance_depths: Vec<u32>,
+    /// Structural interning key `(base, args)` → index into `instances`.
+    instance_index: HashMap<(GenericBase, Vec<Ty>), u32>,
+    /// Ratified generics resource limits.
+    generics_limits: crate::generics::GenericsLimits,
+    /// Memoized capability derivation: each type's effective `CapabilitySet` is computed once and
+    /// cached, so shared DAG descendants are visited once (no exponential re-traversal). Valid only after a
+    /// type's structure is final (records/enums after member resolution; instances at creation).
+    caps_memo: HashMap<Ty, crate::identity::CapabilitySet>,
+    /// True while resolving composite members: capability gating is **deferred** during this phase
+    /// because a referenced declaration may not have its members resolved yet (its emptiness is not a valid
+    /// empty declaration). Instances interned during this phase are validated by a dedicated later pass.
+    in_member_resolution: bool,
+    /// Bound checks deferred during member resolution: `(base, args, span)`. Validated once every
+    /// declaration's members are resolved, so capability derivation never runs over an incomplete type.
+    deferred_bound_checks: Vec<(GenericBase, Vec<Ty>, Span)>,
+    /// Generic bases already reported as recursively instantiated (so the member-resolution and the
+    /// post-body occurs-check sweeps report each offending base at most once).
+    recursive_reported: Vec<GenericBase>,
+    /// Body-scoped arena of open generic applications (`Ty::OpenApp(i)` indexes this), with a structural
+    /// interning index. Cleared at the start of each generic function body (open apps are body-scoped).
+    open_apps: Vec<OpenAppData>,
+    open_app_index: HashMap<(GenericBase, Vec<Ty>), u32>,
+    /// The semantic nesting **depth** of each open application (parallel to `open_apps`), so the symbolic
+    /// universe enforces the same depth limit (L4) as the concrete universe — covering nesting produced by
+    /// inference and substitution inside a generic body, not only explicit syntax.
+    open_app_depths: Vec<u32>,
+    /// Aggregate count of **generated** `TypeExpr` nodes retained as symbolic open applications, charged
+    /// against L5 (`max_type_expr_nodes`). The per-expression node check at declaration resolution bounds
+    /// explicit syntax; this bounds the symbolic nodes created by inference/substitution across the module.
+    type_expr_nodes: u64,
+    /// Set once the L5 retained-node budget is exceeded: symbolic-application creation then fails **closed**.
+    type_expr_exhausted: bool,
+    /// Deferred symbolic bound-entailment obligations for open-application arguments, validated after
+    /// member resolution (so derivation never runs over an incomplete declaration).
+    deferred_open_app_checks: Vec<DeferredOpenAppBound>,
+    /// Aggregate capability-derivation work charged so far (L9). Every query (including a memoized hit and
+    /// every edge traversed) charges this counter, so the total derivation work is
+    /// globally bounded, not just per path.
+    caps_work: u64,
+    /// Set once the capability-derivation budget (L9) is exceeded: derivation then fails **closed** (no
+    /// capabilities) and one controlled diagnostic is emitted. An exhausted analysis is never satisfaction.
+    caps_exhausted: bool,
+    /// Memoizes types **proven finite** by the occurs-check so a shared component graph (DAG) is visited
+    /// once, not exponentially re-traversed. A type's finiteness is intrinsic (path-independent), so only
+    /// `false` (finite) is cached; a cycle is detected via the on-path set.
+    finite_memo: HashMap<Ty, bool>,
+    /// Aggregate occurs-check (substitution/traversal) work charged so far (L7).
+    subst_work: u64,
+    /// Set once the L7 substitution/traversal budget is exceeded: the occurs-check then fails **closed**
+    /// (treats the type as potentially infinite / unverifiable) with one controlled diagnostic.
+    subst_exhausted: bool,
+    /// Aggregate generic-call inference work charged so far (L8). Each generic call charges the size of its
+    /// complete inference operation (value parameters scanned + type parameters bound-checked) **before**
+    /// doing it, so total inference work across all call sites is globally bounded — not merely bounded
+    /// per call by L1.
+    infer_work: u64,
+    /// Set once the L8 inference-work budget is exceeded: generic-call inference then fails **closed**
+    /// (the call resolves to `Ty::Error`) with one controlled diagnostic.
+    infer_exhausted: bool,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -548,38 +841,14 @@ pub fn analyze(program: &Program) -> Analysis {
     analyze_with_budget(program, DEFAULT_DIAGNOSTIC_BUDGET)
 }
 
-/// Analyzes a parsed program under an explicit compilation-wide diagnostic budget (A1-R03).
+/// Analyzes a parsed program under an explicit compilation-wide diagnostic budget.
 ///
 /// The pipeline threads the **remaining** shared budget here so semantic diagnostics draw on the single
 /// compilation-wide budget together with the other stages rather than a fresh per-stage budget.
 /// `analyze` is the default-budget form.
 #[must_use]
 pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
-    let mut a = Analyzer {
-        diags: Diagnostics::with_budget(budget),
-        functions: HashMap::new(),
-        func_ids: HashMap::new(),
-        native_ids: HashMap::new(),
-        global_consts: HashMap::new(),
-        global_const_ids: HashMap::new(),
-        scopes: Vec::new(),
-        current_ret: Ty::Unit,
-        const_depth: 0,
-        model: SemanticModel::default(),
-        next_symbol: 0,
-        records: Vec::new(),
-        record_index: HashMap::new(),
-        record_spans: Vec::new(),
-        enums: Vec::new(),
-        enum_index: HashMap::new(),
-        enum_spans: Vec::new(),
-    };
-    // Global scope (ScopeId 0) and native-builtin identities.
-    a.model.scopes.push(ScopeInfo {
-        id: ScopeId(0),
-        parent: None,
-    });
-    a.register_natives();
+    let mut a = Analyzer::new(budget, crate::generics::GenericsLimits::DEFAULT);
     a.run(program);
     let model = if a.diags.has_errors() {
         None
@@ -596,6 +865,42 @@ pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
 #[must_use]
 pub fn analyze_program(program: &Program) -> Diagnostics {
     analyze(program).diagnostics
+}
+
+/// Test-only analysis that injects custom generics limits and exposes the final aggregate work counters
+/// and the finiteness-cache keys, so resource-safety properties can be asserted **deterministically**
+/// (bounded work, fail-closed exhaustion, cache contents) rather than by wall-clock or non-overflow.
+#[cfg(test)]
+struct TestRun {
+    diagnostics: Diagnostics,
+    subst_work: u64,
+    caps_work: u64,
+    infer_work: u64,
+    finite_memo_keys: Vec<Ty>,
+    instances: usize,
+    /// Precomputed signature cost of each generic function (parallel to its declaration order).
+    generic_func_costs: Vec<u64>,
+    /// Retained open-application arena size of each generic function (its exported `open_apps.len()`).
+    generic_func_arena_sizes: Vec<usize>,
+    /// Aggregate L5 retained TypeExpr nodes charged (declaration + generated).
+    type_expr_nodes: u64,
+}
+
+#[cfg(test)]
+fn analyze_for_test(program: &Program, limits: crate::generics::GenericsLimits) -> TestRun {
+    let mut a = Analyzer::new(DEFAULT_DIAGNOSTIC_BUDGET, limits);
+    a.run(program);
+    TestRun {
+        diagnostics: a.diags,
+        subst_work: a.subst_work,
+        caps_work: a.caps_work,
+        infer_work: a.infer_work,
+        finite_memo_keys: a.finite_memo.keys().copied().collect(),
+        instances: a.instances.len(),
+        generic_func_costs: a.generic_func_cost.clone(),
+        generic_func_arena_sizes: a.generic_funcs.iter().map(|f| f.open_apps.len()).collect(),
+        type_expr_nodes: a.type_expr_nodes,
+    }
 }
 
 /// Convenience: lex, parse, and (only if the front end produced no errors) run semantic
@@ -615,6 +920,74 @@ pub fn check_source(name: impl Into<String>, src: impl Into<String>) -> (SourceF
 }
 
 impl Analyzer {
+    /// Constructs a fresh analyzer with the given diagnostic budget and generics resource limits, the
+    /// global scope registered and the native builtins seeded. The generics limits are a parameter so
+    /// tests can inject small budgets and exercise the fail-closed exhaustion paths deterministically
+    /// (production always uses [`crate::generics::GenericsLimits::DEFAULT`]).
+    fn new(budget: usize, generics_limits: crate::generics::GenericsLimits) -> Self {
+        let mut a = Analyzer {
+            diags: Diagnostics::with_budget(budget),
+            functions: HashMap::new(),
+            func_ids: HashMap::new(),
+            native_ids: HashMap::new(),
+            global_consts: HashMap::new(),
+            global_const_ids: HashMap::new(),
+            scopes: Vec::new(),
+            current_ret: Ty::Unit,
+            const_depth: 0,
+            model: SemanticModel::default(),
+            next_symbol: 0,
+            records: Vec::new(),
+            record_index: HashMap::new(),
+            record_spans: Vec::new(),
+            enums: Vec::new(),
+            enum_index: HashMap::new(),
+            enum_spans: Vec::new(),
+            generic_records: Vec::new(),
+            generic_record_index: HashMap::new(),
+            generic_record_spans: Vec::new(),
+            generic_enums: Vec::new(),
+            generic_enum_index: HashMap::new(),
+            generic_enum_spans: Vec::new(),
+            generic_funcs: Vec::new(),
+            generic_func_index: HashMap::new(),
+            generic_record_cost: Vec::new(),
+            generic_enum_cost: Vec::new(),
+            generic_func_cost: Vec::new(),
+            enum_occurs_cost: Vec::new(),
+            generic_enum_occurs_cost: Vec::new(),
+            current_generic_bounds: Vec::new(),
+            current_generic_names: Vec::new(),
+            instances: Vec::new(),
+            instance_depths: Vec::new(),
+            instance_index: HashMap::new(),
+            generics_limits,
+            caps_memo: HashMap::new(),
+            in_member_resolution: false,
+            deferred_bound_checks: Vec::new(),
+            recursive_reported: Vec::new(),
+            open_apps: Vec::new(),
+            open_app_index: HashMap::new(),
+            open_app_depths: Vec::new(),
+            type_expr_nodes: 0,
+            type_expr_exhausted: false,
+            deferred_open_app_checks: Vec::new(),
+            caps_work: 0,
+            caps_exhausted: false,
+            finite_memo: HashMap::new(),
+            subst_work: 0,
+            subst_exhausted: false,
+            infer_work: 0,
+            infer_exhausted: false,
+        };
+        a.model.scopes.push(ScopeInfo {
+            id: ScopeId(0),
+            parent: None,
+        });
+        a.register_natives();
+        a
+    }
+
     fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
         self.diags
             .push(Diagnostic::error(Category::Semantic, code, msg, span));
@@ -662,22 +1035,45 @@ impl Analyzer {
 
     fn run(&mut self, program: &Program) {
         // Composite types first: their names must be known to resolve signatures and each other's members.
-        self.collect_composite_names(program); // (1) register all record + enum names
-        self.resolve_composite_members(program); // (2) resolve record fields and enum payloads
-        self.reject_recursive_composites(); // (3) reject cyclic composite graphs (D-5)
+        self.collect_composite_names(program); // (1) register all record + enum names (+ generic records)
+        self.in_member_resolution = true; // (2) defer capability gating until all members are resolved
+        self.resolve_composite_members(program); // resolve record fields, enum payloads, generic fields
+        self.in_member_resolution = false;
+        // Composite tables are built; precompute the occurs-check component costs now, before the first
+        // occurs-check sweep reads them (so the sweep charges enum component edges O(1), no re-traversal).
+        self.precompute_occurs_costs();
+        self.reject_recursive_composites(); // (3) reject cyclic composite definitions, generic included
+        self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
+        self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
+        self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
         self.collect_functions(program);
         self.collect_consts(program);
+        // Generic declarations are now fully built; precompute their structural costs once so later
+        // per-construction/per-call resource charges read an O(1) value instead of re-traversing metadata.
+        self.precompute_generic_costs();
         self.check_bodies(program);
+        // A second occurs-check sweep now that body analysis has interned any use-site instances (e.g.
+        // `Bad<Int>` from a signature/annotation): a recursive generic instantiated only at a use site is
+        // rejected at the semantic level. Deduplicated by base.
+        self.reject_infinite_instances();
         self.check_main(program);
         // Publish the composite tables to the model for lowering.
         self.model.record_defs = self.records.clone();
         self.model.enum_defs = self.enums.clone();
+        // Publish the resolved generic model: the generic declarations and the frozen concrete
+        // instance universe, so lowering consumes the resolved model and never re-infers. `generic_calls`
+        // was recorded per node during checking. All tables keep their declaration/interning order so the
+        // identities (`GenericBase`/`GenericFuncId`/`Ty::Instance`) index them directly.
+        self.model.generic_records = self.generic_records.clone();
+        self.model.generic_enums = self.generic_enums.clone();
+        self.model.generic_funcs = self.generic_funcs.clone();
+        self.model.instances = self.instances.clone();
     }
 
     /// Registers every record and enum declaration with a nominal index. A name may be declared only
     /// once across records and enums (I2 nominal identity). Members are resolved in a second pass
-    /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically — D-5,
-    /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar (D-1).
+    /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically,
+    /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar.
     fn collect_composite_names(&mut self, program: &Program) {
         for item in &program.items {
             match item {
@@ -690,13 +1086,27 @@ impl Analyzer {
                         );
                         continue;
                     }
-                    let idx = self.records.len() as u32;
-                    self.record_index.insert(r.name.name.clone(), idx);
-                    self.records.push(RecordDef {
-                        name: r.name.name.clone(),
-                        fields: Vec::new(), // filled by resolve_composite_members
-                    });
-                    self.record_spans.push(r.name.span);
+                    if r.generic_params.is_empty() {
+                        let idx = self.records.len() as u32;
+                        self.record_index.insert(r.name.name.clone(), idx);
+                        self.records.push(RecordDef {
+                            name: r.name.name.clone(),
+                            fields: Vec::new(), // filled by resolve_composite_members
+                        });
+                        self.record_spans.push(r.name.span);
+                    } else {
+                        // Generic record (A1.3): register its parameter bounds; fields (as open field
+                        // types) are resolved in the second pass.
+                        let params = self.resolve_param_bounds(&r.generic_params);
+                        let gid = self.generic_records.len() as u32;
+                        self.generic_record_index.insert(r.name.name.clone(), gid);
+                        self.generic_records.push(GenericRecordDef {
+                            name: r.name.name.clone(),
+                            params,
+                            fields: Vec::new(), // filled by resolve_composite_members
+                        });
+                        self.generic_record_spans.push(r.name.span);
+                    }
                 }
                 Item::Enum(e) => {
                     if self.is_composite_name(&e.name.name) {
@@ -707,13 +1117,26 @@ impl Analyzer {
                         );
                         continue;
                     }
-                    let idx = self.enums.len() as u32;
-                    self.enum_index.insert(e.name.name.clone(), idx);
-                    self.enums.push(EnumDef {
-                        name: e.name.name.clone(),
-                        variants: Vec::new(), // filled by resolve_composite_members
-                    });
-                    self.enum_spans.push(e.name.span);
+                    if e.generic_params.is_empty() {
+                        let idx = self.enums.len() as u32;
+                        self.enum_index.insert(e.name.name.clone(), idx);
+                        self.enums.push(EnumDef {
+                            name: e.name.name.clone(),
+                            variants: Vec::new(), // filled by resolve_composite_members
+                        });
+                        self.enum_spans.push(e.name.span);
+                    } else {
+                        // Generic enum (A1.3): register parameter bounds; variants resolved in pass 2.
+                        let params = self.resolve_param_bounds(&e.generic_params);
+                        let geid = self.generic_enums.len() as u32;
+                        self.generic_enum_index.insert(e.name.name.clone(), geid);
+                        self.generic_enums.push(GenericEnumDef {
+                            name: e.name.name.clone(),
+                            params,
+                            variants: Vec::new(), // filled by resolve_composite_members
+                        });
+                        self.generic_enum_spans.push(e.name.span);
+                    }
                 }
                 _ => {}
             }
@@ -721,7 +1144,87 @@ impl Analyzer {
     }
 
     fn is_composite_name(&self, name: &str) -> bool {
-        self.record_index.contains_key(name) || self.enum_index.contains_key(name)
+        self.record_index.contains_key(name)
+            || self.enum_index.contains_key(name)
+            || self.generic_record_index.contains_key(name)
+            || self.generic_enum_index.contains_key(name)
+    }
+
+    /// Resolves the declared bounds of a generic parameter list into an ordered `Vec<CapabilitySet>`,
+    /// validating each bound name against the closed capability set and the per-declaration parameter
+    /// count (L1). Unknown bound names and over-arity are controlled diagnostics (fail-closed).
+    fn resolve_param_bounds(
+        &mut self,
+        params: &[pura_ast::GenericParam],
+    ) -> Vec<crate::identity::CapabilitySet> {
+        use crate::identity::{Capability, CapabilitySet};
+        if self
+            .generics_limits
+            .check_type_params(params.len() as u32)
+            .is_err()
+        {
+            if let Some(p) = params.first() {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "too many type parameters (limit {})",
+                        self.generics_limits.max_type_params_per_decl
+                    ),
+                    p.span,
+                );
+            }
+        }
+        let mut out = Vec::with_capacity(params.len());
+        let mut seen: Vec<&str> = Vec::new();
+        for p in params {
+            // A type parameter name must be unique within the declaration (a `HashMap` of names
+            // would otherwise silently let a duplicate shadow an earlier one) and must not collide with a
+            // primitive type name (which would make the name ambiguous in the body/signatures).
+            if seen.contains(&p.name.name.as_str()) {
+                self.error(
+                    codes::REDECLARATION,
+                    format!("duplicate type parameter `{}`", p.name.name),
+                    p.name.span,
+                );
+            } else {
+                seen.push(p.name.name.as_str());
+            }
+            if matches!(
+                p.name.name.as_str(),
+                "Int" | "Float" | "Bool" | "String" | "Unit"
+            ) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type parameter `{}` collides with a primitive type name",
+                        p.name.name
+                    ),
+                    p.name.span,
+                );
+            }
+            let mut set = CapabilitySet::EMPTY;
+            for b in &p.bounds {
+                let cap = match b.name.as_str() {
+                    "Equatable" => Some(Capability::Equatable),
+                    "Hashable" => Some(Capability::Hashable),
+                    "Comparable" => Some(Capability::Comparable),
+                    "Printable" => Some(Capability::Printable),
+                    other => {
+                        self.error(
+                            codes::GENERICS_SEMA_PENDING,
+                            format!("unknown bound `{other}` (expected Equatable, Hashable, Comparable, or Printable)"),
+                            b.span,
+                        );
+                        None
+                    }
+                };
+                if let Some(c) = cap {
+                    set = set.with(c);
+                }
+            }
+            out.push(set);
+        }
+        out
     }
 
     /// Resolves record field types and enum variant payload types now that every composite name is known,
@@ -730,7 +1233,7 @@ impl Analyzer {
     fn resolve_composite_members(&mut self, program: &Program) {
         for item in &program.items {
             match item {
-                Item::Record(r) => {
+                Item::Record(r) if r.generic_params.is_empty() => {
                     let Some(&idx) = self.record_index.get(&r.name.name) else {
                         continue; // a duplicate-name record was skipped above
                     };
@@ -752,7 +1255,39 @@ impl Analyzer {
                     }
                     self.records[idx as usize].fields = fields;
                 }
-                Item::Enum(e) => {
+                Item::Record(r) => {
+                    // Generic record (A1.3): resolve each field to an open field type (`Param(k)` or a
+                    // closed type). A parameter-dependent nested application (`Box<T>`) is fail-closed here.
+                    let Some(&gid) = self.generic_record_index.get(&r.name.name) else {
+                        continue;
+                    };
+                    let param_map: HashMap<String, u32> = r
+                        .generic_params
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .collect();
+                    let encl_bounds = self.generic_records[gid as usize].params.clone();
+                    let mut fields: Vec<(String, FieldTy)> = Vec::new();
+                    for fd in &r.fields {
+                        if fields.iter().any(|(n, _)| n == &fd.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate field `{}` in record `{}`",
+                                    fd.name.name, r.name.name
+                                ),
+                                fd.name.span,
+                            );
+                            continue;
+                        }
+                        let fty =
+                            self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
+                        fields.push((fd.name.name.clone(), fty));
+                    }
+                    self.generic_records[gid as usize].fields = fields;
+                }
+                Item::Enum(e) if e.generic_params.is_empty() => {
                     let Some(&idx) = self.enum_index.get(&e.name.name) else {
                         continue; // a duplicate-name enum was skipped above
                     };
@@ -778,6 +1313,40 @@ impl Analyzer {
                     }
                     self.enums[idx as usize].variants = variants;
                 }
+                Item::Enum(e) => {
+                    // Generic enum (A1.3): resolve each variant's payloads to open field types.
+                    let Some(&geid) = self.generic_enum_index.get(&e.name.name) else {
+                        continue;
+                    };
+                    let param_map: HashMap<String, u32> = e
+                        .generic_params
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .collect();
+                    let encl_bounds = self.generic_enums[geid as usize].params.clone();
+                    let mut variants: Vec<(String, Vec<FieldTy>)> = Vec::new();
+                    for v in &e.variants {
+                        if variants.iter().any(|(n, _)| n == &v.name.name) {
+                            self.error(
+                                codes::REDECLARATION,
+                                format!(
+                                    "duplicate variant `{}` in enum `{}`",
+                                    v.name.name, e.name.name
+                                ),
+                                v.name.span,
+                            );
+                            continue;
+                        }
+                        let payloads: Vec<FieldTy> = v
+                            .payloads
+                            .iter()
+                            .map(|p| self.resolve_generic_field(p, &param_map, &encl_bounds, true))
+                            .collect();
+                        variants.push((v.name.name.clone(), payloads));
+                    }
+                    self.generic_enums[geid as usize].variants = variants;
+                }
                 _ => {}
             }
         }
@@ -785,36 +1354,78 @@ impl Analyzer {
 
     /// Rejects any cycle in the composite type graph — a record or enum reaching itself through
     /// value-typed record fields or enum variant payloads, directly or indirectly. Recursive composites
-    /// are rejected in this batch (D-5): a finite representation would need an indirection/memory contract
+    /// are rejected in this batch: a finite representation would need an indirection/memory contract
     /// introduced later. The graph spans both kinds, so a `record → enum → record` cycle is detected too.
     fn reject_recursive_composites(&mut self) {
+        // The composite-definition graph must be acyclic, for generic and non-generic definitions
+        // alike and whether or not a definition is ever instantiated: a definition references every base
+        // named in its fields/payloads, including bases nested inside type arguments (`Box<Node>` inside
+        // `Node` references both `Box` and `Node`) — the same rule the bytecode verifier enforces.
+        //
+        // Nodes: `0..n_r` records, then enums, generic records, generic enums (definition nodes), then one
+        // node per interned concrete instance. An instance node links to its base and its arguments, so a
+        // definition naming `Box<Node>` reaches `Node` through it; instances are shared nodes, so the graph
+        // (and the work) stays linear in the declared structure.
         let n_r = self.records.len();
         let n_e = self.enums.len();
-        let n = n_r + n_e;
-        // Unified node space: `0..n_r` are records, `n_r..n_r+n_e` are enums. Build adjacency once (the
-        // immutable borrow of the composite tables ends before the mutable `self.error` call below).
-        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
-        for k in 0..n {
+        let n_gr = self.generic_records.len();
+        let n_ge = self.generic_enums.len();
+        let n_defs = n_r + n_e + n_gr + n_ge;
+        let n = n_defs + self.instances.len();
+        let base_node = |b: GenericBase| match b {
+            GenericBase::Record(r) => n_r + n_e + r as usize,
+            GenericBase::Enum(e) => n_r + n_e + n_gr + e as usize,
+        };
+        let ty_node = |t: &Ty| match t {
+            Ty::Record(j) => Some(*j as usize),
+            Ty::Enum(j) => Some(n_r + *j as usize),
+            Ty::Instance(i) => Some(n_defs + *i as usize),
+            _ => None,
+        };
+        // Edges of a definition: walk its open field types with an explicit stack (bounded by the syntax).
+        let field_edges = |slots: &mut dyn Iterator<Item = &FieldTy>| {
             let mut out = Vec::new();
-            let mut push_edge = |ty: &Ty| match ty {
-                Ty::Record(j) => out.push(*j as usize),
-                Ty::Enum(j) => out.push(n_r + *j as usize),
-                _ => {}
-            };
-            if k < n_r {
-                for (_, fty) in &self.records[k].fields {
-                    push_edge(fty);
-                }
-            } else {
-                for v in &self.enums[k - n_r].variants {
-                    for pty in &v.payloads {
-                        push_edge(pty);
+            let mut stack: Vec<&FieldTy> = slots.collect();
+            while let Some(f) = stack.pop() {
+                match f {
+                    FieldTy::Param(_) => {}
+                    FieldTy::Closed(t) => out.extend(ty_node(t)),
+                    FieldTy::App(b, args) => {
+                        out.push(base_node(*b));
+                        stack.extend(args.iter());
                     }
                 }
             }
+            out
+        };
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for r in &self.records {
+            adj.push(r.fields.iter().filter_map(|(_, t)| ty_node(t)).collect());
+        }
+        for e in &self.enums {
+            adj.push(
+                e.variants
+                    .iter()
+                    .flat_map(|v| v.payloads.iter())
+                    .filter_map(ty_node)
+                    .collect(),
+            );
+        }
+        for g in &self.generic_records {
+            adj.push(field_edges(&mut g.fields.iter().map(|(_, f)| f)));
+        }
+        for g in &self.generic_enums {
+            adj.push(field_edges(
+                &mut g.variants.iter().flat_map(|(_, ps)| ps.iter()),
+            ));
+        }
+        for inst in &self.instances {
+            let mut out = vec![base_node(inst.base)];
+            out.extend(inst.args.iter().filter_map(ty_node));
             adj.push(out);
         }
-        // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS.
+        // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS; the first cycle is reported at a
+        // definition on it (instances alone cannot form a cycle: their arguments are earlier instances).
         let mut color = vec![0u8; n];
         for start in 0..n {
             if color[start] != 0 {
@@ -824,7 +1435,9 @@ impl Analyzer {
             color[start] = 1;
             while let Some(&(node, ei)) = stack.last() {
                 if ei < adj[node].len() {
-                    stack.last_mut().unwrap().1 += 1;
+                    if let Some(top) = stack.last_mut() {
+                        top.1 += 1;
+                    }
                     let j = adj[node][ei];
                     match color[j] {
                         0 => {
@@ -832,7 +1445,30 @@ impl Analyzer {
                             stack.push((j, 0));
                         }
                         1 => {
-                            self.report_recursive_composite(j, n_r);
+                            let at = stack.iter().position(|&(k, _)| k == j).unwrap_or(0);
+                            let cycle: Vec<usize> = stack[at..].iter().map(|&(k, _)| k).collect();
+                            // One diagnostic per cycle: every generic base on it (a generic definition, or
+                            // the base of an instance on it) is marked reported, so the instantiation
+                            // occurs-check does not report the same cycle again.
+                            for &k in &cycle {
+                                let base = if k >= n_defs {
+                                    Some(self.instances[k - n_defs].base)
+                                } else if k >= n_r + n_e + n_gr {
+                                    Some(GenericBase::Enum((k - n_r - n_e - n_gr) as u32))
+                                } else if k >= n_r + n_e {
+                                    Some(GenericBase::Record((k - n_r - n_e) as u32))
+                                } else {
+                                    None
+                                };
+                                if let Some(b) = base {
+                                    if !self.recursive_reported.contains(&b) {
+                                        self.recursive_reported.push(b);
+                                    }
+                                }
+                            }
+                            if let Some(&def) = cycle.iter().find(|&&k| k < n_defs) {
+                                self.report_recursive_composite(def, n_r, n_e, n_gr);
+                            }
                             return;
                         }
                         _ => {}
@@ -845,29 +1481,38 @@ impl Analyzer {
         }
     }
 
-    /// Reports a recursive-composite diagnostic (E0024) for a unified-graph node, naming the record or
-    /// enum it is, at its declaration span.
-    fn report_recursive_composite(&mut self, node: usize, n_r: usize) {
-        if node < n_r {
-            self.error(
-                codes::RECURSIVE_RECORD,
-                format!(
-                    "recursive record definition involving `{}` is not supported",
-                    self.records[node].name
-                ),
+    /// Reports a recursive-composite diagnostic (E0024) for a definition node of the unified graph,
+    /// naming the record or enum (generic or not) at its declaration span.
+    fn report_recursive_composite(&mut self, node: usize, n_r: usize, n_e: usize, n_gr: usize) {
+        let (kind, name, span) = if node < n_r {
+            (
+                "record",
+                self.records[node].name.clone(),
                 self.record_spans[node],
-            );
-        } else {
+            )
+        } else if node < n_r + n_e {
             let j = node - n_r;
-            self.error(
-                codes::RECURSIVE_RECORD,
-                format!(
-                    "recursive enum definition involving `{}` is not supported",
-                    self.enums[j].name
-                ),
-                self.enum_spans[j],
-            );
-        }
+            ("enum", self.enums[j].name.clone(), self.enum_spans[j])
+        } else if node < n_r + n_e + n_gr {
+            let j = node - n_r - n_e;
+            (
+                "generic record",
+                self.generic_records[j].name.clone(),
+                self.generic_record_spans[j],
+            )
+        } else {
+            let j = node - n_r - n_e - n_gr;
+            (
+                "generic enum",
+                self.generic_enums[j].name.clone(),
+                self.generic_enum_spans[j],
+            )
+        };
+        self.error(
+            codes::RECURSIVE_RECORD,
+            format!("recursive {kind} definition involving `{name}` is not supported"),
+            span,
+        );
     }
 
     // ---- pass 1: function signatures (forward references) ------------------------------
@@ -875,6 +1520,51 @@ impl Analyzer {
     fn collect_functions(&mut self, program: &Program) {
         for item in &program.items {
             let Item::Func(f) = item else { continue };
+            if !f.generic_params.is_empty() {
+                if native_builtin(&f.name.name).is_some() {
+                    self.error(
+                        codes::RESERVED_NATIVE,
+                        format!("`{}` is a reserved native function name", f.name.name),
+                        f.name.span,
+                    );
+                    continue;
+                }
+                if self.functions.contains_key(&f.name.name)
+                    || self.generic_func_index.contains_key(&f.name.name)
+                {
+                    self.error(
+                        codes::DUP_FUNCTION,
+                        format!("function `{}` is declared more than once", f.name.name),
+                        f.name.span,
+                    );
+                    continue;
+                }
+                let params = self.resolve_param_bounds(&f.generic_params);
+                let param_map: HashMap<String, u32> = f
+                    .generic_params
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| (p.name.name.clone(), k as u32))
+                    .collect();
+                let param_types: Vec<FieldTy> = f
+                    .params
+                    .iter()
+                    .map(|p| self.resolve_generic_field(&p.ty, &param_map, &params, true))
+                    .collect();
+                let ret = f.ret.as_ref().map_or(FieldTy::Closed(Ty::Unit), |t| {
+                    self.resolve_generic_field(t, &param_map, &params, true)
+                });
+                let geid = self.generic_funcs.len() as u32;
+                self.generic_func_index.insert(f.name.name.clone(), geid);
+                self.generic_funcs.push(GenericFuncDef {
+                    name: f.name.name.clone(),
+                    params,
+                    param_types,
+                    ret,
+                    open_apps: Vec::new(), // filled when the body is checked (check_generic_func)
+                });
+                continue;
+            }
             let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
             let ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
             if native_builtin(&f.name.name).is_some() {
@@ -885,7 +1575,9 @@ impl Analyzer {
                 );
                 continue;
             }
-            if self.functions.contains_key(&f.name.name) {
+            if self.functions.contains_key(&f.name.name)
+                || self.generic_func_index.contains_key(&f.name.name)
+            {
                 self.error(
                     codes::DUP_FUNCTION,
                     format!("function `{}` is declared more than once", f.name.name),
@@ -960,6 +1652,10 @@ impl Analyzer {
     }
 
     fn check_func(&mut self, f: &FuncDecl) {
+        if !f.generic_params.is_empty() {
+            self.check_generic_func(f);
+            return;
+        }
         self.current_ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
         self.scopes.clear();
         self.push_scope(); // parameter scope
@@ -980,6 +1676,72 @@ impl Analyzer {
             );
         }
         self.scopes.clear();
+    }
+
+    /// The abstract body type of an open function parameter/return type: a type parameter becomes the
+    /// abstract `Ty::Param(k)`, a closed type is itself, and an open application becomes a body-scoped
+    /// `Ty::OpenApp` (via [`Analyzer::subst_field_open`] with identity arguments `Param(0..n)`). Valid
+    /// only inside the generic body; never interned into the concrete universe.
+    fn field_to_abstract(&mut self, fty: &FieldTy, n_params: usize) -> Ty {
+        let ident: Vec<Ty> = (0..n_params as u32).map(Ty::Param).collect();
+        self.subst_field_open(fty, &ident, Span::point(0))
+    }
+
+    /// Checks a **generic** function body once, with each type parameter as an abstract `Ty::Param` bounded
+    /// by its declared capabilities (the "verify once, generically" rule). Capability-gated operations on a
+    /// parameter are allowed only if the bound provides the capability; type-agnostic operations preserve
+    /// the parameter's identity, so returning the wrong parameter is a type error (the pass-through
+    /// class). Call-site substitution (`infer_generic_call`) checks concrete arguments separately.
+    fn check_generic_func(&mut self, f: &FuncDecl) {
+        let Some(&geid) = self.generic_func_index.get(&f.name.name) else {
+            return; // a duplicate/native-named generic function was skipped at collection
+        };
+        let def = self.generic_funcs[geid as usize].clone();
+        self.current_generic_bounds = def.params.clone();
+        self.current_generic_names = f
+            .generic_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        // Open applications are body-scoped: start this body with a fresh open-application arena so
+        // `Ty::OpenApp` indices (and their `Param(k)`) are scoped to this function's parameters.
+        self.open_apps.clear();
+        self.open_app_index.clear();
+        self.open_app_depths.clear();
+        // Capabilities of `Ty::Param`/`Ty::OpenApp` depend on THIS body's bounds and arena, so purge any
+        // memoized body-scoped capability entries from a previous body (concrete-type caps are stable and
+        // kept). Without this, e.g. an unbounded `T` would inherit a prior body's `T: Equatable` caps.
+        self.caps_memo
+            .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+        let n = def.params.len();
+        self.current_ret = self.field_to_abstract(&def.ret, n);
+        self.scopes.clear();
+        self.push_scope();
+        for (p, pty) in f.params.iter().zip(def.param_types.iter()) {
+            let ty = self.field_to_abstract(pty, n);
+            self.declare(&p.name, ty, BindKind::Param);
+        }
+        let terminates = self.check_block(&f.body);
+        if self.current_ret != Ty::Unit && !terminates {
+            self.error(
+                codes::MISSING_RETURN,
+                format!(
+                    "function `{}` must return a value of type `{}` on all paths",
+                    f.name.name,
+                    self.ty_display(self.current_ret)
+                ),
+                f.name.span,
+            );
+        }
+        // Persist this body's open-application arena onto the declaration, so the symbolic identities
+        // (`Ty::OpenApp(i)`) recorded in the resolved model for this function's expressions remain
+        // resolvable for the life of the model — declaration-scoped and self-contained, not a transient
+        // arena that the next generic body overwrites.
+        self.generic_funcs[geid as usize].open_apps = self.open_apps.clone();
+        self.scopes.clear();
+        self.current_generic_bounds.clear();
+        self.current_generic_names.clear();
+        self.current_ret = Ty::Unit;
     }
 
     // ---- entry point check (§1) --------------------------------------------------------
@@ -1081,6 +1843,10 @@ impl Analyzer {
     // ---- types -------------------------------------------------------------------------
 
     fn resolve_type(&mut self, t: &pura_ast::TypeRef) -> Ty {
+        // A type application `Name<…>` (A1.3): resolved to a concrete generic instance below.
+        if !t.args.is_empty() {
+            return self.resolve_generic_application(t);
+        }
         match t.name.as_str() {
             "Int" => Ty::Int,
             "Float" => Ty::Float,
@@ -1088,10 +1854,23 @@ impl Analyzer {
             "String" => Ty::Str,
             "Unit" => Ty::Unit,
             other => {
-                if let Some(&idx) = self.record_index.get(other) {
+                if let Some(k) = self.current_generic_names.iter().position(|n| n == other) {
+                    // A reference to the enclosing generic body's own type parameter (e.g. `::<U>`).
+                    Ty::Param(k as u32)
+                } else if let Some(&idx) = self.record_index.get(other) {
                     Ty::Record(idx)
                 } else if let Some(&idx) = self.enum_index.get(other) {
                     Ty::Enum(idx)
+                } else if self.generic_record_index.contains_key(other)
+                    || self.generic_enum_index.contains_key(other)
+                {
+                    // A generic type used without type arguments: missing instantiation.
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!("generic type `{other}` is used without type arguments"),
+                        t.span,
+                    );
+                    Ty::Error
                 } else {
                     self.error(
                         codes::UNKNOWN_TYPE,
@@ -1104,42 +1883,1087 @@ impl Analyzer {
         }
     }
 
-    /// A type is printable if it is a printable primitive, or a record all of whose fields are printable
-    /// (recursive; the record graph is acyclic, so this terminates). `Error` is printable (poison).
-    fn ty_is_printable(&self, ty: Ty) -> bool {
-        match ty {
-            Ty::Record(idx) => self.records[idx as usize]
-                .fields
-                .iter()
-                .all(|(_, fty)| self.ty_is_printable(*fty)),
-            // An enum is printable iff every payload of every variant is printable (recursive; the
-            // composite graph is acyclic, so this terminates). A nullary variant imposes no constraint.
-            Ty::Enum(idx) => self.enums[idx as usize]
-                .variants
-                .iter()
-                .all(|v| v.payloads.iter().all(|pty| self.ty_is_printable(*pty))),
-            Ty::Error => true,
-            other => other.is_printable(),
+    /// Resolves a type application `Base<arg, …>` (A1.3). The base must be a **generic record or generic
+    /// enum**; every argument must be a **closed** type; the arity must match; and
+    /// each argument must satisfy its parameter's declared bounds (capability gating, via `caps_sym`).
+    /// Returns a structurally-interned [`Ty::Instance`], or `Ty::Error` (fail-closed) on any violation.
+    fn resolve_generic_application(&mut self, t: &pura_ast::TypeRef) -> Ty {
+        // L4 (explicit syntax): reject an over-deep application **before** recursively resolving its
+        // arguments (the guarded descent). Inference-/substitution-produced depth is enforced centrally at
+        // the concrete-instance creation point (`intern_instance`).
+        let depth = 1 + t.args.iter().map(Self::type_app_depth).max().unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic instantiation nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
+        // Resolve arguments (closed; nested applications resolve recursively).
+        let args: Vec<Ty> = t.args.iter().map(|a| self.resolve_type(a)).collect();
+        let (base, bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
+            (
+                GenericBase::Record(gid),
+                self.generic_records[gid as usize].params.clone(),
+            )
+        } else if let Some(&geid) = self.generic_enum_index.get(&t.name) {
+            (
+                GenericBase::Enum(geid),
+                self.generic_enums[geid as usize].params.clone(),
+            )
+        } else {
+            if self.record_index.contains_key(&t.name) || self.enum_index.contains_key(&t.name) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type `{}` is not generic and takes no type arguments",
+                        t.name
+                    ),
+                    t.span,
+                );
+            } else {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("unknown generic type `{}`", t.name),
+                    t.span,
+                );
+            }
+            return Ty::Error;
+        };
+        if args.len() != bounds.len() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type `{}` expects {} type argument(s), found {}",
+                    t.name,
+                    bounds.len(),
+                    args.len()
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
+        if args.contains(&Ty::Error) {
+            return Ty::Error;
+        }
+        // Capability gating is deferred during member resolution — a referenced declaration may not
+        // have its members resolved yet, so its capabilities are not derivable without risking vacuous
+        // truth over an empty declaration. Such instances are validated by `validate_deferred_bounds` once
+        // all members are resolved. Outside member resolution (function bodies / annotations), gate now.
+        if self.in_member_resolution {
+            self.deferred_bound_checks
+                .push((base, args.clone(), t.span));
+        } else {
+            let mut ok = true;
+            for (i, (&arg, &need)) in args.iter().zip(bounds.iter()).enumerate() {
+                if !need.is_subset_of(self.ty_capabilities(arg)) {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "type argument #{} of `{}` does not satisfy its declared bounds",
+                            i + 1,
+                            t.name
+                        ),
+                        t.args[i].span,
+                    );
+                    ok = false;
+                }
+            }
+            if !ok {
+                return Ty::Error;
+            }
+        }
+        self.intern_instance(base, args, t.span)
+    }
+
+    /// Validates the capability bounds of every instantiation whose gating was deferred during member
+    /// resolution. Runs after all composite members are resolved, so capability derivation is
+    /// performed over complete declarations only (never vacuously over an empty field/payload list).
+    fn validate_deferred_bounds(&mut self) {
+        let checks = std::mem::take(&mut self.deferred_bound_checks);
+        for (base, args, span) in checks {
+            let bounds = match base {
+                GenericBase::Record(r) => self.generic_records[r as usize].params.clone(),
+                GenericBase::Enum(e) => self.generic_enums[e as usize].params.clone(),
+            };
+            let name = match base {
+                GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+                GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+            };
+            for (i, (&arg, &need)) in args.iter().zip(bounds.iter()).enumerate() {
+                if arg == Ty::Error {
+                    continue;
+                }
+                if !need.is_subset_of(self.ty_capabilities(arg)) {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "type argument #{} of `{}` does not satisfy its declared bounds",
+                            i + 1,
+                            name
+                        ),
+                        span,
+                    );
+                }
+            }
         }
     }
 
-    /// Whether `ty` is `Equatable` (A1.2 / CP6): every primitive is Equatable (Int/Bool/Str/Unit, and
-    /// Float via IEEE); a composite is Equatable iff **all** its field / variant-payload component types are
-    /// Equatable (recursive; the composite graph is acyclic so this terminates). `Error` is Equatable
-    /// (poison). This is the **same rule** the bytecode verifier derives over the type-def section (CP6/R3),
-    /// keeping semantic analysis and verification consistent.
-    fn ty_is_equatable(&self, ty: Ty) -> bool {
+    /// Syntactic `App`-nesting depth of a type reference (0 for a leaf, 1 + deepest arg for an application).
+    fn type_app_depth(t: &pura_ast::TypeRef) -> u32 {
+        if t.args.is_empty() {
+            0
+        } else {
+            1 + t.args.iter().map(Self::type_app_depth).max().unwrap_or(0)
+        }
+    }
+
+    /// Resolves a declaration slot (record field, enum payload, or generic-function parameter/return)
+    /// into an open [`FieldTy`] — the `TypeExpr` model. A bare parameter name → `Param(k)`; a fully
+    /// closed type → `Closed(ty)`; an **open** application (`Box<T>`, mentioning a parameter) →
+    /// `App(base, args)` when `allow_open_app` (records/enums). `encl_bounds` are the enclosing
+    /// declaration's parameter bounds, used for the symbolic bound entailment of open applications.
+    /// In a generic **function** signature (`!allow_open_app`) an open application is fail-closed (the
+    /// body type-checker works with concrete `Ty`, which cannot hold an open application — a later
+    /// checkpoint). `App` nesting depth (L4) and node count (L5) are enforced before construction.
+    fn resolve_generic_field(
+        &mut self,
+        t: &pura_ast::TypeRef,
+        param_map: &HashMap<String, u32>,
+        encl_bounds: &[crate::identity::CapabilitySet],
+        allow_open_app: bool,
+    ) -> FieldTy {
+        // L5 (semantic defensive retained-node budget): charge **exactly one** node for the `FieldTy` node
+        // produced at THIS level, before branching. `build_open_app` resolves every argument through this
+        // same function, so each node of the type expression is charged exactly once — no recursive double
+        // charging, and standalone leaves (`Param`/`Closed`) are counted. This is the semantic defensive
+        // budget; the normative L5 enforcement is at bytecode decode/verify, a separate later obligation.
+        if !self.charge_type_expr_nodes(1) {
+            return FieldTy::Closed(Ty::Error);
+        }
+        if t.args.is_empty() {
+            if let Some(&k) = param_map.get(&t.name) {
+                return FieldTy::Param(k);
+            }
+            return FieldTy::Closed(self.resolve_type(t));
+        }
+        // Application. A CLOSED application (no parameter mentioned) resolves eagerly to a concrete type.
+        if !Self::type_ref_mentions_param(t, param_map) {
+            return FieldTy::Closed(self.resolve_type(t));
+        }
+        // OPEN application (mentions a parameter).
+        if !allow_open_app {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "parameter-dependent generic type `{}` is not yet supported in a generic function signature (A1.3 in progress)",
+                    t.render()
+                ),
+                t.span,
+            );
+            return FieldTy::Closed(Ty::Error);
+        }
+        // Enforce the App-nesting depth (L4) and node-count (L5) limits BEFORE building (checks precede
+        // construction and interning).
+        let depth = Self::type_app_depth(t);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                t.span,
+            );
+            return FieldTy::Closed(Ty::Error);
+        }
+        self.build_open_app(t, param_map, encl_bounds)
+    }
+
+    /// Builds an open application `TypeExpr` (`App(base, args)`), resolving the base to a generic
+    /// record/enum, checking arity, recursing into arguments, and discharging the **symbolic** bound
+    /// entailment: each argument's symbolic capabilities (a `Param(k)` provides the enclosing
+    /// declaration's k-th bound; a closed type its derived capabilities; a nested open application the
+    /// capabilities derived from its base and its arguments' symbolic capabilities) must
+    /// satisfy the base parameter's declared bound. Depth/node limits were already enforced by the caller.
+    fn build_open_app(
+        &mut self,
+        t: &pura_ast::TypeRef,
+        param_map: &HashMap<String, u32>,
+        encl_bounds: &[crate::identity::CapabilitySet],
+    ) -> FieldTy {
+        let (base, base_bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
+            (
+                GenericBase::Record(gid),
+                self.generic_records[gid as usize].params.clone(),
+            )
+        } else if let Some(&geid) = self.generic_enum_index.get(&t.name) {
+            (
+                GenericBase::Enum(geid),
+                self.generic_enums[geid as usize].params.clone(),
+            )
+        } else {
+            let msg = if self.record_index.contains_key(&t.name)
+                || self.enum_index.contains_key(&t.name)
+            {
+                format!(
+                    "type `{}` is not generic and takes no type arguments",
+                    t.name
+                )
+            } else {
+                format!("unknown generic type `{}`", t.name)
+            };
+            self.error(codes::GENERICS_SEMA_PENDING, msg, t.span);
+            return FieldTy::Closed(Ty::Error);
+        };
+        if t.args.len() != base_bounds.len() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type `{}` expects {} type argument(s), found {}",
+                    t.name,
+                    base_bounds.len(),
+                    t.args.len()
+                ),
+                t.span,
+            );
+            return FieldTy::Closed(Ty::Error);
+        }
+        let sub: Vec<FieldTy> = t
+            .args
+            .iter()
+            .map(|a| self.resolve_generic_field(a, param_map, encl_bounds, true))
+            .collect();
+        // Defer the symbolic bound entailment: the referenced declarations' members may still be
+        // incomplete during this resolution pass, so deriving an argument's capabilities now could be
+        // vacuous. Validate after member resolution (`validate_deferred_open_app_bounds`).
+        for (i, (arg, need)) in sub.iter().zip(base_bounds.iter()).enumerate() {
+            if *need == crate::identity::CapabilitySet::EMPTY {
+                continue; // an unbounded parameter position needs no entailment
+            }
+            self.deferred_open_app_checks.push(DeferredOpenAppBound {
+                need: *need,
+                arg: arg.clone(),
+                encl_bounds: encl_bounds.to_vec(),
+                span: t.args[i].span,
+                base_name: t.name.clone(),
+                position: i,
+            });
+        }
+        FieldTy::App(base, sub)
+    }
+
+    /// Validates every deferred open-application bound-entailment obligation now that all declaration
+    /// members are resolved (so symbolic capability derivation is performed over complete declarations).
+    fn validate_deferred_open_app_bounds(&mut self) {
+        let checks = std::mem::take(&mut self.deferred_open_app_checks);
+        for c in checks {
+            let provided = self.field_symbolic_caps(&c.arg, &c.encl_bounds);
+            if !c.need.is_subset_of(provided) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        c.position + 1,
+                        c.base_name
+                    ),
+                    c.span,
+                );
+            }
+        }
+    }
+
+    /// The **symbolic** capability set an open type expression provides at declaration time: a `Param(k)`
+    /// provides the enclosing declaration's declared k-th bound; a closed type its derived capabilities; a
+    /// nested open application provides what its base derives from its arguments' symbolic capabilities.
+    fn field_symbolic_caps(
+        &mut self,
+        fty: &FieldTy,
+        encl_bounds: &[crate::identity::CapabilitySet],
+    ) -> crate::identity::CapabilitySet {
+        match fty {
+            FieldTy::Param(k) => encl_bounds
+                .get(*k as usize)
+                .copied()
+                .unwrap_or(crate::identity::CapabilitySet::EMPTY),
+            FieldTy::Closed(t) => self.ty_capabilities(*t),
+            FieldTy::App(..) => {
+                // A nested open application's symbolic capabilities = those of the open application built
+                // with abstract arguments `Param(k)` carrying the enclosing declaration's bounds. Reuses
+                // the memoized, cycle-safe, aggregate-budgeted derivation (termination + L9 bound). The
+                // body-scoped memo (`Ty::Param`/`Ty::OpenApp`) is purged BEFORE and AFTER so this
+                // declaration-time computation neither reads nor leaves capabilities scoped to a different
+                // declaration/body.
+                let n = encl_bounds.len();
+                let ident: Vec<Ty> = (0..n as u32).map(Ty::Param).collect();
+                let open_ty = self.subst_field_open(fty, &ident, Span::point(0));
+                let saved =
+                    std::mem::replace(&mut self.current_generic_bounds, encl_bounds.to_vec());
+                self.caps_memo
+                    .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+                let caps = self.ty_capabilities(open_ty);
+                self.current_generic_bounds = saved;
+                self.caps_memo
+                    .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+                caps
+            }
+        }
+    }
+
+    /// Whether a type reference mentions any of the enclosing declaration's type parameters (a bare
+    /// parameter name anywhere in the application tree).
+    fn type_ref_mentions_param(t: &pura_ast::TypeRef, param_map: &HashMap<String, u32>) -> bool {
+        (t.args.is_empty() && param_map.contains_key(&t.name))
+            || t.args
+                .iter()
+                .any(|a| Self::type_ref_mentions_param(a, param_map))
+    }
+
+    /// The declared bounds of the k-th parameter of the generic function body currently being checked
+    /// (empty outside a generic body, or for an out-of-range index — fail-safe).
+    fn param_bound(&self, k: u32) -> crate::identity::CapabilitySet {
+        self.current_generic_bounds
+            .get(k as usize)
+            .copied()
+            .unwrap_or(crate::identity::CapabilitySet::EMPTY)
+    }
+
+    /// The structural component types of a composite: a record's field types, every payload of every
+    /// variant of an enum, or a generic instance's substituted components. Primitives/params/`Error` have
+    /// none. Deterministic order.
+    fn structural_components(&mut self, ty: Ty) -> Vec<Ty> {
         match ty {
-            Ty::Record(idx) => self.records[idx as usize]
+            Ty::Record(i) => self.records[i as usize]
                 .fields
                 .iter()
-                .all(|(_, fty)| self.ty_is_equatable(*fty)),
-            Ty::Enum(idx) => self.enums[idx as usize]
+                .map(|(_, t)| *t)
+                .collect(),
+            Ty::Enum(i) => self.enums[i as usize]
                 .variants
                 .iter()
-                .all(|v| v.payloads.iter().all(|pty| self.ty_is_equatable(*pty))),
-            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => true,
+                .flat_map(|v| v.payloads.iter().copied())
+                .collect(),
+            Ty::Instance(id) => self.instance_field_types(id),
+            Ty::OpenApp(id) => self.open_app_component_types(id),
+            _ => Vec::new(),
         }
+    }
+
+    /// The component types of a body-scoped open application `OpenApp(base, args)`: the base's fields (or
+    /// every variant payload) substituted with the open `args` via the open (non-interning) substitution,
+    /// so the components may themselves be `Param`/`OpenApp`. Used by the symbolic capability derivation.
+    fn open_app_component_types(&mut self, id: u32) -> Vec<Ty> {
+        let base = self.open_apps[id as usize].base;
+        let args = self.open_apps[id as usize].args.clone();
+        let slots: Vec<FieldTy> = match base {
+            GenericBase::Record(r) => self.generic_records[r as usize]
+                .fields
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize]
+                .variants
+                .iter()
+                .flat_map(|(_, payloads)| payloads.iter().cloned())
+                .collect(),
+        };
+        slots
+            .iter()
+            .map(|f| self.subst_field_open(f, &args, Span::point(0)))
+            .collect()
+    }
+
+    /// Charges one unit of capability-derivation work against the aggregate budget (L9). Charged on **every**
+    /// query and every edge traversed, **including memoized hits**, so repeated or
+    /// shared lookups cannot escape the global budget. On exceed, sets `caps_exhausted` once (one controlled
+    /// diagnostic) and derivation thereafter fails closed. Returns whether work may continue.
+    fn charge_caps_work(&mut self) -> bool {
+        if self.caps_exhausted {
+            return false;
+        }
+        self.caps_work = self.caps_work.saturating_add(1);
+        if self.caps_work > self.generics_limits.max_capability_derivation_work {
+            self.caps_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "capability-derivation work limit exceeded (limit {})",
+                    self.generics_limits.max_capability_derivation_work
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// The effective capability set a type provides — the **memoized, iterative, cycle-safe, globally
+    /// budgeted** structural derivation. Each distinct type is computed
+    /// once (`caps_memo`); a bounded explicit work-stack keeps derivation **stack-safe** regardless of
+    /// nesting depth; cycles fail **closed** (no capabilities); every query/edge charges the aggregate L9
+    /// budget. An exhausted or cyclic derivation is **never** reported as satisfying a bound. `Error` is
+    /// poison (all capabilities, so a prior diagnostic does not cascade into a spurious bound violation).
+    fn ty_capabilities(&mut self, ty: Ty) -> crate::identity::CapabilitySet {
+        use crate::identity::CapabilitySet;
+        if !self.charge_caps_work() {
+            return CapabilitySet::EMPTY; // budget exhausted: fail closed (not satisfaction)
+        }
+        if let Some(&c) = self.caps_memo.get(&ty) {
+            return c;
+        }
+        self.ensure_caps(ty);
+        self.caps_memo
+            .get(&ty)
+            .copied()
+            .unwrap_or(CapabilitySet::EMPTY)
+    }
+
+    /// Fills `caps_memo` for `root` and all its dependencies **iteratively** (explicit work-stack, no native
+    /// recursion — stack-safe for any nesting depth). Post-order: a composite is computed only once every
+    /// component is memoized. Cycles (a type reachable from itself) fail closed. Charges L9 per edge.
+    fn ensure_caps(&mut self, root: Ty) {
+        use crate::identity::{primitive_capabilities, Capability, CapabilitySet};
+        if self.caps_memo.contains_key(&root) {
+            return;
+        }
+        let composite_supported = CapabilitySet::from_slice(&[
+            Capability::Equatable,
+            Capability::Hashable,
+            Capability::Printable,
+        ]);
+        // Stack frames: (type, expanded?). `on_path` (a set → O(1) membership) holds composites currently
+        // being expanded, for cycle detection. `expanded == false` pushes children; `true` computes after
+        // children are memoized. Each composite's structural components are materialized **once** (cached in
+        // `components`) and reused at the compute step, so the substitution work they entail is done — and
+        // charged — once per node, not twice.
+        let mut stack: Vec<(Ty, bool)> = vec![(root, false)];
+        let mut on_path: HashSet<Ty> = HashSet::new();
+        let mut components: HashMap<Ty, Vec<Ty>> = HashMap::new();
+        while let Some((ty, expanded)) = stack.pop() {
+            if self.caps_memo.contains_key(&ty) {
+                continue;
+            }
+            let is_composite = matches!(
+                ty,
+                Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_)
+            );
+            if !expanded {
+                if !is_composite {
+                    let leaf = match ty {
+                        Ty::Param(k) => self.param_bound(k),
+                        Ty::Error => CapabilitySet::all(),
+                        prim => primitive_capabilities(prim),
+                    };
+                    self.caps_memo.insert(ty, leaf);
+                    continue;
+                }
+                if on_path.contains(&ty) {
+                    // Cycle: ill-formed (occurs-check rejects it); fail closed — never "satisfies".
+                    self.caps_memo.insert(ty, CapabilitySet::EMPTY);
+                    continue;
+                }
+                on_path.insert(ty);
+                stack.push((ty, true));
+                let comps = self.structural_components(ty);
+                for comp in &comps {
+                    if !self.charge_caps_work() {
+                        // Budget exhausted mid-traversal: fail closed for everything still on the path.
+                        self.caps_memo.insert(ty, CapabilitySet::EMPTY);
+                        return;
+                    }
+                    if !self.caps_memo.contains_key(comp) {
+                        stack.push((*comp, false));
+                    }
+                }
+                components.insert(ty, comps);
+            } else {
+                on_path.remove(&ty);
+                let mut result = composite_supported;
+                for comp in components.get(&ty).into_iter().flatten() {
+                    let cc = self
+                        .caps_memo
+                        .get(comp)
+                        .copied()
+                        .unwrap_or(CapabilitySet::EMPTY);
+                    result = result.intersect(cc);
+                }
+                self.caps_memo.insert(ty, result);
+            }
+        }
+    }
+
+    fn ty_is_equatable(&mut self, ty: Ty) -> bool {
+        self.ty_capabilities(ty)
+            .contains(crate::identity::Capability::Equatable)
+    }
+
+    fn ty_is_printable(&mut self, ty: Ty) -> bool {
+        self.ty_capabilities(ty)
+            .contains(crate::identity::Capability::Printable)
+    }
+
+    fn ty_is_comparable(&mut self, ty: Ty) -> bool {
+        self.ty_capabilities(ty)
+            .contains(crate::identity::Capability::Comparable)
+    }
+
+    /// Whether a type's structural expansion is **infinite** (its component graph reaches itself). Explicit
+    /// cycle detection via an on-path set `visiting`: a type revisited on the current path is
+    /// infinite. Used to reject recursive generic instantiations (`record Loop<T>{x:Loop<Int>}`), which a
+    /// finite value representation cannot hold (the generic analogue of the non-generic recursion ban).
+    /// Charges one unit of occurs-check (substitution/traversal) work against the aggregate L7 budget.
+    /// Returns whether work may continue; on exceed, sets `subst_exhausted` once and emits one controlled
+    /// diagnostic. The occurs-check fails **closed** once exhausted (treats the type as unverifiable).
+    fn charge_subst_work(&mut self) -> bool {
+        self.charge_subst_work_n(1)
+    }
+
+    /// Charges `n` units of L7 substitution/traversal work at once (used to meter all component edges of a
+    /// node up front, including non-generic Record/Enum components whose materialization does no
+    /// substitution). Fails **closed** on exhaustion.
+    fn charge_subst_work_n(&mut self, n: u64) -> bool {
+        if self.subst_exhausted {
+            return false;
+        }
+        self.subst_work = self.subst_work.saturating_add(n);
+        if self.subst_work > self.generics_limits.max_substitution_work {
+            self.subst_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic finiteness analysis exceeded its work budget (limit {})",
+                    self.generics_limits.max_substitution_work
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Charges `n` units of generic-call inference work against the aggregate L8 budget **before** the
+    /// inference is performed. On exceed (or `u64` saturation), sets `infer_exhausted` once, emits one
+    /// controlled diagnostic, and returns `false` so the caller fails **closed** (resolves the call to
+    /// `Ty::Error`). Charging the whole operation's size up front bounds the *complete* inference
+    /// operation, not merely each per-call step.
+    fn charge_infer_work(&mut self, n: u64) -> bool {
+        if self.infer_exhausted {
+            return false;
+        }
+        self.infer_work = self.infer_work.saturating_add(n);
+        if self.infer_work > self.generics_limits.max_inference_work {
+            self.infer_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic inference work limit exceeded (limit {})",
+                    self.generics_limits.max_inference_work
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Charges `n` generated symbolic `TypeExpr` nodes against the aggregate L5 (`max_type_expr_nodes`)
+    /// budget **before** they are retained. On exceed (or saturation), sets `type_expr_exhausted` once,
+    /// emits one controlled diagnostic, and returns `false` so the caller fails **closed**.
+    fn charge_type_expr_nodes(&mut self, n: u64) -> bool {
+        if self.type_expr_exhausted {
+            return false;
+        }
+        self.type_expr_nodes = self.type_expr_nodes.saturating_add(n);
+        if self.type_expr_nodes > u64::from(self.generics_limits.max_type_expr_nodes) {
+            self.type_expr_exhausted = true;
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type expressions exceed the node limit ({})",
+                    self.generics_limits.max_type_expr_nodes
+                ),
+                Span::point(0),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Number of nodes in an open type expression (`FieldTy`): a leaf is 1, an application is 1 + the
+    /// nodes of its arguments. Depth is already bounded (L4) at construction, so this recursion is bounded.
+    fn field_ty_nodes(f: &FieldTy) -> u64 {
+        match f {
+            FieldTy::Param(_) | FieldTy::Closed(_) => 1,
+            FieldTy::App(_, sub) => 1 + sub.iter().map(Self::field_ty_nodes).sum::<u64>(),
+        }
+    }
+
+    /// Precomputes the conservative structural cost of every generic declaration **once**, after the
+    /// declarations are built (member resolution + function collection) and before body checking. A later
+    /// per-construction/per-call L8 charge reads this O(1) value instead of re-traversing the declaration's
+    /// metadata. Function cost is the signature only (params + param_types + return), never the body arena.
+    /// Precomputes each enum's occurs-check component cost (variants + total payloads), for both the
+    /// non-generic (`enums`) and generic (`generic_enums`) tables, once after member resolution. Read O(1)
+    /// by the occurs-check so an enum node's component edges are charged before materialization without
+    /// re-summing variant payloads (payload-free variants are accounted via the variant count).
+    fn precompute_occurs_costs(&mut self) {
+        self.enum_occurs_cost = self
+            .enums
+            .iter()
+            .map(|e| {
+                e.variants.len() as u64
+                    + e.variants
+                        .iter()
+                        .map(|v| v.payloads.len() as u64)
+                        .sum::<u64>()
+            })
+            .collect();
+        self.generic_enum_occurs_cost = self
+            .generic_enums
+            .iter()
+            .map(|e| {
+                e.variants.len() as u64
+                    + e.variants.iter().map(|(_, p)| p.len() as u64).sum::<u64>()
+            })
+            .collect();
+    }
+
+    fn precompute_generic_costs(&mut self) {
+        self.generic_record_cost = self
+            .generic_records
+            .iter()
+            .map(|d| {
+                (d.params.len() + d.fields.len()) as u64
+                    + d.fields
+                        .iter()
+                        .map(|(_, f)| Self::field_ty_nodes(f))
+                        .sum::<u64>()
+            })
+            .collect();
+        self.generic_enum_cost = self
+            .generic_enums
+            .iter()
+            .map(|d| {
+                (d.params.len() + d.variants.len()) as u64
+                    + d.variants
+                        .iter()
+                        .flat_map(|(_, payloads)| payloads.iter())
+                        .map(Self::field_ty_nodes)
+                        .sum::<u64>()
+            })
+            .collect();
+        self.generic_func_cost = self
+            .generic_funcs
+            .iter()
+            .map(|d| {
+                (d.params.len() + d.param_types.len()) as u64
+                    + d.param_types.iter().map(Self::field_ty_nodes).sum::<u64>()
+                    + Self::field_ty_nodes(&d.ret)
+            })
+            .collect();
+    }
+
+    /// Whether a composite type is a value-typed component (occurs-check only descends these).
+    fn is_occurs_composite(ty: Ty) -> bool {
+        matches!(ty, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_))
+    }
+
+    /// The number of value-typed components an occurs-check composite expands into, computed WITHOUT
+    /// materializing (or substituting) them — so the occurs-check can charge the component edges of a node
+    /// (including non-generic Record/Enum components, whose materialization does no substitution) **before**
+    /// traversing them.
+    fn occurs_component_count(&self, ty: Ty) -> u64 {
+        match ty {
+            // Records: field count is O(1). Enums: the precomputed occurs cost (variants + total payloads),
+            // so the variant traversal is not repeated and payload-free variants are still accounted.
+            Ty::Record(i) => self.records[i as usize].fields.len() as u64,
+            Ty::Enum(i) => self.enum_occurs_cost[i as usize],
+            Ty::Instance(id) => match self.instances[id as usize].base {
+                GenericBase::Record(r) => self.generic_records[r as usize].fields.len() as u64,
+                GenericBase::Enum(e) => self.generic_enum_occurs_cost[e as usize],
+            },
+            _ => 0,
+        }
+    }
+
+    /// Whether a type's structural expansion is **infinite** — i.e. it can reach a cycle through
+    /// value-typed components (`record Loop<T> { x: Loop<Int> }`). A finite value representation cannot
+    /// hold such a type, so it is rejected (the generic analogue of the non-generic record recursion ban).
+    ///
+    /// Implemented as an **iterative, explicit-stack** post-order DFS — stack safety does **not** depend
+    /// on native recursion depth or on memoization, so a deep acyclic chain (e.g. 20 000 nested distinct
+    /// records reached through one instance) is handled in constant native stack. A back-edge to a node on
+    /// the current DFS path (`on_path`) is a cycle (the node, and every ancestor that reaches it, is
+    /// infinite). Proven-finite nodes are memoized (`finite_memo`) so a shared DAG is visited once, not
+    /// exponentially. Every node expansion charges the aggregate L7 budget; on exhaustion the check fails
+    /// **closed** (treats the root as unverifiable → infinite) and **never caches a node as finite**
+    /// (`finite_memo` is written only for a node proven finite with the budget intact).
+    ///
+    /// `finite_memo` / `infinite` keys are only `Record`/`Enum`/`Instance` — all **module-global canonical**
+    /// identities. Body-scoped `Param`/`OpenApp` are non-composite here and never descended, so no
+    /// body-scoped identity is ever cached (the cache lives for the whole analysis, which is sound only
+    /// for path-independent, module-stable identities).
+    fn type_is_infinite(&mut self, root: Ty) -> bool {
+        if !Self::is_occurs_composite(root) {
+            return false;
+        }
+        if self.finite_memo.get(&root) == Some(&false) {
+            return false; // proven finite earlier — do not re-traverse a shared subgraph
+        }
+        // `false` phase = pre-visit (discover + push children); `true` phase = post-visit (decide). Each
+        // composite's components are materialized **once** (cached in `components`) and reused at the decide
+        // step, so their substitution work is done — and charged to L7 — once per node, not twice.
+        let mut stack: Vec<(Ty, bool)> = vec![(root, false)];
+        let mut on_path: HashSet<Ty> = HashSet::new();
+        let mut infinite: HashSet<Ty> = HashSet::new();
+        let mut components: HashMap<Ty, Vec<Ty>> = HashMap::new();
+        while let Some((ty, post)) = stack.pop() {
+            if self.finite_memo.get(&ty) == Some(&false) || infinite.contains(&ty) {
+                continue; // already decided (finite or infinite) — skip duplicate pushes
+            }
+            if !post {
+                if on_path.contains(&ty) {
+                    // Back-edge to a node on the current DFS path: it reaches itself → infinite.
+                    infinite.insert(ty);
+                    continue;
+                }
+                // Charge this node's component EDGES against L7 **before** materializing/traversing them
+                // (≥ 1 so a leaf composite is still metered). This meters non-generic Record/Enum component
+                // traversal — whose materialization performs no L7-charged substitution — in addition to the
+                // substitution of generic instances (which `structural_components` charges internally).
+                let edges = self.occurs_component_count(ty).max(1);
+                if !self.charge_subst_work_n(edges) {
+                    return true; // L7 exhausted: fail closed (root treated as unverifiable)
+                }
+                on_path.insert(ty);
+                stack.push((ty, true));
+                // Single-stack LIFO DFS fully blackens a shared descendant before any sibling reaches it,
+                // so a node is `on_path` iff it is a genuine ancestor (no false cycles from duplicate
+                // pushes; the decided-check above skips the duplicates).
+                let comps = self.structural_components(ty);
+                // Materialization itself charges L7 (generic-instance substitution). If it exhausted the
+                // budget, fail **closed** immediately: the components may be incomplete (`Ty::Error`), so an
+                // exhausted analysis must NOT continue and be read as a successful finiteness proof.
+                if self.subst_exhausted {
+                    return true;
+                }
+                for comp in &comps {
+                    if Self::is_occurs_composite(*comp)
+                        && self.finite_memo.get(comp) != Some(&false)
+                        && !infinite.contains(comp)
+                    {
+                        stack.push((*comp, false));
+                    }
+                }
+                components.insert(ty, comps);
+            } else {
+                on_path.remove(&ty);
+                let inf = components
+                    .get(&ty)
+                    .into_iter()
+                    .flatten()
+                    .any(|c| infinite.contains(c));
+                if inf {
+                    infinite.insert(ty);
+                } else if !self.subst_exhausted {
+                    // Cache finite ONLY when proven with the budget intact: an exhausted or incomplete
+                    // analysis never becomes cached proof of finiteness.
+                    self.finite_memo.insert(ty, false);
+                }
+            }
+        }
+        infinite.contains(&root)
+    }
+
+    /// Rejects recursive generic instantiations (one controlled diagnostic per offending generic base).
+    /// Runs after member resolution so every instance's substituted component graph is known.
+    fn reject_infinite_instances(&mut self) {
+        let mut seen_bases: Vec<GenericBase> = Vec::new();
+        // Checking an instance substitutes its open-application fields, which can intern NEW closed
+        // instances (e.g. checking `Wrap<Int>` interns `Box<Int>`). Re-read the length each iteration so
+        // those are checked too. Interning is bounded by L3 (fail-closed), so the loop terminates.
+        let mut id = 0usize;
+        while id < self.instances.len() {
+            if self.type_is_infinite(Ty::Instance(id as u32)) {
+                let base = self.instances[id].base;
+                if !seen_bases.contains(&base) {
+                    seen_bases.push(base);
+                }
+            }
+            id += 1;
+        }
+        for base in seen_bases {
+            // Report each offending base at most once across all occurs-check sweeps.
+            if self.recursive_reported.contains(&base) {
+                continue;
+            }
+            self.recursive_reported.push(base);
+            let (span, name) = match base {
+                GenericBase::Record(r) => (
+                    self.generic_record_spans[r as usize],
+                    self.generic_records[r as usize].name.clone(),
+                ),
+                GenericBase::Enum(e) => (
+                    self.generic_enum_spans[e as usize],
+                    self.generic_enums[e as usize].name.clone(),
+                ),
+            };
+            self.error(
+                codes::RECURSIVE_RECORD,
+                format!(
+                    "generic type `{name}` is instantiated recursively; a finite value representation is required"
+                ),
+                span,
+            );
+        }
+    }
+
+    /// The concrete (substituted) component types of a generic instance: a record's fields, or every
+    /// payload of every variant of an enum. Used by the structural capability derivations and the
+    /// occurs-check; order is deterministic.
+    fn instance_field_types(&mut self, id: u32) -> Vec<Ty> {
+        let base = self.instances[id as usize].base;
+        let args = self.instances[id as usize].args.clone();
+        // Clone the open slots out first (dropping the immutable borrow of `self`), then substitute —
+        // substitution needs `&mut self` to intern nested closed applications.
+        let slots: Vec<FieldTy> = match base {
+            GenericBase::Record(r) => self.generic_records[r as usize]
+                .fields
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize]
+                .variants
+                .iter()
+                .flat_map(|(_, payloads)| payloads.iter().cloned())
+                .collect(),
+        };
+        slots
+            .iter()
+            .map(|f| self.subst_field(f, &args, Span::point(0)))
+            .collect()
+    }
+
+    /// Substitutes concrete type arguments into an open type expression, yielding a concrete [`Ty`].
+    /// `Param(k)` → the k-th argument; `Closed(t)` → `t`; `App(base, sub)` → the interned
+    /// `Ty::Instance` of `base` applied to the substituted sub-expressions (so an open application such as
+    /// `Box<T>` becomes `Box<Int>` when `T = Int`). Substitution interns (O(1) per node), so an open
+    /// application never leaves an un-interned open type in the concrete universe. If any
+    /// substituted argument is `Ty::Error`, the application collapses to `Ty::Error`.
+    fn subst_field(&mut self, fty: &FieldTy, args: &[Ty], span: Span) -> Ty {
+        // Every substitution step is charged against the aggregate L7 budget (not only the occurs-check),
+        // so repeated re-substitution of an instance's slots across traversals cannot do unbounded
+        // aggregate work. On exhaustion, fail **closed**: collapse to `Ty::Error` (poison) rather than
+        // continue building a type on an exhausted analysis.
+        if !self.charge_subst_work() {
+            return Ty::Error;
+        }
+        match fty {
+            FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
+            FieldTy::Closed(t) => *t,
+            FieldTy::App(base, sub) => {
+                let sargs: Vec<Ty> = sub
+                    .iter()
+                    .map(|s| self.subst_field(s, args, span))
+                    .collect();
+                if sargs.contains(&Ty::Error) {
+                    return Ty::Error;
+                }
+                self.intern_instance(*base, sargs, span)
+            }
+        }
+    }
+
+    /// Interns a body-scoped open application into the open-application arena, returning its
+    /// `Ty::OpenApp` index. Equal `(base, args)` reuse one index (structural identity, for the
+    /// parameter pass-through rule). Never enters the concrete instance universe.
+    /// Interns a **symbolic** open application (at least one argument is `Ty::Param`/`Ty::OpenApp`). Like the
+    /// concrete universe, it enforces the depth limit (L4) and the aggregate retained-node budget (L5) —
+    /// scope-appropriately: L3 (distinct concrete instances) does **not** apply to symbolic applications.
+    /// Checks precede retention; both fail **closed**.
+    fn intern_open_app(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
+        if let Some(&i) = self.open_app_index.get(&(base, args.clone())) {
+            return Ty::OpenApp(i); // already interned; its depth/nodes were charged at creation
+        }
+        // L4 depth (symbolic): `1 + the deepest argument's depth` (open-app or concrete), covering nesting
+        // produced by inference/substitution, not only explicit syntax.
+        let depth = 1 + args
+            .iter()
+            .map(|a| match a {
+                Ty::OpenApp(j) => self.open_app_depths[*j as usize],
+                Ty::Instance(j) => self.instance_depths[*j as usize],
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        // L5 retained nodes (aggregate, generated symbolic): charge this new node + its argument slots
+        // before retaining it.
+        if !self.charge_type_expr_nodes(1 + args.len() as u64) {
+            return Ty::Error;
+        }
+        let i = self.open_apps.len() as u32;
+        self.open_apps.push(OpenAppData {
+            base,
+            args: args.clone(),
+        });
+        self.open_app_depths.push(depth);
+        self.open_app_index.insert((base, args), i);
+        Ty::OpenApp(i)
+    }
+
+    /// Substitutes a slot's open type expression with a generic BODY's arguments: a parameter `Param(k)`
+    /// becomes `args[k]`, a closed type is itself, and an application is **canonicalized** through
+    /// [`Analyzer::intern_instance`] — so if the substituted arguments turn out fully concrete it becomes a
+    /// concrete `Ty::Instance` (canonical identity), and only a genuinely symbolic result becomes a
+    /// body-scoped `Ty::OpenApp`. An application is therefore symbolic because it *is* symbolic, not merely
+    /// because substitution happened inside a generic context.
+    fn subst_field_open(&mut self, fty: &FieldTy, args: &[Ty], span: Span) -> Ty {
+        // Charged against the same aggregate L7 budget as the closed path (fail closed on exhaustion).
+        if !self.charge_subst_work() {
+            return Ty::Error;
+        }
+        match fty {
+            FieldTy::Param(k) => args.get(*k as usize).copied().unwrap_or(Ty::Error),
+            FieldTy::Closed(t) => *t,
+            FieldTy::App(base, sub) => {
+                let sargs: Vec<Ty> = sub
+                    .iter()
+                    .map(|s| self.subst_field_open(s, args, span))
+                    .collect();
+                if sargs.contains(&Ty::Error) {
+                    return Ty::Error;
+                }
+                // Canonical routing: `intern_instance` sends fully-concrete args to the concrete universe
+                // and symbolic args to the open-application universe, each depth/limit-checked.
+                self.intern_instance(*base, sargs, span)
+            }
+        }
+    }
+
+    /// The variant list of an enum-typed `ety` — a concrete `Ty::Enum` or a generic-enum `Ty::Instance` —
+    /// as ordered `(variant name, substituted payload types)`. `None` when `ety` is not an enum type. Used
+    /// by pattern resolution and exhaustiveness so both concrete and generic enums share one code path.
+    fn enum_view(&mut self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
+        match ety {
+            Ty::Enum(e) => Some(
+                self.enums[e as usize]
+                    .variants
+                    .iter()
+                    .map(|v| (v.name.clone(), v.payloads.clone()))
+                    .collect(),
+            ),
+            Ty::Instance(id) => {
+                let base = self.instances[id as usize].base;
+                let args = self.instances[id as usize].args.clone();
+                let GenericBase::Enum(ge) = base else {
+                    return None;
+                };
+                // Clone the variant slots out first, then substitute (needs `&mut self` to intern).
+                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
+                    .variants
+                    .iter()
+                    .map(|(n, pls)| (n.clone(), pls.clone()))
+                    .collect();
+                Some(
+                    variants
+                        .into_iter()
+                        .map(|(n, pls)| {
+                            let tys = pls
+                                .iter()
+                                .map(|p| self.subst_field(p, &args, Span::point(0)))
+                                .collect();
+                            (n, tys)
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Structurally interns a concrete generic instantiation, returning its [`Ty::Instance`] index. Equal
+    /// `(base, args)` reuse one index (so `Pair<Int,String>` is one type; swapped args are distinct).
+    /// Enforces the aggregate distinct-instantiation limit (L3) fail-closed. On exceeding the limit it
+    /// reports a controlled diagnostic at `span` and returns `Ty::Error`.
+    /// Interns a generic application into the **concrete** instance universe — the single, central
+    /// enforcement point for the closed-universe and depth invariants on every concrete-instance creation
+    /// path (explicit annotation, construction, inference, and substitution).
+    ///
+    /// - **Closed-universe invariant:** the concrete universe holds ONLY closed concrete arguments.
+    ///   If any argument is a body-scoped symbolic type (`Ty::Param`/`Ty::OpenApp`), this is a *symbolic*
+    ///   application and is routed to the symbolic open-application representation — it NEVER enters
+    ///   `instances`.
+    /// - **Depth limit (L4):** the semantic instantiation depth is checked **before** the instance is
+    ///   created, so inference-/substitution-produced nesting (not only explicit syntax) is bounded.
+    fn intern_instance(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
+        // Closed-universe invariant, centralized: a symbolic argument routes to the open-application table.
+        if args
+            .iter()
+            .any(|a| matches!(a, Ty::Param(_) | Ty::OpenApp(_)))
+        {
+            return self.intern_open_app(base, args, span);
+        }
+        if let Some(&id) = self.instance_index.get(&(base, args.clone())) {
+            return Ty::Instance(id); // already interned; its depth was checked at creation
+        }
+        // Semantic depth (L4) BEFORE creating the concrete instance. Depth is `1 + the deepest
+        // concrete-instance argument's depth`, read from the interned arguments — so a chain produced by
+        // inference (`Box{..Box{..}}`) or substitution is bounded, not only explicit nesting.
+        let depth = 1 + args
+            .iter()
+            .map(|a| match a {
+                Ty::Instance(j) => self.instance_depths[*j as usize],
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic instantiation nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        if self.instances.len() as u64
+            >= u64::from(self.generics_limits.max_distinct_instantiations)
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "too many distinct generic instantiations (limit {})",
+                    self.generics_limits.max_distinct_instantiations
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let id = self.instances.len() as u32;
+        self.instances.push(InstanceData {
+            base,
+            args: args.clone(),
+        });
+        self.instance_depths.push(depth);
+        self.instance_index.insert((base, args), id);
+        Ty::Instance(id)
     }
 
     // ---- const declarations ------------------------------------------------------------
@@ -1380,23 +3204,29 @@ impl Analyzer {
                 op, lhs, rhs, span, ..
             } => self.infer_binary(*op, lhs, rhs, *span),
             Expr::Call {
-                id, callee, args, ..
-            } => self.infer_call(*id, callee, args),
+                id,
+                callee,
+                type_args,
+                args,
+                ..
+            } => self.infer_call(*id, callee, type_args, args),
             Expr::RecordLit {
                 type_name,
+                type_args,
                 fields,
                 span,
                 ..
-            } => self.infer_record_lit(type_name, fields, *span),
+            } => self.infer_record_lit(type_name, type_args, fields, *span),
             Expr::Field {
                 base, field, span, ..
             } => self.infer_field(base, field, *span),
             Expr::EnumCtor {
                 enum_name,
+                type_args,
                 variant,
                 args,
                 ..
-            } => self.infer_enum_ctor(enum_name, variant, args),
+            } => self.infer_enum_ctor(enum_name, type_args, variant, args),
             Expr::Match {
                 scrutinee,
                 arms,
@@ -1408,13 +3238,36 @@ impl Analyzer {
 
     /// Type-checks an enum constructor `EnumName::Variant(args)` (A1.2): `EnumName` must be a known enum,
     /// `Variant` one of its variants, and the arguments must match the variant's positional payload arity
-    /// and types (checked at sema, R1.2-CONSTR). Result type is the enum type. Argument expressions are
+    /// and types (checked at sema). Result type is the enum type. Argument expressions are
     /// always inferred first so their node types are recorded even when the constructor is ill-formed.
-    fn infer_enum_ctor(&mut self, enum_name: &Ident, variant: &Ident, args: &[Expr]) -> Ty {
+    fn infer_enum_ctor(
+        &mut self,
+        enum_name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        variant: &Ident,
+        args: &[Expr],
+    ) -> Ty {
         let arg_tys: Vec<(Ty, Span)> = args
             .iter()
             .map(|a| (self.infer_expr(a), a.span()))
             .collect();
+        // A1.3: a generic enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish).
+        if self.generic_enum_index.contains_key(&enum_name.name) {
+            return self.infer_generic_enum_ctor(enum_name, type_args, variant, &arg_tys);
+        }
+        // Type arguments on a known non-generic enum. An unknown name falls through to the "not an enum"
+        // diagnostic below, so it is never reported as an existing type.
+        if !type_args.is_empty() && self.enum_index.contains_key(&enum_name.name) {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type `{}` is not generic and takes no type arguments",
+                    enum_name.name
+                ),
+                enum_name.span,
+            );
+            return Ty::Error;
+        }
         let Some(&idx) = self.enum_index.get(&enum_name.name) else {
             // Distinguish "not an enum at all" from "exists but is a record" for a clearer message.
             let msg = if self.record_index.contains_key(&enum_name.name) {
@@ -1477,12 +3330,168 @@ impl Analyzer {
         Ty::Enum(idx)
     }
 
+    /// Type-checks a **generic** enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish):
+    /// resolve or infer the concrete type arguments, gate them against the parameters' bounds, check the
+    /// payload arguments against the substituted payload types, and return the interned instance type.
+    fn infer_generic_enum_ctor(
+        &mut self,
+        enum_name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        variant: &Ident,
+        arg_tys: &[(Ty, Span)],
+    ) -> Ty {
+        let geid = self.generic_enum_index[&enum_name.name];
+        // Bound the COMPLETE construction-inference operation against L8 **before** the metadata clone and
+        // the variant scan. The charge is the enum's precomputed structural cost — which includes the
+        // number of variants (so payload-free variants are accounted) and every payload's nested TypeExpr
+        // nodes, read O(1) with no re-traversal — plus the provided arguments. It covers the declaration
+        // clone, the variant lookup, and the payload inference + bound checks. Fail closed on exhaustion.
+        let infer_cost = self.generic_enum_cost[geid as usize].saturating_add(arg_tys.len() as u64);
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
+        let def = self.generic_enums[geid as usize].clone();
+        let nparams = def.params.len();
+        let Some((_, open_payloads)) = def
+            .variants
+            .iter()
+            .find(|(n, _)| n == &variant.name)
+            .cloned()
+        else {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    enum_name.name, variant.name
+                ),
+                variant.span,
+            );
+            return Ty::Error;
+        };
+
+        // Concrete type arguments: turbofish when given, else inferred from the payload argument types.
+        let args: Vec<Ty> = if type_args.is_empty() {
+            let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            if arg_tys.len() == open_payloads.len() {
+                for (pfty, (vty, vspan)) in open_payloads.iter().zip(arg_tys.iter()) {
+                    let FieldTy::Param(k) = pfty else { continue };
+                    match inferred[*k as usize] {
+                        None => inferred[*k as usize] = Some(*vty),
+                        Some(prev) if prev != *vty && prev != Ty::Error && *vty != Ty::Error => {
+                            self.error(
+                                codes::GENERICS_SEMA_PENDING,
+                                format!(
+                                    "conflicting types for type parameter #{} of `{}`",
+                                    *k + 1,
+                                    enum_name.name
+                                ),
+                                *vspan,
+                            );
+                            inferred[*k as usize] = Some(Ty::Error);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (0..nparams)
+                .map(|k| {
+                    inferred[k].unwrap_or_else(|| {
+                        self.error(
+                            codes::GENERICS_SEMA_PENDING,
+                            format!(
+                                "cannot infer type argument #{} of `{}`; use turbofish `{}::<…>::{}`",
+                                k + 1,
+                                enum_name.name,
+                                enum_name.name,
+                                variant.name
+                            ),
+                            variant.span,
+                        );
+                        Ty::Error
+                    })
+                })
+                .collect()
+        } else {
+            if type_args.len() != nparams {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic type `{}` expects {} type argument(s), found {}",
+                        enum_name.name,
+                        nparams,
+                        type_args.len()
+                    ),
+                    enum_name.span,
+                );
+                return Ty::Error;
+            }
+            type_args.iter().map(|t| self.resolve_type(t)).collect()
+        };
+
+        // Capability gating.
+        let mut ok = !args.contains(&Ty::Error);
+        for (i, (&arg, &need)) in args.iter().zip(def.params.iter()).enumerate() {
+            if arg == Ty::Error {
+                continue;
+            }
+            if !need.is_subset_of(self.ty_capabilities(arg)) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        enum_name.name
+                    ),
+                    enum_name.span,
+                );
+                ok = false;
+            }
+        }
+
+        // Payload arity + per-payload type check against the substituted payload types.
+        if arg_tys.len() != open_payloads.len() {
+            self.error(
+                codes::ENUM_SHAPE,
+                format!(
+                    "variant `{}::{}` takes {} payload argument(s), found {}",
+                    enum_name.name,
+                    variant.name,
+                    open_payloads.len(),
+                    arg_tys.len()
+                ),
+                variant.span,
+            );
+            ok = false;
+        } else {
+            for (i, (pfty, (aty, aspan))) in open_payloads.iter().zip(arg_tys.iter()).enumerate() {
+                let expected = self.subst_field(pfty, &args, *aspan);
+                if *aty != Ty::Error && expected != Ty::Error && *aty != expected {
+                    let (ev, av) = (self.ty_display(expected), self.ty_display(*aty));
+                    self.error(
+                        codes::ENUM_SHAPE,
+                        format!(
+                            "payload {i} of `{}::{}` expects `{ev}`, found `{av}`",
+                            enum_name.name, variant.name
+                        ),
+                        *aspan,
+                    );
+                }
+            }
+        }
+
+        if !ok {
+            return Ty::Error;
+        }
+        self.intern_instance(GenericBase::Enum(geid), args, enum_name.span)
+    }
+
     /// Type-checks a record literal `TypeName { f: expr, … }`: the type must be a known record, every
     /// declared field must be initialized exactly once with a value of the field's type, and no unknown
-    /// field may appear (named construction only, D-6). Result type is the record type.
+    /// field may appear (named construction only). Result type is the record type.
     fn infer_record_lit(
         &mut self,
         type_name: &Ident,
+        type_args: &[pura_ast::TypeRef],
         fields: &[pura_ast::FieldInit],
         span: Span,
     ) -> Ty {
@@ -1491,6 +3500,23 @@ impl Analyzer {
             .iter()
             .map(|fi| (fi.name.name.clone(), self.infer_expr(&fi.value), fi.span))
             .collect();
+        // A1.3: a generic record literal (`Pair { … }` inferred, or `Pair::<Int,String> { … }` turbofish).
+        if self.generic_record_index.contains_key(&type_name.name) {
+            return self.infer_generic_record_lit(type_name, type_args, &value_tys, span);
+        }
+        // Type arguments on a known non-generic record. An unknown name falls through to the "not a record
+        // type" diagnostic below, so it is never reported as an existing type.
+        if !type_args.is_empty() && self.record_index.contains_key(&type_name.name) {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type `{}` is not generic and takes no type arguments",
+                    type_name.name
+                ),
+                type_name.span,
+            );
+            return Ty::Error;
+        }
         let Some(&idx) = self.record_index.get(&type_name.name) else {
             self.error(
                 codes::RECORD_SHAPE,
@@ -1550,8 +3576,218 @@ impl Analyzer {
         Ty::Record(idx)
     }
 
-    /// Type-checks field access `base.field`: `base` must be a record that declares `field`; the result
-    /// is the field's type.
+    /// Type-checks a **generic** record literal (`Pair { … }` inferred, or `Pair::<Int,String> { … }`
+    /// turbofish): resolve or infer the concrete type arguments, gate them against the parameters' bounds,
+    /// validate the field set against the (substituted) declaration, and return the interned instance type.
+    fn infer_generic_record_lit(
+        &mut self,
+        type_name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        value_tys: &[(String, Ty, Span)],
+        span: Span,
+    ) -> Ty {
+        let gid = self.generic_record_index[&type_name.name];
+        // Bound the COMPLETE construction-inference operation against L8 **before** doing any of it,
+        // including before cloning the declaration. The charge is the record's precomputed structural cost
+        // (declared fields + their nested TypeExpr nodes + type parameters, read O(1) with no re-traversal)
+        // plus the provided fields. Once the provided values are indexed by name (below), every step — the
+        // inference scan, the per-parameter bound checks, and the field-set validation — is linear, so this
+        // bound is faithful and covers the declaration clone. Charge up front (saturating) and fail closed.
+        let infer_cost =
+            self.generic_record_cost[gid as usize].saturating_add(value_tys.len() as u64);
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
+        let def = self.generic_records[gid as usize].clone();
+        let nparams = def.params.len();
+
+        // Index the provided values by field name ONCE (O(provided)), so no step performs a repeated linear
+        // scan. Duplicate provided fields are reported here (the quadratic pairwise comparison is gone); the
+        // first occurrence is kept (matching the previous first-match behavior).
+        let mut value_index: HashMap<&str, (Ty, Span)> = HashMap::with_capacity(value_tys.len());
+        for (n, t, sp) in value_tys {
+            if value_index.contains_key(n.as_str()) {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("duplicate field `{n}` in record literal"),
+                    *sp,
+                );
+            } else {
+                value_index.insert(n.as_str(), (*t, *sp));
+            }
+        }
+        // Declared field names, for the O(1) unknown-field check.
+        let declared_names: HashSet<&str> = def.fields.iter().map(|(n, _)| n.as_str()).collect();
+
+        // Concrete type arguments: turbofish when given, else inferred from the field values.
+        let args: Vec<Ty> = if type_args.is_empty() {
+            let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            for (fname, fty) in &def.fields {
+                let FieldTy::Param(k) = fty else { continue };
+                if let Some(&(vty, vspan)) = value_index.get(fname.as_str()) {
+                    match inferred[*k as usize] {
+                        None => inferred[*k as usize] = Some(vty),
+                        Some(prev) if prev != vty && prev != Ty::Error && vty != Ty::Error => {
+                            self.error(
+                                codes::GENERICS_SEMA_PENDING,
+                                format!(
+                                    "conflicting types for type parameter #{} of `{}`",
+                                    *k + 1,
+                                    type_name.name
+                                ),
+                                vspan,
+                            );
+                            inferred[*k as usize] = Some(Ty::Error);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (0..nparams)
+                .map(|k| {
+                    inferred[k].unwrap_or_else(|| {
+                        self.error(
+                            codes::GENERICS_SEMA_PENDING,
+                            format!(
+                                "cannot infer type argument #{} of `{}`; use turbofish `{}::<…>`",
+                                k + 1,
+                                type_name.name,
+                                type_name.name
+                            ),
+                            span,
+                        );
+                        Ty::Error
+                    })
+                })
+                .collect()
+        } else {
+            if type_args.len() != nparams {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic type `{}` expects {} type argument(s), found {}",
+                        type_name.name,
+                        nparams,
+                        type_args.len()
+                    ),
+                    type_name.span,
+                );
+                return Ty::Error;
+            }
+            type_args.iter().map(|t| self.resolve_type(t)).collect()
+        };
+
+        // Capability gating: each concrete argument satisfies its parameter's declared bounds.
+        let mut ok = true;
+        for (i, (&arg, &need)) in args.iter().zip(def.params.iter()).enumerate() {
+            if arg == Ty::Error {
+                ok = false;
+                continue;
+            }
+            if !need.is_subset_of(self.ty_capabilities(arg)) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        type_name.name
+                    ),
+                    type_name.span,
+                );
+                ok = false;
+            }
+        }
+
+        // Field-set validation against the generic declaration (each via the O(1) name index): unknown
+        // provided fields, then missing fields and each provided value vs the SUBSTITUTED field type.
+        // (Duplicate provided fields were already reported while building the index.)
+        for (fname, _, fspan) in value_tys {
+            if !declared_names.contains(fname.as_str()) {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("record `{}` has no field `{}`", type_name.name, fname),
+                    *fspan,
+                );
+            }
+        }
+        for (dname, dfty) in &def.fields {
+            let expected = self.subst_field(dfty, &args, Span::point(0));
+            match value_index.get(dname.as_str()) {
+                None => self.error(
+                    codes::RECORD_SHAPE,
+                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    span,
+                ),
+                Some(&(vty, vspan)) => {
+                    if vty != Ty::Error && expected != Ty::Error && vty != expected {
+                        let (ev, vv) = (self.ty_display(expected), self.ty_display(vty));
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!("field `{dname}` expects `{ev}`, found `{vv}`"),
+                            vspan,
+                        );
+                    }
+                }
+            }
+        }
+
+        if !ok || args.contains(&Ty::Error) {
+            return Ty::Error;
+        }
+        self.intern_instance(GenericBase::Record(gid), args, span)
+    }
+
+    /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Depth-
+    /// capped so a (separately-rejected) cyclic instance cannot diverge here. 64 exceeds the ratified max
+    /// instantiation depth (L4=32), so a well-formed type always renders fully.
+    fn ty_display(&self, ty: Ty) -> String {
+        self.ty_display_b(ty, 64)
+    }
+
+    fn ty_display_b(&self, ty: Ty, budget: usize) -> String {
+        match ty {
+            Ty::Instance(id) if budget > 0 => {
+                let inst = &self.instances[id as usize];
+                let base = match inst.base {
+                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                };
+                let args = inst
+                    .args
+                    .iter()
+                    .map(|&a| self.ty_display_b(a, budget - 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{base}<{args}>")
+            }
+            Ty::Instance(_) => "<recursive>".to_string(),
+            Ty::OpenApp(id) if budget > 0 => {
+                let open = &self.open_apps[id as usize];
+                let base = match open.base {
+                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                };
+                let args = open
+                    .args
+                    .iter()
+                    .map(|&a| self.ty_display_b(a, budget - 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{base}<{args}>")
+            }
+            Ty::Record(idx) => self.records[idx as usize].name.clone(),
+            Ty::Enum(idx) => self.enums[idx as usize].name.clone(),
+            Ty::Param(k) => self
+                .current_generic_names
+                .get(k as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("<type parameter {k}>")),
+            other => other.name().to_string(),
+        }
+    }
+
+    /// Type-checks field access `base.field`: `base` must be a record (or generic instance) that declares
+    /// `field`; the result is the field's type (substituted, for an instance).
     fn infer_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Ty {
         let base_ty = self.infer_expr(base);
         match base_ty {
@@ -1564,6 +3800,72 @@ impl Analyzer {
                     Some((_, fty)) => *fty,
                     None => {
                         let rname = self.records[idx as usize].name.clone();
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!("record `{rname}` has no field `{}`", field.name),
+                            field.span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            Ty::Instance(id) => {
+                let inst = self.instances[id as usize].clone();
+                let GenericBase::Record(r) = inst.base else {
+                    // Field access on a generic enum instance is not valid (enums are matched, not accessed).
+                    self.error(
+                        codes::RECORD_SHAPE,
+                        format!(
+                            "field access requires a record, found `{}`",
+                            self.ty_display(base_ty)
+                        ),
+                        span,
+                    );
+                    return Ty::Error;
+                };
+                let fty = self.generic_records[r as usize]
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == &field.name)
+                    .map(|(_, t)| t.clone());
+                match fty {
+                    Some(ft) => self.subst_field(&ft, &inst.args, span),
+                    None => {
+                        let rname = self.generic_records[r as usize].name.clone();
+                        self.error(
+                            codes::RECORD_SHAPE,
+                            format!("record `{rname}` has no field `{}`", field.name),
+                            field.span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            Ty::OpenApp(id) => {
+                // Field access on a body-scoped open application (`x.v` where `x: Box<T>`): substitute
+                // the base record's field with the open args (open substitution), yielding an open or
+                // concrete component type.
+                let open = self.open_apps[id as usize].clone();
+                let GenericBase::Record(r) = open.base else {
+                    self.error(
+                        codes::RECORD_SHAPE,
+                        format!(
+                            "field access requires a record, found `{}`",
+                            self.ty_display(base_ty)
+                        ),
+                        span,
+                    );
+                    return Ty::Error;
+                };
+                let fty = self.generic_records[r as usize]
+                    .fields
+                    .iter()
+                    .find(|(n, _)| n == &field.name)
+                    .map(|(_, t)| t.clone());
+                match fty {
+                    Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
+                    None => {
+                        let rname = self.generic_records[r as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
                             format!("record `{rname}` has no field `{}`", field.name),
@@ -1652,7 +3954,10 @@ impl Analyzer {
                 }
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                if lt.is_numeric() && lt == rt {
+                // Ordering is defined over the Comparable domain `{Int, Float, String}`, and over a
+                // type parameter bounded `Comparable` inside a generic body. Both operands must be the same
+                // type. (Lowering selects the opcode from the operand type: `ValueCmp` for a type parameter.)
+                if lt == rt && self.ty_is_comparable(lt) {
                     Ty::Bool
                 } else {
                     self.binop_error(op, lt, rt, span);
@@ -1660,24 +3965,22 @@ impl Analyzer {
                 }
             }
             BinOp::Eq | BinOp::Ne => {
-                if matches!(lt, Ty::Record(_) | Ty::Enum(_)) && lt == rt {
-                    // Structural equality for records/enums (A1.2 / CP6, ratified). Requires the type to be
-                    // Equatable (all component types Equatable) — always true in A1, enforced for the future.
+                // Equality requires both operands the same type and that type Equatable (primitives always;
+                // composites/instances structurally; a type parameter iff its bound includes Equatable).
+                // `Unit` is Equatable: `()==()` is `true` and `()!=()` is `false` (the single Unit value),
+                // consistent with structural equality over a `Unit` field and with a generic `==` over a
+                // parameter bounded `Equatable`. `Unit` remains non-Hashable and non-Comparable.
+                if lt == rt {
                     if self.ty_is_equatable(lt) {
                         Ty::Bool
                     } else {
                         self.error(
                             codes::OPERAND_TYPE,
-                            format!(
-                                "`{}` is not Equatable (a field/payload component type is not Equatable)",
-                                lt.name()
-                            ),
+                            format!("`{}` is not Equatable", self.ty_display(lt)),
                             span,
                         );
                         Ty::Bool
                     }
-                } else if lt == rt && lt != Ty::Unit {
-                    Ty::Bool
                 } else {
                     self.binop_error(op, lt, rt, span);
                     Ty::Bool
@@ -1697,8 +4000,8 @@ impl Analyzer {
     /// Type-checks a `match` expression (A1.2): the scrutinee is evaluated once; each arm's pattern is
     /// resolved against the scrutinee type in its own scope (introducing any binding patterns), and every
     /// arm body is checked in that scope. All (non-`Error`) arm bodies must agree on one result type
-    /// (block bodies have type `Unit`, R1.2-MATCH). The match must be exhaustive (payload-aware,
-    /// fail-closed, C04); otherwise `E0028` is reported.
+    /// (block bodies have type `Unit`). The match must be exhaustive (payload-aware,
+    /// fail-closed); otherwise `E0028` is reported.
     fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Ty {
         if self.const_depth > 0 {
             self.error(
@@ -1803,24 +4106,20 @@ impl Analyzer {
         }
     }
 
-    /// Resolves a bare identifier pattern by the precedence **variant → constant → binding** (C04).
+    /// Resolves a bare identifier pattern by the precedence **variant → constant → binding**.
     fn resolve_ident_pattern(&mut self, ident: &Ident, ety: Ty) -> NPat {
-        // (1) An enum variant of the scrutinee's enum type.
-        if let Ty::Enum(e) = ety {
-            let e = e as usize;
-            if let Some(tag) = self.enums[e]
-                .variants
-                .iter()
-                .position(|v| v.name == ident.name)
-            {
-                let arity = self.enums[e].variants[tag].payloads.len();
+        // (1) A nullary enum variant of the scrutinee's enum type (concrete or generic instance).
+        if let Some(variants) = self.enum_view(ety) {
+            if let Some(tag) = variants.iter().position(|(n, _)| n == &ident.name) {
+                let arity = variants[tag].1.len();
                 if arity != 0 {
-                    let ename = self.enums[e].name.clone();
                     self.error(
                         codes::MATCH_PATTERN,
                         format!(
                             "variant `{}::{}` has {arity} payload(s); write `{}(...)`",
-                            ename, ident.name, ident.name
+                            self.ty_display(ety),
+                            ident.name,
+                            ident.name
                         ),
                         ident.span,
                     );
@@ -1863,13 +4162,13 @@ impl Analyzer {
         span: Span,
         ety: Ty,
     ) -> NPat {
-        let Ty::Enum(e) = ety else {
+        let Some(variants) = self.enum_view(ety) else {
             if ety != Ty::Error {
                 self.error(
                     codes::MATCH_PATTERN,
                     format!(
                         "variant pattern requires an enum scrutinee, found `{}`",
-                        ety.name()
+                        self.ty_display(ety)
                     ),
                     span,
                 );
@@ -1879,16 +4178,14 @@ impl Analyzer {
             }
             return NPat::Wild;
         };
-        let e = e as usize;
-        let Some(tag) = self.enums[e]
-            .variants
-            .iter()
-            .position(|v| v.name == name.name)
-        else {
-            let ename = self.enums[e].name.clone();
+        let Some(tag) = variants.iter().position(|(n, _)| n == &name.name) else {
             self.error(
                 codes::MATCH_PATTERN,
-                format!("enum `{}` has no variant `{}`", ename, name.name),
+                format!(
+                    "enum `{}` has no variant `{}`",
+                    self.ty_display(ety),
+                    name.name
+                ),
                 name.span,
             );
             for sp in subpatterns {
@@ -1896,14 +4193,13 @@ impl Analyzer {
             }
             return NPat::Wild;
         };
-        let payloads = self.enums[e].variants[tag].payloads.clone();
+        let payloads = variants[tag].1.clone();
         if subpatterns.len() != payloads.len() {
-            let ename = self.enums[e].name.clone();
             self.error(
                 codes::MATCH_PATTERN,
                 format!(
                     "variant `{}::{}` takes {} payload pattern(s), found {}",
-                    ename,
+                    self.ty_display(ety),
                     name.name,
                     payloads.len(),
                     subpatterns.len()
@@ -1925,7 +4221,7 @@ impl Analyzer {
 
     /// Whether the arms (as normalized patterns over the scrutinee type) cover every possible value. Uses
     /// the standard usefulness/exhaustiveness matrix algorithm, specialized to this batch's pattern kinds.
-    fn match_is_exhaustive(&self, arms: &[NPat], sty: Ty) -> bool {
+    fn match_is_exhaustive(&mut self, arms: &[NPat], sty: Ty) -> bool {
         let matrix: Vec<Vec<NPat>> = arms.iter().map(|p| vec![p.clone()]).collect();
         !self.matrix_non_exhaustive(&matrix, &[sty])
     }
@@ -1934,7 +4230,7 @@ impl Analyzer {
     /// some value uncovered. A finite type's signature (`Bool` = {true,false}; an enum = its variants) is
     /// checked constructor-by-constructor via specialization; any other type (infinite literals, records,
     /// `Unit`) can only be covered by a wildcard, so it reduces to the default matrix (fail-closed).
-    fn matrix_non_exhaustive(&self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
+    fn matrix_non_exhaustive(&mut self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
         let Some((&ty0, rest)) = tys.split_first() else {
             // No columns left: a value is uncovered iff no row remains to match it.
             return matrix.is_empty();
@@ -1960,8 +4256,8 @@ impl Analyzer {
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
-            Ty::Enum(e) => {
-                let variants = &self.enums[e as usize].variants;
+            Ty::Enum(_) | Ty::Instance(_) if self.enum_view(ty0).is_some() => {
+                let variants = self.enum_view(ty0).expect("enum view");
                 let nv = variants.len();
                 let mut present = vec![false; nv];
                 for row in matrix {
@@ -1971,7 +4267,7 @@ impl Analyzer {
                 }
                 if nv > 0 && present.iter().all(|&p| p) {
                     (0..nv).any(|tag| {
-                        let payloads = variants[tag].payloads.clone();
+                        let payloads = variants[tag].1.clone();
                         let arity = payloads.len();
                         let mut sub_tys = payloads;
                         sub_tys.extend_from_slice(rest);
@@ -1988,12 +4284,37 @@ impl Analyzer {
         }
     }
 
-    fn infer_call(&mut self, call_id: NodeId, callee: &Ident, args: &[Expr]) -> Ty {
+    fn infer_call(
+        &mut self,
+        call_id: NodeId,
+        callee: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        args: &[Expr],
+    ) -> Ty {
+        let arg_spans: Vec<Span> = args.iter().map(pura_ast::Expr::span).collect();
         let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a)).collect();
         if self.const_depth > 0 {
             self.error(
                 codes::NON_CONST,
                 "a function call is not a constant expression",
+                callee.span,
+            );
+        }
+        // A1.3: a call to a generic function (`id(5)` inferred, or `id::<Int>(5)` turbofish).
+        if self.generic_func_index.contains_key(&callee.name) {
+            return self.infer_generic_call(call_id, callee, type_args, &arg_tys, &arg_spans);
+        }
+        // Type arguments on a known non-generic function or native. An unknown callee is reported by the
+        // not-callable diagnostic below instead of being described as an existing function.
+        if !type_args.is_empty()
+            && (self.functions.contains_key(&callee.name) || native_builtin(&callee.name).is_some())
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "function `{}` is not generic and takes no type arguments",
+                    callee.name
+                ),
                 callee.span,
             );
         }
@@ -2056,6 +4377,162 @@ impl Analyzer {
             callee.span,
         );
         Ty::Error
+    }
+
+    /// Type-checks a call to a **generic** function: resolve or infer the concrete type arguments, check
+    /// bound entailment (each argument satisfies its parameter's bounds — concretely, or, inside another
+    /// generic body, against the caller's declared bounds, the bound-entailment rule), check the value arguments against
+    /// the substituted parameter types, and return the substituted return type.
+    fn infer_generic_call(
+        &mut self,
+        call_id: NodeId,
+        callee: &Ident,
+        type_args: &[pura_ast::TypeRef],
+        arg_tys: &[Ty],
+        arg_spans: &[Span],
+    ) -> Ty {
+        let geid = self.generic_func_index[&callee.name];
+        // Bound the COMPLETE inference operation against the aggregate L8 budget **before** doing it,
+        // including before cloning any metadata. The charge is the precomputed **signature** structural
+        // cost (params + param_types + return — read O(1), no re-traversal) plus the provided arguments; it
+        // covers the signature clone and the inference scan + bound checks. Call resolution needs ONLY the
+        // signature — never the retained open-application arena kept for model export — so that
+        // body metadata is NOT cloned here. (Parameter/return-type substitution is separately metered by L7.)
+        let infer_cost = self.generic_func_cost[geid as usize].saturating_add(arg_tys.len() as u64);
+        if !self.charge_infer_work(infer_cost) {
+            return Ty::Error;
+        }
+        // Clone ONLY the signature pieces, never the body's `open_apps` arena.
+        let params = self.generic_funcs[geid as usize].params.clone();
+        let param_types = self.generic_funcs[geid as usize].param_types.clone();
+        let ret = self.generic_funcs[geid as usize].ret.clone();
+        let nparams = params.len();
+
+        // Concrete type arguments: turbofish, else inferred from the arguments at `Param` positions.
+        let targs: Vec<Ty> = if type_args.is_empty() {
+            let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            if arg_tys.len() == param_types.len() {
+                for (pty, &aty) in param_types.iter().zip(arg_tys.iter()) {
+                    let FieldTy::Param(k) = pty else { continue };
+                    match inferred[*k as usize] {
+                        None => inferred[*k as usize] = Some(aty),
+                        Some(prev) if prev != aty && prev != Ty::Error && aty != Ty::Error => {
+                            self.error(
+                                codes::GENERICS_SEMA_PENDING,
+                                format!(
+                                    "conflicting types for type parameter #{} of `{}`",
+                                    *k + 1,
+                                    callee.name
+                                ),
+                                callee.span,
+                            );
+                            inferred[*k as usize] = Some(Ty::Error);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (0..nparams)
+                .map(|k| {
+                    inferred[k].unwrap_or_else(|| {
+                        self.error(
+                            codes::GENERICS_SEMA_PENDING,
+                            format!(
+                                "cannot infer type argument #{} of `{}`; use turbofish `{}::<…>`",
+                                k + 1,
+                                callee.name,
+                                callee.name
+                            ),
+                            callee.span,
+                        );
+                        Ty::Error
+                    })
+                })
+                .collect()
+        } else {
+            if type_args.len() != nparams {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic function `{}` expects {} type argument(s), found {}",
+                        callee.name,
+                        nparams,
+                        type_args.len()
+                    ),
+                    callee.span,
+                );
+                return Ty::Error;
+            }
+            type_args.iter().map(|t| self.resolve_type(t)).collect()
+        };
+
+        // Record the resolved generic model for this call site: the resolved generic function and
+        // its concrete type arguments, so lowering consumes the resolution and never re-infers. Recorded
+        // regardless of later bound/arg errors (a model is only surfaced when the whole analysis is
+        // error-free, so a resolution with any `Ty::Error` argument is never observed).
+        self.model.generic_calls.insert(
+            call_id,
+            GenericCallResolution {
+                func: GenericFuncId(geid),
+                type_args: targs.clone(),
+            },
+        );
+
+        // Bound entailment: each type argument must provide its parameter's declared bounds. A concrete
+        // argument provides its derived capabilities; an open argument (a `Ty::Param` from the enclosing
+        // generic body) provides only the caller's declared bounds for that parameter.
+        for (i, (&targ, &need)) in targs.iter().zip(params.iter()).enumerate() {
+            if targ == Ty::Error {
+                continue;
+            }
+            let provided = match targ {
+                Ty::Param(kk) => self.param_bound(kk),
+                other => self.ty_capabilities(other),
+            };
+            if !need.is_subset_of(provided) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        callee.name
+                    ),
+                    callee.span,
+                );
+            }
+        }
+
+        // Value-argument arity + per-argument type check against the substituted parameter types.
+        if arg_tys.len() != param_types.len() {
+            self.error(
+                codes::ARITY,
+                format!(
+                    "function `{}` expects {} argument(s), found {}",
+                    callee.name,
+                    param_types.len(),
+                    arg_tys.len()
+                ),
+                callee.span,
+            );
+        } else {
+            for (i, (pty, &aty)) in param_types.iter().zip(arg_tys.iter()).enumerate() {
+                let expected = self.subst_field(pty, &targs, Span::point(0));
+                if aty != Ty::Error && expected != Ty::Error && aty != expected {
+                    let (ev, av) = (self.ty_display(expected), self.ty_display(aty));
+                    self.error(
+                        codes::ARG_TYPE,
+                        format!(
+                            "argument {} of `{}` expects `{ev}`, found `{av}`",
+                            i + 1,
+                            callee.name
+                        ),
+                        arg_spans[i],
+                    );
+                }
+            }
+        }
+
+        self.subst_field(&ret, &targs, Span::point(0))
     }
 
     /// Checks a call against a native-builtin signature (the one place native argument rules
@@ -2182,6 +4659,1746 @@ mod tests {
         assert!(got.iter().any(|g| g == &want), "want {want}; got {got:?}");
     }
 
+    // ---- Unit equality: Unit is Equatable; direct and structural `==` are consistent ----
+    #[test]
+    fn unit_equality_is_accepted() {
+        // `() == ()` and `() != ()` type-check (Unit is Equatable; the result is Bool).
+        ok("fn u() {}\nfn main() { let a = u() == u(); let b = u() != u(); }\n");
+    }
+
+    #[test]
+    fn unit_is_not_comparable() {
+        // Unit remains non-Comparable: `<` (ordering) is rejected.
+        err_has(
+            "fn u() {}\nfn main() { let a = u() < u(); }\n",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn record_with_unit_field_is_equatable() {
+        // Structural equality over a Unit field is accepted, consistent with direct `==`.
+        ok("fn u() {}\nrecord R { a: Int, z: Unit }\n\
+            fn main() { let x = R { a: 1, z: u() }; let y = R { a: 1, z: u() }; let b = x == y; }\n");
+    }
+
+    // ---- A1.3 generics: generic records (type-checked at the sema level) ----
+
+    #[test]
+    fn generic_record_decl_alone_is_ok() {
+        // Declaring a generic record is valid; it is only ever used through concrete instances.
+        ok("record Pair<T, U> { first: T, second: U }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_record_literal_inferred_and_turbofish_ok() {
+        // Type arguments inferred from the field values.
+        ok("record Pair<T, U> { first: T, second: U }\nfn main() { let p = Pair { first: 1, second: \"x\" }\n print(p.first) }");
+        // Explicit turbofish.
+        ok("record Pair<T, U> { first: T, second: U }\nfn main() { let p = Pair::<Int, String> { first: 1, second: \"x\" } }");
+    }
+
+    #[test]
+    fn generic_record_field_access_is_substituted() {
+        // `p.first : Int`, `p.second : String` — usable where those concrete types are required.
+        ok("record Pair<T, U> { first: T, second: U }\nfn f(p: Pair<Int, String>) -> Int { return p.first }\nfn main() {}");
+    }
+
+    #[test]
+    fn distinct_instantiations_are_not_interchangeable() {
+        // `Pair<Int,String>` and `Pair<String,Int>` are different nominal types.
+        err_has(
+            "record Pair<T, U> { first: T, second: U }\nfn f(p: Pair<Int, String>) -> Pair<String, Int> { return p }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn field_value_type_mismatch_rejected() {
+        err_has(
+            "record Box<T> { v: T }\nfn main() { let b: Box<Int> = Box::<Int> { v: \"x\" } }",
+            codes::RECORD_SHAPE,
+        );
+    }
+
+    #[test]
+    fn bound_violation_rejected() {
+        // `Float` is not `Hashable`, so it cannot instantiate a `Hashable` parameter.
+        err_has(
+            "record Keyed<K: Hashable> { k: K }\nfn main() { let x = Keyed::<Float> { k: 1.0 } }",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn bound_satisfied_ok() {
+        // `Int` is `Hashable`, so it satisfies the bound.
+        ok("record Keyed<K: Hashable> { k: K }\nfn main() { let x = Keyed::<Int> { k: 1 } }");
+    }
+
+    // ---- memoized, cycle-safe capability derivation ----
+
+    #[test]
+    fn shared_dag_capability_derivation_is_not_exponential() {
+        // A diamond-shared record DAG N levels deep. With memoization each level's capabilities are
+        // computed once (linear). A per-path traversal would attempt ~2^N visits and this test would hang.
+        let n = 26;
+        let mut src = String::from("record L0 { a: Int }\n");
+        for i in 1..=n {
+            src.push_str(&format!("record L{i} {{ x: L{p}, y: L{p} }}\n", p = i - 1));
+        }
+        // `==` over the top type forces Equatable derivation across the whole shared DAG.
+        src.push_str(&format!(
+            "fn f(p: L{n}, q: L{n}) -> Bool {{ return p == q }}\nfn main() {{}}\n"
+        ));
+        ok(&src);
+    }
+
+    #[test]
+    fn capability_derivation_is_stack_safe_for_deep_nesting() {
+        // A 12_000-deep linear record chain. Derivation uses an explicit heap work-stack, so it completes
+        // regardless of depth; a native-recursive derivation would overflow the call stack at this depth.
+        let n = 12_000;
+        let mut src = String::from("record L0 { a: Int }\n");
+        for i in 1..=n {
+            src.push_str(&format!("record L{i} {{ x: L{} }}\n", i - 1));
+        }
+        src.push_str(&format!(
+            "fn f(p: L{n}, q: L{n}) -> Bool {{ return p == q }}\nfn main() {{}}\n"
+        ));
+        ok(&src);
+    }
+
+    #[test]
+    fn exhausted_or_cyclic_derivation_is_not_capability_satisfaction() {
+        // A recursive generic instantiation is rejected (occurs-check) and its derivation fails
+        // closed — it must never be accepted as satisfying a bound via an incomplete/cyclic traversal.
+        err_has(
+            "record Node<T: Hashable> { v: T }\nrecord Loop<T> { n: Loop<Int> }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    // ---- capability derivation over complete declarations only ----
+
+    #[test]
+    fn capability_not_derived_over_incomplete_declaration() {
+        // `Box<Int>` contains a `Float`, so it is NOT Hashable; `Key<Box<Int>>` must be rejected
+        // regardless of declaration order (derivation runs over resolved members, never empty ones).
+        let bad = codes::GENERICS_SEMA_PENDING;
+        err_has(
+            "record Consumer { key: Key<Box<Int>> }\nrecord Key<T: Hashable> { value: T }\nrecord Box<T> { value: Float }\nfn main() {}",
+            bad,
+        );
+        // Permutation: a different declaration order gives the same rejection.
+        err_has(
+            "record Box<T> { value: Float }\nrecord Key<T: Hashable> { value: T }\nrecord Consumer { key: Key<Box<Int>> }\nfn main() {}",
+            bad,
+        );
+    }
+
+    #[test]
+    fn deferred_bound_valid_case_still_accepted() {
+        // A field-position instantiation whose argument DOES satisfy the bound is accepted (the deferred
+        // validation must not reject a valid program).
+        ok("record Holder { k: Key<Int> }\nrecord Key<T: Hashable> { value: T }\nfn main() {}");
+    }
+
+    // ---- generic parameter declaration validation ----
+
+    #[test]
+    fn duplicate_type_parameter_rejected() {
+        err_has(
+            "record Pair<T, T> { first: T, second: T }\nfn main() {}",
+            codes::REDECLARATION,
+        );
+        err_has("fn f<T, T>(x: T) {}\nfn main() {}", codes::REDECLARATION);
+        err_has("enum E<T, T> { V(T) }\nfn main() {}", codes::REDECLARATION);
+    }
+
+    #[test]
+    fn type_parameter_colliding_with_primitive_rejected() {
+        err_has(
+            "record R<Int> { x: Int }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn unknown_bound_rejected() {
+        err_has(
+            "record R<T: Nope> { x: T }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn recursive_generic_instantiation_rejected() {
+        // A finite value representation cannot hold an infinitely-expanding instance.
+        err_has(
+            "record Loop<T> { x: Loop<Int> }\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    #[test]
+    fn missing_type_arguments_rejected() {
+        err_has(
+            "record Pair<T, U> { first: T, second: U }\nfn f(p: Pair) {}\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn generic_equality_and_print_ok() {
+        // A generic instance of all-Equatable/Printable fields is Equatable and Printable.
+        ok("record Pair<T, U> { first: T, second: U }\nfn main() { let a = Pair { first: 1, second: 2 }\n let b = Pair { first: 1, second: 2 }\n let c = a == b\n print(a) }");
+    }
+
+    // ---- A1.3 generics: generic enums + pattern matching ----
+
+    #[test]
+    fn generic_enum_decl_alone_is_ok() {
+        ok("enum Opt<T> { None, Some(T) }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_enum_ctor_inferred_and_turbofish_ok() {
+        ok("enum Opt<T> { None, Some(T) }\nfn main() { let a = Opt::Some(1)\n let b = Opt::<Int>::None }");
+    }
+
+    #[test]
+    fn generic_enum_match_exhaustive_ok() {
+        ok("enum Opt<T> { None, Some(T) }\nfn f(o: Opt<Int>) -> Int { return match o { Some(n) => n, None => 0 } }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_enum_match_non_exhaustive_rejected() {
+        err_has(
+            "enum Opt<T> { None, Some(T) }\nfn f(o: Opt<Int>) -> Int { return match o { Some(n) => n } }\nfn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn generic_enum_match_binds_substituted_payload() {
+        ok("enum Opt<T> { None, Some(T) }\nfn f(o: Opt<String>) -> String { return match o { Some(s) => s, None => \"\" } }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_enum_payload_type_mismatch_rejected() {
+        err_has(
+            "enum Opt<T> { None, Some(T) }\nfn main() { let a = Opt::<Int>::Some(\"x\") }",
+            codes::ENUM_SHAPE,
+        );
+    }
+
+    #[test]
+    fn distinct_generic_enum_instances_not_interchangeable() {
+        err_has(
+            "enum Opt<T> { None, Some(T) }\nfn f(o: Opt<Int>) -> Opt<String> { return o }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_enum_bound_violation_rejected() {
+        err_has(
+            "enum Keyed<K: Hashable> { V(K) }\nfn main() { let a = Keyed::<Float>::V(1.0) }",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    // ---- A1.3 generics: minimal generic functions ----
+
+    #[test]
+    fn generic_fn_decl_and_identity_ok() {
+        ok("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id(5)\n let b = id::<String>(\"x\") }");
+    }
+
+    #[test]
+    fn generic_fn_pass_through_laundering_rejected() {
+        // A value of `Param(1)` returned where `Param(0)` is declared is a type error, even though it
+        // only passes through `return`.
+        err_has(
+            "fn bad<T, U>(x: T, y: U) -> T { return y }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_fn_capability_body_op_gated() {
+        // `==` on an unbounded parameter is rejected; with `Equatable` it is accepted.
+        err_has(
+            "fn eq<T>(a: T, b: T) -> Bool { return a == b }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+        ok("fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_fn_comparable_body_op_gated() {
+        ok("fn max<T: Comparable>(a: T, b: T) -> T { if a < b { return b }\n return a }\nfn main() {}");
+        err_has(
+            "fn bad<T>(a: T, b: T) -> Bool { return a < b }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_fn_printable_body_op_gated() {
+        ok("fn show<T: Printable>(x: T) { print(x) }\nfn main() {}");
+        err_has(
+            "fn show<T>(x: T) { print(x) }\nfn main() {}",
+            codes::ARG_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_call_bound_entailment_negative() {
+        // An unconstrained caller parameter cannot satisfy a constrained callee parameter.
+        err_has(
+            "fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\nfn compare<U>(a: U, b: U) -> Bool { return eq::<U>(a, b) }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn generic_call_bound_entailment_positive() {
+        ok("fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\nfn pair_eq<U: Equatable>(a: U, b: U) -> Bool { return eq::<U>(a, b) }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_call_arg_type_mismatch_rejected() {
+        // `id::<String>(5)`: the argument `5` (Int) does not match the substituted parameter type String.
+        err_has(
+            "fn id<T>(x: T) -> T { return x }\nfn main() { let a = id::<String>(5) }",
+            codes::ARG_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_call_result_is_substituted() {
+        // `id::<Int>(5)` has type `Int`, usable in arithmetic.
+        ok("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id::<Int>(5) + 1 }");
+    }
+
+    // ---- A1.3 generics: open applications at the semantic level ----
+
+    #[test]
+    fn open_application_record_field_is_accepted() {
+        // A record field that is an OPEN application of a parameter (`Box<T>`) is now represented as a
+        // `TypeExpr::App` and type-checks (previously fail-closed). `Box` is unbounded, so the symbolic
+        // bound entailment is trivially satisfied.
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { b: Box<T> }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_enum_payload_is_accepted() {
+        ok("record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_instantiates_and_derives_capabilities() {
+        // `Wrap<Int>` substitutes the open field `Box<T>` to the concrete instance `Box<Int>`, is
+        // Equatable (every component is), and equates — exercising substitution + interning + derivation
+        // of the open application on the real path (not just the declaration).
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { b: Box<T> }\n\
+            fn eq(a: Wrap<Int>, c: Wrap<Int>) -> Bool { return a == c }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_nested_recursion_is_rejected() {
+        // `Bad<T> { n: Bad<T> }` via an open application has no finite representation. Instantiated at a
+        // use site (`Bad<Int>`), it is rejected at the semantic level (the post-body occurs-check sweep).
+        err_has(
+            "record Bad<T> { n: Bad<T> }\nfn f(x: Bad<Int>) {}\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    #[test]
+    fn open_application_bound_entailment_is_enforced() {
+        // `Keyed<T>` requires `T: Hashable`; a field `Keyed<U>` where `U` is only `Equatable` must be
+        // rejected (symbolic entailment: U's bound does not satisfy Keyed's T: Hashable).
+        err_has(
+            "record Keyed<T: Hashable> { k: T }\nrecord Holder<U: Equatable> { h: Keyed<U> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn open_application_bound_entailment_accepts_sufficient_bound() {
+        // When the enclosing parameter's bound is sufficient (`U: Hashable` for `Keyed<T: Hashable>`),
+        // the open-application field is accepted.
+        ok("record Keyed<T: Hashable> { k: T }\nrecord Holder<U: Hashable> { h: Keyed<U> }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_depth_limit_is_enforced() {
+        // A deeply nested open application exceeding the L4 instantiation-depth limit (32) is rejected
+        // before construction.
+        let mut ty = String::from("T");
+        for _ in 0..40 {
+            ty = format!("Box<{ty}>");
+        }
+        err_has(
+            &format!("record Box<T> {{ v: T }}\nrecord Deep<T> {{ d: {ty} }}\nfn main() {{}}"),
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn occurs_check_shared_dag_work_is_bounded_not_exponential() {
+        // A deep shared-DAG generic instantiation (each level references the previous twice) must be
+        // checked in LINEAR, memoized time; without finiteness memoization the occurs-check is 2^N. We
+        // assert the *outcome deterministically* (accepted, finite) AND that the aggregate occurs-check
+        // work (`subst_work`) stays far below exponential — a deterministic work-budget assertion, not a
+        // wall-clock/hang check. 2^40 ≈ 1.1e12; the bound here is 1<<16.
+        let mut src = String::from("record L0<T> { a: T }\n");
+        for i in 1..=40 {
+            src.push_str(&format!(
+                "record L{i}<T> {{ x: L{p}<T>, y: L{p}<T> }}\n",
+                p = i - 1
+            ));
+        }
+        src.push_str("fn f(z: L40<Int>) {}\nfn main() {}\n");
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !run.diagnostics.has_errors(),
+            "shared DAG is finite and must be accepted; got {:?}",
+            run.diagnostics.semantic_ids()
+        );
+        assert_eq!(run.instances, 41, "L0..L40 interned once each");
+        assert!(
+            run.subst_work < (1 << 16),
+            "occurs-check work must be near-linear, not exponential; subst_work = {}",
+            run.subst_work
+        );
+        assert!(
+            run.caps_work < (1 << 16),
+            "capability derivation (L9) must also be near-linear; caps_work = {}",
+            run.caps_work
+        );
+    }
+
+    #[test]
+    fn capability_derivation_work_is_linear_on_a_deep_chain() {
+        // Capability derivation over a deep record chain (R0 → R1 → … → R_{N-1}) must do work LINEAR in N
+        // (each node materialized + charged once; the on-path membership is a set, not a linear scan). A
+        // re-traversal or quadratic on-path cost would make the charged work grow super-linearly. We assert
+        // the charged L9 work for N and 2N scales ~linearly, deterministically (no wall-clock).
+        fn chain_eq(n: usize) -> String {
+            let mut s = String::new();
+            s.push_str(&format!("record R{} {{ v: Int }}\n", n - 1));
+            for i in 0..n - 1 {
+                s.push_str(&format!("record R{i} {{ x: R{} }}\n", i + 1));
+            }
+            // `a == b` on R0 triggers equality-capability derivation over the whole chain.
+            s.push_str("fn f(a: R0, b: R0) -> Bool { return a == b }\nfn main() {}\n");
+            s
+        }
+        let caps = |n: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", chain_eq(n));
+            assert!(!p.diagnostics.has_errors());
+            let run = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !run.diagnostics.has_errors(),
+                "{:?}",
+                run.diagnostics.semantic_ids()
+            );
+            run.caps_work
+        };
+        let (c_n, c_2n) = (caps(200), caps(400));
+        assert!(c_n > 0 && c_2n > 0);
+        assert!(
+            c_2n <= 3 * c_n,
+            "capability-derivation work must scale ~linearly with chain depth: caps(200)={c_n}, caps(400)={c_2n}"
+        );
+    }
+
+    #[test]
+    fn occurs_check_is_stack_safe_on_deep_distinct_chain() {
+        // Resource safety: a deep chain of DISTINCT, finite composites reached
+        // through one generic instance (`G<Int>` → C0 → C1 → … → C_{N-1}) must be occurs-checked without
+        // native-recursion stack growth. The chain is all-distinct and finite, so memoization cannot
+        // shorten the first descent — only the iterative explicit-stack traversal keeps it safe. This test
+        // runs on the default ~2MB test-thread stack; the previous native-recursive occurs-check
+        // overflowed (SIGABRT) here at this depth. Asserting a clean ACCEPT is a deterministic
+        // pass/fail (no wall-clock), and a stack overflow would abort the process.
+        let n = 20_000usize;
+        let mut src = String::new();
+        src.push_str(&format!("record C{} {{ x: Int }}\n", n - 1));
+        for i in 0..n - 1 {
+            src.push_str(&format!("record C{i} {{ x: C{} }}\n", i + 1));
+        }
+        src.push_str("record G<T> { x: C0, t: T }\nfn f(a: G<Int>) {}\nfn main() {}\n");
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !run.diagnostics.has_errors(),
+            "deep finite chain must be accepted; got {:?}",
+            run.diagnostics.semantic_ids()
+        );
+    }
+
+    #[test]
+    fn substitution_work_fails_closed_when_l7_budget_is_exhausted() {
+        // Resource safety: aggregate substitution/occurs-check work is bounded by L7 across
+        // ALL paths. With a tiny injected L7 budget, a modest shared-DAG deterministically exhausts the
+        // budget and fails **closed** with a controlled diagnostic (GENERICS_SEMA_PENDING) — never a hang,
+        // panic, or silent acceptance. (Deterministic: same program + same tiny cap ⇒ same rejection.)
+        let mut src = String::from("record L0<T> { a: T }\n");
+        for i in 1..=20 {
+            src.push_str(&format!(
+                "record L{i}<T> {{ x: L{p}<T>, y: L{p}<T> }}\n",
+                p = i - 1
+            ));
+        }
+        src.push_str("fn f(z: L20<Int>) {}\nfn main() {}\n");
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        assert!(!parsed.diagnostics.has_errors());
+        let mut limits = crate::generics::GenericsLimits::DEFAULT;
+        limits.max_substitution_work = 8; // tiny: exhausted almost immediately
+        let run = analyze_for_test(&parsed.program, limits);
+        let ids = run.diagnostics.semantic_ids();
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        assert!(
+            ids.iter().any(|g| g == &want),
+            "L7 exhaustion must fail closed with a controlled diagnostic; got {ids:?}"
+        );
+        assert!(
+            run.subst_work <= 9,
+            "work must stop at the cap (fail-closed), not run unbounded; subst_work = {}",
+            run.subst_work
+        );
+    }
+
+    #[test]
+    fn finiteness_cache_never_holds_body_scoped_identities() {
+        // Resource safety: the finiteness cache's lifetime is the whole analysis, which is
+        // sound only because its keys are module-global canonical identities (Record/Enum/Instance).
+        // Body-scoped `Param`/`OpenApp` must NEVER be cached (they would be unsound across function bodies).
+        // Exercise generic bodies (Param + OpenApp) AND concrete instances together.
+        let src = "record Box<T> { v: T }\n\
+                   record Pair<A, B> { a: A, b: B }\n\
+                   fn id<T>(x: T) -> T { return x }\n\
+                   fn wrap<T>(x: Box<T>) -> Box<T> { return x }\n\
+                   fn f(p: Pair<Int, Box<Bool>>) {}\n\
+                   fn main() {}\n";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(!run.diagnostics.has_errors());
+        for k in &run.finite_memo_keys {
+            assert!(
+                matches!(k, Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_)),
+                "finite_memo must hold only module-global identities; found {k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inference_work_is_charged_on_the_real_path_and_bounded() {
+        // Resource safety: generic-call inference charges the aggregate L8 budget on the real call path
+        // (not merely "bounded by L1"). Two inferred generic calls charge a small, deterministic amount.
+        let src = "fn id<T>(x: T) -> T { return x }\n\
+                   fn main() { let a = id(3); let b = id(true); }\n";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let run = analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !run.diagnostics.has_errors(),
+            "{:?}",
+            run.diagnostics.semantic_ids()
+        );
+        // Each call: 1 value param + 1 type param = 2 units; two calls ⇒ 4. Charged and bounded.
+        assert!(
+            run.infer_work >= 2 && run.infer_work < (1 << 16),
+            "inference work must be charged and bounded; infer_work = {}",
+            run.infer_work
+        );
+    }
+
+    #[test]
+    fn resolved_model_exports_generic_declarations() {
+        // Resolved-model export: the generic declarations (decl identities + bounds + arity), in order.
+        let m = model_of(
+            "record Box<T> { v: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+             enum Opt<T> { None, Some(T) }\nfn id<T>(x: T) -> T { return x }\nfn main() {}\n",
+        );
+        let gr: Vec<&str> = m
+            .generic_records()
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(gr, vec!["Box", "Pair"]);
+        assert_eq!(m.generic_records()[1].params.len(), 2); // Pair has two type parameters
+        assert_eq!(
+            m.generic_enums()
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Opt"]
+        );
+        assert_eq!(
+            m.generic_funcs()
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id"]
+        );
+    }
+
+    #[test]
+    fn resolved_model_exports_frozen_concrete_instance_universe() {
+        // Resolved-model export + scoped-identity invariant: `Ty::Instance(i)` ↔ `instances[i]`; the
+        // universe holds only CLOSED concrete instances (nested open apps canonicalize on substitution).
+        let m = model_of(
+            "record Box<T> { v: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+             fn f(p: Pair<Int, Box<Bool>>) {}\nfn main() {}\n",
+        );
+        // Pair<Int, Box<Bool>> and Box<Bool> are both interned (closed).
+        assert_eq!(m.instances().len(), 2);
+        for inst in m.instances() {
+            for &arg in &inst.args {
+                assert!(
+                    !matches!(arg, Ty::Param(_) | Ty::OpenApp(_)),
+                    "the concrete universe must never hold open/body-scoped args; found {arg:?}"
+                );
+            }
+        }
+        // There is an instance whose args are [Int, Instance(Box<Bool>)].
+        let has_pair = m.instances().iter().any(|i| {
+            matches!(i.base, GenericBase::Record(_))
+                && i.args.len() == 2
+                && i.args[0] == Ty::Int
+                && matches!(i.args[1], Ty::Instance(_))
+        });
+        assert!(has_pair, "Pair<Int, Box<Bool>> instance must be exported");
+    }
+
+    #[test]
+    fn resolved_model_records_generic_call_resolution() {
+        // Resolved-model export: a generic call records its resolved (function, concrete type args) so
+        // lowering never re-infers. Both an inferred call and a turbofish call resolve to concrete `Int`.
+        let m = model_of(
+            "fn id<T>(x: T) -> T { return x }\n\
+             fn main() { let a = id(3); let b = id::<Int>(7); }\n",
+        );
+        let resolutions: Vec<&GenericCallResolution> = m.generic_calls.values().collect();
+        assert_eq!(resolutions.len(), 2, "two generic call sites resolved");
+        let id_fid = GenericFuncId(0);
+        for r in resolutions {
+            assert_eq!(r.func, id_fid);
+            assert_eq!(r.type_args, vec![Ty::Int]);
+        }
+        assert_eq!(m.generic_func(id_fid).name, "id");
+    }
+
+    #[test]
+    fn open_applications_never_enter_the_concrete_universe() {
+        // Scoped-identity invariant, observable through the export: an open application (`Box<T>`) in a generic
+        // function body is body-scoped (`Ty::OpenApp`) and is NEVER interned as a concrete instance; with
+        // no concrete instantiation present the frozen universe stays empty.
+        let m = model_of(
+            "record Box<T> { v: T }\n\
+             fn wrap<T>(x: Box<T>) -> Box<T> { return x }\nfn main() {}\n",
+        );
+        assert!(
+            m.instances().is_empty(),
+            "an open application alone must not create a concrete instance; got {:?}",
+            m.instances()
+        );
+    }
+
+    // ---- Concrete-universe closedness: the universe holds ONLY closed args (symbolic construction stays symbolic) ----
+    /// Asserts no concrete instance in the model carries a symbolic (`Param`/`OpenApp`) argument.
+    fn assert_no_symbolic_instances(m: &SemanticModel) {
+        for inst in m.instances() {
+            for &a in &inst.args {
+                assert!(
+                    !matches!(a, Ty::Param(_) | Ty::OpenApp(_)),
+                    "concrete instance universe must never hold a symbolic argument; found {a:?} in {inst:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbolic_construction_in_generic_body_stays_symbolic() {
+        // A generic construction `Box::<T>{..}` inside a generic body is a SYMBOLIC application (`Box<T>`),
+        // not a concrete instance — it is routed to the open-application representation and never interned
+        // into the frozen concrete universe. (This is also why the body type-checks against the `Box<T>`
+        // return type rather than reporting an open-vs-instance mismatch.)
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn make<T>(value: T) -> Box<T> { return Box::<T>{ value: value } }\nfn main() {}\n",
+        );
+        assert!(
+            m.instances().is_empty(),
+            "a symbolic construction must not create a concrete instance; got {:?}",
+            m.instances()
+        );
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn symbolic_and_concrete_construction_separated() {
+        // The same base built symbolically in a generic body AND concretely in `main` keeps the universes
+        // separate: only the concrete `Box<Int>` is interned; the symbolic `Box<T>` is not.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn make<T>(value: T) -> Box<T> { return Box::<T>{ value: value } }\n\
+             fn main() { let c = Box { value: 1 } }\n",
+        );
+        assert_eq!(
+            m.instances().len(),
+            1,
+            "only the concrete Box<Int> is interned"
+        );
+        assert_eq!(m.instances()[0].args, vec![Ty::Int]);
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn symbolic_local_annotation_in_generic_body_stays_symbolic() {
+        // A local annotation `Box<T>` inside a generic body resolves to a symbolic application, not a
+        // concrete instance.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn id<T>(x: Box<T>) -> Box<T> { let y: Box<T> = x\n return y }\nfn main() {}\n",
+        );
+        assert!(m.instances().is_empty(), "got {:?}", m.instances());
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn nested_symbolic_application_stays_symbolic() {
+        // A nested symbolic application (`Box<T>` inside `Pair<T, Box<T>>`) inside a generic body must stay
+        // symbolic at every level — neither the outer `Pair<..>` nor the inner `Box<T>` enters the concrete
+        // universe.
+        let m = model_of(
+            "record Box<T> { value: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+             fn f<T>(x: Pair<T, Box<T>>) -> Pair<T, Box<T>> { return x }\nfn main() {}\n",
+        );
+        assert!(m.instances().is_empty(), "got {:?}", m.instances());
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn symbolic_identities_do_not_collide_across_generic_functions() {
+        // Two generic functions each construct `Box<T>` with their own `T`; neither becomes a concrete
+        // instance, and the concrete universe stays empty.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn a<T>(v: T) -> Box<T> { return Box::<T>{ value: v } }\n\
+             fn b<U>(v: U) -> Box<U> { return Box::<U>{ value: v } }\nfn main() {}\n",
+        );
+        assert!(m.instances().is_empty(), "got {:?}", m.instances());
+        assert_no_symbolic_instances(&m);
+    }
+
+    // ---- Resolved model: open applications are exported per owning declaration (stable, self-contained) ----
+    #[test]
+    fn open_application_arena_is_exported_per_generic_function() {
+        // Two generic functions each have an open application `Box<T>` / `Box<U>` at local arena index 0.
+        // The former implementation cleared and reused a single transient arena between bodies and did not
+        // export it, so a `Ty::OpenApp(0)` recorded for one function was meaningless after the next. Now
+        // each function's open-application table is retained ON its definition and exported, so index 0 is
+        // resolved against the owning function — the two do not collide and both survive in the model.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn a<T>(x: Box<T>) -> Box<T> { return x }\n\
+             fn b<U>(y: Box<U>) -> Box<U> { return y }\nfn main() {}\n",
+        );
+        let funcs = m.generic_funcs();
+        assert_eq!(funcs.len(), 2);
+        // Each function retained its own open-application entry at index 0 (not lost, not shared).
+        for (i, f) in funcs.iter().enumerate() {
+            assert_eq!(
+                f.open_apps.len(),
+                1,
+                "generic function #{i} must export its open-application table"
+            );
+            assert!(matches!(f.open_apps[0].base, GenericBase::Record(_)));
+            assert_eq!(f.open_apps[0].args.len(), 1, "Box<_> has one open argument");
+            assert!(
+                matches!(f.open_apps[0].args[0], Ty::Param(0)),
+                "the open argument is the owning function's own parameter"
+            );
+        }
+        // The exported `Ty::OpenApp(i)` identities used by the model resolve within an owning function's
+        // table (index in bounds for the function that owns it). A concrete universe is not involved here.
+        assert!(m.instances().is_empty());
+    }
+
+    // ---- Semantic instantiation depth (L4) enforced on inferred/substituted nesting ----
+    #[test]
+    fn instantiation_depth_limit_enforced_on_inferred_nesting() {
+        // A `Box{ value: previous }` chain produces ever-deeper concrete instances purely by inference,
+        // without any deeply-nested type syntax. The semantic depth (L4 = 32) is enforced at the concrete
+        // creation point: a chain of depth 32 is accepted; depth 33 is rejected with a controlled error.
+        fn chain(n: usize) -> String {
+            let mut s = String::from(
+                "record Box<T> { value: T }\nfn main() {\n  let v0 = Box { value: 1 }\n",
+            );
+            for i in 1..n {
+                s.push_str(&format!("  let v{i} = Box {{ value: v{} }}\n", i - 1));
+            }
+            s.push_str("}\n");
+            s
+        }
+        // Depth 32 (v0..v31): accepted at sema (no depth error).
+        let (_, p32) = pura_parser::parse_source("t.pr", chain(32));
+        let ids32 = analyze_for_test(&p32.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .semantic_ids();
+        assert!(
+            !ids32.iter().any(|g| g == "semantic:E0031"),
+            "depth 32 must be accepted; got {ids32:?}"
+        );
+        // Depth 33 (v0..v32): rejected with the controlled depth diagnostic.
+        let (_, p33) = pura_parser::parse_source("t.pr", chain(33));
+        let ids33 = analyze_for_test(&p33.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .semantic_ids();
+        assert!(
+            ids33.iter().any(|g| g == "semantic:E0031"),
+            "depth 33 must be rejected by L4; got {ids33:?}"
+        );
+    }
+
+    #[test]
+    fn symbolic_instantiation_depth_limit_enforced_in_generic_body() {
+        // The SYMBOLIC universe enforces the same depth limit (L4=32) as the concrete universe. A
+        // `Box{ value: previous }` chain INSIDE a generic body (over the body's parameter `T`) produces
+        // ever-deeper SYMBOLIC applications (`Box<T>`, `Box<Box<T>>`, …) by inference — depth 32 accepted,
+        // depth 33 rejected — covering inferred symbolic nesting, not only explicit type syntax.
+        fn body_chain(n: usize) -> String {
+            let mut s = String::from(
+                "record Box<T> { value: T }\nfn build<T>(value: T) {\n  let v0 = Box { value: value }\n",
+            );
+            for i in 1..n {
+                s.push_str(&format!("  let v{i} = Box {{ value: v{} }}\n", i - 1));
+            }
+            s.push_str("}\nfn main() {}\n");
+            s
+        }
+        let ids = |n: usize| -> Vec<String> {
+            let (_, p) = pura_parser::parse_source("t.pr", body_chain(n));
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+                .diagnostics
+                .semantic_ids()
+        };
+        assert!(
+            !ids(32).iter().any(|g| g == "semantic:E0031"),
+            "symbolic depth 32 must be accepted"
+        );
+        assert!(
+            ids(33).iter().any(|g| g == "semantic:E0031"),
+            "symbolic depth 33 must be rejected by L4"
+        );
+    }
+
+    #[test]
+    fn concrete_construction_in_a_generic_body_is_canonical() {
+        // A fully-concrete construction inside a generic body (`Box{ value: 1 }`) is canonically a CONCRETE
+        // instance (`Box<Int>`), not a body-scoped symbolic application — it is interned in the concrete
+        // universe even though it occurs in a generic context.
+        let m = model_of(
+            "record Box<T> { value: T }\n\
+             fn f<T>(x: T) { let c = Box { value: 1 } }\nfn main() {}\n",
+        );
+        assert_eq!(m.instances().len(), 1, "the concrete Box<Int> is interned");
+        assert_eq!(m.instances()[0].args, vec![Ty::Int]);
+        assert_no_symbolic_instances(&m);
+    }
+
+    #[test]
+    fn enum_constructor_charge_accounts_for_empty_payload_variants() {
+        // A generic enum constructor's L8 charge accounts for the number of variants (declaration
+        // traversal + clone + variant lookup), including PAYLOAD-FREE variants. An enum with 2N empty
+        // variants charges roughly twice an enum with N — payload-free variants are not free.
+        fn program(k: usize) -> String {
+            let variants = std::iter::once("Some(T)".to_string())
+                .chain((0..k).map(|i| format!("E{i}")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("enum Opt<T> {{ {variants} }}\nfn main() {{ let o = Opt::Some(3) }}\n")
+        }
+        let work = |k: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", program(k));
+            assert!(!p.diagnostics.has_errors());
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).infer_work
+        };
+        let (w_n, w_2n) = (work(50), work(100));
+        assert!(
+            w_n > 0 && w_2n > 0,
+            "empty-payload variants must be charged"
+        );
+        assert!(
+            w_2n >= w_n + 40,
+            "doubling the empty variants must increase the charge by ~the variant count: {w_n} -> {w_2n}"
+        );
+    }
+
+    #[test]
+    fn generic_call_charge_is_signature_only_not_body_metadata() {
+        // The per-call L8 charge is the precomputed SIGNATURE cost, independent of the (exported) body
+        // open-application arena. Demonstrated in two parts.
+        //
+        // Part 1 — arena genuinely differs, signature cost does not. Two generic functions with the SAME
+        // signature `(L0<T>) -> T`: `big` walks a nested generic-record chain (`x.n.n…v`), interning a
+        // DISTINCT open application per step (L0<T>, L1<T>, …), while `small` does not. The arena sizes must
+        // differ, yet the precomputed signature cost (the per-call charge basis) must be EQUAL.
+        fn chain_defs(k: usize) -> String {
+            let mut s = String::new();
+            for i in 0..k - 1 {
+                s.push_str(&format!("record L{i}<T> {{ n: L{}<T>, v: T }}\n", i + 1));
+            }
+            s.push_str(&format!("record L{}<T> {{ v: T }}\n", k - 1));
+            s
+        }
+        let k = 12;
+        let access = ".n".repeat(k - 1);
+        let big = format!(
+            "{}fn f<T>(x: L0<T>) -> T {{ return x{access}.v }}\nfn main() {{}}\n",
+            chain_defs(k)
+        );
+        let small = format!(
+            "{}fn f<T>(x: L0<T>) -> T {{ return x.v }}\nfn main() {{}}\n",
+            chain_defs(k)
+        );
+        let run = |src: &str| {
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            assert!(!p.diagnostics.has_errors(), "parse");
+            let r = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !r.diagnostics.has_errors(),
+                "unexpected semantic errors: {:?}",
+                r.diagnostics.semantic_ids()
+            );
+            r
+        };
+        let (rb, rs) = (run(&big), run(&small));
+        assert!(
+            rb.generic_func_arena_sizes[0] > rs.generic_func_arena_sizes[0] + 5,
+            "the big body must intern distinctly more open applications: big={}, small={}",
+            rb.generic_func_arena_sizes[0],
+            rs.generic_func_arena_sizes[0]
+        );
+        assert_eq!(
+            rb.generic_func_costs[0], rs.generic_func_costs[0],
+            "equal signatures must have equal (signature-only) precomputed cost"
+        );
+
+        // Part 2 — a semantically VALID turbofish call. Two functions with equivalent signatures `(T) -> T`,
+        // each called with explicit type arguments, charge the SAME per-call amount with no unexpected
+        // diagnostics (a failing call would not be valid evidence).
+        let base_src =
+            "fn p<T>(x: T) -> T { return x }\nfn q<T>(x: T) -> T { return x }\nfn main() {}\n";
+        let base = {
+            let (_, p) = pura_parser::parse_source("t.pr", base_src);
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).infer_work
+        };
+        let call_work = |callee: &str| -> u64 {
+            let src = format!(
+                "fn p<T>(x: T) -> T {{ return x }}\nfn q<T>(x: T) -> T {{ return x }}\n\
+                 fn main() {{ let a = {callee}::<Int>(1) }}\n"
+            );
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            let r = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !r.diagnostics.has_errors(),
+                "a valid turbofish call must not error: {:?}",
+                r.diagnostics.semantic_ids()
+            );
+            r.infer_work
+        };
+        let (dp, dq) = (call_work("p") - base, call_work("q") - base);
+        assert!(dp > 0, "a generic call must charge L8");
+        assert_eq!(
+            dp, dq,
+            "equivalent signatures → equal per-call charge: p={dp}, q={dq}"
+        );
+    }
+
+    #[test]
+    fn l5_charges_each_typeexpr_node_exactly_once() {
+        // Exact retained-node accounting: each `FieldTy` node is charged once (no recursive double
+        // charging of nested applications, and standalone leaves are counted). Programs use only generic
+        // record declarations + an empty `main` (no bodies ⇒ no generated open applications), so the total
+        // is exactly the declaration node count.
+        let nodes = |src: &str| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            let r = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            assert!(
+                !r.diagnostics.has_errors(),
+                "{:?}",
+                r.diagnostics.semantic_ids()
+            );
+            r.type_expr_nodes
+        };
+        // Standalone leaf: `v: T` is one `Param` node.
+        assert_eq!(nodes("record Box<T> { v: T }\nfn main() {}"), 1);
+        // Nested explicit application: Box.v(1) + P.x(1) + P.y(1) + Deep.d(`P<T, Box<T>>` =
+        // App(P,[Param, App(Box,[Param])]) = 4) = 7. The buggy subtree+recursive charge would give 9;
+        // exactly 7 proves no double counting.
+        assert_eq!(
+            nodes(
+                "record Box<T> { v: T }\nrecord P<A, B> { x: A, y: B }\n\
+                 record Deep<T> { d: P<T, Box<T>> }\nfn main() {}"
+            ),
+            7
+        );
+        // Generated applications are counted on the same aggregate: Box.v(1) + f signature
+        // (`Box<T>`=2 + ret `T`=1 = 3) + the generated body open application `Box<T>` (node + 1 arg = 2) = 6.
+        assert_eq!(
+            nodes("record Box<T> { v: T }\nfn f<T>(x: Box<T>) -> T { return x.v }\nfn main() {}"),
+            6
+        );
+    }
+
+    #[test]
+    fn l5_aggregate_budget_spans_declarations_and_generated_nodes() {
+        // L5 is an AGGREGATE retained-node budget: many individually-valid generic declarations, each well
+        // under the limit, must together be rejected once their combined explicit TypeExpr nodes exceed the
+        // budget. With a tiny injected L5 cap, a batch of valid open-application declarations fails closed.
+        fn decls(n: usize) -> String {
+            let mut s = String::from("record Box<T> { v: T }\n");
+            for i in 0..n {
+                // Each `Wrap_i<T>` holds an explicit open application `Box<T>` (a few TypeExpr nodes each).
+                s.push_str(&format!("record Wrap{i}<T> {{ inner: Box<T>, v: T }}\n"));
+            }
+            s.push_str("fn main() {}\n");
+            s
+        }
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        // Under the default budget the batch is accepted (each + all are small).
+        let (_, p_ok) = pura_parser::parse_source("t.pr", decls(10));
+        assert!(
+            !analyze_for_test(&p_ok.program, crate::generics::GenericsLimits::DEFAULT)
+                .diagnostics
+                .has_errors()
+        );
+        // Under a tiny aggregate node budget, the COMBINED declarations exceed it and fail closed, even
+        // though each individual declaration is well-formed and small.
+        let mut tiny = crate::generics::GenericsLimits::DEFAULT;
+        tiny.max_type_expr_nodes = 8;
+        let (_, p) = pura_parser::parse_source("t.pr", decls(10));
+        let ids = analyze_for_test(&p.program, tiny)
+            .diagnostics
+            .semantic_ids();
+        assert!(
+            ids.iter().any(|g| g == &want),
+            "the aggregate L5 budget must reject many individually-valid declarations together; got {ids:?}"
+        );
+    }
+
+    #[test]
+    fn occurs_check_fails_closed_when_materialization_exhausts_budget() {
+        // If component materialization (generic-instance substitution) exhausts the L7 budget, the
+        // occurs-check must fail CLOSED (reject), never silently accept a type as finite. A finite shared-DAG
+        // generic program under a tiny L7 budget is rejected with a controlled diagnostic, not accepted.
+        let mut src = String::from("record L0<T> { a: T }\n");
+        for i in 1..=12 {
+            src.push_str(&format!(
+                "record L{i}<T> {{ x: L{p}<T>, y: L{p}<T> }}\n",
+                p = i - 1
+            ));
+        }
+        src.push_str("fn f(z: L12<Int>) {}\nfn main() {}\n");
+        let (_, p) = pura_parser::parse_source("t.pr", &src);
+        assert!(!p.diagnostics.has_errors());
+        // Full budget: accepted (finite).
+        assert!(
+            !analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+                .diagnostics
+                .has_errors()
+        );
+        // Tiny L7: materialization/traversal exhausts and the analysis fails closed (rejected), never
+        // establishing a finiteness proof.
+        let mut tiny = crate::generics::GenericsLimits::DEFAULT;
+        tiny.max_substitution_work = 4;
+        let run = analyze_for_test(&p.program, tiny);
+        assert!(
+            run.diagnostics.has_errors(),
+            "an exhausted occurs-check must reject, not accept"
+        );
+        assert!(
+            run.subst_work <= tiny.max_substitution_work + 20,
+            "work must stop near the cap (fail-closed), not run unbounded; subst_work={}",
+            run.subst_work
+        );
+    }
+
+    #[test]
+    fn occurs_check_meters_non_generic_record_component_edges() {
+        // L7: the occurs-check charges per component EDGE, so a wide non-generic record whose fields are all
+        // traversed (via a generic instance root) is metered proportionally to its field count — a node with
+        // 2N fields charges more L7 than one with N (the materialization of non-generic components does no
+        // substitution, so a per-node-only charge would miss these edges).
+        fn program(fields: usize) -> String {
+            let fs = (0..fields)
+                .map(|i| format!("f{i}: Int"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // A generic instance root (`W<Int>`) whose only field is the wide non-generic record `R`.
+            format!("record R {{ {fs} }}\nrecord W<T> {{ r: R, t: T }}\nfn f(x: W<Int>) {{}}\nfn main() {{}}\n")
+        }
+        let subst = |fields: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", program(fields));
+            assert!(!p.diagnostics.has_errors());
+            analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT).subst_work
+        };
+        let (s_n, s_2n) = (subst(100), subst(200));
+        assert!(
+            s_2n > s_n,
+            "a record with twice the fields must charge more occurs-check work: {s_n} -> {s_2n}"
+        );
+    }
+
+    // ---- Audit: generic-record field mutation (value semantics / nested mutation at sema level) ----
+    #[test]
+    fn generic_record_field_mutation_type_checks() {
+        // A field assignment on a concrete generic instance is checked against the SUBSTITUTED field type.
+        // (This audits the semantic path; runtime copy-on-write is covered by the runtime fixtures.)
+        ok("record Pair<A, B> { a: A, b: B }\n\
+            fn f() { var p = Pair { a: 1, b: true }\n p.a = 5 }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_record_field_mutation_wrong_type_rejected() {
+        // Field-assignment mismatch on a generic instance is the field-assignment code (ASSIGN_TYPE),
+        // checked against the substituted field type `a : Int`.
+        err_has(
+            "record Pair<A, B> { a: A, b: B }\n\
+             fn f() { var p = Pair { a: 1, b: true }\n p.a = true }\nfn main() {}",
+            codes::ASSIGN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_record_nested_field_mutation_type_checks() {
+        // Nested mutation through a generic instance whose field is another generic instance: the inner
+        // substituted field type (`Box<Int>.v : Int`) is enforced on the write path. `Wrap` uses turbofish
+        // because its type argument cannot be inferred through the open-application field `Box<T>` (see
+        // `generic_record_literal_inference_through_open_app_is_fail_closed`).
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+            fn f() { var w = Wrap::<Int> { inner: Box { v: 7 } }\n w.inner.v = 9 }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_record_nested_field_mutation_wrong_type_rejected() {
+        err_has(
+            "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+             fn f() { var w = Wrap::<Int> { inner: Box { v: 7 } }\n w.inner.v = true }\nfn main() {}",
+            codes::ASSIGN_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_record_literal_inference_through_open_app_is_fail_closed() {
+        // Known limitation, explicit (never silently wrong): type-argument inference for a generic record
+        // literal matches only top-level `Param` fields, so a type argument that appears ONLY inside an
+        // open-application field (`Wrap<T> { inner: Box<T> }`) cannot be inferred — this is rejected with a
+        // controlled diagnostic directing the user to turbofish, consistent with generic-call inference.
+        err_has(
+            "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+             fn f() { var w = Wrap { inner: Box { v: 7 } } }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    // ---- Audit: all-primitive / Unit generic call is consistent at sema --------------------------------
+    #[test]
+    fn unit_generic_call_is_accepted_at_sema() {
+        // After the ratified `Unit` is Equatable: a generic `eq<T: Equatable>` instantiated at `Unit`
+        // type-checks (consistent with direct and composite `Unit` equality). This audits the semantic
+        // path only.
+        ok(
+            "fn u() {}\nfn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+            fn main() { let r = eq::<Unit>(u(), u()) }",
+        );
+    }
+
+    #[test]
+    fn all_primitive_generic_call_is_accepted_at_sema() {
+        ok(
+            "fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+            fn main() { let r = eq::<Int>(1, 2)\n let s = eq::<Bool>(true, false) }",
+        );
+    }
+
+    // ---- Audit: late-discovered recursive instances (interned only at a use site) ----
+    #[test]
+    fn open_self_referential_generic_uninstantiated_is_rejected() {
+        // Replaces a former test that asserted acceptance. The composite-definition graph must be acyclic
+        // whether or not a definition is instantiated, which is also what bytecode verification
+        // enforces; accepting the declaration here let the program fail only at verification. Exactly one
+        // E0024, at the declaration.
+        assert_eq!(
+            ids("record List<T> { head: T, tail: List<T> }\nfn main() {}"),
+            vec!["semantic:E0024".to_string()]
+        );
+    }
+
+    #[test]
+    fn cyclic_generic_definitions_are_rejected_at_declaration() {
+        // Each program is cyclic in the definition graph (bases nested in type arguments count) and is
+        // never instantiated; each yields exactly one E0024.
+        for src in [
+            // generic enum referring to itself
+            "enum Tree<T> { Leaf(T), Node(Tree<T>) }\nfn main() {}",
+            // mutual generic records
+            "record P<T> { q: Q<T> }\nrecord Q<T> { p: P<T> }\nfn main() {}",
+            // indirect, through another generic's argument
+            "record Box<T> { v: T }\nrecord W<T> { b: Box<W<T>> }\nfn main() {}",
+            // generic record and generic enum in one cycle
+            "record R<T> { e: E<T> }\nenum E<T> { None, Some(R<T>) }\nfn main() {}",
+            // a non-generic record through a generic instance
+            "record Box<T> { v: T }\nrecord Node { b: Box<Node> }\nfn main() {}",
+            // a phantom argument still names the base (the same rule as bytecode verification)
+            "record Tag<T> { x: Int }\nrecord N { t: Tag<N> }\nfn main() {}",
+        ] {
+            assert_eq!(ids(src), vec!["semantic:E0024".to_string()], "{src}");
+        }
+    }
+
+    #[test]
+    fn acyclic_generic_definitions_stay_accepted() {
+        // Forward references, nested applications, repeated dependencies and shared definition DAGs are
+        // acyclic; a recursive generic *function* is a call graph, not a type-definition cycle.
+        ok("record B { a: A<Int> }\nrecord A<T> { v: T }\nfn main() {}");
+        ok("record Pair<A, B> { a: A, b: B }\nrecord H { p: Pair<Pair<Int, Int>, Pair<Int, Int>> }\nfn main() {}");
+        ok("record A<T> { v: T }\nrecord B<T> { x: A<T>, y: A<T> }\nrecord C<T> { b: B<T>, a: A<T> }\n\
+            record D { c: C<A<Int>> }\nfn main() {}");
+        ok("enum Opt<T> { None, Some(T) }\nrecord Box<T> { v: Opt<T> }\nfn main() {}");
+        ok("fn f<T>(x: T, n: Int) -> Int {\n if n == 0 { return 0 }\n return f::<T>(x, n - 1)\n}\nfn main() {}");
+    }
+
+    #[test]
+    fn open_self_referential_generic_rejected_once_instantiated_late() {
+        // The SAME declaration becomes an infinite concrete type the moment it is instantiated — here only
+        // at a use site inside a function signature (`List<Int>`). The late occurs-check sweep (after body
+        // analysis) rejects it at the semantic level.
+        err_has(
+            "record List<T> { head: T, tail: List<T> }\nfn f(l: List<Int>) {}\nfn main() {}",
+            codes::RECURSIVE_RECORD,
+        );
+    }
+
+    // ---- Audit: nested generic-enum match exhaustiveness ----
+    #[test]
+    fn nested_generic_enum_match_exhaustive_ok() {
+        ok("enum Opt<T> { None, Some(T) }\n\
+            fn f(o: Opt<Opt<Int>>) -> Int { return match o { None => 0, Some(None) => 1, Some(Some(n)) => n } }\n\
+            fn main() {}");
+    }
+
+    #[test]
+    fn nested_generic_enum_match_non_exhaustive_rejected() {
+        // Omitting the `Some(Some(_))` case leaves the nested generic enum signature uncovered — fail-closed.
+        err_has(
+            "enum Opt<T> { None, Some(T) }\n\
+             fn f(o: Opt<Opt<Int>>) -> Int { return match o { None => 0, Some(None) => 1 } }\n\
+             fn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn inference_work_fails_closed_when_l8_budget_is_exhausted() {
+        // Resource safety: a tiny injected L8 budget makes generic-call inference fail **closed** with a
+        // controlled diagnostic (the complete operation is charged up front, before the inference runs).
+        let src = "fn id<T>(x: T) -> T { return x }\nfn main() { let a = id(3); }\n";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors());
+        let mut limits = crate::generics::GenericsLimits::DEFAULT;
+        limits.max_inference_work = 1; // a single call's cost (2) exceeds this
+        let run = analyze_for_test(&parsed.program, limits);
+        let ids = run.diagnostics.semantic_ids();
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        assert!(
+            ids.iter().any(|g| g == &want),
+            "L8 exhaustion must fail closed with a controlled diagnostic; got {ids:?}"
+        );
+    }
+
+    #[test]
+    fn inference_work_is_charged_for_generic_construction_too() {
+        // Resource safety: L8 is charged for generic record-literal AND enum-constructor inference, not
+        // only for generic function calls (those are alternative inference paths). A tiny budget makes a
+        // generic construction fail closed, same as a call.
+        let rec =
+            "record Pair<A, B> { a: A, b: B }\nfn main() { let p = Pair { a: 1, b: true } }\n";
+        let (_, pr) = pura_parser::parse_source("t.pr", rec);
+        assert!(!pr.diagnostics.has_errors());
+        let ok_run = analyze_for_test(&pr.program, crate::generics::GenericsLimits::DEFAULT);
+        assert!(
+            !ok_run.diagnostics.has_errors(),
+            "{:?}",
+            ok_run.diagnostics.semantic_ids()
+        );
+        assert!(
+            ok_run.infer_work >= 2,
+            "construction inference must charge L8"
+        );
+        let want = format!("semantic:{}", codes::GENERICS_SEMA_PENDING);
+        let mut tiny = crate::generics::GenericsLimits::DEFAULT;
+        tiny.max_inference_work = 1;
+        let rec_fc = analyze_for_test(&pr.program, tiny);
+        assert!(
+            rec_fc.diagnostics.semantic_ids().iter().any(|g| g == &want),
+            "record-literal inference must fail closed under a tiny L8 budget"
+        );
+        let enm = "enum Opt<T> { None, Some(T) }\nfn main() { let o = Opt::Some(3) }\n";
+        let (_, pe) = pura_parser::parse_source("t.pr", enm);
+        assert!(!pe.diagnostics.has_errors());
+        let mut tiny2 = crate::generics::GenericsLimits::DEFAULT;
+        tiny2.max_inference_work = 1;
+        let enm_fc = analyze_for_test(&pe.program, tiny2);
+        assert!(
+            enm_fc.diagnostics.semantic_ids().iter().any(|g| g == &want),
+            "enum-constructor inference must fail closed under a tiny L8 budget"
+        );
+    }
+
+    #[test]
+    fn inference_work_scales_linearly_with_field_count() {
+        // The L8 charge must have a demonstrable relation to the real work. Record-literal construction is
+        // now linear in the field count (value lookups are indexed; no repeated linear scan and no
+        // quadratic duplicate-field pass). Doubling the field count must roughly double the charged work —
+        // a quadratic relation would roughly quadruple it. Deterministic (no wall-clock).
+        fn program(k: usize) -> String {
+            // A GENERIC record (so construction runs the generic record-literal inference path that charges
+            // L8): field f0 is the type parameter, the rest are Int.
+            let fields = std::iter::once("f0: T".to_string())
+                .chain((1..k).map(|i| format!("f{i}: Int")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let inits = (0..k)
+                .map(|i| format!("f{i}: {i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("record R<T> {{ {fields} }}\nfn main() {{ let r = R {{ {inits} }} }}\n")
+        }
+        // Measure the charged inference work for K and 2K fields.
+        let work = |k: usize| -> u64 {
+            let (_, p) = pura_parser::parse_source("t.pr", program(k));
+            assert!(!p.diagnostics.has_errors());
+            let run = analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT);
+            run.infer_work
+        };
+        let (w_k, w_2k) = (work(20), work(40));
+        assert!(w_k > 0 && w_2k > 0, "inference work must be charged");
+        assert!(
+            w_2k <= 3 * w_k,
+            "charged work must scale ~linearly with field count (quadratic would be ~4x): \
+             work(20)={w_k}, work(40)={w_2k}"
+        );
+    }
+
+    #[test]
+    fn type_params_per_decl_limit_integration() {
+        // L1 (positive + negative, integration): exactly the limit (16) of type parameters on one
+        // declaration is accepted; the limit + 1 (17) is rejected through the analyzer.
+        let ps16 = (0..16)
+            .map(|i| format!("P{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ok(&format!("record R<{ps16}> {{ x: Int }}\nfn main() {{}}"));
+        let ps17 = (0..17)
+            .map(|i| format!("P{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        err_has(
+            &format!("record R<{ps17}> {{ x: Int }}\nfn main() {{}}"),
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    /// `(code, message)` of every semantic diagnostic for `src` under the default generics limits.
+    fn diags_of(src: &str) -> Vec<(&'static str, String)> {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "{src}");
+        analyze_for_test(&parsed.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .items()
+            .iter()
+            .map(|d| (d.code, d.message.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn type_arguments_on_an_unknown_name_report_the_unknown_name() {
+        // Type arguments on a name that does not exist are reported as the unknown name (record literal,
+        // enum constructor, call), never as "not generic", which would describe an existing type.
+        let says_not_generic =
+            |d: &[(&str, String)]| d.iter().any(|(_, m)| m.contains("is not generic"));
+        let rec = diags_of("fn main() { let s = Nope::<Int> { v: 1 } }");
+        assert!(
+            rec.iter().any(
+                |(c, m)| *c == codes::RECORD_SHAPE && m.contains("`Nope` is not a record type")
+            ),
+            "{rec:?}"
+        );
+        assert!(!says_not_generic(&rec), "{rec:?}");
+        let enm = diags_of("fn main() { let s = Nope::<Int>::V(1) }");
+        assert!(
+            enm.iter()
+                .any(|(c, m)| *c == codes::ENUM_SHAPE && m.contains("`Nope` is not an enum type")),
+            "{enm:?}"
+        );
+        assert!(!says_not_generic(&enm), "{enm:?}");
+        let call = diags_of("fn main() { let x = nope::<Int>(1) }");
+        assert!(
+            call.iter().any(|(c, _)| *c == codes::NOT_CALLABLE),
+            "{call:?}"
+        );
+        assert!(!says_not_generic(&call), "{call:?}");
+        // Type arguments on an existing non-generic record, enum, function or native keep that diagnostic.
+        for src in [
+            "record R { v: Int }\nfn main() { let s = R::<Int> { v: 1 } }",
+            "enum E { A(Int) }\nfn main() { let s = E::<Int>::A(1) }",
+            "fn f(x: Int) -> Int { return x }\nfn main() { let x = f::<Int>(1) }",
+            "fn main() { print::<Int>(1) }",
+        ] {
+            let d = diags_of(src);
+            assert!(
+                d.iter().any(|(c, m)| *c == codes::GENERICS_SEMA_PENDING
+                    && m.contains("is not generic and takes no type arguments")),
+                "{src}: {d:?}"
+            );
+        }
+    }
+
+    /// A program that exercises every semantic generics budget: inferred and turbofish calls, a generic record
+    /// literal and enum constructor, nested applications, a bound and capability derivation.
+    const BUDGET_PROGRAM: &str = "record Box<T> { v: T }\nrecord Pair<A, B> { a: A, b: B }\n\
+        enum Opt<T> { None, Some(T) }\n\
+        fn id<T>(x: T) -> T { return x }\n\
+        fn same<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
+        fn wrap<T>(x: T) -> Box<T> { return Box::<T> { v: x } }\n\
+        fn main() {\n\
+            let a = id(3)\n\
+            let b = id::<Bool>(true)\n\
+            let p = Pair { a: wrap(1), b: Opt::Some(wrap(true)) }\n\
+            let e = same(Box { v: 1 }, Box { v: 2 })\n\
+            print(e)\n\
+        }\n";
+
+    #[test]
+    fn semantic_generics_budgets_are_exact_at_the_charged_amount() {
+        // On the production analyzer (only the limits are configured): a limit equal to the work this program
+        // actually charges is accepted with no diagnostic; one less is exactly one controlled E0031 naming that
+        // limit. The defaults (2^20 work units, 65,536 nodes, 4,096 instances) are pinned separately.
+        use crate::generics::GenericsLimits;
+        let (_, parsed) = pura_parser::parse_source("t.pr", BUDGET_PROGRAM);
+        assert!(!parsed.diagnostics.has_errors());
+        let base = analyze_for_test(&parsed.program, GenericsLimits::DEFAULT);
+        assert!(
+            base.diagnostics.items().is_empty(),
+            "{:?}",
+            base.diagnostics.semantic_ids()
+        );
+        type SetLimit = fn(&mut GenericsLimits, u64);
+        let cases: [(&str, u64, SetLimit, &str); 5] = [
+            (
+                "L3",
+                base.instances as u64,
+                |l, v| l.max_distinct_instantiations = u32::try_from(v).unwrap(),
+                "too many distinct generic instantiations",
+            ),
+            (
+                "L5",
+                base.type_expr_nodes,
+                |l, v| l.max_type_expr_nodes = u32::try_from(v).unwrap(),
+                "generic type expressions exceed the node limit",
+            ),
+            (
+                "L7",
+                base.subst_work,
+                |l, v| l.max_substitution_work = v,
+                "generic finiteness analysis exceeded its work budget",
+            ),
+            (
+                "L8",
+                base.infer_work,
+                |l, v| l.max_inference_work = v,
+                "generic inference work limit exceeded",
+            ),
+            (
+                "L9",
+                base.caps_work,
+                |l, v| l.max_capability_derivation_work = v,
+                "capability-derivation work limit exceeded",
+            ),
+        ];
+        for (name, charged, set, message) in cases {
+            assert!(charged > 0, "{name}: the program must charge this budget");
+            let mut at = GenericsLimits::DEFAULT;
+            set(&mut at, charged);
+            let run = analyze_for_test(&parsed.program, at);
+            assert!(
+                run.diagnostics.items().is_empty(),
+                "{name} = {charged} (the charged amount) must be accepted: {:?}",
+                run.diagnostics.semantic_ids()
+            );
+            let mut below = GenericsLimits::DEFAULT;
+            set(&mut below, charged - 1);
+            let run = analyze_for_test(&parsed.program, below);
+            let hits: Vec<_> = run
+                .diagnostics
+                .items()
+                .iter()
+                .filter(|d| d.message.contains(message))
+                .collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "{name} = {} must give exactly one `{message}` diagnostic: {:?}",
+                charged - 1,
+                run.diagnostics.items()
+            );
+            assert_eq!(hits[0].code, codes::GENERICS_SEMA_PENDING, "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_inference_is_charged_and_its_interning_stays_bounded() {
+        // A call whose inference fails (conflicting arguments for one type parameter) is charged to L8 before
+        // it runs, and whatever it interns goes through the bounded interning path: the instance count it
+        // reaches is enforced by L3 exactly like any other.
+        use crate::generics::GenericsLimits;
+        let prefix = "record Box<T> { v: T }\nfn two<T>(a: T, b: T) -> Box<T> { return Box::<T> { v: a } }\n";
+        let good = format!("{prefix}fn main() {{ let x = two(1, 2) }}\n");
+        // The failing call differs from the successful one only in its conflicting second argument, and no other
+        // inference (no generic literal or constructor) is involved, so any extra charge is the failed call's.
+        let bad = format!("{prefix}fn main() {{\n let x = two(1, 2)\n let y = two(1, true)\n}}\n");
+        let run_of = |src: &str, limits| {
+            let (_, p) = pura_parser::parse_source("t.pr", src);
+            assert!(!p.diagnostics.has_errors());
+            analyze_for_test(&p.program, limits)
+        };
+        let g = run_of(&good, GenericsLimits::DEFAULT);
+        assert!(g.diagnostics.items().is_empty());
+        let b = run_of(&bad, GenericsLimits::DEFAULT);
+        assert!(
+            b.diagnostics
+                .items()
+                .iter()
+                .any(|d| d.message.contains("conflicting types for type parameter")),
+            "{:?}",
+            b.diagnostics.items()
+        );
+        // A generic call is charged its function's cost plus its argument count, before inference runs; the
+        // failing call adds exactly that to the successful program's total.
+        let call_cost = g.generic_func_costs[0] + 2;
+        assert!(
+            call_cost > 2 && g.infer_work >= call_cost,
+            "{call_cost} / {}",
+            g.infer_work
+        );
+        assert_eq!(
+            b.infer_work,
+            g.infer_work + call_cost,
+            "the failing call must be charged its full cost before it runs"
+        );
+        // One unit below what the failing program charges: the L8 diagnostic, exactly once.
+        let mut l8 = GenericsLimits::DEFAULT;
+        l8.max_inference_work = b.infer_work - 1;
+        let r = run_of(&bad, l8);
+        let hits = r
+            .diagnostics
+            .items()
+            .iter()
+            .filter(|d| d.message.contains("generic inference work limit exceeded"))
+            .count();
+        assert_eq!(hits, 1, "{:?}", r.diagnostics.items());
+        // The failed inference interns nothing speculatively: its conflicting parameter becomes the error type
+        // and no instance is created from it, so the instance set is exactly the successful program's.
+        assert_eq!(b.instances, g.instances);
+        // Every instance still goes through the L3-checked interning path: with one less, the program is
+        // rejected with the controlled L3 diagnostic (the first over-limit instance may be reported at more
+        // than one resolution site), and with the exact count it is not.
+        let mut l3 = GenericsLimits::DEFAULT;
+        l3.max_distinct_instantiations = u32::try_from(b.instances).unwrap();
+        assert!(!run_of(&bad, l3).diagnostics.items().iter().any(|d| d
+            .message
+            .contains("too many distinct generic instantiations")));
+        l3.max_distinct_instantiations = u32::try_from(b.instances - 1).unwrap();
+        let r = run_of(&bad, l3);
+        assert!(r
+            .diagnostics
+            .items()
+            .iter()
+            .any(|d| d.code == codes::GENERICS_SEMA_PENDING
+                && d.message
+                    .contains("too many distinct generic instantiations")));
+    }
+
+    // ---- TypeExpr Inc-2: generic enum payloads that are open applications (cross-feature) ----
+    #[test]
+    fn open_application_enum_match_bind_and_field_access() {
+        // Instantiate a generic enum with an open-application payload, match it, bind the payload
+        // (`Box<Int>`), and access its field — the substituted payload type flows through match + field
+        // access. (This audits the semantic path only.)
+        ok("record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
+            fn unwrap(o: Opt<Int>) -> Int { return match o { None => 0, Some(b) => b.v } }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_application_enum_non_exhaustive_match_is_rejected() {
+        // Omitting the `None` arm leaves the generic enum's signature uncovered — fail-closed.
+        err_has(
+            "record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
+             fn f(o: Opt<Int>) -> Int { return match o { Some(b) => b.v } }\nfn main() {}",
+            codes::MATCH_NOT_EXHAUSTIVE,
+        );
+    }
+
+    #[test]
+    fn open_application_enum_payload_type_mismatch_is_rejected() {
+        // The bound payload `b` is `Box<Int>` (a composite), not `Int`; `b == 0` is a type error — the
+        // substituted payload type is enforced on the real path.
+        err_has(
+            "record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
+             fn f(o: Opt<Int>) -> Bool { return match o { None => false, Some(b) => b == 0 } }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    // ---- TypeExpr Inc-3: open applications in generic function signatures (body types) ----
+    #[test]
+    fn open_app_function_param_passthrough() {
+        // A generic function with an open-application parameter/return; pass-through type-checks
+        // (`Ty::OpenApp` has structural identity).
+        ok("record Box<T> { v: T }\nfn id<T>(x: Box<T>) -> Box<T> { return x }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_app_function_field_access_yields_component() {
+        // Field access on an open-application parameter yields the substituted component type (`T`).
+        ok("record Box<T> { v: T }\nfn get<T>(x: Box<T>) -> T { return x.v }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_app_function_equatable_bound_allows_eq() {
+        // `Box<T>` is Equatable iff `T` is: a bounded parameter permits `==` (symbolic capability).
+        ok("record Box<T> { v: T }\n\
+            fn eq<T: Equatable>(a: Box<T>, b: Box<T>) -> Bool { return a == b }\nfn main() {}");
+    }
+
+    #[test]
+    fn open_app_function_unbounded_eq_is_rejected() {
+        // Without the bound, `Box<T>` is not Equatable -> `==` is rejected (fail-closed).
+        err_has(
+            "record Box<T> { v: T }\nfn eq<T>(a: Box<T>, b: Box<T>) -> Bool { return a == b }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn open_app_function_wrong_application_return_is_rejected() {
+        // Returning a different open application than declared is a type error (pass-through identity).
+        err_has(
+            "record Box<T> { v: T }\nrecord Cup<T> { v: T }\n\
+             fn f<T>(x: Box<T>) -> Cup<T> { return x }\nfn main() {}",
+            codes::RETURN_TYPE,
+        );
+    }
+
+    #[test]
+    fn open_app_function_recursive_caps_terminate_and_reject() {
+        // Capability derivation over a recursive open application terminates (cycle fail-closed) and `==`
+        // is rejected.
+        err_has(
+            "record Bad<T> { n: Bad<T> }\nfn f<T>(x: Bad<T>) -> Bool { return x == x }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    #[test]
+    fn generic_body_capabilities_do_not_leak_across_functions() {
+        // Regression: a parameter's capabilities are scoped to its own generic body. An unbounded `T`
+        // must be rejected for `==` even when another generic function declared `T: Equatable` — no stale
+        // memoized body-scoped capabilities. Checked in both declaration orders.
+        err_has(
+            "fn a<T: Equatable>(x: T, y: T) -> Bool { return x == y }\n\
+             fn b<T>(x: T, y: T) -> Bool { return x == y }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+        err_has(
+            "fn b<T>(x: T, y: T) -> Bool { return x == y }\n\
+             fn a<T: Equatable>(x: T, y: T) -> Bool { return x == y }\nfn main() {}",
+            codes::OPERAND_TYPE,
+        );
+    }
+
+    // ---- TypeExpr Inc-4: nested open-application symbolic bound entailment (deferred) ----
+    #[test]
+    fn nested_open_app_entailment_accepts_sufficient_bound() {
+        // `Pair<U, U>` is `Hashable` iff `U` is; `U: Hashable` satisfies `Box<X: Hashable>`.
+        ok(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+            record Outer<U: Hashable> { o: Box<Pair<U, U>> }\nfn main() {}",
+        );
+    }
+
+    #[test]
+    fn nested_open_app_entailment_rejects_insufficient_bound() {
+        // `U: Equatable` is insufficient: `Pair<U, U>` is not `Hashable`, so `Box<Pair<U, U>>` is rejected.
+        err_has(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+             record Outer<U: Equatable> { o: Box<Pair<U, U>> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn nested_open_app_entailment_declaration_order_independent() {
+        // The deferred validation runs after all members resolve, so declaration order does not matter.
+        err_has(
+            "record Outer<U: Equatable> { o: Box<Pair<U, U>> }\nrecord Box<X: Hashable> { b: X }\n\
+             record Pair<A, B> { x: A, y: B }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn nested_open_app_caps_do_not_leak_between_declarations() {
+        // `Ok` computes `Pair<U, U>` caps with `U: Hashable`; a later `Bad` with `U: Equatable` must NOT
+        // inherit the earlier `Hashable` result (declaration-time memo isolation) and is rejected.
+        err_has(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+             record Ok<U: Hashable> { o: Box<Pair<U, U>> }\n\
+             record Bad<U: Equatable> { o: Box<Pair<U, U>> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn nested_open_app_entailment_terminates_on_recursion() {
+        // Deferred symbolic derivation over a self-referential nested application TERMINATES (cycle fails
+        // closed), so the `Hashable` bound is not satisfied and the declaration is rejected.
+        err_has(
+            "record Box<X: Hashable> { b: X }\nrecord Loop<T: Hashable> { n: Box<Loop<T>> }\nfn main() {}",
+            codes::GENERICS_SEMA_PENDING,
+        );
+    }
+
+    #[test]
+    fn non_generic_programs_unaffected() {
+        // The gate must not disturb ordinary non-generic programs.
+        ok("record P { x: Int }\nfn main() { let p = P { x: 1 }\n print(p) }");
+        ok("enum E { A, B(Int) }\nfn main() { let e = E::B(1)\n print(e) }");
+    }
+
     // ---- A1.1 records: semantic checks (positive + negative) ----
 
     #[test]
@@ -2237,7 +6454,7 @@ mod tests {
 
     #[test]
     fn recursive_record_is_rejected() {
-        // Direct self-reference by value has no finite representation (D-5).
+        // Direct self-reference by value has no finite representation.
         err_has(
             "record Node { next: Node }\nfn main() {}",
             codes::RECURSIVE_RECORD,
@@ -2348,7 +6565,7 @@ mod tests {
 
     #[test]
     fn recursive_enum_is_rejected() {
-        // Direct self-reference through a variant payload has no finite representation (D-5).
+        // Direct self-reference through a variant payload has no finite representation.
         err_has(
             "enum E { Nil, Cons(E) }\nfn main() {}",
             codes::RECURSIVE_RECORD,
@@ -2390,7 +6607,7 @@ mod tests {
 
     #[test]
     fn match_payload_aware_non_exhaustive_is_rejected() {
-        // `Online(true) | Offline` leaves `Online(false)` uncovered (C04 payload-aware, fail-closed).
+        // `Online(true) | Offline` leaves `Online(false)` uncovered (payload-aware, fail-closed).
         err_has(
             "enum Status { Offline, Online(Bool) }\nfn main() { let x = match Status::Offline { Offline => 0, Online(true) => 1 } }",
             codes::MATCH_NOT_EXHAUSTIVE,
@@ -2464,7 +6681,7 @@ mod tests {
 
     #[test]
     fn composite_equality_is_accepted_same_type_and_equatable() {
-        // CP6: structural `==`/`!=` on records/enums of the SAME nominal type type-checks to `Bool`
+        // Structural `==`/`!=` on records/enums of the SAME nominal type type-checks to `Bool`
         // (Equatable always holds in A1). Nested composites too.
         ok("record P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }");
         ok("enum E { A, B }\nfn main() { let c = E::A != E::B }");

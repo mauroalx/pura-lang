@@ -1,7 +1,9 @@
 # Bytecode Verification
 
-**Status:** IMPLEMENTED (M0.3 step 7). Crate: `pura-bytecode` (module `verify`). **Execution** is the
-VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
+**Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
+composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
+(module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
+The only accepted format is v4; v1–v3 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -44,8 +46,9 @@ are represented; an **infinite-but-valid loop is accepted** — the verifier doe
 termination and must not reject a program merely for not terminating.
 
 ### 3. Definite register initialization (the core safety guarantee)
-A conservative, **fixpoint "must" dataflow**. The entry state initializes parameters `[0, arity)`
-(type unknown — the v1 format carries no signatures) and leaves the rest uninitialized. The transfer
+A conservative, **fixpoint "must" dataflow**. The entry state initializes parameters `[0, arity)` with
+the types declared in the function's signature (authoritative since format v2; in a generic function a
+parameter may have an abstract type `Param(k)` or an open application) and leaves the rest uninitialized. The transfer
 function marks an instruction's destination initialized with its result type. At control-flow joins
 the states are combined by **intersection** (`meet`): a register is initialized only if initialized on
 **every** incoming path. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
@@ -53,20 +56,21 @@ convergence). After convergence, a final pass checks that every reachable instru
 registers initialized on all paths reaching it; otherwise **`UseOfUninitializedRegister`**. An
 uninitialized register is **not** `Unit`, `nil`, or any language value.
 
-### 4. Static type safety where the v1 format permits
+### 4. Static type safety
 Each register carries an abstract type in the two-point lattice `Ty(ValTy) ⊐ Unknown` ("not yet
 reached in the fixpoint" is the absence of a frame, not a type). `LoadConst` gives the constant's
 exact type; the typed opcodes give their result types (`IntArith` → `Int`, comparisons → `Bool`, …);
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
-- **accepts** an `Unknown` type (a parameter, a call result, or a join of two different concrete
-  types) but records a **`VmObligation::DynamicTypeCheck`** — the VM **must** check the runtime type.
+- **accepts** an `Unknown` type — with authoritative signatures this is only a **join of two different
+  concrete types** (parameters and call results are typed from the signatures) — but records a
+  **`VmObligation::DynamicTypeCheck`**; the VM **must** check the runtime type.
 
 No gap is left to silent assumption: definite initialization is always enforced, and every
 unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
 
-## Algorithm & complexity (VP13 — resource safety)
+## Algorithm & complexity (resource safety)
 
 The initialization frame is a **sparse map** of only the registers written in the function **body**;
 parameters are an implicit baseline (`r < arity`), resolved on lookup. Crucially, **no structure is
@@ -83,17 +87,17 @@ a *separate* concern from decoder **load limits** (see *Limit layers*). An expli
 configurable admissibility budget; its default thresholds are **ratified provisionally for M0**
 (revisable per milestone), **not** hard-coded here.
 
-## Native-contract binding and the execution boundary (VP12 / VP16)
+## Native-contract binding and the execution boundary
 
 `verify(module, natives)` returns a **`Verified<'a>`** witness that borrows **both the module and the
 native registry** immutably for `'a`. Consequences:
 
-- **No forgery / no silent invalidation (VP16).** The struct's fields are private and it has no public
+- **No forgery / no silent invalidation.** The struct's fields are private and it has no public
   constructor, so a `Verified` can only come from `verify`. Because it holds shared borrows, **neither
   the module nor the registry can be mutated or replaced** while the witness lives; obligations are
   exposed only as a shared slice, so a consumer cannot remove or alter them. Two `compile_fail`
   doctests pin this (a forged literal and a mutate-while-borrowed both fail to compile).
-- **Single source of native contracts (VP12).** The witness carries the exact registry it was verified
+- **Single source of native contracts.** The witness carries the exact registry it was verified
   against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The future VM must execute
   against a registry **equal** to that one — same `NativeIdx` identity/ordering, arity, and return
   types — so the native contracts used at execution match those used at verification. The compiler,
@@ -105,18 +109,21 @@ is safe to run without runtime resource controls. The verifier is **not** a sand
 obligations (require a `Verified`, match the registry, discharge every obligation) are tracked as a
 pending work item; **an undischarged obligation is not evidence of safe execution.**
 
-## VM obligations (VP15)
+## VM obligations
 
 Each obligation names the function, instruction, and the operand/condition it concerns:
 
 | Obligation | Identifies | The VM must |
 |------------|-----------|-------------|
 | `DynamicTypeCheck { func, pc, reg, expected }` | a typed operand / condition read of a statically-unknown-typed register | check `reg`'s runtime type is `expected` |
-| `CallArgumentTypes { func, pc, base, argc }` | a call's argument window `[base, base+argc)` | check each argument against the callee's runtime signature |
-| `CallReturnType { func, pc }` | a call result whose type the v1 format does not carry | own the returned value's runtime type |
+| `CallArgumentTypes { func, pc, base, argc }` | a call with a statically-unknown argument type, or a native call whose parameter types the registry does not pin down (e.g. variadic `print`) | check each argument against the callee's / native's runtime contract |
+| `CallReturnType { func, pc }` | **reserved; not emitted** — call result types are known from the declared return types | — |
 
-These cover typed operations, conditions, calls, arguments, returns, and native calls to the extent
-the v1 metadata allows; the rest is the callee's/native's runtime signature, which the VM holds.
+The VM additionally checks argument and return types at every call boundary, independently of these
+obligations: a non-generic function's concrete signature is resolved once, by verification, in the frozen
+universe and kept by the witness (`Verified::closed_signature`), so each boundary check is a constant-time
+comparison with no per-call resolution; a generic function's types are resolved per activation under the
+metered resolution budget.
 
 ## Limit layers (unchanged separation)
 
@@ -126,13 +133,81 @@ The four limit responsibilities from [bytecode-encoding.md](bytecode-encoding.md
 **(4) execution limits** (VM, M0.4). The verifier bounds its own memory/CPU but does **not** substitute
 decoder load limits.
 
+## Generic (v4) verification — implementation candidate
+
+A generic module is verified in a fixed order; every step fails closed with a specific `VerifyError`:
+
+1. **Structural pre-pass.** Type-parameter count per declaration (L1), the number of serialized instances
+   that apply a generic definition (L3), non-empty code and signature/arity consistency per function, and every serialized type
+   expression — parameter scope, base range, exact application arity, `App` nesting depth (L4) —
+   validated **iteratively** before anything recurses over it. Call targets and type-argument counts,
+   and construction `TypeRef`s (an open reference is barred in a non-generic function), are checked here.
+   A non-generic function must have an empty open-type table (`OpenTableInNonGeneric`, also for modules
+   built directly rather than decoded); this is checked before the table is traversed.
+2. **Definitions.** The definition graph must be acyclic, counting bases nested inside application
+   arguments (`Box<Node>` inside `Node` is recursion). Every type application in a field/payload slot
+   must **entail** its base's declared bounds, using the definition's own parameter bounds.
+3. **Growth check.** A parameter-level weighted graph over every application site (slots, signatures,
+   open tables, call type arguments) must have no reachable strictly-positive-weight cycle, so the
+   instantiation closure is finite. This check is sound and conservative: it rejects some programs that
+   would in fact terminate.
+4. **Signatures and calls.** Every application in a function signature or open table entails the bounds
+   with the function's parameter bounds; each call type argument also satisfies the callee's bound.
+5. **Frozen canonical universe.** The serialized instance table is re-validated and extended by a
+   bounded worklist from explicit roots: serialized instances (processed even when already interned),
+   closed slot and signature applications, `TypeRef::Instance` constructions, closed generic calls, and
+   every non-generic function. Each instance's capabilities and bound entailment are checked.
+6. **Function bodies.** A generic function is verified **once** with its parameters abstract. Its symbolic
+   types live in a function-scoped canonical arena: one identity per structure, never entered into the
+   concrete universe, never visible outside the verifier. A capability-gated operation on an abstract type
+   is allowed only through the declared bounds. `ValueEq`/`ValueCmp`/`CompositeEq` require the **same**
+   static type exactly. `Move`/`Return` preserve the exact type. A conflicting control-flow join in a
+   generic body is rejected. Each call to a generic callee substitutes the call's type arguments into the
+   callee's signature.
+
+**Capability derivation** (what a type itself provides) is compositional: the capabilities of `base<args…>`
+depend only on `base` and the capability sets of its arguments. It is memoized on exactly that key and
+computed with an explicit stack, so long definition chains cannot exhaust the host stack, and shared or
+argument-duplicating definitions cannot cause exponential work. It is kept separate from bound entailment.
+
+**Budgets** are aggregate per module and charged before the work they guard: L5 type-expression nodes
+(serialized nodes plus canonical nodes created during verification; a lookup or interning hit is free),
+L6 distinct concrete instantiations of **generic** functions (non-generic functions do not consume it),
+one L7 counter for growth analysis, closure construction and canonicalization, L9 capability-derivation
+steps, and L10 generic metadata bytes. L3 counts distinct concrete instances of **generic** definitions
+(serialized plus closure-generated); the trivial instance `App(d, [])` of a non-generic definition does not
+consume it (there is at most one per definition, and it still pays L10). The decoder applies the same rule to
+the serialized table, after bounding the declared table size by L3 plus the number of non-generic
+definitions.
+
+**Supported depth configuration.** Decoding, verification, runtime resolution and the derived
+`Clone`/`Eq`/`Hash`/`Debug`/`Drop` of type expressions recurse once per application level, so the configured
+application depth (L4, default 32) must not exceed `MAX_SUPPORTED_INSTANTIATION_DEPTH` (256). The supported
+minimum thread stack is 2 MiB; the ceiling is exercised in debug and release builds on 2 MiB and 1 MiB threads (the
+measured margins are host-dependent evidence, not a universal guarantee). A larger configured value is rejected
+(`DecodeError::UnsupportedLimit` / `VerifyError::UnsupportedLimit`) before any input is processed; it is never
+clamped. A type expression built in memory deeper than the configured limit is rejected by the verifier's iterative
+pre-pass; encoding, cloning or dropping such a host-built value recurses and is the host's responsibility.
+
+**Execution boundary.** The verifier's frozen universe travels with the witness
+(`Verified::frozen_instances`, `Verified::type_resolver`). The VM resolves every type against that universe,
+never against the serialized table alone, and never adds an instance to it. Each activation carries its own
+type environment, resolved by its caller. A resolution that finds no instance is the controlled
+`InstanceNotFound`. Each resolution site is bounded by `max_resolve_work` (L13), and its work is also charged
+to the global step budget. A generic **entry point** is refused (`UnsupportedGenerics`): it has no caller to
+supply type arguments. The VM executes everything else the verifier accepts, including modules relying on
+closure-generated instances.
+
 ## Known gaps (documented, not silent)
 
-- **Partial static typing (KL-0013).** The v1 format has no function/parameter signatures, so types of
-  parameters and of `Call`/`CallNative` results are `Unknown` and become `DynamicTypeCheck`
-  obligations. Return-type compatibility across calls is likewise a VM obligation. Strengthening this
-  statically would require carrying signatures in the format — a future format revision,
-  not done here.
+- **Joins of different concrete types** remain statically `Unknown` and become `DynamicTypeCheck`
+  obligations; native argument types not pinned by the registry become `CallArgumentTypes` obligations.
+  (The historical KL-0013 statement — "no signatures" — describes the M0 v1 format, which the current pipeline
+  rejects.)
+- **Growth check is conservative:** it rejects some generic programs that would in fact terminate.
+- **Staged acceptance:** a program accepted by semantic analysis can still be rejected here (e.g. expanding
+  instantiation, or the closure exceeding an aggregate budget); a verified module can still fail at run time
+  under the VM's limits; a generic entry point is refused by the VM.
 - The verifier does not prove termination (by design).
 
 ## Testing
@@ -143,13 +218,13 @@ const index out of range; invalid call argument range; `Call` and `CallNative` a
 native index; invalid jump target; invalid fallthrough; a structurally invalid **unreachable**
 instruction; a verifiable type mismatch; empty function; and the `Verified` witness.
 
-Complementary review regressions (VP13–VP16): **huge `num_registers`** (`u32::MAX`) with an
+Complementary review regressions: **huge `num_registers`** (`u32::MAX`) with an
 uninitialized high-register read is rejected cheaply, and with a valid high-register write/read
 verifies — **no allocation proportional to `num_registers`** (these would OOM under a dense frame);
 **a loop-body write does not justify an invalid read on the first iteration**; a **backedge to the
 entry** instruction preserves parameter initialization yet does not justify a header read of a
 body-only register; **nested joins with multiple predecessors** verify; `CallArgumentTypes` /
-`CallReturnType` / `DynamicTypeCheck` obligations identify func/pc/operand. Two `compile_fail`
+`DynamicTypeCheck` obligations identify func/pc/operand (and `CallReturnType` is no longer emitted). Two `compile_fail`
 doctests pin witness integrity (no forged literal; no mutate-while-borrowed).
 
 `pura-compile` integration test (`tests/verify_real.rs`): real compiled M0 programs verify, decoded
@@ -157,6 +232,11 @@ modules verify identically (origin-independence), and a tampered real module (in
 read) is rejected. No auxiliary VM is used — structural/semantic verification is kept distinct from
 execution, which is exercised separately by the **M0.4 runtime** (whose evidence is bounded by its
 tested classes). Finite tests are not a proof of total robustness.
+
+Generic (v4) verification is covered by `pura-bytecode/src/verify_generic/tests.rs` (closure, growth,
+entailment, shared bodies, every generic budget at its exact boundary, malformed tables and references, and
+the acceptance cases for round-trip, truncation, scope and forward references), by decoder tests in
+`encode.rs`, and end to end by the generic runtime and pipeline conformance fixtures.
 
 ## References
 

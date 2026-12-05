@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use pura_bytecode::{FuncIdx, Reg, ValTy};
+use pura_bytecode::{FuncIdx, InstanceArg, Reg, ValTy};
 
 use crate::error::VmError;
 use crate::limits::Limits;
@@ -23,6 +23,10 @@ pub struct Frame {
     pub pc: usize,
     /// The caller register that receives this frame's return value.
     pub return_dst: Reg,
+    /// This activation's generic type environment: the concrete canonical type argument of each of the
+    /// function's type parameters (`Param(k)` ↦ `tenv[k]`), resolved by the caller at the call site. Empty for
+    /// a non-generic function. Owned by the activation, so nested and recursive calls never share it.
+    pub tenv: Vec<InstanceArg>,
 }
 
 impl Frame {
@@ -50,6 +54,7 @@ impl Frame {
             registers: vec![Slot::Uninitialized; num_registers as usize],
             pc: 0,
             return_dst,
+            tenv: Vec::new(),
         })
     }
 
@@ -115,15 +120,15 @@ impl Frame {
     }
 }
 
-/// The VM execution state: the call stack, the **aggregate** active-register count (R2), and the
-/// global instruction-step counter (R3). Batch 1 held only the entry frame; Batch 2 pushes/pops
+/// The VM execution state: the call stack, the **aggregate** active-register count, and the
+/// global instruction-step counter. Batch 1 held only the entry frame; Batch 2 pushes/pops
 /// callee frames, keeping `active_registers` consistent across every push and pop.
 #[derive(Debug, Default)]
 pub struct ExecState {
     pub stack: Vec<Frame>,
     /// Sum of `registers.len()` across all active frames (kept in sync by `push`/`pop`).
     pub active_registers: u64,
-    /// Global instruction counter — never reset per frame (R3).
+    /// Global instruction counter — never reset per frame.
     pub steps: u64,
 }
 

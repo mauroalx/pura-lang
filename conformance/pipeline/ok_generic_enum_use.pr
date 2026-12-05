@@ -1,0 +1,2 @@
+enum Opt<T> { None, Some(T) }
+fn main() { let a: Opt<Int> = Opt::Some(1) }

@@ -1,0 +1,7 @@
+fn u() { print(1); }
+fn main() {
+  let eq = u() == u();
+  let ne = u() != u();
+  print(eq);
+  print(ne);
+}

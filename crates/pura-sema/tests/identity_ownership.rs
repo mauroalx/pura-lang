@@ -1,4 +1,4 @@
-//! A1-R05 — structural identity-ownership guarantee at the **public** boundary (runtime half).
+//! Structural identity-ownership guarantee at the **public** boundary (runtime half).
 //!
 //! This is an EXTERNAL crate: it can use only `pura-sema`'s public API, which is exactly the
 //! "accessible construction path". It proves at runtime that an identifier produced by a *foreign*

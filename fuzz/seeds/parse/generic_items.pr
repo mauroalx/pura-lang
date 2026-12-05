@@ -1,0 +1,13 @@
+record Box<T> { value: T }
+record Pair<A, B> { first: A, second: B }
+enum Opt<T> { None, Some(T) }
+fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair { first: p.second, second: p.first } }
+fn max<T: Comparable>(a: T, b: T) -> T { if a > b { return a } return b }
+fn show<T: Printable + Equatable>(x: T) { print(x) }
+fn main() {
+    let b = Box::<Box<Int>> { value: Box { value: 1 } }
+    let o = Opt::<Int>::None
+    let s = Opt::Some(3)
+    match s { Opt::Some(v) => print(v), Opt::None => print(0) }
+    print(max::<Int>(1, 2) < 3)
+}

@@ -181,6 +181,11 @@ signatures are explicit.**
 values and closures are A2. Specialization is deferred and evidence-gated.
 
 **Equality and hashing (three categories — composite hashing IS adopted).**
+- **Equatable primitives:** every primitive is `Equatable` — `Int`, `Float`, `Bool`, `String`, and `Unit`. For
+  `Unit`, `() == ()` is `true` and `() != ()` is `false` (the type has a single value); operand evaluation and side
+  effects are preserved. `Equatable` is consistent across **direct**, **generic** (a parameter bounded `Equatable`),
+  and **structural** (a `Unit` field or payload) equality. `Unit` is **not** `Hashable` and **not** `Comparable`
+  (no ordering).
 - **Initially hashable primitives:** `Int`, `Bool`, `String`. `Float` is **not** `Hashable` in Alpha (NaN/−0.0
   semantics); **`Char` is not introduced** as a type here.
 - **Derived eligible composites:** a **record** is `Hashable` **iff every field type is `Hashable` and stable**

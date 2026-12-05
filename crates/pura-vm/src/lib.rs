@@ -21,6 +21,8 @@ pub mod value;
 
 #[cfg(test)]
 mod functional_tests;
+#[cfg(test)]
+mod generic_tests;
 
 pub use error::VmError;
 pub use exec::run;

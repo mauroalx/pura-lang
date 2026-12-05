@@ -1,0 +1,17 @@
+record Box<T> { v: T }
+enum Opt<T> { None, Some(T) }
+record Slot<T> { item: Opt<T>, label: String }
+record Holder { b: Box<Int> }
+fn fill<T>(x: T) -> Slot<T> { return Slot::<T> { item: Opt::<T>::Some(x), label: "full" } }
+fn get(s: Slot<Int>) -> Int { return match s.item { Some(v) => v, None => 0 } }
+fn main() {
+    let h: Holder = Holder { b: Box::<Int> { v: 10 } }
+    var total: Int = 0
+    var i: Int = 0
+    while i < 3 {
+        total = total + get(fill::<Int>(h.b.v + i))
+        i = i + 1
+    }
+    print(total)
+    print(fill::<Bool>(true))
+}

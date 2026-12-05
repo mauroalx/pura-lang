@@ -1,0 +1,9 @@
+// Acyclic generic definitions: a forward reference, nested applications and a shared dependency.
+record B { a: A<Int>, p: Pair<A<Int>, A<Bool>> }
+record A<T> { v: T }
+record Pair<X, Y> { x: X, y: Y }
+record C<T> { first: A<T>, second: A<T> }
+fn main() {
+    let c = C::<Int> { first: A::<Int> { v: 1 }, second: A::<Int> { v: 2 } }
+    print(c.first.v + c.second.v)
+}

@@ -1,6 +1,7 @@
 # Bytecode Instruction Set and Model
 
-**Status:** IMPLEMENTED (M0) — the in-memory **model, instruction set, and constant pool**
+**Status:** IMPLEMENTED (M0; extended through bytecode **v4** — composite and generic opcodes, Alpha A1.1–A1.3
+implementation candidate, EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
 (M0.3 step 2, crate `pura-bytecode`); **encoding/decoding** (step 6), the **verifier** (step 7),
 **source mapping** (step 8), and **execution** (the register VM, M0.4) are all implemented.
 Spec: `MILESTONE_0.md` §7, RFC-0002.
@@ -58,14 +59,24 @@ documents its operands, register effects, preconditions, and possible failures.
 | `BoolEq`/`StrEq { ne, dst, a, b }` | `== / !=` on Bool / String | String by exact content |
 | `Jump { target }` | unconditional | target = instruction index |
 | `JumpIfFalse { cond, target }` | branch if `cond` false | lowers `if`/`while`/short-circuit |
-| `Call { func, base, argc, dst }` | call Pura function | calling convention above |
+| `Call { func, base, argc, dst, targs }` | call Pura function | calling convention above; `targs` are the callee's type arguments in the caller's scope (`0` for a non-generic callee) |
 | `CallNative { native, base, argc, dst }` | generic native call (RFC-0019) | native resolved at runtime; no Rust pointers in bytecode |
 | `Return { src }` | return value or `Unit` | |
+| `NewRecord { dst, ty, field_regs }` | construct a record | `ty` is a `TypeRef`: `Instance(i)` (closed instance-table id) or `Open(e)` (entry of the function's open-type table, resolved in the activation's type environment) |
+| `GetField { dst, src, field_idx }` / `SetField { target, field_idx, value }` | read / write a record field | `SetField` is copy-on-write (other bindings are unaffected) |
+| `NewEnum { dst, ty, variant, arg_regs }` | construct an enum value | `ty` as for `NewRecord` |
+| `GetTag { dst, src }` / `GetPayload { … }` / `MatchDispatch { … }` | enum variant tag, payload extraction, match dispatch | payload extraction from the wrong variant is rejected at run time |
+| `CompositeEq { ne, dst, a, b }` | structural `==`/`!=` on records and enums | resource-bounded; same static type required |
+| `ValueEq { ne, dst, a, b }` | value-polymorphic `==`/`!=` (type parameters, open applications) | structural, IEEE `NaN != NaN`; operand type must be Equatable |
+| `ValueCmp { op, dst, a, b }` | value-polymorphic ordering | `Int` signed, `Float` IEEE (ordered comparisons with `NaN` are false), `String` by Unicode scalar; operand type must be Comparable |
 
 ## Module model
 
-- `BytecodeModule { format_version, consts: ConstPool, functions: Vec<FunctionChunk> }`.
-- `FunctionChunk { name, arity, num_registers, code: Vec<Instr> }`.
+- `BytecodeModule { format_version, consts: ConstPool, type_defs, instances, functions: Vec<FunctionChunk> }` —
+  `type_defs` are record/enum definitions (with type parameters and their capability bounds); `instances` is
+  the closed canonical instance table.
+- `FunctionChunk { name, arity, num_registers, generic_params, params_ty, ret_ty, type_exprs, code: Vec<Instr> }`
+  — the signature is authoritative; `type_exprs` is the function's open-type table.
 
 ## Invariants
 
