@@ -119,8 +119,11 @@ Each obligation names the function, instruction, and the operand/condition it co
 | `CallArgumentTypes { func, pc, base, argc }` | a call with a statically-unknown argument type, or a native call whose parameter types the registry does not pin down (e.g. variadic `print`) | check each argument against the callee's / native's runtime contract |
 | `CallReturnType { func, pc }` | **reserved; not emitted** — call result types are known from the declared return types | — |
 
-The VM additionally checks argument and return types at every call boundary against the verified
-signatures (closed types resolved in the verifier's frozen universe), independently of these obligations.
+The VM additionally checks argument and return types at every call boundary, independently of these
+obligations: a non-generic function's concrete signature is resolved once, by verification, in the frozen
+universe and kept by the witness (`Verified::closed_signature`), so each boundary check is a constant-time
+comparison with no per-call resolution; a generic function's types are resolved per activation under the
+metered resolution budget.
 
 ## Limit layers (unchanged separation)
 

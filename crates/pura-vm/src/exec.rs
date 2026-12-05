@@ -307,15 +307,16 @@ pub(crate) fn execute(
     // the verifier's assumption that a parameter register holds its declared type is always honored.
     // (Supplying fewer arguments than parameters leaves the remaining parameter registers
     // uninitialized, which is itself a controlled read error if the body uses them.)
+    // The entry function is non-generic (refused above otherwise): its parameter types are the ones the
+    // verifier resolved in the frozen universe, read without re-resolving them.
+    let (entry_params, _) = verified
+        .closed_signature(entry)
+        .ok_or(VmError::InstanceNotFound {
+            func: entry.0,
+            pc: 0,
+        })?;
     for (i, v) in args.iter().enumerate() {
-        // A verified module's closed signature always resolves; an unresolvable entry (impossible for a
-        // `Verified` module) leaves the verifier's static guarantee in force — the runtime re-check is
-        // simply skipped, it is never a new acceptance path.
-        if let Some(expected) = entry_fn
-            .params_ty
-            .get(i)
-            .and_then(|te| resolver.resolve(te))
-        {
+        if let Some(&expected) = entry_params.get(i) {
             if v.ty() != expected {
                 return Err(VmError::ArgTypeMismatch {
                     func: entry.0,
@@ -555,17 +556,34 @@ pub(crate) fn execute(
                 // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
                 // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
                 // equals `argc` (arity verified; signature/arity consistency verified).
+                // A non-generic callee's concrete parameter types were resolved once by verification in the
+                // frozen universe: each argument check is a constant-time comparison, with no per-call
+                // resolution work (the argument window itself is charged to the step budget above).
+                let closed_params = match &generic_params {
+                    Some(_) => None,
+                    None => Some(
+                        verified
+                            .closed_signature(func)
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?
+                            .0,
+                    ),
+                };
                 for (i, v) in argvals.iter().enumerate() {
-                    // A generic callee's parameter types were substituted above and are always checked. A
-                    // non-generic callee's closed parameter type is resolved against the frozen universe; a
-                    // verified module always resolves, and skipping an unresolvable entry (impossible here)
-                    // leaves the verifier's guarantee in force rather than creating an acceptance path.
-                    let expected = match &generic_params {
-                        Some(ps) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                    // A generic callee's parameter types were substituted above; a non-generic callee's come
+                    // from its verified signature. Both are always checked.
+                    let expected = match (&generic_params, closed_params) {
+                        (Some(ps), _) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
                             func: func_id,
                             pc: pcu,
                         })?),
-                        None => callee.params_ty.get(i).and_then(|te| resolver.resolve(te)),
+                        (None, Some(ps)) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                            func: func_id,
+                            pc: pcu,
+                        })?),
+                        (None, None) => None,
                     };
                     if let Some(expected) = expected {
                         if v.ty() != expected {
@@ -671,7 +689,21 @@ pub(crate) fn execute(
                 } else {
                     None
                 };
-                if let Some(ret_ty) = generic_ret.or_else(|| resolver.resolve(&this_fn.ret_ty)) {
+                // A generic function's return type was resolved (metered) above; a non-generic function's is
+                // its verified signature's, read without re-resolving it.
+                let ret_ty = match generic_ret {
+                    Some(t) => Some(t),
+                    None => Some(
+                        verified
+                            .closed_signature(FuncIdx(func_id))
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?
+                            .1,
+                    ),
+                };
+                if let Some(ret_ty) = ret_ty {
                     if result.ty() != ret_ty {
                         return Err(VmError::ReturnTypeMismatch {
                             func: func_id,

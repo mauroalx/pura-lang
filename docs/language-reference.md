@@ -292,8 +292,9 @@ exactly its declared bound.
 ### 12.3 Limits and staged checks
 
 - At most 16 type parameters per declaration; application nesting depth at most 32; at most 4,096 distinct
-  concrete instances of generic definitions per program (non-generic records and enums do not count). Exceeding
-  a limit is `semantic:E0031`.
+  concrete instances of generic definitions per program (non-generic records and enums do not count); at most
+  65,536 type-expression nodes in the compiled program, counted after expansion (a type that reuses another,
+  such as nested `Pair<T, T>`, can grow quickly). Exceeding a limit is `semantic:E0031`.
 - A record or enum definition, generic or not, that refers to itself — directly, through other definitions, or
   through a type argument (`record List<T> { head: T, tail: List<T> }`, `record Node { b: Box<Node> }`) — is
   rejected (`semantic:E0024`), whether or not it is ever instantiated. Recursive generic **functions** are

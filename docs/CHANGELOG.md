@@ -57,6 +57,15 @@
   - Ordering on `String` (`<`, `<=`, `>`, `>=`) outside generic code compiled to an internal error; it now
     lowers to `ValueCmp` (lexicographic by Unicode scalar value).
   - The decoder reports a type parameter inside a closed instance entry as `OpenInstance`.
+  - Lowering could expand a type that the semantic model shares (for example `dup(dup(…dup(1)…))` with
+    `dup<T>(x: T) -> Pair<T, T>`) into a tree of about 2^n nodes before any limit applied, exhausting memory
+    on small programs. Each type expression's expanded size is now computed without building it and charged
+    against the type-expression node budget (65,536) first; such programs get `semantic:E0031`.
+  - Calls and returns of non-generic functions re-resolved their closed parameter and return types on every
+    execution, work proportional to the signature size that the step budget did not count. The VM now checks
+    them against the signature verification resolved once (`Verified::closed_signature`).
+  - The decoder applies the application-depth limit to instance-table entries built through references, as the
+    verifier does.
   - A generic record or enum whose definition refers to itself (directly, indirectly or through a type
     argument) was accepted by semantic analysis when never instantiated and then rejected only by bytecode
     verification as a cyclic type definition; semantic analysis now rejects it at the declaration

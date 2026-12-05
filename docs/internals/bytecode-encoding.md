@@ -74,8 +74,9 @@ that need a later section — instance-table bases and references, construction 
 resolved after their sections close; a reference out of range is a controlled `DecodeError` there, or a
 `VerifyError` for checks owned by the verifier (application base range, arity, parameter scope). Decoder
 limits (`DecodeLimits`) include the generic budgets L1, L3 (applications of generic definitions; the
-declared table size is bounded first), L4 (configured value at most `MAX_SUPPORTED_INSTANTIATION_DEPTH`),
-L5 and L10, all checked before the work they guard.
+declared table size is bounded first), L4 (configured value at most `MAX_SUPPORTED_INSTANTIATION_DEPTH`;
+applied to inline type expressions and to instance-table entries, whose depth is one more than their deepest
+referenced entry), L5 and L10, all checked before the work they guard.
 
 ## Safe decoding (NORMATIVE, §7/§11)
 

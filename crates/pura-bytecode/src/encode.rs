@@ -1035,8 +1035,25 @@ pub fn decode_with_limits(
     let mut instances: Vec<InstanceEntry> = Vec::new();
     let mut seen: std::collections::HashSet<InstanceEntry> = std::collections::HashSet::new();
     let mut n_generic: u32 = 0;
+    // L4 for the table itself: an entry's depth is one more than its deepest referenced entry (references
+    // point strictly earlier, so their depths are known); the same rule the verifier applies.
+    let mut depths: Vec<u32> = Vec::new();
     for idx in 0..n_instances {
         let e = dec_instance_entry(&mut r, &mut acct, idx)?;
+        let depth = e
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                InstanceArg::InstanceRef(j) => depths.get(*j as usize).copied(),
+                InstanceArg::Prim(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if depth > limits.max_instantiation_depth {
+            return Err(DecodeError::InstantiationTooDeep);
+        }
+        depths.push(depth);
         let trivial = e.args.is_empty()
             && type_defs
                 .get(e.base as usize)
@@ -3153,5 +3170,44 @@ mod tests {
     fn supported_depth_ceiling_is_the_ratified_value() {
         // The boundary tests derive from the constant; this pins the ratified value itself.
         assert_eq!(crate::MAX_SUPPORTED_INSTANTIATION_DEPTH, 256);
+    }
+
+    #[test]
+    fn instance_table_depth_is_bounded_at_decode_exactly() {
+        // A serialized chain `Box<Int>`, `Box<Box<Int>>`, … built through instance references: the entry
+        // at position i has depth i + 1. With the default L4 (32), 32 entries decode and 33 are
+        // InstantiationTooDeep; with a configured L4 of 5, 5 entries decode and 6 do not.
+        let chain = |n: u32| {
+            let mut m = BytecodeModule::new();
+            m.type_defs = vec![TypeDef::Record {
+                name: "Box".into(),
+                params: vec![CapabilityBits::empty()],
+                fields: vec![("v".into(), TypeExpr::Param(0))],
+            }];
+            m.instances = (0..n)
+                .map(|i| InstanceEntry {
+                    base: 0,
+                    args: vec![if i == 0 {
+                        InstanceArg::Prim(PrimTy::Int)
+                    } else {
+                        InstanceArg::InstanceRef(i - 1)
+                    }],
+                })
+                .collect();
+            let mut f = FunctionChunk::new("main", 0);
+            f.code = vec![Instr::Return { src: None }];
+            m.functions.push(f);
+            encode(&m).unwrap()
+        };
+        assert!(decode(&chain(32)).is_ok());
+        assert_eq!(
+            decode(&chain(33)).unwrap_err(),
+            DecodeError::InstantiationTooDeep
+        );
+        assert!(decode_with(&chain(5), |l| l.max_instantiation_depth = 5).is_ok());
+        assert_eq!(
+            decode_with(&chain(6), |l| l.max_instantiation_depth = 5).unwrap_err(),
+            DecodeError::InstantiationTooDeep
+        );
     }
 }

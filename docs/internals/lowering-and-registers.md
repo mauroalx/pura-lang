@@ -47,6 +47,11 @@ Lowering reads the resolved semantic model only; it never re-infers types.
 - **`match`** lowers to `GetTag`, comparison/branch chains and `GetPayload`; on a concrete generic enum instance the
   payload types are substituted from the model. `match` on an open application is rejected earlier by semantic
   analysis.
+- **Type-expression node budget.** The bytecode `TypeExpr` has no instance-reference form, so a closed type the
+  semantic model shares as a DAG is serialized as a tree. Lowering computes each type's expanded node count
+  (once per instance, memoized for open applications, saturating arithmetic) and charges it against the
+  module's node budget (65,536, the decoder's unit) **before** building it; a program that would exceed it is
+  rejected with one `semantic:E0031` instead of being materialized.
 - Anything outside this subset fails closed with an internal-consistency diagnostic (`semantic:E0026`) rather
   than being lowered incorrectly. Determinism is checked by byte-identical recompilation of every pipeline
   fixture.

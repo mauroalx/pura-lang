@@ -2308,3 +2308,129 @@ fn acceptance_signature_introduced_composite_joins_the_closure_through_the_insta
     );
     assert_eq!(v.generated_instances(), 1);
 }
+
+// ---- Closure, join and arena-depth cases isolated by dedicated tests -------------------------------
+
+fn box_n(n: usize, inner: TypeExpr) -> TypeExpr {
+    (0..n).fold(inner, |t, _| app(0, vec![t]))
+}
+
+#[test]
+fn nested_argument_of_a_phantom_parameter_joins_the_closure() {
+    // Box<T>{v: T}; Wrapper<T>{b: Box<T>}; Tag<T>{x: Int} with T unused. f(x: Tag<Wrapper<Int>>):
+    // Wrapper<Int> is reachable only as a nested argument (no slot of Tag substitutes it), so the closure
+    // must visit nested arguments to reach it and then its field Box<Int>. Frozen: Tag<…>, Wrapper<Int>,
+    // Box<Int> = 3 generated instances.
+    let m = module(
+        vec![
+            rec("Box", vec![NONE], vec![p(0)]),
+            rec("Wrapper", vec![NONE], vec![app(0, vec![p(0)])]),
+            rec("Tag", vec![NONE], vec![int()]),
+        ],
+        vec![func(
+            "f",
+            vec![],
+            vec![app(2, vec![app(1, vec![int()])])],
+            unit(),
+            1,
+            vec![ret_unit()],
+        )],
+    );
+    assert_eq!(ok(&m), 3);
+}
+
+#[test]
+fn generic_caller_passing_a_join_conflict_to_a_concrete_parameter_is_rejected() {
+    // Inside f<T>, r2 is Int on one path and Bool on the other; passing it to g(x: Int) is the conflicting
+    // join a generic body must reject (it cannot be deferred as a runtime obligation there).
+    let g = func("g", vec![], vec![int()], unit(), 1, vec![ret_unit()]);
+    let f = func(
+        "f",
+        vec![NONE],
+        vec![p(0), boolean()],
+        unit(),
+        4,
+        vec![
+            Instr::JumpIfFalse {
+                cond: Reg(1),
+                target: CodeOffset(3),
+            },
+            Instr::LoadConst {
+                dst: Reg(2),
+                k: ConstIdx(0),
+            },
+            Instr::Jump {
+                target: CodeOffset(4),
+            },
+            Instr::LoadConst {
+                dst: Reg(2),
+                k: ConstIdx(1),
+            },
+            call(0, 2, 1, 3, vec![]),
+            ret_unit(),
+        ],
+    );
+    let mut m = module(vec![], vec![g, f]);
+    m.consts.intern(crate::Const::Int(1));
+    m.consts.intern(crate::Const::Bool(true));
+    assert_eq!(
+        err(&m),
+        VerifyError::OperandTypeMismatch {
+            what: "conflicting control-flow join in a generic function body"
+        }
+    );
+}
+
+#[test]
+fn closed_call_in_an_uninstantiated_generic_function_is_a_closure_root() {
+    // g<U>() -> Box<U> (never returns); f<T>() calls g::<Int>() and is itself never instantiated. The closed
+    // call is still a root, so (g, [Int]) is instantiated and its signature contributes Box<Int>.
+    let g = func(
+        "g",
+        vec![NONE],
+        vec![],
+        app(0, vec![p(0)]),
+        1,
+        vec![Instr::Jump {
+            target: CodeOffset(0),
+        }],
+    );
+    let f = func(
+        "f",
+        vec![NONE],
+        vec![],
+        unit(),
+        1,
+        vec![call(0, 0, 0, 0, vec![int()]), ret_unit()],
+    );
+    let m = module(vec![rec("Box", vec![NONE], vec![p(0)])], vec![g, f]);
+    assert_eq!(ok(&m), 1);
+}
+
+#[test]
+fn symbolic_application_depth_exact_boundary() {
+    // g<U>(x: Box<U>); f<T> calls g::<Box^k<T>> with an argument typed Box^(k+1)<T>. Substituting the type
+    // argument into g's parameter builds a symbolic application of depth k + 1 in f's arena: k = 31 (depth
+    // 32 = L4) is accepted, k = 32 (depth 33) is InstantiationTooDeep.
+    let mk = |k: usize| {
+        let g = func(
+            "g",
+            vec![NONE],
+            vec![app(0, vec![p(0)])],
+            unit(),
+            1,
+            vec![ret_unit()],
+        );
+        let f = func(
+            "f",
+            vec![NONE],
+            vec![box_n((k + 1).min(32), p(0))],
+            unit(),
+            2,
+            vec![call(0, 0, 1, 1, vec![box_n(k, p(0))]), ret_unit()],
+        );
+        module(vec![rec("Box", vec![NONE], vec![p(0)])], vec![g, f])
+    };
+    assert_eq!(ok(&mk(31)), 0);
+    assert_eq!(err(&mk(32)), VerifyError::InstantiationTooDeep);
+}

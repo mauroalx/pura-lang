@@ -2087,8 +2087,8 @@ impl Analyzer {
     /// Builds an open application `TypeExpr` (`App(base, args)`), resolving the base to a generic
     /// record/enum, checking arity, recursing into arguments, and discharging the **symbolic** bound
     /// entailment: each argument's symbolic capabilities (a `Param(k)` provides the enclosing
-    /// declaration's k-th bound; a closed type its derived capabilities; a nested open application is
-    /// conservatively treated as providing nothing — fail-closed; not refined in the current scope) must
+    /// declaration's k-th bound; a closed type its derived capabilities; a nested open application the
+    /// capabilities derived from its base and its arguments' symbolic capabilities) must
     /// satisfy the base parameter's declared bound. Depth/node limits were already enforced by the caller.
     fn build_open_app(
         &mut self,
@@ -2179,7 +2179,7 @@ impl Analyzer {
 
     /// The **symbolic** capability set an open type expression provides at declaration time: a `Param(k)`
     /// provides the enclosing declaration's declared k-th bound; a closed type its derived capabilities; a
-    /// nested open application provides nothing (conservative / fail-closed; not refined in the current scope).
+    /// nested open application provides what its base derives from its arguments' symbolic capabilities.
     fn field_symbolic_caps(
         &mut self,
         fty: &FieldTy,

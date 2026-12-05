@@ -985,7 +985,7 @@ fn resolution_work_is_charged_to_the_global_step_budget() {
     // Steps for mk_calls(1) (one per dispatched instruction, plus the call argument window, plus every
     // resolution unit):
     //   entry LoadConst 1; Call 1 + argc 1 + resolution 2; mk NewRecord 1 + 3; mk Return 1 + 3;
-    //   entry Return 1 (non-generic, closed: no resolution work)                     = 14
+    //   entry Return 1 (non-generic: its return type is the verified signature's) = 14
     // Without resolution charging it would be 6; so max_steps = 13 failing proves the 8 units are charged.
     let lim = |n: u64| Limits {
         max_steps: n,
@@ -1907,5 +1907,108 @@ fn step_room_stops_a_structural_comparison_before_the_equality_budget() {
     assert_eq!(
         exec_with(&m, 0, &[], &lim).0,
         Err(VmError::StepBudgetExceeded { max: through_base })
+    );
+}
+
+// ---- Non-generic call boundaries use the verified signatures (no per-call resolution) --------------
+
+/// `Pair<A, B>{a: A, b: B}` and the serialized chain `P0 = Pair<Int, Int>`, `P(i) = Pair<P(i-1), P(i-1)>`
+/// (`k` entries). The non-generic `f(x: P(k-1)) -> P(k-1)` (identity) — each closed type expands to
+/// `2^(k+1) - 1` nodes — is called in an endless loop by `main` (function 1); `k = 0` gives `f(x: Int) -> Int`
+/// as the control.
+fn shared_signature_loop(k: u32) -> BytecodeModule {
+    fn chain(k: u32) -> TypeExpr {
+        (0..k).fold(prim(PrimTy::Int), |t, _| app(0, vec![t.clone(), t]))
+    }
+    let mut m = BytecodeModule::new();
+    m.type_defs = vec![TypeDef::Record {
+        name: "Pair".into(),
+        params: vec![NONE, NONE],
+        fields: vec![("a".into(), p(0)), ("b".into(), p(1))],
+    }];
+    m.instances = (0..k)
+        .map(|i| {
+            let a = if i == 0 {
+                InstanceArg::Prim(PrimTy::Int)
+            } else {
+                InstanceArg::InstanceRef(i - 1)
+            };
+            InstanceEntry {
+                base: 0,
+                args: vec![a.clone(), a],
+            }
+        })
+        .collect();
+    let one = m.consts.intern(Const::Int(1));
+    let f = func("f", vec![], vec![chain(k)], chain(k), 1, vec![ret(0)]);
+    let mut code = vec![load(0, one.0)];
+    for i in 0..k {
+        code.push(Instr::NewRecord {
+            dst: Reg(i + 1),
+            ty: TypeRef::Instance(i),
+            field_regs: vec![Reg(i), Reg(i)],
+        });
+    }
+    let top = code.len() as u32;
+    code.push(call(0, k, 1, k + 2, vec![]));
+    code.push(Instr::Jump {
+        target: CodeOffset(top),
+    });
+    let main = func("main", vec![], vec![], prim(PrimTy::Unit), k + 3, code);
+    m.functions = vec![f, main];
+    m
+}
+
+#[test]
+fn verified_signature_matches_the_frozen_universe_resolution() {
+    // The witness's concrete signature of a non-generic function is exactly what resolving its closed types
+    // in the frozen universe gives; a generic function has none.
+    let m = shared_signature_loop(13);
+    let host = NativeHost::new();
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let resolver = v.type_resolver();
+    let (params, ret) = v.closed_signature(FuncIdx(0)).expect("non-generic");
+    assert_eq!(
+        params,
+        &[resolver.resolve(&m.functions[0].params_ty[0]).unwrap()][..]
+    );
+    assert_eq!(params, &[ValTy::Composite(12)][..]);
+    assert_eq!(ret, ValTy::Composite(12));
+    let g = BytecodeModule {
+        functions: vec![id_fn()],
+        ..BytecodeModule::new()
+    };
+    let vg = verify(&g, &reg).expect("verifies");
+    assert_eq!(vg.closed_signature(FuncIdx(0)), None);
+    assert_eq!(vg.closed_signature(FuncIdx(7)), None);
+}
+
+#[test]
+fn non_generic_call_cost_does_not_grow_with_signature_size() {
+    // Repeated calls of a non-generic function whose parameter and return types are 16,383-node closed types
+    // (k = 13) do the same per-step work as calls of `f(x: Int) -> Int`: the boundary check compares against the verified signature
+    // instead of re-resolving the closed type at every call and return. Both runs stop at the same step
+    // budget; before the fix the large signature took thousands of times longer for the same steps. The
+    // bound below (20×) leaves ample room for timing noise.
+    let host = NativeHost::new();
+    let reg = host.registry();
+    let lim = Limits {
+        max_steps: 100_000,
+        ..Limits::default()
+    };
+    let time = |k: u32| {
+        let m = shared_signature_loop(k);
+        let v = verify(&m, &reg).expect("verifies");
+        let t = std::time::Instant::now();
+        let r = crate::run(&v, &host, &mut std::io::sink(), &lim);
+        assert_eq!(r.err(), Some(VmError::StepBudgetExceeded { max: 100_000 }));
+        t.elapsed()
+    };
+    let control = time(0).max(std::time::Duration::from_millis(5));
+    let large = time(13);
+    assert!(
+        large < control * 20,
+        "large signature {large:?} vs control {control:?}"
     );
 }

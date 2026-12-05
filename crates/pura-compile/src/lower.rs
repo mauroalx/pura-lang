@@ -15,6 +15,7 @@
 //! and reset after each statement. Register *reuse* beyond this (e.g. liveness-based coloring) is a
 //! future optimization **[OF]**. A `Move` copies a value and is **not** an ownership transfer.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use pura_ast::{
@@ -81,16 +82,41 @@ struct TypeMap<'a> {
     funcs: u32,
     /// Structural index of the model's concrete instances, for resolving a substituted payload type.
     instances: HashMap<(GenericBase, Vec<Ty>), u32>,
+    /// Node count of each concrete instance's fully expanded type expression (`inst_sizes[i]` for
+    /// `Ty::Instance(i)`), computed once in topological order with saturating arithmetic. The bytecode
+    /// `TypeExpr` has no instance-reference form, so a closed type the model shares as a DAG is serialized as
+    /// a tree; these sizes let every expansion be charged **before** it is built.
+    inst_sizes: Vec<u64>,
+    /// Type-expression nodes still available to the module (the type-expression node budget, L5, in the
+    /// decoder's unit: one per primitive, parameter or application node).
+    remaining_nodes: Cell<u64>,
+    /// Set once an expansion did not fit the node budget; the module is then rejected with one diagnostic.
+    node_budget_exceeded: Cell<bool>,
 }
 
 impl<'a> TypeMap<'a> {
-    fn new(model: &'a SemanticModel) -> Self {
+    fn new(model: &'a SemanticModel, max_type_expr_nodes: u64) -> Self {
         let instances = model
             .instances()
             .iter()
             .enumerate()
             .map(|(i, d)| ((d.base, d.args.clone()), i as u32))
             .collect();
+        // Expanded sizes: an argument that is not an earlier instance (never the case in a valid model, whose
+        // instance table is topological) is charged as unbounded, so it can only fail closed.
+        let mut inst_sizes: Vec<u64> = Vec::with_capacity(model.instances().len());
+        for (i, d) in model.instances().iter().enumerate() {
+            let mut size = 1u64;
+            for a in &d.args {
+                let s = match *a {
+                    Ty::Instance(j) if (j as usize) < i => inst_sizes[j as usize],
+                    Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) => u64::MAX,
+                    _ => 1,
+                };
+                size = size.saturating_add(s);
+            }
+            inst_sizes.push(size);
+        }
         TypeMap {
             model,
             records: model.record_defs().len() as u32,
@@ -98,6 +124,69 @@ impl<'a> TypeMap<'a> {
             grecords: model.generic_records().len() as u32,
             funcs: model.functions().len() as u32,
             instances,
+            inst_sizes,
+            remaining_nodes: Cell::new(max_type_expr_nodes),
+            node_budget_exceeded: Cell::new(false),
+        }
+    }
+
+    /// Whether some type expression did not fit the node budget.
+    fn node_budget_exceeded(&self) -> bool {
+        self.node_budget_exceeded.get()
+    }
+
+    /// Charges `nodes` against the node budget before the expansion is built; `false` (and the exceeded
+    /// flag) when it does not fit.
+    fn charge_nodes(&self, nodes: u64) -> bool {
+        match self.remaining_nodes.get().checked_sub(nodes) {
+            Some(r) => {
+                self.remaining_nodes.set(r);
+                true
+            }
+            None => {
+                self.node_budget_exceeded.set(true);
+                false
+            }
+        }
+    }
+
+    /// Node count of `ty`'s expanded type expression without building it. Instances use the precomputed
+    /// sizes; open applications are memoized in `memo` (keyed by their index in `open_apps`), so shared
+    /// structure is counted in time linear in the distinct types, never by walking the expansion.
+    fn expanded_size(
+        &self,
+        ty: Ty,
+        open_apps: &[OpenAppData],
+        memo: &mut HashMap<u32, u64>,
+    ) -> u64 {
+        match ty {
+            Ty::Instance(i) => self.inst_sizes.get(i as usize).copied().unwrap_or(u64::MAX),
+            Ty::OpenApp(j) => {
+                if let Some(&s) = memo.get(&j) {
+                    return s;
+                }
+                let Some(d) = open_apps.get(j as usize) else {
+                    return u64::MAX;
+                };
+                let mut size = 1u64;
+                for a in &d.args {
+                    size = size.saturating_add(self.expanded_size(*a, open_apps, memo));
+                }
+                memo.insert(j, size);
+                size
+            }
+            _ => 1,
+        }
+    }
+
+    /// Node count of a generic declaration's open field/signature type, without building it.
+    fn field_size(&self, ft: &FieldTy) -> u64 {
+        match ft {
+            FieldTy::Param(_) => 1,
+            FieldTy::Closed(t) => self.expanded_size(*t, &[], &mut HashMap::new()),
+            FieldTy::App(_, xs) => xs
+                .iter()
+                .fold(1u64, |acc, x| acc.saturating_add(self.field_size(x))),
         }
     }
 
@@ -128,7 +217,18 @@ impl<'a> TypeMap<'a> {
     /// table is `open_apps` (empty outside a generic function). `Param(k)` stays the function's k-th
     /// parameter; an open application expands to `App(base, args)`; a closed instance expands to its full
     /// closed application. `None` for the poison type (never present in a valid model).
+    ///
+    /// Its expanded node count is charged against the module's node budget **before** it is built; `None` when
+    /// it does not fit (see [`TypeMap::node_budget_exceeded`]).
     fn ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
+        if !self.charge_nodes(self.expanded_size(ty, open_apps, &mut HashMap::new())) {
+            return None;
+        }
+        self.build_ty_expr(ty, open_apps)
+    }
+
+    /// Builds the expansion charged by [`TypeMap::ty_expr`].
+    fn build_ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
         if let Some(p) = prim_of(ty) {
             return Some(TypeExpr::Prim(p));
         }
@@ -141,7 +241,7 @@ impl<'a> TypeMap<'a> {
                 let d = self.model.instances().get(i as usize)?;
                 let mut args = Vec::with_capacity(d.args.len());
                 for a in &d.args {
-                    args.push(self.ty_expr(*a, open_apps)?);
+                    args.push(self.build_ty_expr(*a, open_apps)?);
                 }
                 Some(TypeExpr::App {
                     base: self.base_idx(d.base),
@@ -153,7 +253,7 @@ impl<'a> TypeMap<'a> {
                 let d = open_apps.get(j as usize)?;
                 let mut args = Vec::with_capacity(d.args.len());
                 for a in &d.args {
-                    args.push(self.ty_expr(*a, open_apps)?);
+                    args.push(self.build_ty_expr(*a, open_apps)?);
                 }
                 Some(TypeExpr::App {
                     base: self.base_idx(d.base),
@@ -164,15 +264,24 @@ impl<'a> TypeMap<'a> {
         }
     }
 
-    /// The bytecode type expression of a generic declaration's open field/signature type.
+    /// The bytecode type expression of a generic declaration's open field/signature type, charged against the
+    /// node budget before it is built (as [`TypeMap::ty_expr`]).
     fn field_expr(&self, ft: &FieldTy) -> Option<TypeExpr> {
+        if !self.charge_nodes(self.field_size(ft)) {
+            return None;
+        }
+        self.build_field_expr(ft)
+    }
+
+    /// Builds the expansion charged by [`TypeMap::field_expr`].
+    fn build_field_expr(&self, ft: &FieldTy) -> Option<TypeExpr> {
         match ft {
             FieldTy::Param(k) => u16::try_from(*k).ok().map(TypeExpr::Param),
-            FieldTy::Closed(t) => self.ty_expr(*t, &[]),
+            FieldTy::Closed(t) => self.build_ty_expr(*t, &[]),
             FieldTy::App(b, xs) => {
                 let mut args = Vec::with_capacity(xs.len());
                 for x in xs {
-                    args.push(self.field_expr(x)?);
+                    args.push(self.build_field_expr(x)?);
                 }
                 Some(TypeExpr::App {
                     base: self.base_idx(*b),
@@ -235,10 +344,32 @@ pub fn lower_module_with_budget(
     source: &str,
     budget: usize,
 ) -> LowerResult {
+    lower_module_with_limits(
+        program,
+        model,
+        consts,
+        source,
+        budget,
+        u64::from(pura_sema::generics::GenericsLimits::DEFAULT.max_type_expr_nodes),
+    )
+}
+
+/// Lowers a module with an explicit type-expression node budget: the total number of type-expression nodes
+/// the module serializes (L5, in the decoder's unit). Every type expression is charged before it is built,
+/// so a program whose shared types would expand past the budget is rejected with one controlled diagnostic
+/// instead of being materialized.
+pub(crate) fn lower_module_with_limits(
+    program: &Program,
+    model: &SemanticModel,
+    consts: &ConstValues,
+    source: &str,
+    budget: usize,
+    max_type_expr_nodes: u64,
+) -> LowerResult {
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
-    let tm = TypeMap::new(model);
+    let tm = TypeMap::new(model, max_type_expr_nodes);
     let internal = |msg: String| {
         Diagnostic::error(
             Category::Semantic,
@@ -254,6 +385,7 @@ pub fn lower_module_with_budget(
         for (fname, fty) in &rd.fields {
             match tm.ty_expr(*fty, &[]) {
                 Some(te) => fields.push((fname.clone(), te)),
+                None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
                     "internal: record `{}` field `{fname}` has no representable type",
                     rd.name
@@ -273,6 +405,7 @@ pub fn lower_module_with_budget(
             for pty in &v.payloads {
                 match tm.ty_expr(*pty, &[]) {
                     Some(te) => payloads.push(te),
+                    None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
                         "internal: enum `{}` variant `{}` has a payload with no representable type",
                         ed.name, v.name
@@ -295,6 +428,7 @@ pub fn lower_module_with_budget(
         for (fname, ft) in &gr.fields {
             match tm.field_expr(ft) {
                 Some(te) => fields.push((fname.clone(), te)),
+                None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
                     "internal: generic record `{}` field `{fname}` has no representable type",
                     gr.name
@@ -314,6 +448,7 @@ pub fn lower_module_with_budget(
             for ft in pts {
                 match tm.field_expr(ft) {
                     Some(te) => payloads.push(te),
+                    None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
                         "internal: generic enum `{}` variant `{vname}` has a payload with no representable type",
                         ge.name
@@ -410,7 +545,7 @@ pub fn lower_module_with_budget(
         if let Some((chunk, spans)) = lowered {
             module.functions.push(chunk);
             source_map.push_function(FunctionSpans::new(spans));
-        } else if !lw_had_errors {
+        } else if !lw_had_errors && !tm.node_budget_exceeded() {
             // Explicit diagnosis: never leave a valid program with a silently incomplete module.
             diagnostics.push(Diagnostic::error(
                 Category::Semantic,
@@ -419,6 +554,18 @@ pub fn lower_module_with_budget(
                 f.name.span,
             ));
         }
+    }
+    if tm.node_budget_exceeded() {
+        // One controlled diagnostic for the whole module: the generics limit family (L5).
+        diagnostics.push(Diagnostic::error(
+            Category::Semantic,
+            pura_sema::codes::GENERICS_SEMA_PENDING,
+            format!(
+                "type expressions exceed the type-expression node budget ({max_type_expr_nodes} nodes): \
+                 nested generic types expand to more nodes than the module can hold"
+            ),
+            Span::new(0, 0),
+        ));
     }
     LowerResult {
         module,
@@ -2506,5 +2653,141 @@ mod tests {
             assert_eq!(fa.code, fb.code);
             assert_eq!(fa.num_registers, fb.num_registers);
         }
+    }
+
+    // ---- Type-expression node budget (L5) at lowering ------------------------------------------------
+
+    /// Lowers `src` with an explicit type-expression node budget.
+    fn lower_limited(src: &str, max_nodes: u64) -> LowerResult {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse errors");
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        lower_module_with_limits(
+            &parsed.program,
+            &model,
+            &consts,
+            "t.pr",
+            DEFAULT_DIAGNOSTIC_BUDGET,
+            max_nodes,
+        )
+    }
+
+    /// Counts every type-expression node a module serializes — definition slots, function signatures,
+    /// open-type tables and call type arguments — one per primitive, parameter or application node. Written
+    /// independently of the lowering's own size computation.
+    fn serialized_type_nodes(m: &pura_bytecode::BytecodeModule) -> u64 {
+        fn count(t: &TypeExpr) -> u64 {
+            match t {
+                TypeExpr::App { args, .. } => 1 + args.iter().map(count).sum::<u64>(),
+                _ => 1,
+            }
+        }
+        let mut n = 0;
+        for d in &m.type_defs {
+            match d {
+                pura_bytecode::TypeDef::Record { fields, .. } => {
+                    n += fields.iter().map(|(_, t)| count(t)).sum::<u64>();
+                }
+                pura_bytecode::TypeDef::Enum { variants, .. } => {
+                    n += variants
+                        .iter()
+                        .flat_map(|v| v.payloads.iter())
+                        .map(count)
+                        .sum::<u64>();
+                }
+            }
+        }
+        for f in &m.functions {
+            n += f.params_ty.iter().map(count).sum::<u64>() + count(&f.ret_ty);
+            n += f.type_exprs.iter().map(count).sum::<u64>();
+            for i in &f.code {
+                if let Instr::Call { targs, .. } = i {
+                    n += targs.iter().map(count).sum::<u64>();
+                }
+            }
+        }
+        n
+    }
+
+    /// `dup` applied `n` times to a value: `Pair<…<Pair<Int, Int>>…>`, shared by the model, expanded as a
+    /// tree in the call type arguments.
+    fn dup_chain(n: usize) -> String {
+        format!(
+            "record Pair<A, B> {{ a: A, b: B }}\nfn dup<T>(x: T) -> Pair<T, T> {{ return Pair::<T, T> {{ a: x, b: x }} }}\n\
+             fn main() {{\n    let v = {}1{}\n}}\n",
+            "dup(".repeat(n),
+            ")".repeat(n)
+        )
+    }
+
+    /// The same nesting inside a generic body, where the shared types are open applications.
+    fn open_dup_chain(n: usize) -> String {
+        let body: String = (1..=n)
+            .map(|i| format!("    let a{i} = dup(a{})\n", i - 1))
+            .collect();
+        format!(
+            "record Pair<A, B> {{ a: A, b: B }}\nfn dup<T>(x: T) -> Pair<T, T> {{ return Pair::<T, T> {{ a: x, b: x }} }}\n\
+             fn g<T>(a0: T) {{\n{body}}}\nfn main() {{\n    g::<Int>(1)\n}}\n"
+        )
+    }
+
+    fn assert_exact_node_budget(src: &str) {
+        let full = lower(src);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        let n = serialized_type_nodes(&full.module);
+        // Exactly the serialized count fits; one less is the single controlled limit diagnostic.
+        let ok = lower_limited(src, n);
+        assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
+        assert_eq!(
+            pura_bytecode::encode(&ok.module).unwrap(),
+            pura_bytecode::encode(&full.module).unwrap()
+        );
+        let over = lower_limited(src, n - 1);
+        assert_eq!(
+            over.diagnostics.semantic_ids(),
+            vec!["semantic:E0031".to_string()]
+        );
+        // The decoder counts the same unit: the module decodes with an L5 of n and not n - 1.
+        let bytes = pura_bytecode::encode(&full.module).unwrap();
+        let limits = |l5: u64| pura_bytecode::DecodeLimits {
+            max_type_expr_nodes: l5,
+            ..pura_bytecode::DecodeLimits::default()
+        };
+        assert!(pura_bytecode::decode_with_limits(&bytes, &limits(n)).is_ok());
+        assert_eq!(
+            pura_bytecode::decode_with_limits(&bytes, &limits(n - 1)).unwrap_err(),
+            pura_bytecode::DecodeError::TypeExprBudget
+        );
+    }
+
+    #[test]
+    fn type_expression_node_budget_is_exact_for_shared_closed_types() {
+        assert_exact_node_budget(&dup_chain(10));
+    }
+
+    #[test]
+    fn type_expression_node_budget_is_exact_for_shared_open_applications() {
+        assert_exact_node_budget(&open_dup_chain(10));
+    }
+
+    #[test]
+    fn exponential_type_expansion_is_rejected_before_it_is_built() {
+        // A sub-kilobyte program whose shared type would expand to about 2^32 nodes (the deepest nesting
+        // semantic analysis accepts): rejected by the default budget with one diagnostic, without building
+        // the expansion — the test would otherwise exhaust memory. Same in a generic body.
+        for src in [dup_chain(32), open_dup_chain(30)] {
+            let r = lower(&src);
+            assert_eq!(
+                r.diagnostics.semantic_ids(),
+                vec!["semantic:E0031".to_string()]
+            );
+        }
+        // Under the default budget, nesting 15 fits and 16 does not.
+        assert!(!lower(&dup_chain(15)).diagnostics.has_errors());
+        assert_eq!(
+            lower(&dup_chain(16)).diagnostics.semantic_ids(),
+            vec!["semantic:E0031".to_string()]
+        );
     }
 }

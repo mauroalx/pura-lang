@@ -48,8 +48,8 @@ use crate::verify_generic::{
     CapsEval, Gen, Prepass, Scope, VTy,
 };
 use crate::{
-    const_in_range, func_in_range, offset_in_range, BytecodeModule, CapabilityBits, FunctionChunk,
-    InstanceArg, InstanceEntry, Instr, TypeDef, TypeExpr, TypeRef, TypeTag,
+    const_in_range, func_in_range, offset_in_range, BytecodeModule, CapabilityBits, FuncIdx,
+    FunctionChunk, InstanceArg, InstanceEntry, Instr, TypeDef, TypeExpr, TypeRef, TypeTag,
 };
 
 // ---- Native registry (injected; no frontend dependency, no per-name logic) --------------
@@ -542,6 +542,10 @@ pub enum VmObligation {
 
 // ---- Verification witness ---------------------------------------------------------------
 
+/// The concrete signature (parameter types, return type) of each function, indexed by function: `Some` for a
+/// non-generic function (resolved in the frozen universe), `None` for a generic one.
+type ClosedSignatures = Vec<Option<(Vec<ValTy>, ValTy)>>;
+
 /// Proof that a module passed verification **against a specific native registry**.
 ///
 /// It borrows **both** the module and the registry **immutably** for `'a`, so neither can be mutated
@@ -579,6 +583,10 @@ pub struct Verified<'a> {
     /// and never mutated afterwards; the witness borrows the module immutably, so this universe always
     /// belongs to exactly the module it was computed for.
     frozen: Vec<InstanceEntry>,
+    /// The concrete signature (parameter types, return type) of every non-generic function, resolved once by
+    /// verification in the frozen universe above (`None` for a generic function, whose signature depends on
+    /// each call's type arguments). Immutable, like the universe it was resolved in.
+    signatures: ClosedSignatures,
 }
 
 impl<'a> Verified<'a> {
@@ -618,6 +626,18 @@ impl<'a> Verified<'a> {
     #[must_use]
     pub fn frozen_instances(&self) -> &[InstanceEntry] {
         &self.frozen
+    }
+
+    /// The verified concrete signature of non-generic function `func`: its parameter types and return type,
+    /// resolved once during verification in the frozen universe. `None` for a generic function or an index
+    /// out of range. An executor checks call and return boundaries against it instead of re-resolving the
+    /// closed signature types on every call.
+    #[must_use]
+    pub fn closed_signature(&self, func: FuncIdx) -> Option<(&[ValTy], ValTy)> {
+        self.signatures
+            .get(func.0 as usize)?
+            .as_ref()
+            .map(|(ps, r)| (ps.as_slice(), *r))
     }
 
     /// A lookup-only resolver over [`Verified::frozen_instances`] — the single closed-type resolution an
@@ -782,17 +802,19 @@ pub(crate) fn verify_impl<'a>(
     stats.l7 = budget.l7;
     stats.l9 = budget.l9;
     stats.l10 = budget.l10;
-    let frozen = result?;
+    let (frozen, signatures) = result?;
     Ok(Verified {
         module,
         natives,
         obligations,
         frozen,
+        signatures,
     })
 }
 
 /// The generic well-formedness pipeline (fixed order, each step fail-closed) followed by the per-function
-/// analyses. Returns the frozen canonical instance universe on success.
+/// analyses. Returns the frozen canonical instance universe and the non-generic functions' concrete
+/// signatures (resolved in that universe) on success.
 fn verify_generic_and_functions(
     module: &BytecodeModule,
     natives: &NativeRegistry,
@@ -800,7 +822,7 @@ fn verify_generic_and_functions(
     budget: &mut Budget,
     stats: &mut PhaseStats,
     obligations: &mut Vec<VmObligation>,
-) -> Result<Vec<InstanceEntry>, VerifyError> {
+) -> Result<(Vec<InstanceEntry>, ClosedSignatures), VerifyError> {
     let defs = &module.type_defs;
     // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, every
     // serialized type expression (scope/arity/base/L4/L5/L10), generic instruction operands.
@@ -859,7 +881,7 @@ fn verify_generic_and_functions(
 
     // Concrete signatures of the non-generic functions (closed; resolved by lookup). A generic function's
     // signature is never shared across scopes: each caller substitutes its type arguments per call site.
-    let mut nongen: Vec<Option<(Vec<ValTy>, ValTy)>> = Vec::with_capacity(module.functions.len());
+    let mut nongen: ClosedSignatures = Vec::with_capacity(module.functions.len());
     for f in &module.functions {
         if f.is_generic() {
             nongen.push(None);
@@ -903,7 +925,10 @@ fn verify_generic_and_functions(
         }
     }
     std::mem::swap(&mut gen.budget, budget);
-    res.map(|()| gen.uni.frozen.entries)
+    // The signatures were borrowed by the per-function phase; the witness keeps its own copy (one clone of
+    // the non-generic signatures per verification).
+    let signatures = nongen.clone();
+    res.map(|()| (gen.uni.frozen.entries, signatures))
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or
