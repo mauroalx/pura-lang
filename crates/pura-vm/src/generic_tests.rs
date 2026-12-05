@@ -1,0 +1,1128 @@
+//! Runtime tests for generic (bytecode v4) execution: per-activation type environments, lookup-only
+//! resolution against the verified frozen universe, `ValueEq`/`ValueCmp`, and the L13 / global-step
+//! accounting. Every module is hand-built, verified, then executed; expected values and work counts are
+//! derived by hand from the semantics and the documented accounting units (the derivation sits next to each
+//! assertion).
+
+use std::io::Write;
+
+use pura_bytecode::{
+    verify, BytecodeModule, CapabilityBits, CmpOp, CodeOffset, Const, ConstIdx, EnumVariant,
+    FloatBits, FuncIdx, FunctionChunk, InstanceArg, InstanceEntry, Instr, NativeIdx, NumBinOp,
+    PrimTy, Reg, TypeDef, TypeExpr, TypeRef, TypeResolver, ValTy, Verified,
+};
+
+use crate::error::VmError;
+use crate::exec::{execute, resolve_arg, ResolveMeter};
+use crate::limits::Limits;
+use crate::native::NativeHost;
+use crate::value::Value;
+
+// ---- builders --------------------------------------------------------------------------------
+
+const NONE: CapabilityBits = CapabilityBits(0);
+const EQ: CapabilityBits = CapabilityBits::EQUATABLE;
+const CMP: CapabilityBits = CapabilityBits::COMPARABLE;
+const PRINT: CapabilityBits = CapabilityBits::PRINTABLE;
+
+fn p(k: u16) -> TypeExpr {
+    TypeExpr::Param(k)
+}
+fn prim(t: PrimTy) -> TypeExpr {
+    TypeExpr::Prim(t)
+}
+fn app(base: u32, args: Vec<TypeExpr>) -> TypeExpr {
+    TypeExpr::App { base, args }
+}
+
+/// `Box<T>{v: T}` (definition 0 in every module below).
+fn box_def() -> TypeDef {
+    TypeDef::Record {
+        name: "Box".into(),
+        params: vec![NONE],
+        fields: vec![("v".into(), p(0))],
+    }
+}
+
+fn func(
+    name: &str,
+    gp: Vec<CapabilityBits>,
+    params: Vec<TypeExpr>,
+    ret: TypeExpr,
+    nreg: u32,
+    code: Vec<Instr>,
+) -> FunctionChunk {
+    FunctionChunk {
+        name: name.into(),
+        arity: params.len() as u16,
+        num_registers: nreg,
+        generic_params: gp,
+        params_ty: params,
+        ret_ty: ret,
+        type_exprs: Vec::new(),
+        code,
+    }
+}
+
+fn call(f: u32, base: u32, argc: u16, dst: u32, targs: Vec<TypeExpr>) -> Instr {
+    Instr::Call {
+        func: FuncIdx(f),
+        base: Reg(base),
+        argc,
+        dst: Reg(dst),
+        targs,
+    }
+}
+fn load(dst: u32, k: u32) -> Instr {
+    Instr::LoadConst {
+        dst: Reg(dst),
+        k: ConstIdx(k),
+    }
+}
+fn ret(r: u32) -> Instr {
+    Instr::Return { src: Some(Reg(r)) }
+}
+
+/// `mk<T>(x: T) -> Box<T> { r1 := Box<T>{x}; return r1 }` — one open construction.
+fn mk_fn() -> FunctionChunk {
+    let mut f = func(
+        "mk",
+        vec![NONE],
+        vec![p(0)],
+        app(0, vec![p(0)]),
+        2,
+        vec![
+            Instr::NewRecord {
+                dst: Reg(1),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            },
+            ret(1),
+        ],
+    );
+    f.type_exprs = vec![app(0, vec![p(0)])];
+    f
+}
+
+/// `id<T>(x: T) -> T { return x }`.
+fn id_fn() -> FunctionChunk {
+    func("id", vec![NONE], vec![p(0)], p(0), 1, vec![ret(0)])
+}
+
+fn module(defs: Vec<TypeDef>, funcs: Vec<FunctionChunk>, consts: Vec<Const>) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    m.type_defs = defs;
+    m.functions = funcs;
+    for c in consts {
+        m.consts.intern(c);
+    }
+    m
+}
+
+/// Verify against the standard host registry, then execute function `entry` with `args`.
+fn exec_with(
+    m: &BytecodeModule,
+    entry: u32,
+    args: &[Value],
+    limits: &Limits,
+) -> (Result<Value, VmError>, String) {
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(m, &reg).expect("the module verifies");
+    let mut out: Vec<u8> = Vec::new();
+    let r = execute(&v, &host, FuncIdx(entry), args, &mut out, limits);
+    out.flush().ok();
+    (r, String::from_utf8(out).expect("utf-8 output"))
+}
+
+fn exec(m: &BytecodeModule, entry: u32) -> Result<Value, VmError> {
+    exec_with(m, entry, &[], &Limits::default()).0
+}
+
+/// The frozen-universe id of `base<args…>` for a module verified with the standard registry.
+fn id_of(m: &BytecodeModule, base: u32, args: Vec<InstanceArg>) -> u32 {
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v: Verified = verify(m, &reg).expect("the module verifies");
+    v.type_resolver()
+        .lookup(&InstanceEntry { base, args })
+        .expect("instance present in the frozen universe")
+}
+
+fn composite(v: &Value) -> (u32, Value) {
+    match v {
+        Value::Composite(c) => (c.type_idx, c.obj.field(0).expect("field 0")),
+        other => panic!("expected a composite, got {other:?}"),
+    }
+}
+
+// ---- generic calls, environments, identity ---------------------------------------------------
+
+#[test]
+fn generic_functions_run_at_primitive_and_composite_instantiations() {
+    // f0 id<T>; f1 mk<T>; f2 t_int() -> Int { id::<Int>(7) }; f3 t_box() -> Box<Int> { id::<Box<Int>>(mk::<Int>(7)) }.
+    let t_int = func(
+        "t_int",
+        vec![],
+        vec![],
+        prim(PrimTy::Int),
+        2,
+        vec![
+            load(0, 0),
+            call(0, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            ret(1),
+        ],
+    );
+    let t_box = func(
+        "t_box",
+        vec![],
+        vec![],
+        app(0, vec![prim(PrimTy::Int)]),
+        3,
+        vec![
+            load(0, 0),
+            call(1, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            call(0, 1, 1, 2, vec![app(0, vec![prim(PrimTy::Int)])]),
+            ret(2),
+        ],
+    );
+    let m = module(
+        vec![box_def()],
+        vec![id_fn(), mk_fn(), t_int, t_box],
+        vec![Const::Int(7)],
+    );
+    assert_eq!(exec(&m, 2), Ok(Value::Int(7)));
+    let boxed = exec(&m, 3).unwrap();
+    let box_int = id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]);
+    assert_eq!(composite(&boxed), (box_int, Value::Int(7)));
+}
+
+#[test]
+fn activation_environments_are_isolated_across_nested_calls() {
+    // outer<T>(x: T) -> Box<T> { b := Box<T>{x}; inner::<Box<T>>(b); r := Box<T>{x}; return r }. The nested
+    // activation runs with T' = Box<Int>; after it returns, outer's second construction must still resolve
+    // Box<T> under outer's own environment (T = Int) — a leaked environment would build Box<Box<Int>> and
+    // fail outer's return check.
+    let inner = func("inner", vec![NONE], vec![p(0)], p(0), 1, vec![ret(0)]);
+    let mut outer = func(
+        "outer",
+        vec![NONE],
+        vec![p(0)],
+        app(0, vec![p(0)]),
+        4,
+        vec![
+            Instr::NewRecord {
+                dst: Reg(1),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            },
+            call(0, 1, 1, 2, vec![app(0, vec![p(0)])]),
+            Instr::NewRecord {
+                dst: Reg(3),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            },
+            ret(3),
+        ],
+    );
+    outer.type_exprs = vec![app(0, vec![p(0)])];
+    let entry = func(
+        "entry",
+        vec![],
+        vec![],
+        app(0, vec![prim(PrimTy::Int)]),
+        2,
+        vec![
+            load(0, 0),
+            call(1, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            ret(1),
+        ],
+    );
+    let m = module(
+        vec![box_def()],
+        vec![inner, outer, entry],
+        vec![Const::Int(7)],
+    );
+    let r = exec(&m, 2).unwrap();
+    assert_eq!(
+        composite(&r),
+        (
+            id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]),
+            Value::Int(7)
+        )
+    );
+}
+
+#[test]
+fn recursive_generic_activations_keep_their_own_environment() {
+    // rec<T>(x: T, n: Int) -> Box<T>: if n == 0 return Box<T>{x}; otherwise run other::<Bool>(true) (which
+    // builds a Box<Bool>), recurse rec::<T>(x, n-1), then build and return Box<T>{x}. Three recursion levels
+    // interleaved with another instantiation; every level's construction must use its own T = Int.
+    let mut other = func(
+        "other",
+        vec![NONE],
+        vec![p(0)],
+        app(0, vec![p(0)]),
+        2,
+        vec![
+            Instr::NewRecord {
+                dst: Reg(1),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            },
+            ret(1),
+        ],
+    );
+    other.type_exprs = vec![app(0, vec![p(0)])];
+    let mut rec = func(
+        "rec",
+        vec![NONE],
+        vec![p(0), prim(PrimTy::Int)],
+        app(0, vec![p(0)]),
+        13,
+        vec![
+            load(2, 0), // 0: r2 := 0
+            Instr::IntCmp {
+                op: CmpOp::Eq,
+                dst: Reg(3),
+                a: Reg(1),
+                b: Reg(2),
+            }, // 1
+            Instr::JumpIfFalse {
+                cond: Reg(3),
+                target: CodeOffset(5),
+            }, // 2
+            Instr::NewRecord {
+                dst: Reg(4),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            }, // 3
+            ret(4),     // 4
+            load(5, 1), // 5: r5 := true
+            call(0, 5, 1, 6, vec![prim(PrimTy::Bool)]), // 6: other::<Bool>(true)
+            load(7, 2), // 7: r7 := 1
+            Instr::IntArith {
+                op: NumBinOp::Sub,
+                dst: Reg(8),
+                a: Reg(1),
+                b: Reg(7),
+            }, // 8
+            Instr::Move {
+                dst: Reg(9),
+                src: Reg(0),
+            }, // 9
+            Instr::Move {
+                dst: Reg(10),
+                src: Reg(8),
+            }, // 10
+            call(1, 9, 2, 11, vec![p(0)]), // 11: rec::<T>(x, n - 1)
+            Instr::NewRecord {
+                dst: Reg(12),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            }, // 12
+            ret(12),    // 13
+        ],
+    );
+    rec.type_exprs = vec![app(0, vec![p(0)])];
+    let entry = func(
+        "entry",
+        vec![],
+        vec![],
+        app(0, vec![prim(PrimTy::Int)]),
+        3,
+        vec![
+            load(0, 3),
+            load(1, 4),
+            call(1, 0, 2, 2, vec![prim(PrimTy::Int)]),
+            ret(2),
+        ],
+    );
+    let m = module(
+        vec![box_def()],
+        vec![other, rec, entry],
+        vec![
+            Const::Int(0),
+            Const::Bool(true),
+            Const::Int(1),
+            Const::Int(7),
+            Const::Int(3),
+        ],
+    );
+    let r = exec(&m, 2).unwrap();
+    assert_eq!(
+        composite(&r),
+        (
+            id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]),
+            Value::Int(7)
+        )
+    );
+}
+
+/// `Wrapper<T>{w: Box<T>}` is definition 1; only `Wrapper<Int>` is serialized, so `Box<Int>` is generated by
+/// the verifier's closure. `build() -> Bool` builds `Box<Int>` at runtime through `mk::<Int>`, wraps it, reads
+/// it back, and compares it with a second `mk::<Int>(7)` result.
+fn identity_module() -> BytecodeModule {
+    let wrapper = TypeDef::Record {
+        name: "Wrapper".into(),
+        params: vec![NONE],
+        fields: vec![("w".into(), app(0, vec![p(0)]))],
+    };
+    let build = func(
+        "build",
+        vec![],
+        vec![],
+        prim(PrimTy::Bool),
+        6,
+        vec![
+            load(0, 0),
+            call(0, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            Instr::NewRecord {
+                dst: Reg(2),
+                ty: TypeRef::Instance(0),
+                field_regs: vec![Reg(1)],
+            },
+            Instr::GetField {
+                dst: Reg(3),
+                src: Reg(2),
+                field_idx: 0,
+            },
+            call(0, 0, 1, 4, vec![prim(PrimTy::Int)]),
+            Instr::ValueEq {
+                ne: false,
+                dst: Reg(5),
+                a: Reg(3),
+                b: Reg(4),
+            },
+            ret(5),
+        ],
+    );
+    let mut m = module(
+        vec![box_def(), wrapper],
+        vec![mk_fn(), build],
+        vec![Const::Int(7)],
+    );
+    m.instances = vec![InstanceEntry {
+        base: 1,
+        args: vec![InstanceArg::Prim(PrimTy::Int)],
+    }];
+    m
+}
+
+#[test]
+fn serialized_and_generated_instances_share_one_identity() {
+    let m = identity_module();
+    // Box<Int> is generated (id 1, after the serialized Wrapper<Int> at id 0).
+    assert_eq!(id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]), 1);
+    assert_eq!(exec(&m, 1), Ok(Value::Bool(true)));
+    // When Box<Int> is serialized instead, runtime resolution returns that serialized id.
+    let mut ser = module(
+        vec![box_def()],
+        vec![
+            mk_fn(),
+            func(
+                "e",
+                vec![],
+                vec![],
+                app(0, vec![prim(PrimTy::Int)]),
+                2,
+                vec![
+                    load(0, 0),
+                    call(0, 0, 1, 1, vec![prim(PrimTy::Int)]),
+                    ret(1),
+                ],
+            ),
+        ],
+        vec![Const::Int(7)],
+    );
+    ser.instances = vec![InstanceEntry {
+        base: 0,
+        args: vec![InstanceArg::Prim(PrimTy::Int)],
+    }];
+    assert_eq!(composite(&exec(&ser, 1).unwrap()).0, 0);
+}
+
+#[test]
+fn printing_a_generated_instance_uses_the_frozen_universe() {
+    // print(mk::<Int>(5)): the value's type id names a generated instance, which the formatter must find.
+    let entry = func(
+        "entry",
+        vec![],
+        vec![],
+        prim(PrimTy::Unit),
+        3,
+        vec![
+            load(0, 0),
+            call(0, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            Instr::CallNative {
+                native: NativeIdx(0),
+                base: Reg(1),
+                argc: 1,
+                dst: Reg(2),
+            },
+            Instr::Return { src: None },
+        ],
+    );
+    let m = module(vec![box_def()], vec![mk_fn(), entry], vec![Const::Int(5)]);
+    let (r, out) = exec_with(&m, 1, &[], &Limits::default());
+    assert_eq!(r, Ok(Value::Unit));
+    assert_eq!(out, "Box { v: 5 }\n");
+}
+
+#[test]
+fn printing_through_a_printable_type_parameter() {
+    // pr<T: Printable>(x: T) { print(x) } at Int and at Box<Int>.
+    let pr = func(
+        "pr",
+        vec![PRINT],
+        vec![p(0)],
+        prim(PrimTy::Unit),
+        2,
+        vec![
+            Instr::CallNative {
+                native: NativeIdx(0),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(1),
+            },
+            Instr::Return { src: None },
+        ],
+    );
+    let entry = func(
+        "entry",
+        vec![],
+        vec![],
+        prim(PrimTy::Unit),
+        3,
+        vec![
+            load(0, 0),
+            call(1, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            call(0, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            call(1, 1, 1, 2, vec![app(0, vec![prim(PrimTy::Int)])]),
+            Instr::Return { src: None },
+        ],
+    );
+    let m = module(
+        vec![box_def()],
+        vec![mk_fn(), pr, entry],
+        vec![Const::Int(7)],
+    );
+    let (r, out) = exec_with(&m, 2, &[], &Limits::default());
+    assert_eq!(r, Ok(Value::Unit));
+    assert_eq!(out, "7\nBox { v: 7 }\n");
+}
+
+#[test]
+fn generic_enum_construction_and_match() {
+    // Opt<T> = None() | Some(T) (definition 1). some<T>(x) -> Opt<T>; none<T>() -> Opt<T>;
+    // unwrap_or<T>(o: Opt<T>, d: T) -> T { match o { Some(v) => v, _ => d } }.
+    let opt = TypeDef::Enum {
+        name: "Opt".into(),
+        params: vec![NONE],
+        variants: vec![
+            EnumVariant {
+                name: "None".into(),
+                payloads: vec![],
+            },
+            EnumVariant {
+                name: "Some".into(),
+                payloads: vec![p(0)],
+            },
+        ],
+    };
+    let opt_t = app(1, vec![p(0)]);
+    let mut some = func(
+        "some",
+        vec![NONE],
+        vec![p(0)],
+        opt_t.clone(),
+        2,
+        vec![
+            Instr::NewEnum {
+                dst: Reg(1),
+                ty: TypeRef::Open(0),
+                variant: 1,
+                arg_regs: vec![Reg(0)],
+            },
+            ret(1),
+        ],
+    );
+    some.type_exprs = vec![opt_t.clone()];
+    let mut none = func(
+        "none",
+        vec![NONE],
+        vec![],
+        opt_t.clone(),
+        1,
+        vec![
+            Instr::NewEnum {
+                dst: Reg(0),
+                ty: TypeRef::Open(0),
+                variant: 0,
+                arg_regs: vec![],
+            },
+            ret(0),
+        ],
+    );
+    none.type_exprs = vec![opt_t.clone()];
+    let unwrap_or = func(
+        "unwrap_or",
+        vec![NONE],
+        vec![opt_t, p(0)],
+        p(0),
+        3,
+        vec![
+            Instr::MatchDispatch {
+                scrutinee: Reg(0),
+                arms: vec![(1, CodeOffset(1))],
+                default: CodeOffset(3),
+            },
+            Instr::GetPayload {
+                dst: Reg(2),
+                src: Reg(0),
+                variant: 1,
+                slot: 0,
+            },
+            ret(2),
+            ret(1),
+        ],
+    );
+    let int = prim(PrimTy::Int);
+    let with_some = func(
+        "with_some",
+        vec![],
+        vec![],
+        int.clone(),
+        4,
+        vec![
+            load(0, 0),
+            call(0, 0, 1, 1, vec![int.clone()]),
+            load(2, 1),
+            call(2, 1, 2, 3, vec![int.clone()]),
+            ret(3),
+        ],
+    );
+    let with_none = func(
+        "with_none",
+        vec![],
+        vec![],
+        int.clone(),
+        4,
+        vec![
+            call(1, 0, 0, 1, vec![int.clone()]),
+            load(2, 1),
+            call(2, 1, 2, 3, vec![int]),
+            ret(3),
+        ],
+    );
+    let m = module(
+        vec![box_def(), opt],
+        vec![some, none, unwrap_or, with_some, with_none],
+        vec![Const::Int(7), Const::Int(9)],
+    );
+    assert_eq!(exec(&m, 3), Ok(Value::Int(7)));
+    assert_eq!(exec(&m, 4), Ok(Value::Int(9)));
+}
+
+// ---- ValueEq / ValueCmp semantics ----------------------------------------------------------------
+
+/// `eq<T: Equatable>(a, b) -> Bool { a == b }` (f0, with `ne` selecting `!=`) and an entry that loads two
+/// constants and calls `eq::<t>` (f1), or applies `ValueEq` directly (f2).
+fn value_eq_module(t: PrimTy, a: Const, b: Const, ne: bool) -> BytecodeModule {
+    // The pool deduplicates equal constants, so load the indices it returns.
+    let mut pool = pura_bytecode::ConstPool::new();
+    let (ka, kb) = (pool.intern(a).0, pool.intern(b).0);
+    let op = Instr::ValueEq {
+        ne,
+        dst: Reg(2),
+        a: Reg(0),
+        b: Reg(1),
+    };
+    let eq = func(
+        "eq",
+        vec![EQ],
+        vec![p(0), p(0)],
+        prim(PrimTy::Bool),
+        3,
+        vec![op.clone(), ret(2)],
+    );
+    let via_generic = func(
+        "via_generic",
+        vec![],
+        vec![],
+        prim(PrimTy::Bool),
+        3,
+        vec![
+            load(0, ka),
+            load(1, kb),
+            call(0, 0, 2, 2, vec![prim(t)]),
+            ret(2),
+        ],
+    );
+    let direct = func(
+        "direct",
+        vec![],
+        vec![],
+        prim(PrimTy::Bool),
+        3,
+        vec![load(0, ka), load(1, kb), op, ret(2)],
+    );
+    let mut m = module(vec![], vec![eq, via_generic, direct], vec![]);
+    // Intern positionally (the pool deduplicates equal constants, which would shift indices).
+    m.consts = pool;
+    m
+}
+
+fn f(x: f64) -> Const {
+    Const::Float(FloatBits::from_f64(x))
+}
+
+#[test]
+fn value_eq_primitive_semantics() {
+    let cases: Vec<(PrimTy, Const, Const, bool, bool)> = vec![
+        (PrimTy::Int, Const::Int(1), Const::Int(1), false, true),
+        (PrimTy::Int, Const::Int(1), Const::Int(2), false, false),
+        (PrimTy::Int, Const::Int(1), Const::Int(2), true, true),
+        (PrimTy::Float, f(f64::NAN), f(f64::NAN), false, false), // NaN ≠ NaN
+        (PrimTy::Float, f(f64::NAN), f(f64::NAN), true, true),
+        (PrimTy::Float, f(0.0), f(-0.0), false, true), // IEEE: 0.0 == -0.0
+        (
+            PrimTy::Str,
+            Const::Str("a".into()),
+            Const::Str("a".into()),
+            false,
+            true,
+        ),
+        (
+            PrimTy::Str,
+            Const::Str("a".into()),
+            Const::Str("b".into()),
+            false,
+            false,
+        ),
+        (
+            PrimTy::Bool,
+            Const::Bool(true),
+            Const::Bool(true),
+            false,
+            true,
+        ),
+        (
+            PrimTy::Bool,
+            Const::Bool(true),
+            Const::Bool(false),
+            false,
+            false,
+        ),
+        (PrimTy::Unit, Const::Unit, Const::Unit, false, true),
+        (PrimTy::Unit, Const::Unit, Const::Unit, true, false),
+    ];
+    for (t, a, b, ne, expected) in cases {
+        let m = value_eq_module(t, a.clone(), b.clone(), ne);
+        assert_eq!(
+            exec(&m, 1),
+            Ok(Value::Bool(expected)),
+            "generic {a:?} {b:?} ne={ne}"
+        );
+        assert_eq!(
+            exec(&m, 2),
+            Ok(Value::Bool(expected)),
+            "direct {a:?} {b:?} ne={ne}"
+        );
+    }
+}
+
+#[test]
+fn value_eq_composite_semantics_and_budget() {
+    // eq<T: Eq>(a, b) at Box<Int> / Box<Float>: structural, nominal, no allocation-identity shortcut.
+    let eq = func(
+        "eq",
+        vec![EQ],
+        vec![p(0), p(0)],
+        prim(PrimTy::Bool),
+        3,
+        vec![
+            Instr::ValueEq {
+                ne: false,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            ret(2),
+        ],
+    );
+    // entry(t): b1 := mk::<t>(k0); b2 := mk::<t>(k1); eq::<Box<t>>(b1, b2)  — or (b1, b1) when `same`.
+    let entry = |t: PrimTy, same: bool, ka: u32, kb: u32| {
+        func(
+            "entry",
+            vec![],
+            vec![],
+            prim(PrimTy::Bool),
+            6,
+            vec![
+                load(0, ka),
+                load(1, kb),
+                call(0, 0, 1, 2, vec![prim(t)]),
+                call(0, 1, 1, 3, vec![prim(t)]),
+                Instr::Move {
+                    dst: Reg(4),
+                    src: Reg(if same { 2 } else { 3 }),
+                },
+                Instr::Move {
+                    dst: Reg(3),
+                    src: Reg(2),
+                },
+                call(1, 3, 2, 5, vec![app(0, vec![prim(t)])]),
+                ret(5),
+            ],
+        )
+    };
+    let build = |t: PrimTy, a: Const, b: Const, same: bool| {
+        let mut pool = pura_bytecode::ConstPool::new();
+        let (ka, kb) = (pool.intern(a).0, pool.intern(b).0);
+        let mut m = module(
+            vec![box_def()],
+            vec![mk_fn(), eq.clone(), entry(t, same, ka, kb)],
+            vec![],
+        );
+        m.consts = pool;
+        m
+    };
+    assert_eq!(
+        exec(&build(PrimTy::Int, Const::Int(1), Const::Int(1), false), 2),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(
+        exec(&build(PrimTy::Int, Const::Int(1), Const::Int(2), false), 2),
+        Ok(Value::Bool(false))
+    );
+    // The same Box<Float>{NaN} object on both sides is still unequal (NaN field; no identity shortcut).
+    assert_eq!(
+        exec(&build(PrimTy::Float, f(f64::NAN), f(1.0), true), 2),
+        Ok(Value::Bool(false))
+    );
+    // Equality work is bounded: Box vs Box costs 2 units (the pair + its field) — 1 is a controlled error.
+    let m = build(PrimTy::Int, Const::Int(1), Const::Int(1), false);
+    let (r, _) = exec_with(
+        &m,
+        2,
+        &[],
+        &Limits {
+            max_eq_work: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Err(VmError::EqLimitExceeded { func: 1, pc: 0 }));
+    let (r, _) = exec_with(
+        &m,
+        2,
+        &[],
+        &Limits {
+            max_eq_work: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Ok(Value::Bool(true)));
+}
+
+/// `cmp<T: Comparable>(a, b) -> Bool { a <op> b }` (f0) with a generic entry (f1) and a direct one (f2).
+fn value_cmp_module(t: PrimTy, op: CmpOp, a: Const, b: Const) -> BytecodeModule {
+    // The pool deduplicates equal constants, so load the indices it returns.
+    let mut pool = pura_bytecode::ConstPool::new();
+    let (ka, kb) = (pool.intern(a).0, pool.intern(b).0);
+    let instr = Instr::ValueCmp {
+        op,
+        dst: Reg(2),
+        a: Reg(0),
+        b: Reg(1),
+    };
+    let cmp = func(
+        "cmp",
+        vec![CMP],
+        vec![p(0), p(0)],
+        prim(PrimTy::Bool),
+        3,
+        vec![instr.clone(), ret(2)],
+    );
+    let via_generic = func(
+        "via_generic",
+        vec![],
+        vec![],
+        prim(PrimTy::Bool),
+        3,
+        vec![
+            load(0, ka),
+            load(1, kb),
+            call(0, 0, 2, 2, vec![prim(t)]),
+            ret(2),
+        ],
+    );
+    let direct = func(
+        "direct",
+        vec![],
+        vec![],
+        prim(PrimTy::Bool),
+        3,
+        vec![load(0, ka), load(1, kb), instr, ret(2)],
+    );
+    let mut m = module(vec![], vec![cmp, via_generic, direct], vec![]);
+    m.consts = pool;
+    m
+}
+
+#[test]
+fn value_cmp_semantics() {
+    use CmpOp::{Eq as E, Ge, Gt, Le, Lt, Ne};
+    let s = |x: &str| Const::Str(x.into());
+    let cases: Vec<(PrimTy, CmpOp, Const, Const, bool)> = vec![
+        // Int: signed.
+        (PrimTy::Int, Lt, Const::Int(-1), Const::Int(1), true),
+        (PrimTy::Int, Lt, Const::Int(1), Const::Int(-1), false),
+        (
+            PrimTy::Int,
+            Ge,
+            Const::Int(i64::MIN),
+            Const::Int(i64::MAX),
+            false,
+        ),
+        (PrimTy::Int, Le, Const::Int(3), Const::Int(3), true),
+        // Float: IEEE — every ordered comparison with NaN is false; NaN != x is true.
+        (PrimTy::Float, Lt, f(f64::NAN), f(1.0), false),
+        (PrimTy::Float, Le, f(f64::NAN), f(1.0), false),
+        (PrimTy::Float, Gt, f(f64::NAN), f(1.0), false),
+        (PrimTy::Float, Ge, f(f64::NAN), f(f64::NAN), false),
+        (PrimTy::Float, E, f(f64::NAN), f(f64::NAN), false),
+        (PrimTy::Float, Ne, f(f64::NAN), f(f64::NAN), true),
+        (PrimTy::Float, Lt, f(1.5), f(2.5), true),
+        (PrimTy::Float, Le, f(-0.0), f(0.0), true),
+        // String: lexicographic by Unicode scalar value.
+        (PrimTy::Str, Lt, s("a"), s("b"), true),
+        (PrimTy::Str, Lt, s("Z"), s("a"), true), // U+005A < U+0061
+        (PrimTy::Str, Lt, s("z"), s("é"), true), // U+007A < U+00E9
+        (PrimTy::Str, Lt, s("\u{FF}"), s("\u{100}"), true), // 2-byte scalars keep scalar order
+        (PrimTy::Str, Lt, s("ab"), s("abc"), true), // a proper prefix is smaller
+        (PrimTy::Str, Lt, s(""), s("a"), true),
+        (PrimTy::Str, Gt, s("b"), s("a"), true),
+        (PrimTy::Str, Ge, s("a"), s("a"), true),
+        (PrimTy::Str, Ne, s("a"), s("a"), false),
+    ];
+    for (t, op, a, b, expected) in cases {
+        let m = value_cmp_module(t, op, a.clone(), b.clone());
+        assert_eq!(
+            exec(&m, 1),
+            Ok(Value::Bool(expected)),
+            "generic {a:?} {op:?} {b:?}"
+        );
+        assert_eq!(
+            exec(&m, 2),
+            Ok(Value::Bool(expected)),
+            "direct {a:?} {op:?} {b:?}"
+        );
+    }
+}
+
+// ---- L13 and the global step budget -----------------------------------------------------------------
+
+/// `entry() -> Box<Int>` calling `mk::<Int>(7)` `calls` times, returning the last result.
+fn mk_calls(calls: usize) -> BytecodeModule {
+    let mut code = vec![load(0, 0)];
+    for _ in 0..calls {
+        code.push(call(0, 0, 1, 1, vec![prim(PrimTy::Int)]));
+    }
+    code.push(ret(1));
+    module(
+        vec![box_def()],
+        vec![
+            mk_fn(),
+            func(
+                "entry",
+                vec![],
+                vec![],
+                app(0, vec![prim(PrimTy::Int)]),
+                2,
+                code,
+            ),
+        ],
+        vec![Const::Int(7)],
+    )
+}
+
+#[test]
+fn l13_bounds_each_resolution_site_exactly() {
+    // Resolution sites (unit = one node substituted, or one frozen-table lookup):
+    //   entry's call mk::<Int>: type argument `Int` (1) + mk's parameter type `T` under [Int] (1)      = 2
+    //   mk's NewRecord Open(Box<T>): `Box` node 1 + `T` node 1 + lookup 1                               = 3
+    //   mk's Return, declared Box<T>: 1 + 1 + 1                                                         = 3
+    // The largest single site needs 3. The sites total 8, yet L13 = 3 suffices: the budget is per site.
+    let m = mk_calls(1);
+    let lim = |n: u64| Limits {
+        max_resolve_work: n,
+        ..Limits::default()
+    };
+    assert!(exec_with(&m, 1, &[], &lim(3)).0.is_ok());
+    assert_eq!(
+        exec_with(&m, 1, &[], &lim(2)).0,
+        Err(VmError::ResolveLimitExceeded {
+            func: 0,
+            pc: 0,
+            max: 2
+        })
+    );
+    assert_eq!(
+        exec_with(&m, 1, &[], &lim(1)).0,
+        Err(VmError::ResolveLimitExceeded {
+            func: 1,
+            pc: 1,
+            max: 1
+        })
+    );
+    // Ten executions of the same sites still fit in L13 = 3 (it does not accumulate across executions).
+    assert!(exec_with(&mk_calls(10), 1, &[], &lim(3)).0.is_ok());
+}
+
+#[test]
+fn resolution_work_is_charged_to_the_global_step_budget() {
+    // Steps for mk_calls(1) (one per dispatched instruction, plus the call argument window, plus every
+    // resolution unit):
+    //   entry LoadConst 1; Call 1 + argc 1 + resolution 2; mk NewRecord 1 + 3; mk Return 1 + 3;
+    //   entry Return 1 (non-generic, closed: no resolution work)                     = 14
+    // Without resolution charging it would be 6; so max_steps = 13 failing proves the 8 units are charged.
+    let lim = |n: u64| Limits {
+        max_steps: n,
+        ..Limits::default()
+    };
+    let one = mk_calls(1);
+    assert!(exec_with(&one, 1, &[], &lim(14)).0.is_ok());
+    assert_eq!(
+        exec_with(&one, 1, &[], &lim(13)).0,
+        Err(VmError::StepBudgetExceeded { max: 13 })
+    );
+    // Repeated resolution accumulates globally: two calls = 1 + 2×(4 + 8) + 1 = 26.
+    let two = mk_calls(2);
+    assert!(exec_with(&two, 1, &[], &lim(26)).0.is_ok());
+    assert_eq!(
+        exec_with(&two, 1, &[], &lim(25)).0,
+        Err(VmError::StepBudgetExceeded { max: 25 })
+    );
+}
+
+// ---- lookup-only resolution / frozen universe ---------------------------------------------------------
+
+#[test]
+fn runtime_resolution_never_expands_the_universe() {
+    // A resolver over a table that lacks Box<Int>: resolving it is a controlled miss — every time (nothing is
+    // inserted by a failed lookup), and a parameter outside the environment is the same controlled miss.
+    let mut m = BytecodeModule::new();
+    m.type_defs = vec![box_def()];
+    m.instances = vec![InstanceEntry {
+        base: 0,
+        args: vec![InstanceArg::Prim(PrimTy::Bool)],
+    }];
+    let resolver = TypeResolver::new(&m);
+    let box_int = InstanceEntry {
+        base: 0,
+        args: vec![InstanceArg::Prim(PrimTy::Int)],
+    };
+    let limits = Limits::default();
+    let mut steps = 0u64;
+    for _ in 0..2 {
+        let mut meter = ResolveMeter::new(0, 0);
+        let r = resolve_arg(
+            &app(0, vec![prim(PrimTy::Int)]),
+            &[],
+            &resolver,
+            &mut meter,
+            &mut steps,
+            &limits,
+        );
+        assert_eq!(r, Err(VmError::InstanceNotFound { func: 0, pc: 0 }));
+        assert_eq!(resolver.lookup(&box_int), None);
+    }
+    let mut meter = ResolveMeter::new(0, 0);
+    assert_eq!(
+        resolve_arg(
+            &p(3),
+            &[InstanceArg::Prim(PrimTy::Int)],
+            &resolver,
+            &mut meter,
+            &mut steps,
+            &limits
+        ),
+        Err(VmError::InstanceNotFound { func: 0, pc: 0 })
+    );
+    // A present structure resolves to its existing id (Box<Bool> is id 0).
+    let mut meter = ResolveMeter::new(0, 0);
+    assert_eq!(
+        resolve_arg(
+            &app(0, vec![p(0)]),
+            &[InstanceArg::Prim(PrimTy::Bool)],
+            &resolver,
+            &mut meter,
+            &mut steps,
+            &limits
+        ),
+        Ok(InstanceArg::InstanceRef(0))
+    );
+    // Units charged: 2 failed resolutions × (Box 1 + Int 1 + lookup 1) + the out-of-scope parameter 1
+    // + the successful resolution (Box 1 + T 1 + lookup 1) = 10, all on the global counter.
+    assert_eq!(steps, 10);
+}
+
+#[test]
+fn obligation_checks_on_generated_types_use_the_frozen_universe() {
+    // entry(c: Bool) { r := if c { mk::<Int>(7) } else { mk::<Bool>(true) }; show(r) } with
+    // show(x: Box<Int>). The join makes r's type unknown statically, so the verifier leaves the argument
+    // check to the VM. Box<Int> and Box<Bool> are both closure-generated: the runtime check must resolve
+    // show's parameter type in the frozen universe (a serialized-table-only resolver would skip it).
+    let show = func(
+        "show",
+        vec![],
+        vec![app(0, vec![prim(PrimTy::Int)])],
+        prim(PrimTy::Unit),
+        1,
+        vec![Instr::Return { src: None }],
+    );
+    let entry = func(
+        "entry",
+        vec![],
+        vec![prim(PrimTy::Bool)],
+        prim(PrimTy::Unit),
+        5,
+        vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(4),
+            }, // 0
+            load(1, 0),                                // 1
+            call(0, 1, 1, 2, vec![prim(PrimTy::Int)]), // 2
+            Instr::Jump {
+                target: CodeOffset(6),
+            }, // 3
+            load(3, 1),                                // 4
+            call(0, 3, 1, 2, vec![prim(PrimTy::Bool)]), // 5
+            call(1, 2, 1, 4, vec![]),                  // 6: show(r)
+            Instr::Return { src: None },               // 7
+        ],
+    );
+    let m = module(
+        vec![box_def()],
+        vec![mk_fn(), show, entry],
+        vec![Const::Int(7), Const::Bool(true)],
+    );
+    assert_eq!(
+        exec_with(&m, 2, &[Value::Bool(true)], &Limits::default()).0,
+        Ok(Value::Unit)
+    );
+    let box_int = id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]);
+    let box_bool = id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Bool)]);
+    assert_eq!(
+        exec_with(&m, 2, &[Value::Bool(false)], &Limits::default()).0,
+        Err(VmError::ArgTypeMismatch {
+            func: 2,
+            pc: 6,
+            arg: 0,
+            expected: ValTy::Composite(box_int),
+            found: ValTy::Composite(box_bool),
+        })
+    );
+}

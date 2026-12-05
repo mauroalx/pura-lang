@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use pura_bytecode::{FuncIdx, Reg, ValTy};
+use pura_bytecode::{FuncIdx, InstanceArg, Reg, ValTy};
 
 use crate::error::VmError;
 use crate::limits::Limits;
@@ -23,6 +23,10 @@ pub struct Frame {
     pub pc: usize,
     /// The caller register that receives this frame's return value.
     pub return_dst: Reg,
+    /// This activation's generic type environment: the concrete canonical type argument of each of the
+    /// function's type parameters (`Param(k)` ↦ `tenv[k]`), resolved by the caller at the call site. Empty for
+    /// a non-generic function. Owned by the activation, so nested and recursive calls never share it.
+    pub tenv: Vec<InstanceArg>,
 }
 
 impl Frame {
@@ -50,6 +54,7 @@ impl Frame {
             registers: vec![Slot::Uninitialized; num_registers as usize],
             pc: 0,
             return_dst,
+            tenv: Vec::new(),
         })
     }
 

@@ -20,8 +20,8 @@
 use std::io::Write;
 
 use pura_bytecode::{
-    ops, ops::ArithError, FuncIdx, Instr, PrimTy, Reg, TypeExpr, TypeRef, TypeResolver, ValTy,
-    Verified,
+    ops, ops::ArithError, CmpOp, FuncIdx, InstanceArg, InstanceEntry, Instr, PrimTy, Reg, TypeExpr,
+    TypeRef, TypeResolver, ValTy, Verified,
 };
 
 use crate::error::VmError;
@@ -31,15 +31,107 @@ use crate::limits::Limits;
 use crate::native::{NativeFailure, NativeHost};
 use crate::value::{Composite, Value};
 
-/// The canonical `TypeInstanceId` a construction `TypeRef` names. This executor refuses generic modules
-/// before execution (see `execute`), so every construction it runs uses `TypeRef::Instance`; an
-/// open reference is still answered with a controlled error, never a panic (defense in depth).
-fn instance_of_type_ref(ty: TypeRef) -> Result<u32, VmError> {
-    match ty {
-        TypeRef::Instance(i) => Ok(i),
-        TypeRef::Open(_) => Err(VmError::UnsupportedGenerics {
-            what: "open-TypeRef construction",
-        }),
+/// Meters **one** runtime type-resolution site execution (L13). Every unit — a type-expression node
+/// substituted, or a frozen-table lookup — is charged to this site's budget **and** to the global step
+/// budget, both checked **before** the unit of work is done. A new meter is created for each site
+/// execution (the per-site scope of L13); the global step counter is never reset.
+pub(crate) struct ResolveMeter {
+    used: u64,
+    func: u32,
+    pc: u32,
+}
+
+impl ResolveMeter {
+    pub(crate) fn new(func: u32, pc: u32) -> Self {
+        ResolveMeter { used: 0, func, pc }
+    }
+
+    fn charge(&mut self, steps: &mut u64, limits: &Limits) -> Result<(), VmError> {
+        self.used = self.used.saturating_add(1);
+        if self.used > limits.max_resolve_work {
+            return Err(VmError::ResolveLimitExceeded {
+                func: self.func,
+                pc: self.pc,
+                max: limits.max_resolve_work,
+            });
+        }
+        *steps = steps.saturating_add(1);
+        if *steps > limits.max_steps {
+            return Err(VmError::StepBudgetExceeded {
+                max: limits.max_steps,
+            });
+        }
+        Ok(())
+    }
+
+    fn not_found(&self) -> VmError {
+        VmError::InstanceNotFound {
+            func: self.func,
+            pc: self.pc,
+        }
+    }
+}
+
+/// **Lookup-only** runtime type resolution: substitute the activation's environment `tenv` into a
+/// verified type expression and canonicalize, looking every resulting application up in the verified
+/// frozen universe. Nothing is ever inserted: an absent structure (or a parameter outside `tenv`) is the
+/// controlled `InstanceNotFound`. Recursion follows the expression, whose depth the verifier bounded (L4).
+pub(crate) fn resolve_arg(
+    te: &TypeExpr,
+    tenv: &[InstanceArg],
+    resolver: &TypeResolver,
+    meter: &mut ResolveMeter,
+    steps: &mut u64,
+    limits: &Limits,
+) -> Result<InstanceArg, VmError> {
+    meter.charge(steps, limits)?; // substitute/canonicalize this node
+    match te {
+        TypeExpr::Prim(p) => Ok(InstanceArg::Prim(*p)),
+        TypeExpr::Param(k) => tenv
+            .get(*k as usize)
+            .cloned()
+            .ok_or_else(|| meter.not_found()),
+        TypeExpr::App { base, args } => {
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args {
+                cargs.push(resolve_arg(a, tenv, resolver, meter, steps, limits)?);
+            }
+            meter.charge(steps, limits)?; // the frozen-table lookup
+            resolver
+                .lookup(&InstanceEntry {
+                    base: *base,
+                    args: cargs,
+                })
+                .map(InstanceArg::InstanceRef)
+                .ok_or_else(|| meter.not_found())
+        }
+    }
+}
+
+/// The runtime type a resolved canonical argument denotes.
+fn arg_ty(a: &InstanceArg) -> ValTy {
+    match a {
+        InstanceArg::Prim(PrimTy::Unit) => ValTy::Unit,
+        InstanceArg::Prim(PrimTy::Bool) => ValTy::Bool,
+        InstanceArg::Prim(PrimTy::Int) => ValTy::Int,
+        InstanceArg::Prim(PrimTy::Float) => ValTy::Float,
+        InstanceArg::Prim(PrimTy::Str) => ValTy::Str,
+        InstanceArg::InstanceRef(id) => ValTy::Composite(*id),
+    }
+}
+
+/// Ordering over strings: lexicographic by Unicode scalar value (Rust's `str` ordering compares UTF-8
+/// bytes, which orders exactly as the scalar values do).
+fn str_cmp(op: CmpOp, a: &str, b: &str) -> bool {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let o = a.cmp(b);
+    match op {
+        CmpOp::Lt => o == Less,
+        CmpOp::Le => o != Greater,
+        CmpOp::Gt => o == Greater,
+        CmpOp::Ge => o != Less,
+        CmpOp::Eq => o == Equal,
+        CmpOp::Ne => o != Equal,
     }
 }
 
@@ -99,7 +191,8 @@ pub fn run(
     if !main_fn.params_ty.is_empty() || main_fn.ret_ty != TypeExpr::Prim(PrimTy::Unit) {
         return Err(VmError::BadEntryPointSignature {
             arity: main_fn.arity,
-            ret: TypeResolver::new(module)
+            ret: verified
+                .type_resolver()
                 .resolve(&main_fn.ret_ty)
                 .unwrap_or(ValTy::Unit),
         });
@@ -120,24 +213,12 @@ pub(crate) fn execute(
     limits: &Limits,
 ) -> Result<Value, VmError> {
     let module = verified.module();
-    // Generic execution (per-activation type environments, runtime resolution against the verifier's
-    // frozen universe, the value-polymorphic opcodes) is not implemented in this build. Refuse any module
-    // that needs it before anything executes — independently of verification, so completing generic
-    // verification can never enable partial generic execution. A module whose verified universe holds
-    // closure-generated instances is refused too: this executor resolves composite types only against the
-    // serialized instance table.
-    if let Some(what) = pura_bytecode::first_generic_construct(module) {
-        return Err(VmError::UnsupportedGenerics { what });
-    }
-    if verified.generated_instances() != 0 {
-        return Err(VmError::UnsupportedGenerics {
-            what: "instances generated by the verifier's closure",
-        });
-    }
-    // One shared type resolver over the module's frozen instance table (v4): resolves closed signature
-    // `TypeExpr`s to `ValTy` at the call/return/entry boundaries. Identical resolution to the verifier's
-    // (same `pura_bytecode` implementation), so the static and runtime type models never diverge.
-    let resolver = TypeResolver::new(module);
+    // One lookup-only resolver over the **verified frozen universe** taken from the same witness (the
+    // serialized table plus the closure-generated instances): it resolves closed types at the call/return/
+    // entry boundaries and every runtime generic resolution. The witness borrows the module immutably, so
+    // this universe belongs to exactly this module; it cannot be extended during execution.
+    let resolver = verified.type_resolver();
+    let instances = verified.frozen_instances();
     // The host's contracts must match the registry the module was verified against — the executed
     // native implementation and the verified contract are then provably the same (no divergence).
     if host.registry() != *verified.natives() {
@@ -156,6 +237,13 @@ pub(crate) fn execute(
         .functions
         .get(entry.0 as usize)
         .ok_or(VmError::NoEntryPoint)?;
+    // An entry activation has no caller to supply type arguments, and the verifier's closure roots only
+    // non-generic entry points, so a generic entry function is refused before anything executes.
+    if entry_fn.is_generic() {
+        return Err(VmError::UnsupportedGenerics {
+            what: "generic entry point",
+        });
+    }
 
     // Entry boundary (F07): each supplied argument must match the entry function's declared parameter
     // type (v2). Every function entry — a direct `Call` *and* this initial frame — is type-checked, so
@@ -293,14 +381,54 @@ pub(crate) fn execute(
                 f.write(dst, Value::Bool(eq_ne(equal, ne)));
                 f.pc += 1;
             }
-            // v4 value-polymorphic ops: their execution (reusing `structural_eq` for `ValueEq`; ordering over
-            // {Int,Float,String} for `ValueCmp`) is not implemented in this build. `execute` refuses modules
-            // containing them before running; this arm stays a controlled error (defense in depth).
-            Instr::ValueEq { .. } => {
-                return Err(VmError::UnsupportedGenerics { what: "ValueEq" });
+            Instr::ValueEq { ne, dst, a, b } => {
+                // Value-polymorphic structural equality through the single resource-bounded engine (IEEE
+                // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
+                // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
+                // types are a controlled error (defense in depth). Both operands are read before `dst`.
+                let f = top(&mut state);
+                let av = f.read(a, pcu)?;
+                let bv = f.read(b, pcu)?;
+                if av.ty() != bv.ty() {
+                    return Err(VmError::TypeError {
+                        func: func_id,
+                        pc: pcu,
+                        expected: av.ty(),
+                        found: bv.ty(),
+                    });
+                }
+                let equal = crate::value::structural_eq(
+                    av,
+                    bv,
+                    &mut crate::value::EqBudget::new(limits.max_eq_work),
+                )
+                .map_err(|_| VmError::EqLimitExceeded {
+                    func: func_id,
+                    pc: pcu,
+                })?;
+                f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                f.pc += 1;
             }
-            Instr::ValueCmp { .. } => {
-                return Err(VmError::UnsupportedGenerics { what: "ValueCmp" });
+            Instr::ValueCmp { op, dst, a, b } => {
+                // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
+                // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
+                // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
+                let f = top(&mut state);
+                let r = match (f.read(a, pcu)?, f.read(b, pcu)?) {
+                    (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
+                    (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
+                    (Value::Str(x), Value::Str(y)) => str_cmp(op, x, y),
+                    (x, y) => {
+                        return Err(VmError::TypeError {
+                            func: func_id,
+                            pc: pcu,
+                            expected: if x.ty() == y.ty() { ValTy::Int } else { x.ty() },
+                            found: y.ty(),
+                        })
+                    }
+                };
+                f.write(dst, Value::Bool(r));
+                f.pc += 1;
             }
             Instr::Jump { target } => {
                 top(&mut state).pc = target.0 as usize;
@@ -315,9 +443,7 @@ pub(crate) fn execute(
                 base,
                 argc,
                 dst,
-                // v4 `targs` are empty for non-generic calls — the only kind this executor runs (`execute`
-                // refuses modules with generic calls before running). Not consumed by execution.
-                ..
+                targs,
             } => {
                 let callee = module
                     .functions
@@ -340,18 +466,59 @@ pub(crate) fn execute(
                         argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
                     }
                 }
+                // A generic callee: resolve the call's type arguments in the caller's activation
+                // environment — the callee's environment — and its declared parameter types under it. One
+                // resolution site (L13), every unit also charged to the global step budget, all before the
+                // callee frame exists.
+                let mut callee_tenv: Vec<InstanceArg> = Vec::new();
+                let mut generic_params: Option<Vec<ValTy>> = None;
+                if callee.is_generic() || !targs.is_empty() {
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    if targs.len() != callee.generic_params.len() {
+                        return Err(meter.not_found());
+                    }
+                    let caller_tenv = state.stack.last().expect("caller frame").tenv.clone();
+                    for t in &targs {
+                        callee_tenv.push(resolve_arg(
+                            t,
+                            &caller_tenv,
+                            &resolver,
+                            &mut meter,
+                            &mut state.steps,
+                            limits,
+                        )?);
+                    }
+                    let mut ps = Vec::with_capacity(callee.params_ty.len());
+                    for t in &callee.params_ty {
+                        ps.push(arg_ty(&resolve_arg(
+                            t,
+                            &callee_tenv,
+                            &resolver,
+                            &mut meter,
+                            &mut state.steps,
+                            limits,
+                        )?));
+                    }
+                    generic_params = Some(ps);
+                }
                 // Call boundary (F07): each argument's runtime type must match the callee's declared
                 // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
                 // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
                 // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
                 // equals `argc` (arity verified; signature/arity consistency verified).
                 for (i, v) in argvals.iter().enumerate() {
-                    // Resolve the callee's declared parameter type (v4, closed) and re-check at runtime.
-                    // A verified module always resolves; skipping an unresolvable entry (impossible here)
+                    // A generic callee's parameter types were substituted above and are always checked. A
+                    // non-generic callee's closed parameter type is resolved against the frozen universe; a
+                    // verified module always resolves, and skipping an unresolvable entry (impossible here)
                     // leaves the verifier's guarantee in force rather than creating an acceptance path.
-                    if let Some(expected) =
-                        callee.params_ty.get(i).and_then(|te| resolver.resolve(te))
-                    {
+                    let expected = match &generic_params {
+                        Some(ps) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                            func: func_id,
+                            pc: pcu,
+                        })?),
+                        None => callee.params_ty.get(i).and_then(|te| resolver.resolve(te)),
+                    };
+                    if let Some(expected) = expected {
                         if v.ty() != expected {
                             return Err(VmError::ArgTypeMismatch {
                                 func: func_id,
@@ -367,6 +534,7 @@ pub(crate) fn execute(
                 top(&mut state).pc = pc + 1;
                 // Validate the callee frame size before allocation; `dst` is where its result lands.
                 let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
+                callee_frame.tenv = callee_tenv;
                 for (i, v) in argvals.into_iter().enumerate() {
                     callee_frame.write(Reg(i as u32), v);
                 }
@@ -402,7 +570,7 @@ pub(crate) fn execute(
                     native.0 as usize,
                     &argvals,
                     &module.type_defs,
-                    &module.instances,
+                    instances,
                     out,
                 ) {
                     None => {
@@ -433,7 +601,27 @@ pub(crate) fn execute(
                 // Resolve this function's declared return type (v4, closed) and re-check. A verified
                 // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
                 // guarantee in force rather than creating an acceptance path.
-                if let Some(ret_ty) = resolver.resolve(&module.functions[func_id as usize].ret_ty) {
+                let this_fn = module
+                    .functions
+                    .get(func_id as usize)
+                    .ok_or(VmError::NoEntryPoint)?;
+                // A generic function's declared return type is resolved under this activation's
+                // environment (its own L13 site, charged to the global step budget too) and always checked.
+                let generic_ret = if this_fn.is_generic() {
+                    let tenv = state.stack.last().expect("returning frame").tenv.clone();
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    Some(arg_ty(&resolve_arg(
+                        &this_fn.ret_ty,
+                        &tenv,
+                        &resolver,
+                        &mut meter,
+                        &mut state.steps,
+                        limits,
+                    )?))
+                } else {
+                    None
+                };
+                if let Some(ret_ty) = generic_ret.or_else(|| resolver.resolve(&this_fn.ret_ty)) {
                     if result.ty() != ret_ty {
                         return Err(VmError::ReturnTypeMismatch {
                             func: func_id,
@@ -461,9 +649,10 @@ pub(crate) fn execute(
                 ty,
                 field_regs,
             } => {
-                // v4: the construction names a canonical module instance; its `TypeInstanceId` is the
-                // value's runtime type tag. An open reference is refused (generic execution unsupported).
-                let type_idx = instance_of_type_ref(ty)?;
+                // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
+                // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
+                let type_idx =
+                    construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
                 let f = top(&mut state);
                 let mut fields = Vec::with_capacity(field_regs.len());
                 for r in &field_regs {
@@ -556,7 +745,8 @@ pub(crate) fn execute(
                 variant,
                 arg_regs,
             } => {
-                let type_idx = instance_of_type_ref(ty)?;
+                let type_idx =
+                    construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
                 let f = top(&mut state);
                 let mut payload = Vec::with_capacity(arg_regs.len());
                 for r in &arg_regs {
@@ -641,6 +831,45 @@ pub(crate) fn execute(
                     .find(|(t, _)| u32::from(*t) == tag)
                     .map_or(default.0, |(_, off)| off.0);
                 f.pc = target as usize;
+            }
+        }
+    }
+}
+
+/// The `TypeInstanceId` a construction operand names: a frozen instance directly, or the lookup of the
+/// function's open expression under the current activation's environment (one L13 site, also charged to
+/// the global step budget). The result must be a composite instance.
+#[allow(clippy::too_many_arguments)]
+fn construction_type(
+    module: &pura_bytecode::BytecodeModule,
+    resolver: &TypeResolver,
+    state: &mut ExecState,
+    ty: TypeRef,
+    func_id: u32,
+    pc: u32,
+    limits: &Limits,
+) -> Result<u32, VmError> {
+    match ty {
+        TypeRef::Instance(i) => Ok(i),
+        TypeRef::Open(e) => {
+            let te = module
+                .functions
+                .get(func_id as usize)
+                .and_then(|f| f.type_exprs.get(e as usize))
+                .ok_or(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc,
+                    what: "open-TypeExpr index out of range",
+                })?;
+            let tenv = state.stack.last().expect("constructing frame").tenv.clone();
+            let mut meter = ResolveMeter::new(func_id, pc);
+            match resolve_arg(te, &tenv, resolver, &mut meter, &mut state.steps, limits)? {
+                InstanceArg::InstanceRef(id) => Ok(id),
+                InstanceArg::Prim(_) => Err(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc,
+                    what: "open construction does not name a composite type",
+                }),
             }
         }
     }
@@ -1636,7 +1865,7 @@ mod tests {
         );
     }
 
-    // ---- generic execution is refused independently of verification ------------------------
+    // ---- generic modules at the execution boundary --------------------------------------------
 
     /// Verify with the standard host registry and run, returning the run result.
     fn verify_then_run(m: &BytecodeModule) -> Result<Value, VmError> {
@@ -1648,9 +1877,9 @@ mod tests {
     }
 
     #[test]
-    fn verified_generic_module_is_refused_before_execution() {
-        // id<T>(x: T) -> T; main calls id::<Int>(1). The verifier accepts it; this build cannot execute
-        // generic code, so the executor refuses it before running anything.
+    fn verified_generic_module_executes() {
+        // id<T>(x: T) -> T; main calls id::<Int>(1). (Before runtime generic support this module was refused
+        // before execution; it now runs to completion.)
         let mut m = BytecodeModule::new();
         m.consts.intern(Const::Int(1));
         let mut id = FunctionChunk::new("id", 1);
@@ -1676,19 +1905,31 @@ mod tests {
             Instr::Return { src: None },
         ];
         m.functions = vec![id, main];
+        assert_eq!(verify_then_run(&m), Ok(Value::Unit));
+    }
+
+    #[test]
+    fn generic_entry_point_is_refused_before_execution() {
+        // An entry activation has no caller to supply type arguments: refused, never run with no tenv.
+        let mut m = BytecodeModule::new();
+        let mut main = FunctionChunk::new("main", 0);
+        main.generic_params = vec![pura_bytecode::CapabilityBits::empty()];
+        main.num_registers = 1;
+        main.code = vec![Instr::Return { src: None }];
+        m.functions = vec![main];
         assert_eq!(
             verify_then_run(&m).unwrap_err(),
             VmError::UnsupportedGenerics {
-                what: "generic function"
+                what: "generic entry point"
             }
         );
     }
 
     #[test]
-    fn closure_generated_instances_are_refused_before_execution() {
-        // A non-generic record `Foo` named in `main`'s body only through a signature of a helper, with an
-        // empty serialized instance table: the verifier's closure generates `Foo`'s instance. This
-        // executor resolves composite types against the serialized table only, so it refuses the module.
+    fn closure_generated_instances_are_executable() {
+        // A non-generic record `Foo` named only through a helper's signature, with an empty serialized
+        // instance table: the verifier's closure generates `Foo`'s instance. The executor resolves types
+        // against the verified frozen universe, so the module runs. (Previously refused.)
         let mut m = BytecodeModule::new();
         m.type_defs = vec![pura_bytecode::TypeDef::Record {
             name: "Foo".into(),
@@ -1707,17 +1948,12 @@ mod tests {
         main.code = vec![Instr::Return { src: None }];
         m.functions = vec![helper, main];
         assert!(pura_bytecode::first_generic_construct(&m).is_none());
-        assert_eq!(
-            verify_then_run(&m).unwrap_err(),
-            VmError::UnsupportedGenerics {
-                what: "instances generated by the verifier's closure"
-            }
-        );
+        assert_eq!(verify_then_run(&m), Ok(Value::Unit));
     }
 
     #[test]
-    fn value_eq_in_non_generic_code_is_refused_before_execution() {
-        // ValueEq on two Ints verifies (same type, Equatable) but its execution is not implemented here.
+    fn value_eq_in_non_generic_code_executes() {
+        // ValueEq on two Ints verifies (same type, Equatable) and executes. (Previously refused.)
         let mut m = main_only(
             vec![
                 Instr::LoadConst {
@@ -1735,9 +1971,6 @@ mod tests {
             2,
         );
         m.consts.intern(Const::Int(7));
-        assert_eq!(
-            verify_then_run(&m).unwrap_err(),
-            VmError::UnsupportedGenerics { what: "ValueEq" }
-        );
+        assert_eq!(verify_then_run(&m), Ok(Value::Unit));
     }
 }

@@ -46,6 +46,13 @@ pub struct Limits {
     /// `VmError::EqLimitExceeded` for both `==` and `!=`. Per-comparison (reset for each `CompositeEq`),
     /// unlike `max_steps` (whole-execution).
     pub max_eq_work: u64,
+    /// **L13** — maximum work of a **single** runtime type-resolution site execution (a generic `Call`
+    /// resolving its type arguments and parameter types, an open `NewRecord`/`NewEnum` construction, or the
+    /// return-type check of a generic function): one unit per type-expression node substituted and one per
+    /// frozen-table lookup. Exceeding it is the controlled `ResolveLimitExceeded`. It bounds one site
+    /// execution, not how often a site runs: every unit is **also** charged to the global step budget
+    /// (`max_steps`), which is never reset. Ratified initial Alpha default `1 << 20`.
+    pub max_resolve_work: u64,
 }
 
 impl Default for Limits {
@@ -62,6 +69,7 @@ impl Default for Limits {
             // CP6 (ratified §6b): 1 << 20 work units per structural-equality comparison, mirroring
             // `MAX_PRINT_WORK`. Bounds time and the equality worklist (aux memory ≤ ~16 MiB worst case).
             max_eq_work: crate::value::MAX_EQ_WORK,
+            max_resolve_work: 1 << 20,
         }
     }
 }

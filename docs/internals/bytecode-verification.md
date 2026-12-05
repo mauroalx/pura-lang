@@ -167,9 +167,14 @@ L6 distinct concrete instantiations of **generic** functions (non-generic functi
 one L7 counter for growth analysis, closure construction and canonicalization, L9 capability-derivation
 steps, and L10 generic metadata bytes.
 
-**Execution boundary.** Verification does not make generic code executable. The VM refuses, with a
-controlled `UnsupportedGenerics` error, any module containing a generic construct or relying on instances
-the verifier's closure generated (`Verified::generated_instances`).
+**Execution boundary.** The verifier's frozen universe travels with the witness
+(`Verified::frozen_instances`, `Verified::type_resolver`). The VM resolves every type against that universe,
+never against the serialized table alone, and never adds an instance to it. Each activation carries its own
+type environment, resolved by its caller. A resolution that finds no instance is the controlled
+`InstanceNotFound`. Each resolution site is bounded by `max_resolve_work` (L13), and its work is also charged
+to the global step budget. A generic **entry point** is refused (`UnsupportedGenerics`): it has no caller to
+supply type arguments. The VM executes everything else the verifier accepts, including modules relying on
+closure-generated instances.
 
 ## Known gaps (documented, not silent)
 
