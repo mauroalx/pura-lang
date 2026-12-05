@@ -83,7 +83,7 @@
 - **Fuzzing (development only).** A new `exec` target; a deterministic generator for the format-v4 seed corpus
   (`crates/pura-cli/examples/fuzz_seeds`, manifest `fuzz/seeds/v4-corpus.sha256`).
 
-### Added (implementation candidate — branch `feat/alpha-a1-composite-types`, not yet merged)
+### Added (A1.1 + A1.2 composite types — EXPERIMENTAL Alpha)
 
 - **Composite types (Alpha A1.1 + A1.2)** on **bytecode v3**:
   - **Records** — declaration, named construction, field access, `var`-rooted field mutation with
