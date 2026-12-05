@@ -10,7 +10,7 @@
 //! both per-item and aggregate caps are present. Every aggregate counter is `u64` and charged with
 //! `checked_add` **before** the work/allocation it guards (never post-hoc).
 //!
-//! Enforcement points (wired in by later checkpoints that consume these): the per-item and metadata
+//! Enforcement points (each layer has its own copy of the limits it enforces): the per-item and metadata
 //! caps at **decode**, the instantiation/closure and work caps at **verify**, inference work at
 //! **sema**, and the resolve-work cap at **runtime** (per resolution site — generic calls and composite
 //! constructions). Under the frozen canonical instance universe there is **no runtime instantiation

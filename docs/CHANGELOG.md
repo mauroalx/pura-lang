@@ -8,8 +8,9 @@
 
 ### Changed (implementation candidate — branch `feat/alpha-a1-generics`, not yet merged)
 
-- **`Unit` is `Equatable`.** `() == ()` is `true` and `() != ()` is `false`; operand evaluation order and
-  side effects are preserved. Direct, generic (a parameter bounded `Equatable`), and structural equality
+- **`Unit` is `Equatable`.** Two `Unit` values compare equal (e.g. the results of two `Unit` functions:
+  `==` is `true`, `!=` is `false`); operand evaluation order and side effects are preserved. (There is no `()`
+  literal expression.) Direct, generic (a parameter bounded `Equatable`), and structural equality
   (a `Unit` field/payload) are now consistent. `Unit` remains **not** `Hashable` and **not** `Comparable`.
   (Normative: RFC-0003 "Equality and hashing".)
 - **Bytecode verifier: generic (v4) modules are verified.** Generic type definitions and functions,
@@ -40,6 +41,24 @@
   - Generic records, enums (including matching on concrete instances), functions, bounds and inferred or
     explicit type arguments now run from source.
   - Expanding generic recursion is rejected at verification.
+
+- **Resource limits and accounting.**
+  - The distinct-instantiation budget (L3, default 4,096) counts instances of **generic** definitions only;
+    programs with more than 4,096 non-generic records/enums compile, verify and run again.
+  - The configured application-depth limit (L4, default 32) of `DecodeLimits`/`VerifyLimits` may not exceed
+    `MAX_SUPPORTED_INSTANTIATION_DEPTH` (256); a larger value is rejected with `UnsupportedLimit` before any
+    work (supported minimum thread stack 2 MiB).
+  - Comparisons charge their work to the step budget: a `StrEq`/`ValueCmp`/`ValueEq`/`CompositeEq` of `U`
+    work units costs `max(1, ceil(U / 64))` steps.
+  - `DecodeLimits::max_params` is enforced again on the signature arity.
+- **Fixed.**
+  - Deeply nested type applications (in a signature or a turbofish) no longer overflow the parser's stack;
+    over-deep nesting is the controlled `syntax:S0007`.
+  - Ordering on `String` (`<`, `<=`, `>`, `>=`) outside generic code compiled to an internal error; it now
+    lowers to `ValueCmp` (lexicographic by Unicode scalar value).
+  - The decoder reports a type parameter inside a closed instance entry as `OpenInstance`.
+- **Fuzzing (development only).** A new `exec` target; a deterministic generator for the format-v4 seed corpus
+  (`crates/pura-cli/examples/fuzz_seeds`, manifest `fuzz/seeds/v4-corpus.sha256`).
 
 ### Added (implementation candidate — branch `feat/alpha-a1-composite-types`, not yet merged)
 

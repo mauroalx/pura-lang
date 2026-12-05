@@ -1523,8 +1523,9 @@ impl<'a> Lowerer<'a> {
                 match lty {
                     Ty::Int => Instr::IntCmp { op: c, dst, a, b },
                     Ty::Float => Instr::FloatCmp { op: c, dst, a, b },
-                    // Ordering on a `Comparable` type parameter: the value-polymorphic ordering opcode.
-                    Ty::Param(_) => Instr::ValueCmp { op: c, dst, a, b },
+                    // Ordering on `String` (lexicographic by Unicode scalar value) and on a `Comparable`
+                    // type parameter: the value-polymorphic ordering opcode, which defines both.
+                    Ty::Str | Ty::Param(_) => Instr::ValueCmp { op: c, dst, a, b },
                     _ => return None,
                 }
             }
@@ -1822,6 +1823,32 @@ mod tests {
             .collect();
         // `Box<Int>` is the model's only instance: id 0 (there are no non-generic definitions).
         assert_eq!(refs, vec![TypeRef::Instance(0), TypeRef::Open(0)]);
+    }
+
+    #[test]
+    fn string_ordering_lowers_to_value_cmp() {
+        // `String` is in the Comparable domain: ordering two strings lowers to `ValueCmp` (lexicographic by
+        // Unicode scalar value); equality keeps `StrEq`; `Int` ordering keeps `IntCmp`.
+        let r = lower(
+            "fn f(a: String, b: String) -> Bool { let x = a < b\nlet y = a >= b\nreturn a == b }\n\
+             fn g(a: Int, b: Int) -> Bool { return a < b }\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        let f = &func_named(&r, "f").code;
+        assert!(f
+            .iter()
+            .any(|i| matches!(i, Instr::ValueCmp { op: CmpOp::Lt, .. })));
+        assert!(f
+            .iter()
+            .any(|i| matches!(i, Instr::ValueCmp { op: CmpOp::Ge, .. })));
+        assert!(f
+            .iter()
+            .any(|i| matches!(i, Instr::StrEq { ne: false, .. })));
+        let g = &func_named(&r, "g").code;
+        assert!(g
+            .iter()
+            .any(|i| matches!(i, Instr::IntCmp { op: CmpOp::Lt, .. })));
+        assert!(!g.iter().any(|i| matches!(i, Instr::ValueCmp { .. })));
     }
 
     #[test]

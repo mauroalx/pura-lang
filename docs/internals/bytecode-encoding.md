@@ -1,8 +1,13 @@
 # Bytecode Encoding and Decoding
 
-**Status:** IMPLEMENTED (M0.3 step 6). Crate: `pura-bytecode` (module `encode`). The semantic
-**verifier** is step 7 (IMPLEMENTED) and **execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md`
-§7/§11.
+**Status:** IMPLEMENTED (M0.3 step 6; the current format is **version 4**, Alpha A1.0–A1.3 implementation
+candidate, EXPERIMENTAL). Crate: `pura-bytecode` (module `encode`). The semantic **verifier** is step 7
+(IMPLEMENTED) and **execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11.
+
+> **Format versions.** The sections *Format*, *Binary-format fixtures* and the fixture tests describe the
+> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 4**
+> (§ *Format version 4* below); versions 1–3 are rejected with `UnsupportedVersion`. The safe-decoding rules,
+> resource bounds, fallible encoder and limit layers apply unchanged to version 4.
 
 ## Objective
 
@@ -25,6 +30,52 @@ with a format that is an **explicit, stable byte layout** — independent of the
   `u16`, small enums — `NumBinOp`/`CmpOp` — and booleans as tag bytes, `Return`'s optional value as
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
+
+## Format version 4 (current)
+
+All integers are little-endian. Strings are a `u32` byte length followed by UTF-8 bytes. Sections appear in
+this order:
+
+1. **Header:** `b"PURb"` + `format_version: u16 = 4`.
+2. **Constant pool:** `u32` count, then tagged constants (unchanged from version 1).
+3. **Type definitions:** `u32` count, then each definition: `kind: u8` (`0` record, `1` enum), `name`,
+   `n_params: u16` (L1) followed by one **capability byte** per parameter (its declared bounds), then
+   - record: `n_fields: u16`, then per field `name` + a `TypeExpr`;
+   - enum: `n_variants: u16`, then per variant `name` + `n_payloads: u16` + that many `TypeExpr`s.
+4. **Instance table:** `u32` count, then each closed canonical instance: `base: u32` (a type definition),
+   `n_args: u16`, and per argument a primitive tag (`0x00`–`0x04`) or `0x08` + `u32` (a reference to an
+   **earlier** instance). A type-parameter tag here is `OpenInstance`; a forward or self reference is
+   `InstanceCycle`; a repeated entry is `DuplicateInstance`. Compiler output lists the trivial entry
+   `App(d, [])` of every non-generic definition first, then the generic instances (the format itself only
+   requires a canonical, topologically ordered table).
+5. **Functions:** `u32` count, then each function: `name`, `arity: u16` (the parameter count; at most
+   `max_params`), `num_registers: u32`, `n_generic_params: u16` (L1) + one capability byte per generic
+   parameter, `arity` parameter `TypeExpr`s, the return `TypeExpr`, the function-owned open-type table
+   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions.
+
+**`TypeExpr`** (open type expression): a primitive tag `0x00` Unit, `0x01` Bool, `0x02` Int, `0x03` Float,
+`0x04` String; `0x06` + `u16` = type parameter `k` of the enclosing declaration; `0x07` + `base: u32` +
+`n_args: u16` + arguments = application. `0x05` and every tag `≥ 0x08` are `BadTag`. Application depth is
+checked against L4 before descending; every node is charged to L5 and L10 before it is built.
+
+**Capability byte:** bit 0 Equatable, bit 1 Hashable, bit 2 Comparable, bit 3 Printable; bits 4–7 must be zero
+(`MalformedCapabilityBits`).
+
+**Instructions** keep the version-1 encoding (one opcode byte + operands) with these additions: `Call`
+(opcode 13) is followed by `n_targs: u16` and that many `TypeExpr`s (its type arguments, in the caller's
+scope); `NewRecord` (16) and `NewEnum` (19) carry a **`TypeRef`** — `0x00` + `u32` (an instance-table id) or
+`0x01` + `u32` (an entry of this function's open-type table; only in a generic function) — and an explicit
+`u16` operand count; `CompositeEq` (23), `ValueEq` (24, `ne` flag + 3 registers) and `ValueCmp` (25, comparison
+operator + 3 registers) are the equality and ordering opcodes. Unknown `TypeRef` tags are
+`UnknownTypeRefTag`; unknown opcodes are rejected.
+
+**Staged validation.** Stage 1 is structural (tags, widths, counts, L1/L4/L5/L10, no truncation). References
+that need a later section — instance-table bases and references, construction `TypeRef`s, call targets — are
+resolved after their sections close; a reference out of range is a controlled `DecodeError` there, or a
+`VerifyError` for checks owned by the verifier (application base range, arity, parameter scope). Decoder
+limits (`DecodeLimits`) include the generic budgets L1, L3 (applications of generic definitions; the
+declared table size is bounded first), L4 (configured value at most `MAX_SUPPORTED_INSTANTIATION_DEPTH`),
+L5 and L10, all checked before the work they guard.
 
 ## Safe decoding (NORMATIVE, §7/§11)
 

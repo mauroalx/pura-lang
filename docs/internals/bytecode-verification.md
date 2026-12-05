@@ -1,7 +1,9 @@
 # Bytecode Verification
 
-**Status:** IMPLEMENTED (M0.3 step 7). Crate: `pura-bytecode` (module `verify`). **Execution** is the
-VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
+**Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
+composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
+(module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
+The only accepted format is v4; v1–v3 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -44,8 +46,9 @@ are represented; an **infinite-but-valid loop is accepted** — the verifier doe
 termination and must not reject a program merely for not terminating.
 
 ### 3. Definite register initialization (the core safety guarantee)
-A conservative, **fixpoint "must" dataflow**. The entry state initializes parameters `[0, arity)`
-(type unknown — the v1 format carries no signatures) and leaves the rest uninitialized. The transfer
+A conservative, **fixpoint "must" dataflow**. The entry state initializes parameters `[0, arity)` with
+the types declared in the function's signature (authoritative since format v2; in a generic function a
+parameter may have an abstract type `Param(k)` or an open application) and leaves the rest uninitialized. The transfer
 function marks an instruction's destination initialized with its result type. At control-flow joins
 the states are combined by **intersection** (`meet`): a register is initialized only if initialized on
 **every** incoming path. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
@@ -53,15 +56,16 @@ convergence). After convergence, a final pass checks that every reachable instru
 registers initialized on all paths reaching it; otherwise **`UseOfUninitializedRegister`**. An
 uninitialized register is **not** `Unit`, `nil`, or any language value.
 
-### 4. Static type safety where the v1 format permits
+### 4. Static type safety
 Each register carries an abstract type in the two-point lattice `Ty(ValTy) ⊐ Unknown` ("not yet
 reached in the fixpoint" is the absence of a frame, not a type). `LoadConst` gives the constant's
 exact type; the typed opcodes give their result types (`IntArith` → `Int`, comparisons → `Bool`, …);
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
-- **accepts** an `Unknown` type (a parameter, a call result, or a join of two different concrete
-  types) but records a **`VmObligation::DynamicTypeCheck`** — the VM **must** check the runtime type.
+- **accepts** an `Unknown` type — with authoritative signatures this is only a **join of two different
+  concrete types** (parameters and call results are typed from the signatures) — but records a
+  **`VmObligation::DynamicTypeCheck`**; the VM **must** check the runtime type.
 
 No gap is left to silent assumption: definite initialization is always enforced, and every
 unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
@@ -112,11 +116,11 @@ Each obligation names the function, instruction, and the operand/condition it co
 | Obligation | Identifies | The VM must |
 |------------|-----------|-------------|
 | `DynamicTypeCheck { func, pc, reg, expected }` | a typed operand / condition read of a statically-unknown-typed register | check `reg`'s runtime type is `expected` |
-| `CallArgumentTypes { func, pc, base, argc }` | a call's argument window `[base, base+argc)` | check each argument against the callee's runtime signature |
-| `CallReturnType { func, pc }` | a call result whose type the v1 format does not carry | own the returned value's runtime type |
+| `CallArgumentTypes { func, pc, base, argc }` | a call with a statically-unknown argument type, or a native call whose parameter types the registry does not pin down (e.g. variadic `print`) | check each argument against the callee's / native's runtime contract |
+| `CallReturnType { func, pc }` | **reserved; not emitted** — call result types are known from the declared return types | — |
 
-These cover typed operations, conditions, calls, arguments, returns, and native calls to the extent
-the v1 metadata allows; the rest is the callee's/native's runtime signature, which the VM holds.
+The VM additionally checks argument and return types at every call boundary against the verified
+signatures (closed types resolved in the verifier's frozen universe), independently of these obligations.
 
 ## Limit layers (unchanged separation)
 
@@ -191,11 +195,14 @@ closure-generated instances.
 
 ## Known gaps (documented, not silent)
 
-- **Partial static typing (KL-0013).** The v1 format has no function/parameter signatures, so types of
-  parameters and of `Call`/`CallNative` results are `Unknown` and become `DynamicTypeCheck`
-  obligations. Return-type compatibility across calls is likewise a VM obligation. Strengthening this
-  statically would require carrying signatures in the format — a future format revision,
-  not done here.
+- **Joins of different concrete types** remain statically `Unknown` and become `DynamicTypeCheck`
+  obligations; native argument types not pinned by the registry become `CallArgumentTypes` obligations.
+  (The historical KL-0013 statement — "no signatures" — describes the M0 v1 format, which the current pipeline
+  rejects.)
+- **Growth check is conservative:** it rejects some generic programs that would in fact terminate.
+- **Staged acceptance:** a program accepted by semantic analysis can still be rejected here (e.g. expanding
+  instantiation, or the closure exceeding an aggregate budget); a verified module can still fail at run time
+  under the VM's limits; a generic entry point is refused by the VM.
 - The verifier does not prove termination (by design).
 
 ## Testing
@@ -212,7 +219,7 @@ verifies — **no allocation proportional to `num_registers`** (these would OOM 
 **a loop-body write does not justify an invalid read on the first iteration**; a **backedge to the
 entry** instruction preserves parameter initialization yet does not justify a header read of a
 body-only register; **nested joins with multiple predecessors** verify; `CallArgumentTypes` /
-`CallReturnType` / `DynamicTypeCheck` obligations identify func/pc/operand. Two `compile_fail`
+`DynamicTypeCheck` obligations identify func/pc/operand (and `CallReturnType` is no longer emitted). Two `compile_fail`
 doctests pin witness integrity (no forged literal; no mutate-while-borrowed).
 
 `pura-compile` integration test (`tests/verify_real.rs`): real compiled M0 programs verify, decoded
@@ -220,6 +227,11 @@ modules verify identically (origin-independence), and a tampered real module (in
 read) is rejected. No auxiliary VM is used — structural/semantic verification is kept distinct from
 execution, which is exercised separately by the **M0.4 runtime** (whose evidence is bounded by its
 tested classes). Finite tests are not a proof of total robustness.
+
+Generic (v4) verification is covered by `pura-bytecode/src/verify_generic/tests.rs` (closure, growth,
+entailment, shared bodies, every generic budget at its exact boundary, malformed tables and references, and
+the acceptance cases for round-trip, truncation, scope and forward references), by decoder tests in
+`encode.rs`, and end to end by the generic runtime and pipeline conformance fixtures.
 
 ## References
 

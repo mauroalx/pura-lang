@@ -15,6 +15,9 @@
 > SQLite, GUI, regex, serialization, package manager, public FFI, advanced optimizations, `Dynamic`,
 > generics, and full flow typing. See [`language-directions.md`](language-directions.md) and the RFCs
 > for the planned evolution.
+>
+> **Alpha additions.** Sections 11 (composite types) and 12 (minimal generics) document Alpha batches that are
+> implemented as **implementation candidates** on a feature branch (not merged, EXPERIMENTAL, not stable).
 
 ## 1. Program structure
 
@@ -137,8 +140,8 @@ engineering detail, see the
 
 ## 11. Composite types — records, enums, pattern matching (Alpha A1.1–A1.2)
 
-> **Scope.** This section documents the **Alpha** composite-type surface (batches A1.1 + A1.2), built on
-> bytecode **v3**. Normative sources: RFC-0001 (§Alpha grammar), RFC-0003 (C-ALPHA-TYPE-1..5), RFC-0005
+> **Scope.** This section documents the **Alpha** composite-type surface (batches A1.1 + A1.2), introduced
+> with bytecode v3 and carried by the current bytecode **v4**. Normative sources: RFC-0001 (§Alpha grammar), RFC-0003 (C-ALPHA-TYPE-1..5), RFC-0005
 > (object model: records are values with structural equality), RFC-0004 (memory). Only the behavior
 > described here is implemented; unimplemented directions are listed under **Limitations** below (not
 > silently partial).
@@ -230,13 +233,82 @@ fn code(s: Status) -> Int {
 
 ### 11.5 Limitations (Alpha; see [`known-limitations.md`](known-limitations.md))
 
-- **No generics / type parameters** on records or enums (D-1).
+- Composite declarations in this section are monomorphic; type parameters are documented in §12.
 - **No recursive composite types** (direct or indirect) — a value-typed cycle is rejected (D-5); a finite
   representation needs an indirection/memory contract introduced later.
 - Records use **named construction only** (no positional record literals) (D-6).
 - `match` **deferred** in this batch (D-3): guard clauses, or-patterns, range patterns, `@`-bindings,
   named-field (record) destructuring, binding-mutability modifiers.
 - Hashing of composites is not yet a surface feature (no map/set types in Alpha).
+
+## 12. Generics — minimal subset (Alpha A1.3, implementation candidate)
+
+> **Scope.** Minimal generics, compiled to bytecode **v4** with shared generic bodies (no monomorphization, no
+> erasure, no implicit coercions). Implemented as an implementation candidate (EXPERIMENTAL, not homologated,
+> not stable). Normative sources: RFC-0003 and RFC-0002 (§Alpha subset). Only what is listed here is
+> implemented; everything else is rejected with a diagnostic.
+
+### 12.1 Declarations and bounds
+
+Records, enums and functions may declare type parameters, each with an optional bound made of one or more
+**capabilities** joined by `+`:
+
+```pura
+record Box<T> { v: T }
+record Pair<A, B> { first: A, second: B }
+enum Opt<T> { None, Some(T) }
+fn max<T: Comparable>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+fn show<T: Printable + Equatable>(x: T) { print(x) }
+```
+
+The capabilities are `Equatable` (`==`, `!=`), `Comparable` (`<`, `<=`, `>`, `>=`), `Printable` (`print`) and
+`Hashable` (accepted as a bound; there is no hashing surface yet). Inside a generic body, an operation on a
+type parameter is allowed only if its bound provides the capability; otherwise it is a compile-time error.
+Higher-kinded parameters (`T<U>`) are not supported (`syntax:S0006`).
+
+**What each type provides:** `Int` and `String` — all four; `Bool` — Equatable, Hashable, Printable; `Float` —
+Equatable, Comparable, Printable; `Unit` — Equatable. A record, enum or generic instance provides Equatable,
+Hashable and Printable when every field/payload provides it, and is never Comparable. A type parameter provides
+exactly its declared bound.
+
+### 12.2 Using generic types and functions
+
+- **Type applications** name concrete instances: `Box<Int>`, `Pair<Int, Opt<Bool>>`.
+- **Type arguments** are inferred from the arguments or the construction (`Box { v: 1 }`, `max(1, 2)`,
+  `Opt::Some(3)`), or written explicitly with the turbofish: `max::<Int>(1, 2)`, `Box::<Int> { v: 1 }`,
+  `Opt::<Int>::None`. A nullary variant needs the turbofish when nothing else determines its arguments.
+- Every type argument must satisfy the parameter's bound (`semantic:E0031` otherwise); the number of type
+  arguments must match.
+- Equal applications are one type (`Pair<Int, String>` built twice); `Pair<Int, String>` and
+  `Pair<String, Int>` are distinct.
+- Generic values keep the value semantics of §11.4: copy-on-write field mutation, structural equality, and
+  printing.
+- `match` works on **concrete** generic enum instances (`Opt<Int>`); matching an open application such as
+  `Opt<T>` inside a generic function is rejected (`semantic:E0030`).
+
+### 12.3 Limits and staged checks
+
+- At most 16 type parameters per declaration; application nesting depth at most 32; at most 4,096 distinct
+  concrete instances of generic definitions per program (non-generic records and enums do not count). Exceeding
+  a limit is `semantic:E0031`.
+- A generic type instantiated recursively (e.g. `List<Int>` with a field of type `List<T>`) is rejected
+  (`semantic:E0024`). A self-referential generic declaration that is never instantiated passes semantic
+  analysis but is rejected when the bytecode is verified (cyclic type definition).
+- Generic recursion that would create ever-deeper instantiations (e.g. `f<T>` calling `f::<Box<T>>`) is
+  rejected when the bytecode is verified; this check is conservative and may reject some programs that would
+  terminate.
+- A generic entry point (`fn main<T>()`) is refused at run time.
+- At run time each generic call carries its own type environment; type resolution only looks up instances the
+  verifier established, and all of it is bounded by the runtime resource limits.
+
+### 12.4 Limitations
+
+No generic methods or classes, no default type arguments, no variance annotations, no `match` on open
+applications, no hashing surface, and no higher-kinded types. See [`known-limitations.md`](known-limitations.md)
+(KL-A1-06).
 
 ## References
 

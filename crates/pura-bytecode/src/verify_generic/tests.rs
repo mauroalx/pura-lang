@@ -1959,3 +1959,306 @@ fn l3_is_bounded_before_the_rest_of_the_structural_prepass() {
         }
     );
 }
+
+// ---- Acceptance matrix (A–E) cases not covered elsewhere -----------------------------------------
+
+/// `Pair<A,B>{a: A, b: B}` (0), `Opt<T>{None | Some(T)}` (1); serialized `Opt<Bool>` (id 0) and the nested
+/// `Pair<Int, Opt<Bool>>` (id 1); `main` calls `id::<Int>`, `equals::<Int>` (`T: Equatable`, `ValueEq`),
+/// `wrap::<Int>` (open `Opt<T>` construction from a populated open table) and `less::<Int>` (`T:
+/// Comparable`, `ValueCmp`) — every call carries type arguments.
+fn acceptance_module() -> BytecodeModule {
+    let pair = rec("Pair", vec![NONE, NONE], vec![p(0), p(1)]);
+    let opt = enm("Opt", vec![NONE], vec![vec![], vec![p(0)]]);
+    let mut m = module(
+        vec![pair, opt],
+        vec![
+            func(
+                "main",
+                vec![],
+                vec![],
+                unit(),
+                6,
+                vec![
+                    Instr::LoadConst {
+                        dst: Reg(0),
+                        k: ConstIdx(0),
+                    },
+                    Instr::LoadConst {
+                        dst: Reg(1),
+                        k: ConstIdx(0),
+                    },
+                    call(1, 0, 1, 2, vec![int()]),
+                    call(2, 0, 2, 3, vec![int()]),
+                    call(3, 0, 1, 4, vec![int()]),
+                    call(4, 0, 2, 5, vec![int()]),
+                    ret_unit(),
+                ],
+            ),
+            func("id", vec![NONE], vec![p(0)], p(0), 1, vec![ret(0)]),
+            func(
+                "equals",
+                vec![EQ],
+                vec![p(0), p(0)],
+                boolean(),
+                3,
+                vec![
+                    Instr::ValueEq {
+                        ne: false,
+                        dst: Reg(2),
+                        a: Reg(0),
+                        b: Reg(1),
+                    },
+                    ret(2),
+                ],
+            ),
+            {
+                let mut f = func(
+                    "wrap",
+                    vec![NONE],
+                    vec![p(0)],
+                    app(1, vec![p(0)]),
+                    2,
+                    vec![
+                        Instr::NewEnum {
+                            dst: Reg(1),
+                            ty: TypeRef::Open(0),
+                            variant: 1,
+                            arg_regs: vec![Reg(0)],
+                        },
+                        ret(1),
+                    ],
+                );
+                f.type_exprs = vec![app(1, vec![p(0)])];
+                f
+            },
+            func(
+                "less",
+                vec![CMP],
+                vec![p(0), p(0)],
+                boolean(),
+                3,
+                vec![
+                    Instr::ValueCmp {
+                        op: CmpOp::Lt,
+                        dst: Reg(2),
+                        a: Reg(0),
+                        b: Reg(1),
+                    },
+                    ret(2),
+                ],
+            ),
+        ],
+    );
+    m.consts.intern(crate::Const::Int(1));
+    m.instances = vec![
+        InstanceEntry {
+            base: 1,
+            args: vec![InstanceArg::Prim(PrimTy::Bool)],
+        },
+        InstanceEntry {
+            base: 0,
+            args: vec![InstanceArg::Prim(PrimTy::Int), InstanceArg::InstanceRef(0)],
+        },
+    ];
+    m
+}
+
+#[test]
+fn acceptance_generic_shapes_round_trip_byte_exact_and_verify() {
+    // (A) encode → decode → verify, and the decoded module re-encodes to the same bytes.
+    let m = acceptance_module();
+    assert!(run(&m, &VerifyLimits::default()).0.is_ok());
+    let bytes = crate::encode(&m).unwrap();
+    let decoded = crate::decode(&bytes).unwrap();
+    assert_eq!(crate::encode(&decoded).unwrap(), bytes);
+    assert!(run(&decoded, &VerifyLimits::default()).0.is_ok());
+}
+
+#[test]
+fn acceptance_every_truncation_of_a_generic_module_is_a_controlled_error() {
+    // (B) every proper prefix — so every cut inside or between the type-definition, instance, function,
+    // signature, open-table and code sections — is a decode error, never a module and never a panic.
+    let bytes = crate::encode(&acceptance_module()).unwrap();
+    for cut in 0..bytes.len() {
+        assert!(
+            crate::decode(&bytes[..cut]).is_err(),
+            "prefix of {cut} bytes decoded"
+        );
+    }
+}
+
+#[test]
+fn acceptance_reserved_type_expression_tags_are_rejected() {
+    // (C) a TypeExpr tag of 0x05 or ≥ 0x08 is BadTag. The tag is located by encoding a parameter type of
+    // Int against one of Bool (they differ in exactly that byte).
+    let sig = |t: TypeExpr| {
+        crate::encode(&module(
+            vec![],
+            vec![func("f", vec![], vec![t], unit(), 1, vec![ret_unit()])],
+        ))
+        .unwrap()
+    };
+    let (a, b) = (sig(int()), sig(boolean()));
+    let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+    assert_eq!(diffs.len(), 1);
+    for tag in [0x05u8, 0x08, 0x09, 0x7f, 0xff] {
+        let mut x = a.clone();
+        x[diffs[0]] = tag;
+        assert_eq!(
+            crate::decode(&x).unwrap_err(),
+            crate::DecodeError::BadTag {
+                what: "TypeExpr",
+                value: tag
+            }
+        );
+    }
+}
+
+#[test]
+fn acceptance_parameter_scope_is_checked_in_every_position() {
+    // (C) Param(k) with k ≥ the enclosing arity, in a definition slot, an open table and a call's type
+    // arguments (the signature case is in `l2_arity_and_scope_errors`).
+    let scope = VerifyError::TypeArityMismatch {
+        what: "type parameter index out of its enclosing scope",
+    };
+    let main = || func("main", vec![], vec![], unit(), 1, vec![ret_unit()]);
+    let slot = module(vec![rec("Bad", vec![NONE], vec![p(1)])], vec![main()]);
+    assert_eq!(err(&slot), scope);
+    let mut g = func("g", vec![NONE], vec![p(0)], unit(), 1, vec![ret_unit()]);
+    g.type_exprs = vec![app(0, vec![p(1)])];
+    let table = module(vec![rec("Box", vec![NONE], vec![p(0)])], vec![main(), g]);
+    assert_eq!(err(&table), scope);
+    let caller = func(
+        "main",
+        vec![],
+        vec![],
+        unit(),
+        2,
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(0),
+            },
+            call(1, 0, 1, 1, vec![p(0)]),
+            ret_unit(),
+        ],
+    );
+    let mut targs = module(
+        vec![],
+        vec![
+            caller,
+            func("id", vec![NONE], vec![p(0)], p(0), 1, vec![ret(0)]),
+        ],
+    );
+    targs.consts.intern(crate::Const::Int(1));
+    assert_eq!(err(&targs), scope);
+}
+
+#[test]
+fn acceptance_open_type_reference_out_of_range_is_rejected() {
+    // (C) an open construction naming an entry past the function's open table: the decoder rejects the
+    // bytes at reference resolution; the verifier rejects the same module built in memory.
+    let mut h = func(
+        "h",
+        vec![NONE],
+        vec![p(0)],
+        unit(),
+        2,
+        vec![
+            Instr::NewRecord {
+                dst: Reg(1),
+                ty: TypeRef::Open(3),
+                field_regs: vec![Reg(0)],
+            },
+            ret_unit(),
+        ],
+    );
+    h.type_exprs = vec![app(0, vec![p(0)])];
+    let m = module(
+        vec![rec("Box", vec![NONE], vec![p(0)])],
+        vec![func("main", vec![], vec![], unit(), 1, vec![ret_unit()]), h],
+    );
+    assert_eq!(
+        crate::decode(&crate::encode(&m).unwrap()).err(),
+        Some(crate::DecodeError::IndexOutOfRange {
+            what: "open type expr"
+        })
+    );
+    assert_eq!(
+        err(&m),
+        VerifyError::CompositeContract {
+            func: 1,
+            pc: 0,
+            what: "open-TypeExpr index out of range"
+        }
+    );
+}
+
+#[test]
+fn acceptance_forward_type_definition_references_resolve_after_the_section() {
+    // (C2) definition 0 refers to definition 1 (declared later): decoded and verified. The same reference
+    // to a non-existent definition decodes (resolution is a later stage) and is rejected by verification,
+    // before any execution.
+    let holder = |base: u32| {
+        module(
+            vec![
+                rec("Holder", vec![], vec![app(base, vec![int()])]),
+                rec("Box", vec![NONE], vec![p(0)]),
+            ],
+            vec![func("main", vec![], vec![], unit(), 1, vec![ret_unit()])],
+        )
+    };
+    let ok = crate::decode(&crate::encode(&holder(1)).unwrap()).unwrap();
+    assert!(run(&ok, &VerifyLimits::default()).0.is_ok());
+    let bad = crate::decode(&crate::encode(&holder(5)).unwrap()).unwrap();
+    assert_eq!(
+        err(&bad),
+        VerifyError::TypeArityMismatch {
+            what: "type application base out of range"
+        }
+    );
+}
+
+#[test]
+fn acceptance_non_expanding_mutual_recursion_is_accepted() {
+    // (E) a<T> calls b::<T>; b<U> calls a::<U>: a weight-0 cycle, accepted (only positive-weight cycles
+    // are expanding).
+    let mut m = module(
+        vec![],
+        vec![
+            func(
+                "main",
+                vec![],
+                vec![],
+                unit(),
+                2,
+                vec![
+                    Instr::LoadConst {
+                        dst: Reg(0),
+                        k: ConstIdx(0),
+                    },
+                    call(1, 0, 1, 1, vec![int()]),
+                    ret_unit(),
+                ],
+            ),
+            func(
+                "a",
+                vec![NONE],
+                vec![p(0)],
+                unit(),
+                2,
+                vec![call(2, 0, 1, 1, vec![p(0)]), ret_unit()],
+            ),
+            func(
+                "b",
+                vec![NONE],
+                vec![p(0)],
+                unit(),
+                2,
+                vec![call(1, 0, 1, 1, vec![p(0)]), ret_unit()],
+            ),
+        ],
+    );
+    m.consts.intern(crate::Const::Int(1));
+    assert!(run(&m, &VerifyLimits::default()).0.is_ok());
+}

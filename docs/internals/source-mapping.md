@@ -1,5 +1,8 @@
 # Source Mapping
 
+> **Format note.** References below to the "v1 binary format" date from M0. The source map is still
+> **in-memory only** and is not serialized in the current format (version 4) either.
+
 **Status:** IMPLEMENTED (M0.3 step 8). Crate: `pura-compile` (module `source_map`), produced by
 lowering. It is **diagnostic metadata**, not part of the bytecode; execution is the VM (M0.4,
 IMPLEMENTED). Spec: `MILESTONE_0.md` §6, RFC-0002.

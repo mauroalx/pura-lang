@@ -1,0 +1,16 @@
+// Ordering on String is lexicographic by Unicode scalar value, outside generic code too.
+fn main() {
+    print("a" < "b")
+    print("b" < "a")
+    print("ab" < "b")
+    print("a" < "ab")
+    print("" < "a")
+    print("a" <= "a")
+    print("b" >= "a")
+    print("a" > "a")
+    print("Z" < "a")
+    print("z" < "é")
+    let s = "pura"
+    let t = "purb"
+    print(s < t && t > s)
+}

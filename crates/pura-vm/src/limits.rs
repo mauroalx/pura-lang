@@ -20,11 +20,12 @@
 //! - `max_steps = 100_000_000` — bounds non-terminating execution under a budget (a valid infinite
 //!   loop stops with `StepBudgetExceeded`, by resource policy, not by a correctness claim).
 //!
-//! **Instruction budget (R3).** `max_steps` counts **every** dispatched instruction across the whole
+//! **Execution budget.** `max_steps` counts **every** dispatched instruction across the whole
 //! execution, **including** instructions inside calls and recursion; it is **never** reset per frame.
-//! It is an *instruction* budget — **distinct** from memory (the register caps) and from **wall-clock
-//! time** (which it does **not** bound): it is **not** a sandbox and **not** a maximum-runtime
-//! guarantee.
+//! It also carries call argument windows, runtime type-resolution work (L13 units) and comparison work
+//! (a comparison of `U` work units costs `max(1, ceil(U / 64))` steps in total). It is **distinct** from
+//! memory (the register caps) and from **wall-clock time** (which it does **not** bound): it is **not** a
+//! sandbox and **not** a maximum-runtime guarantee.
 //!
 //! Size computations that derive from these (a frame, an argument window, the aggregate register
 //! total) use **checked / 64-bit** arithmetic so they cannot overflow, and limits are checked
@@ -39,12 +40,13 @@ pub struct Limits {
     pub max_total_registers: u64,
     /// Maximum call-stack depth.
     pub max_call_depth: u32,
-    /// Maximum number of instruction steps across the whole execution (never reset per frame).
+    /// Maximum number of steps across the whole execution (never reset per frame): dispatched
+    /// instructions plus argument windows, resolution work and comparison work (see the module docs).
     pub max_steps: u64,
-    /// Maximum work units one structural-equality comparison (`CompositeEq`) may spend (A1.2/CP6). Bounds
-    /// both comparison work and the equality worklist (auxiliary memory). Exceeding it is a controlled
-    /// `VmError::EqLimitExceeded` for both `==` and `!=`. Per-comparison (reset for each `CompositeEq`),
-    /// unlike `max_steps` (whole-execution).
+    /// Maximum work units one structural-equality comparison (`CompositeEq` or `ValueEq`) may spend
+    /// (A1.2). Bounds both comparison work and the equality worklist (auxiliary memory). Exceeding it is
+    /// a controlled `VmError::EqLimitExceeded` for both `==` and `!=`. Per-comparison (reset for each
+    /// comparison); the same units are also charged to `max_steps`, which is whole-execution.
     pub max_eq_work: u64,
     /// **L13** — maximum work of a **single** runtime type-resolution site execution (a generic `Call`
     /// resolving its type arguments and parameter types, an open `NewRecord`/`NewEnum` construction, or the

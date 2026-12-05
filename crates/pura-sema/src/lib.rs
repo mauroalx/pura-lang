@@ -143,7 +143,8 @@ pub enum Ty {
     /// An **open** generic application used as a body type (A1.3): an index into the analyzer's
     /// body-scoped open-application arena (`open_apps`), e.g. `Box<T>` inside `fn f<T>(x: Box<T>)`. Like
     /// `Param`, it is valid **only** inside a generic function body; it is never interned into the frozen
-    /// concrete instance universe and is fail-closed at lowering. Its arguments may be `Param`/`OpenApp`.
+    /// concrete instance universe; lowering emits it through the function's open-type table. Its arguments
+    /// may be `Param`/`OpenApp`.
     OpenApp(u32),
     Error,
 }
@@ -1053,7 +1054,7 @@ impl Analyzer {
         self.check_bodies(program);
         // A second occurs-check sweep now that body analysis has interned any use-site instances (e.g.
         // `Bad<Int>` from a signature/annotation): a recursive generic instantiated only at a use site is
-        // rejected at the semantic level, not merely fail-closed at lowering. Deduplicated by base.
+        // rejected at the semantic level. Deduplicated by base.
         self.reject_infinite_instances();
         self.check_main(program);
         // Publish the composite tables to the model for lowering.
@@ -1806,8 +1807,8 @@ impl Analyzer {
         }
     }
 
-    /// Resolves a type application `Base<arg, …>` (A1.3). The base must be a **generic record** (generic
-    /// enums are a later checkpoint); every argument must be a **closed** type; the arity must match; and
+    /// Resolves a type application `Base<arg, …>` (A1.3). The base must be a **generic record or generic
+    /// enum**; every argument must be a **closed** type; the arity must match; and
     /// each argument must satisfy its parameter's declared bounds (capability gating, via `caps_sym`).
     /// Returns a structurally-interned [`Ty::Instance`], or `Ty::Error` (fail-closed) on any violation.
     fn resolve_generic_application(&mut self, t: &pura_ast::TypeRef) -> Ty {
@@ -2011,7 +2012,7 @@ impl Analyzer {
     /// record/enum, checking arity, recursing into arguments, and discharging the **symbolic** bound
     /// entailment: each argument's symbolic capabilities (a `Param(k)` provides the enclosing
     /// declaration's k-th bound; a closed type its derived capabilities; a nested open application is
-    /// conservatively treated as providing nothing — fail-closed, refined in a later checkpoint) must
+    /// conservatively treated as providing nothing — fail-closed; not refined in the current scope) must
     /// satisfy the base parameter's declared bound. Depth/node limits were already enforced by the caller.
     fn build_open_app(
         &mut self,
@@ -2102,7 +2103,7 @@ impl Analyzer {
 
     /// The **symbolic** capability set an open type expression provides at declaration time: a `Param(k)`
     /// provides the enclosing declaration's declared k-th bound; a closed type its derived capabilities; a
-    /// nested open application provides nothing (conservative / fail-closed — refined in a later checkpoint).
+    /// nested open application provides nothing (conservative / fail-closed; not refined in the current scope).
     fn field_symbolic_caps(
         &mut self,
         fty: &FieldTy,
@@ -3875,7 +3876,7 @@ impl Analyzer {
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 // Ordering is defined over the Comparable domain `{Int, Float, String}`, and over a
                 // type parameter bounded `Comparable` inside a generic body. Both operands must be the same
-                // type. (The concrete op lowers to `ValueCmp`/`IntCmp`/`FloatCmp` in a later checkpoint.)
+                // type. (Lowering selects the opcode from the operand type: `ValueCmp` for a type parameter.)
                 if lt == rt && self.ty_is_comparable(lt) {
                     Ty::Bool
                 } else {
@@ -4898,7 +4899,7 @@ mod tests {
         ok("fn id<T>(x: T) -> T { return x }\nfn main() { let a = id::<Int>(5) + 1 }");
     }
 
-    // ---- A1.3 generics: still fail-closed (later checkpoints) ----
+    // ---- A1.3 generics: open applications at the semantic level ----
 
     #[test]
     fn open_application_record_field_is_accepted() {
@@ -5367,7 +5368,7 @@ mod tests {
             s.push_str("}\n");
             s
         }
-        // Depth 32 (v0..v31): accepted at sema (no depth error; generics still fail-closed at lowering).
+        // Depth 32 (v0..v31): accepted at sema (no depth error).
         let (_, p32) = pura_parser::parse_source("t.pr", chain(32));
         let ids32 = analyze_for_test(&p32.program, crate::generics::GenericsLimits::DEFAULT)
             .diagnostics
@@ -5681,7 +5682,7 @@ mod tests {
     #[test]
     fn generic_record_field_mutation_type_checks() {
         // A field assignment on a concrete generic instance is checked against the SUBSTITUTED field type.
-        // (Runtime copy-on-write for generic instances is a later checkpoint; this audits the sema path.)
+        // (This audits the semantic path; runtime copy-on-write is covered by the runtime fixtures.)
         ok("record Pair<A, B> { a: A, b: B }\n\
             fn f() { var p = Pair { a: 1, b: true }\n p.a = 5 }\nfn main() {}");
     }
@@ -5729,12 +5730,12 @@ mod tests {
         );
     }
 
-    // ---- Audit: all-primitive / Unit generic call is consistent at sema (fail-closed only at lowering) --
+    // ---- Audit: all-primitive / Unit generic call is consistent at sema --------------------------------
     #[test]
     fn unit_generic_call_is_accepted_at_sema() {
         // After the ratified `Unit` is Equatable: a generic `eq<T: Equatable>` instantiated at `Unit`
-        // type-checks (consistent with direct and composite `Unit` equality). Generic lowering is
-        // fail-closed at a later checkpoint; it is never silently miscompiled.
+        // type-checks (consistent with direct and composite `Unit` equality). This audits the semantic
+        // path only.
         ok(
             "fn u() {}\nfn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
             fn main() { let r = eq::<Unit>(u(), u()) }",
@@ -5762,7 +5763,7 @@ mod tests {
     fn open_self_referential_generic_rejected_once_instantiated_late() {
         // The SAME declaration becomes an infinite concrete type the moment it is instantiated — here only
         // at a use site inside a function signature (`List<Int>`). The late occurs-check sweep (after body
-        // analysis) rejects it at the semantic level, not merely fail-closed at lowering.
+        // analysis) rejects it at the semantic level.
         err_has(
             "record List<T> { head: T, tail: List<T> }\nfn f(l: List<Int>) {}\nfn main() {}",
             codes::RECURSIVE_RECORD,
@@ -5904,7 +5905,7 @@ mod tests {
     fn open_application_enum_match_bind_and_field_access() {
         // Instantiate a generic enum with an open-application payload, match it, bind the payload
         // (`Box<Int>`), and access its field — the substituted payload type flows through match + field
-        // access. (Lowering of the generic instance is a later checkpoint.)
+        // access. (This audits the semantic path only.)
         ok("record Box<T> { v: T }\nenum Opt<T> { None, Some(Box<T>) }\n\
             fn unwrap(o: Opt<Int>) -> Int { return match o { None => 0, Some(b) => b.v } }\nfn main() {}");
     }

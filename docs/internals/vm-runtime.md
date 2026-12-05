@@ -1,7 +1,8 @@
 # VM Runtime
 
-**Status:** IMPLEMENTED (M0.4). Batches 1–4 implemented (foundation, execution engine, functional
-runtime, runtime conformance & final checkpoint). Crates: `pura-vm` (runtime), `pura-cli` (driver).
+**Status:** IMPLEMENTED (M0.4; extended for bytecode v4 — call-boundary type checks, composite values and
+generic execution, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crates: `pura-vm` (runtime),
+`pura-cli` (driver).
 Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
@@ -45,14 +46,14 @@ implementation conformance:
 | Native **identity** (which impl runs) | VM | dispatch by `NativeIdx` into the host table |
 | **Index in range** | Verifier | `CallNative` native index checked against the registry |
 | **Arity** | Verifier | `argc` vs `NativeArity` (`Fixed`/`AtLeast`) |
-| **Argument types** | VM / native impl | no param-type signatures in v1 (KL-0013) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
+| **Argument types** | VM / native impl | native parameter types are not in the registry signature (variadic `print`) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
 | **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` (R7) |
 | **Registry compatibility** | VM (boundary) | `host.registry() == verified.natives()` before execution → `NativeRegistryMismatch` |
 | **Missing implementation** | NativeHost → VM | `call` returns `None` → `NativeNotFound` (never a silent success) |
 | **Controlled failures** | native impl → VM | `NativeFailure` mapped to a typed `VmError` with `{func, pc}` |
 
-Argument *types* for M0 natives are limited by the v1 format having no parameter signatures (KL-0013);
-the format is **not** changed here. This matrix does not add any public test-only API.
+Native argument *types* are checked by the native implementation because the registry does not pin them
+(the verifier records a `CallArgumentTypes` obligation). This matrix does not add any public test-only API.
 
 ### `print` (MILESTONE_0 §9.1)
 
@@ -110,11 +111,11 @@ updated consistently on push/pop, including rejected pushes.
 
 `Limits` bounds the VM's own memory/CPU — **distinct** from the decoder's load limits and
 the verifier's budget, and **not** a security sandbox. Fields and provisional defaults:
-`max_frame_registers = 4096`, `max_total_registers = 4_194_304`, `max_call_depth = 1024`,
-`max_steps = 100_000_000`. **R4 note:** the default aggregate equals the product of the per-frame and
-depth caps, so by default it adds no constraint beyond their combination; an **independent**,
-better-justified aggregate (accounting for the 24-byte `Slot` size, without conflating slot memory with
-total process memory) was ratified provisionally for M0 at homologation (revisable per milestone). Sizes are computed with
+`max_frame_registers = 4096`, `max_total_registers = 1_048_576`, `max_call_depth = 1024`,
+`max_steps = 100_000_000`, `max_eq_work = 1 << 20` (per comparison) and `max_resolve_work = 1 << 20` (L13, per
+runtime type-resolution site). **Note:** the aggregate register default is **independent** of the
+per-frame and depth caps (it is smaller than their product, 4,194,304), bounding total register memory at about
+1,048,576 × 24-byte slots; ratified provisionally (revisable per milestone). Sizes are computed with
 checked / 64-bit arithmetic and validated **before** allocation. The step budget counts **every**
 dispatched instruction across the whole execution (including calls/recursion) and is never reset per
 frame. Comparisons also charge their work to it: a `StrEq`, `ValueCmp`, `ValueEq` or `CompositeEq` of `U`
@@ -134,11 +135,13 @@ file and invalid UTF-8. `.pr` is the official extension. `main`'s normative sign
 
 ## Limitations
 
-- Tampered/directly-constructed modules: type-contract conformance is not guaranteed for values
-  consumed by type-agnostic operations (`vm-type-safety.md`; KL-0014; KL-0013 — no v1 signatures).
+- Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations
+  are tag-checked, call boundaries are checked against the verified signatures), but it is **not** a sandbox
+  (`vm-type-safety.md` and KL-0013/KL-0014 record the historical M0 v1 analysis).
 - Resource thresholds are provisional; aggregate default is redundant by construction (R4).
-- `Rc` cannot reclaim reference cycles; M0 cannot build one, so this is acceptable and documented.
-- Runtime **conformance homologation** (full suite, differential const-eval × runtime) is **Batch 4**.
+- `Rc` cannot reclaim reference cycles; the implemented subset cannot build one (no recursive composite
+  types; values are copied on write), so this is acceptable and documented.
+- Runtime **conformance homologation** for M0 (full suite, differential const-eval × runtime) was delivered in M0.4 Batch 4.
 
 ## References
 

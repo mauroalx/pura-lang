@@ -1164,8 +1164,8 @@ fn dec_cap_bounds(r: &mut Reader, n: u16) -> Result<Vec<CapabilityBits>, DecodeE
 }
 
 /// Decode an open [`TypeExpr`] (format v4). Enforces **L4** `App`-nesting depth **before** descending and
-/// charges **L5/L10** per node **before** building it. Recursion is bounded by L4 (≤ 32), so it cannot
-/// overflow the host stack. `0x05` and tags `≥ 0x08` are rejected (the v3 inline-composite tag is not a
+/// charges **L5/L10** per node **before** building it. Recursion is bounded by the configured L4 (default
+/// 32, at most `MAX_SUPPORTED_INSTANTIATION_DEPTH`), so it stays within the supported host stack. `0x05` and tags `≥ 0x08` are rejected (the v3 inline-composite tag is not a
 /// v4 `TypeExpr`). The arg vector grows with real bytes (no pre-allocation — BC-04).
 fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeExpr, DecodeError> {
     let tag = r.u8()?;

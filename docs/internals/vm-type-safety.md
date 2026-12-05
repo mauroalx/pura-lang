@@ -1,5 +1,11 @@
 # VM Type Safety — tag strategy sufficiency (M0.4 Batch 1, §3 clarification)
 
+> **Historical scope.** This document records the M0 analysis of the signatureless version-1 format. The current
+> pipeline accepts only bytecode **version 4**, whose function signatures are authoritative: the verifier types
+> parameters and call results from them and the VM checks call boundaries (see
+> [bytecode-verification.md](bytecode-verification.md) and [vm-runtime.md](vm-runtime.md)). The VM is still
+> **not** a sandbox.
+
 > Mandatory preliminary clarification required before implementing the public execution boundary
 > (Batch 1 authorization §3). It establishes exactly what the "intrinsic value tag, checked at the
 > point of use" strategy guarantees — **without** trusting advisory `ModuleSignatures` and **without**

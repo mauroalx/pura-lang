@@ -2,7 +2,9 @@
 
 **Status:** PARTIAL — M0 local type checking and inference are IMPLEMENTED in `pura-sema`; the full
 type system (RFC-0003: gradual typing, null safety, generics, objects) is PLANNED. This document
-describes only what is implemented.
+describes the M0 core. The Alpha composite types and minimal generics (implementation candidates) are described
+in [language-reference.md](../language-reference.md) §11–§12 and, at the bytecode level, in
+[bytecode-verification.md](bytecode-verification.md).
 
 ## Objective
 

@@ -2,7 +2,8 @@
 
 **Status:** IMPLEMENTED (M0.3 steps 4–5, crate `pura-compile`, module `lower`): expression and
 statement lowering with register allocation, **control flow (`if`/`while`), short-circuit
-(`&&`/`||`), and function calls**. Encoding (step 6) and the verifier (step 7) are separate; the VM
+(`&&`/`||`), and function calls**; extended for composite types and minimal generics (bytecode v4, Alpha
+A1.1–A1.3 implementation candidate, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
 is M0.4. Spec: `MILESTONE_0.md` §7.
 
 ## Objective
@@ -22,6 +23,33 @@ responsibility**, not the semantic model's.
   it), `const` (no register — a compile-time value loaded on use), assignment (`Move` into the
   variable's register), `return` (lower the value, `Return`), expression statements. A `Unit`
   function that falls off the end gets a trailing `Return { None }`.
+
+## Composite and generic lowering (bytecode v4)
+
+Lowering reads the resolved semantic model only; it never re-infers types.
+
+- **Comparison opcodes** are chosen from the operand type: `IntCmp`/`FloatCmp` for numbers, `BoolEq`/`StrEq` for
+  `Bool`/`String` equality, `ValueCmp` for `String` ordering and for ordering on a `Comparable` type parameter,
+  `CompositeEq` for equality on a concrete record, enum or generic instance, and `ValueEq` for equality on a type
+  parameter or an open application.
+- **Type identities are deterministic.** Type definitions are emitted as non-generic records, non-generic enums,
+  generic records, generic enums (each group in declaration order); generic definitions carry their capability
+  bounds and open field/payload types. The instance table lists the trivial `App(d, [])` of every non-generic
+  definition, then the semantic model's concrete generic instances in interning order (every argument refers to
+  an earlier entry); the verifier's closure adds any other instance a program can reach. Functions are emitted
+  non-generic first (in `FuncId` order), then each generic function exactly once.
+- **Shared generic bodies.** A generic function is lowered once, with its bounds, its open signature and its own
+  open-type table; there is no per-instantiation copy and no erasure. A generic call carries its resolved type
+  arguments in the caller's scope.
+- **Constructions** of a closed type use `TypeRef::Instance`; constructions of an open application inside a
+  generic body use `TypeRef::Open` (an entry of the function's open-type table). Field access and mutation use
+  `GetField`/`SetField` (copy-on-write).
+- **`match`** lowers to `GetTag`, comparison/branch chains and `GetPayload`; on a concrete generic enum instance the
+  payload types are substituted from the model. `match` on an open application is rejected earlier by semantic
+  analysis.
+- Anything outside this subset fails closed with an internal-consistency diagnostic (`semantic:E0026`) rather
+  than being lowered incorrectly. Determinism is checked by byte-identical recompilation of every pipeline
+  fixture.
 
 ## Register allocation (strategy `[EI]`)
 
