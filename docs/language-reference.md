@@ -17,7 +17,7 @@
 > for the planned evolution.
 >
 > **Alpha additions.** Sections 11 (composite types) and 12 (minimal generics) document Alpha batches that are
-> implemented as **implementation candidates** on a feature branch (not merged, EXPERIMENTAL, not stable).
+> EXPERIMENTAL and not stable; section 12 (generics) is technically homologated.
 
 ## 1. Program structure
 
@@ -155,7 +155,7 @@ record Point { x: Int, y: Int }
 record Server { name: String, status: Status }   // a field may be another composite
 ```
 
-- **Construction is named only** (D-6): `Point { x: 10, y: 20 }`. Every declared field must appear
+- **Construction is named only**: `Point { x: 10, y: 20 }`. Every declared field must appear
   exactly once with a value of its type; unknown/missing/duplicate fields are diagnostics. Field
   initializers may be written in any order; they are **evaluated in source (left-to-right) order**, and
   only the storage slots are arranged into declaration order.
@@ -166,7 +166,7 @@ record Server { name: String, status: Status }   // a field may be another compo
 
 ### 11.2 Enums
 
-An **enum** is a nominal tagged union; each variant may carry **positional, typed payloads** (D-2):
+An **enum** is a nominal tagged union; each variant may carry **positional, typed payloads**:
 
 ```pura
 enum Status { Offline, Online(Int) }
@@ -234,17 +234,17 @@ fn code(s: Status) -> Int {
 ### 11.5 Limitations (Alpha; see [`known-limitations.md`](known-limitations.md))
 
 - Composite declarations in this section are monomorphic; type parameters are documented in §12.
-- **No recursive composite types** (direct or indirect) — a value-typed cycle is rejected (D-5); a finite
+- **No recursive composite types** (direct or indirect) — a value-typed cycle is rejected; a finite
   representation needs an indirection/memory contract introduced later.
-- Records use **named construction only** (no positional record literals) (D-6).
-- `match` **deferred** in this batch (D-3): guard clauses, or-patterns, range patterns, `@`-bindings,
+- Records use **named construction only** (no positional record literals).
+- `match` **deferred** in this batch: guard clauses, or-patterns, range patterns, `@`-bindings,
   named-field (record) destructuring, binding-mutability modifiers.
 - Hashing of composites is not yet a surface feature (no map/set types in Alpha).
 
-## 12. Generics — minimal subset (Alpha A1.3, implementation candidate)
+## 12. Generics — minimal subset (Alpha A1.3)
 
 > **Scope.** Minimal generics, compiled to bytecode **v4** with shared generic bodies (no monomorphization, no
-> erasure, no implicit coercions). Implemented as an implementation candidate (EXPERIMENTAL, not homologated,
+> erasure, no implicit coercions). Technically homologated (EXPERIMENTAL,
 > not stable). Normative sources: RFC-0003 and RFC-0002 (§Alpha subset). Only what is listed here is
 > implemented; everything else is rejected with a diagnostic.
 

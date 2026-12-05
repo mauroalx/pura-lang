@@ -322,7 +322,7 @@ pub enum Instr {
     /// `dst := src.field[field_idx]`. Reads a record field. Pre: `src` is a composite of the matching
     /// record type; `field_idx` in range. Writes `dst`.
     GetField { dst: Reg, src: Reg, field_idx: u16 },
-    /// `target.field[field_idx] := value` with **copy-on-write** value semantics (C01): the target is
+    /// `target.field[field_idx] := value` with **copy-on-write** value semantics: the target is
     /// made uniquely owned before the write (a shared value is cloned with a fresh allocation stamp),
     /// so other bindings are unaffected. Pre: `target` is a composite record; `field_idx` in range;
     /// `value` type matches the field.
@@ -361,8 +361,8 @@ pub enum Instr {
         arms: Vec<(u16, CodeOffset)>,
         default: CodeOffset,
     },
-    /// `dst := (a == b)` (or `a != b` when `ne`) by **structural** equality of two composites (A1.2 /
-    /// CP6). Pre: `a` and `b` are composites of the **same** module-local type (verifier), and that type is
+    /// `dst := (a == b)` (or `a != b` when `ne`) by **structural** equality of two composites
+    /// (A1.2). Pre: `a` and `b` are composites of the **same** module-local type (verifier), and that type is
     /// `Equatable`. Equality is computed by the single fallible, resource-bounded engine
     /// (`structural_eq` + `EqBudget`); exceeding the work budget is a controlled runtime error for **both**
     /// `==` and `!=`, never a silent result. No allocation-identity shortcut (IEEE `NaN` preserved). Writes
@@ -399,7 +399,7 @@ pub enum TypeTag {
     Float,
     Str,
     /// A composite (record/enum) type, referenced by its **module-local** index into the
-    /// type-definition section (bytecode v3; `BYTECODE_V3_CONTRACT.md` §4). Serialized as tag byte
+    /// type-definition section (bytecode v3). Serialized as tag byte
     /// `0x05` followed by a `u32` index (handled by the encoder/decoder, not [`TypeTag::to_byte`]).
     Composite(u32),
 }

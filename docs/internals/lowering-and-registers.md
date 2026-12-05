@@ -116,7 +116,7 @@ edge, short-circuit conditional branch, Pura `Call` by `FuncIdx` (forward refere
 `CallNative` distinguished from `Call`, recursive self-call, nested-call argument-slot preservation,
 determinism, and a whole program (recursion + loop + calls) lowering with no diagnostics.
 
-## Complementary review (VP3–VP7, 2026-11-27)
+## Complementary review (2026-11-27)
 
 A directed structural review (no auxiliary VM/interpreter) verified the control-flow and call
 contracts. Findings:

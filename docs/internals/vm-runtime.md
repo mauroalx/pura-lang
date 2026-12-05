@@ -25,7 +25,7 @@ ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-e
 one semantics. Typed operands are checked against the value's intrinsic tag at use
 (`vm-type-safety.md`); a mismatch is a controlled `TypeError`.
 
-## Native integration (R6)
+## Native integration
 
 Natives dispatch generically through a [`NativeHost`] table — **no per-native dispatcher change, no
 `print` opcode**. Each entry pairs a `NativeSig` **contract** (shared with the compiler/verifier) with
@@ -36,7 +36,7 @@ executed implementation are then provably the same (`NativeRegistryMismatch` oth
 `CallNative` to an index with no implementation is a controlled `NativeNotFound` (never a silent
 success). Adding a native = adding a host entry.
 
-### Native boundary — responsibility matrix (R12)
+### Native boundary — responsibility matrix
 
 Each native-call guarantee is owned by exactly one layer; registry equality alone is **not** proof of
 implementation conformance:
@@ -47,7 +47,7 @@ implementation conformance:
 | **Index in range** | Verifier | `CallNative` native index checked against the registry |
 | **Arity** | Verifier | `argc` vs `NativeArity` (`Fixed`/`AtLeast`) |
 | **Argument types** | VM / native impl | native parameter types are not in the registry signature (variadic `print`) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
-| **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` (R7) |
+| **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` |
 | **Registry compatibility** | VM (boundary) | `host.registry() == verified.natives()` before execution → `NativeRegistryMismatch` |
 | **Missing implementation** | NativeHost → VM | `call` returns `None` → `NativeNotFound` (never a silent success) |
 | **Controlled failures** | native impl → VM | `NativeFailure` mapped to a typed `VmError` with `{func, pc}` |
@@ -64,7 +64,7 @@ required. Output goes through an injected `std::io::Write` sink (Reuse First); a
 controlled `OutputWriteFailed` (no Rust panic). **Already-written output is not rolled back** when a
 later failure occurs — an external effect that happened, happened.
 
-## Floating-point conformance (R16)
+## Floating-point conformance
 
 Distinct Float concerns, kept separate so none is over-claimed:
 
@@ -87,7 +87,7 @@ Independent expectations exist for both planes: const-eval evaluates Float const
 and the runtime computes the same via `pura_bytecode::ops::float_*`; the differential checks they agree
 bit-exact on one platform, and `print` tests fix the normative classification strings.
 
-## Constant materialization (R5)
+## Constant materialization
 
 The constant pool is materialized **once per execution** into a `Vec<Value>`; `LoadConst` then
 **clones** the value — an `Rc` bump for a `String`, a `Copy` for scalars — rather than re-allocating
@@ -107,7 +107,7 @@ promise). Frames and `Rc` values are released by RAII on **every** path (normal 
 type/native/output failure, budget/limit rejection, deep recursion); the aggregate register counter is
 updated consistently on push/pop, including rejected pushes.
 
-## Resource limits (layer 4; R2/R3/R4)
+## Resource limits (layer 4)
 
 `Limits` bounds the VM's own memory/CPU — **distinct** from the decoder's load limits and
 the verifier's budget, and **not** a security sandbox. Fields and provisional defaults:
@@ -138,7 +138,7 @@ file and invalid UTF-8. `.pr` is the official extension. `main`'s normative sign
 - Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations
   are tag-checked, call boundaries are checked against the verified signatures), but it is **not** a sandbox
   (`vm-type-safety.md` and KL-0013/KL-0014 record the historical M0 v1 analysis).
-- Resource thresholds are provisional; aggregate default is redundant by construction (R4).
+- Resource thresholds are provisional; aggregate default is redundant by construction.
 - `Rc` cannot reclaim reference cycles; the implemented subset cannot build one (no recursive composite
   types; values are copied on write), so this is acceptable and documented.
 - Runtime **conformance homologation** for M0 (full suite, differential const-eval × runtime) was delivered in M0.4 Batch 4.

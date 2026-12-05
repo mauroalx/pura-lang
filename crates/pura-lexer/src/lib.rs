@@ -446,7 +446,7 @@ pub fn lex(src: &str) -> Lexed {
     Lexer::new(src).run()
 }
 
-/// Tokenizes `src` under an explicit compilation-wide diagnostic budget (A1-R03).
+/// Tokenizes `src` under an explicit compilation-wide diagnostic budget.
 ///
 /// The pipeline threads the **remaining** shared budget into the lexer so lexical diagnostics draw on
 /// the single compilation-wide budget together with later stages, rather than each stage getting a fresh

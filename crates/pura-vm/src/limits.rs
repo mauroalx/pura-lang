@@ -13,7 +13,7 @@
 //! - `max_frame_registers = 4096` — a single frame already far exceeds any M0 function's needs
 //!   (accepted provisionally for M0; not a permanent language restriction).
 //! - `max_total_registers = 1_048_576` — the **aggregate** register count across **all active frames**
-//!   (R2/R4), **independent** of the individual caps: it is **less** than `max_frame_registers ×
+//!   — **independent** of the individual caps: it is **less** than `max_frame_registers ×
 //!   max_call_depth` (4096 × 1024 = 4,194,304), so it bounds total frame memory beyond their
 //!   combination (≈ 1,048,576 × 24 B ≈ 24 MiB of register slots).
 //! - `max_call_depth = 1024` — bounds recursion without relying on the host stack.
@@ -36,7 +36,7 @@
 pub struct Limits {
     /// Maximum registers in a single frame (validated before allocating the window).
     pub max_frame_registers: u32,
-    /// Maximum **aggregate** registers across all active frames (R2).
+    /// Maximum **aggregate** registers across all active frames.
     pub max_total_registers: u64,
     /// Maximum call-stack depth.
     pub max_call_depth: u32,
@@ -59,16 +59,16 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        // Provisional (CTO proposal; awaiting final ratification). `max_total_registers = 1,048,576`
+        // Provisional (initial proposal; awaiting final ratification). `max_total_registers = 1,048,576`
         // is now an **independent** bound — less than `max_frame_registers × max_call_depth`
         // (4096 × 1024 = 4,194,304) — so it constrains aggregate frame memory beyond what the
-        // individual caps imply (R4). Not a permanent limit for long-running desktop applications.
+        // individual caps imply. Not a permanent limit for long-running desktop applications.
         Limits {
             max_frame_registers: 4096,
             max_total_registers: 1_048_576,
             max_call_depth: 1024,
             max_steps: 100_000_000,
-            // CP6 (ratified §6b): 1 << 20 work units per structural-equality comparison, mirroring
+            // Default: 1 << 20 work units per structural-equality comparison, mirroring
             // `MAX_PRINT_WORK`. Bounds time and the equality worklist (aux memory ≤ ~16 MiB worst case).
             max_eq_work: crate::value::MAX_EQ_WORK,
             max_resolve_work: 1 << 20,

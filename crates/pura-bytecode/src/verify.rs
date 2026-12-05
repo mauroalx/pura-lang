@@ -132,7 +132,7 @@ pub struct NativeSig {
 /// name or implementation.
 /// `PartialEq`/`Eq` let a future VM assert that its execution registry is **identical** to the one a
 /// module was verified against (same `NativeIdx` identity, ordering, arity, and return types) — the
-/// single-source-of-native-contracts requirement (VP12).
+/// single-source-of-native-contracts requirement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeRegistry {
     sigs: Vec<NativeSig>,
@@ -219,7 +219,7 @@ pub enum VerifyError {
     ///, distinct from decoder load limits and the VM's execution limits.
     ResourceLimitExceeded { what: &'static str },
     /// A function's declared parameter-signature length (v2) does not equal its `arity`. The two are
-    /// independent fields in the format and must agree (ADR-0025, F05/F06).
+    /// independent fields in the format and must agree (ADR-0025).
     SignatureArityMismatch {
         func: u32,
         declared_params: u32,
@@ -258,7 +258,7 @@ pub enum VerifyError {
     },
     /// The module's type-definition section is malformed (`what` names it): a composite field/payload
     /// references a type-def index out of range, or the type-def graph is **recursive** (direct or
-    /// indirect) — recursive composite definitions are rejected in this batch (D-5).
+    /// indirect) — recursive composite definitions are rejected in this batch.
     TypeDefMalformed { what: &'static str },
     /// The module **instance table** (format v4) is malformed (`what` names it): an instance base is out of
     /// range or the wrong kind, its argument count does not equal the base's type-parameter count, an
@@ -352,7 +352,7 @@ pub struct VerifyLimits {
 
 impl Default for VerifyLimits {
     fn default() -> Self {
-        // Provisional (CTO proposal; awaiting final ratification). `max_fixpoint_work` is in
+        // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` is in
         // **effective-work units** (1 + entries×successors per visit), not raw iterations.
         VerifyLimits {
             max_total_instructions: 1 << 22, // 4,194,304
@@ -556,7 +556,7 @@ type ClosedSignatures = Vec<Option<(Vec<ValTy>, ValTy)>>;
 ///
 /// It borrows **both** the module and the registry **immutably** for `'a`, so neither can be mutated
 /// or replaced while the witness exists — verification cannot be silently invalidated by a later
-/// change to either (VP12/VP16). Its fields are private and there is no public constructor, so a
+/// change to either. Its fields are private and there is no public constructor, so a
 /// witness can only be produced by [`verify`]; it cannot be forged, and its obligations cannot be
 /// removed or altered by a consumer (they are exposed only as a shared slice).
 ///
@@ -685,7 +685,7 @@ fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
 /// (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
-/// the verifier allocate a huge frame (VP13).
+/// the verifier allocate a huge frame.
 type FrameMap = std::collections::HashMap<u32, AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
@@ -1441,7 +1441,7 @@ fn init_fixpoint<'m>(
             Some(m) => m.clone(),
             None => continue, // not yet reached in the fixpoint
         };
-        // Budget **effective work**, not just iterations (R14): a visit's cost is the transfer plus a
+        // Budget **effective work**, not just iterations: a visit's cost is the transfer plus a
         // meet over each successor, each proportional to the frame-map size. Charge `1 + entries`
         // per successor meet so the budget tracks real analysis work (clones/intersections), not the
         // visit count alone.
@@ -2423,7 +2423,7 @@ mod tests {
     #[test]
     fn cyclic_type_def_is_rejected() {
         use crate::TypeDef;
-        // record Node { next: Node } — direct self-reference is rejected (D-5).
+        // record Node { next: Node } — direct self-reference is rejected.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Node".to_string(),
@@ -2445,7 +2445,7 @@ mod tests {
     #[test]
     fn indirect_cyclic_type_def_is_rejected() {
         use crate::TypeDef;
-        // A → B → A (indirect recursion) is rejected (D-5).
+        // A → B → A (indirect recursion) is rejected.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "A".to_string(),
@@ -3318,7 +3318,7 @@ mod tests {
 
     #[test]
     fn verifier_budget_accounts_for_call_site_argument_work() {
-        // BC-04 / A1-R04: the read/type pass scans each call's argument window (initialization +
+        // BC-04: the read/type pass scans each call's argument window (initialization +
         // types), so a call with many arguments is charged against the verifier work budget. The
         // fixpoint for this module is tiny, so a budget that admits the fixpoint but not the call-site
         // scan is rejected specifically as "read/type analysis work".
@@ -3417,7 +3417,7 @@ mod tests {
         assert!(e.to_string().contains("uninitialized register r3"));
     }
 
-    // ---- VP13: resource safety — no allocation proportional to num_registers ------------
+    // ---- resource safety — no allocation proportional to num_registers ------------
 
     #[test]
     fn huge_num_registers_with_uninit_read_is_rejected_cheaply() {
@@ -3460,7 +3460,7 @@ mod tests {
         assert!(verify(&m, &empty_registry()).is_ok());
     }
 
-    // ---- VP14: dataflow / fixed-point correctness ---------------------------------------
+    // ---- dataflow / fixed-point correctness ---------------------------------------
 
     #[test]
     fn loop_body_write_does_not_justify_first_iteration_read() {
@@ -3606,7 +3606,7 @@ mod tests {
         assert!(verify(&m, &empty_registry()).is_ok());
     }
 
-    // ---- VP15: dynamic type obligations -------------------------------------------------
+    // ---- dynamic type obligations -------------------------------------------------
 
     #[test]
     fn native_call_records_argument_obligation_but_not_return() {

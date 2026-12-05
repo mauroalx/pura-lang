@@ -112,7 +112,7 @@ fn main() {
 #[test]
 fn record_literal_evaluates_fields_in_source_order() {
     // Declaration order is (x, y) but the literal writes `y` first. Field VALUES must evaluate in
-    // SOURCE order (y then x) regardless of the slot reordering done during lowering (CTO point).
+    // SOURCE order (y then x) regardless of the slot reordering done during lowering.
     let src = "\
 record P { x: Int, y: Int }
 fn tick(n: Int) -> Int {
@@ -292,7 +292,7 @@ fn division_by_zero_is_controlled() {
 #[test]
 fn tampered_argument_type_is_caught_at_entry_boundary() {
     // A verified function `f(a: Int)` receives a String argument (as a tampered/direct call would).
-    // Under v2 (ADR-0025, F07) the argument type is enforced at the call/entry boundary, so the wrong
+    // Under v2 (ADR-0025) the argument type is enforced at the call/entry boundary, so the wrong
     // value is rejected *before* the body runs — it can no longer slip through `Move`/`Return` to be
     // caught only by a later typed operation (the C13 / KL-0014 closure).
     let src = "fn f(a: Int) -> Int { return a + 1 }\nfn main() {}";
@@ -401,7 +401,7 @@ fn print_multiple_arguments_and_types() {
 
 #[test]
 fn print_in_a_loop_rematerializes_the_string_constant_cheaply() {
-    // R5 evidence: the string constant is materialized once per execution of the program; each
+    // Evidence: the string constant is materialized once per execution of the program; each
     // LoadConst in the loop clones it (an Rc bump), and the output is correct each iteration.
     let out = run_main_output(
         "fn main() {\n  var i = 0\n  while i < 3 {\n    print(\"x\")\n    i = i + 1\n  }\n}",
@@ -489,7 +489,7 @@ fn const_eval_and_runtime_agree_on_arithmetic() {
     }
 }
 
-// ---- R10: comprehensive differential const-eval × runtime ----------------------
+// ---- comprehensive differential const-eval × runtime ----------------------
 
 /// The semantic ids of the const-evaluation diagnostics for a program (empty = none).
 fn const_eval_codes(src: &str) -> Vec<String> {

@@ -331,7 +331,7 @@ pub fn lower_module(
     lower_module_with_budget(program, model, consts, source, DEFAULT_DIAGNOSTIC_BUDGET)
 }
 
-/// Lowers a module under an explicit compilation-wide diagnostic budget (A1-R03).
+/// Lowers a module under an explicit compilation-wide diagnostic budget.
 ///
 /// The pipeline threads the **remaining** shared budget into the lowering collector so its diagnostics
 /// draw on the single compilation-wide budget together with the other stages. `lower_module` is the
@@ -1409,7 +1409,7 @@ impl<'a> Lowerer<'a> {
     /// Lowers a record literal to `NewRecord`. Field **values are evaluated in source (left-to-right)
     /// order** — the order the programmer wrote them — and only the *slots* are then arranged into
     /// declaration order so the object layout matches the type definition. (Evaluation order must not
-    /// depend on the declaration order; CTO point.) Sema has already checked that every declared field
+    /// depend on the declaration order.) Sema has already checked that every declared field
     /// is present exactly once with the right type.
     fn lower_record_lit(
         &mut self,
@@ -2394,7 +2394,7 @@ mod tests {
         assert_eq!(r.module.functions.len(), 2, "both functions lowered");
     }
 
-    // ---- VP3–VP7 complementary review: structural inspection -------------------------
+    // ---- complementary review: structural inspection -------------------------
 
     fn regs_of(i: &Instr) -> Vec<u32> {
         match *i {

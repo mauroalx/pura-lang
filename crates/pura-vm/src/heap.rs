@@ -23,7 +23,7 @@
 //! **Integration obligation for later graph-producing features.** When composite types land, the
 //! runtime [`Value`](crate::value::Value) gains an object variant backed by [`Obj`]; a record/enum is
 //! an `Obj` whose `fields` hold its scalar data and whose `children` hold its strong references to
-//! other objects; a weak field holds a [`WeakObj`]. The verifier/VM boundary (F05–F07) already governs
+//! other objects; a weak field holds a [`WeakObj`]. The verifier/VM boundary already governs
 //! how such values are produced; this module governs how they are reference-counted and destroyed.
 
 use std::cell::RefCell;
@@ -59,7 +59,7 @@ struct ObjInner {
 
 /// Moves every heap object reachable from `fields` (a composite record/enum value nests its children
 /// through `fields`, not `children`) onto `stack`, replacing each with `Unit` so the subsequent field
-/// drop finds nothing to recurse into. Keeps composite destruction **iterative** (C03).
+/// drop finds nothing to recurse into. Keeps composite destruction **iterative**.
 fn drain_composite_fields(fields: &mut [Value], stack: &mut Vec<Obj>) {
     for v in fields.iter_mut() {
         if matches!(v, Value::Composite(_)) {
@@ -162,7 +162,7 @@ impl Obj {
     }
 
     /// Replaces field `i` with `value`, returning the previous value. Used by the COW `SetField` path
-    /// **after** the object has been made uniquely owned (C01); returns `None` if `i` is out of range.
+    /// **after** the object has been made uniquely owned; returns `None` if `i` is out of range.
     pub fn set_field(&self, i: usize, value: Value) -> Option<Value> {
         let mut fields = self.0.fields.borrow_mut();
         if i < fields.len() {
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn deep_nested_composite_graph_drops_without_overflow() {
         // Records/enums nest through `fields` (as `Value::Composite`), NOT `children`. A deep chain
-        // built that way must also tear down iteratively (C03 / destruction must complete). Without the
+        // built that way must also tear down iteratively (destruction must complete). Without the
         // field-aware iterative drop this recurses once per level and overflows the native stack.
         use crate::value::Composite;
         const DEPTH: usize = 1_000_000;
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn wide_composite_graph_drops_iteratively() {
         // A *wide* graph (one root with many composite fields) must also tear down without recursion:
-        // depth-only handling is insufficient (CTO). The work stack grows on the heap, not the native
+        // depth-only handling is insufficient. The work stack grows on the heap, not the native
         // stack. Reaching the end is the evidence.
         use crate::value::Composite;
         const WIDTH: usize = 200_000;

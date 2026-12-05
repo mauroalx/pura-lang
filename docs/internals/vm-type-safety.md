@@ -28,7 +28,7 @@
    reaches a **typed** instruction. A mismatch consumed only by **type-agnostic** operations is **not**
    a `TypeError` (see the correction below).
 
-### Correction (R1): not every mismatch is inert
+### Correction: not every mismatch is inert
 
 Only typed instructions (`IntArith`, `FloatCmp`, `JumpIfFalse`, …) check tags. Several operations are
 **type-agnostic by contract** and copy/forward/emit a value of **any** type without a type check:
@@ -102,7 +102,7 @@ is inert.
   is operationally safe but **not** inert. Only an entirely unused mismatch is inert. This is exactly
   the limitation recorded as **KL-0013** (v1 carries no signatures).
 
-**Distinguish the four points (R1):** (a) type conformance of compiler-produced source programs is
+**Distinguish the four points:** (a) type conformance of compiler-produced source programs is
 guaranteed; (b) VM **operational** instruction safety is unconditional; (c) for tampered/direct
 bytecode only (a)+(b) hold — the source-level type contract is **not** enforced for values consumed by
 type-agnostic operations; (d) this gap stems from the **absence of signatures in v1** (KL-0013). No

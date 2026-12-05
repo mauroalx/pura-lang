@@ -81,7 +81,7 @@ pub enum Item {
 }
 
 /// A `record Name { field: Type, … }` declaration (A1.1). Fields are ordered; mutability comes from the
-/// binding, not a per-field keyword (RFC-0003 C-ALPHA-TYPE-1). No generic parameters in this batch (D-1).
+/// binding, not a per-field keyword (RFC-0003 C-ALPHA-TYPE-1). No generic parameters in this batch.
 #[derive(Clone, Debug)]
 pub struct RecordDecl {
     pub name: Ident,
@@ -99,8 +99,8 @@ pub struct FieldDecl {
 }
 
 /// An `enum Name { V1, V2(T), V3(T, U), … }` declaration (A1.2). Variants are ordered; payloads are
-/// positional and typed (named-payload variants are NOT specified in this batch — D-2). No generic
-/// parameters in this batch (D-1). Enums are nominal tagged unions with value (structural) semantics.
+/// positional and typed (named-payload variants are NOT specified in this batch). No generic
+/// parameters in this batch. Enums are nominal tagged unions with value (structural) semantics.
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
     pub name: Ident,
@@ -273,7 +273,7 @@ pub enum Expr {
     },
     /// A `match scrutinee { pattern => body, … }` expression (A1.2). First-match semantics, arm order
     /// significant; the scrutinee is evaluated once. As an expression, all arm bodies agree on one result
-    /// type; in statement position the value is discarded (RFC-0001 §Alpha, R1.2-MATCH).
+    /// type; in statement position the value is discarded (RFC-0001 §Alpha).
     Match {
         id: NodeId,
         scrutinee: Box<Expr>,
@@ -299,8 +299,8 @@ pub enum MatchBody {
 }
 
 /// A pattern (A1.2). Bare identifiers are ambiguous at parse time (a nullary variant, a constant, or a
-/// new binding); semantic analysis resolves them by the precedence variant → constant → binding (C04).
-/// Deferred in this batch (D-3): guard clauses, or-patterns, range patterns, `@`-bindings, named-field
+/// new binding); semantic analysis resolves them by the precedence variant → constant → binding.
+/// Deferred in this batch: guard clauses, or-patterns, range patterns, `@`-bindings, named-field
 /// (record) destructuring, binding mutability modifiers.
 #[derive(Clone, Debug)]
 pub enum Pattern {

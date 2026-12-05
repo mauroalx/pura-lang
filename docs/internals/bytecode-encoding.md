@@ -96,7 +96,7 @@ panics or triggers UB**:
 
 All failures are a typed `DecodeError` (implements `Display` + `Error`).
 
-### Resource bounds (VP8)
+### Resource bounds
 
 The decoder does no work and holds no memory out of proportion to its input. Every count and length
 is validated **incrementally**: each pool entry, function, and instruction consumes **at least one
@@ -114,7 +114,7 @@ large module, so explicit **decoder load limits** are warranted (layer 2 below).
 `decode` applies conservative, provisional-for-M0 defaults and `decode_with_limits` lets embedders tune
 them; see *Resource-limit layers*.
 
-### Encoder representability (VP9) — fallible encoder
+### Encoder representability — fallible encoder
 
 The format caps every count and length at `MAX_FORMAT_FIELD` (`u32::MAX`). The public contract is
 
@@ -198,7 +198,7 @@ is therefore *well-formed as a container*, not yet *verified as executable*.
   allocation.
 - Encoding is deterministic.
 
-## Binary-format fixtures (VP10)
+## Binary-format fixtures
 
 Beyond round-trip tests, the suite pins the wire format with **hand-authored byte vectors** written
 from this spec (format version 1), **not** produced by the encoder under test. Each fixture is

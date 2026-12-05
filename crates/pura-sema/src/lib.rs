@@ -85,12 +85,12 @@ pub mod codes {
     pub const REDECLARATION: &str = "E0021";
     /// A function/const declaration collides with a reserved native-builtin name.
     pub const RESERVED_NATIVE: &str = "E0022";
-    /// TRANSITIONAL (CP1 in progress): record declarations/literals/field access are parsed but not yet
-    /// type-checked by semantic analysis. Fail-closed — such a program is rejected, never mis-compiled.
-    /// Replaced by the full record semantics (type-definition table + capability derivation) in CP1.
+    /// Not emitted by semantic analysis: record declarations, literals and field access are type-checked.
+    /// Kept for code stability; the same code is the constant-evaluation integer-overflow diagnostic
+    /// (`CONST_INT_OVERFLOW` in `pura-compile`).
     pub const RECORD_SEMA_PENDING: &str = "E0023";
     /// A composite type (record or enum) is defined recursively, directly or indirectly through
-    /// value-typed record fields or enum variant payloads. Rejected in this batch (D-5): a finite
+    /// value-typed record fields or enum variant payloads. Rejected in this batch: a finite
     /// representation needs an indirection/memory contract (later). (Code name is historical.)
     pub const RECURSIVE_RECORD: &str = "E0024";
     /// A record-literal or field-access operation is not valid for the given type (unknown record type,
@@ -100,9 +100,9 @@ pub mod codes {
     /// unknown variant, wrong payload arity, or a payload argument of the wrong type).
     pub const ENUM_SHAPE: &str = "E0027";
     /// A `match` is not exhaustive: some value of the scrutinee type is matched by no arm. Fail-closed —
-    /// add a wildcard `_` arm or cover every case (payload-aware exhaustiveness, C04).
+    /// add a wildcard `_` arm or cover every case (payload-aware exhaustiveness).
     pub const MATCH_NOT_EXHAUSTIVE: &str = "E0028";
-    /// The arms of a `match` expression disagree on a result type (all arm bodies must agree, R1.2-MATCH).
+    /// The arms of a `match` expression disagree on a result type (all arm bodies must agree).
     pub const MATCH_ARM_TYPE: &str = "E0029";
     /// A `match` pattern is not valid for the scrutinee/payload type (variant pattern on a non-enum,
     /// unknown variant, wrong payload arity, or a literal/constant pattern of a mismatched type).
@@ -299,7 +299,7 @@ struct DeferredOpenAppBound {
 /// (both match anything); enum variants keep their tag and sub-patterns; `Bool` literals are kept
 /// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
 /// `Opaque` — a specific but non-enumerable value that can never complete a type's signature (so a match
-/// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed, C04).
+/// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed).
 #[derive(Clone, Debug)]
 enum NPat {
     Wild,
@@ -841,7 +841,7 @@ pub fn analyze(program: &Program) -> Analysis {
     analyze_with_budget(program, DEFAULT_DIAGNOSTIC_BUDGET)
 }
 
-/// Analyzes a parsed program under an explicit compilation-wide diagnostic budget (A1-R03).
+/// Analyzes a parsed program under an explicit compilation-wide diagnostic budget.
 ///
 /// The pipeline threads the **remaining** shared budget here so semantic diagnostics draw on the single
 /// compilation-wide budget together with the other stages rather than a fresh per-stage budget.
@@ -1072,8 +1072,8 @@ impl Analyzer {
 
     /// Registers every record and enum declaration with a nominal index. A name may be declared only
     /// once across records and enums (I2 nominal identity). Members are resolved in a second pass
-    /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically — D-5,
-    /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar (D-1).
+    /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically,
+    /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar.
     fn collect_composite_names(&mut self, program: &Program) {
         for item in &program.items {
             match item {
@@ -1354,7 +1354,7 @@ impl Analyzer {
 
     /// Rejects any cycle in the composite type graph — a record or enum reaching itself through
     /// value-typed record fields or enum variant payloads, directly or indirectly. Recursive composites
-    /// are rejected in this batch (D-5): a finite representation would need an indirection/memory contract
+    /// are rejected in this batch: a finite representation would need an indirection/memory contract
     /// introduced later. The graph spans both kinds, so a `record → enum → record` cycle is detected too.
     fn reject_recursive_composites(&mut self) {
         // The composite-definition graph must be acyclic, for generic and non-generic definitions
@@ -3238,7 +3238,7 @@ impl Analyzer {
 
     /// Type-checks an enum constructor `EnumName::Variant(args)` (A1.2): `EnumName` must be a known enum,
     /// `Variant` one of its variants, and the arguments must match the variant's positional payload arity
-    /// and types (checked at sema, R1.2-CONSTR). Result type is the enum type. Argument expressions are
+    /// and types (checked at sema). Result type is the enum type. Argument expressions are
     /// always inferred first so their node types are recorded even when the constructor is ill-formed.
     fn infer_enum_ctor(
         &mut self,
@@ -3487,7 +3487,7 @@ impl Analyzer {
 
     /// Type-checks a record literal `TypeName { f: expr, … }`: the type must be a known record, every
     /// declared field must be initialized exactly once with a value of the field's type, and no unknown
-    /// field may appear (named construction only, D-6). Result type is the record type.
+    /// field may appear (named construction only). Result type is the record type.
     fn infer_record_lit(
         &mut self,
         type_name: &Ident,
@@ -4000,8 +4000,8 @@ impl Analyzer {
     /// Type-checks a `match` expression (A1.2): the scrutinee is evaluated once; each arm's pattern is
     /// resolved against the scrutinee type in its own scope (introducing any binding patterns), and every
     /// arm body is checked in that scope. All (non-`Error`) arm bodies must agree on one result type
-    /// (block bodies have type `Unit`, R1.2-MATCH). The match must be exhaustive (payload-aware,
-    /// fail-closed, C04); otherwise `E0028` is reported.
+    /// (block bodies have type `Unit`). The match must be exhaustive (payload-aware,
+    /// fail-closed); otherwise `E0028` is reported.
     fn infer_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Ty {
         if self.const_depth > 0 {
             self.error(
@@ -4106,7 +4106,7 @@ impl Analyzer {
         }
     }
 
-    /// Resolves a bare identifier pattern by the precedence **variant → constant → binding** (C04).
+    /// Resolves a bare identifier pattern by the precedence **variant → constant → binding**.
     fn resolve_ident_pattern(&mut self, ident: &Ident, ety: Ty) -> NPat {
         // (1) A nullary enum variant of the scrutinee's enum type (concrete or generic instance).
         if let Some(variants) = self.enum_view(ety) {
@@ -6454,7 +6454,7 @@ mod tests {
 
     #[test]
     fn recursive_record_is_rejected() {
-        // Direct self-reference by value has no finite representation (D-5).
+        // Direct self-reference by value has no finite representation.
         err_has(
             "record Node { next: Node }\nfn main() {}",
             codes::RECURSIVE_RECORD,
@@ -6565,7 +6565,7 @@ mod tests {
 
     #[test]
     fn recursive_enum_is_rejected() {
-        // Direct self-reference through a variant payload has no finite representation (D-5).
+        // Direct self-reference through a variant payload has no finite representation.
         err_has(
             "enum E { Nil, Cons(E) }\nfn main() {}",
             codes::RECURSIVE_RECORD,
@@ -6607,7 +6607,7 @@ mod tests {
 
     #[test]
     fn match_payload_aware_non_exhaustive_is_rejected() {
-        // `Online(true) | Offline` leaves `Online(false)` uncovered (C04 payload-aware, fail-closed).
+        // `Online(true) | Offline` leaves `Online(false)` uncovered (payload-aware, fail-closed).
         err_has(
             "enum Status { Offline, Online(Bool) }\nfn main() { let x = match Status::Offline { Offline => 0, Online(true) => 1 } }",
             codes::MATCH_NOT_EXHAUSTIVE,
@@ -6681,7 +6681,7 @@ mod tests {
 
     #[test]
     fn composite_equality_is_accepted_same_type_and_equatable() {
-        // CP6: structural `==`/`!=` on records/enums of the SAME nominal type type-checks to `Bool`
+        // Structural `==`/`!=` on records/enums of the SAME nominal type type-checks to `Bool`
         // (Equatable always holds in A1). Nested composites too.
         ok("record P { x: Int }\nfn main() { let a = P { x: 1 }\n let b = P { x: 1 }\n let c = a == b }");
         ok("enum E { A, B }\nfn main() { let c = E::A != E::B }");

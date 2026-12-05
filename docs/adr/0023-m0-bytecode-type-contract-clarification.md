@@ -1,6 +1,6 @@
 # ADR-0023 — M0 bytecode type-contract clarification (point-of-use model, format v1)
 
-- **Status:** Accepted — 2026-11-28. Maintainer ratification (CTO recommendation: *RECOMMENDED FOR ACCEPTANCE
+- **Status:** Accepted — 2026-11-28. Maintainer ratification (review recommendation: *RECOMMENDED FOR ACCEPTANCE
   WITH EXPLICIT NORMATIVE CLARIFICATION*).
 - **Origin:** M0 final review, observation on bytecode normative conformance. This ADR is the **decision record**
   that resolves a normative ambiguity identified **during homologation** — it does **not** rewrite

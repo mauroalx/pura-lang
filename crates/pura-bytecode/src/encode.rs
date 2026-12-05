@@ -193,7 +193,7 @@ pub struct DecodeLimits {
 
 impl Default for DecodeLimits {
     fn default() -> Self {
-        // Provisional values evaluated from the CTO's proposal (homologation preparation); generous
+        // Provisional values from the initial resource-limit evaluation; generous
         // for M0, awaiting final human ratification. Not permanent limits for long-running desktop
         // apps; resource-limit layers are documented in the internals docs.
         DecodeLimits {
@@ -440,7 +440,7 @@ impl Writer {
 /// Validates that a collection length / count fits the `u32` the format uses for every count and
 /// length, returning the checked `u32` or a controlled [`EncodeError`].
 ///
-/// **Representability (VP9).** The format caps each count and length at [`MAX_FORMAT_FIELD`]. The
+/// **Representability.** The format caps each count and length at [`MAX_FORMAT_FIELD`]. The
 /// encoder **never** truncates, wraps, or panics: a non-representable field yields `FieldTooLarge`
 /// and no artifact is produced. For every module the M0 compiler can build this holds by
 /// construction; the check exists so the contract is enforced *mechanically*, not merely argued.
@@ -542,7 +542,7 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     for c in module.consts.entries() {
         enc_const(&mut w, c)?;
     }
-    // Type-definition section (v3; BYTECODE_V3_CONTRACT.md §3). Placed after the constant pool and
+    // Type-definition section (v3). Placed after the constant pool and
     // before the function table so signatures referencing composites resolve in one forward pass.
     w.u32(field_u32(module.type_defs.len(), "type-definition count")?);
     for t in &module.type_defs {
@@ -1105,7 +1105,7 @@ pub fn decode_with_limits(
     Ok(module)
 }
 
-/// Decode one composite type definition (v3 §3). Rejects an unknown `kind` byte and an unknown
+/// Decode one composite type definition (format v3). Rejects an unknown `kind` byte and an unknown
 /// (reserved/composite) `TypeTag` byte — the latter until composite field types land in a later step.
 /// Counts are checked against the limits **before** the entry loops; the vectors grow with real input
 /// bytes (BC-04), so a declared count cannot force an allocation larger than the input.
@@ -1509,7 +1509,7 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
             b: r.reg()?,
         },
         // CompositeEq validates its `ne` flag strictly (0 or 1 only) — a stricter contract than the
-        // primitive eq ops, per the ratified amendment (R4 malformed-bytecode coverage).
+        // primitive eq ops, part of the malformed-bytecode coverage.
         op::COMPOSITE_EQ => Instr::CompositeEq {
             ne: dec_bool(r.u8()?, "composite-eq ne flag")?,
             dst: r.reg()?,
@@ -1893,7 +1893,7 @@ mod tests {
 
     #[test]
     fn composite_eq_rejects_non_canonical_ne_flag() {
-        // The `ne` flag must be exactly 0 or 1 (R4 malformed-bytecode coverage): any other byte is a
+        // The `ne` flag must be exactly 0 or 1 (malformed-bytecode coverage): any other byte is a
         // controlled BadTag, never a lenient "nonzero = true".
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("f", 0);
@@ -1919,7 +1919,7 @@ mod tests {
 
     #[test]
     fn composite_eq_truncated_encoding_is_eof_not_panic() {
-        // Truncated instruction bytes (R4): dropping operand bytes after the opcode yields a controlled
+        // Truncated instruction bytes: dropping operand bytes after the opcode yields a controlled
         // UnexpectedEof, never a panic.
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("f", 0);
@@ -2115,7 +2115,7 @@ mod tests {
         );
     }
 
-    // ---- VP9: encoder representability (pure validation, no giant allocation) ----------
+    // ---- encoder representability (pure validation, no giant allocation) ----------
 
     #[test]
     fn field_u32_accepts_representable_values() {
@@ -2158,7 +2158,7 @@ mod tests {
         assert!(e.to_string().contains("not representable"));
     }
 
-    // ---- VP10: independent binary-format fixtures (bytes authored by hand) -------------
+    // ---- independent binary-format fixtures (bytes authored by hand) -------------
     //
     // These expected byte vectors are written by hand from the format spec (format version 2;
     // ADR-0025), *not* produced by the encoder under test. Each fixture is checked **both** ways: the
@@ -2260,7 +2260,7 @@ mod tests {
         );
     }
 
-    // ---- VP8 / VP11: extreme counts fail fast (bounded by input, no OOM / no hang) ------
+    // ---- extreme counts fail fast (bounded by input, no OOM / no hang) ------
 
     #[test]
     fn huge_declared_constant_count_is_rejected_not_oom() {
@@ -2561,7 +2561,7 @@ mod tests {
         assert_eq!(decode(&w.out).unwrap_err(), DecodeError::UnexpectedEof);
     }
 
-    // ---- VP11: deterministic single-byte mutations never panic -------------------------
+    // ---- deterministic single-byte mutations never panic -------------------------
 
     #[test]
     fn single_byte_mutations_never_panic() {

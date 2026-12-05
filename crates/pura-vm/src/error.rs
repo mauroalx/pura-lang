@@ -19,7 +19,7 @@ pub enum VmError {
     FrameTooLarge { func: u32, requested: u32, max: u32 },
     /// The call stack grew past the allowed depth.
     CallDepthExceeded { max: u32 },
-    /// The aggregate register count across all active frames would exceed the allowed total (R2).
+    /// The aggregate register count across all active frames would exceed the allowed total.
     TotalFrameRegistersExceeded { max: u64 },
     /// The instruction-step budget was exhausted (e.g. a non-terminating loop under a budget).
     StepBudgetExceeded { max: u64 },
@@ -47,9 +47,9 @@ pub enum VmError {
     NativeRegistryMismatch,
     /// A native received an argument of a non-printable / unsupported type.
     NotPrintable { func: u32, pc: u32, found: ValTy },
-    /// Formatting a composite value for `print` exceeded the depth/total-work limit (D-10). Controlled.
+    /// Formatting a composite value for `print` exceeded the depth/total-work limit. Controlled.
     FormatLimitExceeded { func: u32, pc: u32 },
-    /// A structural-equality comparison (`CompositeEq`) exceeded its work budget (`MAX_EQ_WORK`, A1.2/CP6).
+    /// A structural-equality comparison (`CompositeEq`) exceeded its work budget (`MAX_EQ_WORK`, A1.2).
     /// Controlled: raised for **both** `==` and `!=`, so resource exhaustion is never silently equal/unequal.
     EqLimitExceeded { func: u32, pc: u32 },
     /// A composite-type instruction hit a runtime condition the verifier guarantees cannot occur in a
@@ -61,7 +61,7 @@ pub enum VmError {
         pc: u32,
         what: &'static str,
     },
-    /// A native implementation returned a value whose type violates its declared return contract (R7).
+    /// A native implementation returned a value whose type violates its declared return contract.
     NativeReturnContract {
         func: u32,
         pc: u32,

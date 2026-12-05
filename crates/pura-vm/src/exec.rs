@@ -242,7 +242,7 @@ pub fn run(
         .iter()
         .position(|f| f.name == "main")
         .ok_or(VmError::NoEntryPoint)?;
-    // The entry point must be `() -> Unit` (ADR-0025 / F07): no parameters to supply at startup, and a
+    // The entry point must be `() -> Unit` (ADR-0025): no parameters to supply at startup, and a
     // Unit result. Validated before execution so a malformed entry signature is a controlled failure.
     let main_fn = &module.functions[main_idx];
     if !main_fn.params_ty.is_empty() || main_fn.ret_ty != TypeExpr::Prim(PrimTy::Unit) {
@@ -281,7 +281,7 @@ pub(crate) fn execute(
     if host.registry() != *verified.natives() {
         return Err(VmError::NativeRegistryMismatch);
     }
-    // Materialize the constant pool once (R5): `LoadConst` then clones a value (an `Rc` bump for a
+    // Materialize the constant pool once: `LoadConst` then clones a value (an `Rc` bump for a
     // string, a `Copy` for scalars) rather than re-allocating per execution of the instruction.
     let consts: Vec<Value> = module
         .consts
@@ -302,7 +302,7 @@ pub(crate) fn execute(
         });
     }
 
-    // Entry boundary (F07): each supplied argument must match the entry function's declared parameter
+    // Entry boundary: each supplied argument must match the entry function's declared parameter
     // type (v2). Every function entry — a direct `Call` *and* this initial frame — is type-checked, so
     // the verifier's assumption that a parameter register holds its declared type is always honored.
     // (Supplying fewer arguments than parameters leaves the remaining parameter registers
@@ -496,7 +496,7 @@ pub(crate) fn execute(
                     .functions
                     .get(func.0 as usize)
                     .expect("verified: callee index in range");
-                // BC-04 / A1-R04: account for the argument-window work of this call, and CHECK the
+                // BC-04: account for the argument-window work of this call, and CHECK the
                 // budget **before** processing the arguments — an over-budget call is rejected before
                 // doing the work, not on the next dispatch iteration.
                 state.steps = state.steps.saturating_add(u64::from(argc));
@@ -551,7 +551,7 @@ pub(crate) fn execute(
                     }
                     generic_params = Some(ps);
                 }
-                // Call boundary (F07): each argument's runtime type must match the callee's declared
+                // Call boundary: each argument's runtime type must match the callee's declared
                 // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
                 // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
                 // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
@@ -614,7 +614,7 @@ pub(crate) fn execute(
                 argc,
                 dst,
             } => {
-                // BC-04 / A1-R04: account for the native call's argument-window work and CHECK the
+                // BC-04: account for the native call's argument-window work and CHECK the
                 // budget **before** evaluating arguments and **before invoking the host**, so an
                 // over-budget native call produces no external effects (no host call, no output).
                 state.steps = state.steps.saturating_add(u64::from(argc));
@@ -662,7 +662,7 @@ pub(crate) fn execute(
                         None => Value::Unit,
                     }
                 };
-                // Return boundary (F07): the result must match this function's declared return type
+                // Return boundary: the result must match this function's declared return type
                 // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
                 // so a wrong-typed value cannot leave a function undetected.
                 // Resolve this function's declared return type (v4, closed) and re-check. A verified
@@ -800,7 +800,7 @@ pub(crate) fn execute(
                     }
                     if c.obj.strong_count() > 1 {
                         // Aliased: clone the value portion into a fresh allocation (new ObjId) and
-                        // write it back below, leaving every other binding's value unchanged (C01).
+                        // write it back below, leaving every other binding's value unchanged.
                         Some((c.type_idx, c.variant, c.obj.fields_ref().clone()))
                     } else {
                         // Uniquely owned: mutate in place via interior mutability (no new allocation).
@@ -873,7 +873,7 @@ pub(crate) fn execute(
                         pc: pcu,
                         what: "GetPayload on a non-composite",
                     })?;
-                    // Runtime guard (CTO C02): the value must actually hold the named variant.
+                    // Runtime guard: the value must actually hold the named variant.
                     if c.variant != u32::from(variant) {
                         return Err(VmError::CompositeRuntime {
                             func: func_id,
@@ -1044,7 +1044,7 @@ mod tests {
     fn record_cow_preserves_value_semantics_end_to_end() {
         use pura_bytecode::{Reg, TypeDef};
         // record Point { x: Int }; main: build p{x:10}; q = p (alias); p.x = 50;
-        // print(q.x, p.x) ⇒ "10 50" — the alias is unaffected by the COW mutation (C01).
+        // print(q.x, p.x) ⇒ "10 50" — the alias is unaffected by the COW mutation.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
@@ -1107,7 +1107,7 @@ mod tests {
         // A program that builds a composite, then spins forever. With a small step budget the VM stops
         // with StepBudgetExceeded; returning cleanly (no crash, no leak-driven abort) is the evidence
         // that the live composite in a register is released when the exec state drops — budget
-        // exhaustion does NOT abandon reclamation (C03).
+        // exhaustion does NOT abandon reclamation.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "P".to_string(),
@@ -1209,7 +1209,7 @@ mod tests {
     #[test]
     fn composite_eq_dst_aliases_operand_register() {
         use pura_bytecode::{Reg, TypeDef};
-        // Register aliasing (R4): `dst == a` (the result overwrites an operand register). Both operands are
+        // Register aliasing: `dst == a` (the result overwrites an operand register). Both operands are
         // read before `dst` is written, so the comparison is well-defined — two equal records compare true.
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
@@ -1650,7 +1650,7 @@ mod tests {
         );
     }
 
-    // ---- F07: call/return boundary enforcement (v2, ADR-0025) ---------------------------
+    // ---- call/return boundary enforcement (v2, ADR-0025) ---------------------------
 
     #[test]
     fn bad_entry_point_signature_is_rejected() {
@@ -1755,7 +1755,7 @@ mod tests {
 
     #[test]
     fn native_call_argument_window_is_charged_to_the_step_budget() {
-        // BC-04 / A1-R04: a native call with many arguments charges its argument count to the step
+        // BC-04: a native call with many arguments charges its argument count to the step
         // budget, so it cannot escape accounting by being "one instruction". With a budget that admits
         // the K load instructions plus the call/return instruction steps but NOT the +K argument-window
         // charge, execution is rejected with a controlled StepBudgetExceeded.
@@ -1805,7 +1805,7 @@ mod tests {
 
     #[test]
     fn over_budget_native_call_invokes_no_host_and_emits_no_output() {
-        // A1-R04: a native call rejected by the step budget must be rejected BEFORE invoking the host,
+        // A native call rejected by the step budget must be rejected BEFORE invoking the host,
         // so it produces no external effects (no host call, no output). Uses a tracking native that
         // records invocations and would write a side-effect marker if ever called.
         use std::cell::Cell;

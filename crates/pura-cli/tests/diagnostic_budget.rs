@@ -91,7 +91,7 @@ fn real_pipeline_under_budget_is_unaffected() {
 
 #[test]
 fn budget_exhaustion_blocks_execution_and_produces_no_output() {
-    // A1-R03: a compilation whose aggregate diagnostic budget is exhausted is INCOMPLETE and must not
+    // A compilation whose aggregate diagnostic budget is exhausted is INCOMPLETE and must not
     // run — even though the diagnostics here are nonfatal warnings and `main` would otherwise print.
     // Budget exhaustion must never yield successful execution or program output.
     let src = program_with_unreachable_warnings(DEFAULT_DIAGNOSTIC_BUDGET + 50);
@@ -178,7 +178,7 @@ fn remaining(aggregate: &Diagnostics) -> usize {
 
 #[test]
 fn shared_production_budget_bounds_total_across_stages() {
-    // A1-R03: the compilation-wide budget governs PRODUCTION across the whole compilation, not one budget
+    // The compilation-wide budget governs PRODUCTION across the whole compilation, not one budget
     // per stage. This drives the REAL stage functions exactly as the pipeline composes them (sema warnings
     // then const-evaluation errors), threading the remaining shared budget, and proves that a later stage
     // cannot produce more than the compilation has left.

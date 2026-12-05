@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-### Changed (implementation candidate — branch `feat/alpha-a1-generics`, not yet merged)
+### Changed (A1.3 generics — EXPERIMENTAL Alpha)
 
 - **`Unit` is `Equatable`.** Two `Unit` values compare equal (e.g. the results of two `Unit` functions:
   `==` is `true`, `!=` is `false`); operand evaluation order and side effects are preserved. (There is no `()`
@@ -87,12 +87,12 @@
 
 - **Composite types (Alpha A1.1 + A1.2)** on **bytecode v3**:
   - **Records** — declaration, named construction, field access, `var`-rooted field mutation with
-    copy-on-write value semantics; recursive composites rejected (D-5).
+    copy-on-write value semantics; recursive composites rejected.
   - **Enums** — declaration with positional typed payloads, `Name::Variant(args)` construction.
   - **Pattern matching** — `match` with variant/literal/binding/wildcard and nested patterns,
     payload-aware **fail-closed exhaustiveness**, first-match, single scrutinee evaluation.
   - **Structural equality** — `==` / `!=` on records/enums (nominal, IEEE `NaN`, allocation-independent,
-    resource-bounded) via the v3 `CompositeEq` opcode (A1.2/CP6).
+    resource-bounded) via the v3 `CompositeEq` opcode (A1.2).
   - Structural `print` for composites.
 
   See [docs/language-reference.md §11](language-reference.md), [docs/feature-matrix.md](feature-matrix.md),

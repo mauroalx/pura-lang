@@ -29,7 +29,7 @@ pub fn parse_source(name: impl Into<String>, src: impl Into<String>) -> (SourceF
     parse_source_with_budget(name, src, DEFAULT_DIAGNOSTIC_BUDGET)
 }
 
-/// Lexes and parses `src` under an explicit compilation-wide diagnostic budget (A1-R03).
+/// Lexes and parses `src` under an explicit compilation-wide diagnostic budget.
 ///
 /// The lexer and parser already share one collector; this threads the **remaining** shared budget into
 /// it so the lex+parse stage draws on the single compilation-wide budget rather than a fresh per-stage

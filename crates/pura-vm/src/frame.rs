@@ -120,15 +120,15 @@ impl Frame {
     }
 }
 
-/// The VM execution state: the call stack, the **aggregate** active-register count (R2), and the
-/// global instruction-step counter (R3). Batch 1 held only the entry frame; Batch 2 pushes/pops
+/// The VM execution state: the call stack, the **aggregate** active-register count, and the
+/// global instruction-step counter. Batch 1 held only the entry frame; Batch 2 pushes/pops
 /// callee frames, keeping `active_registers` consistent across every push and pop.
 #[derive(Debug, Default)]
 pub struct ExecState {
     pub stack: Vec<Frame>,
     /// Sum of `registers.len()` across all active frames (kept in sync by `push`/`pop`).
     pub active_registers: u64,
-    /// Global instruction counter — never reset per frame (R3).
+    /// Global instruction counter — never reset per frame.
     pub steps: u64,
 }
 

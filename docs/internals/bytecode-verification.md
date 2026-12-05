@@ -70,7 +70,7 @@ exact type; the typed opcodes give their result types (`IntArith` → `Int`, com
 No gap is left to silent assumption: definite initialization is always enforced, and every
 unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
 
-## Algorithm & complexity (VP13 — resource safety)
+## Algorithm & complexity (resource safety)
 
 The initialization frame is a **sparse map** of only the registers written in the function **body**;
 parameters are an implicit baseline (`r < arity`), resolved on lookup. Crucially, **no structure is
@@ -87,17 +87,17 @@ a *separate* concern from decoder **load limits** (see *Limit layers*). An expli
 configurable admissibility budget; its default thresholds are **ratified provisionally for M0**
 (revisable per milestone), **not** hard-coded here.
 
-## Native-contract binding and the execution boundary (VP12 / VP16)
+## Native-contract binding and the execution boundary
 
 `verify(module, natives)` returns a **`Verified<'a>`** witness that borrows **both the module and the
 native registry** immutably for `'a`. Consequences:
 
-- **No forgery / no silent invalidation (VP16).** The struct's fields are private and it has no public
+- **No forgery / no silent invalidation.** The struct's fields are private and it has no public
   constructor, so a `Verified` can only come from `verify`. Because it holds shared borrows, **neither
   the module nor the registry can be mutated or replaced** while the witness lives; obligations are
   exposed only as a shared slice, so a consumer cannot remove or alter them. Two `compile_fail`
   doctests pin this (a forged literal and a mutate-while-borrowed both fail to compile).
-- **Single source of native contracts (VP12).** The witness carries the exact registry it was verified
+- **Single source of native contracts.** The witness carries the exact registry it was verified
   against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The future VM must execute
   against a registry **equal** to that one — same `NativeIdx` identity/ordering, arity, and return
   types — so the native contracts used at execution match those used at verification. The compiler,
@@ -109,7 +109,7 @@ is safe to run without runtime resource controls. The verifier is **not** a sand
 obligations (require a `Verified`, match the registry, discharge every obligation) are tracked as a
 pending work item; **an undischarged obligation is not evidence of safe execution.**
 
-## VM obligations (VP15)
+## VM obligations
 
 Each obligation names the function, instruction, and the operand/condition it concerns:
 
@@ -218,7 +218,7 @@ const index out of range; invalid call argument range; `Call` and `CallNative` a
 native index; invalid jump target; invalid fallthrough; a structurally invalid **unreachable**
 instruction; a verifiable type mismatch; empty function; and the `Verified` witness.
 
-Complementary review regressions (VP13–VP16): **huge `num_registers`** (`u32::MAX`) with an
+Complementary review regressions: **huge `num_registers`** (`u32::MAX`) with an
 uninitialized high-register read is rejected cheaply, and with a valid high-register write/read
 verifies — **no allocation proportional to `num_registers`** (these would OOM under a dense frame);
 **a loop-body write does not justify an invalid read on the first iteration**; a **backedge to the

@@ -98,7 +98,7 @@ sole evidence of quality, and **no universal absence of defects is claimed**. Th
 hang, UB, OOM, or unbounded growth was observed at the four untrusted-input boundaries under this corpus
 and budget. Longer campaigns, a larger corpus, and regression of any future finding (with a reproducible
 test) are future continuous-fuzzing work. Any crash would be minimized (`cargo +nightly fuzz tmin`), added as
-a regression, and — if it required a normative/architectural change — escalated per ADR-0022.
+a regression, and — if it required a normative/architectural change — escalated for an architectural decision.
 
 ## Campaign — 2026-12-05 (generic bytecode v4, bounded)
 

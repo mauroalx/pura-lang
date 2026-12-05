@@ -20,11 +20,11 @@ use pura_bytecode::{
 
 use crate::value::Value;
 
-/// Maximum nesting depth when formatting a composite value for `print` (D-10 resource limit). A value
+/// Maximum nesting depth when formatting a composite value for `print` (resource limit). A value
 /// nested deeper than this yields a controlled [`NativeFailure::FormatLimitExceeded`], never a stack
 /// overflow or silent truncation. Generous for realistic debugging output.
 const MAX_PRINT_DEPTH: u32 = 128;
-/// Maximum total number of values visited while formatting one `print` argument (D-10 total-work
+/// Maximum total number of values visited while formatting one `print` argument (total-work
 /// limit) — a *wide* composite graph is bounded even when it is not deep.
 const MAX_PRINT_WORK: u64 = 1 << 20;
 
@@ -37,9 +37,9 @@ pub enum NativeFailure {
     /// An argument's type is not printable (only `Int`/`Float`/`Bool`/`String` and composites whose
     /// components are all printable are, §9.1 / RFC-0003 C-ALPHA-TYPE-5).
     NotPrintable { found: ValTy },
-    /// The implementation returned a value whose type violates its declared return contract (R7).
+    /// The implementation returned a value whose type violates its declared return contract.
     ReturnContract { expected: ValTy, found: ValTy },
-    /// Formatting a composite value exceeded the depth or total-work limit (D-10). Controlled; the
+    /// Formatting a composite value exceeded the depth or total-work limit. Controlled; the
     /// partial output already written is not rolled back.
     FormatLimitExceeded,
 }
@@ -135,7 +135,7 @@ impl NativeHost {
         self.entries.is_empty()
     }
 
-    /// Dispatches a native by index, **enforcing its return contract** (R7): the value the Rust
+    /// Dispatches a native by index, **enforcing its return contract**: the value the Rust
     /// implementation returns must have the type declared in its `NativeSig`, otherwise a controlled
     /// `ReturnContract` failure — registry equality alone does not prove the implementation conforms.
     /// `None` if the index has no implementation (the caller turns this into a controlled error —
@@ -211,7 +211,7 @@ fn format_printable(
 
 /// Append the **nested** textual form of a value (recursive). Strings are quoted+escaped; composites
 /// render as `TypeName { f: v, … }` (record) or `TypeName::Variant(…)` (enum), fields/payloads in
-/// declaration order. Enforces the depth and total-work limits (D-10) → controlled error on exceed.
+/// declaration order. Enforces the depth and total-work limits → controlled error on exceed.
 fn format_nested(
     v: &Value,
     type_defs: &[TypeDef],
@@ -452,7 +452,7 @@ mod tests {
     fn print_accepts_every_printable_type_and_rejects_only_unit_r12() {
         // §9.1 boundary, exhaustive over `Value`: each printable variant is accepted on its own, and
         // `Unit` — the sole non-printable variant — is the only one rejected. This pins the native
-        // responsibility matrix (R12): `print` formats exactly the §9.1 set at point of use, nothing
+        // responsibility matrix: `print` formats exactly the §9.1 set at point of use, nothing
         // wider, nothing narrower.
         for v in [
             Value::Int(0),
@@ -475,7 +475,7 @@ mod tests {
     fn print_rejects_unit_in_any_argument_position_r12() {
         // The check is at point of use, per argument in order — a non-printable argument is rejected
         // wherever it sits, not only first. Leading printable arguments are formatted and written
-        // before the failure (external effects are not rolled back, per R8), so the controlled
+        // before the failure (external effects are not rolled back), so the controlled
         // `NotPrintable` can follow a partial line.
         // First position: nothing written yet.
         let mut first: Vec<u8> = Vec::new();
@@ -505,7 +505,7 @@ mod tests {
         }
     }
 
-    // ---- R8: output correctness under adverse writers -----------------------------------
+    // ---- output correctness under adverse writers -----------------------------------
 
     /// A writer that accepts at most `chunk` bytes per call (simulating partial writes), optionally
     /// returning `Interrupted` every other call, and failing after `fail_after` total bytes.
