@@ -1042,7 +1042,7 @@ impl Analyzer {
         // Composite tables are built; precompute the occurs-check component costs now, before the first
         // occurs-check sweep reads them (so the sweep charges enum component edges O(1), no re-traversal).
         self.precompute_occurs_costs();
-        self.reject_recursive_composites(); // (3) reject cyclic non-generic composite graphs
+        self.reject_recursive_composites(); // (3) reject cyclic composite definitions, generic included
         self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
         self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
         self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
@@ -1357,33 +1357,75 @@ impl Analyzer {
     /// are rejected in this batch (D-5): a finite representation would need an indirection/memory contract
     /// introduced later. The graph spans both kinds, so a `record → enum → record` cycle is detected too.
     fn reject_recursive_composites(&mut self) {
+        // The composite-definition graph must be acyclic, for generic and non-generic definitions
+        // alike and whether or not a definition is ever instantiated: a definition references every base
+        // named in its fields/payloads, including bases nested inside type arguments (`Box<Node>` inside
+        // `Node` references both `Box` and `Node`) — the same rule the bytecode verifier enforces.
+        //
+        // Nodes: `0..n_r` records, then enums, generic records, generic enums (definition nodes), then one
+        // node per interned concrete instance. An instance node links to its base and its arguments, so a
+        // definition naming `Box<Node>` reaches `Node` through it; instances are shared nodes, so the graph
+        // (and the work) stays linear in the declared structure.
         let n_r = self.records.len();
         let n_e = self.enums.len();
-        let n = n_r + n_e;
-        // Unified node space: `0..n_r` are records, `n_r..n_r+n_e` are enums. Build adjacency once (the
-        // immutable borrow of the composite tables ends before the mutable `self.error` call below).
-        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
-        for k in 0..n {
+        let n_gr = self.generic_records.len();
+        let n_ge = self.generic_enums.len();
+        let n_defs = n_r + n_e + n_gr + n_ge;
+        let n = n_defs + self.instances.len();
+        let base_node = |b: GenericBase| match b {
+            GenericBase::Record(r) => n_r + n_e + r as usize,
+            GenericBase::Enum(e) => n_r + n_e + n_gr + e as usize,
+        };
+        let ty_node = |t: &Ty| match t {
+            Ty::Record(j) => Some(*j as usize),
+            Ty::Enum(j) => Some(n_r + *j as usize),
+            Ty::Instance(i) => Some(n_defs + *i as usize),
+            _ => None,
+        };
+        // Edges of a definition: walk its open field types with an explicit stack (bounded by the syntax).
+        let field_edges = |slots: &mut dyn Iterator<Item = &FieldTy>| {
             let mut out = Vec::new();
-            let mut push_edge = |ty: &Ty| match ty {
-                Ty::Record(j) => out.push(*j as usize),
-                Ty::Enum(j) => out.push(n_r + *j as usize),
-                _ => {}
-            };
-            if k < n_r {
-                for (_, fty) in &self.records[k].fields {
-                    push_edge(fty);
-                }
-            } else {
-                for v in &self.enums[k - n_r].variants {
-                    for pty in &v.payloads {
-                        push_edge(pty);
+            let mut stack: Vec<&FieldTy> = slots.collect();
+            while let Some(f) = stack.pop() {
+                match f {
+                    FieldTy::Param(_) => {}
+                    FieldTy::Closed(t) => out.extend(ty_node(t)),
+                    FieldTy::App(b, args) => {
+                        out.push(base_node(*b));
+                        stack.extend(args.iter());
                     }
                 }
             }
+            out
+        };
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+        for r in &self.records {
+            adj.push(r.fields.iter().filter_map(|(_, t)| ty_node(t)).collect());
+        }
+        for e in &self.enums {
+            adj.push(
+                e.variants
+                    .iter()
+                    .flat_map(|v| v.payloads.iter())
+                    .filter_map(ty_node)
+                    .collect(),
+            );
+        }
+        for g in &self.generic_records {
+            adj.push(field_edges(&mut g.fields.iter().map(|(_, f)| f)));
+        }
+        for g in &self.generic_enums {
+            adj.push(field_edges(
+                &mut g.variants.iter().flat_map(|(_, ps)| ps.iter()),
+            ));
+        }
+        for inst in &self.instances {
+            let mut out = vec![base_node(inst.base)];
+            out.extend(inst.args.iter().filter_map(ty_node));
             adj.push(out);
         }
-        // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS.
+        // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS; the first cycle is reported at a
+        // definition on it (instances alone cannot form a cycle: their arguments are earlier instances).
         let mut color = vec![0u8; n];
         for start in 0..n {
             if color[start] != 0 {
@@ -1393,7 +1435,9 @@ impl Analyzer {
             color[start] = 1;
             while let Some(&(node, ei)) = stack.last() {
                 if ei < adj[node].len() {
-                    stack.last_mut().unwrap().1 += 1;
+                    if let Some(top) = stack.last_mut() {
+                        top.1 += 1;
+                    }
                     let j = adj[node][ei];
                     match color[j] {
                         0 => {
@@ -1401,7 +1445,30 @@ impl Analyzer {
                             stack.push((j, 0));
                         }
                         1 => {
-                            self.report_recursive_composite(j, n_r);
+                            let at = stack.iter().position(|&(k, _)| k == j).unwrap_or(0);
+                            let cycle: Vec<usize> = stack[at..].iter().map(|&(k, _)| k).collect();
+                            // One diagnostic per cycle: every generic base on it (a generic definition, or
+                            // the base of an instance on it) is marked reported, so the instantiation
+                            // occurs-check does not report the same cycle again.
+                            for &k in &cycle {
+                                let base = if k >= n_defs {
+                                    Some(self.instances[k - n_defs].base)
+                                } else if k >= n_r + n_e + n_gr {
+                                    Some(GenericBase::Enum((k - n_r - n_e - n_gr) as u32))
+                                } else if k >= n_r + n_e {
+                                    Some(GenericBase::Record((k - n_r - n_e) as u32))
+                                } else {
+                                    None
+                                };
+                                if let Some(b) = base {
+                                    if !self.recursive_reported.contains(&b) {
+                                        self.recursive_reported.push(b);
+                                    }
+                                }
+                            }
+                            if let Some(&def) = cycle.iter().find(|&&k| k < n_defs) {
+                                self.report_recursive_composite(def, n_r, n_e, n_gr);
+                            }
                             return;
                         }
                         _ => {}
@@ -1414,29 +1481,38 @@ impl Analyzer {
         }
     }
 
-    /// Reports a recursive-composite diagnostic (E0024) for a unified-graph node, naming the record or
-    /// enum it is, at its declaration span.
-    fn report_recursive_composite(&mut self, node: usize, n_r: usize) {
-        if node < n_r {
-            self.error(
-                codes::RECURSIVE_RECORD,
-                format!(
-                    "recursive record definition involving `{}` is not supported",
-                    self.records[node].name
-                ),
+    /// Reports a recursive-composite diagnostic (E0024) for a definition node of the unified graph,
+    /// naming the record or enum (generic or not) at its declaration span.
+    fn report_recursive_composite(&mut self, node: usize, n_r: usize, n_e: usize, n_gr: usize) {
+        let (kind, name, span) = if node < n_r {
+            (
+                "record",
+                self.records[node].name.clone(),
                 self.record_spans[node],
-            );
-        } else {
+            )
+        } else if node < n_r + n_e {
             let j = node - n_r;
-            self.error(
-                codes::RECURSIVE_RECORD,
-                format!(
-                    "recursive enum definition involving `{}` is not supported",
-                    self.enums[j].name
-                ),
-                self.enum_spans[j],
-            );
-        }
+            ("enum", self.enums[j].name.clone(), self.enum_spans[j])
+        } else if node < n_r + n_e + n_gr {
+            let j = node - n_r - n_e;
+            (
+                "generic record",
+                self.generic_records[j].name.clone(),
+                self.generic_record_spans[j],
+            )
+        } else {
+            let j = node - n_r - n_e - n_gr;
+            (
+                "generic enum",
+                self.generic_enums[j].name.clone(),
+                self.generic_enum_spans[j],
+            )
+        };
+        self.error(
+            codes::RECURSIVE_RECORD,
+            format!("recursive {kind} definition involving `{name}` is not supported"),
+            span,
+        );
     }
 
     // ---- pass 1: function signatures (forward references) ------------------------------
@@ -5752,11 +5828,49 @@ mod tests {
 
     // ---- Audit: late-discovered recursive instances (interned only at a use site) ----
     #[test]
-    fn open_self_referential_generic_uninstantiated_is_accepted() {
-        // A directly self-referential generic via an OPEN application (`tail: List<T>`) is well-formed as a
-        // declaration — the open application is body/decl-scoped and never interned — so with no concrete
-        // instantiation there is no infinite concrete type to reject.
-        ok("record List<T> { head: T, tail: List<T> }\nfn main() {}");
+    fn open_self_referential_generic_uninstantiated_is_rejected() {
+        // Replaces a former test that asserted acceptance. The composite-definition graph must be acyclic
+        // whether or not a definition is instantiated, which is also what bytecode verification
+        // enforces; accepting the declaration here let the program fail only at verification. Exactly one
+        // E0024, at the declaration.
+        assert_eq!(
+            ids("record List<T> { head: T, tail: List<T> }\nfn main() {}"),
+            vec!["semantic:E0024".to_string()]
+        );
+    }
+
+    #[test]
+    fn cyclic_generic_definitions_are_rejected_at_declaration() {
+        // Each program is cyclic in the definition graph (bases nested in type arguments count) and is
+        // never instantiated; each yields exactly one E0024.
+        for src in [
+            // generic enum referring to itself
+            "enum Tree<T> { Leaf(T), Node(Tree<T>) }\nfn main() {}",
+            // mutual generic records
+            "record P<T> { q: Q<T> }\nrecord Q<T> { p: P<T> }\nfn main() {}",
+            // indirect, through another generic's argument
+            "record Box<T> { v: T }\nrecord W<T> { b: Box<W<T>> }\nfn main() {}",
+            // generic record and generic enum in one cycle
+            "record R<T> { e: E<T> }\nenum E<T> { None, Some(R<T>) }\nfn main() {}",
+            // a non-generic record through a generic instance
+            "record Box<T> { v: T }\nrecord Node { b: Box<Node> }\nfn main() {}",
+            // a phantom argument still names the base (the same rule as bytecode verification)
+            "record Tag<T> { x: Int }\nrecord N { t: Tag<N> }\nfn main() {}",
+        ] {
+            assert_eq!(ids(src), vec!["semantic:E0024".to_string()], "{src}");
+        }
+    }
+
+    #[test]
+    fn acyclic_generic_definitions_stay_accepted() {
+        // Forward references, nested applications, repeated dependencies and shared definition DAGs are
+        // acyclic; a recursive generic *function* is a call graph, not a type-definition cycle.
+        ok("record B { a: A<Int> }\nrecord A<T> { v: T }\nfn main() {}");
+        ok("record Pair<A, B> { a: A, b: B }\nrecord H { p: Pair<Pair<Int, Int>, Pair<Int, Int>> }\nfn main() {}");
+        ok("record A<T> { v: T }\nrecord B<T> { x: A<T>, y: A<T> }\nrecord C<T> { b: B<T>, a: A<T> }\n\
+            record D { c: C<A<Int>> }\nfn main() {}");
+        ok("enum Opt<T> { None, Some(T) }\nrecord Box<T> { v: Opt<T> }\nfn main() {}");
+        ok("fn f<T>(x: T, n: Int) -> Int {\n if n == 0 { return 0 }\n return f::<T>(x, n - 1)\n}\nfn main() {}");
     }
 
     #[test]

@@ -57,6 +57,11 @@
   - Ordering on `String` (`<`, `<=`, `>`, `>=`) outside generic code compiled to an internal error; it now
     lowers to `ValueCmp` (lexicographic by Unicode scalar value).
   - The decoder reports a type parameter inside a closed instance entry as `OpenInstance`.
+  - A generic record or enum whose definition refers to itself (directly, indirectly or through a type
+    argument) was accepted by semantic analysis when never instantiated and then rejected only by bytecode
+    verification as a cyclic type definition; semantic analysis now rejects it at the declaration
+    (`semantic:E0024`), the same rule the verifier applies. A non-generic definition referring to itself through
+    a generic instance (e.g. `record Node { b: Box<Node> }`) is reported the same way.
 - **Fuzzing (development only).** A new `exec` target; a deterministic generator for the format-v4 seed corpus
   (`crates/pura-cli/examples/fuzz_seeds`, manifest `fuzz/seeds/v4-corpus.sha256`).
 

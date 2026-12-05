@@ -2262,3 +2262,49 @@ fn acceptance_non_expanding_mutual_recursion_is_accepted() {
     m.consts.intern(crate::Const::Int(1));
     assert!(run(&m, &VerifyLimits::default()).0.is_ok());
 }
+
+#[test]
+fn acceptance_signature_introduced_composite_joins_the_closure_through_the_instantiation() {
+    // (D2 d) `mk<T>() -> Box<T>` never constructs a value: its body is an infinite loop, which the verifier
+    // accepts (it does not prove termination). `main` calls `mk::<Int>()`. No other closure root introduces
+    // `Box<Int>`: no serialized instance (R1), no closed definition slot (R2), only `Unit` non-generic
+    // signatures (R3), no construction (R4), a primitive type argument and no open table. The closure rules
+    // visit the substituted signature of every reached function instantiation, so `Box<Int>` must be in
+    // the frozen universe — and it can only have come from `mk<Int>`'s substituted return type.
+    let m = module(
+        vec![rec("Box", vec![NONE], vec![p(0)])],
+        vec![
+            func(
+                "main",
+                vec![],
+                vec![],
+                unit(),
+                1,
+                vec![call(1, 0, 0, 0, vec![int()]), ret_unit()],
+            ),
+            func(
+                "mk",
+                vec![NONE],
+                vec![],
+                app(0, vec![p(0)]),
+                1,
+                vec![Instr::Jump {
+                    target: CodeOffset(0),
+                }],
+            ),
+        ],
+    );
+    assert!(m.instances.is_empty());
+    let reg = natives();
+    let mut stats = PhaseStats::default();
+    let v =
+        verify_impl(&m, &reg, &VerifyLimits::default(), &mut stats).expect("the module verifies");
+    assert_eq!(
+        v.frozen_instances(),
+        &[InstanceEntry {
+            base: 0,
+            args: vec![InstanceArg::Prim(PrimTy::Int)],
+        }][..]
+    );
+    assert_eq!(v.generated_instances(), 1);
+}

@@ -294,9 +294,10 @@ exactly its declared bound.
 - At most 16 type parameters per declaration; application nesting depth at most 32; at most 4,096 distinct
   concrete instances of generic definitions per program (non-generic records and enums do not count). Exceeding
   a limit is `semantic:E0031`.
-- A generic type instantiated recursively (e.g. `List<Int>` with a field of type `List<T>`) is rejected
-  (`semantic:E0024`). A self-referential generic declaration that is never instantiated passes semantic
-  analysis but is rejected when the bytecode is verified (cyclic type definition).
+- A record or enum definition, generic or not, that refers to itself — directly, through other definitions, or
+  through a type argument (`record List<T> { head: T, tail: List<T> }`, `record Node { b: Box<Node> }`) — is
+  rejected (`semantic:E0024`), whether or not it is ever instantiated. Recursive generic **functions** are
+  unaffected (see the growth check below).
 - Generic recursion that would create ever-deeper instantiations (e.g. `f<T>` calling `f::<Box<T>>`) is
   rejected when the bytecode is verified; this check is conservative and may reject some programs that would
   terminate.
