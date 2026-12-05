@@ -134,3 +134,18 @@ Same environment and flags; `lex` and `parse` in parallel for 600 s each (2026-1
 Both runs exited `0`; the artifact directories contain no files. libFuzzer's adaptive input-length cap for `parse` had grown
 to 3,368 bytes by the end, so generated inputs stayed well below `-max_len`; the deep cases are covered by the seed and by
 the structural-robustness tests.
+
+## Campaign — 2026-12-05 (targeted, after the instantiation-budget, depth-ceiling and comparison-accounting changes)
+
+Same environment and flags; `decode`, `verify` and `exec` in parallel for 300 s each (2026-12-05T13:57:15Z–14:02:22Z),
+each starting from a fresh corpus seeded only with the generated format-v4 corpus (`fuzz/corpus/v4`, verified against
+`seeds/v4-corpus.sha256`). This run targets the changed paths (instance-table counting and the declared-size bound,
+depth-configuration validation, comparison charging); it does not repeat the earlier campaigns.
+
+| Target | Executions | exec/s | Coverage cov (start → end) | ft (end) | RSS (end) | Crashes / timeouts / OOM |
+|--------|-----------:|-------:|----------------------------|---------:|----------:|--------------------------|
+| `decode` | 10,965,646 | 36,430 | 792 → 1875 | 6642 | 564 MB | **none** |
+| `verify` | 6,083,685 | 20,211 | 2996 → 4570 | 15183 | 506 MB | **none** |
+| `exec` | 5,777,997 | 19,196 | 3878 → 5740 | 20355 | 508 MB | **none** |
+
+All three runs exited `0`; the artifact directories contain no files. Bounded campaign; no claim of absence of defects.
