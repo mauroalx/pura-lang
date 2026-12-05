@@ -137,8 +137,8 @@ pub struct DecodeLimits {
     pub max_string_len: u32,
     /// Maximum aggregate string bytes across the whole module.
     pub max_total_string_bytes: u64,
-    /// Maximum parameter count per function signature (v2). Bounded by the `arity` width (`u16`) and
-    /// checked before the parameter-tag loop. The tag vector is **not** pre-allocated to this count
+    /// Maximum parameter count per function signature (v2; in v4 the signature's `arity`). Bounded by the
+    /// `arity` width (`u16`) and checked before the parameter-type loop. The tag vector is **not** pre-allocated to this count
     /// (BC-04): it grows as real input bytes are read, so a declared count cannot force an allocation
     /// larger than the input (`max_input_len`).
     pub max_params: u16,
@@ -1305,6 +1305,13 @@ fn dec_function(
 ) -> Result<FunctionChunk, DecodeError> {
     let name = dec_string_limited(r, limits, total)?;
     let arity = r.u16()?;
+    // The signature's parameter count is `arity` (v4: `params_ty` holds exactly `arity` entries). It is
+    // checked against `max_params` before the parameter-type loop.
+    if arity > limits.max_params {
+        return Err(DecodeError::LimitExceeded {
+            what: "parameter count",
+        });
+    }
     let num_registers = r.u32()?;
     // v4 signature block: generic-parameter bounds (L1), then the open-`TypeExpr` signature.
     let n_generic = dec_n_params(r, limits, "function")?;
@@ -2780,5 +2787,160 @@ mod tests {
         ];
         let bytes = encode(&m).unwrap();
         assert_eq!(decode(&bytes).unwrap_err(), DecodeError::OpenInNonGeneric);
+    }
+
+    #[test]
+    fn max_params_bounds_the_signature_arity_exactly() {
+        // A function with three parameters: `max_params` = 3 decodes, 2 is the controlled load limit,
+        // raised before any parameter type is read.
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 3);
+        f.params_ty = vec![int_te(), int_te(), int_te()];
+        f.num_registers = 3;
+        f.code = vec![Instr::Return { src: None }];
+        m.functions.push(f);
+        let bytes = encode(&m).unwrap();
+        let ok = decode_with(&bytes, |l| l.max_params = 3).unwrap();
+        assert_eq!(encode(&ok).unwrap(), bytes);
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_params = 2).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "parameter count"
+            }
+        );
+        // The check precedes the parameter types: the same header with no parameter bytes at all is
+        // still the limit error, not end of input.
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(0); // n_typedefs
+        w.u32(0); // n_instances
+        w.u32(1); // n_funcs
+        w.bytes(b"f", "test").unwrap(); // name
+        w.u16(3); // arity
+        assert_eq!(
+            decode_with(&w.out, |l| l.max_params = 2).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "parameter count"
+            }
+        );
+    }
+
+    #[test]
+    fn total_string_bytes_is_an_exact_aggregate_budget() {
+        // Every name and string constant is charged to `max_total_string_bytes`. Hand-counted: the
+        // record name "Rec" (3) + field names "ab" (2) and "c" (1) + the enum name "E" (1) + variant
+        // "Vv" (2) + the string constant "hello" (5) + the function name "main" (4) = 18 bytes, none
+        // longer than 5, so the aggregate (not the per-string limit) decides.
+        let mut m = BytecodeModule::new();
+        m.type_defs = vec![
+            TypeDef::Record {
+                name: "Rec".into(),
+                params: vec![],
+                fields: vec![("ab".into(), int_te()), ("c".into(), int_te())],
+            },
+            TypeDef::Enum {
+                name: "E".into(),
+                params: vec![],
+                variants: vec![EnumVariant {
+                    name: "Vv".into(),
+                    payloads: vec![],
+                }],
+            },
+        ];
+        m.instances = vec![
+            InstanceEntry {
+                base: 0,
+                args: vec![],
+            },
+            InstanceEntry {
+                base: 1,
+                args: vec![],
+            },
+        ];
+        m.consts.intern(Const::Str("hello".into()));
+        let mut f = FunctionChunk::new("main", 0);
+        f.code = vec![Instr::Return { src: None }];
+        m.functions.push(f);
+        let bytes = encode(&m).unwrap();
+        let ok = decode_with(&bytes, |l| {
+            l.max_total_string_bytes = 18;
+            l.max_string_len = 5;
+        })
+        .unwrap();
+        assert_eq!(encode(&ok).unwrap(), bytes);
+        assert_eq!(
+            decode_with(&bytes, |l| {
+                l.max_total_string_bytes = 17;
+                l.max_string_len = 5;
+            })
+            .unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "total string bytes"
+            }
+        );
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_string_len = 4).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "string length"
+            }
+        );
+    }
+
+    #[test]
+    fn composite_shape_limits_are_exact() {
+        // A record with 2 fields and an enum with 2 variants, the second carrying 2 payloads: each
+        // configured limit decodes at the exact count and is the controlled error one below it.
+        let mut m = BytecodeModule::new();
+        m.type_defs = vec![
+            TypeDef::Record {
+                name: "R".into(),
+                params: vec![],
+                fields: vec![("a".into(), int_te()), ("b".into(), int_te())],
+            },
+            TypeDef::Enum {
+                name: "E".into(),
+                params: vec![],
+                variants: vec![
+                    EnumVariant {
+                        name: "A".into(),
+                        payloads: vec![],
+                    },
+                    EnumVariant {
+                        name: "B".into(),
+                        payloads: vec![int_te(), int_te()],
+                    },
+                ],
+            },
+        ];
+        m.instances = vec![
+            InstanceEntry {
+                base: 0,
+                args: vec![],
+            },
+            InstanceEntry {
+                base: 1,
+                args: vec![],
+            },
+        ];
+        let mut f = FunctionChunk::new("main", 0);
+        f.code = vec![Instr::Return { src: None }];
+        m.functions.push(f);
+        let bytes = encode(&m).unwrap();
+        let cases: [(fn(&mut DecodeLimits, u16), &str); 3] = [
+            (|l, n| l.max_record_fields = n, "record field count"),
+            (|l, n| l.max_enum_variants = n, "enum variant count"),
+            (|l, n| l.max_variant_payloads = n, "enum payload count"),
+        ];
+        for (set, what) in cases {
+            let ok = decode_with(&bytes, |l| set(l, 2)).unwrap();
+            assert_eq!(encode(&ok).unwrap(), bytes, "{what}");
+            assert_eq!(
+                decode_with(&bytes, |l| set(l, 1)).unwrap_err(),
+                DecodeError::LimitExceeded { what },
+                "{what}"
+            );
+        }
     }
 }

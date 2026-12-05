@@ -641,3 +641,85 @@ fn nested_argument_windows_do_not_clobber() {
     let _ = src;
     assert_eq!(call(full, "f", &[]).unwrap(), Value::Int(15));
 }
+
+// ---- print formatting limits (depth and total work), exact boundaries through the full pipeline ----
+
+/// Compiles, verifies, and runs `main`; returns the run result and the captured stdout.
+fn run_main_result(src: &str) -> (Result<Value, VmError>, String) {
+    let m = compile(src);
+    let host = host_for(&m);
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let mut out: Vec<u8> = Vec::new();
+    let r = crate::run(&v, &host, &mut out, &Limits::default());
+    (r, String::from_utf8(out).unwrap())
+}
+
+/// `record R0 { v: Int }`, `record Ri { v: R(i-1) }` for `i in 1..=top`; `main` builds the chain
+/// bottom-up (no nested source expressions) and prints `a{shown}`.
+fn nested_chain_program(top: usize, shown: usize) -> String {
+    let mut src = String::from("record R0 { v: Int }\n");
+    for i in 1..=top {
+        src.push_str(&format!("record R{i} {{ v: R{} }}\n", i - 1));
+    }
+    src.push_str("fn main() {\n    let a0 = R0 { v: 1 }\n");
+    for i in 1..=top {
+        src.push_str(&format!("    let a{i} = R{i} {{ v: a{} }}\n", i - 1));
+    }
+    src.push_str(&format!("    print(a{shown})\n}}\n"));
+    src
+}
+
+#[test]
+fn print_depth_limit_is_exact_through_the_pipeline() {
+    // The top-level composite is formatted at depth 0 and each field one level deeper; a value at
+    // depth > 128 is a controlled FormatLimitExceeded. Printing `a127` visits R127 (depth 0) … R0
+    // (depth 127) and its Int (depth 128): allowed. Printing `a128` puts the Int at depth 129.
+    let (ok, out) = run_main_result(&nested_chain_program(128, 127));
+    assert!(matches!(ok, Ok(Value::Unit)), "{ok:?}");
+    let opening: String = (0..=127).rev().map(|i| format!("R{i} {{ v: ")).collect();
+    assert_eq!(out, format!("{opening}1{}\n", " }".repeat(128)));
+    let (err, out) = run_main_result(&nested_chain_program(128, 128));
+    assert!(
+        matches!(err, Err(VmError::FormatLimitExceeded { .. })),
+        "{err:?}"
+    );
+    // The value is formatted into a buffer before anything is written: no partial output.
+    assert_eq!(out, "");
+}
+
+/// `record Leaf { f0: Int, …, f1023: Int }` and `record Wide { l0: Leaf, …, l{leaves-1}: Leaf, i0: Int,
+/// …, i{ints-1}: Int }`; `main` prints one `Wide` whose leaf fields all share one `Leaf` value.
+fn wide_program(leaves: usize, ints: usize) -> String {
+    let leaf_fields: Vec<String> = (0..1024).map(|i| format!("f{i}: Int")).collect();
+    let mut wide_fields: Vec<String> = (0..leaves).map(|i| format!("l{i}: Leaf")).collect();
+    wide_fields.extend((0..ints).map(|i| format!("i{i}: Int")));
+    let leaf_init: Vec<String> = (0..1024).map(|i| format!("f{i}: 0")).collect();
+    let mut wide_init: Vec<String> = (0..leaves).map(|i| format!("l{i}: leaf")).collect();
+    wide_init.extend((0..ints).map(|i| format!("i{i}: 0")));
+    format!(
+        "record Leaf {{ {} }}\nrecord Wide {{ {} }}\nfn main() {{\n    let leaf = Leaf {{ {} }}\n    let w = Wide {{ {} }}\n    print(w)\n}}\n",
+        leaf_fields.join(", "),
+        wide_fields.join(", "),
+        leaf_init.join(", "),
+        wide_init.join(", ")
+    )
+}
+
+#[test]
+fn print_total_work_limit_is_exact_through_the_pipeline() {
+    // Work counts every visited value, the top-level one included: 1 (Wide) + leaves × (1 Leaf + 1024
+    // Ints) + ints. With 1022 leaves: 1 + 1022 × 1025 = 1,047,551; 1025 extra Ints reach exactly
+    // 1,048,576 = 2^20 (allowed); 1026 exceed it by one. A shared Leaf is counted at every visit.
+    assert_eq!(1 + 1022 * 1025 + 1025, 1 << 20);
+    let (ok, out) = run_main_result(&wide_program(1022, 1025));
+    assert!(matches!(ok, Ok(Value::Unit)), "{ok:?}");
+    assert!(out.starts_with("Wide { l0: Leaf { f0: 0, f1: 0"));
+    assert!(out.ends_with(", i1024: 0 }\n"));
+    let (err, out) = run_main_result(&wide_program(1022, 1026));
+    assert!(
+        matches!(err, Err(VmError::FormatLimitExceeded { .. })),
+        "{err:?}"
+    );
+    assert_eq!(out, "");
+}

@@ -103,3 +103,17 @@ All three runs exited `0` (`DONE`); the artifact directories contain no files. T
 the initial campaign apply: this is a bounded single-machine campaign, not evidence of the absence of
 defects. The `exec` target uses deliberately small runtime limits (`max_steps` 20,000, call depth 64), so
 it explores many short executions rather than long-running ones.
+
+## Campaign — 2026-12-05 (source targets, after the type-application depth guard)
+
+Same environment and flags; `lex` and `parse` in parallel for 600 s each (2026-12-05T13:03:38Z–13:13:43Z), seeded from
+`seeds/lex/` and `seeds/parse/` (the latter now includes generic declarations and a 300-level type application).
+
+| Target | Executions | exec/s | Coverage cov (start → end) | ft (end) | Peak RSS | Crashes / timeouts / OOM |
+|--------|-----------:|-------:|----------------------------|---------:|---------:|--------------------------|
+| `lex` | 4,602,841 | 7,658 | 216 → 393 | 2369 | 534 MB | **none** |
+| `parse` | 1,752,636 | 2,916 | 1029 → 2031 | 12672 | 577 MB | **none** |
+
+Both runs exited `0`; the artifact directories contain no files. libFuzzer's adaptive input-length cap for `parse` had grown
+to 3,368 bytes by the end, so generated inputs stayed well below `-max_len`; the deep cases are covered by the seed and by
+the structural-robustness tests.

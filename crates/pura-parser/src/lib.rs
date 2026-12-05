@@ -298,7 +298,19 @@ impl<'a> Parser<'a> {
         Program { items }
     }
 
+    /// Parses a type reference. Type applications nest (`Box<Box<Int>>`, also inside a turbofish), so the
+    /// recursion is depth-guarded like every other recursive descent (T-O): over-deep nesting is a
+    /// controlled `S0007`, never a stack overflow.
     fn parse_type(&mut self) -> Option<TypeRef> {
+        if !self.enter() {
+            return None;
+        }
+        let r = self.parse_type_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_type_inner(&mut self) -> Option<TypeRef> {
         if let TokenKind::Ident(name) = self.peek().clone() {
             let start = self.peek_span();
             self.bump();

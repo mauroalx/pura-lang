@@ -243,3 +243,81 @@ fn accepted_below_limit_vs_rejected_above_limit() {
         "a structure above the depth guard is rejected with a controlled S0007"
     );
 }
+
+/// `record B<T> { v: T }` plus a function whose parameter type is `B<…B<Int>…>` with `n` applications.
+fn deep_type_signature(n: usize) -> String {
+    format!(
+        "record B<T> {{ v: T }}\nfn f(x: {}Int{}) {{ }}\nfn main() {{ }}",
+        "B<".repeat(n),
+        ">".repeat(n)
+    )
+}
+
+/// A generic call whose explicit type argument is `B<…B<Int>…>` with `n` applications (turbofish).
+fn deep_turbofish(n: usize) -> String {
+    format!(
+        "record B<T> {{ v: T }}\nfn id<T>(x: Int) -> Int {{ return x }}\nfn main() {{ let y = id::<{}Int{}>(1) }}",
+        "B<".repeat(n),
+        ">".repeat(n)
+    )
+}
+
+#[test]
+fn deep_type_applications_are_controlled_not_a_crash() {
+    // Type applications recurse through the parser (`parse_type` ↔ the angle-bracket argument list), in
+    // type position and inside a turbofish. Without the depth guard, ~100,000 levels overflowed the
+    // stack and aborted the process; now they are a controlled S0007.
+    for n in [5000usize, 200_000] {
+        for (what, src) in [
+            ("signature", deep_type_signature(n)),
+            ("turbofish", deep_turbofish(n)),
+        ] {
+            let (err, ids) = in_bounded_stack(move || parse_ids(src));
+            assert!(err, "{what} depth {n}: must be rejected");
+            assert!(
+                ids.iter().any(|i| i == "syntax:S0007"),
+                "{what} depth {n}: {ids:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn type_application_depth_guard_exact_boundary() {
+    // Every recursive descent counts toward MAX_SYNTAX_DEPTH = 256. A parameter type with n applications
+    // occupies n + 1 levels (the applications plus `Int`) at item level: n = 255 is the deepest accepted
+    // by the parser, n = 256 is S0007. Inside `main` the turbofish sits below three levels (block,
+    // expression, prefix): n = 252 is accepted, n = 253 is S0007.
+    for (what, ok, over) in [
+        (
+            "signature",
+            deep_type_signature(255),
+            deep_type_signature(256),
+        ),
+        ("turbofish", deep_turbofish(252), deep_turbofish(253)),
+    ] {
+        let (ok_ids, over_ids) = in_bounded_stack(move || (parse_ids(ok).1, parse_ids(over).1));
+        assert!(
+            ok_ids.is_empty(),
+            "{what} at the boundary parses: {ok_ids:?}"
+        );
+        assert!(
+            over_ids.iter().any(|i| i == "syntax:S0007"),
+            "{what} one past the boundary: {over_ids:?}"
+        );
+    }
+    // The deepest parser-accepted types are then rejected by semantic analysis with the application-depth
+    // diagnostic (L4 = 32), without exhausting the stack.
+    let (sig, turbo) = in_bounded_stack(|| {
+        let sema_ids = |src: String| {
+            let (_, parsed) = parse_source("t.pr", src);
+            analyze(&parsed.program).diagnostics.semantic_ids()
+        };
+        (
+            sema_ids(deep_type_signature(255)),
+            sema_ids(deep_turbofish(252)),
+        )
+    });
+    assert!(sig.iter().any(|i| i == "semantic:E0031"), "{sig:?}");
+    assert!(turbo.iter().any(|i| i == "semantic:E0031"), "{turbo:?}");
+}
