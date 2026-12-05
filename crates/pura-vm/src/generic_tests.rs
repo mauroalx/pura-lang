@@ -1126,3 +1126,235 @@ fn obligation_checks_on_generated_types_use_the_frozen_universe() {
         })
     );
 }
+
+// ---- decoder / verifier / VM acceptance contract (hand-built modules) ------------------------------
+
+/// A module with `n` empty non-generic records and a trivial `main`.
+fn many_defs(n: u32, params_each: usize) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    m.type_defs = (0..n)
+        .map(|i| TypeDef::Record {
+            name: format!("R{i}"),
+            params: vec![NONE; params_each],
+            fields: vec![],
+        })
+        .collect();
+    let mut main = FunctionChunk::new("main", 0);
+    main.num_registers = 1;
+    main.code = vec![Instr::Return { src: None }];
+    m.functions = vec![main];
+    m
+}
+
+#[test]
+fn decoder_load_limits_are_not_verifier_admissibility_limits() {
+    // 65 537 definitions exceed the decoder's default `max_type_defs` (65 536): the decoder rejects the bytes.
+    // The verifier bounds its own work, not input size, so the same module built in memory is verified and runs.
+    let m = many_defs(65_537, 0);
+    let bytes = pura_bytecode::encode(&m).expect("encodes");
+    assert_eq!(
+        pura_bytecode::decode(&bytes).unwrap_err(),
+        pura_bytecode::DecodeError::LimitExceeded {
+            what: "type-definition count"
+        }
+    );
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("the verifier accepts it");
+    let mut out = Vec::new();
+    assert_eq!(
+        crate::exec::run(&v, &host, &mut out, &Limits::default()),
+        Ok(Value::Unit)
+    );
+}
+
+#[test]
+fn super_linear_verifier_work_over_many_definitions_is_budgeted_first() {
+    // 70 000 generic definitions with 16 parameters each: the growth graph would need 1 120 000 vertices. The
+    // vertex count is charged to L7 (default 1 048 576) BEFORE the distance table is allocated: a controlled
+    // rejection; with a larger L7 the module verifies.
+    let m = many_defs(70_000, 16);
+    let reg = NativeHost::with_print().registry();
+    assert_eq!(
+        verify(&m, &reg).unwrap_err(),
+        pura_bytecode::VerifyError::SubstitutionBudget
+    );
+    let limits = pura_bytecode::VerifyLimits {
+        max_substitution_work: 2_000_000,
+        ..pura_bytecode::VerifyLimits::default()
+    };
+    assert!(pura_bytecode::verify_with_limits(&m, &reg, &limits).is_ok());
+}
+
+#[test]
+fn malformed_hand_built_references_are_controlled_verifier_errors() {
+    let reg = NativeHost::with_print().registry();
+    // An instance whose base is out of range.
+    let mut m = many_defs(1, 0);
+    m.instances = vec![InstanceEntry {
+        base: 7,
+        args: vec![],
+    }];
+    assert_eq!(
+        verify(&m, &reg).unwrap_err(),
+        pura_bytecode::VerifyError::InstanceMalformed {
+            what: "instance base out of range"
+        }
+    );
+    // A construction naming a serialized instance that does not exist.
+    let mut m = many_defs(1, 0);
+    m.functions[0].code = vec![
+        Instr::NewRecord {
+            dst: Reg(0),
+            ty: TypeRef::Instance(3),
+            field_regs: vec![],
+        },
+        Instr::Return { src: None },
+    ];
+    assert_eq!(
+        verify(&m, &reg).unwrap_err(),
+        pura_bytecode::VerifyError::CompositeContract {
+            func: 0,
+            pc: 0,
+            what: "construction instance index out of range"
+        }
+    );
+    // A call with type arguments to a function that does not exist.
+    let mut m = many_defs(1, 0);
+    m.functions[0].code = vec![
+        call(9, 0, 0, 0, vec![prim(PrimTy::Int)]),
+        Instr::Return { src: None },
+    ];
+    assert_eq!(
+        verify(&m, &reg).unwrap_err(),
+        pura_bytecode::VerifyError::FuncIndexOutOfRange { func: 0, pc: 0 }
+    );
+}
+
+// ---- repeated expensive comparisons: the ratified per-operation and step accounting -----------------
+
+/// `main` running `n` iterations of `r6 := op(r0, r1)` where `r0`/`r1` hold the constants `a`/`b`:
+///   0..4  LoadConst r0=a, r1=b, r2=0, r3=n, r4=1
+///   5     IntCmp Lt r5 = r2 < r3
+///   6     JumpIfFalse r5 -> 10
+///   7     op (ValueEq / ValueCmp / StrEq) r6 = r0 ? r1
+///   8     IntArith Add r2 = r2 + r4
+///   9     Jump 5
+///   10    Return
+/// Steps (one per dispatched instruction): 5 + 5n + 3 (the final IntCmp, JumpIfFalse and Return).
+fn compare_loop(a: Const, b: Const, n: i64, op: Instr) -> BytecodeModule {
+    let mut pool = pura_bytecode::ConstPool::new();
+    let ka = pool.intern(a).0;
+    let kb = pool.intern(b).0;
+    let k0 = pool.intern(Const::Int(0)).0;
+    let kn = pool.intern(Const::Int(n)).0;
+    let k1 = pool.intern(Const::Int(1)).0;
+    let main = func(
+        "main",
+        vec![],
+        vec![],
+        prim(PrimTy::Unit),
+        7,
+        vec![
+            load(0, ka),
+            load(1, kb),
+            load(2, k0),
+            load(3, kn),
+            load(4, k1),
+            Instr::IntCmp {
+                op: CmpOp::Lt,
+                dst: Reg(5),
+                a: Reg(2),
+                b: Reg(3),
+            },
+            Instr::JumpIfFalse {
+                cond: Reg(5),
+                target: CodeOffset(10),
+            },
+            op,
+            Instr::IntArith {
+                op: NumBinOp::Add,
+                dst: Reg(2),
+                a: Reg(2),
+                b: Reg(4),
+            },
+            Instr::Jump {
+                target: CodeOffset(5),
+            },
+            Instr::Return { src: None },
+        ],
+    );
+    let mut m = module(vec![], vec![main], vec![]);
+    m.consts = pool;
+    m
+}
+
+fn value_eq_op() -> Instr {
+    Instr::ValueEq {
+        ne: false,
+        dst: Reg(6),
+        a: Reg(0),
+        b: Reg(1),
+    }
+}
+
+#[test]
+fn repeated_value_eq_resets_the_per_operation_budget_and_is_bounded_by_steps() {
+    // Two equal strings of length L: one comparison costs 1 (the pair) + L (the characters) = L + 1 units.
+    let l = 1000usize;
+    let s = Const::Str("x".repeat(l));
+    let m = compare_loop(s.clone(), s, 3, value_eq_op());
+    let lim = |eq: u64, steps: u64| Limits {
+        max_eq_work: eq,
+        max_steps: steps,
+        ..Limits::default()
+    };
+    // Per operation: L + 1 suffices for every one of the 3 comparisons (3·(L+1) in total — the budget is
+    // reset per comparison, as ratified for structural equality); L is a controlled error on the first one.
+    assert!(exec_with(&m, 0, &[], &lim(l as u64 + 1, 1_000)).0.is_ok());
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim(l as u64, 1_000)).0,
+        Err(VmError::EqLimitExceeded { func: 0, pc: 7 })
+    );
+    // Repetition is bounded by the step budget: 5 + 5·3 + 3 = 23 steps.
+    assert!(exec_with(&m, 0, &[], &lim(l as u64 + 1, 23)).0.is_ok());
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim(l as u64 + 1, 22)).0,
+        Err(VmError::StepBudgetExceeded { max: 22 })
+    );
+}
+
+#[test]
+fn string_ordering_costs_one_step_regardless_of_length_as_currently_ratified() {
+    // Pins the CURRENT accounting (the `StrEq` precedent): a `ValueCmp`/`StrEq` on strings is one step whatever
+    // their length. Whether comparison work should also be charged is a pending accounting decision; this test
+    // must change if a different policy is ratified.
+    for len in [1usize, 100_000] {
+        let a = Const::Str("a".repeat(len));
+        let b = Const::Str(format!("{}b", "a".repeat(len - 1)));
+        let cmp = Instr::ValueCmp {
+            op: CmpOp::Lt,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        };
+        let streq = Instr::StrEq {
+            ne: false,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        };
+        for op in [cmp, streq] {
+            let m = compare_loop(a.clone(), b.clone(), 3, op);
+            let lim = |steps: u64| Limits {
+                max_steps: steps,
+                ..Limits::default()
+            };
+            assert!(exec_with(&m, 0, &[], &lim(23)).0.is_ok(), "len {len}");
+            assert_eq!(
+                exec_with(&m, 0, &[], &lim(22)).0,
+                Err(VmError::StepBudgetExceeded { max: 22 })
+            );
+        }
+    }
+}

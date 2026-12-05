@@ -95,6 +95,7 @@ dependencies = [
  "pura-bytecode",
  "pura-lexer",
  "pura-parser",
+ "pura-vm",
 ]
 
 [[package]]
@@ -118,6 +119,13 @@ dependencies = [
 [[package]]
 name = "pura-span"
 version = "0.0.0"
+
+[[package]]
+name = "pura-vm"
+version = "0.0.0"
+dependencies = [
+ "pura-bytecode",
+]
 
 [[package]]
 name = "r-efi"

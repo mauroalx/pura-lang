@@ -1168,6 +1168,10 @@ fn dec_instance_entry(
                 return Err(DecodeError::InstanceCycle);
             }
             args.push(InstanceArg::InstanceRef(idx));
+        } else if tag == te::PARAM {
+            // A type parameter cannot appear in a closed canonical instance (format v4: `Param` in an instance ⇒
+            // `OpenInstance`); every other unknown tag is a malformed argument.
+            return Err(DecodeError::OpenInstance);
         } else {
             return Err(DecodeError::MalformedInstanceArg { value: tag });
         }
@@ -2564,5 +2568,217 @@ mod tests {
         for cut in 0..valid.len() {
             assert!(decode(&valid[..cut]).is_err());
         }
+    }
+
+    // ---- v4 generic decode-time validation: exact boundaries and malformed encodings --------------
+
+    use crate::{
+        CapabilityBits, FuncIdx, InstanceArg, InstanceEntry, PrimTy, Reg, TypeDef, TypeExpr,
+    };
+
+    fn int_te() -> TypeExpr {
+        TypeExpr::Prim(PrimTy::Int)
+    }
+    fn box_of(t: TypeExpr) -> TypeExpr {
+        TypeExpr::App {
+            base: 0,
+            args: vec![t],
+        }
+    }
+
+    /// `Box<T: Equatable>{v: T}`; instance `Box<Int>`; `f(x: Box<Int>) -> Unit { g::<Int>(..); return }`;
+    /// `g<T>(y: T) -> T` with open table `[Box<T>]`. Hand count of the decode-side generic accounting:
+    /// - L5 (one per serialized `TypeExpr` node): Box slot `T` 1; f `Box<Int>` 2 + `Unit` 1; g `T` 1 + `T` 1;
+    ///   g table `Box<T>` 2; the call's type argument `Int` 1 — **9**.
+    /// - L10 (Prim 1 / Param 3 / App 7; instance entry 6 + 1 per primitive argument): Box slot 3; f 7+1 and 1;
+    ///   g 3 and 3; g table 7+3; call targ 1 → 29 for type expressions; `Box<Int>` 6+1 = 7 — **36**.
+    fn generic_module(instances: Vec<InstanceEntry>, bound: CapabilityBits) -> BytecodeModule {
+        let mut m = BytecodeModule::new();
+        m.type_defs = vec![TypeDef::Record {
+            name: "Box".into(),
+            params: vec![bound],
+            fields: vec![("v".into(), TypeExpr::Param(0))],
+        }];
+        m.instances = instances;
+        let mut f = FunctionChunk::new("f", 1);
+        f.params_ty = vec![box_of(int_te())];
+        f.num_registers = 2;
+        f.code = vec![
+            Instr::Call {
+                func: FuncIdx(1),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(1),
+                targs: vec![int_te()],
+            },
+            Instr::Return { src: None },
+        ];
+        let mut g = FunctionChunk::new("g", 1);
+        g.generic_params = vec![CapabilityBits::empty()];
+        g.params_ty = vec![TypeExpr::Param(0)];
+        g.ret_ty = TypeExpr::Param(0);
+        g.type_exprs = vec![box_of(TypeExpr::Param(0))];
+        g.num_registers = 1;
+        g.code = vec![Instr::Return { src: Some(Reg(0)) }];
+        m.functions = vec![f, g];
+        m
+    }
+
+    fn box_int() -> InstanceEntry {
+        InstanceEntry {
+            base: 0,
+            args: vec![InstanceArg::Prim(PrimTy::Int)],
+        }
+    }
+
+    fn decode_with(
+        bytes: &[u8],
+        f: impl FnOnce(&mut DecodeLimits),
+    ) -> Result<BytecodeModule, DecodeError> {
+        let mut l = DecodeLimits::default();
+        f(&mut l);
+        decode_with_limits(bytes, &l)
+    }
+
+    #[test]
+    fn decode_generic_budgets_at_exact_boundaries() {
+        let bytes = encode(&generic_module(vec![box_int()], CapabilityBits::EQUATABLE)).unwrap();
+        assert!(decode(&bytes).is_ok());
+        // L5 = 9 type-expression nodes.
+        assert!(decode_with(&bytes, |l| l.max_type_expr_nodes = 9).is_ok());
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_type_expr_nodes = 8).unwrap_err(),
+            DecodeError::TypeExprBudget
+        );
+        // L10 = 36 generic metadata bytes.
+        assert!(decode_with(&bytes, |l| l.max_generic_metadata_bytes = 36).is_ok());
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_generic_metadata_bytes = 35).unwrap_err(),
+            DecodeError::MetadataBudget
+        );
+        // L3 = 1 serialized instance.
+        assert!(decode_with(&bytes, |l| l.max_distinct_instantiations = 1).is_ok());
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_distinct_instantiations = 0).unwrap_err(),
+            DecodeError::InstantiationBudget
+        );
+        // L1 = 1 type parameter per declaration (the record definition is decoded first).
+        assert!(decode_with(&bytes, |l| l.max_type_params_per_decl = 1).is_ok());
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_type_params_per_decl = 0).unwrap_err(),
+            DecodeError::TooManyTypeParams {
+                what: "record definition"
+            }
+        );
+    }
+
+    #[test]
+    fn decode_application_depth_at_exact_boundary() {
+        // A parameter of type Box<Box<Box<Int>>>: applications at depths 0, 1, 2 — max depth 3 is accepted,
+        // 2 is exceeded (an application at depth d is rejected when d >= max_instantiation_depth).
+        let mut m = generic_module(vec![box_int()], CapabilityBits::empty());
+        m.functions[0].params_ty = vec![box_of(box_of(box_of(int_te())))];
+        let bytes = encode(&m).unwrap();
+        assert!(decode_with(&bytes, |l| l.max_instantiation_depth = 3).is_ok());
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_instantiation_depth = 2).unwrap_err(),
+            DecodeError::InstantiationTooDeep
+        );
+    }
+
+    #[test]
+    fn decode_rejects_non_canonical_instance_tables() {
+        let dup = encode(&generic_module(
+            vec![box_int(), box_int()],
+            CapabilityBits::empty(),
+        ))
+        .unwrap();
+        assert_eq!(decode(&dup).unwrap_err(), DecodeError::DuplicateInstance);
+        let self_ref = InstanceEntry {
+            base: 0,
+            args: vec![InstanceArg::InstanceRef(0)],
+        };
+        let cyc = encode(&generic_module(vec![self_ref], CapabilityBits::empty())).unwrap();
+        assert_eq!(decode(&cyc).unwrap_err(), DecodeError::InstanceCycle);
+    }
+
+    /// The single byte offset at which two encodings of the same length differ.
+    fn single_diff(a: &[u8], b: &[u8]) -> usize {
+        assert_eq!(a.len(), b.len());
+        let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert_eq!(
+            diffs.len(),
+            1,
+            "expected exactly one differing byte: {diffs:?}"
+        );
+        diffs[0]
+    }
+
+    #[test]
+    fn decode_rejects_malformed_generic_tags() {
+        // Instance argument tag: locate it by encoding Box<Int> vs Box<Bool>.
+        let a = encode(&generic_module(vec![box_int()], CapabilityBits::empty())).unwrap();
+        let mut bool_inst = box_int();
+        bool_inst.args = vec![InstanceArg::Prim(PrimTy::Bool)];
+        let b = encode(&generic_module(vec![bool_inst], CapabilityBits::empty())).unwrap();
+        let at = single_diff(&a, &b);
+        let mut open = a.clone();
+        open[at] = 0x06; // a `Param` tag inside a closed instance
+        assert_eq!(decode(&open).unwrap_err(), DecodeError::OpenInstance);
+        let mut bad = a.clone();
+        bad[at] = 0x09;
+        assert_eq!(
+            decode(&bad).unwrap_err(),
+            DecodeError::MalformedInstanceArg { value: 0x09 }
+        );
+        // Capability bound byte: locate it by encoding Equatable vs Hashable bounds.
+        let e = encode(&generic_module(vec![box_int()], CapabilityBits::EQUATABLE)).unwrap();
+        let h = encode(&generic_module(vec![box_int()], CapabilityBits::HASHABLE)).unwrap();
+        let at = single_diff(&e, &h);
+        let mut reserved = e.clone();
+        reserved[at] = 0x10; // a reserved high-nibble bit
+        assert_eq!(
+            decode(&reserved).unwrap_err(),
+            DecodeError::MalformedCapabilityBits { value: 0x10 }
+        );
+        // Construction TypeRef tag: locate it by encoding Instance(0) vs Open(0) in the generic function.
+        let with_ref = |ty: TypeRef| {
+            let mut m = generic_module(vec![box_int()], CapabilityBits::empty());
+            m.functions[1].num_registers = 2;
+            m.functions[1].code = vec![
+                Instr::NewRecord {
+                    dst: Reg(1),
+                    ty,
+                    field_regs: vec![Reg(0)],
+                },
+                Instr::Return { src: Some(Reg(0)) },
+            ];
+            encode(&m).unwrap()
+        };
+        let i = with_ref(TypeRef::Instance(0));
+        let o = with_ref(TypeRef::Open(0));
+        let at = single_diff(&i, &o);
+        let mut unknown = i.clone();
+        unknown[at] = 0x02;
+        assert_eq!(
+            decode(&unknown).unwrap_err(),
+            DecodeError::UnknownTypeRefTag { value: 0x02 }
+        );
+    }
+
+    #[test]
+    fn decode_rejects_open_construction_in_a_non_generic_function() {
+        let mut m = generic_module(vec![box_int()], CapabilityBits::empty());
+        m.functions[0].type_exprs = vec![box_of(int_te())];
+        m.functions[0].code = vec![
+            Instr::NewRecord {
+                dst: Reg(1),
+                ty: TypeRef::Open(0),
+                field_regs: vec![Reg(0)],
+            },
+            Instr::Return { src: None },
+        ];
+        let bytes = encode(&m).unwrap();
+        assert_eq!(decode(&bytes).unwrap_err(), DecodeError::OpenInNonGeneric);
     }
 }

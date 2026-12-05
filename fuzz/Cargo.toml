@@ -22,6 +22,7 @@ libfuzzer-sys = "=0.4.13"
 pura-lexer = { path = "../crates/pura-lexer" }
 pura-parser = { path = "../crates/pura-parser" }
 pura-bytecode = { path = "../crates/pura-bytecode" }
+pura-vm = { path = "../crates/pura-vm" }
 
 [profile.release]
 debug = 1
@@ -51,6 +52,13 @@ bench = false
 [[bin]]
 name = "verify"
 path = "fuzz_targets/verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exec"
+path = "fuzz_targets/exec.rs"
 test = false
 doc = false
 bench = false

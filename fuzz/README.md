@@ -16,16 +16,20 @@
 | `parse` | `pura_parser::parse_source` | parser (incl. the deep/degenerate class) |
 | `decode` | `pura_bytecode::decode(&[u8])` | bytecode decoder (DecodeLimits) |
 | `verify` | `decode` then `pura_bytecode::verify` (standard `print` registry) | bytecode verifier (VerifyLimits) |
+| `exec` | `decode`, `verify`, then `pura_vm::run` under tight `Limits` | execution of verified modules (VM limits) |
 
 Each target must **never** panic / hit UB / OOM / hang on arbitrary input — only produce a controlled
-result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`).
+result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`/`VmError`).
 
 ## Seeds (tracked in `seeds/`, used as the initial corpus)
 
 Valid, invalid, truncated, deep, and structurally adversarial inputs, plus the **the deep/degenerate class
 historical reproduction** (`seeds/parse/deep_blocks_bkl072.pr`, ~300 nested blocks) and deep
 parentheses. Bytecode seeds include a valid 252-byte module, a truncated module, empty, zeros, and a
-bad-magic/huge-counts blob. The fuzzer's expanded working corpus (`corpus/`) is regenerable and
+bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so they stop at the version
+check; a campaign that should reach v4 decoding, verification and execution needs v4 modules in the
+corpus (for example, programs from `conformance/runtime/` compiled and encoded with
+`pura_bytecode::encode`). The fuzzer's expanded working corpus (`corpus/`) is regenerable and
 git-ignored; `seeds/` is the reproducible starting point.
 
 ## Reproduction
@@ -39,7 +43,7 @@ cargo install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz build
 
 # run a target (seed the corpus from seeds/ first, or pass seeds/ as an extra corpus dir)
-cargo +nightly fuzz run <lex|parse|decode|verify> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
+cargo +nightly fuzz run <lex|parse|decode|verify|exec> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
 ```
 
 ## Campaign — 2026-11-28 (initial, bounded)
@@ -79,3 +83,23 @@ hang, UB, OOM, or unbounded growth was observed at the four untrusted-input boun
 and budget. Longer campaigns, a larger corpus, and regression of any future finding (with a reproducible
 test) are future continuous-fuzzing work. Any crash would be minimized (`cargo +nightly fuzz tmin`), added as
 a regression, and — if it required a normative/architectural change — escalated per ADR-0022.
+
+## Campaign — 2026-12-05 (generic bytecode v4, bounded)
+
+Environment as above (same machine, nightly toolchain, `cargo-fuzz 0.13.2`, ASan + SanitizerCoverage).
+The three bytecode targets ran in parallel for 600 s each (2026-12-05T12:43:24Z–12:53:26Z) with
+`-max_total_time=600 -max_len=16384 -rss_limit_mb=2048 -timeout=10`. Each corpus started from 14 untracked
+format-v4 modules: the 11 generic runtime conformance programs that compile (positive fixtures, the
+prohibited-growth module and the generic entry-point module) plus `eq_record`, `match_nested` and
+`factorial`, compiled and encoded with `pura_bytecode::encode`.
+
+| Target | Executions | exec/s | Coverage cov (start → end) | ft (end) | Peak RSS | Crashes / timeouts / OOM |
+|--------|-----------:|-------:|----------------------------|---------:|---------:|--------------------------|
+| `decode` | 18,062,884 | 30,054 | 765 → 1784 | 6472 | 545 MB | **none** |
+| `verify` | 12,280,364 | 20,433 | 2959 → 4573 | 15698 | 556 MB | **none** |
+| `exec` | 11,007,499 | 18,315 | 3824 → 5675 | 20560 | 518 MB | **none** |
+
+All three runs exited `0` (`DONE`); the artifact directories contain no files. The same scope limits as
+the initial campaign apply: this is a bounded single-machine campaign, not evidence of the absence of
+defects. The `exec` target uses deliberately small runtime limits (`max_steps` 20,000, call depth 64), so
+it explores many short executions rather than long-running ones.

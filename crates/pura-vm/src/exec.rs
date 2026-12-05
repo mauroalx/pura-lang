@@ -477,14 +477,17 @@ pub(crate) fn execute(
                     if targs.len() != callee.generic_params.len() {
                         return Err(meter.not_found());
                     }
-                    let caller_tenv = state.stack.last().expect("caller frame").tenv.clone();
+                    // Borrow the caller's environment (no copy: copying it would be uncharged work
+                    // proportional to its type-parameter count) alongside the step counter.
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
                     for t in &targs {
                         callee_tenv.push(resolve_arg(
                             t,
-                            &caller_tenv,
+                            caller_tenv,
                             &resolver,
                             &mut meter,
-                            &mut state.steps,
+                            steps,
                             limits,
                         )?);
                     }
@@ -495,7 +498,7 @@ pub(crate) fn execute(
                             &callee_tenv,
                             &resolver,
                             &mut meter,
-                            &mut state.steps,
+                            steps,
                             limits,
                         )?));
                     }
@@ -608,14 +611,15 @@ pub(crate) fn execute(
                 // A generic function's declared return type is resolved under this activation's
                 // environment (its own L13 site, charged to the global step budget too) and always checked.
                 let generic_ret = if this_fn.is_generic() {
-                    let tenv = state.stack.last().expect("returning frame").tenv.clone();
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
                     let mut meter = ResolveMeter::new(func_id, pcu);
                     Some(arg_ty(&resolve_arg(
                         &this_fn.ret_ty,
-                        &tenv,
+                        tenv,
                         &resolver,
                         &mut meter,
-                        &mut state.steps,
+                        steps,
                         limits,
                     )?))
                 } else {
@@ -861,9 +865,10 @@ fn construction_type(
                     pc,
                     what: "open-TypeExpr index out of range",
                 })?;
-            let tenv = state.stack.last().expect("constructing frame").tenv.clone();
+            let ExecState { stack, steps, .. } = state;
+            let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
             let mut meter = ResolveMeter::new(func_id, pc);
-            match resolve_arg(te, &tenv, resolver, &mut meter, &mut state.steps, limits)? {
+            match resolve_arg(te, tenv, resolver, &mut meter, steps, limits)? {
                 InstanceArg::InstanceRef(id) => Ok(id),
                 InstanceArg::Prim(_) => Err(VmError::CompositeRuntime {
                     func: func_id,
