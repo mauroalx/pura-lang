@@ -1316,45 +1316,525 @@ fn repeated_value_eq_resets_the_per_operation_budget_and_is_bounded_by_steps() {
         exec_with(&m, 0, &[], &lim(l as u64, 1_000)).0,
         Err(VmError::EqLimitExceeded { func: 0, pc: 7 })
     );
-    // Repetition is bounded by the step budget: 5 + 5·3 + 3 = 23 steps.
-    assert!(exec_with(&m, 0, &[], &lim(l as u64 + 1, 23)).0.is_ok());
+    // Repetition is bounded by the global step budget, which now also carries the comparison work (D-CMP):
+    // each comparison of 1001 units costs ceil(1001 / 64) = 16 steps, so a loop iteration costs
+    // 4 + 16 = 20 and the run 5 + 3·20 + 3 = 68 steps.
+    assert!(exec_with(&m, 0, &[], &lim(l as u64 + 1, 68)).0.is_ok());
     assert_eq!(
-        exec_with(&m, 0, &[], &lim(l as u64 + 1, 22)).0,
-        Err(VmError::StepBudgetExceeded { max: 22 })
+        exec_with(&m, 0, &[], &lim(l as u64 + 1, 67)).0,
+        Err(VmError::StepBudgetExceeded { max: 67 })
+    );
+}
+
+/// Steps of a `compare_loop` of `n` iterations whose comparison instruction costs `c` steps.
+fn loop_steps(n: u64, c: u64) -> u64 {
+    5 + n * (4 + c) + 3
+}
+
+/// Runs `m` with `max_steps = exact` (must succeed) and `exact - 1` (must be the step-budget error).
+fn assert_exact_steps(m: &BytecodeModule, exact: u64, what: &str) {
+    let lim = |steps: u64| Limits {
+        max_steps: steps,
+        ..Limits::default()
+    };
+    assert!(
+        exec_with(m, 0, &[], &lim(exact)).0.is_ok(),
+        "{what}: {exact}"
+    );
+    assert_eq!(
+        exec_with(m, 0, &[], &lim(exact - 1)).0,
+        Err(VmError::StepBudgetExceeded { max: exact - 1 }),
+        "{what}"
     );
 }
 
 #[test]
-fn string_ordering_costs_one_step_regardless_of_length_as_currently_ratified() {
-    // Pins the CURRENT accounting (the `StrEq` precedent): a `ValueCmp`/`StrEq` on strings is one step whatever
-    // their length. Whether comparison work should also be charged is a pending accounting decision; this test
-    // must change if a different policy is ratified.
-    for len in [1usize, 100_000] {
+fn string_comparison_work_is_charged_to_the_step_budget_exactly() {
+    // D-CMP: a string pair is 1 + min(len_a, len_b) work units and an instruction costs ceil(units / 64)
+    // steps. Equal-length strings differing at the last byte (`a…a` vs `a…b`):
+    //   len 1 → 2 units → 1 step;  len 63 → 64 units → 1 step;  len 64 → 65 units → 2 steps;
+    //   len 100,000 → 100,001 units → ceil(100,001 / 64) = 1,563 steps.
+    // `ValueCmp` and `StrEq` are charged identically, and `ValueEq` on the same strings too (the
+    // structural engine uses the same unit).
+    for (len, steps) in [(1usize, 1u64), (63, 1), (64, 2), (100_000, 1563)] {
         let a = Const::Str("a".repeat(len));
         let b = Const::Str(format!("{}b", "a".repeat(len - 1)));
-        let cmp = Instr::ValueCmp {
-            op: CmpOp::Lt,
-            dst: Reg(6),
-            a: Reg(0),
-            b: Reg(1),
-        };
-        let streq = Instr::StrEq {
-            ne: false,
-            dst: Reg(6),
-            a: Reg(0),
-            b: Reg(1),
-        };
-        for op in [cmp, streq] {
-            let m = compare_loop(a.clone(), b.clone(), 3, op);
-            let lim = |steps: u64| Limits {
-                max_steps: steps,
-                ..Limits::default()
-            };
-            assert!(exec_with(&m, 0, &[], &lim(23)).0.is_ok(), "len {len}");
-            assert_eq!(
-                exec_with(&m, 0, &[], &lim(22)).0,
-                Err(VmError::StepBudgetExceeded { max: 22 })
+        let ops = [
+            Instr::ValueCmp {
+                op: CmpOp::Lt,
+                dst: Reg(6),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::StrEq {
+                ne: false,
+                dst: Reg(6),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            value_eq_op(),
+        ];
+        for op in ops {
+            let name = format!("{op:?} len {len}");
+            assert_exact_steps(
+                &compare_loop(a.clone(), b.clone(), 3, op),
+                loop_steps(3, steps),
+                &name,
             );
         }
     }
+}
+
+#[test]
+fn string_comparison_units_use_the_shorter_length() {
+    // "a" against a 100,000-byte string: 1 + min(1, 100,000) = 2 units → 1 step for both instructions.
+    let short = Const::Str("a".into());
+    let long = Const::Str("a".repeat(100_000));
+    for op in [
+        Instr::StrEq {
+            ne: true,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        Instr::ValueCmp {
+            op: CmpOp::Le,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        },
+    ] {
+        assert_exact_steps(
+            &compare_loop(short.clone(), long.clone(), 3, op),
+            loop_steps(3, 1),
+            "shorter length",
+        );
+    }
+}
+
+#[test]
+fn scalar_comparisons_keep_a_single_step() {
+    // Int and Float pairs are one unit: one step, whatever the values (NaN included).
+    for (a, b) in [
+        (Const::Int(i64::MIN), Const::Int(i64::MAX)),
+        (
+            Const::Float(FloatBits::from_f64(f64::NAN)),
+            Const::Float(FloatBits::from_f64(1.0)),
+        ),
+    ] {
+        let op = Instr::ValueCmp {
+            op: CmpOp::Ge,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        };
+        assert_exact_steps(&compare_loop(a, b, 3, op), loop_steps(3, 1), "scalar");
+    }
+}
+
+/// `record R { f0 … f{nf-1}: Int }` (definition 0, instance 0). `main` builds two `R` values — equal, or
+/// differing at field `differ_at` — then runs `n` iterations of `op` (`CompositeEq` or `ValueEq`) on them.
+/// Steps: `nf` loads + 1 `NewRecord` (+ 1 load when differing) + 1 `NewRecord` + 3 loop loads, then
+/// `n` iterations of `4 + c`, then the final `IntCmp`, `JumpIfFalse`, `Return`.
+fn composite_compare_loop(
+    nf: u32,
+    differ_at: Option<u32>,
+    n: i64,
+    value_eq: bool,
+) -> BytecodeModule {
+    let mut pool = pura_bytecode::ConstPool::new();
+    let k0 = pool.intern(Const::Int(0)).0;
+    let k1 = pool.intern(Const::Int(1)).0;
+    let kn = pool.intern(Const::Int(n)).0;
+    let (ra, rb, ri, rn, r1, rc, rd) = (nf, nf + 1, nf + 2, nf + 3, nf + 4, nf + 5, nf + 6);
+    let fields: Vec<Reg> = (0..nf).map(Reg).collect();
+    let mut code: Vec<Instr> = (0..nf).map(|i| load(i, k0)).collect();
+    code.push(Instr::NewRecord {
+        dst: Reg(ra),
+        ty: TypeRef::Instance(0),
+        field_regs: fields.clone(),
+    });
+    if let Some(k) = differ_at {
+        code.push(load(k, k1));
+    }
+    code.push(Instr::NewRecord {
+        dst: Reg(rb),
+        ty: TypeRef::Instance(0),
+        field_regs: fields,
+    });
+    let head = code.len() as u32 + 3;
+    code.extend([load(ri, k0), load(rn, kn), load(r1, k1)]);
+    let op = if value_eq {
+        Instr::ValueEq {
+            ne: false,
+            dst: Reg(rd),
+            a: Reg(ra),
+            b: Reg(rb),
+        }
+    } else {
+        Instr::CompositeEq {
+            ne: false,
+            dst: Reg(rd),
+            a: Reg(ra),
+            b: Reg(rb),
+        }
+    };
+    code.extend([
+        Instr::IntCmp {
+            op: CmpOp::Lt,
+            dst: Reg(rc),
+            a: Reg(ri),
+            b: Reg(rn),
+        },
+        Instr::JumpIfFalse {
+            cond: Reg(rc),
+            target: CodeOffset(head + 5),
+        },
+        op,
+        Instr::IntArith {
+            op: NumBinOp::Add,
+            dst: Reg(ri),
+            a: Reg(ri),
+            b: Reg(r1),
+        },
+        Instr::Jump {
+            target: CodeOffset(head),
+        },
+        Instr::Return { src: None },
+    ]);
+    let mut m = BytecodeModule::new();
+    m.consts = pool;
+    m.type_defs = vec![TypeDef::Record {
+        name: "R".into(),
+        params: vec![],
+        fields: (0..nf)
+            .map(|i| (format!("f{i}"), prim(PrimTy::Int)))
+            .collect(),
+    }];
+    m.instances = vec![InstanceEntry {
+        base: 0,
+        args: vec![],
+    }];
+    m.functions = vec![func(
+        "main",
+        vec![],
+        vec![],
+        prim(PrimTy::Unit),
+        nf + 7,
+        code,
+    )];
+    m
+}
+
+#[test]
+fn structural_comparison_work_is_charged_to_the_step_budget_exactly() {
+    // Equal records of nf Int fields: 1 (record pair) + nf (field pairs) units.
+    //   nf 63 → 64 units → 1 step;  nf 64 → 65 units → 2 steps;  nf 1000 → 1001 units → 16 steps.
+    // Prefix: nf loads + 2 NewRecord + 3 loads = nf + 5; loop of 3 iterations; suffix 3.
+    for value_eq in [false, true] {
+        for (nf, c) in [(63u32, 1u64), (64, 2), (1000, 16)] {
+            let m = composite_compare_loop(nf, None, 3, value_eq);
+            let exact = u64::from(nf) + 5 + 3 * (4 + c) + 3;
+            assert_exact_steps(&m, exact, &format!("nf {nf} value_eq {value_eq}"));
+        }
+    }
+}
+
+#[test]
+fn structural_comparison_stops_charging_at_the_first_difference() {
+    // A 1000-field record differing at field 0: the record pair and the first field pair are visited
+    // (2 units → 1 step); the remaining 999 fields are never compared nor charged. Prefix has one more
+    // load (the differing field).
+    for value_eq in [false, true] {
+        let m = composite_compare_loop(1000, Some(0), 3, value_eq);
+        let exact = 1000 + 6 + 3 * (4 + 1) + 3;
+        assert_exact_steps(&m, exact, &format!("early exit value_eq {value_eq}"));
+    }
+}
+
+#[test]
+fn equality_budget_is_checked_before_the_step_budget() {
+    // `ValueEq` on two equal 1000-byte strings: the engine charges 1 (the pair), then 1000 (the bytes) in a
+    // single charge. With max_eq_work = 1000 and no step room left after the instruction's base step, that
+    // one charge exceeds both budgets: the per-operation budget is checked first (EqLimitExceeded).
+    // Steps up to and including the comparison's base step: 5 loads + IntCmp + JumpIfFalse + 1 = 8.
+    let s = Const::Str("x".repeat(1000));
+    let m = compare_loop(s.clone(), s, 1, value_eq_op());
+    let lim = |eq: u64, steps: u64| Limits {
+        max_eq_work: eq,
+        max_steps: steps,
+        ..Limits::default()
+    };
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim(1000, 8)).0,
+        Err(VmError::EqLimitExceeded { func: 0, pc: 7 })
+    );
+    // With the default equality budget, the comparison needs ceil(1001 / 64) = 16 steps (15 beyond its
+    // base step): 14 of room is the step error, at the comparison, before it runs.
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim(Limits::default().max_eq_work, 8 + 14)).0,
+        Err(VmError::StepBudgetExceeded { max: 22 })
+    );
+    // n = 1 run in full: 5 + (4 + 16) + 3 = 28 steps.
+    assert_exact_steps(&m, loop_steps(1, 16), "single comparison");
+}
+
+// ---- L3 counts applications of generic definitions only (default limits) ----------------------------
+
+/// Definition 0 is `Box<T>`; definitions `1..=n_records` are field-less non-generic records `R{i}`. The
+/// instance table holds the trivial `App(1 + i, [])` of every record (id `i`) followed by `Box<R{i}>` for
+/// the first `n_boxes` records. `main` optionally calls `mk<T>` (function 1) once per record index in
+/// `generated`, which makes the verifier's closure generate `Box<R{k}>` (not serialized).
+fn l3_module(n_records: u32, n_boxes: u32, generated: &[u32]) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    m.type_defs = std::iter::once(box_def())
+        .chain((0..n_records).map(|i| TypeDef::Record {
+            name: format!("R{i}"),
+            params: vec![],
+            fields: vec![],
+        }))
+        .collect();
+    m.instances = (0..n_records)
+        .map(|i| InstanceEntry {
+            base: 1 + i,
+            args: vec![],
+        })
+        .chain((0..n_boxes).map(|i| InstanceEntry {
+            base: 0,
+            args: vec![InstanceArg::InstanceRef(i)],
+        }))
+        .collect();
+    let mut code = Vec::new();
+    for &k in generated {
+        code.push(Instr::NewRecord {
+            dst: Reg(0),
+            ty: TypeRef::Instance(k),
+            field_regs: vec![],
+        });
+        code.push(call(1, 0, 1, 1, vec![app(1 + k, vec![])]));
+    }
+    code.push(Instr::Return { src: None });
+    let main = func("main", vec![], vec![], prim(PrimTy::Unit), 2, code);
+    m.functions = vec![main, mk_fn()];
+    m
+}
+
+/// Verify + run in memory, and decode + verify + run from bytes; both paths must agree.
+fn l3_outcome(m: &BytecodeModule) -> (Result<(), String>, Result<(), String>) {
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let run_it = |m: &BytecodeModule| -> Result<(), String> {
+        let v = verify(m, &reg).map_err(|e| format!("verify: {e:?}"))?;
+        crate::run(&v, &host, &mut std::io::sink(), &Limits::default())
+            .map(|_| ())
+            .map_err(|e| format!("run: {e:?}"))
+    };
+    let in_memory = run_it(m);
+    let bytes = pura_bytecode::encode(m).expect("encodes");
+    let decoded = match pura_bytecode::decode(&bytes) {
+        Ok(d) => {
+            assert_eq!(pura_bytecode::encode(&d).unwrap(), bytes, "deterministic");
+            run_it(&d)
+        }
+        Err(e) => Err(format!("decode: {e:?}")),
+    };
+    (in_memory, decoded)
+}
+
+#[test]
+fn l3_at_default_limit_counts_only_generic_applications() {
+    // 4,097 non-generic definitions (their 4,097 trivial entries do not count) plus exactly 4,096 serialized
+    // `Box<R{i}>`: 8,193 entries in all, accepted by decoder, verifier and runtime. One more `Box` exceeds
+    // L3 = 4,096 on both paths.
+    let ok = l3_module(4097, 4096, &[]);
+    assert_eq!(ok.instances.len(), 8193);
+    assert_eq!(l3_outcome(&ok), (Ok(()), Ok(())));
+    let over = l3_module(4097, 4097, &[]);
+    assert_eq!(
+        l3_outcome(&over),
+        (
+            Err("verify: InstantiationBudget".into()),
+            Err("decode: InstantiationBudget".into())
+        )
+    );
+}
+
+#[test]
+fn l3_closure_generated_generic_instances_share_the_count() {
+    // 4,095 serialized `Box<R{i}>` plus one closure-generated `Box<R4095>` reach exactly 4,096; a second
+    // generated `Box<R4096>` is the 4,097th. The decoder only sees the serialized 4,095 (accepted); the
+    // verifier rejects the aggregate on both paths.
+    let ok = l3_module(4097, 4095, &[4095]);
+    assert_eq!(l3_outcome(&ok), (Ok(()), Ok(())));
+    let over = l3_module(4097, 4095, &[4095, 4096]);
+    assert_eq!(
+        l3_outcome(&over),
+        (
+            Err("verify: InstantiationBudget".into()),
+            Err("verify: InstantiationBudget".into())
+        )
+    );
+    // Re-generating an already-serialized instance costs nothing: 4,096 serialized + a call for `Box<R0>`.
+    assert_eq!(l3_outcome(&l3_module(4097, 4096, &[0])), (Ok(()), Ok(())));
+}
+
+// ---- Supported maximum configured application depth (L4): stack safety ---------------------------
+
+/// `App` chain of `d` applications of `Box` (definition 0) around `leaf`, built iteratively.
+fn box_chain(d: u32, leaf: TypeExpr) -> TypeExpr {
+    (0..d).fold(leaf, |t, _| app(0, vec![t]))
+}
+
+/// The deepest structures a module may hold at a configured L4 of `d`: a serialized instance chain of
+/// depth `d`, `d` nested values built at run time, a generic call whose type argument has depth `d`
+/// (resolved at run time), and an uncalled generic signature with a depth-`d` symbolic type.
+fn deep_module(d: u32) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    m.type_defs = vec![box_def()];
+    m.instances = (0..d)
+        .map(|i| InstanceEntry {
+            base: 0,
+            args: vec![if i == 0 {
+                InstanceArg::Prim(PrimTy::Int)
+            } else {
+                InstanceArg::InstanceRef(i - 1)
+            }],
+        })
+        .collect();
+    let k = m.consts.intern(Const::Int(1));
+    let mut code = vec![
+        load(2, k.0),
+        Instr::NewRecord {
+            dst: Reg(0),
+            ty: TypeRef::Instance(0),
+            field_regs: vec![Reg(2)],
+        },
+    ];
+    for i in 1..d {
+        code.push(Instr::NewRecord {
+            dst: Reg(i % 2),
+            ty: TypeRef::Instance(i),
+            field_regs: vec![Reg((i - 1) % 2)],
+        });
+    }
+    code.push(call(
+        1,
+        (d - 1) % 2,
+        1,
+        2,
+        vec![box_chain(d, prim(PrimTy::Int))],
+    ));
+    code.push(Instr::Return { src: None });
+    let main = func("main", vec![], vec![], prim(PrimTy::Unit), 3, code);
+    let h = func(
+        "h",
+        vec![NONE],
+        vec![box_chain(d, p(0))],
+        prim(PrimTy::Unit),
+        1,
+        vec![Instr::Return { src: None }],
+    );
+    m.functions = vec![main, id_fn(), h];
+    m
+}
+
+#[test]
+fn supported_maximum_depth_is_stack_safe_on_a_2_mib_thread() {
+    // At the supported maximum configured L4, every recursive path — encode, decode, verify (closure and
+    // symbolic validation), runtime resolution, value construction, and the derived Clone/Eq/Hash/Debug/
+    // Drop of a depth-L4 type expression — completes on a thread with 2 MiB of stack (debug and release
+    // builds). Default budgets otherwise.
+    let d = pura_bytecode::MAX_SUPPORTED_INSTANTIATION_DEPTH;
+    let outcome = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || -> Result<(), String> {
+            let m = deep_module(d);
+            let bytes = pura_bytecode::encode(&m).map_err(|e| format!("{e:?}"))?;
+            let dl = pura_bytecode::DecodeLimits {
+                max_instantiation_depth: d,
+                ..pura_bytecode::DecodeLimits::default()
+            };
+            let decoded =
+                pura_bytecode::decode_with_limits(&bytes, &dl).map_err(|e| format!("{e:?}"))?;
+            let host = NativeHost::with_print();
+            let reg = host.registry();
+            let vl = pura_bytecode::VerifyLimits {
+                max_instantiation_depth: d,
+                ..pura_bytecode::VerifyLimits::default()
+            };
+            let v = pura_bytecode::verify_with_limits(&decoded, &reg, &vl)
+                .map_err(|e| format!("{e:?}"))?;
+            crate::run(&v, &host, &mut std::io::sink(), &Limits::default())
+                .map_err(|e| format!("{e:?}"))?;
+            drop(v);
+            let deep = box_chain(d, prim(PrimTy::Int));
+            let copy = deep.clone();
+            assert!(copy == deep);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&deep, &mut h);
+            assert!(format!("{deep:?}").len() > d as usize);
+            drop((deep, copy, decoded, m));
+            Ok(())
+        })
+        .expect("spawn")
+        .join()
+        .expect("no panic or overflow");
+    assert_eq!(outcome, Ok(()));
+    // One level deeper than the configuration is the controlled depth error, not a crash.
+    let over = deep_module(d + 1);
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let vl = pura_bytecode::VerifyLimits {
+        max_instantiation_depth: d,
+        ..pura_bytecode::VerifyLimits::default()
+    };
+    assert_eq!(
+        pura_bytecode::verify_with_limits(&over, &reg, &vl).err(),
+        Some(pura_bytecode::VerifyError::InstantiationTooDeep)
+    );
+}
+
+/// Dismantles a type expression without recursion (so a test can drop a chain far deeper than any
+/// supported configuration).
+fn drop_iteratively(t: TypeExpr) {
+    let mut stack = vec![t];
+    while let Some(mut t) = stack.pop() {
+        if let TypeExpr::App { args, .. } = &mut t {
+            stack.append(args);
+        }
+    }
+}
+
+#[test]
+fn verifier_rejects_an_over_deep_in_memory_type_without_recursing() {
+    // A host can build a module in memory, bypassing the decoder. A 100,000-level parameter type is
+    // rejected by the verifier's iterative structural pre-pass (InstantiationTooDeep) on a 2 MiB thread,
+    // before any recursive pass sees it.
+    let outcome = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut m = BytecodeModule::new();
+            m.type_defs = vec![box_def()];
+            let deep = box_chain(100_000, prim(PrimTy::Int));
+            m.functions = vec![func(
+                "f",
+                vec![],
+                vec![deep],
+                prim(PrimTy::Unit),
+                1,
+                vec![Instr::Return { src: None }],
+            )];
+            let host = NativeHost::with_print();
+            let reg = host.registry();
+            let r = verify(&m, &reg).err();
+            drop_iteratively(m.functions[0].params_ty.pop().unwrap());
+            r
+        })
+        .expect("spawn")
+        .join()
+        .expect("no overflow");
+    assert_eq!(
+        outcome,
+        Some(pura_bytecode::VerifyError::InstantiationTooDeep)
+    );
 }

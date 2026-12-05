@@ -29,6 +29,7 @@ use std::collections::HashMap;
 pub mod encode;
 pub use encode::{
     decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError, MAX_FORMAT_FIELD,
+    MAX_SUPPORTED_INSTANTIATION_DEPTH,
 };
 
 pub mod verify;

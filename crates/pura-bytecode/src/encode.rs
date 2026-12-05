@@ -34,6 +34,17 @@ use crate::{
 /// `docs/internals/bytecode-encoding.md`), not a decoder/verifier/VM admission limit.
 pub const MAX_FORMAT_FIELD: u64 = u32::MAX as u64;
 
+/// The largest **supported** configured application-depth limit (L4) for [`DecodeLimits`] and
+/// [`VerifyLimits`](crate::VerifyLimits). Decoding, verification, runtime resolution and the derived
+/// `Clone`/`Eq`/`Hash`/`Debug`/`Drop` of type expressions recurse once per nesting level, so the
+/// configurable depth must stay within what the native stack can hold. This value is validated for
+/// threads with at least 2 MiB of stack, in debug and release builds (the Rust default for spawned
+/// threads). A configuration above it is rejected before any input is processed; it is never clamped.
+/// The default limit is 32. A type expression built in memory deeper than the configured limit is rejected
+/// by the verifier's iterative structural pre-pass without recursing over it; encoding, cloning or dropping
+/// such a host-built value recurses and is the host's responsibility.
+pub const MAX_SUPPORTED_INSTANTIATION_DEPTH: u32 = 1024;
+
 /// A controlled encoding failure. Encoding a module the compiler built normally succeeds; the only
 /// failure is a model that **cannot be represented** in the binary format (a count or length that
 /// would overflow the `u32` the format reserves for it). The encoder returns this instead of
@@ -95,6 +106,13 @@ pub enum DecodeError {
     TooManyTypeParams { what: &'static str },
     /// An application (`TypeExpr::App`) nesting depth exceeds `max_instantiation_depth` (L4).
     InstantiationTooDeep,
+    /// The [`DecodeLimits`] configuration itself is unsupported (named by `what`): e.g. an application
+    /// depth limit above [`MAX_SUPPORTED_INSTANTIATION_DEPTH`]. Reported before any input is read.
+    UnsupportedLimit {
+        what: &'static str,
+        configured: u64,
+        supported_max: u64,
+    },
     /// The serialized instance-table count exceeds `max_distinct_instantiations` (L3, decode side). The
     /// aggregate frozen universe (serialized + closure-generated) is re-checked at verify.
     InstantiationBudget,
@@ -154,10 +172,13 @@ pub struct DecodeLimits {
     // ---- v4 generics (A1.3; ratified initial Alpha defaults) -------------------------
     /// **L1** — maximum type parameters per definition/function (default 16).
     pub max_type_params_per_decl: u16,
-    /// **L3** — maximum distinct serialized instances in the module instance table (default 4096). The
-    /// *aggregate* frozen universe (serialized + closure-generated) is re-checked against this at verify.
+    /// **L3** — maximum serialized instance-table entries that apply a generic definition (default 4096).
+    /// The trivial entry `App(d, [])` of a non-generic definition does not count; the table may hold at
+    /// most one per non-generic definition. The aggregate frozen universe (serialized + closure-generated)
+    /// is re-checked against L3 at verify.
     pub max_distinct_instantiations: u32,
-    /// **L4** — maximum `TypeExpr::App` nesting depth (default 32).
+    /// **L4** — maximum `TypeExpr::App` nesting depth (default 32; at most
+    /// [`MAX_SUPPORTED_INSTANTIATION_DEPTH`], otherwise [`DecodeError::UnsupportedLimit`]).
     pub max_instantiation_depth: u32,
     /// **L5** — maximum aggregate `TypeExpr` node count across the module at decode (default 65536). The
     /// *generated* node count is re-checked against this at verify.
@@ -229,6 +250,14 @@ impl fmt::Display for DecodeError {
             DecodeError::InstantiationBudget => {
                 write!(f, "serialized instance-table count exceeds budget (L3)")
             }
+            DecodeError::UnsupportedLimit {
+                what,
+                configured,
+                supported_max,
+            } => write!(
+                f,
+                "unsupported decoder limit configuration: {what} = {configured} (supported maximum {supported_max})"
+            ),
             DecodeError::TypeExprBudget => write!(f, "type-expression node budget exceeded (L5)"),
             DecodeError::MetadataBudget => write!(f, "generic metadata byte budget exceeded (L10)"),
             DecodeError::OpenInstance => write!(f, "instance-table entry contains an open Param"),
@@ -932,6 +961,15 @@ pub fn decode_with_limits(
     bytes: &[u8],
     limits: &DecodeLimits,
 ) -> Result<BytecodeModule, DecodeError> {
+    // The configuration is validated before any input is processed (the decoder recurses once per
+    // application level, up to the configured L4).
+    if limits.max_instantiation_depth > MAX_SUPPORTED_INSTANTIATION_DEPTH {
+        return Err(DecodeError::UnsupportedLimit {
+            what: "max_instantiation_depth",
+            configured: u64::from(limits.max_instantiation_depth),
+            supported_max: u64::from(MAX_SUPPORTED_INSTANTIATION_DEPTH),
+        });
+    }
     if bytes.len() > limits.max_input_len {
         return Err(DecodeError::LimitExceeded {
             what: "input length",
@@ -981,16 +1019,33 @@ pub fn decode_with_limits(
 
     // Module instance table (format v4): canonical, topologically ordered. Each entry's `InstanceRef`s must
     // point strictly earlier (occurs-check, enforced in `dec_instance_entry`); the whole table must be
-    // duplicate-free (structural canonical identity). L3 bounds the serialized count (the aggregate
-    // closure is re-checked at verify).
+    // duplicate-free (structural canonical identity).
+    //
+    // L3 counts applications of generic definitions only: the trivial entry `App(d, [])` of a non-generic
+    // definition `d` does not consume it. Every other entry counts, including malformed ones (an unknown
+    // base, or arguments on a non-generic base), which the verifier rejects anyway. A canonical table
+    // therefore has at most one trivial entry per non-generic definition plus at most L3 counted entries,
+    // and that bound is checked on the declared count before any entry is read.
+    let n_non_generic = type_defs.iter().filter(|d| d.n_params() == 0).count() as u64;
     let n_instances = r.u32()?;
-    if n_instances > limits.max_distinct_instantiations {
+    if u64::from(n_instances) > u64::from(limits.max_distinct_instantiations) + n_non_generic {
         return Err(DecodeError::InstantiationBudget);
     }
     let mut instances: Vec<InstanceEntry> = Vec::new();
     let mut seen: std::collections::HashSet<InstanceEntry> = std::collections::HashSet::new();
+    let mut n_generic: u32 = 0;
     for idx in 0..n_instances {
         let e = dec_instance_entry(&mut r, &mut acct, idx)?;
+        let trivial = e.args.is_empty()
+            && type_defs
+                .get(e.base as usize)
+                .is_some_and(|d| d.n_params() == 0);
+        if !trivial {
+            if n_generic >= limits.max_distinct_instantiations {
+                return Err(DecodeError::InstantiationBudget);
+            }
+            n_generic += 1;
+        }
         // Structural canonical identity: because every `InstanceRef` points to a strictly-earlier
         // (already-canonical) entry, structural equality of the entry IS canonical equality. A repeat is
         // a non-canonical (duplicate) table ⇒ fail-closed.
@@ -2943,5 +2998,153 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// One non-generic record `R` (definition 0) and one generic `Box<T>` (definition 1), with the given
+    /// instance table and a trivial `main`.
+    fn l3_mixed_module(instances: Vec<InstanceEntry>) -> BytecodeModule {
+        let mut m = BytecodeModule::new();
+        m.type_defs = vec![
+            TypeDef::Record {
+                name: "R".into(),
+                params: vec![],
+                fields: vec![],
+            },
+            TypeDef::Record {
+                name: "Box".into(),
+                params: vec![CapabilityBits::empty()],
+                fields: vec![("v".into(), TypeExpr::Param(0))],
+            },
+        ];
+        m.instances = instances;
+        let mut f = FunctionChunk::new("main", 0);
+        f.code = vec![Instr::Return { src: None }];
+        m.functions.push(f);
+        m
+    }
+
+    fn trivial(base: u32) -> InstanceEntry {
+        InstanceEntry { base, args: vec![] }
+    }
+
+    #[test]
+    fn l3_counts_applications_of_generic_definitions_only() {
+        // `App(R, [])` is the trivial entry of a non-generic definition; `Box<R>` and `Box<Int>` apply the
+        // generic `Box`. With L3 = 2 the table of three entries decodes (two counted); L3 = 1 rejects it.
+        let table = vec![
+            trivial(0),
+            InstanceEntry {
+                base: 1,
+                args: vec![InstanceArg::InstanceRef(0)],
+            },
+            InstanceEntry {
+                base: 1,
+                args: vec![InstanceArg::Prim(PrimTy::Int)],
+            },
+        ];
+        let bytes = encode(&l3_mixed_module(table)).unwrap();
+        let ok = decode_with(&bytes, |l| l.max_distinct_instantiations = 2).unwrap();
+        assert_eq!(encode(&ok).unwrap(), bytes);
+        assert_eq!(
+            decode_with(&bytes, |l| l.max_distinct_instantiations = 1).unwrap_err(),
+            DecodeError::InstantiationBudget
+        );
+        // Only trivial entries: L3 = 0 still decodes.
+        let only_trivial = encode(&l3_mixed_module(vec![trivial(0)])).unwrap();
+        assert!(decode_with(&only_trivial, |l| l.max_distinct_instantiations = 0).is_ok());
+    }
+
+    #[test]
+    fn l3_counts_malformed_entries_fail_closed() {
+        // Arguments on a non-generic base, an argument-less generic base and an out-of-range base are not
+        // trivial entries: each consumes L3 at decode. With L3 = 1 the first two decode (the verifier
+        // rejects their arity) and the third fails the decoder's own base-range check.
+        let cases = [
+            (
+                InstanceEntry {
+                    base: 0,
+                    args: vec![InstanceArg::Prim(PrimTy::Int)],
+                },
+                None,
+            ),
+            (trivial(1), None),
+            (
+                trivial(7),
+                Some(DecodeError::IndexOutOfRange {
+                    what: "instance base",
+                }),
+            ),
+        ];
+        for (e, at_one) in cases {
+            let bytes = encode(&l3_mixed_module(vec![e.clone()])).unwrap();
+            assert_eq!(
+                decode_with(&bytes, |l| l.max_distinct_instantiations = 0).unwrap_err(),
+                DecodeError::InstantiationBudget,
+                "{e:?}"
+            );
+            assert_eq!(
+                decode_with(&bytes, |l| l.max_distinct_instantiations = 1).err(),
+                at_one,
+                "{e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_table_header_is_bounded_before_any_entry_is_read() {
+        // A canonical table holds at most one trivial entry per non-generic definition (here 1) plus L3
+        // counted entries. The declared count is checked before reading entries: with L3 = 2, a declared
+        // count of 3 passes the header (then the missing bytes are end of input), 4 is the budget error.
+        let a = encode(&l3_mixed_module(vec![])).unwrap();
+        let b = encode(&l3_mixed_module(vec![trivial(0)])).unwrap();
+        let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap();
+        assert_eq!(&a[at..at + 4], &0u32.to_le_bytes());
+        let header_only = |n: u32| {
+            let mut v = a[..at].to_vec();
+            v.extend_from_slice(&n.to_le_bytes());
+            v
+        };
+        assert_eq!(
+            decode_with(&header_only(3), |l| l.max_distinct_instantiations = 2).unwrap_err(),
+            DecodeError::UnexpectedEof
+        );
+        assert_eq!(
+            decode_with(&header_only(4), |l| l.max_distinct_instantiations = 2).unwrap_err(),
+            DecodeError::InstantiationBudget
+        );
+        assert_eq!(
+            decode_with(&header_only(u32::MAX), |l| l.max_distinct_instantiations =
+                u32::MAX)
+            .unwrap_err(),
+            DecodeError::UnexpectedEof,
+            "L3 + definitions does not overflow"
+        );
+    }
+
+    #[test]
+    fn unsupported_depth_configuration_is_rejected_before_any_input() {
+        // The supported maximum configured L4 is accepted; one above it, and u32::MAX, are rejected as a
+        // configuration error before the input is looked at (empty input would otherwise be end of
+        // input), never clamped.
+        let max = crate::MAX_SUPPORTED_INSTANTIATION_DEPTH;
+        let bytes = encode(&generic_module(vec![box_int()], CapabilityBits::EQUATABLE)).unwrap();
+        assert!(decode_with(&bytes, |l| l.max_instantiation_depth = max).is_ok());
+        assert_eq!(
+            decode_with(&[], |l| l.max_instantiation_depth = max).unwrap_err(),
+            DecodeError::UnexpectedEof
+        );
+        for configured in [max + 1, u32::MAX] {
+            for input in [&bytes[..], &[][..]] {
+                assert_eq!(
+                    decode_with(input, |l| l.max_instantiation_depth = configured).unwrap_err(),
+                    DecodeError::UnsupportedLimit {
+                        what: "max_instantiation_depth",
+                        configured: u64::from(configured),
+                        supported_max: u64::from(max),
+                    }
+                );
+            }
+        }
+        assert_eq!(DecodeLimits::default().max_instantiation_depth, 32);
     }
 }

@@ -27,10 +27,26 @@ Valid, invalid, truncated, deep, and structurally adversarial inputs, plus the *
 historical reproduction** (`seeds/parse/deep_blocks_bkl072.pr`, ~300 nested blocks) and deep
 parentheses. Bytecode seeds include a valid 252-byte module, a truncated module, empty, zeros, and a
 bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so they stop at the version
-check; a campaign that should reach v4 decoding, verification and execution needs v4 modules in the
-corpus (for example, programs from `conformance/runtime/` compiled and encoded with
-`pura_bytecode::encode`). The fuzzer's expanded working corpus (`corpus/`) is regenerable and
-git-ignored; `seeds/` is the reproducible starting point.
+check. The fuzzer's expanded working corpus (`corpus/`) is regenerable and git-ignored; `seeds/` is the
+reproducible starting point.
+
+### Format-v4 bytecode corpus (generated, not stored)
+
+Seeds that reach v4 decoding, verification and execution are generated from public conformance programs
+by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
+in its `corpus.rs` with the production pipeline and writes `v4_<name>.bc`. Generation is deterministic,
+so no binary seed is stored: `seeds/v4-corpus.sha256` is the manifest of the expected files. The
+`fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
+exactly the generated seeds, and that the corpus covers generic definitions, applied instances, open-type
+tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, verifier rejection
+and execution.
+
+```
+# from the repository root
+cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v4
+(cd fuzz/corpus/v4 && sha256sum -c ../../seeds/v4-corpus.sha256)
+# then pass fuzz/corpus/v4 as an extra corpus directory to decode, verify or exec
+```
 
 ## Reproduction
 
@@ -91,7 +107,8 @@ The three bytecode targets ran in parallel for 600 s each (2026-12-05T12:43:24Zâ
 `-max_total_time=600 -max_len=16384 -rss_limit_mb=2048 -timeout=10`. Each corpus started from 14 untracked
 format-v4 modules: the 11 generic runtime conformance programs that compile (positive fixtures, the
 prohibited-growth module and the generic entry-point module) plus `eq_record`, `match_nested` and
-`factorial`, compiled and encoded with `pura_bytecode::encode`.
+`factorial`, compiled and encoded with `pura_bytecode::encode`. These are byte-identical to the corpus the
+`fuzz_seeds` generator produces (same SHA-256 as `seeds/v4-corpus.sha256`).
 
 | Target | Executions | exec/s | Coverage cov (start â†’ end) | ft (end) | Peak RSS | Crashes / timeouts / OOM |
 |--------|-----------:|-------:|----------------------------|---------:|---------:|--------------------------|

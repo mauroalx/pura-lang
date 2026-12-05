@@ -29,7 +29,9 @@ use crate::frame::{ExecState, Frame};
 use crate::heap::Obj;
 use crate::limits::Limits;
 use crate::native::{NativeFailure, NativeHost};
-use crate::value::{Composite, Value};
+use crate::value::{
+    extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite, Value,
+};
 
 /// Meters **one** runtime type-resolution site execution (L13). Every unit — a type-expression node
 /// substituted, or a frozen-table lookup — is charged to this site's budget **and** to the global step
@@ -117,6 +119,56 @@ fn arg_ty(a: &InstanceArg) -> ValTy {
         InstanceArg::Prim(PrimTy::Float) => ValTy::Float,
         InstanceArg::Prim(PrimTy::Str) => ValTy::Str,
         InstanceArg::InstanceRef(id) => ValTy::Composite(*id),
+    }
+}
+
+/// D-CMP: charges the additional global steps of a comparison of `units` work units — `ceil(units / 64)`
+/// steps in total, the instruction's base step (already charged) included — **before** the comparison.
+fn charge_comparison(steps: &mut u64, limits: &Limits, units: u64) -> Result<(), VmError> {
+    let room = limits.max_steps.saturating_sub(*steps);
+    if units > max_units_for_room(room) {
+        return Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        });
+    }
+    *steps += extra_steps(units); // `extra <= room`: cannot pass the budget or overflow
+    debug_assert!(
+        *steps <= limits.max_steps,
+        "comparison charge passed the step budget"
+    );
+    Ok(())
+}
+
+/// Work units of comparing two strings (D-CMP): the pair visit plus `min(len_a, len_b)` bytes, as in the
+/// structural engine.
+fn string_pair_units(a: &str, b: &str) -> u64 {
+    1u64.saturating_add(a.len().min(b.len()) as u64)
+}
+
+/// Structural equality through the single engine, with the per-operation budget and the global step
+/// meter (D-CMP); the additional steps are added to `steps` on completion.
+fn metered_structural_eq(
+    av: &Value,
+    bv: &Value,
+    steps: &mut u64,
+    limits: &Limits,
+    func: u32,
+    pc: u32,
+) -> Result<bool, VmError> {
+    let mut budget = CmpBudget::new(limits.max_eq_work, limits.max_steps.saturating_sub(*steps));
+    match structural_eq_metered(av, bv, &mut budget) {
+        Ok(equal) => {
+            *steps += extra_steps(budget.consumed()); // within the room the budget was capped to
+            debug_assert!(
+                *steps <= limits.max_steps,
+                "comparison charge passed the step budget"
+            );
+            Ok(equal)
+        }
+        Err(CmpFail::EqWork) => Err(VmError::EqLimitExceeded { func, pc }),
+        Err(CmpFail::Steps) => Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        }),
     }
 }
 
@@ -359,25 +411,19 @@ pub(crate) fn execute(
             Instr::StrEq { ne, dst, a, b } => {
                 let f = top(&mut state);
                 let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
+                charge_comparison(&mut state.steps, limits, string_pair_units(&av, &bv))?;
+                let f = top(&mut state);
                 f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
                 f.pc += 1;
             }
             Instr::CompositeEq { ne, dst, a, b } => {
-                let f = top(&mut state);
                 // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
                 // well-defined). The single fallible engine computes structural equality; a budget exhaust
                 // is a controlled error for BOTH `==` and `!=`, never a silent result.
+                let (f, steps) = top_and_steps(&mut state);
                 let av = f.read(a, pcu)?;
                 let bv = f.read(b, pcu)?;
-                let equal = crate::value::structural_eq(
-                    av,
-                    bv,
-                    &mut crate::value::EqBudget::new(limits.max_eq_work),
-                )
-                .map_err(|_| VmError::EqLimitExceeded {
-                    func: func_id,
-                    pc: pcu,
-                })?;
+                let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
                 f.write(dst, Value::Bool(eq_ne(equal, ne)));
                 f.pc += 1;
             }
@@ -386,7 +432,7 @@ pub(crate) fn execute(
                 // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
                 // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
                 // types are a controlled error (defense in depth). Both operands are read before `dst`.
-                let f = top(&mut state);
+                let (f, steps) = top_and_steps(&mut state);
                 let av = f.read(a, pcu)?;
                 let bv = f.read(b, pcu)?;
                 if av.ty() != bv.ty() {
@@ -397,15 +443,7 @@ pub(crate) fn execute(
                         found: bv.ty(),
                     });
                 }
-                let equal = crate::value::structural_eq(
-                    av,
-                    bv,
-                    &mut crate::value::EqBudget::new(limits.max_eq_work),
-                )
-                .map_err(|_| VmError::EqLimitExceeded {
-                    func: func_id,
-                    pc: pcu,
-                })?;
+                let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
                 f.write(dst, Value::Bool(eq_ne(equal, ne)));
                 f.pc += 1;
             }
@@ -413,11 +451,14 @@ pub(crate) fn execute(
                 // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
                 // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
                 // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
-                let f = top(&mut state);
+                let (f, steps) = top_and_steps(&mut state);
                 let r = match (f.read(a, pcu)?, f.read(b, pcu)?) {
                     (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
                     (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
-                    (Value::Str(x), Value::Str(y)) => str_cmp(op, x, y),
+                    (Value::Str(x), Value::Str(y)) => {
+                        charge_comparison(steps, limits, string_pair_units(x, y))?;
+                        str_cmp(op, x, y)
+                    }
                     (x, y) => {
                         return Err(VmError::TypeError {
                             func: func_id,
@@ -878,6 +919,15 @@ fn construction_type(
             }
         }
     }
+}
+
+/// The running frame and the global step counter, borrowed together (same invariant as [`top`]).
+fn top_and_steps(state: &mut ExecState) -> (&mut Frame, &mut u64) {
+    let ExecState { stack, steps, .. } = state;
+    (
+        stack.last_mut().expect("non-empty stack while running"),
+        steps,
+    )
 }
 
 fn top(state: &mut ExecState) -> &mut Frame {

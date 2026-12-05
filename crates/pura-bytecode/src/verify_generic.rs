@@ -388,7 +388,14 @@ pub(crate) fn prepass(
     let limits = budget.limits();
     let defs = &module.type_defs;
     let l1 = limits.max_type_params_per_decl as usize;
-    if module.instances.len() as u64 > u64::from(limits.max_distinct_instantiations) {
+    // Early L3 bound on the serialized table: entries with arguments (applications of generic definitions
+    // once arity is checked) are counted; the exact aggregate is enforced when the universe is built.
+    let n_applied = module
+        .instances
+        .iter()
+        .filter(|e| !e.args.is_empty())
+        .count();
+    if n_applied as u64 > u64::from(limits.max_distinct_instantiations) {
         return Err(VerifyError::InstantiationBudget);
     }
     for d in defs {
@@ -777,6 +784,8 @@ pub(crate) struct Frozen {
     pub(crate) ids: HashMap<InstanceEntry, u32>,
     pub(crate) depth: Vec<u32>,
     pub(crate) n_serialized: usize,
+    /// Entries that apply a generic definition (non-empty arguments) — the L3 count.
+    pub(crate) n_generic: usize,
 }
 
 /// L10 wire bytes of an instance entry (decode rule): base + count, then 1 per primitive / 5 per reference.
@@ -808,8 +817,11 @@ impl Frozen {
         Ok(d)
     }
 
-    /// Insert a new canonical entry after checking L4 (depth), L3 (count), L5 (generated nodes only — the
-    /// serialized table is not `TypeExpr` nodes) and L10 (bytes), all before the insertion.
+    /// Insert a new canonical entry after checking L4 (depth), L3 (count of applications of generic
+    /// definitions), L5 (generated nodes only — the serialized table is not `TypeExpr` nodes) and L10
+    /// (bytes), all before the insertion. Every entry reaching here has its arity checked against its base,
+    /// so non-empty arguments identify an application of a generic definition; the trivial `App(d, [])` of
+    /// a non-generic definition does not consume L3 (it still pays L10).
     fn insert(
         &mut self,
         entry: InstanceEntry,
@@ -821,7 +833,10 @@ impl Frozen {
         if depth > limits.max_instantiation_depth {
             return Err(VerifyError::InstantiationTooDeep);
         }
-        if self.entries.len() as u64 + 1 > u64::from(limits.max_distinct_instantiations) {
+        let applies_generic = !entry.args.is_empty();
+        if applies_generic
+            && self.n_generic as u64 + 1 > u64::from(limits.max_distinct_instantiations)
+        {
             return Err(VerifyError::InstantiationBudget);
         }
         if !serialized {
@@ -833,10 +848,14 @@ impl Frozen {
             budget.l5(1 + prims)?;
         }
         budget.l10(entry_wire(&entry))?;
-        let id = self.entries.len() as u32;
+        // Instance ids are u32; trivial entries are not bounded by L3, so the conversion is checked.
+        let id = u32::try_from(self.entries.len()).map_err(|_| VerifyError::InstantiationBudget)?;
         self.ids.insert(entry.clone(), id);
         self.entries.push(entry);
         self.depth.push(depth);
+        if applies_generic {
+            self.n_generic += 1;
+        }
         Ok(id)
     }
 
@@ -848,6 +867,7 @@ impl Frozen {
             ids: HashMap::with_capacity(module.instances.len()),
             depth: Vec::with_capacity(module.instances.len()),
             n_serialized: module.instances.len(),
+            n_generic: 0,
         };
         for (i, e) in module.instances.iter().enumerate() {
             let def =

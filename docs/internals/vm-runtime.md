@@ -117,7 +117,11 @@ better-justified aggregate (accounting for the 24-byte `Slot` size, without conf
 total process memory) was ratified provisionally for M0 at homologation (revisable per milestone). Sizes are computed with
 checked / 64-bit arithmetic and validated **before** allocation. The step budget counts **every**
 dispatched instruction across the whole execution (including calls/recursion) and is never reset per
-frame; it bounds instructions, not wall-clock time.
+frame. Comparisons also charge their work to it: a `StrEq`, `ValueCmp`, `ValueEq` or `CompositeEq` of `U`
+work units costs `ceil(U / 64)` steps in total, its own dispatch included, where a unit is one visited value
+pair plus `min(len_a, len_b)` per string pair (the same unit the per-comparison `max_eq_work` budget counts).
+Comparisons of at most 64 units therefore cost one step, and the extra steps are charged before the work they
+cover. The budget bounds instructions and comparison work, not wall-clock time.
 
 ## CLI (`pura run file.pr`)
 

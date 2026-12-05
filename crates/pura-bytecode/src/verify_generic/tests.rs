@@ -1891,3 +1891,71 @@ fn rejected_modules_produce_no_witness_and_other_budget_errors_stay_controlled()
     let reg = natives();
     assert!(verify(&m, &reg).is_ok());
 }
+
+#[test]
+fn unsupported_depth_configuration_is_rejected_before_any_verification_work() {
+    // The supported maximum configured L4 is accepted; one above it, and u32::MAX, are a configuration
+    // error reported before any analysis — even for a module that would otherwise fail verification
+    // (an empty function), so no work runs first. Never clamped.
+    let max = crate::MAX_SUPPORTED_INSTANTIATION_DEPTH;
+    let good = module(
+        vec![],
+        vec![func("main", vec![], vec![], unit(), 1, vec![ret_unit()])],
+    );
+    let bad = module(
+        vec![],
+        vec![func("main", vec![], vec![], unit(), 1, vec![])],
+    );
+    assert!(
+        run(&good, &limits_with(|l| l.max_instantiation_depth = max))
+            .0
+            .is_ok()
+    );
+    assert_eq!(
+        run(&bad, &limits_with(|l| l.max_instantiation_depth = max))
+            .0
+            .unwrap_err(),
+        VerifyError::EmptyFunctionCode { func: 0 }
+    );
+    for configured in [max + 1, u32::MAX] {
+        let expected = VerifyError::UnsupportedLimit {
+            what: "max_instantiation_depth",
+            configured: u64::from(configured),
+            supported_max: u64::from(max),
+        };
+        for m in [&good, &bad] {
+            let (r, stats) = run(m, &limits_with(|l| l.max_instantiation_depth = configured));
+            assert_eq!(r.unwrap_err(), expected);
+            assert_eq!(stats, PhaseStats::default(), "no budget was consumed");
+        }
+    }
+}
+
+#[test]
+fn l3_is_bounded_before_the_rest_of_the_structural_prepass() {
+    // Three serialized entries that apply a definition, with L3 = 2, and that definition also declares 17
+    // type parameters (over L1 = 16). The serialized L3 count is checked first, so the module is rejected
+    // for L3 before any per-definition work; without that early bound the L1 error would surface instead.
+    let def = rec("Wide", vec![NONE; 17], vec![]);
+    let mut m = module(
+        vec![def],
+        vec![func("main", vec![], vec![], unit(), 1, vec![ret_unit()])],
+    );
+    m.instances = (0..3)
+        .map(|_| InstanceEntry {
+            base: 0,
+            args: vec![InstanceArg::Prim(PrimTy::Int)],
+        })
+        .collect();
+    let l3 = |n: u32| limits_with(|l| l.max_distinct_instantiations = n);
+    assert_eq!(
+        run(&m, &l3(2)).0.unwrap_err(),
+        VerifyError::InstantiationBudget
+    );
+    assert_eq!(
+        run(&m, &l3(3)).0.unwrap_err(),
+        VerifyError::TooManyTypeParams {
+            what: "type definition"
+        }
+    );
+}

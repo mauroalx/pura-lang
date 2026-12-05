@@ -299,6 +299,14 @@ pub enum VerifyError {
     /// A type application's nesting depth (serialized, generated, or symbolic) exceeded
     /// `max_instantiation_depth` (L4).
     InstantiationTooDeep,
+    /// The [`VerifyLimits`] configuration itself is unsupported (named by `what`): e.g. an application
+    /// depth limit above [`MAX_SUPPORTED_INSTANTIATION_DEPTH`](crate::MAX_SUPPORTED_INSTANTIATION_DEPTH).
+    /// Reported before any verification work.
+    UnsupportedLimit {
+        what: &'static str,
+        configured: u64,
+        supported_max: u64,
+    },
 }
 
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
@@ -319,9 +327,13 @@ pub struct VerifyLimits {
     // L1/L3/L4/L5/L10; the verifier re-checks everything (it trusts no source) plus the generated side.
     /// **L1** — maximum type parameters per definition/function (default 16).
     pub max_type_params_per_decl: u32,
-    /// **L3** — maximum distinct concrete instances in the frozen universe (serialized + closure-built).
+    /// **L3** — maximum distinct concrete instances of generic definitions in the frozen universe
+    /// (serialized + closure-built). The trivial instance `App(d, [])` of a non-generic definition does not
+    /// count; there is at most one per non-generic definition.
     pub max_distinct_instantiations: u32,
     /// **L4** — maximum `App` nesting depth of any type application (serialized, generated, symbolic).
+    /// At most [`MAX_SUPPORTED_INSTANTIATION_DEPTH`](crate::MAX_SUPPORTED_INSTANTIATION_DEPTH); a larger
+    /// value is [`VerifyError::UnsupportedLimit`].
     pub max_instantiation_depth: u32,
     /// **L5** — maximum aggregate type-expression node count (serialized + generated canonical nodes).
     pub max_type_expr_nodes: u64,
@@ -472,6 +484,14 @@ impl fmt::Display for VerifyError {
                 write!(f, "operands are not the same type ({what})")
             }
             E::InstantiationBudget => write!(f, "distinct-instantiation budget exceeded (L3)"),
+            E::UnsupportedLimit {
+                what,
+                configured,
+                supported_max,
+            } => write!(
+                f,
+                "unsupported verifier limit configuration: {what} = {configured} (supported maximum {supported_max})"
+            ),
             E::TypeExprBudget => write!(f, "type-expression node budget exceeded (L5)"),
             E::FunctionInstantiationBudget => {
                 write!(f, "function-instantiation budget exceeded (L6)")
@@ -729,6 +749,15 @@ pub(crate) fn verify_impl<'a>(
     limits: &VerifyLimits,
     stats: &mut PhaseStats,
 ) -> Result<Verified<'a>, VerifyError> {
+    // The configuration is validated before any verification work: the generic analyses recurse once per
+    // application level, up to the configured L4.
+    if limits.max_instantiation_depth > crate::MAX_SUPPORTED_INSTANTIATION_DEPTH {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_instantiation_depth",
+            configured: u64::from(limits.max_instantiation_depth),
+            supported_max: u64::from(crate::MAX_SUPPORTED_INSTANTIATION_DEPTH),
+        });
+    }
     let n_consts = module.consts.len();
     let mut obligations = Vec::new();
 

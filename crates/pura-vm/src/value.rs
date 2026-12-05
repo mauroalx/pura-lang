@@ -64,17 +64,6 @@ impl EqBudget {
     pub fn new(max: u64) -> Self {
         Self { remaining: max }
     }
-    /// Charges `n` units; fails closed (`LimitExceeded`) if the budget cannot cover it. Checked, so the
-    /// counter can never wrap. Called **before** the work/allocation it accounts for.
-    fn charge(&mut self, n: u64) -> Result<(), EqError> {
-        match self.remaining.checked_sub(n) {
-            Some(r) => {
-                self.remaining = r;
-                Ok(())
-            }
-            None => Err(EqError::LimitExceeded),
-        }
-    }
 }
 
 /// The single authoritative **structural** equality engine for runtime values (CP6). Returns
@@ -94,6 +83,82 @@ impl EqBudget {
 /// charged again on pop, so nothing is double-counted. Because every push is preceded by a charge, the
 /// worklist length is ≤ the budget spent, bounding auxiliary memory (see §6b of the amendment).
 pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool, EqError> {
+    // No global step meter here (unbounded room): only the per-operation budget can fail.
+    let mut cmp = CmpBudget::new(budget.remaining, u64::MAX);
+    let r = structural_eq_metered(a, b, &mut cmp).map_err(|_| EqError::LimitExceeded);
+    budget.remaining = budget.remaining.saturating_sub(cmp.consumed());
+    r
+}
+
+/// Comparison work units per global VM step (D-CMP): a comparison instruction of `U` work units costs
+/// `ceil(U / 64)` steps in total, its base step included, so comparisons of at most 64 units cost one step.
+pub(crate) const CMP_UNITS_PER_STEP: u64 = 64;
+
+/// The largest unit total `U` of one comparison whose additional steps `floor((U - 1) / 64)` fit in
+/// `room` global steps: exactly `U <= 64 * (room + 1)` (saturating, so a huge room never wraps).
+pub(crate) fn max_units_for_room(room: u64) -> u64 {
+    room.saturating_add(1).saturating_mul(CMP_UNITS_PER_STEP)
+}
+
+/// Additional global steps of a comparison of `units` work units: `ceil(U / 64) - 1 = floor((U - 1) / 64)`.
+pub(crate) fn extra_steps(units: u64) -> u64 {
+    units.saturating_sub(1) / CMP_UNITS_PER_STEP
+}
+
+/// Why a metered comparison stopped without a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CmpFail {
+    /// The per-operation equality budget (`max_eq_work`) was exhausted.
+    EqWork,
+    /// The global step budget could not cover the work.
+    Steps,
+}
+
+/// The per-operation budget of one metered structural comparison (D-CMP): a single countdown of
+/// `min(max_eq_work, units the global step room allows)`, charged before the work it accounts for (one
+/// checked subtraction per charge, as the equality budget alone). A failing charge is attributed to the
+/// equality budget whenever it alone would have failed (the per-operation limit is checked first),
+/// otherwise to the step budget.
+pub(crate) struct CmpBudget {
+    remaining: u64,
+    initial: u64,
+    eq_max: u64,
+}
+
+impl CmpBudget {
+    pub(crate) fn new(eq_max: u64, step_room: u64) -> Self {
+        let initial = eq_max.min(max_units_for_room(step_room));
+        Self {
+            remaining: initial,
+            initial,
+            eq_max,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, n: u64) -> Result<(), CmpFail> {
+        match self.remaining.checked_sub(n) {
+            Some(r) => {
+                self.remaining = r;
+                Ok(())
+            }
+            None if self.consumed().saturating_add(n) > self.eq_max => Err(CmpFail::EqWork),
+            None => Err(CmpFail::Steps),
+        }
+    }
+
+    /// The work units consumed so far.
+    pub(crate) fn consumed(&self) -> u64 {
+        self.initial - self.remaining // remaining <= initial always
+    }
+}
+
+/// [`structural_eq`] with every work unit also charged to the global step room (D-CMP).
+pub(crate) fn structural_eq_metered(
+    a: &Value,
+    b: &Value,
+    budget: &mut CmpBudget,
+) -> Result<bool, CmpFail> {
     // The worklist holds pairs of composite heap objects still to compare. Each entry is two `Obj`
     // (reference-counted handles, 2 × 8 bytes) — a shallow clone that shares the allocation, never a deep
     // copy. The field guards (`fields_ref`) are borrowed only transiently per iteration, so no borrow
@@ -125,9 +190,9 @@ pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool
 fn eq_pair(
     x: &Value,
     y: &Value,
-    budget: &mut EqBudget,
+    budget: &mut CmpBudget,
     work: &mut Vec<(Obj, Obj)>,
-) -> Result<bool, EqError> {
+) -> Result<bool, CmpFail> {
     budget.charge(1)?; // every visited value pair is charged before its comparison
     match (x, y) {
         (Value::Int(p), Value::Int(q)) => Ok(p == q),

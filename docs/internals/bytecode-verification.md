@@ -130,8 +130,8 @@ decoder load limits.
 
 A generic module is verified in a fixed order; every step fails closed with a specific `VerifyError`:
 
-1. **Structural pre-pass.** Type-parameter count per declaration (L1), the serialized instance count
-   (L3), non-empty code and signature/arity consistency per function, and every serialized type
+1. **Structural pre-pass.** Type-parameter count per declaration (L1), the number of serialized instances
+   that apply a generic definition (L3), non-empty code and signature/arity consistency per function, and every serialized type
    expression — parameter scope, base range, exact application arity, `App` nesting depth (L4) —
    validated **iteratively** before anything recurses over it. Call targets and type-argument counts,
    and construction `TypeRef`s (an open reference is barred in a non-generic function), are checked here.
@@ -165,7 +165,18 @@ argument-duplicating definitions cannot cause exponential work. It is kept separ
 (serialized nodes plus canonical nodes created during verification; a lookup or interning hit is free),
 L6 distinct concrete instantiations of **generic** functions (non-generic functions do not consume it),
 one L7 counter for growth analysis, closure construction and canonicalization, L9 capability-derivation
-steps, and L10 generic metadata bytes.
+steps, and L10 generic metadata bytes. L3 counts distinct concrete instances of **generic** definitions
+(serialized plus closure-generated); the trivial instance `App(d, [])` of a non-generic definition does not
+consume it (there is at most one per definition, and it still pays L10). The decoder applies the same rule to
+the serialized table, after bounding the declared table size by L3 plus the number of non-generic
+definitions.
+
+**Supported depth configuration.** Decoding, verification, runtime resolution and the derived
+`Clone`/`Eq`/`Hash`/`Debug`/`Drop` of type expressions recurse once per application level, so the configured
+application depth (L4, default 32) must not exceed `MAX_SUPPORTED_INSTANTIATION_DEPTH` (1024, validated on
+threads with at least 2 MiB of stack in debug and release builds). A larger configured value is rejected
+(`DecodeError::UnsupportedLimit` / `VerifyError::UnsupportedLimit`) before any input is processed; it is never
+clamped.
 
 **Execution boundary.** The verifier's frozen universe travels with the witness
 (`Verified::frozen_instances`, `Verified::type_resolver`). The VM resolves every type against that universe,
