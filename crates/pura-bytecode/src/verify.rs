@@ -567,7 +567,13 @@ type ClosedSignatures = Vec<Option<(Vec<ValTy>, ValTy)>>;
 /// A witness cannot be forged — its fields are private, so this does not compile:
 /// ```compile_fail
 /// use pura_bytecode::Verified;
-/// let _ = Verified { module: todo!(), natives: todo!(), obligations: Vec::new(), frozen: Vec::new() };
+/// let _ = Verified {
+///     module: todo!(),
+///     natives: todo!(),
+///     obligations: Vec::new(),
+///     frozen: Vec::new(),
+///     signatures: Vec::new(),
+/// };
 /// ```
 ///
 /// The module cannot be mutated while a witness borrows it, so this does not compile either:
