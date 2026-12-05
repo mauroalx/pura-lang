@@ -2928,7 +2928,8 @@ mod tests {
         f.code = vec![Instr::Return { src: None }];
         m.functions.push(f);
         let bytes = encode(&m).unwrap();
-        let cases: [(fn(&mut DecodeLimits, u16), &str); 3] = [
+        type SetLimit = fn(&mut DecodeLimits, u16);
+        let cases: [(SetLimit, &str); 3] = [
             (|l, n| l.max_record_fields = n, "record field count"),
             (|l, n| l.max_enum_variants = n, "enum variant count"),
             (|l, n| l.max_variant_payloads = n, "enum payload count"),
