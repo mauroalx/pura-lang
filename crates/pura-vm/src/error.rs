@@ -89,6 +89,12 @@ pub enum VmError {
     },
     /// The entry point (`main`) does not have the required `() -> Unit` signature.
     BadEntryPointSignature { arity: u16, ret: ValTy },
+    /// The module uses a generic construct (`what` names the first one found) or relies on instances the
+    /// verifier's closure generated beyond the serialized table. Generic execution (per-activation type
+    /// environments and runtime resolution against the frozen universe) is not implemented in this build,
+    /// so such a module is refused before execution starts — a controlled rejection, independent of
+    /// verification, never a partial or unchecked execution.
+    UnsupportedGenerics { what: &'static str },
     /// An opcode whose execution belongs to a later batch (controlled, not a panic). Removed as the
     /// dispatcher is completed.
     NotYetImplemented {
@@ -213,6 +219,10 @@ impl fmt::Display for VmError {
                 "entry point `main` must be `() -> Unit`, found arity {arity} returning {}",
                 ty_name(*ret)
             ),
+            E::UnsupportedGenerics { what } => write!(
+                f,
+                "generic execution is not supported in this build ({what})"
+            ),
             E::NotYetImplemented { func, pc, opcode } => write!(
                 f,
                 "function {func} instr {pc}: opcode `{opcode}` not yet implemented (later batch)"
@@ -288,6 +298,9 @@ mod tests {
             VmError::BadEntryPointSignature {
                 arity: 1,
                 ret: ValTy::Int,
+            },
+            VmError::UnsupportedGenerics {
+                what: "generic function",
             },
             VmError::NotYetImplemented {
                 func: 0,

@@ -12,6 +12,15 @@
   side effects are preserved. Direct, generic (a parameter bounded `Equatable`), and structural equality
   (a `Unit` field/payload) are now consistent. `Unit` remains **not** `Hashable` and **not** `Comparable`.
   (Normative: RFC-0003 "Equality and hashing".)
+- **Bytecode verifier: generic (v4) modules are verified.** Generic type definitions and functions,
+  open type expressions, the module instance table, `TypeRef::Open` constructions, call type arguments and
+  `ValueEq`/`ValueCmp` are now checked instead of being rejected outright: bound entailment on every type
+  application, a growth check against unbounded instantiation, a frozen canonical instance universe built
+  from explicit roots, and a single verification of each generic function body with its type parameters
+  abstract. All of it is bounded by aggregate budgets. **Generic code is not executable yet:** the VM
+  refuses a generic module (or one relying on verifier-generated instances) with a controlled
+  `UnsupportedGenerics` error, and source-level generics are not yet compiled to bytecode. The native
+  contract (`NativeSig`) gained `arg_caps`, the capabilities an abstract-typed argument must provide.
 
 ### Added (implementation candidate — branch `feat/alpha-a1-composite-types`, not yet merged)
 

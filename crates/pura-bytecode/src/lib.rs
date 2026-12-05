@@ -33,9 +33,10 @@ pub use encode::{
 
 pub mod verify;
 pub use verify::{
-    verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig, TypeResolver, ValTy,
-    Verified, VerifyError, VerifyLimits, VmObligation,
+    first_generic_construct, verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig,
+    TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
 };
+mod verify_generic;
 
 // ---- Versioned format identity (MILESTONE_0 §7) ----------------------------------------
 

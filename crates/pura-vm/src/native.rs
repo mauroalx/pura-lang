@@ -14,7 +14,9 @@
 
 use std::io::Write;
 
-use pura_bytecode::{InstanceEntry, NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy};
+use pura_bytecode::{
+    CapabilityBits, InstanceEntry, NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy,
+};
 
 use crate::value::Value;
 
@@ -87,6 +89,8 @@ impl NativeHost {
             NativeSig {
                 arity: NativeArity::AtLeast(0),
                 ret: ValTy::Unit,
+                // An argument of an abstract (generic) static type must be statically `Printable`.
+                arg_caps: CapabilityBits::PRINTABLE,
             },
             print_impl,
         );
@@ -634,7 +638,8 @@ mod tests {
             reg.get(0),
             Some(&NativeSig {
                 arity: NativeArity::AtLeast(0),
-                ret: ValTy::Unit
+                ret: ValTy::Unit,
+                arg_caps: CapabilityBits::PRINTABLE,
             })
         );
         assert!(NativeHost::new().registry().is_empty());

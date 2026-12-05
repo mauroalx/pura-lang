@@ -126,6 +126,51 @@ The four limit responsibilities from [bytecode-encoding.md](bytecode-encoding.md
 **(4) execution limits** (VM, M0.4). The verifier bounds its own memory/CPU but does **not** substitute
 decoder load limits.
 
+## Generic (v4) verification — implementation candidate
+
+A generic module is verified in a fixed order; every step fails closed with a specific `VerifyError`:
+
+1. **Structural pre-pass.** Type-parameter count per declaration (L1), the serialized instance count
+   (L3), non-empty code and signature/arity consistency per function, and every serialized type
+   expression — parameter scope, base range, exact application arity, `App` nesting depth (L4) —
+   validated **iteratively** before anything recurses over it. Call targets and type-argument counts,
+   and construction `TypeRef`s (an open reference is barred in a non-generic function), are checked here.
+2. **Definitions.** The definition graph must be acyclic, counting bases nested inside application
+   arguments (`Box<Node>` inside `Node` is recursion). Every type application in a field/payload slot
+   must **entail** its base's declared bounds, using the definition's own parameter bounds.
+3. **Growth check.** A parameter-level weighted graph over every application site (slots, signatures,
+   open tables, call type arguments) must have no reachable strictly-positive-weight cycle, so the
+   instantiation closure is finite. This check is sound and conservative: it rejects some programs that
+   would in fact terminate.
+4. **Signatures and calls.** Every application in a function signature or open table entails the bounds
+   with the function's parameter bounds; each call type argument also satisfies the callee's bound.
+5. **Frozen canonical universe.** The serialized instance table is re-validated and extended by a
+   bounded worklist from explicit roots: serialized instances (processed even when already interned),
+   closed slot and signature applications, `TypeRef::Instance` constructions, closed generic calls, and
+   every non-generic function. Each instance's capabilities and bound entailment are checked.
+6. **Function bodies.** A generic function is verified **once** with its parameters abstract. Its symbolic
+   types live in a function-scoped canonical arena: one identity per structure, never entered into the
+   concrete universe, never visible outside the verifier. A capability-gated operation on an abstract type
+   is allowed only through the declared bounds. `ValueEq`/`ValueCmp`/`CompositeEq` require the **same**
+   static type exactly. `Move`/`Return` preserve the exact type. A conflicting control-flow join in a
+   generic body is rejected. Each call to a generic callee substitutes the call's type arguments into the
+   callee's signature.
+
+**Capability derivation** (what a type itself provides) is compositional: the capabilities of `base<args…>`
+depend only on `base` and the capability sets of its arguments. It is memoized on exactly that key and
+computed with an explicit stack, so long definition chains cannot exhaust the host stack, and shared or
+argument-duplicating definitions cannot cause exponential work. It is kept separate from bound entailment.
+
+**Budgets** are aggregate per module and charged before the work they guard: L5 type-expression nodes
+(serialized nodes plus canonical nodes created during verification; a lookup or interning hit is free),
+L6 distinct concrete instantiations of **generic** functions (non-generic functions do not consume it),
+one L7 counter for growth analysis, closure construction and canonicalization, L9 capability-derivation
+steps, and L10 generic metadata bytes.
+
+**Execution boundary.** Verification does not make generic code executable. The VM refuses, with a
+controlled `UnsupportedGenerics` error, any module containing a generic construct or relying on instances
+the verifier's closure generated (`Verified::generated_instances`).
+
 ## Known gaps (documented, not silent)
 
 - **Partial static typing (KL-0013).** The v1 format has no function/parameter signatures, so types of

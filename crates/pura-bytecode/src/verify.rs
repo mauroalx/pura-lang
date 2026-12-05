@@ -1,4 +1,4 @@
-//! Bytecode verifier (M0.3 step 7).
+//! Bytecode verifier (M0.3 step 7; v4 generics, A1.3).
 //!
 //! Given a [`BytecodeModule`](crate::BytecodeModule) — **from any source**: the decoder, the
 //! compiler, or direct programmatic construction — the verifier decides whether the module is
@@ -6,58 +6,72 @@
 //! depending on the frontend** (this crate stays `std`-only, MILESTONE_0 §12).
 //!
 //! It never assumes the module came through [`decode`](crate::decode): every check is performed from
-//! scratch. Verification covers four layers that must not be conflated (see
+//! scratch. Verification covers these layers, which must not be conflated (see
 //! `docs/internals/bytecode-verification.md`):
 //!
 //! 1. **Structural validity** (all instructions, *including unreachable ones*): constant / function
 //!    / native indices in range, registers within the frame, call argument ranges (checked with
-//!    64-bit arithmetic so `base + argc` cannot overflow), call arity, jump targets in range.
-//! 2. **Control-flow analysis**: a minimal CFG (entry, successors, conditional/unconditional jumps,
+//!    64-bit arithmetic so `base + argc` cannot overflow), call arity, jump targets in range — and, for
+//!    the v4 generic model, every serialized type expression (scope, arity, base range, nesting depth,
+//!    aggregate node/byte budgets) and every generic instruction operand.
+//! 2. **Generic well-formedness** (v4): the type-definition graph is acyclic; every type application in a
+//!    definition slot, signature, open-type table and call type-argument list entails its base's
+//!    declared bounds; the parameter-level growth check rejects an unbounded instantiation closure; the
+//!    frozen canonical instance universe is built from explicit roots and every instance entails its
+//!    bounds. All of it is charged against aggregate budgets before the guarded work.
+//! 3. **Control-flow analysis**: a minimal CFG (entry, successors, conditional/unconditional jumps,
 //!    joins, backedges), reachability, and the absence of invalid fallthrough past the end of the
 //!    code. Infinite-but-valid loops are **accepted** — the verifier does not prove termination.
-//! 3. **Definite register initialization**: a conservative, fixpoint "must" analysis. A reachable
+//! 4. **Definite register initialization**: a conservative, fixpoint "must" analysis. A reachable
 //!    instruction may read only registers that are initialized on **every** reachable path to it
 //!    (intersection at joins); an uninitialized register is **not** `Unit`/`nil`/any value.
-//! 4. **Static type safety from the v2 signatures** (ADR-0025): each instruction's operand/result
-//!    types follow from its opcode, the constant pool, and the authoritative per-function signatures.
-//!    The parameter baseline is typed from the declared parameters; a call result is typed from the
-//!    callee's (or native's) declared return; a direct-call argument and a return value are reconciled
-//!    against the declared signature. A statically *known-wrong* type is **rejected**. What remains
-//!    statically unknown (a join of two concrete types, or a native argument whose type the registry
-//!    does not pin down) is recorded as an explicit **VM obligation**, never silently assumed safe.
+//! 5. **Static type safety from the signatures** (ADR-0025, v4): each instruction's operand/result
+//!    types follow from its opcode, the constant pool, and the authoritative per-function signatures. A
+//!    generic function's body is verified **once**, with its type parameters abstract: a
+//!    capability-gated operation on a type parameter is allowed only if the parameter's declared bounds
+//!    provide the capability, `ValueEq`/`ValueCmp` require the **same** static operand type, and
+//!    type-agnostic moves/returns preserve the exact type. Each call to a generic function substitutes its
+//!    type arguments into the callee's signature. A statically *known-wrong* type is **rejected**. In a
+//!    non-generic function, what remains statically unknown (a join of two different concrete types, or a
+//!    native argument whose type the registry does not pin down) is recorded as an explicit **VM
+//!    obligation**, never silently assumed safe; in a generic function such a join is rejected.
 //!
 //! The verifier is **not** a sandbox, does not guarantee termination, and does not replace runtime
 //! resource controls (those are the VM, M0.4). A successful verification is a *witness* ([`Verified`])
 //! that borrows the module immutably, so the module cannot be mutated behind the witness's back.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
-use std::collections::HashMap;
-
+use crate::verify_generic::{
+    build_closure, build_universe, check_def_graph, growth_check, instance_caps, prepass, Budget,
+    CapsEval, Gen, Prepass, Scope, VTy,
+};
 use crate::{
-    const_in_range, func_in_range, offset_in_range, BytecodeModule, FunctionChunk, InstanceArg,
-    InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef, TypeTag,
+    const_in_range, func_in_range, offset_in_range, BytecodeModule, CapabilityBits, FunctionChunk,
+    InstanceArg, InstanceEntry, Instr, TypeDef, TypeExpr, TypeRef, TypeTag,
 };
 
 // ---- Native registry (injected; no frontend dependency, no per-name logic) --------------
 
 /// A value type the verifier reasons about. These mirror the constant kinds and the types implied
-/// by the typed opcodes; they are **not** a runtime value representation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// by the typed opcodes; they are **not** a runtime value representation. Only **concrete** types appear
+/// here: the abstract types of a generic function body are internal to the verifier and never escape it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ValTy {
     Int,
     Float,
     Bool,
     Str,
     Unit,
-    /// A composite (record/enum) type, identified by its module-local type-definition index (v3).
-    /// Two composite values are the same verifier type iff their type-def indices are equal.
+    /// A composite instance type (v4), identified by its canonical `TypeInstanceId` (index into the
+    /// module's frozen instance table). Two composite values are the same verifier type iff their
+    /// instance ids are equal.
     Composite(u32),
 }
 
 impl ValTy {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             ValTy::Int => "Int",
             ValTy::Float => "Float",
@@ -95,9 +109,12 @@ pub enum NativeArity {
     AtLeast(u16),
 }
 
-/// The verifier-visible contract of one native function: its arity and its return type. Parameter
-/// types are intentionally omitted for the M0 subset (the only native, `print`, accepts any
-/// printable argument); argument-type checking for natives is therefore a VM obligation.
+/// The verifier-visible contract of one native function: its arity, its return type, and the
+/// capabilities its arguments must provide. Concrete argument types are checked by the VM against the
+/// native's runtime contract (a VM obligation); an argument whose static type is **abstract** (a type
+/// parameter or an open generic application inside a generic function) must statically provide
+/// `arg_caps` — e.g. `print` requires `Printable` — because its concrete type is only known per
+/// instantiation.
 ///
 /// This is a **shared contract type owned by `pura-bytecode`**, populated by whoever runs the
 /// verifier (the compiler's tests today, the VM's native registry at M0.4). It carries **no**
@@ -106,6 +123,8 @@ pub enum NativeArity {
 pub struct NativeSig {
     pub arity: NativeArity,
     pub ret: ValTy,
+    /// Capabilities every argument with an abstract static type must provide (empty = none required).
+    pub arg_caps: CapabilityBits,
 }
 
 /// The registry of native-function contracts, indexed by [`NativeIdx`](crate::NativeIdx). Injected
@@ -245,11 +264,41 @@ pub enum VerifyError {
     /// range or the wrong kind, its argument count does not equal the base's type-parameter count, an
     /// `InstanceRef` is unresolved, or a construction/field type does not resolve to a frozen instance.
     InstanceMalformed { what: &'static str },
-    /// **transitional (removed once generic verification is implemented).** A generic construct (`what` names it) is present but
-    /// the generic-verification path (frozen-universe closure, growth check, universal entailment,
-    /// shared-body verification) is not yet implemented. Fail-closed: a generic module is
-    /// **rejected**, never mis-verified. This variant is retired once generic verification is implemented.
-    UnsupportedGenerics { what: &'static str },
+
+    // ---- v4 generics verification (A1.3) --------------------------------------------------
+    /// A type definition or function declares more than `max_type_params_per_decl` type parameters (L1).
+    TooManyTypeParams { what: &'static str },
+    /// A type application's argument count does not equal its base's type-parameter count (L2), its base
+    /// is out of range, or a `Param(k)` is out of its enclosing scope (`k ≥ n_params`). `what` names it.
+    TypeArityMismatch { what: &'static str },
+    /// The parameter-level growth analysis found a reachable strictly-positive-weight cycle: the type
+    /// instantiation closure is unbounded. `what` names it.
+    ExpandingInstantiation { what: &'static str },
+    /// A type application's argument does not **entail** the base parameter's declared capability bounds
+    /// (derived capabilities). `what` names the site (slot / signature / instance / call).
+    BoundNotSatisfied { what: &'static str },
+    /// A capability-gated op (`ValueEq`/`ValueCmp`/`CompositeEq`/a native argument) is applied to an operand
+    /// whose type does not provide the required capability in the current scope. `what` names the op.
+    CapabilityNotAvailable { what: &'static str },
+    /// Operands that must have the **same** static type do not (exact operand-type equality, not merely
+    /// matching capabilities), or a generic function body reads a register whose type is a conflicting
+    /// control-flow join. `what` names the op.
+    OperandTypeMismatch { what: &'static str },
+    /// The frozen instance universe exceeded `max_distinct_instantiations` (L3, verify side).
+    InstantiationBudget,
+    /// The aggregate type-expression node count (serialized + generated) exceeded `max_type_expr_nodes` (L5).
+    TypeExprBudget,
+    /// The distinct concrete generic-function instantiations exceeded `max_function_instantiations` (L6).
+    FunctionInstantiationBudget,
+    /// The aggregate substitution/canonicalization/growth work exceeded `max_substitution_work` (L7).
+    SubstitutionBudget,
+    /// The aggregate capability-derivation work exceeded `max_capability_derivation_work` (L9).
+    CapabilityBudget,
+    /// The aggregate generic metadata (serialized + generated) exceeded `max_generic_metadata_bytes` (L10).
+    MetadataBudget,
+    /// A type application's nesting depth (serialized, generated, or symbolic) exceeded
+    /// `max_instantiation_depth` (L4).
+    InstantiationTooDeep,
 }
 
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
@@ -264,6 +313,26 @@ pub struct VerifyLimits {
     pub max_total_instructions: u64,
     /// Maximum fixpoint work units (worklist node visits) across all functions.
     pub max_fixpoint_work: u64,
+
+    // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
+    // Each is a controlled, charge-before-work aggregate. The decoder enforces the decode side of
+    // L1/L3/L4/L5/L10; the verifier re-checks everything (it trusts no source) plus the generated side.
+    /// **L1** — maximum type parameters per definition/function (default 16).
+    pub max_type_params_per_decl: u32,
+    /// **L3** — maximum distinct concrete instances in the frozen universe (serialized + closure-built).
+    pub max_distinct_instantiations: u32,
+    /// **L4** — maximum `App` nesting depth of any type application (serialized, generated, symbolic).
+    pub max_instantiation_depth: u32,
+    /// **L5** — maximum aggregate type-expression node count (serialized + generated canonical nodes).
+    pub max_type_expr_nodes: u64,
+    /// **L6** — maximum distinct concrete `(FuncIdx, canonical args)` instantiations of generic functions.
+    pub max_function_instantiations: u32,
+    /// **L7** — maximum aggregate substitution + canonicalization + growth-analysis + closure work.
+    pub max_substitution_work: u64,
+    /// **L9** — maximum aggregate capability-derivation steps (memoized and bounded).
+    pub max_capability_derivation_work: u64,
+    /// **L10** — maximum aggregate generic-metadata bytes (serialized + generated).
+    pub max_generic_metadata_bytes: u64,
 }
 
 impl Default for VerifyLimits {
@@ -273,6 +342,15 @@ impl Default for VerifyLimits {
         VerifyLimits {
             max_total_instructions: 1 << 22, // 4,194,304
             max_fixpoint_work: 1 << 26,      // 67,108,864 effective-work units
+            // v4 generics — ratified initial Alpha defaults, matching the decoder and sema.
+            max_type_params_per_decl: 16,            // L1
+            max_distinct_instantiations: 4096,       // L3
+            max_instantiation_depth: 32,             // L4
+            max_type_expr_nodes: 65_536,             // L5
+            max_function_instantiations: 4096,       // L6
+            max_substitution_work: 1 << 20,          // L7
+            max_capability_derivation_work: 1 << 20, // L9
+            max_generic_metadata_bytes: 1 << 24,     // L10
         }
     }
 }
@@ -377,9 +455,33 @@ impl fmt::Display for VerifyError {
             E::InstanceMalformed { what } => {
                 write!(f, "malformed instance table ({what})")
             }
-            E::UnsupportedGenerics { what } => {
-                write!(f, "generic construct not yet verifiable in this build ({what})")
+            E::TooManyTypeParams { what } => {
+                write!(f, "too many type parameters ({what}; L1)")
             }
+            E::TypeArityMismatch { what } => {
+                write!(f, "type-application arity/scope error ({what})")
+            }
+            E::ExpandingInstantiation { what } => {
+                write!(f, "expanding (unbounded) type instantiation ({what})")
+            }
+            E::BoundNotSatisfied { what } => write!(f, "type bound not satisfied ({what})"),
+            E::CapabilityNotAvailable { what } => {
+                write!(f, "required capability not available ({what})")
+            }
+            E::OperandTypeMismatch { what } => {
+                write!(f, "operands are not the same type ({what})")
+            }
+            E::InstantiationBudget => write!(f, "distinct-instantiation budget exceeded (L3)"),
+            E::TypeExprBudget => write!(f, "type-expression node budget exceeded (L5)"),
+            E::FunctionInstantiationBudget => {
+                write!(f, "function-instantiation budget exceeded (L6)")
+            }
+            E::SubstitutionBudget => {
+                write!(f, "substitution/canonicalization work budget exceeded (L7)")
+            }
+            E::CapabilityBudget => write!(f, "capability-derivation work budget exceeded (L9)"),
+            E::MetadataBudget => write!(f, "generic metadata byte budget exceeded (L10)"),
+            E::InstantiationTooDeep => write!(f, "type application nesting too deep (L4)"),
         }
     }
 }
@@ -435,7 +537,7 @@ pub enum VmObligation {
 /// A witness cannot be forged — its fields are private, so this does not compile:
 /// ```compile_fail
 /// use pura_bytecode::Verified;
-/// let _ = Verified { module: todo!(), natives: todo!(), obligations: Vec::new() };
+/// let _ = Verified { module: todo!(), natives: todo!(), obligations: Vec::new(), generated_instances: 0 };
 /// ```
 ///
 /// The module cannot be mutated while a witness borrows it, so this does not compile either:
@@ -452,6 +554,7 @@ pub struct Verified<'a> {
     module: &'a BytecodeModule,
     natives: &'a NativeRegistry,
     obligations: Vec<VmObligation>,
+    generated_instances: usize,
 }
 
 impl<'a> Verified<'a> {
@@ -475,17 +578,25 @@ impl<'a> Verified<'a> {
     pub fn obligations(&self) -> &[VmObligation] {
         &self.obligations
     }
+
+    /// How many canonical instances the verifier's frozen universe holds **beyond** the module's serialized
+    /// instance table (instances generated by the closure). An executor that resolves composite types only
+    /// against the serialized table must refuse a module for which this is non-zero.
+    #[must_use]
+    pub fn generated_instances(&self) -> usize {
+        self.generated_instances
+    }
 }
 
 // ---- Abstract state ---------------------------------------------------------------------
 
-/// The abstract type of an initialized register. Two-point lattice: a concrete `Ty(_)` ⊐ `Unknown`
-/// (initialized but with a type the v1 format does not pin down — a parameter, a call result, or a
-/// join of two different concrete types). "Not yet reached in the fixpoint" is represented outside
-/// `AbsTy` (by a `None` frame — see [`FrameMap`]), so there is no `Top` variant to leak into a read.
+/// The abstract type of an initialized register. Two-point lattice: a known `Ty(_)` ⊐ `Unknown`
+/// (initialized but with a type the format does not pin down — a join of two different types). "Not yet
+/// reached in the fixpoint" is represented outside `AbsTy` (by a `None` frame — see [`FrameMap`]), so
+/// there is no `Top` variant to leak into a read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AbsTy {
-    Ty(ValTy),
+    Ty(VTy),
     Unknown,
 }
 
@@ -498,7 +609,7 @@ fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
 
 /// The abstract state of a frame as a **sparse** map: a register index is present iff it was written
 /// in the function **body**. Function parameters are *not* stored here; they are an implicit baseline
-/// (`r < arity` ⇒ initialized, type `Unknown`), resolved by [`classify`]. This keeps every analysis
+/// (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
 /// the verifier allocate a huge frame (VP13).
@@ -506,10 +617,10 @@ type FrameMap = std::collections::HashMap<u32, AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
 /// A body-written register takes the type recorded in the map; otherwise the **parameter baseline**
-/// applies — under v2 (ADR-0025) a parameter register `r < params.len()` is initialized with its
-/// *declared* type `params[r]` (not `Unknown` as in v1). `params.len()` equals the function's arity
-/// (checked up front), so the length is the authoritative parameter-count bound.
-fn classify(map: &FrameMap, r: u32, params: &[ValTy]) -> Option<AbsTy> {
+/// applies — a parameter register `r < params.len()` is initialized with its *declared* type `params[r]`.
+/// `params.len()` equals the function's arity (checked up front), so the length is the authoritative
+/// parameter-count bound.
+fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
     if let Some(t) = map.get(&r) {
         Some(*t)
     } else if (r as usize) < params.len() {
@@ -565,15 +676,37 @@ pub fn verify<'a>(
 }
 
 /// Like [`verify`], but with an explicit [`VerifyLimits`] admissibility budget. The total
-/// instruction count and the fixpoint work are bounded; exceeding either is a controlled
-/// [`VerifyError::ResourceLimitExceeded`].
+/// instruction count, the fixpoint work and the generic budgets are bounded; exceeding one is a
+/// controlled error.
 ///
 /// # Errors
-/// Any [`VerifyError`], including `ResourceLimitExceeded` when the budget is reached.
+/// Any [`VerifyError`], including the budget errors when a limit is reached.
 pub fn verify_with_limits<'a>(
     module: &'a BytecodeModule,
     natives: &'a NativeRegistry,
     limits: &VerifyLimits,
+) -> Result<Verified<'a>, VerifyError> {
+    let mut stats = PhaseStats::default();
+    verify_impl(module, natives, limits, &mut stats)
+}
+
+/// The aggregate-budget consumption recorded after each generic phase (L7 is a single counter shared by
+/// all phases; these snapshots let tests attribute its consumption without adding a phase allowance).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhaseStats {
+    pub(crate) l7_after_growth: u64,
+    pub(crate) l7_after_closure: u64,
+    pub(crate) l5: u64,
+    pub(crate) l7: u64,
+    pub(crate) l9: u64,
+    pub(crate) l10: u64,
+}
+
+pub(crate) fn verify_impl<'a>(
+    module: &'a BytecodeModule,
+    natives: &'a NativeRegistry,
+    limits: &VerifyLimits,
+    stats: &mut PhaseStats,
 ) -> Result<Verified<'a>, VerifyError> {
     let n_consts = module.consts.len();
     let mut obligations = Vec::new();
@@ -586,240 +719,180 @@ pub fn verify_with_limits<'a>(
         });
     }
 
-    // transitional gate (removed once generic verification is implemented): fail-closed reject of any generic construct, before any
-    // typing, so the non-generic typing path below only ever sees a non-generic module.
-    reject_generics(module)?;
-
-    // Type-definition section well-formedness: composite references in range, and the definition graph
-    // is a DAG (no recursive composite types — D-5). Done once, before the per-function analyses.
-    check_type_defs(&module.type_defs)?;
-    // Equatable capability per type-def, derived once over the now-acyclic graph.
-    let type_equatable = compute_type_equatable(&module.type_defs);
-    // Frozen canonical universe (format v4): validate the instance table and precompute each instance's
-    // resolved component types once. For the non-generic subset the serialized table is already the
-    // complete closure (no generated instantiations), so no closure expansion is needed yet.
-    let universe = build_universe(module, &type_equatable)?;
-
-    // Function arities, for validating `Call` against its callee (independent of call order).
-    let func_arities: Vec<u16> = module.functions.iter().map(|f| f.arity).collect();
-    // The static type of each constant (used to type `LoadConst` results).
-    let const_types: Vec<ValTy> = module.consts.entries().iter().map(const_ty).collect();
-
-    // Authoritative signatures (v4): each function's declared parameter/return types, resolved once from
-    // the open-`TypeExpr` signature (closed in the non-generic subset) so the per-function analyses can
-    // (a) type the parameter baseline, (b) type call results from the callee's declared return, and
-    // (c) reject a statically-wrong call argument or return. Signature/arity self-consistency is checked
-    // here, before any dataflow, so the analyses may rely on `params_ty.len() == arity`.
-    let mut func_params: Vec<Vec<ValTy>> = Vec::with_capacity(module.functions.len());
-    let mut func_rets: Vec<ValTy> = Vec::with_capacity(module.functions.len());
-    for (fi, func) in module.functions.iter().enumerate() {
-        if func.params_ty.len() != func.arity as usize {
-            return Err(VerifyError::SignatureArityMismatch {
-                func: fi as u32,
-                declared_params: func.params_ty.len() as u32,
-                arity: u32::from(func.arity),
-            });
-        }
-        let mut ps = Vec::with_capacity(func.params_ty.len());
-        for t in &func.params_ty {
-            ps.push(universe.resolve(t)?);
-        }
-        func_params.push(ps);
-        func_rets.push(universe.resolve(&func.ret_ty)?);
-    }
-
-    let mut work: u64 = 0;
-    for (fi, func) in module.functions.iter().enumerate() {
-        let fi = fi as u32;
-        verify_function(
-            func,
-            fi,
-            n_consts,
-            &func_arities,
-            &func_params,
-            &func_rets,
-            &const_types,
-            &universe,
-            natives,
-            limits,
-            &mut work,
-            &mut obligations,
-        )?;
-    }
-
+    let mut budget = Budget::new(limits);
+    let result = verify_generic_and_functions(
+        module,
+        natives,
+        n_consts,
+        &mut budget,
+        stats,
+        &mut obligations,
+    );
+    stats.l5 = budget.l5;
+    stats.l7 = budget.l7;
+    stats.l9 = budget.l9;
+    stats.l10 = budget.l10;
+    let generated_instances = result?;
     Ok(Verified {
         module,
         natives,
         obligations,
+        generated_instances,
     })
 }
 
-/// Validates the type-definition section: every composite field/payload reference is in range, and the
-/// definition graph is a **DAG** (no direct or indirect recursion — D-5). Iterative DFS (3-color) so a
-/// deep but acyclic chain cannot overflow the stack.
-fn check_type_defs(type_defs: &[TypeDef]) -> Result<(), VerifyError> {
-    let n = type_defs.len();
-    // Adjacency: def i → the type-def indices it references through composite field/payload slots
-    // (closed `App(base, [])` references, v4 non-generic subset). The gate guarantees no open slots here.
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, d) in type_defs.iter().enumerate() {
-        for j in typedef_composite_refs(d) {
-            if j >= n {
-                return Err(VerifyError::TypeDefMalformed {
-                    what: "composite reference index out of range",
-                });
-            }
-            adj[i].push(j);
+/// The generic well-formedness pipeline (fixed order, each step fail-closed) followed by the per-function
+/// analyses. Returns the number of closure-generated instances.
+fn verify_generic_and_functions(
+    module: &BytecodeModule,
+    natives: &NativeRegistry,
+    n_consts: usize,
+    budget: &mut Budget,
+    stats: &mut PhaseStats,
+    obligations: &mut Vec<VmObligation>,
+) -> Result<usize, VerifyError> {
+    let defs = &module.type_defs;
+    // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, every
+    // serialized type expression (scope/arity/base/L4/L5/L10), generic instruction operands.
+    let pre = prepass(module, budget)?;
+    // (2) Definition well-formedness: an acyclic definition graph (nested bases included), then the universal
+    // bound-entailment rule on every application in every slot, with the definition's own bounds as Γ.
+    check_def_graph(defs)?;
+    let mut caps = CapsEval::default();
+    for d in defs {
+        for s in crate::verify_generic::slots(d) {
+            caps.type_expr(defs, s, d.params(), true, budget)?;
         }
     }
-    // 0 = white (unvisited), 1 = gray (on the current path), 2 = black (finished).
-    let mut color = vec![0u8; n];
-    for start in 0..n {
-        if color[start] != 0 {
-            continue;
+    // Growth check over every application site, before the closure (so the closure terminates).
+    growth_check(module, budget)?;
+    stats.l7_after_growth = budget.l7;
+    // (3) Signatures, open tables and call type arguments: universal entailment with the function's bounds
+    // as Γ; each call type argument also discharges the callee's bound on that parameter.
+    for f in &module.functions {
+        let gamma = &f.generic_params;
+        for t in f
+            .params_ty
+            .iter()
+            .chain(std::iter::once(&f.ret_ty))
+            .chain(&f.type_exprs)
+        {
+            caps.type_expr(defs, t, gamma, true, budget)?;
         }
-        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
-        color[start] = 1;
-        while let Some(&(node, idx)) = stack.last() {
-            if idx < adj[node].len() {
-                stack.last_mut().unwrap().1 += 1;
-                let c = adj[node][idx];
-                match color[c] {
-                    0 => {
-                        color[c] = 1;
-                        stack.push((c, 0));
-                    }
-                    1 => {
-                        return Err(VerifyError::TypeDefMalformed {
-                            what: "recursive (cyclic) type definition",
-                        })
-                    }
-                    _ => {}
+        for instr in &f.code {
+            if let Instr::Call { func, targs, .. } = instr {
+                if targs.is_empty() {
+                    continue;
                 }
-            } else {
-                color[node] = 2;
-                stack.pop();
+                let callee = module.functions.get(func.0 as usize).ok_or(
+                    VerifyError::TypeArityMismatch {
+                        what: "call target out of range",
+                    },
+                )?;
+                for (t, bound) in targs.iter().zip(&callee.generic_params) {
+                    let c = caps.type_expr(defs, t, gamma, true, budget)?;
+                    if !c.contains(*bound) {
+                        return Err(VerifyError::BoundNotSatisfied {
+                            what: "call type argument does not satisfy the callee's bound",
+                        });
+                    }
+                }
             }
         }
     }
-    Ok(())
-}
+    // (4) The frozen canonical universe (closure from explicit roots), then every instance's capabilities and
+    // closed bound entailment, then each instance's resolved component types.
+    let frozen = build_closure(module, &pre, budget)?;
+    stats.l7_after_closure = budget.l7;
+    let generated = frozen.entries.len() - frozen.n_serialized;
+    let inst_caps = instance_caps(&frozen, defs, &mut caps, budget)?;
+    let uni = build_universe(frozen, inst_caps, defs, budget)?;
 
-/// The **composite base** type-def indices a type-def references through its field/payload slots
-/// (closed `App(base, [])`, v4 non-generic subset). Primitives contribute no reference. The gate
-/// guarantees slots are closed (`Prim` or zero-arg `App`), so an `App`'s `base` is the full reference.
-fn typedef_composite_refs(def: &TypeDef) -> Vec<usize> {
-    let slots: Vec<&TypeExpr> = match def {
-        TypeDef::Record { fields, .. } => fields.iter().map(|(_, t)| t).collect(),
-        TypeDef::Enum { variants, .. } => variants.iter().flat_map(|v| v.payloads.iter()).collect(),
-    };
-    slots
-        .iter()
-        .filter_map(|t| match t {
-            TypeExpr::App { base, .. } => Some(*base as usize),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Derives, **once**, whether each type-def is `Equatable`: every field / variant-payload component type is
-/// Equatable (all primitives are Equatable; a composite recurses). Memoized per index via an **explicit-stack
-/// post-order** walk — no native recursion — over the graph already proven **acyclic** and in-range by
-/// [`check_type_defs`], so it is O(N + components) and cannot overflow (R3). Called once per module verify.
-fn compute_type_equatable(type_defs: &[TypeDef]) -> Vec<bool> {
-    let n = type_defs.len();
-    let mut eq: Vec<Option<bool>> = vec![None; n];
-    for start in 0..n {
-        if eq[start].is_some() {
+    // Concrete signatures of the non-generic functions (closed; resolved by lookup). A generic function's
+    // signature is never shared across scopes: each caller substitutes its type arguments per call site.
+    let mut nongen: Vec<Option<(Vec<ValTy>, ValTy)>> = Vec::with_capacity(module.functions.len());
+    for f in &module.functions {
+        if f.is_generic() {
+            nongen.push(None);
             continue;
         }
-        let mut stack = vec![start];
-        while let Some(&i) = stack.last() {
-            if eq[i].is_some() {
-                stack.pop();
-                continue;
-            }
-            let refs = typedef_composite_refs(&type_defs[i]);
-            // Resolve any not-yet-computed composite child first (post-order); the acyclic guarantee means
-            // this terminates without a visiting/cycle guard.
-            let pending = refs.iter().copied().find(|&j| eq[j].is_none());
-            if let Some(child) = pending {
-                stack.push(child);
-                continue;
-            }
-            // All composite children resolved: Equatable iff every composite component is Equatable
-            // (primitives are Equatable, so they impose no constraint).
-            let result = refs.iter().all(|&j| eq[j] == Some(true));
-            eq[i] = Some(result);
-            stack.pop();
+        let mut ps = Vec::with_capacity(f.params_ty.len());
+        for t in &f.params_ty {
+            ps.push(uni.resolve_closed(t, budget)?);
+        }
+        let r = uni.resolve_closed(&f.ret_ty, budget)?;
+        nongen.push(Some((ps, r)));
+    }
+    let const_types: Vec<ValTy> = module.consts.entries().iter().map(const_ty).collect();
+    let func_arities: Vec<u16> = module.functions.iter().map(|f| f.arity).collect();
+
+    // Move the budget into the shared generic state for the per-function phase, then hand it back.
+    let mut gen = Gen {
+        defs,
+        uni,
+        caps,
+        budget: Budget::new(budget.limits()),
+    };
+    std::mem::swap(&mut gen.budget, budget);
+    let mut work: u64 = 0;
+    let mut res = Ok(());
+    for (fi, func) in module.functions.iter().enumerate() {
+        let ctx = FnStatic {
+            module,
+            fi: fi as u32,
+            func,
+            pre: &pre,
+            n_consts,
+            func_arities: &func_arities,
+            nongen: &nongen,
+            const_types: &const_types,
+            natives,
+        };
+        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations) {
+            res = Err(e);
+            break;
         }
     }
-    eq.into_iter().map(|o| o.unwrap_or(false)).collect()
+    std::mem::swap(&mut gen.budget, budget);
+    res.map(|()| generated)
 }
 
-// ---- v4 generics: frozen universe + closed resolution (non-generic subset) --------------
-
-/// The `ValTy` of a primitive leaf.
-fn val_ty_of_prim(p: PrimTy) -> ValTy {
-    match p {
-        PrimTy::Unit => ValTy::Unit,
-        PrimTy::Bool => ValTy::Bool,
-        PrimTy::Int => ValTy::Int,
-        PrimTy::Float => ValTy::Float,
-        PrimTy::Str => ValTy::Str,
-    }
-}
-
-/// **transitional fail-closed generic gate (removed once generic verification is implemented).** Rejects any module that uses a generic
-/// construct, because the generic-verification path (frozen-universe closure, growth check, universal
-/// entailment, shared-body verification) is not implemented yet. **Comprehensive by design
-/// (defense in depth):** every generic entry point is covered, so a generic module is always rejected here
-/// and can never fall through to the non-generic typing path (which would mis-handle it). When generic verification
-/// lands, this gate is deleted and replaced by real generic verification.
-fn reject_generics(module: &BytecodeModule) -> Result<(), VerifyError> {
+/// Whether a module uses any **generic** construct: a generic type definition or function, an open or
+/// parameterized type expression in a slot or signature, a function open-type table, call type arguments,
+/// an open construction `TypeRef`, or `ValueEq`/`ValueCmp`. Returns the first construct found. Used by an
+/// executor that does not (yet) implement generic execution to refuse such a module with a controlled
+/// error, independently of verification.
+#[must_use]
+pub fn first_generic_construct(module: &BytecodeModule) -> Option<&'static str> {
     for d in &module.type_defs {
         if !d.params().is_empty() {
-            return Err(VerifyError::UnsupportedGenerics {
-                what: "generic type definition",
-            });
+            return Some("generic type definition");
         }
-        let slots: Vec<&TypeExpr> = match d {
-            TypeDef::Record { fields, .. } => fields.iter().map(|(_, t)| t).collect(),
-            TypeDef::Enum { variants, .. } => {
-                variants.iter().flat_map(|v| v.payloads.iter()).collect()
+        for s in crate::verify_generic::slots(d) {
+            if let Some(what) = open_type_expr(s) {
+                return Some(what);
             }
-        };
-        for s in slots {
-            reject_open_type_expr(s)?;
         }
     }
     for f in &module.functions {
         if !f.generic_params.is_empty() {
-            return Err(VerifyError::UnsupportedGenerics {
-                what: "generic function",
-            });
+            return Some("generic function");
         }
         if !f.type_exprs.is_empty() {
-            return Err(VerifyError::UnsupportedGenerics {
-                what: "function open-type-expr table",
-            });
+            return Some("function open-type-expr table");
         }
         for t in f.params_ty.iter().chain(std::iter::once(&f.ret_ty)) {
-            reject_open_type_expr(t)?;
+            if let Some(what) = open_type_expr(t) {
+                return Some(what);
+            }
         }
         for instr in &f.code {
             match instr {
                 Instr::Call { targs, .. } if !targs.is_empty() => {
-                    return Err(VerifyError::UnsupportedGenerics {
-                        what: "generic call type arguments",
-                    });
+                    return Some("generic call type arguments");
                 }
-                Instr::ValueEq { .. } => {
-                    return Err(VerifyError::UnsupportedGenerics { what: "ValueEq" });
-                }
-                Instr::ValueCmp { .. } => {
-                    return Err(VerifyError::UnsupportedGenerics { what: "ValueCmp" });
-                }
+                Instr::ValueEq { .. } => return Some("ValueEq"),
+                Instr::ValueCmp { .. } => return Some("ValueCmp"),
                 Instr::NewRecord {
                     ty: TypeRef::Open(_),
                     ..
@@ -827,135 +900,35 @@ fn reject_generics(module: &BytecodeModule) -> Result<(), VerifyError> {
                 | Instr::NewEnum {
                     ty: TypeRef::Open(_),
                     ..
-                } => {
-                    return Err(VerifyError::UnsupportedGenerics {
-                        what: "open-TypeRef construction",
-                    });
-                }
+                } => return Some("open-TypeRef construction"),
                 _ => {}
             }
         }
     }
-    Ok(())
+    None
 }
 
-/// Reject a `TypeExpr` that is open (mentions a `Param`) or is a parameterized application (an `App`
-/// with arguments). In the non-generic subset every slot/signature is `Prim` or a zero-arg `App(base, [])`.
-fn reject_open_type_expr(te: &TypeExpr) -> Result<(), VerifyError> {
+/// `Some(what)` if a type expression is open (mentions a `Param`) or a parameterized application (an `App`
+/// with arguments); non-generic code uses only `Prim` and zero-argument `App(base, [])`.
+fn open_type_expr(te: &TypeExpr) -> Option<&'static str> {
     match te {
-        TypeExpr::Prim(_) => Ok(()),
-        TypeExpr::App { args, .. } if args.is_empty() => Ok(()),
-        TypeExpr::Param(_) => Err(VerifyError::UnsupportedGenerics {
-            what: "open type parameter",
-        }),
-        TypeExpr::App { .. } => Err(VerifyError::UnsupportedGenerics {
-            what: "parameterized type application",
-        }),
+        TypeExpr::Prim(_) => None,
+        TypeExpr::App { args, .. } if args.is_empty() => None,
+        TypeExpr::Param(_) => Some("open type parameter"),
+        TypeExpr::App { .. } => Some("parameterized type application"),
     }
 }
 
-/// The resolved, per-instance component types of the frozen universe (non-generic subset). Each
-/// vector is indexed by `TypeInstanceId` (= the module instance-table index). Built once per verify.
-struct Universe {
-    is_record: Vec<bool>,
-    is_enum: Vec<bool>,
-    /// Record instances: the resolved `ValTy` of each field, in declaration order (empty for enums).
-    fields: Vec<Vec<ValTy>>,
-    /// Enum instances: per-variant resolved payload `ValTy`s (empty for records).
-    variants: Vec<Vec<Vec<ValTy>>>,
-    /// Whether each instance's type is `Equatable`.
-    equatable: Vec<bool>,
-    /// Canonical `InstanceEntry` → `TypeInstanceId`, for resolving closed signature/construction types.
-    frozen: HashMap<InstanceEntry, u32>,
-}
+// ---- Closed resolution shared with the VM -------------------------------------------------
 
-impl Universe {
-    /// Resolve a closed signature/operand `TypeExpr` to a `ValTy` against this frozen universe.
-    fn resolve(&self, te: &TypeExpr) -> Result<ValTy, VerifyError> {
-        resolve_closed(te, &self.frozen)
-    }
-}
-
-/// Validate the instance table and precompute each instance's resolved component types (non-generic
-/// subset: every instance is `App(non_generic_base, [])`, so substitution is the identity).
-/// Fails closed on a malformed instance or an unresolved component type.
-fn build_universe(
-    module: &BytecodeModule,
-    type_equatable: &[bool],
-) -> Result<Universe, VerifyError> {
-    let typedefs = &module.type_defs;
-    let n_typedefs = typedefs.len();
-    // Frozen map: canonical `InstanceEntry` → `TypeInstanceId`. The decoder already deduplicated the
-    // table and enforced `InstanceRef < self`, so structural equality is canonical equality.
-    let mut frozen: HashMap<InstanceEntry, u32> = HashMap::new();
-    for (i, e) in module.instances.iter().enumerate() {
-        if (e.base as usize) >= n_typedefs {
-            return Err(VerifyError::InstanceMalformed {
-                what: "instance base out of range",
-            });
-        }
-        if e.args.len() != typedefs[e.base as usize].n_params() {
-            return Err(VerifyError::InstanceMalformed {
-                what: "instance argument count does not match the base's parameter count",
-            });
-        }
-        frozen.insert(e.clone(), i as u32);
-    }
-    let mut is_record = Vec::with_capacity(module.instances.len());
-    let mut is_enum = Vec::with_capacity(module.instances.len());
-    let mut fields = Vec::with_capacity(module.instances.len());
-    let mut variants = Vec::with_capacity(module.instances.len());
-    let mut equatable = Vec::with_capacity(module.instances.len());
-    for e in &module.instances {
-        let g = e.base as usize;
-        equatable.push(type_equatable[g]);
-        match &typedefs[g] {
-            TypeDef::Record { fields: fs, .. } => {
-                is_record.push(true);
-                is_enum.push(false);
-                let mut rf = Vec::with_capacity(fs.len());
-                for (_, te) in fs {
-                    rf.push(resolve_closed(te, &frozen)?);
-                }
-                fields.push(rf);
-                variants.push(Vec::new());
-            }
-            TypeDef::Enum { variants: vs, .. } => {
-                is_record.push(false);
-                is_enum.push(true);
-                fields.push(Vec::new());
-                let mut ev = Vec::with_capacity(vs.len());
-                for v in vs {
-                    let mut pv = Vec::with_capacity(v.payloads.len());
-                    for te in &v.payloads {
-                        pv.push(resolve_closed(te, &frozen)?);
-                    }
-                    ev.push(pv);
-                }
-                variants.push(ev);
-            }
-        }
-    }
-    Ok(Universe {
-        is_record,
-        is_enum,
-        fields,
-        variants,
-        equatable,
-        frozen,
-    })
-}
-
-/// Resolve a **closed** `TypeExpr` (non-generic subset: `Prim` or `App(base, [])`) to a `ValTy`,
-/// canonicalizing a composite and **looking it up** in the frozen table. An absent instance is a
-/// fail-closed `InstanceMalformed` (the verify-time analogue of the runtime `InstanceNotFound`);
-/// an open `Param` is unreachable after the gate but is rejected rather than assumed.
+/// Resolve a **closed** `TypeExpr` to a `ValTy` against a frozen table, canonicalizing a composite and
+/// **looking it up**. An absent instance or an open expression is an error (never a new id).
 fn resolve_closed(
     te: &TypeExpr,
     frozen: &HashMap<InstanceEntry, u32>,
 ) -> Result<ValTy, VerifyError> {
     match te {
-        TypeExpr::Prim(p) => Ok(val_ty_of_prim(*p)),
+        TypeExpr::Prim(p) => Ok(crate::verify_generic::val_ty_of_prim(*p)),
         TypeExpr::App { base, args } => {
             let mut ia = Vec::with_capacity(args.len());
             for a in args {
@@ -972,24 +945,24 @@ fn resolve_closed(
                     what: "type not present in the frozen instance universe",
                 })
         }
-        TypeExpr::Param(_) => Err(VerifyError::UnsupportedGenerics {
-            what: "open type parameter in resolution",
+        TypeExpr::Param(_) => Err(VerifyError::InstanceMalformed {
+            what: "open type in a closed resolution",
         }),
     }
 }
 
-/// A reusable resolver from a module's frozen instance table (the single closed-`TypeExpr`→`ValTy`
-/// resolution used by **both** the verifier and the VM, so the two never diverge). Construct it from a
-/// module whose instance table is already valid (e.g. a `Verified` module), then resolve closed
-/// signature/operand types. A composite resolves to `ValTy::Composite(TypeInstanceId)`; an unresolvable
-/// or open expression yields `None`.
+/// A reusable resolver from a module's serialized instance table (the closed-`TypeExpr`→`ValTy` resolution
+/// the VM uses at call/return/entry boundaries). Construct it from a module whose instance table is already
+/// valid (e.g. a `Verified` module with no generated instances), then resolve closed signature/operand
+/// types. A composite resolves to `ValTy::Composite(TypeInstanceId)`; an unresolvable or open expression
+/// yields `None`.
 pub struct TypeResolver {
     frozen: HashMap<InstanceEntry, u32>,
 }
 
 impl TypeResolver {
     /// Build the resolver from a module's instance table. (No validation — intended for an
-    /// already-verified module; `build_universe` performs the validation during verification.)
+    /// already-verified module.)
     #[must_use]
     pub fn new(module: &BytecodeModule) -> Self {
         let frozen = module
@@ -1002,7 +975,7 @@ impl TypeResolver {
     }
 
     /// Resolve a closed `TypeExpr` to its `ValTy`, or `None` if it is open or references an instance not
-    /// in the frozen table.
+    /// in the table. The recursion follows the expression; a verified module's expressions are depth-bounded.
     #[must_use]
     pub fn resolve(&self, te: &TypeExpr) -> Option<ValTy> {
         resolve_closed(te, &self.frozen).ok()
@@ -1022,35 +995,118 @@ fn closed_arg(
                 what: "non-composite instance argument",
             }),
         },
-        TypeExpr::Param(_) => Err(VerifyError::UnsupportedGenerics {
-            what: "open type parameter argument",
+        TypeExpr::Param(_) => Err(VerifyError::InstanceMalformed {
+            what: "open type in a closed resolution",
         }),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_function(
-    func: &FunctionChunk,
+// ---- Per-function verification -------------------------------------------------------------
+
+/// The read-only inputs of one function's verification.
+struct FnStatic<'a> {
+    module: &'a BytecodeModule,
     fi: u32,
+    func: &'a FunctionChunk,
+    pre: &'a Prepass,
     n_consts: usize,
-    func_arities: &[u16],
-    func_params: &[Vec<ValTy>],
-    func_rets: &[ValTy],
-    const_types: &[ValTy],
-    universe: &Universe,
-    natives: &NativeRegistry,
-    limits: &VerifyLimits,
+    func_arities: &'a [u16],
+    nongen: &'a [Option<(Vec<ValTy>, ValTy)>],
+    const_types: &'a [ValTy],
+    natives: &'a NativeRegistry,
+}
+
+/// The function-scoped typing state: the scope (bounds + symbolic arena), the parameter baseline and
+/// declared return type in that scope, the substituted signature of each call to a generic callee, and the
+/// canonical type of each open construction operand.
+struct FnTypes<'m> {
+    sc: Scope<'m>,
+    params: Vec<VTy>,
+    ret: VTy,
+    call_sigs: HashMap<usize, (Vec<VTy>, VTy)>,
+    open_tys: HashMap<u32, VTy>,
+}
+
+impl<'m> FnTypes<'m> {
+    fn generic(&self) -> bool {
+        self.sc.generic
+    }
+}
+
+/// Builds the function's typing state: its signature in its own scope (a generic function's parameters
+/// are `Param(k)`; a non-generic function's are the resolved concrete types), each generic call site's
+/// substituted callee signature (callee `Param(j)` ↦ the caller-scoped type argument `j`), and each open
+/// construction type. All canonicalization is charged to L7 (and node creation to L5/L10).
+fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>, VerifyError> {
+    let f = st.func;
+    let mut sc = Scope::new(&f.generic_params);
+    let env: Vec<VTy> = (0..f.generic_params.len() as u16).map(VTy::Param).collect();
+    let (params, ret) = match &st.nongen[st.fi as usize] {
+        Some((ps, r)) => (ps.iter().map(|v| VTy::C(*v)).collect(), VTy::C(*r)),
+        None => {
+            let mut ps = Vec::with_capacity(f.params_ty.len());
+            for t in &f.params_ty {
+                ps.push(gen.canon(&mut sc, t, &env)?);
+            }
+            let r = gen.canon(&mut sc, &f.ret_ty, &env)?;
+            (ps, r)
+        }
+    };
+    let mut call_sigs = HashMap::new();
+    for &pc in &st.pre.gcalls[st.fi as usize] {
+        if let Some(Instr::Call { func, targs, .. }) = f.code.get(pc) {
+            let callee =
+                st.module
+                    .functions
+                    .get(func.0 as usize)
+                    .ok_or(VerifyError::TypeArityMismatch {
+                        what: "call target out of range",
+                    })?;
+            let mut cenv = Vec::with_capacity(targs.len());
+            for t in targs {
+                cenv.push(gen.canon(&mut sc, t, &env)?);
+            }
+            let mut cps = Vec::with_capacity(callee.params_ty.len());
+            for t in &callee.params_ty {
+                cps.push(gen.canon(&mut sc, t, &cenv)?);
+            }
+            let cr = gen.canon(&mut sc, &callee.ret_ty, &cenv)?;
+            call_sigs.insert(pc, (cps, cr));
+        }
+    }
+    let mut open_tys = HashMap::new();
+    for &e in &st.pre.opens[st.fi as usize] {
+        let te = f
+            .type_exprs
+            .get(e as usize)
+            .ok_or(VerifyError::TypeArityMismatch {
+                what: "open-TypeExpr index out of range",
+            })?;
+        let t = gen.canon(&mut sc, te, &env)?;
+        open_tys.insert(e, t);
+    }
+    Ok(FnTypes {
+        sc,
+        params,
+        ret,
+        call_sigs,
+        open_tys,
+    })
+}
+
+fn verify_function<'m>(
+    st: &FnStatic<'m>,
+    gen: &mut Gen<'m, '_>,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
+    let func = st.func;
+    let fi = st.fi;
     let n = func.code.len();
     if n == 0 {
         return Err(VerifyError::EmptyFunctionCode { func: fi });
     }
     let nreg = func.num_registers;
-    // This function's own parameter types (the typed baseline) and declared return type.
-    let params = &func_params[fi as usize];
-    let ret = func_rets[fi as usize];
 
     // (1) Structural validity of every instruction, including unreachable ones.
     for (pc, instr) in func.code.iter().enumerate() {
@@ -1060,42 +1116,29 @@ fn verify_function(
             pc as u32,
             n,
             nreg,
-            n_consts,
-            func_arities,
-            natives,
+            st.n_consts,
+            st.func_arities,
+            st.natives,
         )?;
     }
 
     // (2) Control flow: reachability + no invalid fallthrough past the code.
     let reachable = analyze_reachability(func, fi)?;
 
-    // (3)+(4) Definite initialization (fixpoint, budgeted) and static type checks. The parameter
-    // baseline and call-result types come from the v2 signatures.
-    let in_states = init_fixpoint(
-        func,
-        &reachable,
-        params,
-        const_types,
-        func_rets,
-        universe,
-        natives,
-        limits,
-        work,
-    )?;
+    // (3)+(4) Function-scoped types, definite initialization (fixpoint, budgeted) and static type checks.
+    let mut ft = fn_types(st, gen)?;
+    let limits = *gen.budget.limits();
+    let in_states = init_fixpoint(st, gen, &mut ft, &reachable, &limits, work)?;
     check_reads_and_types(
-        func,
-        fi,
-        ret,
+        st,
+        gen,
+        &mut ft,
         &reachable,
         &in_states,
-        params,
-        func_params,
-        universe,
-        limits,
+        &limits,
         work,
         obligations,
     )?;
-
     Ok(())
 }
 
@@ -1273,18 +1316,15 @@ fn analyze_reachability(func: &FunctionChunk, fi: u32) -> Result<Vec<bool>, Veri
 /// to the entry instruction** — are handled by iterating to a fixpoint. The entry's in-state is
 /// seeded empty and is itself meet-updated if a backedge targets it, which correctly requires a
 /// register read at the header to be initialized on the entry path **and** every backedge.
-#[allow(clippy::too_many_arguments)]
-fn init_fixpoint(
-    func: &FunctionChunk,
+fn init_fixpoint<'m>(
+    st: &FnStatic<'m>,
+    gen: &mut Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
     reachable: &[bool],
-    params: &[ValTy],
-    const_types: &[ValTy],
-    func_rets: &[ValTy],
-    universe: &Universe,
-    natives: &NativeRegistry,
     limits: &VerifyLimits,
     work: &mut u64,
 ) -> Result<Vec<Option<FrameMap>>, VerifyError> {
+    let func = st.func;
     let n = func.code.len();
 
     // in_states[0] = entry (empty: only the parameter baseline, which is implicit). Other reachable
@@ -1307,15 +1347,7 @@ fn init_fixpoint(
         // meet over each successor, each proportional to the frame-map size. Charge `1 + entries`
         // per successor meet so the budget tracks real analysis work (clones/intersections), not the
         // visit count alone.
-        let out = transfer(
-            &func.code[pc],
-            &in_map,
-            params,
-            const_types,
-            func_rets,
-            universe,
-            natives,
-        );
+        let out = transfer(st, gen, ft, pc, &func.code[pc], &in_map)?;
         let visit_cost = 1 + (out.len() as u64) * (successors(&func.code[pc], pc).len() as u64);
         *work = work.saturating_add(visit_cost.max(1));
         if *work > limits.max_fixpoint_work {
@@ -1339,38 +1371,39 @@ fn init_fixpoint(
 
 /// The out-state of an instruction: its in-state with the destination register (if any) recorded as
 /// initialized with the instruction's result type. (Read legality is checked separately, after the
-/// fixpoint.) `params` lets `Move` propagate a parameter's declared type; `func_rets`/`natives` let a
-/// call result take its callee's declared return type (v2, ADR-0025) — never `Unknown` now.
-fn transfer(
+/// fixpoint.) A call result takes the callee's declared return type — substituted with the call's type
+/// arguments for a generic callee — and a component read takes the substituted component type.
+fn transfer<'m>(
+    st: &FnStatic<'m>,
+    gen: &mut Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
+    pc: usize,
     instr: &Instr,
     in_map: &FrameMap,
-    params: &[ValTy],
-    const_types: &[ValTy],
-    func_rets: &[ValTy],
-    universe: &Universe,
-    natives: &NativeRegistry,
-) -> FrameMap {
+) -> Result<FrameMap, VerifyError> {
     let mut out = in_map.clone();
+    let known = |t: VTy| AbsTy::Ty(t);
     match *instr {
         Instr::LoadConst { dst, k } => {
             // The constant index was validated structurally, so this lookup is in range; the result
             // register takes the constant's static type.
-            let ty = const_types
+            let ty = st
+                .const_types
                 .get(k.0 as usize)
-                .map_or(AbsTy::Unknown, |t| AbsTy::Ty(*t));
+                .map_or(AbsTy::Unknown, |t| known(VTy::C(*t)));
             out.insert(dst.0, ty);
         }
         Instr::Move { dst, src } => {
-            // Propagate the source's type: a body write (in the map) or the typed parameter baseline;
-            // an uninitialized source yields `Unknown` here but is rejected in the read pass.
-            let ty = classify(&out, src.0, params).unwrap_or(AbsTy::Unknown);
+            // Propagate the source's exact type: a body write (in the map) or the typed parameter
+            // baseline; an uninitialized source yields `Unknown` here but is rejected in the read pass.
+            let ty = classify(&out, src.0, &ft.params).unwrap_or(AbsTy::Unknown);
             out.insert(dst.0, ty);
         }
         Instr::IntArith { dst, .. } | Instr::NegInt { dst, .. } => {
-            out.insert(dst.0, AbsTy::Ty(ValTy::Int));
+            out.insert(dst.0, known(VTy::C(ValTy::Int)));
         }
         Instr::FloatArith { dst, .. } | Instr::NegFloat { dst, .. } => {
-            out.insert(dst.0, AbsTy::Ty(ValTy::Float));
+            out.insert(dst.0, known(VTy::C(ValTy::Float)));
         }
         Instr::Not { dst, .. }
         | Instr::IntCmp { dst, .. }
@@ -1380,55 +1413,53 @@ fn transfer(
         | Instr::CompositeEq { dst, .. }
         | Instr::ValueEq { dst, .. }
         | Instr::ValueCmp { dst, .. } => {
-            // All comparison/equality ops produce a `Bool`. `ValueEq`/`ValueCmp` are rejected by the
-            // transitional generic gate before verification reaches here; their dataflow result is still well-defined.
-            out.insert(dst.0, AbsTy::Ty(ValTy::Bool));
+            // All comparison/equality ops produce a `Bool`.
+            out.insert(dst.0, known(VTy::C(ValTy::Bool)));
         }
         Instr::Call { dst, func, .. } => {
-            // v2: the callee's declared return type is authoritative. The callee index was validated
-            // structurally, so the lookup is in range. The VM enforces the callee actually returns
-            // this type (return-boundary check), so trusting it here is sound.
-            let ty = func_rets
-                .get(func.0 as usize)
-                .map_or(AbsTy::Unknown, |t| AbsTy::Ty(*t));
+            // The callee's declared return type is authoritative (the VM enforces it at the return
+            // boundary). A generic callee's return was substituted per call site in this scope.
+            let ty = match ft.call_sigs.get(&pc) {
+                Some((_, r)) => known(*r),
+                None => st
+                    .nongen
+                    .get(func.0 as usize)
+                    .and_then(|s| s.as_ref())
+                    .map_or(AbsTy::Unknown, |(_, r)| known(VTy::C(*r))),
+            };
             out.insert(dst.0, ty);
         }
         Instr::CallNative { dst, native, .. } => {
             // The native's declared return type (from the injected registry) is authoritative; the VM
             // enforces the implementation's return contract. Index validated structurally.
-            let ty = natives
+            let ty = st
+                .natives
                 .get(native.0 as usize)
-                .map_or(AbsTy::Unknown, |s| AbsTy::Ty(s.ret));
+                .map_or(AbsTy::Unknown, |s| known(VTy::C(s.ret)));
             out.insert(dst.0, ty);
         }
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
-        // Composite ops (v4): record the destination's result type for the dataflow fixpoint.
-        // (Full operand/field-type verification is enforced in `check_reads_and_types`.) A runtime
-        // composite's `type_idx` is its `TypeInstanceId`, so `ValTy::Composite` carries the instance id.
         Instr::NewRecord { dst, ty, .. } | Instr::NewEnum { dst, ty, .. } => {
-            // The transitional generic gate guarantees `ty` is `TypeRef::Instance`; `Open` yields `Unknown` (unreachable).
             let abs = match ty {
-                TypeRef::Instance(i) => AbsTy::Ty(ValTy::Composite(i)),
-                TypeRef::Open(_) => AbsTy::Unknown,
+                TypeRef::Instance(i) => known(VTy::C(ValTy::Composite(i))),
+                TypeRef::Open(e) => ft.open_tys.get(&e).map_or(AbsTy::Unknown, |t| known(*t)),
             };
             out.insert(dst.0, abs);
         }
         Instr::GetTag { dst, .. } => {
-            out.insert(dst.0, AbsTy::Ty(ValTy::Int));
+            out.insert(dst.0, known(VTy::C(ValTy::Int)));
         }
         Instr::GetField {
             dst,
             src,
             field_idx,
         } => {
-            // Result type = the resolved field type of the source instance, when `src` is a record
-            // instance and the field index is in range; otherwise `Unknown` (the read/type pass reports it).
-            let ty = match classify(&out, src.0, params) {
-                Some(AbsTy::Ty(ValTy::Composite(ti))) => universe
-                    .fields
-                    .get(ti as usize)
-                    .and_then(|fs| fs.get(field_idx as usize))
-                    .map_or(AbsTy::Unknown, |t| AbsTy::Ty(*t)),
+            // Result = the source's field type (substituted for a symbolic source); otherwise `Unknown`
+            // (the read/type pass reports the contract violation).
+            let ty = match classify(&out, src.0, &ft.params) {
+                Some(AbsTy::Ty(t)) => gen
+                    .component(&mut ft.sc, t, u32::MAX, u32::from(field_idx))?
+                    .map_or(AbsTy::Unknown, known),
                 _ => AbsTy::Unknown,
             };
             out.insert(dst.0, ty);
@@ -1439,92 +1470,95 @@ fn transfer(
             variant,
             slot,
         } => {
-            let ty = match classify(&out, src.0, params) {
-                Some(AbsTy::Ty(ValTy::Composite(ti))) => universe
-                    .variants
-                    .get(ti as usize)
-                    .and_then(|vs| vs.get(variant as usize))
-                    .and_then(|p| p.get(slot as usize))
-                    .map_or(AbsTy::Unknown, |t| AbsTy::Ty(*t)),
+            let ty = match classify(&out, src.0, &ft.params) {
+                Some(AbsTy::Ty(t)) => gen
+                    .component(&mut ft.sc, t, u32::from(variant), u32::from(slot))?
+                    .map_or(AbsTy::Unknown, known),
                 _ => AbsTy::Unknown,
             };
             out.insert(dst.0, ty);
         }
         Instr::SetField { .. } | Instr::MatchDispatch { .. } => {}
     }
-    out
+    Ok(out)
 }
 
 // ---- (3)+(4) Read legality and static type checks ---------------------------------------
 
+/// Whether a composite type's definition is a record (`Some(true)`), an enum (`Some(false)`), or the type
+/// is not a composite (`None`).
+fn record_kind(def: Option<&TypeDef>) -> Option<bool> {
+    def.map(|d| matches!(d, TypeDef::Record { .. }))
+}
+
 /// Verifies one composite-type instruction against the **bytecode** contract: the operand is a composite
-/// of the expected kind, every type-def/field/variant/payload index is in range, a constructor's arity
-/// matches its definition, and each field/payload value's static type matches the declared one. It does
-/// **not** check binding mutability (`let`/`var`) — that is a semantic-analysis concern and is not
-/// represented in the bytecode, so the verifier never presumes it (CTO note). `GetPayload`'s actual
+/// (concrete instance or symbolic application) of the expected kind, every field/variant/payload index is
+/// in range, a constructor's arity matches its definition, and each field/payload value's static type
+/// **equals** the declared (substituted) one. It does **not** check binding mutability (`let`/`var`) —
+/// that is a semantic-analysis concern and is not represented in the bytecode. `GetPayload`'s actual
 /// variant-tag match is a runtime guard (the value may hold any variant); the verifier checks only that
 /// the named variant/slot exist.
-fn check_composite_op(
+fn check_composite_op<'m>(
+    gen: &mut Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
     instr: &Instr,
     state: &FrameMap,
-    params: &[ValTy],
-    universe: &Universe,
     fi: u32,
     pc: u32,
 ) -> Result<(), VerifyError> {
     let err = |what: &'static str| VerifyError::CompositeContract { func: fi, pc, what };
-    // The `TypeInstanceId` of an initialized composite register, or a contract error.
-    let composite_idx = |reg: u32| -> Result<u32, VerifyError> {
-        require_init(state, params, reg, fi, pc)?;
-        match classify(state, reg, params) {
-            Some(AbsTy::Ty(ValTy::Composite(ti))) => Ok(ti),
+    // The static type of an initialized composite register, or a contract error.
+    let composite = |ft: &FnTypes, gen: &Gen, reg: u32| -> Result<VTy, VerifyError> {
+        require_init(state, &ft.params, reg, fi, pc)?;
+        match classify(state, reg, &ft.params) {
+            Some(AbsTy::Ty(t)) if gen.comp_def(&ft.sc, t).is_some() => Ok(t),
             Some(AbsTy::Ty(_)) => Err(err("operand is not a composite")),
             _ => Err(err("operand type is unknown")),
         }
     };
-    let check_value_ty = |reg: u32, declared: ValTy| -> Result<(), VerifyError> {
-        require_init(state, params, reg, fi, pc)?;
-        if classify(state, reg, params) == Some(AbsTy::Ty(declared)) {
+    let check_value_ty = |ft: &FnTypes, reg: u32, declared: VTy| -> Result<(), VerifyError> {
+        require_init(state, &ft.params, reg, fi, pc)?;
+        if classify(state, reg, &ft.params) == Some(AbsTy::Ty(declared)) {
             Ok(())
         } else {
             Err(err("field/payload value has the wrong type"))
         }
     };
-    // The construction instance id of a `NewRecord`/`NewEnum` `TypeRef` (the gate guarantees `Instance`).
-    let construct_idx = |ty: &TypeRef| -> Result<usize, VerifyError> {
-        match ty {
-            TypeRef::Instance(i) => {
-                let i = *i as usize;
-                if i >= universe.fields.len() {
-                    return Err(err("construction instance index out of range"));
-                }
-                Ok(i)
-            }
-            TypeRef::Open(_) => Err(err(
-                "open-TypeRef construction is not supported in this build",
-            )),
+    let construct_ty = |ft: &FnTypes, ty: &TypeRef| -> Result<VTy, VerifyError> {
+        match *ty {
+            TypeRef::Instance(i) => Ok(VTy::C(ValTy::Composite(i))),
+            TypeRef::Open(e) => ft
+                .open_tys
+                .get(&e)
+                .copied()
+                .ok_or_else(|| err("open-TypeExpr index out of range")),
         }
     };
     match instr {
         Instr::NewRecord { ty, field_regs, .. } => {
-            let i = construct_idx(ty)?;
-            if !universe.is_record[i] {
+            let t = construct_ty(ft, ty)?;
+            let Some(TypeDef::Record { fields, .. }) = gen.comp_def(&ft.sc, t) else {
                 return Err(err("NewRecord on a non-record type"));
-            }
-            let fields = &universe.fields[i];
+            };
             if field_regs.len() != fields.len() {
                 return Err(err("record constructor arity mismatch"));
             }
-            for (reg, declared) in field_regs.iter().zip(fields.iter()) {
-                check_value_ty(reg.0, *declared)?;
+            for (j, reg) in field_regs.iter().enumerate() {
+                let declared = gen
+                    .component(&mut ft.sc, t, u32::MAX, j as u32)?
+                    .ok_or_else(|| err("field index out of range"))?;
+                check_value_ty(ft, reg.0, declared)?;
             }
         }
         Instr::GetField { src, field_idx, .. } => {
-            let ti = composite_idx(src.0)? as usize;
-            if !universe.is_record[ti] {
+            let t = composite(ft, gen, src.0)?;
+            if record_kind(gen.comp_def(&ft.sc, t)) != Some(true) {
                 return Err(err("GetField on a non-record"));
             }
-            if (*field_idx as usize) >= universe.fields[ti].len() {
+            if gen
+                .component(&mut ft.sc, t, u32::MAX, u32::from(*field_idx))?
+                .is_none()
+            {
                 return Err(err("field index out of range"));
             }
         }
@@ -1533,14 +1567,14 @@ fn check_composite_op(
             field_idx,
             value,
         } => {
-            let ti = composite_idx(target.0)? as usize;
-            if !universe.is_record[ti] {
+            let t = composite(ft, gen, target.0)?;
+            if record_kind(gen.comp_def(&ft.sc, t)) != Some(true) {
                 return Err(err("SetField on a non-record"));
             }
-            let declared = *universe.fields[ti]
-                .get(*field_idx as usize)
+            let declared = gen
+                .component(&mut ft.sc, t, u32::MAX, u32::from(*field_idx))?
                 .ok_or_else(|| err("field index out of range"))?;
-            check_value_ty(value.0, declared)?;
+            check_value_ty(ft, value.0, declared)?;
         }
         Instr::NewEnum {
             ty,
@@ -1548,36 +1582,42 @@ fn check_composite_op(
             arg_regs,
             ..
         } => {
-            let i = construct_idx(ty)?;
-            if !universe.is_enum[i] {
+            let t = construct_ty(ft, ty)?;
+            let Some(TypeDef::Enum { variants, .. }) = gen.comp_def(&ft.sc, t) else {
                 return Err(err("NewEnum on a non-enum type"));
-            }
-            let payloads = universe.variants[i]
+            };
+            let n_payloads = variants
                 .get(*variant as usize)
-                .ok_or_else(|| err("variant index out of range"))?;
-            if arg_regs.len() != payloads.len() {
+                .ok_or_else(|| err("variant index out of range"))?
+                .payloads
+                .len();
+            if arg_regs.len() != n_payloads {
                 return Err(err("enum constructor arity mismatch"));
             }
-            for (reg, declared) in arg_regs.iter().zip(payloads.iter()) {
-                check_value_ty(reg.0, *declared)?;
+            for (j, reg) in arg_regs.iter().enumerate() {
+                let declared = gen
+                    .component(&mut ft.sc, t, u32::from(*variant), j as u32)?
+                    .ok_or_else(|| err("payload slot out of range"))?;
+                check_value_ty(ft, reg.0, declared)?;
             }
         }
         Instr::GetTag { src, .. } => {
-            let ti = composite_idx(src.0)? as usize;
-            if !universe.is_enum[ti] {
+            let t = composite(ft, gen, src.0)?;
+            if record_kind(gen.comp_def(&ft.sc, t)) != Some(false) {
                 return Err(err("GetTag on a non-enum"));
             }
         }
         Instr::GetPayload {
             src, variant, slot, ..
         } => {
-            let ti = composite_idx(src.0)? as usize;
-            if !universe.is_enum[ti] {
+            let t = composite(ft, gen, src.0)?;
+            let Some(TypeDef::Enum { variants, .. }) = gen.comp_def(&ft.sc, t) else {
                 return Err(err("GetPayload on a non-enum"));
-            }
-            let payloads = universe.variants[ti]
+            };
+            let payloads = &variants
                 .get(*variant as usize)
-                .ok_or_else(|| err("variant index out of range"))?;
+                .ok_or_else(|| err("variant index out of range"))?
+                .payloads;
             if (*slot as usize) >= payloads.len() {
                 return Err(err("payload slot out of range"));
             }
@@ -1585,11 +1625,11 @@ fn check_composite_op(
         Instr::MatchDispatch {
             scrutinee, arms, ..
         } => {
-            let ti = composite_idx(scrutinee.0)? as usize;
-            if !universe.is_enum[ti] {
+            let t = composite(ft, gen, scrutinee.0)?;
+            let Some(TypeDef::Enum { variants, .. }) = gen.comp_def(&ft.sc, t) else {
                 return Err(err("match on a non-enum"));
-            }
-            let n_variants = universe.variants[ti].len();
+            };
+            let n_variants = variants.len();
             for (tag, _) in arms {
                 if (*tag as usize) >= n_variants {
                     return Err(err("match arm tag out of range"));
@@ -1597,14 +1637,15 @@ fn check_composite_op(
             }
         }
         Instr::CompositeEq { a, b, .. } => {
-            // Both operands must be composites of the SAME canonical instance type (nominal
-            // compatibility, consistent with sema `lt == rt`), and that type must be Equatable.
-            let ta = composite_idx(a.0)?;
-            let tb = composite_idx(b.0)?;
+            // Both operands must be composites of the SAME canonical type (concrete instance id, or the
+            // same symbolic application), and that type must be Equatable in this scope.
+            let ta = composite(ft, gen, a.0)?;
+            let tb = composite(ft, gen, b.0)?;
             if ta != tb {
                 return Err(err("CompositeEq operands are different composite types"));
             }
-            if !universe.equatable[ta as usize] {
+            let caps = gen.caps_of(&mut ft.sc, ta)?;
+            if !caps.contains(CapabilityBits::EQUATABLE) {
                 return Err(err("CompositeEq on a non-Equatable composite type"));
             }
         }
@@ -1613,20 +1654,53 @@ fn check_composite_op(
     Ok(())
 }
 
+/// The `ValueEq`/`ValueCmp` rule: both operands initialized with a **known** static type, the **same**
+/// type exactly (exact operand-type equality — two distinct types that each provide the capability are
+/// rejected), and that type provides the required capability in this scope (a type parameter only through
+/// its declared bounds).
 #[allow(clippy::too_many_arguments)]
-fn check_reads_and_types(
-    func: &FunctionChunk,
+fn check_value_op<'m>(
+    gen: &mut Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
+    state: &FrameMap,
+    a: u32,
+    b: u32,
+    needed: CapabilityBits,
+    op: &'static str,
     fi: u32,
-    ret: ValTy,
+    pc: u32,
+) -> Result<(), VerifyError> {
+    require_init(state, &ft.params, a, fi, pc)?;
+    require_init(state, &ft.params, b, fi, pc)?;
+    let (ta, tb) = match (
+        classify(state, a, &ft.params),
+        classify(state, b, &ft.params),
+    ) {
+        (Some(AbsTy::Ty(ta)), Some(AbsTy::Ty(tb))) => (ta, tb),
+        _ => return Err(VerifyError::OperandTypeMismatch { what: op }),
+    };
+    if ta != tb {
+        return Err(VerifyError::OperandTypeMismatch { what: op });
+    }
+    if !gen.caps_of(&mut ft.sc, ta)?.contains(needed) {
+        return Err(VerifyError::CapabilityNotAvailable { what: op });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_reads_and_types<'m>(
+    st: &FnStatic<'m>,
+    gen: &mut Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
     reachable: &[bool],
     in_states: &[Option<FrameMap>],
-    params: &[ValTy],
-    func_params: &[Vec<ValTy>],
-    universe: &Universe,
     limits: &VerifyLimits,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
+    let func = st.func;
+    let fi = st.fi;
     let empty = FrameMap::new();
     for (pc, instr) in func.code.iter().enumerate() {
         if !reachable[pc] {
@@ -1649,6 +1723,7 @@ fn check_reads_and_types(
         // A reachable node always has a computed in-state; fall back conservatively otherwise.
         let state = in_states[pc].as_ref().unwrap_or(&empty);
         let pcu = pc as u32;
+        let generic = ft.generic();
         // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
         if matches!(
             instr,
@@ -1661,52 +1736,162 @@ fn check_reads_and_types(
                 | Instr::MatchDispatch { .. }
                 | Instr::CompositeEq { .. }
         ) {
-            check_composite_op(instr, state, params, universe, fi, pcu)?;
+            check_composite_op(gen, ft, instr, state, fi, pcu)?;
             continue;
         }
+        let params = &ft.params;
         match *instr {
             Instr::LoadConst { .. } | Instr::Jump { .. } => {}
             Instr::Return { src } => {
-                check_return(state, params, ret, src.map(|r| r.0), fi, pcu, obligations)?;
+                check_return(
+                    state,
+                    params,
+                    ft.ret,
+                    src.map(|r| r.0),
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::Move { src, .. } => {
                 require_init(state, params, src.0, fi, pcu)?;
             }
-            Instr::IntArith { a, b, .. } => {
-                require_ty(state, params, a.0, ValTy::Int, fi, pcu, obligations)?;
-                require_ty(state, params, b.0, ValTy::Int, fi, pcu, obligations)?;
+            Instr::IntArith { a, b, .. } | Instr::IntCmp { a, b, .. } => {
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Int,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
+                require_ty(
+                    state,
+                    params,
+                    b.0,
+                    ValTy::Int,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
-            Instr::FloatArith { a, b, .. } => {
-                require_ty(state, params, a.0, ValTy::Float, fi, pcu, obligations)?;
-                require_ty(state, params, b.0, ValTy::Float, fi, pcu, obligations)?;
+            Instr::FloatArith { a, b, .. } | Instr::FloatCmp { a, b, .. } => {
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Float,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
+                require_ty(
+                    state,
+                    params,
+                    b.0,
+                    ValTy::Float,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::NegInt { a, .. } => {
-                require_ty(state, params, a.0, ValTy::Int, fi, pcu, obligations)?
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Int,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::NegFloat { a, .. } => {
-                require_ty(state, params, a.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Float,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::Not { a, .. } => {
-                require_ty(state, params, a.0, ValTy::Bool, fi, pcu, obligations)?
-            }
-            Instr::IntCmp { a, b, .. } => {
-                require_ty(state, params, a.0, ValTy::Int, fi, pcu, obligations)?;
-                require_ty(state, params, b.0, ValTy::Int, fi, pcu, obligations)?;
-            }
-            Instr::FloatCmp { a, b, .. } => {
-                require_ty(state, params, a.0, ValTy::Float, fi, pcu, obligations)?;
-                require_ty(state, params, b.0, ValTy::Float, fi, pcu, obligations)?;
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Bool,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::BoolEq { a, b, .. } => {
-                require_ty(state, params, a.0, ValTy::Bool, fi, pcu, obligations)?;
-                require_ty(state, params, b.0, ValTy::Bool, fi, pcu, obligations)?;
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Bool,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
+                require_ty(
+                    state,
+                    params,
+                    b.0,
+                    ValTy::Bool,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::StrEq { a, b, .. } => {
-                require_ty(state, params, a.0, ValTy::Str, fi, pcu, obligations)?;
-                require_ty(state, params, b.0, ValTy::Str, fi, pcu, obligations)?;
+                require_ty(
+                    state,
+                    params,
+                    a.0,
+                    ValTy::Str,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
+                require_ty(
+                    state,
+                    params,
+                    b.0,
+                    ValTy::Str,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::JumpIfFalse { cond, .. } => {
-                require_ty(state, params, cond.0, ValTy::Bool, fi, pcu, obligations)?;
+                require_ty(
+                    state,
+                    params,
+                    cond.0,
+                    ValTy::Bool,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
             }
             Instr::Call {
                 base,
@@ -1714,24 +1899,55 @@ fn check_reads_and_types(
                 func: callee,
                 ..
             } => {
-                // Index/arity/arg-range validated structurally; here, args must be initialized and —
-                // v2 (ADR-0025) — their types reconciled against the callee's declared parameters.
+                // Index/arity/arg-range validated structurally; here, args must be initialized and
+                // their types reconciled against the callee's declared parameters — substituted with the
+                // call's type arguments (in this scope) for a generic callee.
                 require_args_init(state, params, base.0, argc, fi, pcu)?;
-                let callee_params = &func_params[callee.0 as usize];
+                let callee_params: Vec<VTy> = match ft.call_sigs.get(&pc) {
+                    Some((ps, _)) => ps.clone(),
+                    None => match st.nongen.get(callee.0 as usize).and_then(|s| s.as_ref()) {
+                        Some((ps, _)) => ps.iter().map(|v| VTy::C(*v)).collect(),
+                        None => {
+                            return Err(VerifyError::TypeArityMismatch {
+                                what: "generic callee without a substituted call signature",
+                            })
+                        }
+                    },
+                };
                 check_call_arg_types(
                     state,
                     params,
                     base.0,
                     argc,
-                    callee_params,
+                    &callee_params,
+                    generic,
                     fi,
                     pcu,
                     obligations,
                 )?;
                 // The result type is statically known (callee's declared return) → no obligation.
             }
-            Instr::CallNative { base, argc, .. } => {
+            Instr::CallNative {
+                native, base, argc, ..
+            } => {
                 require_args_init(state, params, base.0, argc, fi, pcu)?;
+                // An argument with an abstract static type must provide the native's required
+                // capabilities (e.g. `print` needs `Printable`): its concrete type is only known per
+                // instantiation, so the requirement is discharged statically through the bounds.
+                let need = st
+                    .natives
+                    .get(native.0 as usize)
+                    .map_or(CapabilityBits::empty(), |s| s.arg_caps);
+                for i in 0..u32::from(argc) {
+                    if let Some(AbsTy::Ty(t)) = classify(state, base.0 + i, &ft.params) {
+                        if gen.is_abstract(&ft.sc, t) && !gen.caps_of(&mut ft.sc, t)?.contains(need)
+                        {
+                            return Err(VerifyError::CapabilityNotAvailable {
+                                what: "native argument of an abstract type lacks a required capability",
+                            });
+                        }
+                    }
+                }
                 // Native parameter types are not in the signature (e.g. variadic `print` accepts any
                 // printable argument, BC-05); the VM checks each argument against the native's runtime
                 // contract. Recorded as one aggregate obligation per call (BC-04 bulk accounting).
@@ -1745,18 +1961,34 @@ fn check_reads_and_types(
                 }
                 // The native result type is known from the registry → no obligation.
             }
-            // v4 value-polymorphic ops are rejected up-front by the transitional generic gate (generic verification is
-            // generic verification). This arm is defense-in-depth (defense in depth): if the gate were ever bypassed, these
-            // fail closed here rather than being silently accepted without same-type/Equatable/Comparable
-            // verification. Replaced by real verification once generic verification is implemented.
-            Instr::ValueEq { .. } => {
-                return Err(VerifyError::UnsupportedGenerics { what: "ValueEq" });
+            Instr::ValueEq { a, b, .. } => {
+                check_value_op(
+                    gen,
+                    ft,
+                    state,
+                    a.0,
+                    b.0,
+                    CapabilityBits::EQUATABLE,
+                    "ValueEq",
+                    fi,
+                    pcu,
+                )?;
             }
-            Instr::ValueCmp { .. } => {
-                return Err(VerifyError::UnsupportedGenerics { what: "ValueCmp" });
+            Instr::ValueCmp { a, b, .. } => {
+                check_value_op(
+                    gen,
+                    ft,
+                    state,
+                    a.0,
+                    b.0,
+                    CapabilityBits::COMPARABLE,
+                    "ValueCmp",
+                    fi,
+                    pcu,
+                )?;
             }
-            // Composite ops (v4) carry operand vectors and are checked by `check_composite_op` before
-            // this match; they never reach here.
+            // Composite ops carry operand vectors and are checked by `check_composite_op` before this
+            // match; they never reach here.
             Instr::NewRecord { .. }
             | Instr::GetField { .. }
             | Instr::SetField { .. }
@@ -1764,19 +1996,31 @@ fn check_reads_and_types(
             | Instr::GetTag { .. }
             | Instr::GetPayload { .. }
             | Instr::MatchDispatch { .. }
-            | Instr::CompositeEq { .. } => unreachable!("composite ops checked above"),
+            | Instr::CompositeEq { .. } => {}
         }
     }
     Ok(())
 }
 
+/// The error for a read of a register whose type is a conflicting control-flow join inside a generic
+/// function body: the shared body has no runtime fallback for an abstract type, so the join is rejected.
+fn conflicting_join() -> VerifyError {
+    VerifyError::OperandTypeMismatch {
+        what: "conflicting control-flow join in a generic function body",
+    }
+}
+
 /// Validates a `Return` against the function's declared return type (BC-02, all forms). `src` is the
-/// returned register index, or `None` for a value-less return (which yields `Unit` at runtime).
+/// returned register index, or `None` for a value-less return (which yields `Unit` at runtime). The
+/// returned type must equal the declared one exactly (a type parameter is not interchangeable with any
+/// other type).
+#[allow(clippy::too_many_arguments)]
 fn check_return(
     state: &FrameMap,
-    params: &[ValTy],
-    ret: ValTy,
+    params: &[VTy],
+    ret: VTy,
     src: Option<u32>,
+    generic: bool,
     fi: u32,
     pc: u32,
     obligations: &mut Vec<VmObligation>,
@@ -1786,7 +2030,7 @@ fn check_return(
         // (the compiler emits this as the implicit/explicit Unit return); otherwise a value is
         // missing for a non-Unit function.
         None => {
-            if ret == ValTy::Unit {
+            if ret == VTy::C(ValTy::Unit) {
                 Ok(())
             } else {
                 Err(VerifyError::MissingReturnValue { func: fi, pc })
@@ -1805,17 +2049,20 @@ fn check_return(
                     })
                 }
             }
-            // Returned value's type not statically known (a join conflict) → the VM checks it against
-            // the declared return at runtime.
-            Some(AbsTy::Unknown) => {
-                obligations.push(VmObligation::DynamicTypeCheck {
-                    func: fi,
-                    pc,
-                    reg: r,
-                    expected: ret,
-                });
-                Ok(())
-            }
+            // Returned value's type not statically known (a join conflict): in a non-generic function the
+            // VM checks it against the concrete declared return at runtime; in a generic body it is rejected.
+            Some(AbsTy::Unknown) => match ret {
+                VTy::C(expected) if !generic => {
+                    obligations.push(VmObligation::DynamicTypeCheck {
+                        func: fi,
+                        pc,
+                        reg: r,
+                        expected,
+                    });
+                    Ok(())
+                }
+                _ => Err(conflicting_join()),
+            },
             None => Err(VerifyError::UseOfUninitializedRegister {
                 func: fi,
                 pc,
@@ -1825,16 +2072,18 @@ fn check_return(
     }
 }
 
-/// Reconciles each direct-call argument register against the callee's declared parameter type (v2).
-/// A statically-known mismatch is a hard error; an argument whose type is not statically known is
-/// recorded once as an aggregate [`VmObligation::CallArgumentTypes`] for the VM to check at runtime.
+/// Reconciles each direct-call argument register against the callee's declared parameter type (in the
+/// caller's scope). A statically-known mismatch is a hard error; in a non-generic caller, an argument whose
+/// type is not statically known is recorded once as an aggregate [`VmObligation::CallArgumentTypes`] for
+/// the VM to check at runtime; in a generic caller it is rejected.
 #[allow(clippy::too_many_arguments)]
 fn check_call_arg_types(
     state: &FrameMap,
-    params: &[ValTy],
+    params: &[VTy],
     base: u32,
     argc: u16,
-    callee_params: &[ValTy],
+    callee_params: &[VTy],
+    generic: bool,
     fi: u32,
     pc: u32,
     obligations: &mut Vec<VmObligation>,
@@ -1843,10 +2092,14 @@ fn check_call_arg_types(
     for i in 0..u32::from(argc) {
         // `base + argc <= num_registers <= u32::MAX` was established structurally, so `base + i`
         // cannot overflow. `callee_params.len() == argc` (arity checked structurally; signature/arity
-        // consistency checked up front), so the index is in range; fall back defensively otherwise.
+        // consistency checked up front), so the index is in range; fail closed otherwise.
         let Some(&expected) = callee_params.get(i as usize) else {
-            any_unknown = true;
-            continue;
+            return Err(VerifyError::ArityMismatch {
+                func: fi,
+                pc,
+                expected: callee_params.len() as u32,
+                found: u32::from(argc),
+            });
         };
         match classify(state, base + i, params) {
             Some(AbsTy::Ty(t)) => {
@@ -1860,7 +2113,12 @@ fn check_call_arg_types(
                     });
                 }
             }
-            Some(AbsTy::Unknown) => any_unknown = true,
+            Some(AbsTy::Unknown) => {
+                if generic || !matches!(expected, VTy::C(_)) {
+                    return Err(conflicting_join());
+                }
+                any_unknown = true;
+            }
             None => {
                 // Already reported by require_args_init; keep the invariant explicit.
                 return Err(VerifyError::UseOfUninitializedRegister {
@@ -1884,7 +2142,7 @@ fn check_call_arg_types(
 
 fn require_init(
     state: &FrameMap,
-    params: &[ValTy],
+    params: &[VTy],
     r: u32,
     fi: u32,
     pc: u32,
@@ -1901,7 +2159,7 @@ fn require_init(
 
 fn require_args_init(
     state: &FrameMap,
-    params: &[ValTy],
+    params: &[VTy],
     base: u32,
     argc: u16,
     fi: u32,
@@ -1913,21 +2171,23 @@ fn require_args_init(
     Ok(())
 }
 
-/// Requires register `r` to be initialized, and — when its type is statically known — to equal
-/// `want`. An `Unknown` type (a join conflict) is recorded as a VM obligation, never assumed. A
-/// known-but-wrong type is a hard error.
+/// Requires register `r` to be initialized, and — when its type is statically known — to equal the
+/// concrete type `want`. An `Unknown` type (a join conflict) is recorded as a VM obligation in a
+/// non-generic function and rejected in a generic body. A known-but-wrong type is a hard error.
+#[allow(clippy::too_many_arguments)]
 fn require_ty(
     state: &FrameMap,
-    params: &[ValTy],
+    params: &[VTy],
     r: u32,
     want: ValTy,
+    generic: bool,
     fi: u32,
     pc: u32,
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
     match classify(state, r, params) {
         Some(AbsTy::Ty(t)) => {
-            if t == want {
+            if t == VTy::C(want) {
                 Ok(())
             } else {
                 Err(VerifyError::TypeMismatch {
@@ -1940,6 +2200,9 @@ fn require_ty(
         }
         // Initialized but type not statically known (a join conflict).
         Some(AbsTy::Unknown) => {
+            if generic {
+                return Err(conflicting_join());
+            }
             obligations.push(VmObligation::DynamicTypeCheck {
                 func: fi,
                 pc,
@@ -2005,7 +2268,7 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CodeOffset, Const, ConstIdx, FuncIdx, Instr, NativeIdx, NumBinOp, Reg};
+    use crate::{CodeOffset, Const, ConstIdx, FuncIdx, Instr, NativeIdx, NumBinOp, PrimTy, Reg};
 
     // ---- builders ----------------------------------------------------------------------
 
@@ -2014,6 +2277,7 @@ mod tests {
         NativeRegistry::from_sigs(vec![NativeSig {
             arity: NativeArity::AtLeast(0),
             ret: ValTy::Unit,
+            arg_caps: CapabilityBits::PRINTABLE,
         }])
     }
 
@@ -2793,6 +3057,7 @@ mod tests {
         let nat = NativeRegistry::from_sigs(vec![NativeSig {
             arity: NativeArity::Fixed(2),
             ret: ValTy::Unit,
+            arg_caps: CapabilityBits::empty(),
         }]);
         let m = one_fn(
             0,

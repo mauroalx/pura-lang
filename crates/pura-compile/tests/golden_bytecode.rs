@@ -128,6 +128,7 @@ fn golden_native_print_call() {
     let natives = NativeRegistry::from_sigs(vec![NativeSig {
         arity: NativeArity::AtLeast(0),
         ret: ValTy::Unit,
+        arg_caps: pura_bytecode::CapabilityBits::PRINTABLE,
     }]);
     roundtrip_and_verify(&r.module, &natives);
 }
