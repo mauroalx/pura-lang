@@ -1,0 +1,16 @@
+record Box<T> { v: T }
+fn id<T>(x: T) -> T { return x }
+fn replace<T>(b: Box<T>, x: T) -> Box<T> {
+    var c: Box<T> = b
+    c.v = x
+    return c
+}
+fn relay<T>(x: T) -> T { return id(x) }
+fn main() {
+    let b: Box<Int> = Box::<Int> { v: 1 }
+    let c: Box<Int> = replace(b, 2)
+    print(b.v)
+    print(c.v)
+    print(relay(5))
+    print(id("inferred"))
+}

@@ -1,0 +1,2 @@
+fn max<T: Comparable>(a: T, b: T) -> T { return a }
+fn main() { print(max::<Bool>(true, false)) }

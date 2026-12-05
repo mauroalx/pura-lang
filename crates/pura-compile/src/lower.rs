@@ -22,52 +22,179 @@ use pura_ast::{
     Stmt, UnOp,
 };
 use pura_bytecode::{
-    BytecodeModule, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FunctionChunk,
-    InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx,
+    FunctionChunk, InstanceArg, InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_sema::{Callable, SemanticModel, SymbolId, Ty};
+use pura_sema::identity::{Capability, CapabilitySet};
+use pura_sema::{
+    Callable, FieldTy, GenericBase, GenericFuncDef, OpenAppData, SemanticModel, SymbolId, Ty,
+};
 use pura_span::Span;
 
 use crate::source_map::{FunctionSpans, SourceMap};
 use crate::{cmp_op, codes, num_op, ConstValues};
 
-/// Map a resolved semantic type to its serialized bytecode signature tag (v2; ADR-0025).
-///
-/// Returns `None` for `Ty::Error` (the poison type, which never reaches a well-analyzed model) so a
-/// caller bails rather than lowering an unrepresentable type. Future nominal/generic categories are
-/// not representable in A1.0 and would return `None` here until their owning batch adds them.
-/// Maps a resolved semantic type to a bytecode type tag. Composite types are module-local, referenced by
-/// their type-def index (C02). The type-def section lists records first (indices `0..enum_offset`), then
-/// enums, so an enum's tag index is `enum_offset + Ty::Enum(idx)`; `enum_offset` is the record count.
-/// The module-local type-definition index of a non-generic composite `Ty` (records first, then enums).
-fn composite_typedef_idx(ty: Ty, enum_offset: u32) -> Option<u32> {
+/// The primitive leaf a primitive semantic type denotes.
+fn prim_of(ty: Ty) -> Option<PrimTy> {
     match ty {
-        Ty::Record(idx) => Some(idx),
-        Ty::Enum(idx) => Some(enum_offset + idx),
+        Ty::Unit => Some(PrimTy::Unit),
+        Ty::Bool => Some(PrimTy::Bool),
+        Ty::Int => Some(PrimTy::Int),
+        Ty::Float => Some(PrimTy::Float),
+        Ty::Str => Some(PrimTy::Str),
         _ => None,
     }
 }
 
-/// Converts a resolved **non-generic** `Ty` to a v4 open `TypeExpr` (a closed one in this subset): a
-/// primitive leaf, or a zero-argument application `App(typedef_idx, [])` for a composite. A generic
-/// instantiation / type parameter / open application is **not** emitted by the non-generic lowering path
-/// (the non-generic lowering path keeps generics fail-closed): it returns `None`, and the caller reports a controlled error,
-/// never a wrong type.
-fn ty_to_type_expr(ty: Ty, enum_offset: u32) -> Option<TypeExpr> {
-    match ty {
-        Ty::Unit => Some(TypeExpr::Prim(PrimTy::Unit)),
-        Ty::Bool => Some(TypeExpr::Prim(PrimTy::Bool)),
-        Ty::Int => Some(TypeExpr::Prim(PrimTy::Int)),
-        Ty::Float => Some(TypeExpr::Prim(PrimTy::Float)),
-        Ty::Str => Some(TypeExpr::Prim(PrimTy::Str)),
-        Ty::Record(_) | Ty::Enum(_) => {
-            composite_typedef_idx(ty, enum_offset).map(|base| TypeExpr::App {
-                base,
-                args: Vec::new(),
-            })
+/// Whether a semantic type is closed (mentions no type parameter or open application).
+fn is_closed(ty: Ty) -> bool {
+    !matches!(ty, Ty::Param(_) | Ty::OpenApp(_) | Ty::Error)
+}
+
+/// The capability bounds of a semantic `CapabilitySet`, mapped capability by capability.
+fn caps_of(set: CapabilitySet) -> CapabilityBits {
+    [
+        (Capability::Equatable, CapabilityBits::EQUATABLE),
+        (Capability::Hashable, CapabilityBits::HASHABLE),
+        (Capability::Comparable, CapabilityBits::COMPARABLE),
+        (Capability::Printable, CapabilityBits::PRINTABLE),
+    ]
+    .iter()
+    .filter(|(c, _)| set.contains(*c))
+    .fold(CapabilityBits::empty(), |acc, (_, b)| acc.union(*b))
+}
+
+/// The deterministic mapping from the semantic model's identities to bytecode identities. It only reads the
+/// resolved model (no inference):
+/// - **type definitions:** non-generic records `[0, R)`, non-generic enums `[R, R+E)`, generic records
+///   `[R+E, R+E+GR)`, then generic enums — each table in declaration order;
+/// - **instance table:** one `App(d, [])` per non-generic definition `d` (id `d`), then every concrete generic
+///   instance of the model's frozen universe in interning order (`Ty::Instance(i)` ↔ id `R+E+i`);
+/// - **functions:** non-generic functions in `FuncId` order, then generic functions in `GenericFuncId` order
+///   (`GenericFuncId(g)` ↔ function index `F+g`), each lowered **once** as a shared body.
+struct TypeMap<'a> {
+    model: &'a SemanticModel,
+    records: u32,
+    enums: u32,
+    grecords: u32,
+    funcs: u32,
+    /// Structural index of the model's concrete instances, for resolving a substituted payload type.
+    instances: HashMap<(GenericBase, Vec<Ty>), u32>,
+}
+
+impl<'a> TypeMap<'a> {
+    fn new(model: &'a SemanticModel) -> Self {
+        let instances = model
+            .instances()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| ((d.base, d.args.clone()), i as u32))
+            .collect();
+        TypeMap {
+            model,
+            records: model.record_defs().len() as u32,
+            enums: model.enum_defs().len() as u32,
+            grecords: model.generic_records().len() as u32,
+            funcs: model.functions().len() as u32,
+            instances,
         }
-        Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) | Ty::Error => None,
+    }
+
+    /// Number of non-generic type definitions (each has the canonical instance `App(d, [])` with id `d`).
+    fn nongeneric_defs(&self) -> u32 {
+        self.records + self.enums
+    }
+
+    /// The type-definition index of a generic base.
+    fn base_idx(&self, b: GenericBase) -> u32 {
+        match b {
+            GenericBase::Record(g) => self.records + self.enums + g,
+            GenericBase::Enum(g) => self.records + self.enums + self.grecords + g,
+        }
+    }
+
+    /// The canonical instance id of a closed composite type.
+    fn composite_id(&self, ty: Ty) -> Option<u32> {
+        match ty {
+            Ty::Record(k) => Some(k),
+            Ty::Enum(e) => Some(self.records + e),
+            Ty::Instance(i) => Some(self.nongeneric_defs() + i),
+            _ => None,
+        }
+    }
+
+    /// The bytecode type expression of a semantic type, in the scope of a function whose open-application
+    /// table is `open_apps` (empty outside a generic function). `Param(k)` stays the function's k-th
+    /// parameter; an open application expands to `App(base, args)`; a closed instance expands to its full
+    /// closed application. `None` for the poison type (never present in a valid model).
+    fn ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
+        if let Some(p) = prim_of(ty) {
+            return Some(TypeExpr::Prim(p));
+        }
+        match ty {
+            Ty::Record(_) | Ty::Enum(_) => Some(TypeExpr::App {
+                base: self.composite_id(ty)?,
+                args: Vec::new(),
+            }),
+            Ty::Instance(i) => {
+                let d = self.model.instances().get(i as usize)?;
+                let mut args = Vec::with_capacity(d.args.len());
+                for a in &d.args {
+                    args.push(self.ty_expr(*a, open_apps)?);
+                }
+                Some(TypeExpr::App {
+                    base: self.base_idx(d.base),
+                    args,
+                })
+            }
+            Ty::Param(k) => u16::try_from(k).ok().map(TypeExpr::Param),
+            Ty::OpenApp(j) => {
+                let d = open_apps.get(j as usize)?;
+                let mut args = Vec::with_capacity(d.args.len());
+                for a in &d.args {
+                    args.push(self.ty_expr(*a, open_apps)?);
+                }
+                Some(TypeExpr::App {
+                    base: self.base_idx(d.base),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The bytecode type expression of a generic declaration's open field/signature type.
+    fn field_expr(&self, ft: &FieldTy) -> Option<TypeExpr> {
+        match ft {
+            FieldTy::Param(k) => u16::try_from(*k).ok().map(TypeExpr::Param),
+            FieldTy::Closed(t) => self.ty_expr(*t, &[]),
+            FieldTy::App(b, xs) => {
+                let mut args = Vec::with_capacity(xs.len());
+                for x in xs {
+                    args.push(self.field_expr(x)?);
+                }
+                Some(TypeExpr::App {
+                    base: self.base_idx(*b),
+                    args,
+                })
+            }
+        }
+    }
+
+    /// The canonical instance argument of a closed type.
+    fn inst_arg(&self, ty: Ty) -> Option<InstanceArg> {
+        match prim_of(ty) {
+            Some(p) => Some(InstanceArg::Prim(p)),
+            None => self.composite_id(ty).map(InstanceArg::InstanceRef),
+        }
+    }
+
+    /// The model's concrete instance `base<args…>`, if interned.
+    fn find_instance(&self, base: GenericBase, args: &[Ty]) -> Option<Ty> {
+        self.instances
+            .get(&(base, args.to_vec()))
+            .map(|&i| Ty::Instance(i))
     }
 }
 
@@ -111,32 +238,30 @@ pub fn lower_module_with_budget(
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
-    // Build the v3 type-definition section from the resolved composite tables. Records come first, in
-    // declaration order (so a record's index equals its `Ty::Record(index)` / `TypeTag::Composite(index)`),
-    // then enums (so an enum's tag index is `enum_offset + Ty::Enum(index)`). `enum_offset` is the record
-    // count; it is passed to `ty_to_tag` for every member type so composite references resolve correctly.
-    let enum_offset = model.record_defs().len() as u32;
+    let tm = TypeMap::new(model);
+    let internal = |msg: String| {
+        Diagnostic::error(
+            Category::Semantic,
+            codes::LOWERING_FAILED,
+            msg,
+            Span::new(0, 0),
+        )
+    };
+    // Type-definition section (see `TypeMap` for the order): non-generic records, non-generic enums, then
+    // the generic records and generic enums with their parameter bounds and open slot types.
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields.len());
         for (fname, fty) in &rd.fields {
-            match ty_to_type_expr(*fty, enum_offset) {
+            match tm.ty_expr(*fty, &[]) {
                 Some(te) => fields.push((fname.clone(), te)),
-                None => {
-                    diagnostics.push(Diagnostic::error(
-                        Category::Semantic,
-                        codes::LOWERING_FAILED,
-                        format!(
-                            "internal: record `{}` field `{fname}` has no representable type",
-                            rd.name
-                        ),
-                        Span::new(0, 0),
-                    ));
-                }
+                None => diagnostics.push(internal(format!(
+                    "internal: record `{}` field `{fname}` has no representable type",
+                    rd.name
+                ))),
             }
         }
         module.type_defs.push(pura_bytecode::TypeDef::Record {
             name: rd.name.clone(),
-            // Non-generic: no type parameters. (Generic records are a later checkpoint.)
             params: Vec::new(),
             fields,
         });
@@ -146,19 +271,12 @@ pub fn lower_module_with_budget(
         for v in &ed.variants {
             let mut payloads = Vec::with_capacity(v.payloads.len());
             for pty in &v.payloads {
-                match ty_to_type_expr(*pty, enum_offset) {
+                match tm.ty_expr(*pty, &[]) {
                     Some(te) => payloads.push(te),
-                    None => {
-                        diagnostics.push(Diagnostic::error(
-                            Category::Semantic,
-                            codes::LOWERING_FAILED,
-                            format!(
-                                "internal: enum `{}` variant `{}` has a payload with no representable type",
-                                ed.name, v.name
-                            ),
-                            Span::new(0, 0),
-                        ));
-                    }
+                    None => diagnostics.push(internal(format!(
+                        "internal: enum `{}` variant `{}` has a payload with no representable type",
+                        ed.name, v.name
+                    ))),
                 }
             }
             variants.push(pura_bytecode::EnumVariant {
@@ -172,48 +290,134 @@ pub fn lower_module_with_budget(
             variants,
         });
     }
+    for gr in model.generic_records() {
+        let mut fields = Vec::with_capacity(gr.fields.len());
+        for (fname, ft) in &gr.fields {
+            match tm.field_expr(ft) {
+                Some(te) => fields.push((fname.clone(), te)),
+                None => diagnostics.push(internal(format!(
+                    "internal: generic record `{}` field `{fname}` has no representable type",
+                    gr.name
+                ))),
+            }
+        }
+        module.type_defs.push(pura_bytecode::TypeDef::Record {
+            name: gr.name.clone(),
+            params: gr.params.iter().map(|c| caps_of(*c)).collect(),
+            fields,
+        });
+    }
+    for ge in model.generic_enums() {
+        let mut variants = Vec::with_capacity(ge.variants.len());
+        for (vname, pts) in &ge.variants {
+            let mut payloads = Vec::with_capacity(pts.len());
+            for ft in pts {
+                match tm.field_expr(ft) {
+                    Some(te) => payloads.push(te),
+                    None => diagnostics.push(internal(format!(
+                        "internal: generic enum `{}` variant `{vname}` has a payload with no representable type",
+                        ge.name
+                    ))),
+                }
+            }
+            variants.push(pura_bytecode::EnumVariant {
+                name: vname.clone(),
+                payloads,
+            });
+        }
+        module.type_defs.push(pura_bytecode::TypeDef::Enum {
+            name: ge.name.clone(),
+            params: ge.params.iter().map(|c| caps_of(*c)).collect(),
+            variants,
+        });
+    }
 
-    // Module instance table (format v4): the non-generic frozen universe. Each composite type definition has
-    // exactly one canonical instance `App(typedef_idx, [])`, emitted in type-def order, so a type
-    // definition's index equals its `TypeInstanceId`. Constructions reference instances via
-    // `TypeRef::Instance(typedef_idx)`. Generic instantiations (closure-generated) are a later checkpoint.
-    for i in 0..module.type_defs.len() as u32 {
+    // Module instance table (format v4): the canonical `App(d, [])` of each non-generic definition (id `d`), then
+    // the model's concrete generic instances in interning order (`Ty::Instance(i)` ↔ id `R+E+i`). The model
+    // interns an instance only after its arguments, so every argument reference points to an earlier id
+    // (topological order, checked here). Instances the verifier's closure adds are not emitted.
+    for d in 0..tm.nongeneric_defs() {
         module.instances.push(InstanceEntry {
-            base: i,
+            base: d,
             args: Vec::new(),
         });
     }
-    for item in &program.items {
-        if let Item::Func(f) = item {
-            // A1.3: a generic function declaration is a template, not an emittable body — it is lowered
-            // per concrete instantiation under the generics bytecode encoding (a later checkpoint), not as
-            // a standalone function here. Skip it; a *call* to a generic function is fail-closed separately
-            // (its result/arguments involve a generic type that the current format cannot encode).
-            if !f.generic_params.is_empty() {
+    for (i, inst) in model.instances().iter().enumerate() {
+        let id = tm.nongeneric_defs() + i as u32;
+        let mut args = Vec::with_capacity(inst.args.len());
+        let mut ok = true;
+        for a in &inst.args {
+            match tm.inst_arg(*a) {
+                Some(InstanceArg::InstanceRef(r)) if r >= id => ok = false,
+                Some(arg) => args.push(arg),
+                None => ok = false,
+            }
+        }
+        if !ok {
+            diagnostics.push(internal(format!(
+                "internal: generic instance #{i} is not closed and topologically ordered"
+            )));
+            continue;
+        }
+        module.instances.push(InstanceEntry {
+            base: tm.base_idx(inst.base),
+            args,
+        });
+    }
+
+    // Functions: non-generic functions in `FuncId` order (source order), then each generic function once, as
+    // a single shared body, in `GenericFuncId` order (declaration order).
+    let generic_decls: Vec<&FuncDecl> = program
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Func(f) if !f.generic_params.is_empty() => Some(f),
+            _ => None,
+        })
+        .collect();
+    let nongeneric_decls = program.items.iter().filter_map(|it| match it {
+        Item::Func(f) if f.generic_params.is_empty() => Some(f),
+        _ => None,
+    });
+    let mut jobs: Vec<(&FuncDecl, Option<&GenericFuncDef>)> =
+        nongeneric_decls.map(|f| (f, None)).collect();
+    if generic_decls.len() != model.generic_funcs().len() {
+        diagnostics.push(internal(
+            "internal: generic function declarations do not match the resolved model".to_string(),
+        ));
+    } else {
+        for (f, def) in generic_decls.into_iter().zip(model.generic_funcs()) {
+            if def.name != f.name.name {
+                diagnostics.push(internal(format!(
+                    "internal: generic function `{}` does not match the resolved model",
+                    f.name.name
+                )));
                 continue;
             }
-            let (lowered, lw_had_errors) = {
-                let mut lw = Lowerer::new(model, consts, &mut module.consts);
-                let c = lw.lower_function(f);
-                let had_errors = lw.diags.has_errors();
-                for d in lw.diags.items() {
-                    diagnostics.push(d.clone());
-                }
-                (c, had_errors)
-            };
-            if let Some((chunk, spans)) = lowered {
-                module.functions.push(chunk);
-                source_map.push_function(FunctionSpans::new(spans));
-            } else if !lw_had_errors {
-                // Explicit diagnosis: never leave a valid program with a silently incomplete module.
-                // (If the lowerer already recorded a specific diagnostic, that one suffices.)
-                diagnostics.push(Diagnostic::error(
-                    Category::Semantic,
-                    codes::LOWERING_FAILED,
-                    format!("internal: could not lower function `{}`", f.name.name),
-                    f.name.span,
-                ));
+            jobs.push((f, Some(def)));
+        }
+    }
+    for (f, generic) in jobs {
+        let (lowered, lw_had_errors) = {
+            let mut lw = Lowerer::new(model, &tm, consts, &mut module.consts, generic);
+            let c = lw.lower_function(f);
+            let had_errors = lw.diags.has_errors();
+            for d in lw.diags.items() {
+                diagnostics.push(d.clone());
             }
+            (c, had_errors)
+        };
+        if let Some((chunk, spans)) = lowered {
+            module.functions.push(chunk);
+            source_map.push_function(FunctionSpans::new(spans));
+        } else if !lw_had_errors {
+            // Explicit diagnosis: never leave a valid program with a silently incomplete module.
+            diagnostics.push(Diagnostic::error(
+                Category::Semantic,
+                codes::LOWERING_FAILED,
+                format!("internal: could not lower function `{}`", f.name.name),
+                f.name.span,
+            ));
         }
     }
     LowerResult {
@@ -223,8 +427,24 @@ pub fn lower_module_with_budget(
     }
 }
 
+/// The resolved target of a call: a non-generic function index, a generic function index with its
+/// caller-scoped type arguments, or a native index.
+enum CallTarget {
+    Func(u32),
+    Generic(u32, Vec<TypeExpr>),
+    Native(u32),
+}
+
 struct Lowerer<'a> {
     model: &'a SemanticModel,
+    tm: &'a TypeMap<'a>,
+    /// The generic function being lowered (its bounds, open signature and open-application table), or
+    /// `None` for a non-generic function.
+    generic: Option<&'a GenericFuncDef>,
+    /// This function's open-`TypeExpr` table (`TypeRef::Open` operands), built in first-use order.
+    type_exprs: Vec<TypeExpr>,
+    /// Open application id (in this function's table) → its index in `type_exprs`.
+    open_slots: HashMap<u32, u32>,
     consts: &'a ConstValues,
     pool: &'a mut ConstPool,
     /// Register holding each parameter / `let` / `var` binding (consts are not registers).
@@ -243,9 +463,19 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(model: &'a SemanticModel, consts: &'a ConstValues, pool: &'a mut ConstPool) -> Self {
+    fn new(
+        model: &'a SemanticModel,
+        tm: &'a TypeMap<'a>,
+        consts: &'a ConstValues,
+        pool: &'a mut ConstPool,
+        generic: Option<&'a GenericFuncDef>,
+    ) -> Self {
         Lowerer {
             model,
+            tm,
+            generic,
+            type_exprs: Vec::new(),
+            open_slots: HashMap::new(),
             consts,
             pool,
             reg_of: HashMap::new(),
@@ -340,32 +570,185 @@ impl<'a> Lowerer<'a> {
         if !matches!(self.code.last(), Some(Instr::Return { .. })) {
             self.emit(Instr::Return { src: None }, f.body.span);
         }
-        // v2 signature (ADR-0025): the authoritative parameter/return types come from the semantic
-        // model (FuncInfo), never reconstructed from names. The model exists only for a
-        // well-analyzed program, so types are concrete (never `Ty::Error`); `ty_to_tag` bails
-        // defensively otherwise.
-        let fid = self.model.func_decl(f.name.id)?;
-        let sig = self.model.function(fid);
-        let enum_offset = self.model.record_defs().len() as u32;
-        // v4 signature: parameter/return types are open `TypeExpr`s (closed in this non-generic
-        // path) from the semantic model, never reconstructed from names. This path lowers only non-generic
-        // functions (generic ones are skipped above), so `generic_params`/`type_exprs` are empty.
-        let mut params_ty = Vec::with_capacity(sig.params.len());
-        for &pty in &sig.params {
-            params_ty.push(ty_to_type_expr(pty, enum_offset)?);
+        // Signature (v4): the authoritative parameter/return types come from the semantic model, never
+        // reconstructed from names — the resolved `FuncInfo` of a non-generic function, or the open signature
+        // and parameter bounds of a generic one (whose body is emitted once, shared by every instantiation).
+        let (generic_params, params_ty, ret_ty) = match self.generic {
+            Some(def) => {
+                let mut ps = Vec::with_capacity(def.param_types.len());
+                for ft in &def.param_types {
+                    ps.push(self.tm.field_expr(ft)?);
+                }
+                (
+                    def.params.iter().map(|c| caps_of(*c)).collect(),
+                    ps,
+                    self.tm.field_expr(&def.ret)?,
+                )
+            }
+            None => {
+                let fid = self.model.func_decl(f.name.id)?;
+                let sig = self.model.function(fid);
+                let mut ps = Vec::with_capacity(sig.params.len());
+                for &pty in &sig.params {
+                    ps.push(self.tm.ty_expr(pty, &[])?);
+                }
+                (Vec::new(), ps, self.tm.ty_expr(sig.ret, &[])?)
+            }
+        };
+        if params_ty.len() != f.params.len() {
+            return None;
         }
-        let ret_ty = ty_to_type_expr(sig.ret, enum_offset)?;
         let chunk = FunctionChunk {
             name: f.name.name.clone(),
             arity: f.params.len() as u16,
             num_registers: self.max_reg,
-            generic_params: Vec::new(),
+            generic_params,
             params_ty,
             ret_ty,
-            type_exprs: Vec::new(),
+            type_exprs: std::mem::take(&mut self.type_exprs),
             code: std::mem::take(&mut self.code),
         };
         Some((chunk, std::mem::take(&mut self.spans)))
+    }
+
+    /// This function's open-application table (empty outside a generic function).
+    fn open_apps(&self) -> &'a [OpenAppData] {
+        self.generic.map_or(&[], |d| d.open_apps.as_slice())
+    }
+
+    /// The generic base of a generic composite type (a concrete instance or an open application).
+    fn generic_base(&self, ty: Ty) -> Option<GenericBase> {
+        match ty {
+            Ty::Instance(i) => Some(self.model.instances().get(i as usize)?.base),
+            Ty::OpenApp(j) => Some(self.open_apps().get(j as usize)?.base),
+            _ => None,
+        }
+    }
+
+    /// The declared field names of a record type (non-generic, or a generic record's instance/application),
+    /// in declaration order.
+    fn record_fields(&self, ty: Ty) -> Option<Vec<String>> {
+        match ty {
+            Ty::Record(k) => Some(
+                self.model
+                    .record_defs()
+                    .get(k as usize)?
+                    .fields
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect(),
+            ),
+            _ => match self.generic_base(ty)? {
+                GenericBase::Record(g) => Some(
+                    self.model
+                        .generic_records()
+                        .get(g as usize)?
+                        .fields
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .collect(),
+                ),
+                GenericBase::Enum(_) => None,
+            },
+        }
+    }
+
+    /// The declared variant names of an enum type (non-generic, or a generic enum's instance/application).
+    fn enum_variants(&self, ty: Ty) -> Option<Vec<String>> {
+        match ty {
+            Ty::Enum(e) => Some(
+                self.model
+                    .enum_defs()
+                    .get(e as usize)?
+                    .variants
+                    .iter()
+                    .map(|v| v.name.clone())
+                    .collect(),
+            ),
+            _ => match self.generic_base(ty)? {
+                GenericBase::Enum(g) => Some(
+                    self.model
+                        .generic_enums()
+                        .get(g as usize)?
+                        .variants
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .collect(),
+                ),
+                GenericBase::Record(_) => None,
+            },
+        }
+    }
+
+    /// The construction operand of a composite type: its canonical instance when closed, or this function's
+    /// open-table entry for an open application (added on first use).
+    fn construct_ref(&mut self, ty: Ty) -> Option<TypeRef> {
+        if let Some(id) = self.tm.composite_id(ty) {
+            return Some(TypeRef::Instance(id));
+        }
+        let Ty::OpenApp(j) = ty else { return None };
+        if let Some(&e) = self.open_slots.get(&j) {
+            return Some(TypeRef::Open(e));
+        }
+        let te = self.tm.ty_expr(ty, self.open_apps())?;
+        let e = u32::try_from(self.type_exprs.len()).ok()?;
+        self.type_exprs.push(te);
+        self.open_slots.insert(j, e);
+        Some(TypeRef::Open(e))
+    }
+
+    /// Substitute the **closed** arguments of a concrete generic instance into one of its declared open slot
+    /// types, yielding the slot's concrete type as the semantic model represents it (a primitive, a non-generic
+    /// composite, or a concrete instance looked up in the model's interned instances). `None` if an argument is
+    /// not closed or the model holds no such instance — lowering then fails closed.
+    fn subst_field(&self, ft: &FieldTy, args: &[Ty]) -> Option<Ty> {
+        let r = match ft {
+            FieldTy::Param(k) => args.get(*k as usize).copied()?,
+            FieldTy::Closed(t) => *t,
+            FieldTy::App(b, xs) => {
+                let mut ys = Vec::with_capacity(xs.len());
+                for x in xs {
+                    ys.push(self.subst_field(x, args)?);
+                }
+                self.tm.find_instance(*b, &ys)?
+            }
+        };
+        is_closed(r).then_some(r)
+    }
+
+    /// The payload types of variant `tag` of a **concrete** enum type (a non-generic enum, or a concrete
+    /// instance of a generic enum, whose payload types are substituted). Pattern matching on an open
+    /// application is outside the supported scope (semantic analysis rejects it), so it fails closed here.
+    fn payload_tys(&self, ty: Ty, tag: u16) -> Option<Vec<Ty>> {
+        match ty {
+            Ty::Enum(e) => Some(
+                self.model
+                    .enum_defs()
+                    .get(e as usize)?
+                    .variants
+                    .get(tag as usize)?
+                    .payloads
+                    .clone(),
+            ),
+            _ => {
+                let Ty::Instance(i) = ty else { return None };
+                let args = self.model.instances().get(i as usize)?.args.clone();
+                let GenericBase::Enum(g) = self.generic_base(ty)? else {
+                    return None;
+                };
+                let (_, slots) = self
+                    .model
+                    .generic_enums()
+                    .get(g as usize)?
+                    .variants
+                    .get(tag as usize)?;
+                let mut out = Vec::with_capacity(slots.len());
+                for s in slots {
+                    out.push(self.subst_field(s, &args)?);
+                }
+                Some(out)
+            }
+        }
     }
 
     /// Lowers a block in its own register scope: locals declared inside are freed on exit, so
@@ -568,15 +951,14 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Option<Reg> {
-        let Ty::Enum(idx) = self.model.expr_type(id)? else {
-            return None;
-        };
-        // The type-def index equals the canonical `TypeInstanceId` (one `App(idx, [])` per type def).
-        let typedef = self.model.record_defs().len() as u32 + idx;
-        let variant_tag = self.model.enum_defs()[idx as usize]
-            .variants
+        let ty = self.model.expr_type(id)?;
+        let variant_tag = self
+            .enum_variants(ty)?
             .iter()
-            .position(|v| v.name == variant.name)? as u16;
+            .position(|v| v == &variant.name)? as u16;
+        // A closed enum names its canonical instance; an open application (inside a generic function) names
+        // this function's open-table entry, resolved against the activation's type environment at runtime.
+        let type_ref = self.construct_ref(ty)?;
         let mut arg_regs = Vec::with_capacity(args.len());
         for a in args {
             arg_regs.push(self.lower_expr(a)?);
@@ -585,7 +967,7 @@ impl<'a> Lowerer<'a> {
         self.emit(
             Instr::NewEnum {
                 dst,
-                ty: TypeRef::Instance(typedef),
+                ty: type_ref,
                 variant: variant_tag,
                 arg_regs,
             },
@@ -785,12 +1167,10 @@ impl<'a> Lowerer<'a> {
         span: Span,
         mut fail: Option<&mut Vec<usize>>,
     ) -> Option<()> {
-        let Ty::Enum(e) = val_ty else {
+        let payload_tys = self.payload_tys(val_ty, tag)?;
+        if payload_tys.len() < subpatterns.len() {
             return None;
-        };
-        let payload_tys = self.model.enum_defs()[e as usize].variants[tag as usize]
-            .payloads
-            .clone();
+        }
         for (i, sp) in subpatterns.iter().enumerate() {
             let pay = self.alloc_local();
             self.emit(
@@ -890,9 +1270,9 @@ impl<'a> Lowerer<'a> {
         fields: &[pura_ast::FieldInit],
         span: Span,
     ) -> Option<Reg> {
-        let Ty::Record(idx) = self.model.expr_type(id)? else {
-            return None;
-        };
+        let ty = self.model.expr_type(id)?;
+        let decl_order = self.record_fields(ty)?;
+        let type_ref = self.construct_ref(ty)?;
         // (1) Evaluate each field value in SOURCE order, capturing name → register.
         let mut evaluated: Vec<(String, Reg)> = Vec::with_capacity(fields.len());
         for fi in fields {
@@ -900,11 +1280,6 @@ impl<'a> Lowerer<'a> {
             evaluated.push((fi.name.name.clone(), r));
         }
         // (2) Arrange the registers into DECLARATION order for the record's slots.
-        let decl_order: Vec<String> = self.model.record_defs()[idx as usize]
-            .fields
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
         let mut field_regs = Vec::with_capacity(decl_order.len());
         for dname in &decl_order {
             let r = evaluated
@@ -917,9 +1292,9 @@ impl<'a> Lowerer<'a> {
         self.emit(
             Instr::NewRecord {
                 dst,
-                // A record's type-def index equals its canonical `TypeInstanceId` (records are first in
-                // the type-def section, one `App(idx, [])` instance each).
-                ty: TypeRef::Instance(idx),
+                // The canonical instance of a closed record type, or this function's open-table entry for
+                // an open application (resolved against the activation's type environment at runtime).
+                ty: type_ref,
                 field_regs,
             },
             span,
@@ -963,13 +1338,10 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Field { base, field, .. } => {
                 let base_reg = self.lower_expr(base)?;
-                let Ty::Record(idx) = self.model.expr_type(base.id())? else {
-                    return None;
-                };
-                let slot = self.model.record_defs()[idx as usize]
-                    .fields
+                let slot = self
+                    .record_fields(self.model.expr_type(base.id())?)?
                     .iter()
-                    .position(|(n, _)| n == &field.name)? as u16;
+                    .position(|n| n == &field.name)? as u16;
                 self.emit(
                     Instr::SetField {
                         target: base_reg,
@@ -987,13 +1359,10 @@ impl<'a> Lowerer<'a> {
     /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
     fn lower_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Option<Reg> {
         let src = self.lower_expr(base)?;
-        let Ty::Record(idx) = self.model.expr_type(base.id())? else {
-            return None;
-        };
-        let slot = self.model.record_defs()[idx as usize]
-            .fields
+        let slot = self
+            .record_fields(self.model.expr_type(base.id())?)?
             .iter()
-            .position(|(n, _)| n == &field.name)?;
+            .position(|n| n == &field.name)?;
         let dst = self.alloc_temp();
         self.emit(
             Instr::GetField {
@@ -1058,7 +1427,21 @@ impl<'a> Lowerer<'a> {
     /// registers above the argument block. The result is written to `base`. The callee identity
     /// comes from the semantic model (`Func` vs `Native`) — no re-resolution.
     fn lower_call(&mut self, call_id: pura_ast::NodeId, args: &[Expr], span: Span) -> Option<Reg> {
-        let callable = self.model.call_target(call_id)?;
+        // A generic call carries its resolved callee and type arguments (in this function's scope); any other
+        // call resolves to a non-generic function or a native.
+        let target = match self.model.generic_call(call_id) {
+            Some(res) => {
+                let mut targs = Vec::with_capacity(res.type_args.len());
+                for t in &res.type_args {
+                    targs.push(self.tm.ty_expr(*t, self.open_apps())?);
+                }
+                CallTarget::Generic(self.tm.funcs.checked_add(res.func.0)?, targs)
+            }
+            None => match self.model.call_target(call_id)? {
+                Callable::Func(fid) => CallTarget::Func(fid.0),
+                Callable::Native(nid) => CallTarget::Native(nid.0),
+            },
+        };
         // Controlled limit (not a silent truncation): the calling convention encodes the argument
         // count in a u16. A call exceeding that is reported, failing this function's lowering.
         if args.len() > u16::MAX as usize {
@@ -1091,17 +1474,23 @@ impl<'a> Lowerer<'a> {
         // The result occupies `base` (arguments are consumed by the call).
         self.temp_top = base;
         let dst = self.alloc_temp();
-        let instr = match callable {
-            Callable::Func(fid) => Instr::Call {
-                func: FuncIdx(fid.0),
+        let instr = match target {
+            CallTarget::Func(f) => Instr::Call {
+                func: FuncIdx(f),
                 base: Reg(base),
                 argc: argc as u16,
                 dst,
-                // Non-generic call: no type arguments (generic calls are a later checkpoint).
                 targs: Vec::new(),
             },
-            Callable::Native(nid) => Instr::CallNative {
-                native: NativeIdx(nid.0),
+            CallTarget::Generic(f, targs) => Instr::Call {
+                func: FuncIdx(f),
+                base: Reg(base),
+                argc: argc as u16,
+                dst,
+                targs,
+            },
+            CallTarget::Native(n) => Instr::CallNative {
+                native: NativeIdx(n),
                 base: Reg(base),
                 argc: argc as u16,
                 dst,
@@ -1134,6 +1523,8 @@ impl<'a> Lowerer<'a> {
                 match lty {
                     Ty::Int => Instr::IntCmp { op: c, dst, a, b },
                     Ty::Float => Instr::FloatCmp { op: c, dst, a, b },
+                    // Ordering on a `Comparable` type parameter: the value-polymorphic ordering opcode.
+                    Ty::Param(_) => Instr::ValueCmp { op: c, dst, a, b },
                     _ => return None,
                 }
             }
@@ -1145,8 +1536,13 @@ impl<'a> Lowerer<'a> {
                     Ty::Float => Instr::FloatCmp { op: cmp, dst, a, b },
                     Ty::Bool => Instr::BoolEq { ne, dst, a, b },
                     Ty::Str => Instr::StrEq { ne, dst, a, b },
-                    // Composite structural equality (A1.2 / CP6): the fallible, resource-bounded engine.
-                    Ty::Record(_) | Ty::Enum(_) => Instr::CompositeEq { ne, dst, a, b },
+                    // Composite structural equality (A1.2): the fallible, resource-bounded engine —
+                    // for a concrete composite, generic instances included.
+                    Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {
+                        Instr::CompositeEq { ne, dst, a, b }
+                    }
+                    // Equality on a type parameter or an open application: value-polymorphic equality.
+                    Ty::Param(_) | Ty::OpenApp(_) => Instr::ValueEq { ne, dst, a, b },
                     _ => return None,
                 }
             }
@@ -1223,38 +1619,241 @@ mod tests {
     }
 
     #[test]
-    fn generic_instance_construction_fails_closed_at_lowering() {
-        // Audit (fail-closed lowering): a generic program type-checks at sema but the generics bytecode
-        // encoding is a later checkpoint, so lowering MUST fail closed (E0026) — never silently emit a
-        // wrong or partial body for an unrepresentable generic type.
+    fn generic_instance_signature_and_field_access_lower() {
+        // A concrete generic instance in a non-generic signature, and a field read through it. (Before
+        // generic lowering existed this program failed closed with E0026; it now lowers completely.)
         let r =
             lower("record Box<T> { v: T }\nfn f(b: Box<Int>) -> Int { return b.v }\nfn main() {}");
-        assert!(
-            r.diagnostics
-                .semantic_ids()
-                .iter()
-                .any(|id| id == "semantic:E0026"),
-            "a generic instance must fail closed at lowering: {:?}",
-            r.diagnostics.semantic_ids()
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        // No non-generic composite: `Box` is type definition 0, with one unconstrained parameter.
+        assert!(matches!(
+            &r.module.type_defs[0],
+            pura_bytecode::TypeDef::Record { params, fields, .. }
+                if params == &vec![CapabilityBits::empty()] && fields[0].1 == TypeExpr::Param(0)
+        ));
+        // The model's concrete instance `Box<Int>` is serialized as instance 0.
+        assert_eq!(
+            r.module.instances,
+            vec![InstanceEntry {
+                base: 0,
+                args: vec![InstanceArg::Prim(PrimTy::Int)],
+            }]
         );
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(
+            f.params_ty,
+            vec![TypeExpr::App {
+                base: 0,
+                args: vec![TypeExpr::Prim(PrimTy::Int)],
+            }]
+        );
+        assert!(f
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::GetField { field_idx: 0, .. })));
     }
 
     #[test]
-    fn generic_function_call_fails_closed_at_lowering() {
-        // A call to a generic function (even over all-primitive / Unit arguments) is fail-closed at
-        // lowering, consistent with E0026 for every generic category — not a silent miscompile.
+    fn generic_function_call_lowers_with_type_arguments() {
+        // A generic function is emitted once (after the non-generic functions) with its bounds; its `==` on a
+        // type parameter is value-polymorphic; the call carries the resolved type argument. (Previously E0026.)
         let r = lower(
             "fn u() {}\nfn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }\n\
              fn main() { let r = eq::<Unit>(u(), u()) }",
         );
-        assert!(
-            r.diagnostics
-                .semantic_ids()
-                .iter()
-                .any(|id| id == "semantic:E0026"),
-            "a generic call must fail closed at lowering: {:?}",
-            r.diagnostics.semantic_ids()
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        // Non-generic `u` (0) and `main` (1), then generic `eq` (2).
+        let eq = r.module.function(FuncIdx(2)).unwrap();
+        assert_eq!(eq.name, "eq");
+        assert_eq!(eq.generic_params, vec![CapabilityBits::EQUATABLE]);
+        assert_eq!(eq.params_ty, vec![TypeExpr::Param(0), TypeExpr::Param(0)]);
+        assert!(eq
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::ValueEq { ne: false, .. })));
+        let main = r.module.function(FuncIdx(1)).unwrap();
+        assert!(main.code.iter().any(|i| matches!(
+            i,
+            Instr::Call { func: FuncIdx(2), targs, .. } if targs == &vec![TypeExpr::Prim(PrimTy::Unit)]
+        )));
+    }
+
+    /// The lowered function named `name`.
+    fn func_named<'m>(r: &'m LowerResult, name: &str) -> &'m FunctionChunk {
+        r.module
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("no function `{name}`"))
+    }
+
+    #[test]
+    fn generic_function_body_is_emitted_once_for_all_instantiations() {
+        // Three instantiations of `id` share ONE body (no per-instantiation copies); each call carries its own
+        // resolved type argument.
+        let r = lower(
+            "record Box<T> { v: T }\nfn id<T>(x: T) -> T { return x }\n\
+             fn main() { let a = id::<Int>(1)\nlet b = id::<String>(\"s\")\nlet c = id::<Box<Int>>(Box::<Int> { v: 2 }) }",
         );
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        assert_eq!(
+            r.module.functions.iter().filter(|f| f.name == "id").count(),
+            1
+        );
+        let id_idx = r
+            .module
+            .functions
+            .iter()
+            .position(|f| f.name == "id")
+            .unwrap() as u32;
+        let targs: Vec<Vec<TypeExpr>> = func_named(&r, "main")
+            .code
+            .iter()
+            .filter_map(|i| match i {
+                Instr::Call { func, targs, .. } if func.0 == id_idx => Some(targs.clone()),
+                _ => None,
+            })
+            .collect();
+        let int = TypeExpr::Prim(PrimTy::Int);
+        assert_eq!(
+            targs,
+            vec![
+                vec![int.clone()],
+                vec![TypeExpr::Prim(PrimTy::Str)],
+                vec![TypeExpr::App {
+                    base: 0,
+                    args: vec![int]
+                }],
+            ]
+        );
+    }
+
+    #[test]
+    fn concrete_instances_keep_the_models_identity_and_stay_canonical() {
+        // One non-generic record (`R`, definition 0), then generic `Pair` (definition 1). The model's instances
+        // `Pair<Int, String>` and `Pair<String, Int>` are distinct; naming the first twice interns it once.
+        let src = "record R { x: Int }\nrecord Pair<A, B> { a: A, b: B }\n\
+                   fn f(p: Pair<Int, String>, q: Pair<String, Int>, s: Pair<Int, String>) {}\nfn main() {}";
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        let r = lower_module(&parsed.program, &model, &consts, "t.pr");
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        assert_eq!(model.instances().len(), 2);
+        // Instance table: `App(R, [])`, then the model's instance i at id 1 + i, same base and arguments.
+        assert_eq!(r.module.instances.len(), 3);
+        assert_eq!(
+            r.module.instances[0],
+            InstanceEntry {
+                base: 0,
+                args: vec![]
+            }
+        );
+        for (i, d) in model.instances().iter().enumerate() {
+            let e = &r.module.instances[1 + i];
+            assert_eq!(e.base, 1, "generic base Pair is definition 1");
+            let expect: Vec<InstanceArg> = d
+                .args
+                .iter()
+                .map(|a| InstanceArg::Prim(prim_of(*a).expect("primitive arguments")))
+                .collect();
+            assert_eq!(e.args, expect);
+        }
+        assert_ne!(r.module.instances[1], r.module.instances[2]);
+        // The signature's first and third parameters denote the same canonical type.
+        let f = func_named(&r, "f");
+        assert_eq!(f.params_ty[0], f.params_ty[2]);
+        assert_ne!(f.params_ty[0], f.params_ty[1]);
+    }
+
+    #[test]
+    fn bounds_are_lowered_capability_for_capability() {
+        let r = lower(
+            "record Key<T: Hashable> { k: T }\nfn f<A: Comparable, B: Printable>(a: A, b: B) {}\n\
+             fn g<C: Equatable>(c: C) {}\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        assert!(matches!(
+            &r.module.type_defs[0],
+            pura_bytecode::TypeDef::Record { params, .. } if params == &vec![CapabilityBits::HASHABLE]
+        ));
+        assert_eq!(
+            func_named(&r, "f").generic_params,
+            vec![CapabilityBits::COMPARABLE, CapabilityBits::PRINTABLE]
+        );
+        assert_eq!(
+            func_named(&r, "g").generic_params,
+            vec![CapabilityBits::EQUATABLE]
+        );
+        // A combined bound maps to the union of its capabilities.
+        let r = lower("fn h<T: Equatable + Printable>(t: T) {}\nfn main() {}");
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        assert_eq!(
+            func_named(&r, "h").generic_params,
+            vec![CapabilityBits(
+                CapabilityBits::EQUATABLE.0 | CapabilityBits::PRINTABLE.0
+            )]
+        );
+    }
+
+    #[test]
+    fn open_and_closed_constructions_in_a_generic_body() {
+        // Inside `mk<T>`, `Box<Int>` is closed (its canonical instance) and `Box<T>` is open (an entry of
+        // mk's own open table, resolved at runtime against the activation's type environment).
+        let r = lower(
+            "record Box<T> { v: T }\nfn mk<T>(x: T) -> Box<T> { let c: Box<Int> = Box::<Int> { v: 1 }\nreturn Box::<T> { v: x } }\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        let mk = func_named(&r, "mk");
+        assert_eq!(
+            mk.type_exprs,
+            vec![TypeExpr::App {
+                base: 0,
+                args: vec![TypeExpr::Param(0)]
+            }]
+        );
+        let refs: Vec<TypeRef> = mk
+            .code
+            .iter()
+            .filter_map(|i| match i {
+                Instr::NewRecord { ty, .. } => Some(*ty),
+                _ => None,
+            })
+            .collect();
+        // `Box<Int>` is the model's only instance: id 0 (there are no non-generic definitions).
+        assert_eq!(refs, vec![TypeRef::Instance(0), TypeRef::Open(0)]);
+    }
+
+    #[test]
+    fn operators_on_type_parameters_are_value_polymorphic() {
+        let r = lower(
+            "record Box<T> { v: T }\n\
+             fn ops<T: Equatable + Comparable>(a: T, b: T) -> Bool { let x = a == b\nlet y = a != b\nlet z = a < b\nreturn a >= b }\n\
+             fn boxes<T: Equatable>(p: Box<T>, q: Box<T>) -> Bool { return p == q }\n\
+             fn concrete(p: Box<Int>, q: Box<Int>) -> Bool { return p == q }\nfn main() {}",
+        );
+        assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+        let ops = &func_named(&r, "ops").code;
+        assert_eq!(
+            ops.iter()
+                .filter(|i| matches!(i, Instr::ValueEq { .. }))
+                .count(),
+            2
+        );
+        assert!(ops
+            .iter()
+            .any(|i| matches!(i, Instr::ValueCmp { op: CmpOp::Lt, .. })));
+        assert!(ops
+            .iter()
+            .any(|i| matches!(i, Instr::ValueCmp { op: CmpOp::Ge, .. })));
+        assert!(func_named(&r, "boxes")
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::ValueEq { .. })));
+        assert!(func_named(&r, "concrete")
+            .code
+            .iter()
+            .any(|i| matches!(i, Instr::CompositeEq { .. })));
     }
 
     #[test]

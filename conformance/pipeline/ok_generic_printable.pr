@@ -1,0 +1,9 @@
+record Box<T> { v: T }
+enum Opt<T> { None, Some(T) }
+fn show<T: Printable>(x: T) { print(x) }
+fn main() {
+    show::<Int>(5)
+    show::<String>("five")
+    show::<Box<Int>>(Box::<Int> { v: 5 })
+    show::<Opt<Bool>>(Opt::<Bool>::Some(false))
+}

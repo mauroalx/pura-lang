@@ -29,7 +29,17 @@
   - `ValueCmp` orders `Int` (signed), `Float` (IEEE: an ordered comparison with `NaN` is false) and `String`
     (by Unicode scalar value).
   - A generic entry point is refused (`UnsupportedGenerics`).
-  - Source-level generics are not yet compiled to bytecode.
+- **Compiler: generic source code compiles end to end.**
+  - The lowering emits generic record/enum definitions (with their parameter bounds), the concrete
+    instances resolved by semantic analysis (in interning order, after the non-generic definitions), and each
+    generic function **once**, as a shared body with its bounds and open signature.
+  - A generic call carries its resolved type arguments; a construction of an open generic type uses the
+    function's open-type table.
+  - `==`/`!=` on a type parameter or open application lowers to `ValueEq`, and ordering on a type parameter
+    to `ValueCmp`.
+  - Generic records, enums (including matching on concrete instances), functions, bounds and inferred or
+    explicit type arguments now run from source.
+  - Expanding generic recursion is rejected at verification.
 
 ### Added (implementation candidate — branch `feat/alpha-a1-composite-types`, not yet merged)
 

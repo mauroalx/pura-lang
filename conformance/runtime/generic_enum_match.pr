@@ -1,0 +1,18 @@
+enum Opt<T> { None, Some(T) }
+fn some<T>(x: T) -> Opt<T> { return Opt::<T>::Some(x) }
+fn none<T>() -> Opt<T> { return Opt::<T>::None }
+fn describe(o: Opt<Int>) -> String {
+    return match o { Some(3) => "three", Some(_) => "other", None => "none" }
+}
+fn depth(o: Opt<Opt<Int>>) -> Int {
+    return match o { Some(Some(v)) => v, Some(None) => -1, None => -2 }
+}
+fn main() {
+    print(describe(some::<Int>(3)))
+    print(describe(some::<Int>(4)))
+    print(describe(none::<Int>()))
+    print(depth(some::<Opt<Int>>(some::<Int>(9))))
+    print(depth(some::<Opt<Int>>(none::<Int>())))
+    print(depth(none::<Opt<Int>>()))
+    print(some::<String>("s"))
+}

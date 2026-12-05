@@ -1,0 +1,6 @@
+exit=0
+1
+two
+Box { v: 3 }
+Box { v: Box { v: true } }
+4
