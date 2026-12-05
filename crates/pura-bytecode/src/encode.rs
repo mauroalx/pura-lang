@@ -37,13 +37,14 @@ pub const MAX_FORMAT_FIELD: u64 = u32::MAX as u64;
 /// The largest **supported** configured application-depth limit (L4) for [`DecodeLimits`] and
 /// [`VerifyLimits`](crate::VerifyLimits). Decoding, verification, runtime resolution and the derived
 /// `Clone`/`Eq`/`Hash`/`Debug`/`Drop` of type expressions recurse once per nesting level, so the
-/// configurable depth must stay within what the native stack can hold. This value is validated for
-/// threads with at least 2 MiB of stack, in debug and release builds (the Rust default for spawned
-/// threads). A configuration above it is rejected before any input is processed; it is never clamped.
+/// configurable depth must stay within what the native stack can hold. The supported minimum thread stack
+/// is 2 MiB (the Rust default for spawned threads); this value is exercised in debug and release builds
+/// on 2 MiB and 1 MiB threads (measured margins are host-dependent evidence, not a universal guarantee).
+/// A configuration above it is rejected before any input is processed; it is never clamped.
 /// The default limit is 32. A type expression built in memory deeper than the configured limit is rejected
 /// by the verifier's iterative structural pre-pass without recursing over it; encoding, cloning or dropping
 /// such a host-built value recurses and is the host's responsibility.
-pub const MAX_SUPPORTED_INSTANTIATION_DEPTH: u32 = 1024;
+pub const MAX_SUPPORTED_INSTANTIATION_DEPTH: u32 = 256;
 
 /// A controlled encoding failure. Encoding a module the compiler built normally succeeds; the only
 /// failure is a model that **cannot be represented** in the binary format (a count or length that
@@ -3146,5 +3147,11 @@ mod tests {
             }
         }
         assert_eq!(DecodeLimits::default().max_instantiation_depth, 32);
+    }
+
+    #[test]
+    fn supported_depth_ceiling_is_the_ratified_value() {
+        // The boundary tests derive from the constant; this pins the ratified value itself.
+        assert_eq!(crate::MAX_SUPPORTED_INSTANTIATION_DEPTH, 256);
     }
 }

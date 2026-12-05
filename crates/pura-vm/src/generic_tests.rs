@@ -1738,15 +1738,13 @@ fn deep_module(d: u32) -> BytecodeModule {
     m
 }
 
-#[test]
-fn supported_maximum_depth_is_stack_safe_on_a_2_mib_thread() {
-    // At the supported maximum configured L4, every recursive path — encode, decode, verify (closure and
-    // symbolic validation), runtime resolution, value construction, and the derived Clone/Eq/Hash/Debug/
-    // Drop of a depth-L4 type expression — completes on a thread with 2 MiB of stack (debug and release
-    // builds). Default budgets otherwise.
+/// Runs every recursive path at the supported maximum configured L4 on a thread with `stack` bytes:
+/// encode, decode, verify (closure and symbolic validation), runtime resolution, value construction, and
+/// the derived Clone/Eq/Hash/Debug/Drop of a depth-L4 type expression. Default budgets otherwise.
+fn deep_paths_on(stack: usize) -> Result<(), String> {
     let d = pura_bytecode::MAX_SUPPORTED_INSTANTIATION_DEPTH;
-    let outcome = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+    std::thread::Builder::new()
+        .stack_size(stack)
         .spawn(move || -> Result<(), String> {
             let m = deep_module(d);
             let bytes = pura_bytecode::encode(&m).map_err(|e| format!("{e:?}"))?;
@@ -1778,10 +1776,36 @@ fn supported_maximum_depth_is_stack_safe_on_a_2_mib_thread() {
         })
         .expect("spawn")
         .join()
-        .expect("no panic or overflow");
-    assert_eq!(outcome, Ok(()));
-    // One level deeper than the configuration is the controlled depth error, not a crash.
+        .expect("no panic or overflow")
+}
+
+#[test]
+fn supported_maximum_depth_is_stack_safe_on_a_2_mib_thread() {
+    // 2 MiB is the documented supported minimum thread stack (debug and release builds).
+    assert_eq!(deep_paths_on(2 * 1024 * 1024), Ok(()));
+}
+
+#[test]
+fn supported_maximum_depth_is_stack_safe_on_a_1_mib_thread() {
+    // The margin the ceiling was ratified on: the same paths also complete with 1 MiB of stack.
+    assert_eq!(deep_paths_on(1024 * 1024), Ok(()));
+}
+
+#[test]
+fn depth_one_past_the_supported_maximum_is_a_controlled_error() {
+    // At the supported maximum configured L4, one level deeper is the controlled depth error at decode and
+    // at verify, never a crash.
+    let d = pura_bytecode::MAX_SUPPORTED_INSTANTIATION_DEPTH;
     let over = deep_module(d + 1);
+    let bytes = pura_bytecode::encode(&over).unwrap();
+    let dl = pura_bytecode::DecodeLimits {
+        max_instantiation_depth: d,
+        ..pura_bytecode::DecodeLimits::default()
+    };
+    assert_eq!(
+        pura_bytecode::decode_with_limits(&bytes, &dl).err(),
+        Some(pura_bytecode::DecodeError::InstantiationTooDeep)
+    );
     let host = NativeHost::with_print();
     let reg = host.registry();
     let vl = pura_bytecode::VerifyLimits {
@@ -1836,5 +1860,52 @@ fn verifier_rejects_an_over_deep_in_memory_type_without_recursing() {
     assert_eq!(
         outcome,
         Some(pura_bytecode::VerifyError::InstantiationTooDeep)
+    );
+}
+
+#[test]
+fn empty_string_comparisons_cost_one_step() {
+    // Two empty strings: 1 + min(0, 0) = 1 unit → max(1, ceil(1 / 64)) = 1 step, for every comparison
+    // instruction, with the IEEE/Unicode results unchanged ("" == "", not "" < "").
+    let e = Const::Str(String::new());
+    for op in [
+        Instr::StrEq {
+            ne: false,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        Instr::ValueCmp {
+            op: CmpOp::Lt,
+            dst: Reg(6),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        value_eq_op(),
+    ] {
+        assert_exact_steps(
+            &compare_loop(e.clone(), e.clone(), 3, op),
+            loop_steps(3, 1),
+            "empty strings",
+        );
+    }
+}
+
+#[test]
+fn step_room_stops_a_structural_comparison_before_the_equality_budget() {
+    // A 1000-field record comparison needs 1001 units; with max_eq_work = 1000 the equality budget would be
+    // exhausted at the last field. With no step room after the comparison's base step, the step budget
+    // caps the comparison at 64 units — long before — so the step error is reported, in debug and release
+    // alike (it does not rely on a debug assertion).
+    let m = composite_compare_loop(1000, None, 1, false);
+    let through_base = 1000 + 5 + 3; // prefix + IntCmp + JumpIfFalse + the comparison's base step
+    let lim = Limits {
+        max_eq_work: 1000,
+        max_steps: through_base,
+        ..Limits::default()
+    };
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim).0,
+        Err(VmError::StepBudgetExceeded { max: through_base })
     );
 }

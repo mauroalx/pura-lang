@@ -173,10 +173,12 @@ definitions.
 
 **Supported depth configuration.** Decoding, verification, runtime resolution and the derived
 `Clone`/`Eq`/`Hash`/`Debug`/`Drop` of type expressions recurse once per application level, so the configured
-application depth (L4, default 32) must not exceed `MAX_SUPPORTED_INSTANTIATION_DEPTH` (1024, validated on
-threads with at least 2 MiB of stack in debug and release builds). A larger configured value is rejected
+application depth (L4, default 32) must not exceed `MAX_SUPPORTED_INSTANTIATION_DEPTH` (256). The supported
+minimum thread stack is 2 MiB; the ceiling is exercised in debug and release builds on 2 MiB and 1 MiB threads (the
+measured margins are host-dependent evidence, not a universal guarantee). A larger configured value is rejected
 (`DecodeError::UnsupportedLimit` / `VerifyError::UnsupportedLimit`) before any input is processed; it is never
-clamped.
+clamped. A type expression built in memory deeper than the configured limit is rejected by the verifier's iterative
+pre-pass; encoding, cloning or dropping such a host-built value recurses and is the host's responsibility.
 
 **Execution boundary.** The verifier's frozen universe travels with the witness
 (`Verified::frozen_instances`, `Verified::type_resolver`). The VM resolves every type against that universe,

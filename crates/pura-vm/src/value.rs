@@ -91,7 +91,8 @@ pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool
 }
 
 /// Comparison work units per global VM step (D-CMP): a comparison instruction of `U` work units costs
-/// `ceil(U / 64)` steps in total, its base step included, so comparisons of at most 64 units cost one step.
+/// `max(1, ceil(U / 64))` steps in total, its base step included, so comparisons of at most 64 units (and a
+/// zero-work comparison) cost one step.
 pub(crate) const CMP_UNITS_PER_STEP: u64 = 64;
 
 /// The largest unit total `U` of one comparison whose additional steps `floor((U - 1) / 64)` fit in
@@ -100,7 +101,8 @@ pub(crate) fn max_units_for_room(room: u64) -> u64 {
     room.saturating_add(1).saturating_mul(CMP_UNITS_PER_STEP)
 }
 
-/// Additional global steps of a comparison of `units` work units: `ceil(U / 64) - 1 = floor((U - 1) / 64)`.
+/// Additional global steps of a comparison of `units` work units: `max(1, ceil(U / 64)) - 1`, i.e.
+/// `floor((U - 1) / 64)` for `U >= 1` and 0 for `U = 0`.
 pub(crate) fn extra_steps(units: u64) -> u64 {
     units.saturating_sub(1) / CMP_UNITS_PER_STEP
 }
@@ -333,6 +335,50 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_step_conversion_is_max_one_ceil_units_over_64() {
+        // Total steps = max(1, ceil(U / 64)); the additional charge is that minus the base step.
+        let total = |u: u64| 1 + extra_steps(u);
+        for (u, steps) in [
+            (0u64, 1u64),
+            (1, 1),
+            (63, 1),
+            (64, 1),
+            (65, 2),
+            (128, 2),
+            (129, 3),
+        ] {
+            assert_eq!(total(u), steps, "U = {u}");
+            assert_eq!(total(u), 1.max(u.div_ceil(64)), "formula at U = {u}");
+        }
+        assert_eq!(extra_steps(u64::MAX), (u64::MAX - 1) / 64, "no overflow");
+        // The unit cap for a step room: floor((U - 1) / 64) <= room exactly when U <= 64 * (room + 1).
+        for room in [0u64, 1, 7] {
+            let cap = max_units_for_room(room);
+            assert!(
+                extra_steps(cap) <= room && extra_steps(cap + 1) > room,
+                "room {room}"
+            );
+        }
+        assert_eq!(max_units_for_room(u64::MAX), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn metered_budget_attributes_exhaustion_by_priority() {
+        // Equality budget 10, step room 0 (cap 64 units): the equality budget binds first.
+        let mut b = CmpBudget::new(10, 0);
+        assert_eq!(b.charge(10), Ok(()));
+        assert_eq!(b.charge(1), Err(CmpFail::EqWork));
+        // Equality budget 1000, step room 0 (cap 64): the step room binds at unit 65.
+        let mut b = CmpBudget::new(1000, 0);
+        assert_eq!(b.charge(64), Ok(()));
+        assert_eq!(b.consumed(), 64);
+        assert_eq!(b.charge(1), Err(CmpFail::Steps));
+        // One charge exceeding both: the equality budget is reported.
+        let mut b = CmpBudget::new(100, 0);
+        assert_eq!(b.charge(101), Err(CmpFail::EqWork));
+    }
     use pura_bytecode::FloatBits;
 
     #[test]

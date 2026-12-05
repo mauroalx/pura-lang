@@ -118,7 +118,7 @@ total process memory) was ratified provisionally for M0 at homologation (revisab
 checked / 64-bit arithmetic and validated **before** allocation. The step budget counts **every**
 dispatched instruction across the whole execution (including calls/recursion) and is never reset per
 frame. Comparisons also charge their work to it: a `StrEq`, `ValueCmp`, `ValueEq` or `CompositeEq` of `U`
-work units costs `ceil(U / 64)` steps in total, its own dispatch included, where a unit is one visited value
+work units costs `max(1, ceil(U / 64))` steps in total, its own dispatch included, where a unit is one visited value
 pair plus `min(len_a, len_b)` per string pair (the same unit the per-comparison `max_eq_work` budget counts).
 Comparisons of at most 64 units therefore cost one step, and the extra steps are charged before the work they
 cover. The budget bounds instructions and comparison work, not wall-clock time.

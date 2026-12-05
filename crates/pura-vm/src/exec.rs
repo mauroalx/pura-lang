@@ -122,7 +122,7 @@ fn arg_ty(a: &InstanceArg) -> ValTy {
     }
 }
 
-/// D-CMP: charges the additional global steps of a comparison of `units` work units — `ceil(units / 64)`
+/// D-CMP: charges the additional global steps of a comparison of `units` work units — `max(1, ceil(units / 64))`
 /// steps in total, the instruction's base step (already charged) included — **before** the comparison.
 fn charge_comparison(steps: &mut u64, limits: &Limits, units: u64) -> Result<(), VmError> {
     let room = limits.max_steps.saturating_sub(*steps);
@@ -132,10 +132,13 @@ fn charge_comparison(steps: &mut u64, limits: &Limits, units: u64) -> Result<(),
         });
     }
     *steps += extra_steps(units); // `extra <= room`: cannot pass the budget or overflow
-    debug_assert!(
-        *steps <= limits.max_steps,
-        "comparison charge passed the step budget"
-    );
+    if *steps > limits.max_steps {
+        // Release-enforced invariant (not a debug assertion): a comparison never leaves the global step
+        // counter above the budget. Unreachable while the pre-work caps hold; fails closed otherwise.
+        return Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        });
+    }
     Ok(())
 }
 
@@ -159,10 +162,12 @@ fn metered_structural_eq(
     match structural_eq_metered(av, bv, &mut budget) {
         Ok(equal) => {
             *steps += extra_steps(budget.consumed()); // within the room the budget was capped to
-            debug_assert!(
-                *steps <= limits.max_steps,
-                "comparison charge passed the step budget"
-            );
+            if *steps > limits.max_steps {
+                // Release-enforced invariant (see `charge_comparison`).
+                return Err(VmError::StepBudgetExceeded {
+                    max: limits.max_steps,
+                });
+            }
             Ok(equal)
         }
         Err(CmpFail::EqWork) => Err(VmError::EqLimitExceeded { func, pc }),
