@@ -73,8 +73,9 @@
   whole program. A program over the limit — for example an assignment through a very long field path, whose code
   grows quadratically — is rejected with `semantic:E0026` at the first instruction that does not fit, instead of
   its code being produced in full and then rejected by verification. This limits the amount of generated code,
-  not the compiler's total memory: the code stored up to the limit and the work before code generation still use
-  memory of their own (known limitation KL-A2-05). Accepted programs, their diagnostics and their bytecode are
+  not the compiler's total memory or time: the code stored up to the limit and the work before code generation
+  still use memory of their own, and that work is not bounded by the instruction count — resolving a field takes
+  time proportional to the record's width (known limitation KL-A2-05). Accepted programs, their diagnostics and their bytecode are
   unchanged.
 
 ### Changed (A1.3 generics — EXPERIMENTAL Alpha)

@@ -933,9 +933,11 @@ impl<'a> Lowerer<'a> {
     /// it does not fit, nothing is stored and lowering stops: every `lower_*` entry then returns `None` (see
     /// [`Lowerer::over_budget`]), so the work after the first excess is bounded by the current construct.
     ///
-    /// The budget bounds the number of instructions generated, not lowering's total memory: the memory of the code
-    /// stored up to the limit also depends on vector capacity, on operands held on the heap and on the source map,
-    /// and the work done before an instruction is emitted is bounded by other limits.
+    /// The budget bounds the number of instructions generated, not lowering's total memory or time: the memory of the
+    /// code stored up to the limit also depends on vector capacity, on operands held on the heap and on the source
+    /// map. The work that precedes an emission is not charged here, and part of it is not bounded by the instruction
+    /// count: resolving a field, for example, searches the record's fields and copies their names, so its cost grows
+    /// with the record's width.
     fn emit(&mut self, instr: Instr, span: Span) -> usize {
         let idx = self.code.len();
         if self.tm.charge_instr(span) {

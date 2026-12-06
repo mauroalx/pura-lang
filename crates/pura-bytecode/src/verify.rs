@@ -343,20 +343,21 @@ pub enum VerifyError {
     Unsupported { what: &'static str },
 }
 
-/// Configurable **verifier admissibility budget**: bounds the work the structural and
-/// dataflow analyses may do on a module **from any source** (including a directly-constructed one),
-/// so analysis cannot be driven into excessive time/memory. The verifier is `O(code)` with an
-/// aggregate `O(I·W)` fixpoint cost (not linear); this budget bounds `I` (total instructions) and the
-/// fixpoint work. Defaults are generous (they reject no realistic M0 module); tighter homologation
-/// values are proposed for ratification, not hard-coded.
 /// The supported ceiling of [`VerifyLimits::max_fixpoint_work`] (equal to its default): a larger configured value is
-/// [`VerifyError::UnsupportedLimit`] before any verification work.
+/// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
 pub const MAX_SUPPORTED_FIXPOINT_WORK: u64 = 1 << 26;
 
 /// The supported ceiling of [`VerifyLimits::max_total_instructions`] (equal to its default): a larger configured value
-/// is [`VerifyError::UnsupportedLimit`] before any verification work.
+/// is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
 pub const MAX_SUPPORTED_TOTAL_INSTRUCTIONS: u64 = 1 << 22;
 
+/// Configurable **verifier admissibility budget**: bounds the work the structural and
+/// dataflow analyses may do on a module **from any source** (including a directly-constructed one),
+/// so analysis cannot be driven into unbounded work. The verifier is `O(code)` with an
+/// aggregate `O(I·W)` fixpoint cost (not linear); this budget bounds `I` (total instructions) and the
+/// fixpoint work. The memory the analysis holds grows with the fixpoint work it is allowed, so the budget limits
+/// that memory only indirectly: it is not a fixed bound on the verifier's memory. Defaults are generous (they reject
+/// no realistic M0 module); tighter homologation values are proposed for ratification, not hard-coded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyLimits {
     /// Maximum total instructions across all functions. At most [`MAX_SUPPORTED_TOTAL_INSTRUCTIONS`] (the default);
