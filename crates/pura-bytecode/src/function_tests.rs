@@ -1497,6 +1497,35 @@ fn an_unsupported_work_limit_is_rejected_before_the_module_instruction_count_is_
     }
 }
 
+/// Boundary check kept out of the ordinary suite: it builds a module just above the total-instruction ceiling
+/// (about 300 MB). Run it explicitly, under a memory limit, with
+/// `cargo test -p pura-bytecode --lib -- --ignored the_total_instruction_ceiling_is_checked_before_the_instruction_count`.
+#[test]
+#[ignore = "boundary check: builds a module above the instruction ceiling (~300 MB); run explicitly"]
+fn the_total_instruction_ceiling_is_checked_before_the_instruction_count() {
+    use crate::verify::MAX_SUPPORTED_TOTAL_INSTRUCTIONS;
+    // A module that would fail the instruction-count check even under an unsupported limit of ceiling + 1: the
+    // configuration must be reported, not the count.
+    let n = usize::try_from(MAX_SUPPORTED_TOTAL_INSTRUCTIONS + 2).expect("fits");
+    let big = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit(); n])],
+    );
+    let limits = VerifyLimits {
+        max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS + 1,
+        ..VerifyLimits::default()
+    };
+    assert_eq!(
+        run(&big, &limits).0,
+        Err(VerifyError::UnsupportedLimit {
+            what: "max_total_instructions",
+            configured: MAX_SUPPORTED_TOTAL_INSTRUCTIONS + 1,
+            supported_max: MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+        })
+    );
+}
+
 #[test]
 fn work_limit_ceilings_are_enforced_before_any_module_dependent_work() {
     use crate::verify::{MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS};

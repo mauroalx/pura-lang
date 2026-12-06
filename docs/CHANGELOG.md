@@ -38,8 +38,11 @@
   structure can no longer make a diagnostic message exponentially long. A rendered type is also limited to
   4,096 bytes, the marker included: a longer rendering — for example one that repeats a very long type name —
   keeps its longest prefix that ends on a character boundary, followed by `…`. Renderings within both limits are
-  complete. The limits apply to each rendered type, not to a whole message or compilation, and limit
-  presentation only: names of any length are still accepted. The number of diagnostics per compilation keeps its
+  complete. Names that a message copies from their declarations rather than from the code it points at — a
+  record named in a missing-field error, a declared field missing from a literal, the record or enum of a
+  duplicate field or variant — are presented within the same 4,096 bytes. The limits apply to each rendered type
+  or name, not to a whole message or compilation, and limit presentation only: names of any length are still
+  accepted. The number of diagnostics per compilation keeps its
   existing limit. Diagnostic codes are unchanged.
 - **Compatibility: lexical call resolution.** A call `f(…)` resolves its callee like a value reference: a local
   or parameter named `f` shadows a top-level function `f`. A non-function binding is now `E0007` (previously the

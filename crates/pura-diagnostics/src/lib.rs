@@ -4,7 +4,43 @@
 //! message + location (span)**. The conformance suite compares **category:code**, not the
 //! full message text (which may evolve). No secrets/sensitive data (§14).
 
+use std::borrow::Cow;
+
 use pura_span::{SourceFile, Span};
+
+/// The most UTF-8 bytes a diagnostic message spends on one presented piece of program text that is not written at the
+/// diagnostic's location — a rendered type, or a name copied from its declaration — the elision marker included.
+/// Presentation only: names and types of any length remain valid program text.
+pub const PRESENTATION_MAX_BYTES: usize = 4096;
+
+/// The marker that stands for the elided rest of a presented piece of text (U+2026, 3 bytes).
+pub const ELISION: &str = "\u{2026}";
+
+/// The largest `i <= at` (capped at `s.len()`) such that `s[..i]` ends on a character boundary.
+#[must_use]
+pub fn floor_char_boundary(s: &str, at: usize) -> usize {
+    let mut i = at.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// `text` as a diagnostic message presents it: unchanged (borrowed) when it has at most [`PRESENTATION_MAX_BYTES`]
+/// bytes; otherwise its longest prefix that ends on a character boundary and has at most
+/// `PRESENTATION_MAX_BYTES - ELISION.len()` bytes, followed by [`ELISION`]. Only the kept prefix is copied, into a
+/// buffer of exactly the presented size.
+#[must_use]
+pub fn presented(text: &str) -> Cow<'_, str> {
+    if text.len() <= PRESENTATION_MAX_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let cut = floor_char_boundary(text, PRESENTATION_MAX_BYTES - ELISION.len());
+    let mut out = String::with_capacity(cut + ELISION.len());
+    out.push_str(&text[..cut]);
+    out.push_str(ELISION);
+    Cow::Owned(out)
+}
 
 /// Stable semantic category of a diagnostic (MILESTONE_0 §10 — error planes).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -717,5 +753,49 @@ mod tests {
         // Nothing accumulates after exhaustion.
         ds.push(err(1));
         assert_eq!(ds.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::{floor_char_boundary, presented, ELISION, PRESENTATION_MAX_BYTES};
+
+    #[test]
+    fn the_presentation_budget_has_its_specified_value() {
+        assert_eq!(PRESENTATION_MAX_BYTES, 4096);
+        assert_eq!(ELISION, "\u{2026}");
+    }
+
+    #[test]
+    fn text_of_exactly_the_budget_is_borrowed_unchanged_and_one_byte_more_is_elided() {
+        for len in [0, 1, 4095, 4096] {
+            let t = "a".repeat(len);
+            assert!(
+                matches!(presented(&t), std::borrow::Cow::Borrowed(b) if b == t),
+                "{len}"
+            );
+        }
+        for len in [4097, 4098, 100_000] {
+            let t = "a".repeat(len);
+            let p = presented(&t);
+            assert_eq!(p.len(), 4096, "{len}");
+            assert_eq!(p, format!("{}{ELISION}", "a".repeat(4093)), "{len}");
+        }
+    }
+
+    #[test]
+    fn elision_never_splits_a_multibyte_character() {
+        // A 2-byte character straddling every possible cut position.
+        for pad in 0..4 {
+            let t = format!("{}{}", "a".repeat(4092 + pad), "\u{e7}".repeat(10));
+            let p = presented(&t);
+            assert!(p.len() <= 4096, "{pad}");
+            let keep = p.strip_suffix(ELISION).expect("elided");
+            assert_eq!(keep, &t[..floor_char_boundary(&t, 4093)], "{pad}");
+            assert!(t.starts_with(keep));
+        }
+        assert_eq!(floor_char_boundary("a\u{e7}", 2), 1);
+        assert_eq!(floor_char_boundary("a\u{e7}", 3), 3);
+        assert_eq!(floor_char_boundary("ab", 10), 2);
     }
 }

@@ -15,6 +15,7 @@
 //! and reset after each statement. Register *reuse* beyond this (e.g. liveness-based coloring) is a
 //! future optimization **[OF]**. A `Move` copies a value and is **not** an ownership transfer.
 
+use pura_diagnostics::presented;
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -608,8 +609,9 @@ pub(crate) fn lower_module_with_budgets(
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
-                    "internal: record `{}` field `{fname}` has no representable type",
-                    rd.name
+                    "internal: record `{}` field `{}` has no representable type",
+                    presented(&rd.name),
+                    presented(fname)
                 ))),
             }
         }
@@ -629,7 +631,8 @@ pub(crate) fn lower_module_with_budgets(
                     None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
                         "internal: enum `{}` variant `{}` has a payload with no representable type",
-                        ed.name, v.name
+                        presented(&ed.name),
+                        presented(&v.name)
                     ))),
                 }
             }
@@ -651,8 +654,9 @@ pub(crate) fn lower_module_with_budgets(
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
-                    "internal: generic record `{}` field `{fname}` has no representable type",
-                    gr.name
+                    "internal: generic record `{}` field `{}` has no representable type",
+                    presented(&gr.name),
+                    presented(fname)
                 ))),
             }
         }
@@ -671,8 +675,9 @@ pub(crate) fn lower_module_with_budgets(
                     Some(te) => payloads.push(te),
                     None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
-                        "internal: generic enum `{}` variant `{vname}` has a payload with no representable type",
-                        ge.name
+                        "internal: generic enum `{}` variant `{}` has a payload with no representable type",
+                        presented(&ge.name),
+                        presented(vname)
                     ))),
                 }
             }
@@ -771,7 +776,7 @@ pub(crate) fn lower_module_with_budgets(
             if def.name != f.name.name {
                 diagnostics.push(internal(format!(
                     "internal: generic function `{}` does not match the resolved model",
-                    f.name.name
+                    presented(&f.name.name)
                 )));
                 continue;
             }
@@ -805,7 +810,10 @@ pub(crate) fn lower_module_with_budgets(
             diagnostics.push(Diagnostic::error(
                 Category::Semantic,
                 codes::LOWERING_FAILED,
-                format!("internal: could not lower function `{}`", f.name.name),
+                format!(
+                    "internal: could not lower function `{}`",
+                    presented(&f.name.name)
+                ),
                 f.name.span,
             ));
         }

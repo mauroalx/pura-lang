@@ -412,20 +412,15 @@ fn lvalue_root(e: &Expr) -> Option<&Ident> {
 /// The most type nodes a diagnostic renders for one type (see `Analyzer::ty_display`).
 const TY_DISPLAY_NODES: usize = 64;
 
-/// The most UTF-8 bytes of one type rendered in a diagnostic, elision marker included (see `Analyzer::ty_display`).
-const TY_DISPLAY_BYTES: usize = 4096;
+/// The most UTF-8 bytes of one type rendered in a diagnostic, elision marker included (see `Analyzer::ty_display`):
+/// the shared presentation budget.
+const TY_DISPLAY_BYTES: usize = pura_diagnostics::PRESENTATION_MAX_BYTES;
 
 /// The marker that stands for the elided rest of a type rendering.
-const TY_ELISION: &str = "…";
+const TY_ELISION: &str = pura_diagnostics::ELISION;
 
-/// The largest `i <= at` such that `s[..i]` ends on a character boundary.
-fn char_floor(s: &str, at: usize) -> usize {
-    let mut i = at.min(s.len());
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
+use pura_diagnostics::floor_char_boundary as char_floor;
+use pura_diagnostics::presented;
 
 /// A type rendering in progress under its two presentation budgets: at most `nodes_left` more type nodes and at most
 /// `max_bytes` bytes in total. Every piece of text goes through [`Self::push`], which never copies more than the byte
@@ -1497,7 +1492,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate field `{}` in record `{}`",
-                                    fd.name.name, r.name.name
+                                    fd.name.name,
+                                    presented(&r.name.name)
                                 ),
                                 fd.name.span,
                             );
@@ -1528,7 +1524,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate field `{}` in record `{}`",
-                                    fd.name.name, r.name.name
+                                    fd.name.name,
+                                    presented(&r.name.name)
                                 ),
                                 fd.name.span,
                             );
@@ -1551,7 +1548,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate variant `{}` in enum `{}`",
-                                    v.name.name, e.name.name
+                                    v.name.name,
+                                    presented(&e.name.name)
                                 ),
                                 v.name.span,
                             );
@@ -1585,7 +1583,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate variant `{}` in enum `{}`",
-                                    v.name.name, e.name.name
+                                    v.name.name,
+                                    presented(&e.name.name)
                                 ),
                                 v.name.span,
                             );
@@ -1778,7 +1777,10 @@ impl Analyzer {
         };
         self.error(
             codes::RECURSIVE_RECORD,
-            format!("recursive {kind} definition involving `{name}` is not supported"),
+            format!(
+                "recursive {kind} definition involving `{}` is not supported",
+                presented(&name)
+            ),
             span,
         );
     }
@@ -1937,7 +1939,7 @@ impl Analyzer {
                 codes::MISSING_RETURN,
                 format!(
                     "function `{}` must return a value of type `{}` on all paths",
-                    f.name.name,
+                    presented(&f.name.name),
                     self.ty_display(self.current_ret)
                 ),
                 f.name.span,
@@ -1995,7 +1997,7 @@ impl Analyzer {
                 codes::MISSING_RETURN,
                 format!(
                     "function `{}` must return a value of type `{}` on all paths",
-                    f.name.name,
+                    presented(&f.name.name),
                     self.ty_display(self.current_ret)
                 ),
                 f.name.span,
@@ -2403,7 +2405,7 @@ impl Analyzer {
                         format!(
                             "type argument #{} of `{}` does not satisfy its declared bounds",
                             i + 1,
-                            name
+                            presented(&name)
                         ),
                         span,
                     );
@@ -3152,7 +3154,8 @@ impl Analyzer {
             self.error(
                 codes::RECURSIVE_RECORD,
                 format!(
-                    "generic type `{name}` is instantiated recursively; a finite value representation is required"
+                    "generic type `{}` is instantiated recursively; a finite value representation is required",
+                    presented(&name)
                 ),
                 span,
             );
@@ -4043,7 +4046,11 @@ impl Analyzer {
             match value_tys.iter().find(|(n, _, _)| n == dname) {
                 None => self.error(
                     codes::RECORD_SHAPE,
-                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    format!(
+                        "missing field `{}` for record `{}`",
+                        presented(dname),
+                        type_name.name
+                    ),
                     span,
                 ),
                 Some((_, vty, vspan)) => {
@@ -4052,7 +4059,7 @@ impl Analyzer {
                             codes::RECORD_SHAPE,
                             format!(
                                 "field `{}` expects `{}`, found `{}`",
-                                dname,
+                                presented(dname),
                                 self.ty_display(*dty),
                                 self.ty_display(*vty)
                             ),
@@ -4204,7 +4211,11 @@ impl Analyzer {
             match value_index.get(dname.as_str()) {
                 None => self.error(
                     codes::RECORD_SHAPE,
-                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    format!(
+                        "missing field `{}` for record `{}`",
+                        presented(dname),
+                        type_name.name
+                    ),
                     span,
                 ),
                 Some(&(vty, vspan)) => {
@@ -4212,7 +4223,7 @@ impl Analyzer {
                         let (ev, vv) = (self.ty_display(expected), self.ty_display(vty));
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("field `{dname}` expects `{ev}`, found `{vv}`"),
+                            format!("field `{}` expects `{ev}`, found `{vv}`", presented(dname)),
                             vspan,
                         );
                     }
@@ -4321,7 +4332,11 @@ impl Analyzer {
                         let rname = self.records[idx as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("record `{rname}` has no field `{}`", field.name),
+                            format!(
+                                "record `{}` has no field `{}`",
+                                presented(&rname),
+                                field.name
+                            ),
                             field.span,
                         );
                         Ty::Error
@@ -4353,7 +4368,11 @@ impl Analyzer {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("record `{rname}` has no field `{}`", field.name),
+                            format!(
+                                "record `{}` has no field `{}`",
+                                presented(&rname),
+                                field.name
+                            ),
                             field.span,
                         );
                         Ty::Error
@@ -4387,7 +4406,11 @@ impl Analyzer {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("record `{rname}` has no field `{}`", field.name),
+                            format!(
+                                "record `{}` has no field `{}`",
+                                presented(&rname),
+                                field.name
+                            ),
                             field.span,
                         );
                         Ty::Error
