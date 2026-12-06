@@ -1,0 +1,5 @@
+// Inferred type arguments must satisfy the declared bounds: a function type is not Hashable.
+fn h<T: Hashable>(x: T) -> T { return x }
+fn main() {
+    let g: fn(fn(Int) -> Int) -> fn(Int) -> Int = h
+}

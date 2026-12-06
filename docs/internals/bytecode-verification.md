@@ -223,11 +223,12 @@ closure-generated instances.
   capture operand per slot; a `GetCapture` is valid only in a closure body, naming one of its slots
   (`GetCaptureInvalid`). These structural rules are checked for every instruction, reachable or not, before any
   typing.
-- **Closures.** A non-generic closure body runs only through a closure instance. Each `MakeClosure` operand must be
-  definitely initialized and have exactly the type of its capture slot — an unknown or merged type fails closed
-  (`ClosureContract`) — and the result has the body's signature identity. `GetCapture` yields its slot's type; in a
-  closure body, `LoadSelf` yields the called instance, typed by the body's signature identity. The parameter,
-  return and capture-slot types of every closure body are frozen-universe entries.
+- **Closures.** A closure body runs only through a closure instance. Each `MakeClosure` operand must be definitely
+  initialized and have exactly the type of its capture slot under the creation's type arguments — an unknown or
+  merged type fails closed (`ClosureContract`) — and the result has the body's signature under those arguments.
+  `GetCapture` yields its slot's type; in a closure body, `LoadSelf` yields the called instance, typed by the body's
+  signature. The parameter, return and capture-slot types of every executable closure-body instance are
+  frozen-universe entries.
 - **Cells.** A cell is an internal reference with an element type that must be **function-free** — a primitive, or a
   composite application whose definition holds no function type through its fields (transitively) and whose
   arguments are function-free; a function type or a type parameter is not. The check runs, on the acyclic definition
@@ -240,10 +241,16 @@ closure-generated instances.
   a value slot and a value in a cell slot. A cell may only be moved, read (`CellGet`) or written (`CellSet`, with
   content of exactly the element type) and captured by a cell slot. A non-generic function's type table holds closed
   types only (`OpenTableInNonGeneric` otherwise); in non-generic code it is named only by `CellNew`.
-- **Unsupported constructs.** This build rejects, right after the structural pre-pass, generic closure bodies, cells in
-  generic functions, `LoadSelf` in a generic function, a function value whose type arguments mention a
-  type parameter, and any function type that mentions a type parameter (`Unsupported`). They are never accepted and
-  never executed.
+- **Generic code.** A function type may mention the enclosing declaration's type parameters, in signatures, slots,
+  capture slots, type tables and type arguments; it is validated and charged like an application (L4, L5, L10, L15)
+  and substituted per executable instance. A shared generic body is verified once, with its parameters abstract: a
+  function type with an abstract component is a node of the function's symbolic scope, interned once per structure
+  (L5/L10 charged when it is created; a closed function type is always the frozen entry, so each structure has one
+  representation). `MakeFunc` and `MakeClosure` may carry type arguments that mention the enclosing parameters; a
+  closure body may be generic, and each creation passes the type arguments its body runs under. Their type arguments
+  satisfy the target's bounds like a call's, and their edges join the growth graph. `LoadSelf` in a generic function
+  is typed by the function's signature over its abstract parameters. Cells are allowed in generic functions; a type
+  parameter, or anything mentioning one, is not function-free.
 - **Function types.** A closed function type is a frozen-universe entry; two function types are the same type
   exactly when their ids are equal. Function types are `Equatable` and `Printable` (never `Hashable` or
   `Comparable`), whatever their components; their components are still checked for bound entailment. The definition
@@ -251,11 +258,14 @@ closure-generated instances.
 - **Indirect calls.** The callee register of `CallIndirect` must have a statically known function type — an
   unknown or merged type fails closed, even in a non-generic function — and `argc` must equal its parameter count;
   the arguments are checked against its parameter types like a direct call's, and the result has its return type.
-- **Signature identities.** `MakeFunc` of `(g, σ)` interns the signature identity `Sig(g, σ)` — the closed function
-  type of `g`'s parameter and return types under `σ` — and makes `(g, σ)` an executable instance (a generic one
-  counts toward L6). `LoadSelf` in a non-generic plain function `f` is typed `Sig(f, ∅)`, which is interned for every
-  function whose body uses `LoadSelf`. These are exactly the identities execution can require (a function value exists only through
-  `MakeFunc` or `LoadSelf`), so the VM resolves every function type by lookup, never by creation.
+- **Signature identities.** `MakeFunc` or `MakeClosure` of `(g, σ)` — with `σ` substituted in each executable instance
+  of the enclosing function, through the worklist — interns the signature identity `Sig(g, σ)`, the closed function
+  type of `g`'s parameter and return types under `σ`, and makes `(g, σ)` an executable instance (a generic one,
+  closure bodies included, counts toward L6). Every executable instance `(f, τ)` whose body uses `LoadSelf` has
+  `Sig(f, τ)` interned. These are exactly the identities execution can require (a function value exists only through
+  `MakeFunc`, `MakeClosure` or `LoadSelf`). The witness records them per instance (`Verified::sig_id` for a function
+  without type parameters, `Verified::instance_sig` for a generic one), so the VM looks every identity up — after
+  resolving the type arguments by lookup — and never creates one.
 - **Accounting.** Closed entries charge their exact L10 size before they are accepted. L5: a function type charges
   `1 + p` on every path; an instance charges `1 + p` when the verifier generates it and nothing when it is serialized
   or directly constructed (bounded by L3 and L10). A directly constructed table longer than the remaining L10 budget

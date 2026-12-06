@@ -547,7 +547,7 @@ pub(crate) fn execute(
                     // Borrow the caller's environment (no copy: copying it would be uncharged work
                     // proportional to its type-parameter count) alongside the step counter.
                     let ExecState { stack, steps, .. } = &mut state;
-                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
                     for t in &targs {
                         callee_tenv.push(resolve_arg(
                             t,
@@ -619,7 +619,9 @@ pub(crate) fn execute(
                 top(&mut state).pc = pc + 1;
                 // Validate the callee frame size before allocation; `dst` is where its result lands.
                 let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
-                callee_frame.tenv = callee_tenv;
+                if !callee_tenv.is_empty() {
+                    callee_frame.tenv = Some(Rc::new(callee_tenv));
+                }
                 for (i, v) in argvals.into_iter().enumerate() {
                     callee_frame.write(Reg(i as u32), v);
                 }
@@ -694,7 +696,7 @@ pub(crate) fn execute(
                 // environment (its own L13 site, charged to the global step budget too) and always checked.
                 let generic_ret = if this_fn.is_generic() {
                     let ExecState { stack, steps, .. } = &mut state;
-                    let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
                     let mut meter = ResolveMeter::new(func_id, pcu);
                     Some(arg_ty(
                         &resolve_arg(&this_fn.ret_ty, tenv, &resolver, &mut meter, steps, limits)?,
@@ -959,13 +961,14 @@ pub(crate) fn execute(
                     (sig, None)
                 } else {
                     // One resolution site (L13, also charged to the global step budget): the type arguments in
-                    // the current environment — the value's identity carries them. The signature identity
-                    // `Sig(g, σ)` of this site was computed once by verification (the site's type arguments are
-                    // closed) and is only looked up here: no signature is rebuilt or resolved per execution, and
-                    // an absent identity fails closed.
+                    // the current environment — the value's identity carries them, and they may mention the
+                    // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
+                    // executable instance was interned by verification and is only looked up here (hashing at
+                    // most L1 arguments): no signature is rebuilt or resolved per execution, and an absent
+                    // identity fails closed.
                     let mut meter = ResolveMeter::new(func_id, pcu);
                     let ExecState { stack, steps, .. } = &mut state;
-                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
                     let mut env = Vec::with_capacity(targs.len());
                     for t in &targs {
                         env.push(resolve_arg(
@@ -977,12 +980,13 @@ pub(crate) fn execute(
                             limits,
                         )?);
                     }
-                    let sig = verified.make_func_sig(FuncIdx(func_id), pcu).ok_or(
-                        VmError::InstanceNotFound {
-                            func: func_id,
-                            pc: pcu,
-                        },
-                    )?;
+                    let sig =
+                        verified
+                            .instance_sig(func, &env)
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?;
                     (sig, Some(Rc::new(env)))
                 };
                 let f = top(&mut state);
@@ -1069,9 +1073,8 @@ pub(crate) fn execute(
                 top(&mut state).pc = pc + 1;
                 let mut callee_frame =
                     Frame::new(FuncIdx(fv.func), target.num_registers, base, limits)?;
-                if let Some(env) = &fv.targs {
-                    callee_frame.tenv = env.as_ref().clone();
-                }
+                // The value's closed type environment becomes the activation's, shared (charged above as `n_targs`).
+                callee_frame.tenv = fv.targs.clone();
                 for (i, v) in argvals.into_iter().enumerate() {
                     callee_frame.write(Reg(i as u32), v);
                 }
@@ -1081,9 +1084,10 @@ pub(crate) fn execute(
             }
             Instr::LoadSelf { dst } => {
                 // The active callee: the value this activation was called through (for a closure body, the
-                // closure instance itself — no copy, no heap edge); for a direct call of a non-generic plain
-                // function, its own plain function value, typed by its verified signature identity. Never
-                // fabricates an instance.
+                // closure instance itself — no copy, no heap edge); for a direct call of a plain function `f`
+                // under `τ`, the plain function value (`f`, `τ`), typed by the signature identity verification
+                // interned for that executable instance and sharing the frame's environment (no copy). Never
+                // fabricates an identity.
                 let f = top(&mut state);
                 if let Some(me) = f.callee.clone() {
                     f.write(dst, Value::Func(me));
@@ -1101,31 +1105,27 @@ pub(crate) fn execute(
                         pc: pcu,
                     });
                 }
-                if !f.tenv.is_empty() {
-                    return Err(VmError::NotYetImplemented {
-                        func: func_id,
-                        pc: pcu,
-                        opcode: "LoadSelf in a generic function",
-                    });
+                let sig = match &f.tenv {
+                    None => verified.sig_id(f.func),
+                    Some(env) => verified.instance_sig(f.func, env),
                 }
-                let sig = verified.sig_id(f.func).ok_or(VmError::InstanceNotFound {
+                .ok_or(VmError::InstanceNotFound {
                     func: func_id,
                     pc: pcu,
                 })?;
                 let me = f.func.0;
+                let targs = f.tenv.clone();
                 f.write(
                     dst,
                     Value::Func(FuncValue {
                         func: me,
                         sig,
-                        targs: None,
+                        targs,
                         env: None,
                     }),
                 );
                 f.pc += 1;
             }
-            // Recognized in the format but not executed by this build; the verifier rejects them, so a
-            // verified module never reaches here (controlled error as defense in depth).
             Instr::MakeClosure {
                 dst,
                 func,
@@ -1142,14 +1142,6 @@ pub(crate) fn execute(
                         max: limits.max_steps,
                     });
                 }
-                // Generic closure bodies are rejected by verification in this build (defense in depth).
-                if !targs.is_empty() {
-                    return Err(VmError::NotYetImplemented {
-                        func: func_id,
-                        pc: pcu,
-                        opcode: "MakeClosure with type arguments",
-                    });
-                }
                 let body = module
                     .functions
                     .get(func.0 as usize)
@@ -1161,10 +1153,40 @@ pub(crate) fn execute(
                         found: ValTy::Unit,
                     });
                 }
-                let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
-                    func: func_id,
-                    pc: pcu,
-                })?;
+                // A generic closure body's type arguments are resolved once, at creation, in the current environment
+                // (L13, charged to the global step budget); they become the closure's stored environment, shared by
+                // every activation of the instance. Its signature identity `Sig(b, σ)` was interned by verification
+                // and is only looked up (an absent identity fails closed).
+                let (sig, tenv) = if targs.is_empty() {
+                    let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    })?;
+                    (sig, None)
+                } else {
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+                    let mut env = Vec::with_capacity(targs.len());
+                    for t in &targs {
+                        env.push(resolve_arg(
+                            t,
+                            caller_tenv,
+                            &resolver,
+                            &mut meter,
+                            steps,
+                            limits,
+                        )?);
+                    }
+                    let sig =
+                        verified
+                            .instance_sig(func, &env)
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?;
+                    (sig, Some(Rc::new(env)))
+                };
                 // The captured values, copied from definitely initialized registers (verified), in slot order.
                 let mut captured = Vec::with_capacity(caps.len());
                 {
@@ -1182,7 +1204,7 @@ pub(crate) fn execute(
                     Value::Func(FuncValue {
                         func: func.0,
                         sig,
-                        targs: None,
+                        targs: tenv,
                         env: Some(env),
                     }),
                 );
@@ -1275,7 +1297,7 @@ fn construction_type(
                     what: "open-TypeExpr index out of range",
                 })?;
             let ExecState { stack, steps, .. } = state;
-            let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+            let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
             let mut meter = ResolveMeter::new(func_id, pc);
             let arg = resolve_arg(te, tenv, resolver, &mut meter, steps, limits)?;
             match resolver.arg_ty(&arg) {

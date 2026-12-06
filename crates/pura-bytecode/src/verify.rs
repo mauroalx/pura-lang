@@ -44,8 +44,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use crate::verify_generic::{
-    build_closure, build_universe, check_def_graph, growth_check, instance_caps, prepass,
-    reject_unsupported, Budget, CapsEval, Gen, Prepass, Scope, VTy,
+    build_closure, build_universe, check_def_graph, growth_check, instance_caps, prepass, Budget,
+    CapsEval, Gen, InstSigs, Prepass, Scope, VTy,
 };
 use crate::{
     const_in_range, func_in_range, offset_in_range, BytecodeModule, CapabilityBits, ClosedArg,
@@ -350,9 +350,6 @@ pub enum VerifyError {
         pc: u32,
         what: &'static str,
     },
-    /// The module uses a construct that this build recognizes in the format but does not execute (`what`
-    /// names it). Rejected before execution; never silently accepted.
-    Unsupported { what: &'static str },
 }
 
 /// The supported ceiling of [`VerifyLimits::max_fixpoint_work`] (equal to its default): a larger configured value is
@@ -639,9 +636,6 @@ impl fmt::Display for VerifyError {
             E::ClosureContract { func, pc, what } => {
                 write!(f, "function {func} instr {pc}: closure contract violated ({what})")
             }
-            E::Unsupported { what } => {
-                write!(f, "unsupported construct in this build ({what})")
-            }
         }
     }
 }
@@ -697,13 +691,8 @@ type VerifiedParts = (
     ClosedSignatures,
     Vec<Option<u32>>,
     FuncTypes,
-    MakeFuncSigs,
+    InstSigs,
 );
-
-/// The signature identity of every `MakeFunc` site whose target is generic, keyed by (function, pc): the frozen
-/// function-type id of the target's parameter and return types under the site's (closed) type arguments, as
-/// verification computed it.
-type MakeFuncSigs = HashMap<(u32, u32), u32>;
 
 /// Proof that a module passed verification **against a specific native registry**.
 ///
@@ -728,7 +717,7 @@ type MakeFuncSigs = HashMap<(u32, u32), u32>;
 ///     signatures: Vec::new(),
 ///     sig_ids: Vec::new(),
 ///     func_types: Vec::new(),
-///     make_func_sigs: Default::default(),
+///     inst_sigs: Default::default(),
 /// };
 /// ```
 ///
@@ -761,10 +750,10 @@ pub struct Verified<'a> {
     sig_ids: Vec<Option<u32>>,
     /// The resolved parameter and return types of every frozen function-type entry.
     func_types: FuncTypes,
-    /// The signature identity `Sig(g, σ)` of every `MakeFunc` site with a generic target, keyed by (function, pc),
-    /// computed once by verification (the site's type arguments are closed). Execution looks it up instead of
-    /// re-resolving the target's signature.
-    make_func_sigs: MakeFuncSigs,
+    /// The signature identity `Sig(g, σ)` of every executable instance of a **generic** function whose identity
+    /// execution can require (a `MakeFunc`/`MakeClosure` target, or a body using `LoadSelf`), keyed by the function
+    /// and its canonical closed type arguments. Computed by verification; execution only looks it up.
+    inst_sigs: InstSigs,
 }
 
 impl<'a> Verified<'a> {
@@ -812,12 +801,14 @@ impl<'a> Verified<'a> {
         *self.sig_ids.get(func.0 as usize)?
     }
 
-    /// The signature identity `Sig(g, σ)` of the `MakeFunc` at `pc` in function `func`, when its target `g` is
-    /// generic: the frozen function-type id verification computed for that site. `None` for any other position (a
-    /// `MakeFunc` of a non-generic target uses [`Verified::sig_id`]).
+    /// The signature identity `Sig(g, σ)` of the executable instance of **generic** function `func` under the
+    /// canonical closed type arguments `targs`: the frozen function-type id verification interned for it. Present
+    /// for every instance execution can make a value of (a `MakeFunc`/`MakeClosure` target) or whose body uses
+    /// `LoadSelf`; `None` otherwise (a non-generic function uses [`Verified::sig_id`]). Lookup only: the cost is
+    /// hashing at most L1 arguments.
     #[must_use]
-    pub fn make_func_sig(&self, func: FuncIdx, pc: u32) -> Option<u32> {
-        self.make_func_sigs.get(&(func.0, pc)).copied()
+    pub fn instance_sig(&self, func: FuncIdx, targs: &[ClosedArg]) -> Option<u32> {
+        self.inst_sigs.get(&func.0)?.get(targs).copied()
     }
 
     /// The resolved parameter and return types of the frozen function type `id`, or `None` when `id` is not a
@@ -1174,7 +1165,7 @@ pub(crate) fn verify_impl<'a>(
     stats.l9 = budget.l9;
     stats.l10 = budget.l10;
     stats.body_scans = budget.body_scans;
-    let (frozen, signatures, sig_ids, func_types, make_func_sigs) = result?;
+    let (frozen, signatures, sig_ids, func_types, inst_sigs) = result?;
     Ok(Verified {
         module,
         natives,
@@ -1183,7 +1174,7 @@ pub(crate) fn verify_impl<'a>(
         signatures,
         sig_ids,
         func_types,
-        make_func_sigs,
+        inst_sigs,
     })
 }
 
@@ -1201,10 +1192,8 @@ fn verify_generic_and_functions(
     let defs = &module.type_defs;
     // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, function
     // kinds and capture counts (L14), every serialized type expression (scope/arity/base/L4/L5/L10/L15),
-    // generic and function-value instruction operands, and the function-kind target restrictions. Then every
-    // construct this build does not execute is rejected, before any further analysis.
+    // generic and function-value instruction operands, and the function-kind target restrictions.
     let pre = prepass(module, budget)?;
-    reject_unsupported(module)?;
     // (2) Definition well-formedness: an acyclic definition graph (nested bases included), then the universal
     // bound-entailment rule on every application in every slot, with the definition's own bounds as Γ.
     check_def_graph(defs)?;
@@ -1234,7 +1223,10 @@ fn verify_generic_and_functions(
             caps.type_expr(defs, t, gamma, true, budget)?;
         }
         for instr in &f.code {
-            if let Instr::Call { func, targs, .. } | Instr::MakeFunc { func, targs, .. } = instr {
+            if let Instr::Call { func, targs, .. }
+            | Instr::MakeFunc { func, targs, .. }
+            | Instr::MakeClosure { func, targs, .. } = instr
+            {
                 if targs.is_empty() {
                     continue;
                 }
@@ -1337,7 +1329,6 @@ fn verify_generic_and_functions(
     std::mem::swap(&mut gen.budget, budget);
     let mut work: u64 = 0;
     let mut res = Ok(());
-    let mut make_func_sigs: MakeFuncSigs = HashMap::new();
     for (fi, func) in module.functions.iter().enumerate() {
         let ctx = FnStatic {
             module,
@@ -1351,8 +1342,7 @@ fn verify_generic_and_functions(
             const_types: &const_types,
             natives,
         };
-        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations, &mut make_func_sigs)
-        {
+        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations) {
             res = Err(e);
             break;
         }
@@ -1362,7 +1352,8 @@ fn verify_generic_and_functions(
     // frozen entries out of `gen` first ends that borrow, so no copy is made).
     let func_types = gen.uni.funcs;
     let entries = gen.uni.frozen.entries;
-    res.map(|()| (entries, nongen, sig_ids, func_types, make_func_sigs))
+    let inst_sigs = gen.uni.frozen.inst_sigs;
+    res.map(|()| (entries, nongen, sig_ids, func_types, inst_sigs))
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or
@@ -1398,7 +1389,9 @@ pub fn first_generic_construct(module: &BytecodeModule) -> Option<&'static str> 
                 Instr::Call { targs, .. } if !targs.is_empty() => {
                     return Some("generic call type arguments");
                 }
-                Instr::MakeFunc { targs, .. } if !targs.is_empty() => {
+                Instr::MakeFunc { targs, .. } | Instr::MakeClosure { targs, .. }
+                    if !targs.is_empty() =>
+                {
                     return Some("generic function value type arguments");
                 }
                 Instr::ValueEq { .. } => return Some("ValueEq"),
@@ -1615,6 +1608,10 @@ struct FnTypes<'m> {
     cap_tys: Vec<VTy>,
     /// The slot types each `MakeClosure` operand must have (by pc), in operand order.
     site_caps: HashMap<usize, Vec<VTy>>,
+    /// The type of the active callee, for `LoadSelf` (only when the body uses it): `Sig(f, ∅)` for a non-generic
+    /// function (looked up; `None` when absent, which fails closed), or the function's own signature over its
+    /// abstract parameters for a generic one.
+    self_ty: Option<VTy>,
 }
 
 impl<'m> FnTypes<'m> {
@@ -1714,6 +1711,21 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
     for c in &f.captures {
         cap_tys.push(gen.canon(&mut sc, &c.ty, &env)?);
     }
+    let self_ty = if !st.pre.load_self[st.fi as usize] {
+        None
+    } else if f.is_generic() {
+        // The signature over the abstract parameters; each executable instance's identity `Sig(f, τ)` was interned
+        // by the closure, and the active callee carries it at run time.
+        let mut ps = Vec::with_capacity(params.len());
+        ps.extend_from_slice(&params);
+        Some(gen.mk_fn_ty(&mut sc, ps, ret)?)
+    } else {
+        st.sig_ids
+            .get(st.fi as usize)
+            .copied()
+            .flatten()
+            .map(|id| VTy::C(ValTy::Func(id)))
+    };
     Ok(FnTypes {
         sc,
         params,
@@ -1723,6 +1735,7 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
         fval_tys,
         cap_tys,
         site_caps,
+        self_ty,
     })
 }
 
@@ -1731,7 +1744,6 @@ fn verify_function<'m>(
     gen: &mut Gen<'m, '_>,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
-    make_func_sigs: &mut MakeFuncSigs,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
@@ -1760,18 +1772,6 @@ fn verify_function<'m>(
 
     // (3)+(4) Function-scoped types, definite initialization (fixpoint, budgeted) and static type checks.
     let mut ft = fn_types(st, gen)?;
-    // The signature identity of each `MakeFunc` of a generic target: a per-site constant (its type arguments are
-    // closed), recorded for execution. A site whose identity is not a concrete frozen function type is not
-    // recorded, so execution fails closed there instead of creating an identity.
-    for &pc in &st.pre.fvals[st.fi as usize] {
-        if let Some(Instr::MakeFunc { targs, .. }) = st.func.code.get(pc) {
-            if !targs.is_empty() {
-                if let Some(VTy::C(ValTy::Func(id))) = ft.fval_tys.get(&pc) {
-                    make_func_sigs.insert((st.fi, pc as u32), *id);
-                }
-            }
-        }
-    }
     let limits = *gen.budget.limits();
     let in_states = init_fixpoint(st, gen, &mut ft, &reachable, &limits, work)?;
     check_reads_and_types(
@@ -2176,26 +2176,17 @@ fn transfer<'m>(
             // The result is the callee's static function type's return type; an unknown callee type yields
             // `Unknown` (rejected in the read pass).
             let ty = match classify(in_map, callee.0, &ft.params) {
-                Some(AbsTy::Ty(VTy::C(ValTy::Func(id)))) => gen
-                    .uni
-                    .funcs
-                    .get(id as usize)
-                    .and_then(|f| f.as_ref())
-                    .map_or(AbsTy::Unknown, |(_, r)| known(VTy::C(*r))),
+                Some(AbsTy::Ty(t)) => gen
+                    .func_parts(&ft.sc, t)
+                    .map_or(AbsTy::Unknown, |(_, r)| known(r)),
                 _ => AbsTy::Unknown,
             };
             out.insert(base.0, ty);
         }
         Instr::LoadSelf { dst } => {
-            // A non-generic function's active callee — its own plain function value, or the closure instance that
-            // was called — is typed `Sig(f, ∅)` (generic forms are rejected before this pass).
-            let ty = st
-                .sig_ids
-                .get(st.fi as usize)
-                .copied()
-                .flatten()
-                .map_or(AbsTy::Unknown, |id| known(VTy::C(ValTy::Func(id))));
-            out.insert(dst.0, ty);
+            // The active callee — the function's own plain function value, or the closure instance that was called —
+            // is typed by the function's signature (`Sig(f, ∅)`, or over the abstract parameters when generic).
+            out.insert(dst.0, ft.self_ty.map_or(AbsTy::Unknown, known));
         }
     }
     Ok(out)
@@ -2720,16 +2711,13 @@ fn check_reads_and_types<'m>(
                 // The callee's static type must be a known function type: an unknown or merged type fails
                 // closed (no runtime-only fallback for the callee itself).
                 require_init(state, params, callee.0, fi, pcu)?;
-                let (cparams, _) = match classify(state, callee.0, params) {
-                    Some(AbsTy::Ty(VTy::C(ValTy::Func(id)))) => gen
-                        .uni
-                        .funcs
-                        .get(id as usize)
-                        .and_then(|f| f.clone())
-                        .ok_or(VerifyError::InstanceMalformed {
-                            what: "function type absent from the frozen universe",
-                        })?,
-                    Some(AbsTy::Ty(t)) => {
+                let parts = match classify(state, callee.0, params) {
+                    Some(AbsTy::Ty(t)) => Some((t, gen.func_parts(&ft.sc, t))),
+                    _ => None,
+                };
+                let (cparams, _) = match parts {
+                    Some((_, Some(p))) => p,
+                    Some((t, None)) => {
                         return Err(VerifyError::TypeMismatch {
                             func: fi,
                             pc: pcu,
@@ -2755,13 +2743,12 @@ fn check_reads_and_types<'m>(
                     });
                 }
                 require_args_init(state, params, base.0, argc, fi, pcu)?;
-                let expected: Vec<VTy> = cparams.iter().map(|v| VTy::C(*v)).collect();
                 check_call_arg_types(
                     state,
                     params,
                     base.0,
                     argc,
-                    &expected,
+                    &cparams,
                     generic,
                     fi,
                     pcu,
@@ -2770,9 +2757,9 @@ fn check_reads_and_types<'m>(
             }
             Instr::MakeFunc { .. } => {}
             Instr::LoadSelf { .. } => {
-                // The active callee's type is its signature identity, which the closure interned for every
-                // function containing `LoadSelf`; an absent identity fails closed.
-                if st.sig_ids.get(fi as usize).copied().flatten().is_none() {
+                // The active callee's type is its signature (identity), which the closure interned for every executable
+                // instance containing `LoadSelf`; an absent identity fails closed.
+                if ft.self_ty.is_none() {
                     return Err(VerifyError::InstanceMalformed {
                         what: "signature identity absent from the frozen universe",
                     });

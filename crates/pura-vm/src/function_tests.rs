@@ -5,8 +5,8 @@
 use std::io::Write;
 
 use pura_bytecode::{
-    verify, BytecodeModule, CapabilityBits, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk,
-    Instr, NativeIdx, PrimTy, Reg, TypeExpr, ValTy,
+    verify, BytecodeModule, CapabilityBits, ClosedArg, CodeOffset, Const, ConstIdx, FuncIdx,
+    FunctionChunk, Instr, NativeIdx, PrimTy, Reg, TypeExpr, ValTy,
 };
 
 use crate::error::VmError;
@@ -491,16 +491,21 @@ fn make_func_charges_exactly_its_type_arguments_whatever_the_signature_size() {
             "p = {p}"
         );
     }
-    // The values made at the site carry the signature identity verification recorded for it, so they compare
-    // equal and have the function type of `wide` under `Int`.
+    // The values made at both sites carry the signature identity verification recorded for the executable instance
+    // `wide::<Int>`, so they compare equal and have the function type of `wide` under `Int`.
     let m = repeated_make_func(200, 2);
     let host = NativeHost::with_print();
     let reg = host.registry();
     let v = verify(&m, &reg).unwrap();
+    let int_arg = [ClosedArg::Prim(PrimTy::Int)];
     let sig = v
-        .make_func_sig(FuncIdx(0), 0)
-        .expect("recorded for the site");
-    assert_eq!(v.make_func_sig(FuncIdx(0), 1), Some(sig));
+        .instance_sig(FuncIdx(1), &int_arg)
+        .expect("recorded for the instance");
+    // No other instance of `wide` was made a value, so none has an identity.
+    assert_eq!(
+        v.instance_sig(FuncIdx(1), &[ClosedArg::Prim(PrimTy::Bool)]),
+        None
+    );
     let (ps, r) = v.func_type(sig).expect("a function type");
     assert_eq!((ps.len(), r), (200, ValTy::Int));
     assert!(ps.iter().all(|t| *t == ValTy::Int));
@@ -1131,4 +1136,128 @@ fn a_field_store_of_a_closure_capturing_its_target_copies_the_target() {
     let weak_held = held.obj.downgrade();
     drop((new, stored, held));
     assert!(weak.upgrade().is_none() && weak_held.upgrade().is_none());
+}
+
+// ---- Generic function values, generic closures and `LoadSelf` in generic functions ----------------------------------
+
+fn print(base: u32, dst: u32) -> Instr {
+    Instr::CallNative {
+        native: NativeIdx(0),
+        base: Reg(base),
+        argc: 1,
+        dst: Reg(dst),
+    }
+}
+
+fn call(func: u32, base: u32, argc: u16, dst: u32, targs: Vec<TypeExpr>) -> Instr {
+    Instr::Call {
+        func: FuncIdx(func),
+        base: Reg(base),
+        argc,
+        dst: Reg(dst),
+        targs,
+    }
+}
+
+#[test]
+fn load_self_in_a_generic_function_is_the_plain_value_of_the_executable_instance() {
+    // me<T>(x: T) -> Bool { s = LoadSelf; print(s); return s == me::<T> } — the active callee of `me::<Int>` is the
+    // plain function value (me, [Int]): typed by `Sig(me, Int)` and equal to the value `MakeFunc` makes for the same
+    // instance.
+    let me = generic(
+        func(
+            "me",
+            vec![TypeExpr::Param(0)],
+            boolean(),
+            4,
+            vec![
+                Instr::LoadSelf { dst: Reg(1) },
+                make_func(2, 1, vec![TypeExpr::Param(0)]),
+                value_eq(3, 1, 2),
+                print(1, 2),
+                ret(3),
+            ],
+        ),
+        1,
+    );
+    let main = func(
+        "main",
+        vec![],
+        unit(),
+        2,
+        vec![
+            load(0, 0),
+            call(1, 0, 1, 0, vec![int()]),
+            print(0, 1),
+            load(0, 1),
+            call(1, 0, 1, 0, vec![boolean()]),
+            print(0, 1),
+            Instr::Return { src: None },
+        ],
+    );
+    let m = module(vec![main, me], vec![Const::Int(7), Const::Bool(false)]);
+    let (r, out) = exec_with(&m, 0, &[], &Limits::default());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(out, "<fn(Int) -> Bool>\ntrue\n<fn(Bool) -> Bool>\ntrue\n");
+}
+
+#[test]
+fn a_generic_closure_runs_under_the_environment_resolved_at_its_creation() {
+    // outer<T>(x: T) -> fn() -> T { return body::<T>{x} }, body<T> returns its capture. main: c = outer::<Int>(41);
+    // print(c); print(c()). The closure's type and its body's return check use the stored environment [Int].
+    let mut body = generic(
+        closure(
+            "body",
+            vec![],
+            TypeExpr::Param(0),
+            1,
+            vec![TypeExpr::Param(0)],
+            vec![get_cap(0, 0), ret(0)],
+        ),
+        1,
+    );
+    body.name = "body".into();
+    let outer = generic(
+        func(
+            "outer",
+            vec![TypeExpr::Param(0)],
+            TypeExpr::Func {
+                params: vec![],
+                ret: Box::new(TypeExpr::Param(0)),
+            },
+            2,
+            vec![
+                Instr::MakeClosure {
+                    dst: Reg(1),
+                    func: FuncIdx(2),
+                    targs: vec![TypeExpr::Param(0)],
+                    caps: vec![Reg(0)],
+                },
+                ret(1),
+            ],
+        ),
+        1,
+    );
+    let main = func(
+        "main",
+        vec![],
+        unit(),
+        3,
+        vec![
+            load(0, 0),
+            call(1, 0, 1, 0, vec![int()]),
+            Instr::Move {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            print(1, 2),
+            call_ind(1, 0, 0),
+            print(1, 2),
+            Instr::Return { src: None },
+        ],
+    );
+    let m = module(vec![main, outer, body], vec![Const::Int(41)]);
+    let (r, out) = exec_with(&m, 0, &[], &Limits::default());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(out, "<fn() -> Int>\n41\n");
 }

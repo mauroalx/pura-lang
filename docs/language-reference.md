@@ -321,9 +321,8 @@ indirect calls are described in §13. A runnable example is
 
 ## 13. Function types, function values, closures and indirect calls (Alpha A2, in progress — EXPERIMENTAL)
 
-This section describes the part of functions-as-values that is implemented: function types, the values of
-top-level functions, closure literals and their captures, and calls through a function value. Closures inside
-generic functions are **not** implemented yet (§13.7).
+This section describes functions as values: function types, the values of top-level functions (generic ones
+included), closure literals and their captures — in generic functions too — and calls through a function value.
 
 ### 13.1 Function types
 
@@ -332,6 +331,10 @@ parameter types and their return types are the same, in order. There is no subty
 matches only an identical one. The return type is mandatory (`fn() -> Unit`), and the arrow associates to the right:
 `fn(Int) -> fn(Int) -> Int` is a function returning a function. A function type may appear anywhere a type may —
 parameters, results, bindings, record fields, enum payloads and type arguments (`Box<fn(Int) -> Int>`).
+
+Inside a generic declaration a function type may mention its type parameters: `fn apply<T>(f: fn(T) -> T, x: T) ->
+T`, `record Handler<T> { run: fn(T) -> T }`, `enum Step<T> { Next(fn(T) -> T), Done(T) }`. Each use substitutes the
+type arguments, so `Handler<Int>` has a field of type `fn(Int) -> Int`.
 
 A function type has at most **255** parameters (`E0033` above that). A record cannot contain itself through a
 function type (`record R { f: fn(R) -> Int }` is `E0024`, like any other recursive composite).
@@ -349,9 +352,31 @@ fn main() {
 }
 ```
 
-A generic function becomes a value only with **explicit** type arguments: `ident::<Int>` has type
-`fn(Int) -> Int`. Without them (`let g = ident`) it is `E0031`. A native function such as `print` is not a value
-(`E0006`). A function value is not a constant expression (`const C = inc` is `E0020`).
+A generic function becomes a value with its type arguments: `ident::<Int>` has type `fn(Int) -> Int`. Inside a
+generic function the arguments may mention its own type parameters (`ident::<T>`, `ident::<Box<T>>`).
+
+Without type arguments, a generic function name in value position takes them from the **expected type** of the
+place it appears in, when that is a function type: the type of an annotated `let`/`var`, the parameter of a call to a
+function value or to a non-generic function, the return type of the enclosing function or closure, a field of a
+non-generic record, a payload of a non-generic enum's variant, or the variable or field being assigned. The
+function's signature is matched exactly against the expected type, and every type parameter must be fixed by that
+match:
+
+```
+fn ident<T>(x: T) -> T { return x }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { return f(x) }
+fn main() {
+    let a: fn(Int) -> Int = ident     // ident::<Int>
+    print(apply(ident, 5))           // 5
+}
+```
+
+It is `E0031` when there is no expected function type (`let g = ident`), when the signature does not match it,
+when it would give one type parameter two different types, or when a type parameter is not fixed by it — in
+particular one that does not occur in the signature; there is no default. Inferred type arguments must satisfy the
+declared bounds, like explicit ones. A generic record's fields and a generic enum's payloads take their type
+arguments from the values, so a generic function used there needs explicit type arguments. A native function such
+as `print` is not a value (`E0006`). A function value is not a constant expression (`const C = inc` is `E0020`).
 
 ### 13.3 Calls and name resolution
 
@@ -436,6 +461,20 @@ A literal directly followed by `(` on its line is a syntax error (`S0012`): pare
 `(fn(x: Int) -> Int { return x * 2 })(21)`. A statement cannot start with `fn` (`S0013`); a local function is a
 binding of a literal, `let helper = fn(…) { … }`. A literal is not a constant expression (`E0020`).
 
+A closure may appear inside a generic function. It is generic like the function: it may use the function's type
+parameters in its parameter and return types and capture values of those types, and each closure created by an
+instantiation works with that instantiation's types:
+
+```
+fn twice<T>(f: fn(T) -> T) -> fn(T) -> T {
+    return fn(x: T) -> T { return f(f(x)) }
+}
+```
+
+A `var` whose type mentions a type parameter (`T`, `Box<T>`, `fn(T) -> T`) cannot be captured (`E0032`): the parameter
+may stand for a function type, so the type is not known to be function-free. A captured `var` of a closed
+function-free type (`var n = 0`) is shared as anywhere else.
+
 Limits: a closure captures at most 256 bindings, and at most 64 literals may enclose one another (`E0033`).
 
 ### 13.6 Compatibility note
@@ -446,12 +485,11 @@ called. This is the only behavior change for previously accepted programs.
 
 ### 13.7 Limitations
 
-A closure literal inside a generic function is not supported yet (`E0031`); `|x|` remains a lexical error
-(`L0005`). Function types that mention a type parameter
-(`fn(T) -> T` inside a generic declaration) and generic function values whose type arguments mention a type
-parameter are not supported yet (`E0031`). Very long expressions and assignment paths are bounded by the
-register, instruction and verifier budgets. See [`known-limitations.md`](known-limitations.md) (KL-A2-01 to
-KL-A2-05).
+`|x|` remains a lexical error (`L0005`). Type arguments of a generic function value are inferred only from an
+expected type as listed in §13.2, never from later uses of the value. `match` on a generic enum inside a generic
+function (an open application such as `Step<T>`) is not supported (`E0030`), whatever its payloads. Very long
+expressions and assignment paths are bounded by the register, instruction and verifier budgets. See
+[`known-limitations.md`](known-limitations.md) (KL-A2-01 to KL-A2-06).
 
 ## References
 

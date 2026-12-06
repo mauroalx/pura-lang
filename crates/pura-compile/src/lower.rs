@@ -31,8 +31,8 @@ use pura_bytecode::{
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
 use pura_sema::{
-    Callable, ClosedTypeRef, ClosureInfo, FieldTy, FuncValueRef, GenericBase, GenericFuncDef,
-    OpenAppData, SemanticModel, SymbolId, Ty,
+    Callable, ClosedTypeRef, ClosureInfo, FieldTy, FuncTypeData, FuncValueRef, GenericBase,
+    GenericFuncDef, OpenAppData, SemanticModel, SymbolId, Ty,
 };
 use pura_span::Span;
 
@@ -51,9 +51,25 @@ fn prim_of(ty: Ty) -> Option<PrimTy> {
     }
 }
 
-/// Whether a semantic type is closed (mentions no type parameter or open application).
+/// Whether a semantic type is closed (mentions no type parameter, open application or open function type).
 fn is_closed(ty: Ty) -> bool {
-    !matches!(ty, Ty::Param(_) | Ty::OpenApp(_) | Ty::Error)
+    !ty.is_symbolic() && ty != Ty::Error
+}
+
+/// The body-scoped open tables of the generic function being lowered (its open applications and open function
+/// types), which give `Ty::OpenApp(i)` and `Ty::OpenFunc(i)` their structure. Empty outside a generic function.
+#[derive(Clone, Copy)]
+struct Open<'a> {
+    apps: &'a [OpenAppData],
+    funcs: &'a [FuncTypeData],
+}
+
+impl Open<'_> {
+    /// No open tables (a non-generic scope).
+    const NONE: Open<'static> = Open {
+        apps: &[],
+        funcs: &[],
+    };
 }
 
 /// The capability bounds of a semantic `CapabilitySet`, mapped capability by capability.
@@ -90,6 +106,8 @@ struct TypeMap<'a> {
     funcs: u32,
     /// Structural index of the model's concrete instances, for resolving a substituted payload type.
     instances: HashMap<(GenericBase, Vec<Ty>), u32>,
+    /// Structural index of the model's closed function types, for resolving a substituted slot type.
+    func_shapes: HashMap<(Vec<Ty>, Ty), u32>,
     /// Closed-table id of each concrete instance (`inst_ids[i]` for `Ty::Instance(i)`).
     inst_ids: Vec<u32>,
     /// Closed-table id of each function type (`func_ids[f]` for `Ty::Func(f)`).
@@ -134,6 +152,12 @@ impl<'a> TypeMap<'a> {
             .enumerate()
             .map(|(i, d)| ((d.base, d.args.clone()), i as u32))
             .collect();
+        let func_shapes = model
+            .func_types()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| ((d.params.clone(), d.ret), i as u32))
+            .collect();
         let nongeneric = (model.record_defs().len() + model.enum_defs().len()) as u32;
         let mut inst_ids = vec![u32::MAX; model.instances().len()];
         let mut func_ids = vec![u32::MAX; model.func_types().len()];
@@ -159,6 +183,7 @@ impl<'a> TypeMap<'a> {
             grecords: model.generic_records().len() as u32,
             funcs: model.functions().len() as u32,
             instances,
+            func_shapes,
             inst_ids,
             func_ids,
             remaining_nodes: Cell::new(max_type_expr_nodes),
@@ -239,7 +264,7 @@ impl<'a> TypeMap<'a> {
 
     /// The child references of a type node in the model's shared DAG: an instance's arguments, a function
     /// type's parameters and return, an open application's arguments. Leaves have none.
-    fn children(&self, ty: Ty, open_apps: &[OpenAppData]) -> Vec<Ty> {
+    fn children(&self, ty: Ty, open_apps: Open<'_>) -> Vec<Ty> {
         match ty {
             Ty::Instance(i) => self
                 .model
@@ -256,8 +281,14 @@ impl<'a> TypeMap<'a> {
                     v
                 }),
             Ty::OpenApp(j) => open_apps
+                .apps
                 .get(j as usize)
                 .map_or_else(Vec::new, |d| d.args.clone()),
+            Ty::OpenFunc(j) => open_apps.funcs.get(j as usize).map_or_else(Vec::new, |d| {
+                let mut v = d.params.clone();
+                v.push(d.ret);
+                v
+            }),
             _ => Vec::new(),
         }
     }
@@ -267,7 +298,7 @@ impl<'a> TypeMap<'a> {
     /// distinct node visited and one per child reference examined (a repeated reference is a memo hit, still
     /// examined and counted) — charged to L7 before each examination. Arithmetic saturates at `u64::MAX`, which
     /// exceeds any budget, so an exhausted or overflowing estimation can only fail closed.
-    fn expanded_size(&self, ty: Ty, open_apps: &[OpenAppData]) -> u64 {
+    fn expanded_size(&self, ty: Ty, open_apps: Open<'_>) -> u64 {
         let mut memo: HashMap<Ty, u64> = HashMap::new();
         if !self.charge_work() {
             return u64::MAX; // the root node
@@ -277,7 +308,7 @@ impl<'a> TypeMap<'a> {
 
     /// The memoized estimation of one node whose visit was already charged. Recursion follows the DAG, whose
     /// depth semantic analysis bounded (L4).
-    fn est(&self, ty: Ty, open_apps: &[OpenAppData], memo: &mut HashMap<Ty, u64>) -> u64 {
+    fn est(&self, ty: Ty, open_apps: Open<'_>, memo: &mut HashMap<Ty, u64>) -> u64 {
         let mut size = 1u64;
         for c in self.children(ty, open_apps) {
             if !self.charge_work() {
@@ -309,13 +340,26 @@ impl<'a> TypeMap<'a> {
                 }
                 1
             }
-            FieldTy::Closed(t) => self.expanded_size(*t, &[]),
+            FieldTy::Closed(t) => self.expanded_size(*t, Open::NONE),
             FieldTy::App(_, xs) => {
                 if !self.charge_work() {
                     return u64::MAX;
                 }
                 let mut size = 1u64;
                 for x in xs {
+                    if !self.charge_work() {
+                        return u64::MAX;
+                    }
+                    size = size.saturating_add(self.field_size(x));
+                }
+                size
+            }
+            FieldTy::Func(ps, r) => {
+                if !self.charge_work() {
+                    return u64::MAX;
+                }
+                let mut size = 1u64;
+                for x in ps.iter().chain(std::iter::once(&**r)) {
                     if !self.charge_work() {
                         return u64::MAX;
                     }
@@ -361,7 +405,7 @@ impl<'a> TypeMap<'a> {
     ///
     /// Its expanded node count is charged against the module's node budget **before** it is built; `None` when
     /// it does not fit (see [`TypeMap::node_budget_exceeded`]).
-    fn ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
+    fn ty_expr(&self, ty: Ty, open_apps: Open<'_>) -> Option<TypeExpr> {
         let size = self.expanded_size(ty, open_apps);
         // An estimation stopped by the work budget is that budget's failure, not a node-budget one.
         if self.work_exceeded() || !self.charge_nodes(size) {
@@ -371,7 +415,7 @@ impl<'a> TypeMap<'a> {
     }
 
     /// Builds the expansion charged by [`TypeMap::ty_expr`].
-    fn build_ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
+    fn build_ty_expr(&self, ty: Ty, open_apps: Open<'_>) -> Option<TypeExpr> {
         if let Some(p) = prim_of(ty) {
             return Some(TypeExpr::Prim(p));
         }
@@ -405,7 +449,7 @@ impl<'a> TypeMap<'a> {
             }
             Ty::Param(k) => u16::try_from(k).ok().map(TypeExpr::Param),
             Ty::OpenApp(j) => {
-                let d = open_apps.get(j as usize)?;
+                let d = open_apps.apps.get(j as usize)?;
                 let mut args = Vec::with_capacity(d.args.len());
                 for a in &d.args {
                     args.push(self.build_ty_expr(*a, open_apps)?);
@@ -413,6 +457,18 @@ impl<'a> TypeMap<'a> {
                 Some(TypeExpr::App {
                     base: self.base_idx(d.base),
                     args,
+                })
+            }
+            Ty::OpenFunc(j) => {
+                let d = open_apps.funcs.get(j as usize)?;
+                let mut params = Vec::with_capacity(d.params.len());
+                for a in &d.params {
+                    params.push(self.build_ty_expr(*a, open_apps)?);
+                }
+                let ret = self.build_ty_expr(d.ret, open_apps)?;
+                Some(TypeExpr::Func {
+                    params,
+                    ret: Box::new(ret),
                 })
             }
             _ => None,
@@ -433,7 +489,7 @@ impl<'a> TypeMap<'a> {
     fn build_field_expr(&self, ft: &FieldTy) -> Option<TypeExpr> {
         match ft {
             FieldTy::Param(k) => u16::try_from(*k).ok().map(TypeExpr::Param),
-            FieldTy::Closed(t) => self.build_ty_expr(*t, &[]),
+            FieldTy::Closed(t) => self.build_ty_expr(*t, Open::NONE),
             FieldTy::App(b, xs) => {
                 let mut args = Vec::with_capacity(xs.len());
                 for x in xs {
@@ -442,6 +498,16 @@ impl<'a> TypeMap<'a> {
                 Some(TypeExpr::App {
                     base: self.base_idx(*b),
                     args,
+                })
+            }
+            FieldTy::Func(ps, r) => {
+                let mut params = Vec::with_capacity(ps.len());
+                for x in ps {
+                    params.push(self.build_field_expr(x)?);
+                }
+                Some(TypeExpr::Func {
+                    params,
+                    ret: Box::new(self.build_field_expr(r)?),
                 })
             }
         }
@@ -469,6 +535,11 @@ impl<'a> TypeMap<'a> {
         self.instances
             .get(&(base, args.to_vec()))
             .map(|&i| Ty::Instance(i))
+    }
+
+    /// The model's closed function type `fn(params…) -> ret`, if interned.
+    fn find_func_type(&self, params: Vec<Ty>, ret: Ty) -> Option<Ty> {
+        self.func_shapes.get(&(params, ret)).map(|&f| Ty::Func(f))
     }
 }
 
@@ -616,7 +687,7 @@ pub(crate) fn lower_module_with_budgets(
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields.len());
         for (fname, fty) in &rd.fields {
-            match tm.ty_expr(*fty, &[]) {
+            match tm.ty_expr(*fty, Open::NONE) {
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
@@ -637,7 +708,7 @@ pub(crate) fn lower_module_with_budgets(
         for v in &ed.variants {
             let mut payloads = Vec::with_capacity(v.payloads.len());
             for pty in &v.payloads {
-                match tm.ty_expr(*pty, &[]) {
+                match tm.ty_expr(*pty, Open::NONE) {
                     Some(te) => payloads.push(te),
                     None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
@@ -1084,9 +1155,9 @@ impl<'a> Lowerer<'a> {
                 let sig = self.model.function(fid);
                 let mut ps = Vec::with_capacity(sig.params.len());
                 for &pty in &sig.params {
-                    ps.push(self.tm.ty_expr(pty, &[])?);
+                    ps.push(self.tm.ty_expr(pty, Open::NONE)?);
                 }
-                (Vec::new(), ps, self.tm.ty_expr(sig.ret, &[])?)
+                (Vec::new(), ps, self.tm.ty_expr(sig.ret, Open::NONE)?)
             }
         };
         if params_ty.len() != f.params.len() {
@@ -1123,16 +1194,19 @@ impl<'a> Lowerer<'a> {
         Some(TypeRef::Open(e))
     }
 
-    /// This function's open-application table (empty outside a generic function).
-    fn open_apps(&self) -> &'a [OpenAppData] {
-        self.generic.map_or(&[], |d| d.open_apps.as_slice())
+    /// This function's open tables (empty outside a generic function).
+    fn open_apps(&self) -> Open<'a> {
+        self.generic.map_or(Open::NONE, |d| Open {
+            apps: &d.open_apps,
+            funcs: &d.open_funcs,
+        })
     }
 
     /// The generic base of a generic composite type (a concrete instance or an open application).
     fn generic_base(&self, ty: Ty) -> Option<GenericBase> {
         match ty {
             Ty::Instance(i) => Some(self.model.instances().get(i as usize)?.base),
-            Ty::OpenApp(j) => Some(self.open_apps().get(j as usize)?.base),
+            Ty::OpenApp(j) => Some(self.open_apps().apps.get(j as usize)?.base),
             _ => None,
         }
     }
@@ -1223,6 +1297,14 @@ impl<'a> Lowerer<'a> {
                     ys.push(self.subst_field(x, args)?);
                 }
                 self.tm.find_instance(*b, &ys)?
+            }
+            FieldTy::Func(ps, r) => {
+                let mut ys = Vec::with_capacity(ps.len());
+                for x in ps {
+                    ys.push(self.subst_field(x, args)?);
+                }
+                let ret = self.subst_field(r, args)?;
+                self.tm.find_func_type(ys, ret)?
             }
         };
         is_closed(r).then_some(r)
@@ -1535,8 +1617,17 @@ impl<'a> Lowerer<'a> {
             .closure_base
             .get()
             .checked_add(u32::try_from(slot).ok()?)?;
+        // A closure in a generic function is generic over all of the enclosing function's type parameters (with
+        // their bounds): its body is lowered once, in the enclosing scope's open tables, and each creation passes
+        // the enclosing parameters through as its type arguments.
         let lowered = {
-            let mut lw = Lowerer::new(self.model, self.tm, self.consts, &mut *self.pool, None);
+            let mut lw = Lowerer::new(
+                self.model,
+                self.tm,
+                self.consts,
+                &mut *self.pool,
+                self.generic,
+            );
             let r = lw.lower_closure_body(&info, name, params, body);
             for d in lw.diags.items() {
                 self.diags.push(d.clone());
@@ -1547,12 +1638,17 @@ impl<'a> Lowerer<'a> {
         if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
             *c = Some((chunk, spans));
         }
+        let n_targs = self.generic.map_or(0, |d| d.params.len());
+        let mut targs = Vec::with_capacity(n_targs);
+        for k in 0..n_targs {
+            targs.push(TypeExpr::Param(u16::try_from(k).ok()?));
+        }
         let dst = self.alloc_temp();
         self.emit(
             Instr::MakeClosure {
                 dst,
                 func: FuncIdx(func),
-                targs: Vec::new(),
+                targs,
                 caps,
             },
             span,
@@ -1596,11 +1692,12 @@ impl<'a> Lowerer<'a> {
         if !matches!(self.code.last(), Some(Instr::Return { .. })) {
             self.emit(Instr::Return { src: None }, body.span);
         }
+        let open = self.open_apps();
         let mut params_ty = Vec::with_capacity(info.params.len());
         for &t in &info.params {
-            params_ty.push(self.tm.ty_expr(t, &[])?);
+            params_ty.push(self.tm.ty_expr(t, open)?);
         }
-        let ret_ty = self.tm.ty_expr(info.ret, &[])?;
+        let ret_ty = self.tm.ty_expr(info.ret, open)?;
         let mut captures = Vec::with_capacity(info.captures.len());
         for s in &info.captures {
             // A celled `var` is captured as its cell (shared); anything else as a copy of its value.
@@ -1611,7 +1708,7 @@ impl<'a> Lowerer<'a> {
             };
             captures.push(CaptureSlot {
                 kind,
-                ty: self.tm.ty_expr(self.model.symbol(*s).ty, &[])?,
+                ty: self.tm.ty_expr(self.model.symbol(*s).ty, open)?,
             });
         }
         let chunk = FunctionChunk {
@@ -1619,7 +1716,9 @@ impl<'a> Lowerer<'a> {
             arity: u16::try_from(params.len()).ok()?,
             num_registers: self.max_reg,
             kind: FunctionKind::ClosureBody,
-            generic_params: Vec::new(),
+            generic_params: self
+                .generic
+                .map_or_else(Vec::new, |d| d.params.iter().map(|c| caps_of(*c)).collect()),
             params_ty,
             ret_ty,
             type_exprs: std::mem::take(&mut self.type_exprs),
@@ -3585,6 +3684,65 @@ mod tests {
         );
     }
 
+    /// A generic body whose local `fₖ` has the open type `Bₖ` over `T` (`B₀ = T`, `Bₖ₊₁ = fn(Bₖ, Bₖ) -> Bₖ`), built
+    /// from linear source text by inference: `dup(x)` returns `fn(X, X) -> X` for an argument of type `X`.
+    fn open_b_src(k: u32) -> String {
+        let mut body = "    let f0 = x\n".to_string();
+        for i in 1..=k {
+            body.push_str(&format!("    let f{i} = dup(f{})\n", i - 1));
+        }
+        format!(
+            "fn dup<X>(x: X) -> fn(X, X) -> X {{ return fn(a: X, b: X) -> X {{ return a }} }}\nfn g<T>(x: T) {{\n{body}}}\nfn main() {{}}\n"
+        )
+    }
+
+    #[test]
+    fn an_open_function_type_family_is_precharged_exactly_over_its_shared_dag() {
+        // In `g`, `Bₖ` is an open function type interned as a DAG of k open nodes over `T`; its expansion has
+        // s(k) = (3^(k+1) − 1) / 2 nodes. The estimation costs 4k + 1 L7 units (V = k + 1 distinct nodes, E = 3k child
+        // references); the L5 precharge accepts with exactly s(k) remaining and rejects with one node less, building
+        // nothing.
+        let k = 9u32;
+        let src = open_b_src(k);
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        assert!(!parsed.diagnostics.has_errors());
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let g = model
+            .generic_funcs()
+            .iter()
+            .find(|d| d.name == "g")
+            .expect("g");
+        assert_eq!(g.open_funcs.len(), k as usize);
+        let open = Open {
+            apps: &g.open_apps,
+            funcs: &g.open_funcs,
+        };
+        let bk = Ty::OpenFunc(k - 1);
+        let tm = TypeMap::new(&model, b_size(k), u64::MAX / 2, u64::MAX);
+        let te = tm.ty_expr(bk, open).expect("fits exactly");
+        fn count(t: &TypeExpr) -> (u64, u64) {
+            match t {
+                TypeExpr::Func { params, ret } => {
+                    let mut n = (1, 0);
+                    for c in params.iter().chain(std::iter::once(&**ret)) {
+                        let (a, p) = count(c);
+                        n = (n.0 + a, n.1 + p);
+                    }
+                    n
+                }
+                TypeExpr::Param(_) => (1, 1),
+                _ => (1, 0),
+            }
+        }
+        // s(k) nodes, of which 3^k are the parameter leaves.
+        assert_eq!(count(&te), (b_size(k), 3u64.pow(k)));
+        assert_eq!(tm.work_used.get(), u64::from(4 * k + 1));
+        let tight = TypeMap::new(&model, b_size(k) - 1, u64::MAX / 2, u64::MAX);
+        assert!(tight.ty_expr(bk, open).is_none());
+        assert!(tight.node_budget_exceeded());
+        assert_eq!(tight.work_used.get(), u64::from(4 * k + 1));
+    }
+
     #[test]
     fn function_type_precharge_is_exact_before_materialization() {
         // The L5 precharge of Bₖ accepts with a remaining budget of exactly its expanded size and rejects with
@@ -3595,7 +3753,7 @@ mod tests {
         let model = pura_sema::analyze(&parsed.program).model.expect("valid");
         let bk = Ty::Func(model.func_types().len() as u32 - 1);
         let tm = TypeMap::new(&model, b_size(k), u64::MAX / 2, u64::MAX);
-        let te = tm.ty_expr(bk, &[]).expect("fits exactly");
+        let te = tm.ty_expr(bk, Open::NONE).expect("fits exactly");
         fn count(t: &TypeExpr) -> u64 {
             match t {
                 TypeExpr::Func { params, ret } => {
@@ -3609,7 +3767,7 @@ mod tests {
         assert!(!tm.node_budget_exceeded());
         assert_eq!(tm.work_used.get(), u64::from(4 * k + 1));
         let tight = TypeMap::new(&model, b_size(k) - 1, u64::MAX / 2, u64::MAX);
-        assert!(tight.ty_expr(bk, &[]).is_none());
+        assert!(tight.ty_expr(bk, Open::NONE).is_none());
         assert!(tight.node_budget_exceeded());
         assert_eq!(
             tight.work_used.get(),
@@ -3634,7 +3792,7 @@ mod tests {
         let model = pura_sema::analyze(&parsed.program).model.expect("valid");
         let wide = Ty::Func(model.func_types().len() as u32 - 1);
         let tm = TypeMap::new(&model, u64::MAX / 2, u64::MAX / 2, u64::MAX);
-        assert!(tm.ty_expr(wide, &[]).is_some());
+        assert!(tm.ty_expr(wide, Open::NONE).is_some());
         assert_eq!(tm.work_used.get(), m as u64 + 3);
     }
 

@@ -1,0 +1,53 @@
+// A generic function used as a value without type arguments takes them from the expected function type: annotated
+// bindings, call arguments, returns, record fields, enum payloads and assignments.
+record Ops {
+    f: fn(Int) -> Int,
+}
+
+enum Act {
+    Go(fn(Bool) -> Bool),
+    Stop,
+}
+
+fn ident<T>(x: T) -> T {
+    return x
+}
+
+fn pair<A, B>(a: A, b: B) -> A {
+    return a
+}
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    return f(x)
+}
+
+fn pick() -> fn(String) -> String {
+    return ident
+}
+
+fn lift<T>(x: T) -> fn(T) -> T {
+    let g: fn(T) -> T = ident
+    return g
+}
+
+fn main() {
+    let a: fn(Int) -> Int = ident
+    print(a(4))
+    print(apply(ident, 5))
+    let p = pick()
+    print(p("s"))
+    let o = Ops { f: ident }
+    print(o.f(6))
+    var v: fn(Int) -> Int = a
+    v = ident
+    print(v(7))
+    print(a == ident::<Int>)
+    let q: fn(Int, Bool) -> Int = pair
+    print(q(8, true))
+    let k = Act::Go(ident)
+    match k { Go(g) => print(g(true)), Stop => print(false) }
+    let h = lift::<Float>(1.5)
+    print(h(2.5))
+    let w = fn(f: fn(Int) -> Int) -> Int { return f(9) }
+    print(w(ident))
+}

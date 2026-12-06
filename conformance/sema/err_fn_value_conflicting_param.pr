@@ -1,0 +1,5 @@
+// The expected type binds one type parameter to two different types.
+fn both<T>(x: T, y: T) -> T { return x }
+fn main() {
+    let c: fn(Int, Bool) -> Int = both
+}

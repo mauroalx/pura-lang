@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::verify::{ValTy, VerifyError, VerifyLimits};
 use crate::{
-    BytecodeModule, CapabilityBits, CaptureKind, ClosedArg, ClosedEntry, FuncTypeEntry,
-    FunctionChunk, FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, FuncTypeEntry, FunctionChunk,
+    FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
 };
 
 // ---- Aggregate budgets ----------------------------------------------------------------------------
@@ -370,10 +370,9 @@ fn te_wire(t: &TypeExpr) -> u64 {
 /// enclosing scope (`k < scope`), every `App` base is in range and applied with exactly its parameter count,
 /// every `Func` has at most `max_function_type_params` parameters (checked before its children are pushed),
 /// and `App`/`Func` nesting stays within L4 (a node at depth `d` is rejected when `d ≥ max_instantiation_depth`,
-/// the decode convention). Each node charges L5 + L10 before its children are examined.
-///
-/// A function type that mentions a type parameter (an **open** function type) is not supported by this build
-/// and is rejected here, before any later phase could treat it.
+/// the decode convention). Each node charges L5 + L10 before its children are examined. A function type may
+/// mention the enclosing declaration's type parameters (an **open** function type); it is substituted like an
+/// application.
 fn validate_te(
     te: &TypeExpr,
     scope: usize,
@@ -382,8 +381,8 @@ fn validate_te(
 ) -> Result<(), VerifyError> {
     let max_depth = budget.limits().max_instantiation_depth;
     let max_fparams = budget.limits().max_function_type_params as usize;
-    let mut stack: Vec<(&TypeExpr, u32, bool)> = vec![(te, 0, false)];
-    while let Some((t, depth, under_func)) = stack.pop() {
+    let mut stack: Vec<(&TypeExpr, u32)> = vec![(te, 0)];
+    while let Some((t, depth)) = stack.pop() {
         budget.l5(1)?;
         budget.l10(te_wire(t))?;
         match t {
@@ -392,11 +391,6 @@ fn validate_te(
                 if (*k as usize) >= scope {
                     return Err(VerifyError::TypeArityMismatch {
                         what: "type parameter index out of its enclosing scope",
-                    });
-                }
-                if under_func {
-                    return Err(VerifyError::Unsupported {
-                        what: "function type over a type parameter",
                     });
                 }
             }
@@ -410,7 +404,7 @@ fn validate_te(
                     });
                 }
                 for a in args {
-                    stack.push((a, depth + 1, under_func));
+                    stack.push((a, depth + 1));
                 }
             }
             TypeExpr::Func { params, ret } => {
@@ -421,7 +415,7 @@ fn validate_te(
                     return Err(VerifyError::TooManyFunctionTypeParams);
                 }
                 for a in params.iter().chain(std::iter::once(&**ret)) {
-                    stack.push((a, depth + 1, true));
+                    stack.push((a, depth + 1));
                 }
             }
         }
@@ -710,50 +704,6 @@ pub(crate) fn body_uses_load_self(f: &FunctionChunk, budget: &mut Budget) -> boo
     f.code.iter().any(|i| matches!(i, Instr::LoadSelf { .. }))
 }
 
-/// Rejects, after the structural pre-pass, every construct this build recognizes in the format but does not
-/// execute: generic closure bodies, cell capture slots, cell operations, `LoadSelf` in a generic function, and a
-/// function value whose type arguments are open. Non-generic closure bodies, closure creation and value-capture
-/// reads are executed. Each is a controlled [`VerifyError::Unsupported`], never a
-/// silently accepted or mis-executed path. Runs after the pre-pass so the specific kind and target errors are
-/// reported first.
-pub(crate) fn reject_unsupported(module: &BytecodeModule) -> Result<(), VerifyError> {
-    for f in &module.functions {
-        if f.kind == FunctionKind::ClosureBody && f.is_generic() {
-            return Err(VerifyError::Unsupported {
-                what: "generic closure body",
-            });
-        }
-        if f.is_generic() && f.captures.iter().any(|c| c.kind == CaptureKind::Cell) {
-            return Err(VerifyError::Unsupported {
-                what: "cell capture slot in a generic closure body",
-            });
-        }
-        for instr in &f.code {
-            match instr {
-                Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. }
-                    if f.is_generic() =>
-                {
-                    return Err(VerifyError::Unsupported {
-                        what: "cell operation in a generic function",
-                    })
-                }
-                Instr::LoadSelf { .. } if f.is_generic() => {
-                    return Err(VerifyError::Unsupported {
-                        what: "LoadSelf in a generic function",
-                    })
-                }
-                Instr::MakeFunc { targs, .. } if targs.iter().any(mentions_param) => {
-                    return Err(VerifyError::Unsupported {
-                        what: "function value with open type arguments",
-                    })
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Whether a (pre-pass validated, depth-bounded) type expression mentions a type parameter. Iterative.
 fn mentions_param(te: &TypeExpr) -> bool {
     let mut stack: Vec<&TypeExpr> = vec![te];
@@ -933,8 +883,8 @@ fn collect_type_apps(
 
 /// The **growth check**: rejects a module whose parameter-level dependency graph `G_p` has a
 /// reachable strictly-positive-weight cycle (an unbounded instantiation closure), over every application
-/// site — definition slots, signatures, open tables, call type arguments (and the applications nested in
-/// them). Detection: Bellman–Ford on negated weights from a virtual source (distances start at 0); a
+/// site — definition slots, signatures, open tables, capture-slot types, and the type arguments of every `Call`,
+/// `MakeFunc` and `MakeClosure` (and the applications nested in them). Detection: Bellman–Ford on negated weights from a virtual source (distances start at 0); a
 /// relaxation in the `n`-th round proves a negative (i.e. positive-weight) cycle. Sound and conservative.
 /// Vertex count is charged to L7 before the distance table is allocated; every edge and every relaxation is
 /// charged. Runs **before** the closure, so the closure terminates.
@@ -986,11 +936,17 @@ pub(crate) fn growth_check(
             .iter()
             .chain(std::iter::once(&f.ret_ty))
             .chain(&f.type_exprs)
+            .chain(f.captures.iter().map(|c| &c.ty))
         {
             collect_type_apps(t, from, np, &def_off, &mut edges, budget)?;
         }
+        // Every site that names a function under type arguments: a call, a function value and a closure (whose body
+        // is generic over the enclosing parameters it uses).
         for instr in &f.code {
-            if let Instr::Call { func, targs, .. } | Instr::MakeFunc { func, targs, .. } = instr {
+            if let Instr::Call { func, targs, .. }
+            | Instr::MakeFunc { func, targs, .. }
+            | Instr::MakeClosure { func, targs, .. } = instr
+            {
                 if targs.is_empty() {
                     continue;
                 }
@@ -1057,6 +1013,32 @@ pub(crate) struct Frozen {
     pub(crate) n_serialized: usize,
     /// Entries that apply a generic definition (instances with non-empty arguments) — the L3 count.
     pub(crate) n_generic: usize,
+    /// `Sig(g, σ)` of every executable instance of a **generic** function whose identity execution can require (a
+    /// `MakeFunc`/`MakeClosure` target, or a body using `LoadSelf`), keyed by the function and its canonical
+    /// closed type arguments. Execution looks identities up here; it never creates one.
+    pub(crate) inst_sigs: InstSigs,
+}
+
+/// `Sig(g, σ)` per generic executable instance: function index → canonical closed type arguments → frozen id.
+pub(crate) type InstSigs = HashMap<u32, HashMap<Vec<ClosedArg>, u32>>;
+
+/// Record `Sig(g, σ)` for a generic executable instance (a non-generic one uses its single `Sig(g, ∅)`). Charges L7
+/// `1 + n` for hashing the key before it is inserted. Each entry belongs to an instance counted by L6, so the table
+/// is bounded by L6 entries of at most L1 arguments each.
+fn record_sig(
+    sigs: &mut InstSigs,
+    g: u32,
+    targs: &[Canon],
+    sig: u32,
+    budget: &mut Budget,
+) -> Result<(), VerifyError> {
+    if targs.is_empty() {
+        return Ok(());
+    }
+    budget.l7(1 + targs.len() as u64)?;
+    let key: Vec<ClosedArg> = targs.iter().map(|c| c.to_arg()).collect();
+    sigs.entry(g).or_default().insert(key, sig);
+    Ok(())
 }
 
 /// L10 exact wire bytes of a closed entry (decode rule): instance `7 + Σ args`, function type
@@ -1191,6 +1173,7 @@ impl Frozen {
             depth: Vec::with_capacity(module.closed.len()),
             n_serialized: module.closed.len(),
             n_generic: 0,
+            inst_sigs: HashMap::new(),
         };
         let max_fparams = budget.limits().max_function_type_params as usize;
         for (i, e) in module.closed.iter().enumerate() {
@@ -1522,6 +1505,7 @@ pub(crate) fn build_closure(
                         },
                     )?;
                     let sig = intern_sig(&mut fz, target, &cargs, budget)?; // Sig(g, σ)
+                    record_sig(&mut fz.inst_sigs, g.0, &cargs, sig, budget)?;
                     cl.push_inst(sig);
                     cl.push_func(module, g.0, cargs, budget)?; // R8
                 }
@@ -1583,7 +1567,8 @@ pub(crate) fn build_closure(
                 // `LoadSelf` in this executable instance yields its plain function value, typed `Sig(f, τ)`. Whether
                 // the body uses it was recorded once per function by the pre-pass (no per-instance rescan).
                 if pre.load_self[fi as usize] {
-                    let sig = intern_sig(&mut fz, f, &targs, budget)?;
+                    let sig = intern_sig(&mut fz, f, &targs, budget)?; // the `LoadSelf` identity
+                    record_sig(&mut fz.inst_sigs, fi, &targs, sig, budget)?;
                     cl.push_inst(sig);
                 }
                 for &e in &pre.opens[fi as usize] {
@@ -1628,6 +1613,7 @@ pub(crate) fn build_closure(
                             },
                         )?;
                         let sig = intern_sig(&mut fz, target, &cargs, budget)?; // Sig(g, σ)
+                        record_sig(&mut fz.inst_sigs, g.0, &cargs, sig, budget)?;
                         cl.push_inst(sig);
                         cl.push_func(module, g.0, cargs, budget)?; // R8 through the worklist
                     }
@@ -1872,8 +1858,8 @@ impl Universe {
 
 /// The verifier's static type of a register, valid only inside the function being verified. A concrete
 /// type is `C`; `Param(k)` is the function's k-th abstract type parameter; `Sym(i)` is a node of the
-/// function-scoped canonical arena (a generic application with at least one symbolic argument, or a closed
-/// application absent from the frozen universe). Never part of the public `ValTy`, never stored beyond the
+/// function-scoped canonical arena (a generic application or a function type with at least one symbolic
+/// component, or a closed one absent from the frozen universe). Never part of the public `ValTy`, never stored beyond the
 /// function's verification, never interned into the frozen universe.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum VTy {
@@ -1892,11 +1878,22 @@ impl VTy {
     }
 }
 
-/// One arena node: `base<args…>` with canonical arguments.
+/// One arena node, with canonical components: `base<args…>`, or a function type `fn(params…) -> ret`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct SymNode {
-    base: u32,
-    args: Vec<VTy>,
+enum SymNode {
+    App { base: u32, args: Vec<VTy> },
+    Func { params: Vec<VTy>, ret: VTy },
+}
+
+impl SymNode {
+    /// The node's components, in order (an application's arguments; a function type's parameters, then its return).
+    fn components(&self) -> impl Iterator<Item = &VTy> {
+        let (a, r): (&[VTy], Option<&VTy>) = match self {
+            SymNode::App { args, .. } => (args, None),
+            SymNode::Func { params, ret } => (params, Some(ret)),
+        };
+        a.iter().chain(r)
+    }
 }
 
 /// The function-scoped canonical symbolic arena (structural interning: one id per structure).
@@ -1968,38 +1965,20 @@ impl<'m, 'l> Gen<'m, 'l> {
                 self.mk_app(sc, *base, cargs)
             }
             TypeExpr::Func { params, ret } => {
-                // A function type is closed in this build (the pre-pass rejects an open one): every component
-                // is concrete and the function type is in the frozen universe (rooted where it appears).
                 let mut cparams = Vec::with_capacity(params.len());
                 for a in params {
-                    cparams.push(self.closed_arg(sc, a, env)?);
+                    cparams.push(self.canon(sc, a, env)?);
                 }
-                let cret = self.closed_arg(sc, ret, env)?;
-                let key = ClosedEntry::Func(FuncTypeEntry {
-                    params: cparams,
-                    ret: cret,
-                });
-                self.uni
-                    .frozen
-                    .ids
-                    .get(&key)
-                    .map(|&id| VTy::C(ValTy::Func(id)))
-                    .ok_or(VerifyError::InstanceMalformed {
-                        what: "function type absent from the frozen universe",
-                    })
+                let cret = self.canon(sc, ret, env)?;
+                self.mk_func(sc, cparams, cret)
             }
         }
     }
 
-    /// The closed argument of a component of a function type: canonicalized, then required to be concrete.
-    fn closed_arg(
-        &mut self,
-        sc: &mut Scope,
-        te: &TypeExpr,
-        env: &[VTy],
-    ) -> Result<ClosedArg, VerifyError> {
-        match self.canon(sc, te, env)? {
-            VTy::C(v) => Ok(match (prim_of(v), v) {
+    /// The closed argument of a concrete component, or `None` for an abstract or arena one.
+    fn concrete_arg(v: VTy) -> Result<Option<ClosedArg>, VerifyError> {
+        match v {
+            VTy::C(v) => Ok(Some(match (prim_of(v), v) {
                 (Some(p), _) => ClosedArg::Prim(p),
                 (None, ValTy::Composite(id) | ValTy::Func(id)) => ClosedArg::Ref(id),
                 (None, _) => {
@@ -2007,11 +1986,42 @@ impl<'m, 'l> Gen<'m, 'l> {
                         what: "non-canonical closed argument",
                     })
                 }
-            }),
-            VTy::Param(_) | VTy::Sym(_) => Err(VerifyError::Unsupported {
-                what: "function type over a type parameter",
-            }),
+            })),
+            VTy::Param(_) | VTy::Sym(_) => Ok(None),
         }
+    }
+
+    /// The canonical representation of `fn(params…) -> ret`: the frozen function type when every component is
+    /// concrete and the type exists; otherwise an arena node (see [`Gen::mk_app`]: the same rule, so each structure
+    /// has one representation in a scope).
+    fn mk_func(&mut self, sc: &mut Scope, params: Vec<VTy>, ret: VTy) -> Result<VTy, VerifyError> {
+        let mut closed = Vec::with_capacity(params.len());
+        for p in &params {
+            match Self::concrete_arg(*p)? {
+                Some(a) => closed.push(a),
+                None => break,
+            }
+        }
+        if closed.len() == params.len() {
+            if let Some(r) = Self::concrete_arg(ret)? {
+                let key = ClosedEntry::Func(FuncTypeEntry {
+                    params: closed,
+                    ret: r,
+                });
+                if let Some(&id) = self.uni.frozen.ids.get(&key) {
+                    return Ok(VTy::C(ValTy::Func(id)));
+                }
+            }
+        }
+        if !sc.generic {
+            return Err(VerifyError::InstanceMalformed {
+                what: "function type absent from the frozen universe",
+            });
+        }
+        if params.len() > self.budget.limits().max_function_type_params as usize {
+            return Err(VerifyError::TooManyFunctionTypeParams);
+        }
+        self.mk_sym(sc, SymNode::Func { params, ret }, 3)
     }
 
     /// The canonical representation of `base<args…>`: the frozen instance when every argument is concrete
@@ -2043,16 +2053,22 @@ impl<'m, 'l> Gen<'m, 'l> {
                 what: "closed type absent from the frozen instance universe",
             });
         }
-        let node = SymNode { base, args };
+        self.mk_sym(sc, SymNode::App { base, args }, 7)
+    }
+
+    /// Intern an arena node (header `header` wire bytes): an existing structure returns its id; a new one checks L4
+    /// (depth) and charges L5 (`1` + primitive or parameter components) and L10 (header + 1 per primitive, 3 per
+    /// parameter, 5 per reference) before insertion.
+    fn mk_sym(&mut self, sc: &mut Scope, node: SymNode, header: u64) -> Result<VTy, VerifyError> {
         if let Some(&s) = sc.arena.ids.get(&node) {
             return Ok(VTy::Sym(s));
         }
         let limits = self.budget.limits();
         let mut d = 0u32;
         let mut leaves = 0u64;
-        let mut bytes = 7u64;
+        let mut bytes = header;
         let mut open = false;
-        for a in &node.args {
+        for a in node.components() {
             match a {
                 VTy::C(ValTy::Composite(id) | ValTy::Func(id)) => {
                     d = d.max(
@@ -2145,11 +2161,19 @@ impl<'m, 'l> Gen<'m, 'l> {
                         what: "symbolic type id out of range",
                     },
                 )?;
-                let mut ks = Vec::with_capacity(node.args.len());
-                for a in &node.args {
+                // A function type provides its fixed capabilities whatever its components (§7.6).
+                let (base, args) = match node {
+                    SymNode::App { base, args } => (base, args),
+                    SymNode::Func { .. } => {
+                        sc.arena.caps[s as usize] = Some(FUNC_CAPS);
+                        return Ok(FUNC_CAPS);
+                    }
+                };
+                let mut ks = Vec::with_capacity(args.len());
+                for a in &args {
                     ks.push(self.caps_of(sc, *a)?.0);
                 }
-                let c = self.caps.app(self.defs, node.base, ks, &mut self.budget)?;
+                let c = self.caps.app(self.defs, base, ks, &mut self.budget)?;
                 sc.arena.caps[s as usize] = Some(c);
                 Ok(c)
             }
@@ -2161,10 +2185,39 @@ impl<'m, 'l> Gen<'m, 'l> {
     pub(crate) fn comp_def(&self, sc: &Scope, t: VTy) -> Option<&'m TypeDef> {
         let base = match t {
             VTy::C(ValTy::Composite(id)) => *self.uni.base.get(id as usize)?,
-            VTy::Sym(s) => sc.arena.nodes.get(s as usize)?.base,
+            VTy::Sym(s) => match sc.arena.nodes.get(s as usize)? {
+                SymNode::App { base, .. } => *base,
+                SymNode::Func { .. } => return None,
+            },
             _ => return None,
         };
         self.defs.get(base as usize)
+    }
+
+    /// The canonical function type `fn(params…) -> ret` in this scope (frozen when it exists, else an arena node).
+    pub(crate) fn mk_fn_ty(
+        &mut self,
+        sc: &mut Scope,
+        params: Vec<VTy>,
+        ret: VTy,
+    ) -> Result<VTy, VerifyError> {
+        self.budget.l7(1 + params.len() as u64)?;
+        self.mk_func(sc, params, ret)
+    }
+
+    /// The parameter and return types of a function type (concrete or arena node), or `None` for any other type.
+    pub(crate) fn func_parts(&self, sc: &Scope, t: VTy) -> Option<(Vec<VTy>, VTy)> {
+        match t {
+            VTy::C(ValTy::Func(id)) => {
+                let (ps, r) = self.uni.funcs.get(id as usize)?.as_ref()?;
+                Some((ps.iter().map(|v| VTy::C(*v)).collect(), VTy::C(*r)))
+            }
+            VTy::Sym(s) => match sc.arena.nodes.get(s as usize)? {
+                SymNode::Func { params, ret } => Some((params.clone(), *ret)),
+                SymNode::App { .. } => None,
+            },
+            _ => None,
+        }
     }
 
     /// Component type `(variant, slot)` of a composite (`variant == u32::MAX` selects record field `slot`), or
@@ -2195,11 +2248,11 @@ impl<'m, 'l> Gen<'m, 'l> {
                 if let Some(&r) = sc.arena.proj.get(&(s, variant, slot)) {
                     return Ok(Some(r));
                 }
-                let node = match sc.arena.nodes.get(s as usize) {
-                    Some(n) => n.clone(),
-                    None => return Ok(None),
+                let (base, args) = match sc.arena.nodes.get(s as usize) {
+                    Some(SymNode::App { base, args }) => (*base, args.clone()),
+                    Some(SymNode::Func { .. }) | None => return Ok(None),
                 };
-                let te = match (self.defs.get(node.base as usize), variant) {
+                let te = match (self.defs.get(base as usize), variant) {
                     (Some(TypeDef::Record { fields, .. }), u32::MAX) => {
                         fields.get(slot as usize).map(|(_, t)| t)
                     }
@@ -2209,7 +2262,7 @@ impl<'m, 'l> Gen<'m, 'l> {
                     _ => None,
                 };
                 let Some(te) = te else { return Ok(None) };
-                let r = self.canon(sc, te, &node.args)?;
+                let r = self.canon(sc, te, &args)?;
                 sc.arena.proj.insert((s, variant, slot), r);
                 Ok(Some(r))
             }

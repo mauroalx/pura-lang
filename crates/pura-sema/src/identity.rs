@@ -374,7 +374,8 @@ pub fn primitive_capabilities(ty: Ty) -> CapabilitySet {
         | Ty::Instance(_)
         | Ty::Param(_)
         | Ty::OpenApp(_)
-        | Ty::Func(_) => CapabilitySet::EMPTY,
+        | Ty::Func(_)
+        | Ty::OpenFunc(_) => CapabilitySet::EMPTY,
         Ty::Error => CapabilitySet::EMPTY,
     }
 }

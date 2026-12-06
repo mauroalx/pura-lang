@@ -580,45 +580,46 @@ fn verifier_enforces_every_function_kind_target_restriction() {
 }
 
 #[test]
-fn constructs_outside_this_build_are_rejected_before_execution() {
+fn generic_closure_bodies_cells_load_self_and_open_function_types_verify() {
+    // Every construct the format defines for generic code is verified (none is reserved as unsupported): a generic
+    // closure body with value and cell slots, cell operations and `LoadSelf` in a generic function, a function value
+    // with open type arguments, and a function type over a type parameter in a signature.
     let main = |code: Vec<Instr>| plain("main", vec![], unit(), 4, code);
-    let unsupported = |what| VerifyError::Unsupported { what };
-    // A non-generic closure body with a value slot is executed by this build (no creation site needed)...
-    let m = module(
-        vec![],
-        vec![],
-        vec![main(vec![ret_unit()]), closure_body(vec![value_slot()])],
-    );
-    ok(&m);
-    // ...but a generic closure body is not yet.
     let mut gb = closure_body(vec![value_slot()]);
     gb.generic_params = vec![CapabilityBits::empty()];
-    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), gb]);
-    assert_eq!(err(&m), unsupported("generic closure body"));
-    // Cell operations and cell capture slots in a generic function are not executed yet.
+    ok(&module(vec![], vec![], vec![main(vec![ret_unit()]), gb]));
     let mut gc = closure_body(vec![CaptureSlot {
         kind: CaptureKind::Cell,
         ty: int(),
     }]);
     gc.generic_params = vec![CapabilityBits::empty()];
-    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), gc]);
-    assert_eq!(err(&m), unsupported("generic closure body"));
-    for i in [
-        Instr::CellGet {
-            dst: Reg(0),
-            cell: Reg(1),
-        },
-        Instr::CellSet {
-            cell: Reg(0),
-            src: Reg(1),
-        },
-    ] {
-        let mut g = plain("g", vec![], unit(), 2, vec![i, ret_unit()]);
-        g.generic_params = vec![CapabilityBits::empty()];
-        let m = module(vec![], vec![], vec![main(vec![ret_unit()]), g]);
-        assert_eq!(err(&m), unsupported("cell operation in a generic function"));
-    }
-    // `LoadSelf` in a generic function.
+    ok(&module(vec![], vec![], vec![main(vec![ret_unit()]), gc]));
+    // `CellNew` of a closed element type, then `CellGet` and `CellSet`, in a generic function.
+    let mut g = plain(
+        "g",
+        vec![int()],
+        unit(),
+        3,
+        vec![
+            Instr::CellNew {
+                dst: Reg(1),
+                src: Reg(0),
+                ty: TypeRef::Open(0),
+            },
+            Instr::CellGet {
+                dst: Reg(2),
+                cell: Reg(1),
+            },
+            Instr::CellSet {
+                cell: Reg(1),
+                src: Reg(2),
+            },
+            ret_unit(),
+        ],
+    );
+    g.generic_params = vec![CapabilityBits::empty()];
+    g.type_exprs = vec![int()];
+    ok(&module(vec![], vec![], vec![main(vec![ret_unit()]), g]));
     let mut g = plain(
         "g",
         vec![],
@@ -627,10 +628,20 @@ fn constructs_outside_this_build_are_rejected_before_execution() {
         vec![Instr::LoadSelf { dst: Reg(0) }, ret_unit()],
     );
     g.generic_params = vec![CapabilityBits::empty()];
-    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), g]);
-    assert_eq!(err(&m), unsupported("LoadSelf in a generic function"));
-    // A function value with open type arguments (inside a generic function).
-    let mut answer = plain("answer", vec![], int(), 1, vec![ret(0)]);
+    ok(&module(vec![], vec![], vec![main(vec![ret_unit()]), g]));
+    let mut answer = plain(
+        "answer",
+        vec![],
+        int(),
+        1,
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(0),
+            },
+            ret(0),
+        ],
+    );
     answer.generic_params = vec![CapabilityBits::empty()];
     let mut outer = plain(
         "outer",
@@ -640,12 +651,9 @@ fn constructs_outside_this_build_are_rejected_before_execution() {
         vec![make_func(0, 1, vec![TypeExpr::Param(0)]), ret_unit()],
     );
     outer.generic_params = vec![CapabilityBits::empty()];
-    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), answer, outer]);
-    assert_eq!(
-        err(&m),
-        unsupported("function value with open type arguments")
-    );
-    // A function type over a type parameter in a signature.
+    let mut m = module(vec![], vec![], vec![main(vec![ret_unit()]), answer, outer]);
+    m.consts.intern(Const::Int(42));
+    ok(&m);
     let mut ap = plain(
         "ap",
         vec![fty(vec![TypeExpr::Param(0)], TypeExpr::Param(0))],
@@ -654,8 +662,7 @@ fn constructs_outside_this_build_are_rejected_before_execution() {
         vec![ret_unit()],
     );
     ap.generic_params = vec![CapabilityBits::empty()];
-    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), ap]);
-    assert_eq!(err(&m), unsupported("function type over a type parameter"));
+    ok(&module(vec![], vec![], vec![main(vec![ret_unit()]), ap]));
 }
 
 #[test]
@@ -1246,13 +1253,14 @@ fn generated_duplicates_charge_interning_twice_and_retention_once() {
     // parameters) again — a hit is never free — but adds no L5/L10 retention. Per extra identical site in the
     // non-generic `main` (processed once, as part of `main`'s executable instance), the exact L7 work is:
     // the type argument's substitution 1, the signature's return substitution 1, the interning attempt
-    // 1 + 1 = 2, the instantiation-key hashing 1 + 1 = 2 (a deduplicated hit) — 6; the site's static type —
-    // the type argument 1, the function-type node 1, its return 1 — 3. Total 9. Retention: only the site's own
+    // 1 + 1 = 2, the recording of the instance's identity for execution 1 + 1 = 2 (keyed by the target and its one
+    // type argument), the instantiation-key hashing 1 + 1 = 2 (a deduplicated hit) — 8; the site's static type —
+    // the type argument 1, the function-type node 1, its return 1 — 3. Total 11. Retention: only the site's own
     // serialized type argument (`Int`: 1 node, 1 byte), never a second entry.
     let (r1, a) = run(&duplicate_sites(1), &VerifyLimits::default());
     let (r2, b) = run(&duplicate_sites(2), &VerifyLimits::default());
     assert_eq!((r1, r2), (Ok(()), Ok(())));
-    assert_eq!(b.l7 - a.l7, 9);
+    assert_eq!(b.l7 - a.l7, 11);
     assert_eq!(b.l5 - a.l5, 1);
     assert_eq!(b.l10 - a.l10, 1);
     let reg = natives();
@@ -2370,3 +2378,6 @@ fn function_freedom_is_charged_to_l9_exactly() {
     assert_eq!(l9(&build(Some(TypeRef::Open(0)))) - none, 1);
     assert_eq!(l9(&build(Some(TypeRef::Instance(0)))) - none, 4);
 }
+
+#[path = "function_tests/generic_values.rs"]
+mod generic_values;

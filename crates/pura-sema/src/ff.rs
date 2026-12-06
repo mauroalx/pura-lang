@@ -63,7 +63,7 @@ impl Analyzer {
                 let need = match item {
                     Item::Ty(t) => match t {
                         Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => None,
-                        Ty::Func(_) | Ty::Param(_) | Ty::OpenApp(_) => {
+                        Ty::Func(_) | Ty::OpenFunc(_) | Ty::Param(_) | Ty::OpenApp(_) => {
                             top.free = false;
                             None
                         }
@@ -82,6 +82,11 @@ impl Analyzer {
                     },
                     Item::Field(f) => match f {
                         FieldTy::Param(_) => None,
+                        // A function type in a declared slot makes the definition not slot-function-free.
+                        FieldTy::Func(..) => {
+                            top.free = false;
+                            None
+                        }
                         FieldTy::Closed(t) => {
                             top.pending.push(Item::Ty(t));
                             None

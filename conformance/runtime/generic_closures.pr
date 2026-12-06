@@ -1,0 +1,64 @@
+// Closures inside generic functions: shared cells of function-free type, named self-reference, function-typed fields
+// and payloads of generic composites, and composition over three type parameters.
+record Handler<T> {
+    run: fn(T) -> T,
+    label: String,
+}
+
+enum Step<T> {
+    Done(T),
+    Next(fn(T) -> T),
+}
+
+fn counter<T>(x: T) -> fn() -> Int {
+    var n = 0
+    return fn() -> Int {
+        n = n + 1
+        return n
+    }
+}
+
+fn fixpoint<T: Equatable>(f: fn(T) -> T, x: T) -> T {
+    let go = fn loop(v: T) -> T {
+        let w = f(v)
+        if w == v {
+            return v
+        }
+        return loop(w)
+    }
+    return go(x)
+}
+
+fn run_handler<T>(h: Handler<T>, x: T) -> T {
+    return h.run(x)
+}
+
+fn step(s: Step<Int>, x: Int) -> Int {
+    return match s { Done(v) => v, Next(g) => g(x) }
+}
+
+fn compose<A, B, C>(f: fn(A) -> B, g: fn(B) -> C) -> fn(A) -> C {
+    return fn(a: A) -> C { return g(f(a)) }
+}
+
+fn halve(x: Int) -> Int {
+    return x / 2
+}
+
+fn show(x: Int) -> Bool {
+    return x > 3
+}
+
+fn main() {
+    let c = counter::<Bool>(true)
+    print(c())
+    print(c())
+    print(fixpoint::<Int>(halve, 100))
+    let h = Handler::<Int> { run: halve, label: "h" }
+    print(run_handler::<Int>(h, 40))
+    print(step(Step::<Int>::Next(halve), 9))
+    print(step(Step::<Int>::Done(3), 9))
+    let k = compose::<Int, Int, Bool>(halve, show)
+    print(k(10))
+    print(k(4))
+}
