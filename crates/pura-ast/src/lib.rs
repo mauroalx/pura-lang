@@ -441,6 +441,99 @@ impl Expr {
     }
 }
 
+/// Destruction without native recursion along unbounded chains.
+///
+/// The syntax-depth guard bounds *nesting* (parentheses, blocks, prefix operators, call suffixes), but a
+/// left-associative chain — `a + b + c + …` or `r.a.b.c…` — is built by a loop and can be arbitrarily long
+/// while staying within that bound. Its tree is nevertheless as deep as it is long, so the derived (recursive)
+/// destructor would exhaust the native stack. Every boxed sub-expression is therefore detached into an explicit
+/// worklist and destroyed iteratively; vectors of sub-expressions (arguments, fields, arms) are destroyed by
+/// their own elements' `drop`, whose native nesting is bounded by the syntax-depth guard.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut work: Vec<Expr> = Vec::new();
+        detach_boxed_children(self, &mut work);
+        while let Some(mut e) = work.pop() {
+            detach_boxed_children(&mut e, &mut work);
+            // `e` is dropped here; its boxed children are detached placeholders.
+        }
+    }
+}
+
+/// Moves every boxed child of `e` that itself has boxed children into `work`, leaving a childless placeholder
+/// in its slot (leaf children are left in place: dropping them cannot recurse).
+fn detach_boxed_children(e: &mut Expr, work: &mut Vec<Expr>) {
+    let mut take = |b: &mut Box<Expr>| {
+        if has_boxed_children(b) {
+            work.push(std::mem::replace(&mut **b, detached_placeholder()));
+        }
+    };
+    match e {
+        Expr::Unary { expr, .. } => take(expr),
+        Expr::Binary { lhs, rhs, .. } => {
+            take(lhs);
+            take(rhs);
+        }
+        Expr::Apply { callee, .. } => take(callee),
+        Expr::Field { base, .. } => take(base),
+        Expr::Match { scrutinee, .. } => take(scrutinee),
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Bool { .. }
+        | Expr::Str { .. }
+        | Expr::Name(_)
+        | Expr::Call { .. }
+        | Expr::GenericName { .. }
+        | Expr::RecordLit { .. }
+        | Expr::EnumCtor { .. } => {}
+    }
+}
+
+fn has_boxed_children(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::Apply { .. }
+            | Expr::Field { .. }
+            | Expr::Match { .. }
+    )
+}
+
+/// A childless expression left in a slot whose subtree was detached for destruction; never observed.
+fn detached_placeholder() -> Expr {
+    Expr::Bool {
+        id: NodeId(0),
+        value: false,
+        span: Span::new(0, 0),
+    }
+}
+
+/// An `else if` chain is a linked list (`ElseBranch::If` → `Stmt::If` → its `else_branch`) as long as the chain,
+/// with no nesting bound; it is unlinked iteratively, so destroying it never recurses along the chain.
+impl Drop for ElseBranch {
+    fn drop(&mut self) {
+        let mut next = match self {
+            ElseBranch::If(s) => detach_else(s),
+            ElseBranch::Block(_) => None,
+        };
+        while let Some(mut b) = next {
+            next = match &mut *b {
+                ElseBranch::If(s) => detach_else(s),
+                ElseBranch::Block(_) => None,
+            };
+            // `b` is dropped here, its own continuation already detached.
+        }
+    }
+}
+
+fn detach_else(s: &mut Stmt) -> Option<Box<ElseBranch>> {
+    match s {
+        Stmt::If { else_branch, .. } => else_branch.take(),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnOp {
     Neg, // -
@@ -637,25 +730,40 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
             expr_sexpr(value, s);
             s.push(')');
         }
-        Stmt::If {
-            cond,
-            then_block,
-            else_branch,
-            ..
-        } => {
-            s.push_str("(if ");
-            expr_sexpr(cond, s);
-            s.push(' ');
-            block_sexpr(then_block, s);
-            if let Some(eb) = else_branch {
+        Stmt::If { .. } => {
+            // An `else if` chain is rendered by a loop (it may be arbitrarily long; see `parse_if`).
+            let mut cur = st;
+            let mut closers = 0usize;
+            while let Stmt::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } = cur
+            {
+                s.push_str("(if ");
+                expr_sexpr(cond, s);
+                s.push(' ');
+                block_sexpr(then_block, s);
+                closers += 1;
+                let Some(eb) = else_branch else { break };
                 s.push_str(" (else ");
+                closers += 1;
                 match eb.as_ref() {
-                    ElseBranch::Block(b) => block_sexpr(b, s),
-                    ElseBranch::If(i) => stmt_sexpr(i, s),
+                    ElseBranch::Block(b) => {
+                        block_sexpr(b, s);
+                        break;
+                    }
+                    ElseBranch::If(i) if matches!(**i, Stmt::If { .. }) => cur = i,
+                    ElseBranch::If(i) => {
+                        stmt_sexpr(i, s);
+                        break;
+                    }
                 }
+            }
+            for _ in 0..closers {
                 s.push(')');
             }
-            s.push(')');
         }
         Stmt::While { cond, body, .. } => {
             s.push_str("(while ");
@@ -681,6 +789,41 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
 }
 
 fn expr_sexpr(e: &Expr, s: &mut String) {
+    // A left spine of binary operators and field accesses may be arbitrarily long (see `impl Drop for Expr`):
+    // print its prefixes top-down, the innermost operand once, then the suffixes bottom-up — no recursion
+    // along the spine.
+    if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
+        let mut spine: Vec<&Expr> = Vec::new();
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Binary { op, lhs, .. } => {
+                    s.push_str(&format!("(binary {} ", op.as_str()));
+                    spine.push(cur);
+                    cur = lhs;
+                }
+                Expr::Field { base, .. } => {
+                    s.push_str("(field ");
+                    spine.push(cur);
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        expr_sexpr(cur, s);
+        for node in spine.iter().rev() {
+            match node {
+                Expr::Binary { rhs, .. } => {
+                    s.push(' ');
+                    expr_sexpr(rhs, s);
+                    s.push(')');
+                }
+                Expr::Field { field, .. } => s.push_str(&format!(" {})", field.name)),
+                _ => {}
+            }
+        }
+        return;
+    }
     match e {
         Expr::Int { value, .. } => s.push_str(&format!("(int {value})")),
         Expr::Float { value, .. } => s.push_str(&format!("(float {value})")),
@@ -692,12 +835,8 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             expr_sexpr(expr, s);
             s.push(')');
         }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            s.push_str(&format!("(binary {} ", op.as_str()));
-            expr_sexpr(lhs, s);
-            s.push(' ');
-            expr_sexpr(rhs, s);
-            s.push(')');
+        Expr::Binary { .. } | Expr::Field { .. } => {
+            unreachable!("binary and field chains are printed by the spine loop above")
         }
         Expr::Call {
             callee,
@@ -743,11 +882,6 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 s.push(')');
             }
             s.push(')');
-        }
-        Expr::Field { base, field, .. } => {
-            s.push_str("(field ");
-            expr_sexpr(base, s);
-            s.push_str(&format!(" {})", field.name));
         }
         Expr::EnumCtor {
             enum_name,

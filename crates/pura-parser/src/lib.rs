@@ -745,31 +745,49 @@ impl<'a> Parser<'a> {
         e
     }
 
+    /// `if c { … } else if c2 { … } … else { … }`. An `else if` chain is parsed by a **loop**, not by recursion:
+    /// the chain is not nesting (it is bounded by no syntax-depth level), so it may be arbitrarily long. Its links
+    /// are collected and then folded, innermost first, into the nested `ElseBranch::If` form; every `if` statement's
+    /// span runs from its own `if` to the end of the whole chain.
     fn parse_if(&mut self) -> Option<Stmt> {
-        let start = self.peek_span();
-        self.bump(); // if
-        let cond = self.parse_cond()?;
-        let then_block = self.parse_block()?;
-        let mut span = start.to(then_block.span);
-        let else_branch = if self.eat(&TokenKind::KwElse) {
-            if matches!(self.peek(), TokenKind::KwIf) {
-                let inner = self.parse_if()?;
-                span = span.to(stmt_span(&inner));
-                Some(Box::new(ElseBranch::If(Box::new(inner))))
-            } else {
-                let b = self.parse_block()?;
-                span = span.to(b.span);
-                Some(Box::new(ElseBranch::Block(b)))
+        // (start of `if`, condition, then-block) per link, outermost first.
+        let mut links: Vec<(Span, Expr, Block)> = Vec::new();
+        let final_else = loop {
+            let start = self.peek_span();
+            self.bump(); // if
+            let cond = self.parse_cond()?;
+            let then_block = self.parse_block()?;
+            links.push((start, cond, then_block));
+            if !self.eat(&TokenKind::KwElse) {
+                break None;
             }
-        } else {
-            None
+            if !matches!(self.peek(), TokenKind::KwIf) {
+                break Some(self.parse_block()?);
+            }
         };
-        Some(Stmt::If {
-            cond,
-            then_block,
-            else_branch,
-            span,
-        })
+        let mut else_branch = final_else.map(|b| Box::new(ElseBranch::Block(b)));
+        let mut end: Option<Span> = else_branch.as_ref().map(|eb| match eb.as_ref() {
+            ElseBranch::Block(b) => b.span,
+            ElseBranch::If(s) => stmt_span(s),
+        });
+        let mut stmt = None;
+        while let Some((start, cond, then_block)) = links.pop() {
+            let mut span = start.to(then_block.span);
+            if let Some(e) = end {
+                span = span.to(e);
+            }
+            if let Some(inner) = stmt.take() {
+                else_branch = Some(Box::new(ElseBranch::If(Box::new(inner))));
+            }
+            stmt = Some(Stmt::If {
+                cond,
+                then_block,
+                else_branch: else_branch.take(),
+                span,
+            });
+            end = Some(span);
+        }
+        stmt
     }
 
     fn parse_while(&mut self) -> Option<Stmt> {
@@ -810,9 +828,10 @@ impl<'a> Parser<'a> {
             let value = self.parse_expr()?;
             let span = e.span().to(value.span());
             self.terminate_stmt();
-            return match e {
+            // `Expr` has a custom (iterative) destructor, so the name is cloned out rather than moved out.
+            return match &e {
                 Expr::Name(target) => Some(Stmt::Assign {
-                    target,
+                    target: target.clone(),
                     value,
                     span,
                 }),
@@ -2083,6 +2102,88 @@ mod tests {
         let chain = format!("fn main() {{ f{} }}", "(1)".repeat(400));
         let ids = errors(&chain);
         assert!(ids.iter().any(|d| d == "syntax:S0007"), "{ids:?}");
+    }
+
+    /// Parses `src` on a thread with a 1 MiB stack, renders it, and destroys the tree there.
+    fn render_on_small_stack(src: String) -> (Vec<String>, String) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let (_, parsed) = parse_source("t.pr", src);
+                let ids = parsed.diagnostics.semantic_ids();
+                let text = pura_ast::to_sexpr(&parsed.program);
+                (ids, text)
+            })
+            .expect("spawn")
+            .join()
+            .expect("parsed, rendered and dropped on a 1 MiB stack")
+    }
+
+    #[test]
+    fn unbounded_chains_parse_render_and_drop_iteratively() {
+        // Binary-operator, field-access and `else if` chains are bounded by no syntax-depth level; parsing,
+        // rendering and destroying them must not recurse along the chain. The rendering is exactly the
+        // recursive form's.
+        let n = 200_000;
+        let (ids, text) = render_on_small_stack(format!(
+            "fn main() {{ let x = {} }}",
+            vec!["1"; n].join(" + ")
+        ));
+        assert!(ids.is_empty(), "{ids:?}");
+        let expected = format!(
+            "{}(int 1){}",
+            "(binary + ".repeat(n - 1),
+            " (int 1))".repeat(n - 1)
+        );
+        assert!(text.contains(&format!("(let x {expected})")));
+
+        let (ids, text) =
+            render_on_small_stack(format!("fn main() {{ print(r{}) }}", ".a".repeat(n)));
+        assert!(ids.is_empty(), "{ids:?}");
+        let expected = format!("{}(name r){}", "(field ".repeat(n), " a)".repeat(n));
+        assert!(text.contains(&expected));
+
+        let mut src = "fn main() { if c { f(0) }".to_string();
+        for i in 1..n {
+            src.push_str(&format!(" else if c {{ f({i}) }}"));
+        }
+        src.push_str(" else { f(-1) } }");
+        let (ids, text) = render_on_small_stack(src);
+        assert!(ids.is_empty(), "{ids:?}");
+        let link = |i: i64| format!("(if (name c) (block (expr (call f (int {i})))) (else ");
+        let mut expected: String = (0..n as i64).map(link).collect();
+        expected.push_str("(block (expr (call f (unary - (int 1)))))");
+        expected.push_str(&"))".repeat(n));
+        assert!(text.contains(&expected));
+    }
+
+    #[test]
+    fn if_chain_spans_run_to_the_end_of_the_chain() {
+        // Every `if` of an `else if` chain spans from its own `if` to the end of the whole chain.
+        let src = "fn main() {\n    if a { f() } else if b { g() } else { h() }\n}";
+        let (_, parsed) = parse_source("t.pr", src);
+        let Item::Func(f) = &parsed.program.items[0] else {
+            panic!("function expected")
+        };
+        let Stmt::If {
+            span, else_branch, ..
+        } = &f.body.stmts[0]
+        else {
+            panic!("if expected")
+        };
+        // One past the `}` closing the `else` block (spans are half-open); it precedes `\n}`.
+        let end = src.rfind('}').unwrap() as u32 - 1;
+        assert_eq!((span.lo, span.hi), (16, end));
+        let Some(eb) = else_branch else {
+            panic!("else expected")
+        };
+        let ElseBranch::If(inner) = eb.as_ref() else {
+            panic!("else if expected")
+        };
+        assert_eq!(
+            (stmt_span(inner).lo, stmt_span(inner).hi),
+            (src.find("if b").unwrap() as u32, end)
+        );
     }
 
     #[test]

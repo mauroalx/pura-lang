@@ -47,6 +47,14 @@ Build the AST from the token stream, with deterministic precedence/associativity
 - **Error recovery** by synchronization to the next statement/item boundary.
 - **Syntax depth limit** `MAX_SYNTAX_DEPTH = 256` (T-O): `enter()`/`leave()` guard every recursive
   descent so malformed deeply-nested input yields `S0007` instead of a stack overflow.
+- **Chains are not nesting.** Three forms are built by loops and hold no depth level: left-associative
+  binary-operator chains (`a + b + c`), field-access chains (`r.a.b`) and `else if` chains. Their syntax trees are
+  as deep as they are long, so every consumer follows them with a loop, never with recursion along the chain:
+  the parser (`else if`), semantic analysis (expression typing, return analysis, lvalue roots), constant
+  evaluation, lowering (including `&&`/`||` and field write-back), `to_sexpr`, and the destructors of `Expr` and
+  `ElseBranch` (which detach boxed children into a worklist). Call suffixes (`f(a)(b)`) do hold depth levels.
+  A new stage that walks the syntax tree must do the same; `crates/pura-cli/tests/chain_stack_safety.rs` runs
+  the whole pipeline on such chains on a 1 MiB stack.
 
 ### Node identity (M0.3)
 

@@ -398,10 +398,14 @@ fn specialize_variant(matrix: &[Vec<NPat>], tag: u16, arity: usize) -> Vec<Vec<N
 /// The root binding of an lvalue expression (`x` in `x`, `x.a`, `x.a.b`, …), or `None` if the lvalue is
 /// not rooted in a name (not a valid assignment target).
 fn lvalue_root(e: &Expr) -> Option<&Ident> {
-    match e {
-        Expr::Name(id) => Some(id),
-        Expr::Field { base, .. } => lvalue_root(base),
-        _ => None,
+    // A field path may be arbitrarily long: walk it with a loop, not recursion.
+    let mut cur = e;
+    loop {
+        match cur {
+            Expr::Name(id) => return Some(id),
+            Expr::Field { base, .. } => cur = base,
+            _ => return None,
+        }
     }
 }
 
@@ -3322,24 +3326,35 @@ impl Analyzer {
                 self.check_set_field(target, value);
                 false
             }
-            Stmt::If {
-                cond,
-                then_block,
-                else_branch,
-                ..
-            } => {
-                self.check_condition(cond);
-                let then_t = self.check_block(then_block);
-                let else_t = match else_branch {
-                    None => {
-                        return false;
+            Stmt::If { .. } => {
+                // An `else if` chain may be arbitrarily long: it is checked by a loop, not recursion, in the
+                // recursive order (each condition, then its block). The chain terminates (every path returns)
+                // iff every then-block terminates and it ends in an `else` block that terminates.
+                let mut all_then = true;
+                let mut cur = st;
+                loop {
+                    let Stmt::If {
+                        cond,
+                        then_block,
+                        else_branch,
+                        ..
+                    } = cur
+                    else {
+                        let tail = self.check_stmt(cur);
+                        return all_then && tail;
+                    };
+                    self.check_condition(cond);
+                    let then_t = self.check_block(then_block);
+                    all_then = all_then && then_t;
+                    match else_branch.as_deref() {
+                        None => return false,
+                        Some(ElseBranch::Block(b)) => {
+                            let else_t = self.check_block(b);
+                            return all_then && else_t;
+                        }
+                        Some(ElseBranch::If(inner)) => cur = inner,
                     }
-                    Some(eb) => match eb.as_ref() {
-                        ElseBranch::Block(b) => self.check_block(b),
-                        ElseBranch::If(inner) => self.check_stmt(inner),
-                    },
-                };
-                then_t && else_t
+                }
             }
             Stmt::While { cond, body, .. } => {
                 self.check_condition(cond);
@@ -3459,8 +3474,45 @@ impl Analyzer {
 
     /// Infers the type of `e` and records it in the model (keyed by the expression's `NodeId`).
     fn infer_expr(&mut self, e: &Expr) -> Ty {
+        if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
+            return self.infer_spine(e);
+        }
         let ty = self.infer_expr_inner(e);
         self.model.expr_types.insert(e.id(), ty);
+        ty
+    }
+
+    /// Types a left spine of binary operators and field accesses (`a + b + …`, `r.a.b…`) **iteratively**. Such
+    /// a chain is built by a loop in the parser and may be arbitrarily long, so recursing along it would exhaust
+    /// the native stack. The innermost operand is typed first, then each link bottom-up — its right operand (a
+    /// binary operator) or its field — which is exactly the order of the recursive definition, so diagnostics
+    /// and recorded types are unchanged. Right operands are nested expressions, bounded by the syntax-depth
+    /// guard.
+    fn infer_spine(&mut self, top: &Expr) -> Ty {
+        let mut spine: Vec<&Expr> = Vec::new();
+        let mut cur = top;
+        loop {
+            match cur {
+                Expr::Binary { lhs, .. } => {
+                    spine.push(cur);
+                    cur = lhs;
+                }
+                Expr::Field { base, .. } => {
+                    spine.push(cur);
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        let mut ty = self.infer_expr(cur);
+        for node in spine.iter().rev() {
+            ty = match node {
+                Expr::Binary { op, rhs, span, .. } => self.infer_binary(*op, ty, rhs, *span),
+                Expr::Field { field, span, .. } => self.infer_field(ty, field, *span),
+                _ => unreachable!("only binary and field links are collected"),
+            };
+            self.model.expr_types.insert(node.id(), ty);
+        }
         ty
     }
 
@@ -3472,9 +3524,9 @@ impl Analyzer {
             Expr::Str { .. } => Ty::Str,
             Expr::Name(ident) => self.infer_name(ident),
             Expr::Unary { op, expr, span, .. } => self.infer_unary(*op, expr, *span),
-            Expr::Binary {
-                op, lhs, rhs, span, ..
-            } => self.infer_binary(*op, lhs, rhs, *span),
+            Expr::Binary { .. } | Expr::Field { .. } => {
+                unreachable!("binary and field chains are typed by `infer_spine`")
+            }
             Expr::Call {
                 id,
                 callee,
@@ -3498,9 +3550,6 @@ impl Analyzer {
                 span,
                 ..
             } => self.infer_record_lit(type_name, type_args, fields, *span),
-            Expr::Field {
-                base, field, span, ..
-            } => self.infer_field(base, field, *span),
             Expr::EnumCtor {
                 enum_name,
                 type_args,
@@ -4080,8 +4129,8 @@ impl Analyzer {
 
     /// Type-checks field access `base.field`: `base` must be a record (or generic instance) that declares
     /// `field`; the result is the field's type (substituted, for an instance).
-    fn infer_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Ty {
-        let base_ty = self.infer_expr(base);
+    /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]).
+    fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
         match base_ty {
             Ty::Record(idx) => {
                 match self.records[idx as usize]
@@ -4451,8 +4500,9 @@ impl Analyzer {
         }
     }
 
-    fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Ty {
-        let lt = self.infer_expr(lhs);
+    /// The type of `lhs op rhs`, given the already-inferred type `lt` of the left operand (see
+    /// [`Self::infer_spine`]); the right operand is inferred here, after the left one.
+    fn infer_binary(&mut self, op: BinOp, lt: Ty, rhs: &Expr, span: Span) -> Ty {
         let rt = self.infer_expr(rhs);
         if lt == Ty::Error || rt == Ty::Error {
             // Still produce the operator's nominal result type to limit cascades.

@@ -129,17 +129,27 @@ impl Evaluator<'_> {
     fn eval_stmt_consts(&mut self, st: &Stmt) {
         match st {
             Stmt::Const(c) => self.eval_const_decl(c),
-            Stmt::If {
-                then_block,
-                else_branch,
-                ..
-            } => {
-                self.eval_block_consts(then_block);
-                if let Some(eb) = else_branch {
-                    match eb.as_ref() {
-                        ElseBranch::Block(b) => self.eval_block_consts(b),
-                        ElseBranch::If(s) => self.eval_stmt_consts(s),
+            Stmt::If { .. } => {
+                // An `else if` chain may be arbitrarily long: follow it with a loop, not recursion.
+                let mut cur = st;
+                while let Stmt::If {
+                    then_block,
+                    else_branch,
+                    ..
+                } = cur
+                {
+                    self.eval_block_consts(then_block);
+                    match else_branch.as_deref() {
+                        None => break,
+                        Some(ElseBranch::Block(b)) => {
+                            self.eval_block_consts(b);
+                            break;
+                        }
+                        Some(ElseBranch::If(s)) => cur = s,
                     }
+                }
+                if !matches!(cur, Stmt::If { .. }) {
+                    self.eval_stmt_consts(cur);
                 }
             }
             Stmt::While { body, .. } => self.eval_block_consts(body),
@@ -150,6 +160,9 @@ impl Evaluator<'_> {
     /// Evaluates a constant expression to a value, or `None` if a sub-evaluation failed (a
     /// diagnostic has then already been recorded, or a referenced const failed earlier).
     fn eval(&mut self, e: &Expr) -> Option<Const> {
+        if matches!(e, Expr::Binary { .. }) {
+            return self.eval_spine(e);
+        }
         match e {
             Expr::Int { value, .. } => Some(Const::Int(*value)),
             Expr::Float { value, .. } => Some(Const::Float(FloatBits::from_f64(*value))),
@@ -160,9 +173,7 @@ impl Evaluator<'_> {
                 self.values.get(&sym).cloned()
             }
             Expr::Unary { op, expr, span, .. } => self.eval_unary(*op, expr, *span),
-            Expr::Binary {
-                op, lhs, rhs, span, ..
-            } => self.eval_binary(*op, lhs, rhs, *span),
+            Expr::Binary { .. } => unreachable!("binary chains are evaluated by `eval_spine`"),
             // A call (direct or through a function value) and a function value are not constant expressions
             // (sema rejects them, E0020); unreachable on a valid model.
             Expr::Call { .. } | Expr::Apply { .. } | Expr::GenericName { .. } => None,
@@ -187,10 +198,30 @@ impl Evaluator<'_> {
         }
     }
 
-    fn eval_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Option<Const> {
+    /// Evaluates a left spine of binary operators (`a + b + …`, which may be arbitrarily long) **iteratively**:
+    /// the innermost operand first, then each operator bottom-up with its right operand — the order of the
+    /// recursive definition, so values, short-circuiting and diagnostics are unchanged.
+    fn eval_spine(&mut self, top: &Expr) -> Option<Const> {
+        let mut spine: Vec<&Expr> = Vec::new();
+        let mut cur = top;
+        while let Expr::Binary { lhs, .. } = cur {
+            spine.push(cur);
+            cur = lhs;
+        }
+        let mut v = self.eval(cur)?;
+        for node in spine.iter().rev() {
+            let Expr::Binary { op, rhs, span, .. } = node else {
+                unreachable!("only binary links are collected")
+            };
+            v = self.eval_binary(*op, v, rhs, *span)?;
+        }
+        Some(v)
+    }
+
+    /// `l op rhs`, given the already-evaluated left operand `l` (see [`Self::eval_spine`]).
+    fn eval_binary(&mut self, op: BinOp, l: Const, rhs: &Expr, span: Span) -> Option<Const> {
         // Short-circuit operators evaluate the right operand only when needed (left to right).
         if matches!(op, BinOp::And | BinOp::Or) {
-            let l = self.eval(lhs)?;
             let Const::Bool(lb) = l else { return None };
             // `a && b` = if a then b else false ; `a || b` = if a then true else b.
             if op == BinOp::And && !lb {
@@ -206,7 +237,6 @@ impl Evaluator<'_> {
             };
         }
 
-        let l = self.eval(lhs)?;
         let r = self.eval(rhs)?;
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {

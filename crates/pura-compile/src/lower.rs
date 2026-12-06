@@ -1147,44 +1147,53 @@ impl<'a> Lowerer<'a> {
                 self.lower_expr(e)?;
                 Some(())
             }
-            Stmt::If {
-                cond,
-                then_block,
-                else_branch,
-                span,
-            } => {
-                let rc = self.lower_expr(cond)?;
-                // Synthetic control-flow jumps take the `if` statement's span.
-                let jf = self.emit_jump_if_false(rc, *span);
-                self.lower_block(then_block)?;
-                match else_branch {
-                    None => {
+            Stmt::If { .. } => {
+                // An `else if` chain may be arbitrarily long: it is lowered by a loop, not recursion. Each link
+                // emits exactly what the recursive form emitted; the "jump over else" of every link targets the
+                // end of the whole chain (nothing is emitted between the inner and outer ends).
+                let mut cur = st;
+                let mut jends: Vec<usize> = Vec::new();
+                loop {
+                    let Stmt::If {
+                        cond,
+                        then_block,
+                        else_branch,
+                        span,
+                    } = cur
+                    else {
+                        self.lower_stmt(cur)?;
+                        break;
+                    };
+                    let rc = self.lower_expr(cond)?;
+                    // Synthetic control-flow jumps take the `if` statement's span.
+                    let jf = self.emit_jump_if_false(rc, *span);
+                    self.lower_block(then_block)?;
+                    let Some(eb) = else_branch else {
                         let end = self.here();
                         self.patch(jf, end);
+                        break;
+                    };
+                    // Skip the "jump over else" only if the then-branch can fall through. When it ends in a
+                    // `return`, that jump would be dead code and, if the else is the last code, its backpatched
+                    // target would be one-past-the-end (an invalid target). So emit it only when the
+                    // then-branch does not terminate.
+                    let then_terminates = matches!(self.code.last(), Some(Instr::Return { .. }));
+                    if !then_terminates {
+                        jends.push(self.emit_jump(*span));
                     }
-                    Some(eb) => {
-                        // Skip the "jump over else" only if the then-branch can fall through. When
-                        // it ends in a `return`, that jump would be dead code and, if the else is
-                        // the last code, its backpatched target would be one-past-the-end (an
-                        // invalid target). So emit it only when the then-branch does not terminate.
-                        let then_terminates =
-                            matches!(self.code.last(), Some(Instr::Return { .. }));
-                        let jend = if then_terminates {
-                            None
-                        } else {
-                            Some(self.emit_jump(*span))
-                        };
-                        let else_start = self.here();
-                        self.patch(jf, else_start);
-                        match eb.as_ref() {
-                            ElseBranch::Block(b) => self.lower_block(b)?,
-                            ElseBranch::If(s) => self.lower_stmt(s)?,
+                    let else_start = self.here();
+                    self.patch(jf, else_start);
+                    match eb.as_ref() {
+                        ElseBranch::Block(b) => {
+                            self.lower_block(b)?;
+                            break;
                         }
-                        if let Some(j) = jend {
-                            let end = self.here();
-                            self.patch(j, end);
-                        }
+                        ElseBranch::If(s) => cur = s,
                     }
+                }
+                let end = self.here();
+                for j in jends {
+                    self.patch(j, end);
                 }
                 Some(())
             }
@@ -1204,6 +1213,9 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers `e` into a register holding its value, or `None` if it uses a step-5 construct.
     fn lower_expr(&mut self, e: &Expr) -> Option<Reg> {
+        if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
+            return self.lower_spine(e);
+        }
         match e {
             Expr::Int { value, span, .. } => self.load_const(Const::Int(*value), *span),
             Expr::Float { value, span, .. } => {
@@ -1239,27 +1251,8 @@ impl<'a> Lowerer<'a> {
                 self.emit(instr, *span);
                 Some(dst)
             }
-            Expr::Binary {
-                op, lhs, rhs, span, ..
-            } => {
-                if matches!(op, BinOp::And | BinOp::Or) {
-                    return self.lower_short_circuit(*op, lhs, rhs, *span);
-                }
-                let a = self.lower_expr(lhs)?;
-                let b = self.lower_expr(rhs)?;
-                let lty = self.model.expr_type(lhs.id())?;
-                // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
-                // above, preserving evaluation order and side effects; the single `Unit` value makes the
-                // result constant (`()==()` → true, `()!=()` → false), so load it directly — there is no
-                // `Unit` comparison opcode and none is needed.
-                if matches!(op, BinOp::Eq | BinOp::Ne) && lty == Ty::Unit {
-                    let _ = (a, b);
-                    return self.load_const(Const::Bool(matches!(op, BinOp::Eq)), *span);
-                }
-                let dst = self.alloc_temp();
-                let instr = self.binary_instr(*op, lty, dst, a, b)?;
-                self.emit(instr, *span);
-                Some(dst)
+            Expr::Binary { .. } | Expr::Field { .. } => {
+                unreachable!("binary and field chains are lowered by `lower_spine`")
             }
             Expr::Call {
                 id,
@@ -1292,9 +1285,6 @@ impl<'a> Lowerer<'a> {
             Expr::RecordLit {
                 id, fields, span, ..
             } => self.lower_record_lit(*id, fields, *span),
-            Expr::Field {
-                base, field, span, ..
-            } => self.lower_field(base, field, *span),
             Expr::EnumCtor {
                 id,
                 variant,
@@ -1692,44 +1682,121 @@ impl<'a> Lowerer<'a> {
     ///   copy-on-write on that register), then recurses to write the possibly-new base back into
     ///   ITS lvalue. Recursion terminates at the leaf `Name`.
     fn assign_into_lvalue(&mut self, target: &Expr, value_reg: Reg, span: Span) -> Option<()> {
-        match target {
-            Expr::Name(ident) => {
-                let sym = self.model.use_symbol(ident.id)?;
-                let dst = *self.reg_of.get(&sym)?;
-                if dst != value_reg {
+        // The write-back walks the field path with a loop (the path may be arbitrarily long).
+        let (mut target, mut value_reg) = (target, value_reg);
+        loop {
+            match target {
+                Expr::Name(ident) => {
+                    let sym = self.model.use_symbol(ident.id)?;
+                    let dst = *self.reg_of.get(&sym)?;
+                    if dst != value_reg {
+                        self.emit(
+                            Instr::Move {
+                                dst,
+                                src: value_reg,
+                            },
+                            span,
+                        );
+                    }
+                    return Some(());
+                }
+                Expr::Field { base, field, .. } => {
+                    let base_reg = self.lower_expr(base)?;
+                    let slot = self
+                        .record_fields(self.model.expr_type(base.id())?)?
+                        .iter()
+                        .position(|n| n == &field.name)? as u16;
                     self.emit(
-                        Instr::Move {
-                            dst,
-                            src: value_reg,
+                        Instr::SetField {
+                            target: base_reg,
+                            field_idx: slot,
+                            value: value_reg,
                         },
                         span,
                     );
+                    (target, value_reg) = (base, base_reg);
                 }
-                Some(())
+                _ => return None,
             }
-            Expr::Field { base, field, .. } => {
-                let base_reg = self.lower_expr(base)?;
-                let slot = self
-                    .record_fields(self.model.expr_type(base.id())?)?
-                    .iter()
-                    .position(|n| n == &field.name)? as u16;
-                self.emit(
-                    Instr::SetField {
-                        target: base_reg,
-                        field_idx: slot,
-                        value: value_reg,
-                    },
-                    span,
-                );
-                self.assign_into_lvalue(base, base_reg, span)
-            }
-            _ => None,
         }
     }
 
     /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
-    fn lower_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Option<Reg> {
-        let src = self.lower_expr(base)?;
+    /// Lowers a left spine of binary operators and field accesses (`a + b + …`, `r.a.b…`), which may be
+    /// arbitrarily long, **iteratively**. The emitted code and register allocation are exactly those of the
+    /// recursive definition: descending the spine, each `&&`/`||` allocates its result register before its left
+    /// operand is lowered (as the recursive form did); then the innermost operand is lowered, and each link is
+    /// completed bottom-up — its right operand (lowered after the left one) or its field.
+    fn lower_spine(&mut self, top: &Expr) -> Option<Reg> {
+        let mut spine: Vec<(&Expr, Option<Reg>)> = Vec::new();
+        let mut cur = top;
+        loop {
+            match cur {
+                Expr::Binary { op, lhs, .. } => {
+                    let dst = matches!(op, BinOp::And | BinOp::Or).then(|| self.alloc_temp());
+                    spine.push((cur, dst));
+                    cur = lhs;
+                }
+                Expr::Field { base, .. } => {
+                    spine.push((cur, None));
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        let mut reg = self.lower_expr(cur)?;
+        for &(node, dst) in spine.iter().rev() {
+            reg = match (node, dst) {
+                (Expr::Binary { op, rhs, span, .. }, Some(dst)) => {
+                    self.lower_short_circuit(*op, dst, reg, rhs, *span)?
+                }
+                (
+                    Expr::Binary {
+                        op, lhs, rhs, span, ..
+                    },
+                    None,
+                ) => self.lower_binary(*op, lhs, reg, rhs, *span)?,
+                (
+                    Expr::Field {
+                        base, field, span, ..
+                    },
+                    _,
+                ) => self.lower_field(base, reg, field, *span)?,
+                _ => unreachable!("only binary and field links are collected"),
+            };
+        }
+        Some(reg)
+    }
+
+    /// Completes a (non-logical) binary operator whose left operand `lhs` is already in register `a`: lowers the
+    /// right operand, then the operator.
+    fn lower_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        a: Reg,
+        rhs: &Expr,
+        span: Span,
+    ) -> Option<Reg> {
+        let b = self.lower_expr(rhs)?;
+        let lty = self.model.expr_type(lhs.id())?;
+        // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
+        // above, preserving evaluation order and side effects; the single `Unit` value makes the
+        // result constant (`()==()` → true, `()!=()` → false), so load it directly — there is no
+        // `Unit` comparison opcode and none is needed.
+        if matches!(op, BinOp::Eq | BinOp::Ne) && lty == Ty::Unit {
+            let _ = (a, b);
+            return self.load_const(Const::Bool(matches!(op, BinOp::Eq)), span);
+        }
+        let dst = self.alloc_temp();
+        let instr = self.binary_instr(op, lty, dst, a, b)?;
+        self.emit(instr, span);
+        Some(dst)
+    }
+
+    /// Lowers field access to `GetField` on the already-lowered base in `src`, resolving the field name to its
+    /// declared slot index.
+    fn lower_field(&mut self, base: &Expr, src: Reg, field: &Ident, span: Span) -> Option<Reg> {
         let slot = self
             .record_fields(self.model.expr_type(base.id())?)?
             .iter()
@@ -1750,15 +1817,16 @@ impl<'a> Lowerer<'a> {
     /// path where it is needed, left to right. The result is a `Bool` in `dst`.
     ///
     /// `a && b` = if `a` then `b` else `false`; `a || b` = if `a` then `true` else `b`.
+    ///
+    /// `dst` was allocated, and the left operand lowered into `la`, by [`Self::lower_spine`].
     fn lower_short_circuit(
         &mut self,
         op: BinOp,
-        lhs: &Expr,
+        dst: Reg,
+        la: Reg,
         rhs: &Expr,
         span: Span,
     ) -> Option<Reg> {
-        let dst = self.alloc_temp();
-        let la = self.lower_expr(lhs)?;
         // The branch and the result Moves are synthetic: attribute them to the whole `&&`/`||`
         // expression span.
         let jf = self.emit_jump_if_false(la, span);
