@@ -20,8 +20,12 @@
   assigned. Every evaluation creates a new closure, compared by identity, also without captures. A literal may name
   itself, `fn name(…) { … }`, to call itself from its body. A literal followed directly by `(` is `S0012`; a
   statement starting with `fn` is `S0013`. At most 256 captures per closure and 64 nested literals (`E0033`).
-  Capturing a `var` and closures in generic functions are not supported yet (`E0031`). See the language
-  reference §13.5.
+  Closures in generic functions are not supported yet (`E0031`). See the language reference §13.5.
+- **Shared mutable captures.** A closure may capture a `var`: the enclosing function and the closures that capture it
+  share one variable (a cell), and a `var` declared in a loop body is a new variable per iteration. Its type must be
+  function-free — no function type directly, in a record or enum field at any depth, or in a type argument —
+  otherwise `E0032`. Bytecode: cells are verified and executed; a function without type parameters may carry a
+  closed type table naming cell element types; every value use of a cell is rejected (`CellMisuse`).
 - **Bytecode format v5.** The instance table becomes a closed type table holding instances and closed function
   types; a `Func` type expression (tag `0x09`); every function carries a kind (plain function or closure body)
   and a capture-slot list; opcodes 26–33 are appended (`MakeFunc`, `MakeClosure`, `CallIndirect`, `GetCapture`,

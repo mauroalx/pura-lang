@@ -322,8 +322,8 @@ indirect calls are described in §13. A runnable example is
 ## 13. Function types, function values, closures and indirect calls (Alpha A2, in progress — EXPERIMENTAL)
 
 This section describes the part of functions-as-values that is implemented: function types, the values of
-top-level functions, closure literals that capture immutable bindings, and calls through a function value.
-Capturing a `var` and closures inside generic functions are **not** implemented yet (§13.7).
+top-level functions, closure literals and their captures, and calls through a function value. Closures inside
+generic functions are **not** implemented yet (§13.7).
 
 ### 13.1 Function types
 
@@ -403,9 +403,26 @@ fn main() {
 }
 ```
 
-A name used in the body that is a local or parameter of an enclosing function or closure is **captured**: the
-closure keeps a copy of its value, taken when the closure is created. A captured binding cannot be assigned in the
-body (`E0012`). A closure nested in another captures through it, so a name may come from any enclosing level.
+A name used in the body that is a local or parameter of an enclosing function or closure is **captured**. A `let`
+binding or a parameter is captured by value: the closure keeps a copy taken when it is created, and it cannot be
+assigned in the body (`E0012`). A `var` binding is captured by reference: the enclosing function and every closure
+that captures it share one variable, so an assignment anywhere is seen everywhere:
+
+```
+fn make_counter() -> fn() -> Int {
+    var n = 0
+    return fn() -> Int {
+        n = n + 1
+        return n
+    }
+}
+```
+
+A `var` declared inside a loop body is a new variable on each iteration, so closures created in different iterations
+do not share it. A closure may capture a `var` only if its type is **function-free**: no function type in it,
+directly, through the fields or payloads of a record or enum (at any depth), or through a type argument —
+`var f: fn() -> Int` or a record holding a function cannot be captured (`E0032`). Values are still values: a copy of a
+captured record is unaffected by later assignments through the variable. A closure nested in another captures through it, so a name may come from any enclosing level.
 Top-level functions and constants, and local constants, are not captured; they are used directly. `return` in
 the body returns from the closure. Each evaluation of a literal creates a **new closure**: two evaluations are
 unequal under `==` even when nothing is captured, a copy of a closure equals it, and a closure never equals a
@@ -429,8 +446,8 @@ called. This is the only behavior change for previously accepted programs.
 
 ### 13.7 Limitations
 
-A closure cannot capture a `var` binding yet, and a closure literal inside a generic function is not supported yet
-(`E0031`); `|x|` remains a lexical error (`L0005`). Function types that mention a type parameter
+A closure literal inside a generic function is not supported yet (`E0031`); `|x|` remains a lexical error
+(`L0005`). Function types that mention a type parameter
 (`fn(T) -> T` inside a generic declaration) and generic function values whose type arguments mention a type
 parameter are not supported yet (`E0031`). Very long expressions and assignment paths are bounded by the
 register, instruction and verifier budgets. See [`known-limitations.md`](known-limitations.md) (KL-A2-01 to

@@ -33,6 +33,7 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+mod ff;
 pub mod generics;
 pub mod identity;
 
@@ -116,6 +117,9 @@ pub mod codes {
     /// A function or closure resource limit is exceeded: a function type with more parameters than the
     /// function-type parameter limit (and, for closures, the capture, nesting and capture-analysis limits).
     pub const FUNCTION_LIMIT: &str = "E0033";
+    /// A closure captures a mutable (`var`) binding whose type is not function-free: it contains a function type
+    /// (directly, through a field or payload of a composite, or through a type argument), or a type parameter.
+    pub const CAPTURED_VAR_NOT_FUNCTION_FREE: &str = "E0032";
 }
 
 /// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
@@ -780,6 +784,8 @@ pub struct GenericCallResolution {
 pub struct SemanticModel {
     /// Closure literals (by literal node): captures, self binding, signature and escape sites.
     closures: HashMap<NodeId, ClosureInfo>,
+    /// The `var` bindings captured by some closure: each is stored in a cell from its declaration.
+    cell_vars: std::collections::HashSet<SymbolId>,
     expr_types: HashMap<NodeId, Ty>,
     uses: HashMap<NodeId, SymbolId>,
     calls: HashMap<NodeId, Callable>,
@@ -941,6 +947,11 @@ impl SemanticModel {
     }
 
     // ---- Resolved function model (A2) --------------------------------------------------------------
+    /// Whether the binding `s` is a captured `var`, stored in a cell from its declaration.
+    #[must_use]
+    pub fn is_cell(&self, s: SymbolId) -> bool {
+        self.cell_vars.contains(&s)
+    }
     /// What analysis recorded for the closure literal `id`.
     #[must_use]
     pub fn closure(&self, id: NodeId) -> Option<&ClosureInfo> {
@@ -1021,6 +1032,10 @@ struct Analyzer {
     capture_work_reported: bool,
     /// Immutable bindings initialized directly with a closure literal (for escape metadata).
     closure_bound: HashMap<SymbolId, NodeId>,
+    /// Slot function-freedom per definition (memoized for the compilation).
+    ff_memo: ff::FfMemo,
+    /// `var` bindings already reported as not capturable (one diagnostic per binding).
+    ff_rejected: std::collections::HashSet<SymbolId>,
     diags: Diagnostics,
     functions: HashMap<String, FuncSig>,
     func_ids: HashMap<String, FuncId>,
@@ -1259,6 +1274,8 @@ impl Analyzer {
             capture_work: 0,
             capture_work_reported: false,
             closure_bound: HashMap::new(),
+            ff_memo: HashMap::new(),
+            ff_rejected: std::collections::HashSet::new(),
             diags: Diagnostics::with_budget(budget),
             functions: HashMap::new(),
             func_ids: HashMap::new(),
@@ -2304,15 +2321,34 @@ impl Analyzer {
         match self.model.symbol(sym).kind {
             SymbolKind::Const => return,
             SymbolKind::Var => {
-                let name = self.model.symbol(sym).name.clone();
-                self.error(
-                    codes::GENERICS_SEMA_PENDING,
-                    format!(
-                        "capturing the mutable binding `{name}` in a closure is not supported yet"
-                    ),
-                    span,
-                );
-                return;
+                // A captured `var` becomes a shared cell, which may hold only a function-free value (so the heap
+                // stays acyclic). Classified once per binding.
+                if self.ff_rejected.contains(&sym) {
+                    return;
+                }
+                if !self.model.cell_vars.contains(&sym) {
+                    let ty = self.model.symbol(sym).ty;
+                    match self.function_free(ty) {
+                        Some(true) => {
+                            self.model.cell_vars.insert(sym);
+                        }
+                        Some(false) => {
+                            self.ff_rejected.insert(sym);
+                            let name = self.model.symbol(sym).name.clone();
+                            self.error(
+                                codes::CAPTURED_VAR_NOT_FUNCTION_FREE,
+                                format!(
+                                    "a closure cannot capture the mutable binding `{name}` of type `{}`: its type \
+                                     contains a function (only function-free values can be shared mutably)",
+                                    self.ty_display(ty)
+                                ),
+                                span,
+                            );
+                            return;
+                        }
+                        None => return, // the capability-derivation budget ran out (reported)
+                    }
+                }
             }
             SymbolKind::Let | SymbolKind::Param => {}
         }
@@ -8805,6 +8841,54 @@ mod closure_tests {
             ),
             vec!["semantic:E0006".to_string()]
         );
+    }
+
+    /// Analyzes `src`, returning the semantic ids, the capability-derivation work spent and the analyzer.
+    fn run_counting(src: &str) -> (Vec<String>, u64, Analyzer) {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        (a.diags.semantic_ids(), a.caps_work, a)
+    }
+
+    #[test]
+    fn a_captured_var_becomes_a_cell_only_when_its_type_is_function_free() {
+        let (ids, _, a) = run_counting(
+            "fn main() {\n    var n = 0\n    var m = 1\n    let f = fn() -> Int { return n }\n}\n",
+        );
+        assert!(ids.is_empty(), "{ids:?}");
+        let cells: Vec<String> = a
+            .model
+            .cell_vars
+            .iter()
+            .map(|s| a.model.symbol(*s).name.clone())
+            .collect();
+        assert_eq!(cells, vec!["n"], "only the captured var is a cell");
+        // A function-typed var used twice in a closure: one diagnostic for the binding.
+        let (ids, _, _) = run_counting(
+            "fn main() {\n    var f = fn() -> Int { return 1 }\n    let g = fn() -> Int { return f() + f() }\n}\n",
+        );
+        assert_eq!(ids, vec!["semantic:E0032".to_string()]);
+    }
+
+    #[test]
+    fn function_freedom_is_charged_per_node_reference_and_memo_lookup() {
+        // The capability-derivation work of a program without captured vars, and with one or two captured vars of
+        // type `R { a: Int, b: Int }`: the first classification costs the type node (1) + the memo lookup of `R` (1),
+        // then `R`'s two slot nodes (2) = 4; the second hits the memo: node (1) + lookup (1) = 2.
+        let base = "record R { a: Int, b: Int }\nfn main() {\n    var r = R { a: 1, b: 2 }\n    var q = R { a: 1, b: 2 }\n";
+        let none = format!("{base}}}\n");
+        let one = format!("{base}    let f = fn() -> Int {{ return r.a }}\n}}\n");
+        let two = format!("{base}    let f = fn() -> Int {{ return r.a + q.b }}\n}}\n");
+        let (i0, w0, _) = run_counting(&none);
+        let (i1, w1, _) = run_counting(&one);
+        let (i2, w2, _) = run_counting(&two);
+        assert!(i0.is_empty() && i1.is_empty() && i2.is_empty());
+        assert_eq!((w1 - w0, w2 - w1), (4, 2));
     }
 
     #[test]

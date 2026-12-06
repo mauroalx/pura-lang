@@ -913,6 +913,8 @@ struct Lowerer<'a> {
     type_exprs: Vec<TypeExpr>,
     /// Open application id (in this function's table) → its index in `type_exprs`.
     open_slots: HashMap<u32, u32>,
+    /// Cell element type → its index in `type_exprs`.
+    cell_slots: HashMap<Ty, u32>,
     consts: &'a ConstValues,
     pool: &'a mut ConstPool,
     /// Register holding each parameter / `let` / `var` binding (consts are not registers).
@@ -944,6 +946,7 @@ impl<'a> Lowerer<'a> {
             generic,
             type_exprs: Vec::new(),
             open_slots: HashMap::new(),
+            cell_slots: HashMap::new(),
             consts,
             pool,
             reg_of: HashMap::new(),
@@ -1102,6 +1105,22 @@ impl<'a> Lowerer<'a> {
             code: std::mem::take(&mut self.code),
         };
         Some((chunk, std::mem::take(&mut self.spans)))
+    }
+
+    /// The element-type operand of `CellNew` for a cell holding `ty`: its closed instance when it is a composite, or
+    /// otherwise an entry of this function's (closed) type table, added on first use.
+    fn cell_type_ref(&mut self, ty: Ty) -> Option<TypeRef> {
+        if let Some(id) = self.tm.composite_id(ty) {
+            return Some(TypeRef::Instance(id));
+        }
+        if let Some(&e) = self.cell_slots.get(&ty) {
+            return Some(TypeRef::Open(e));
+        }
+        let te = self.tm.ty_expr(ty, self.open_apps())?;
+        let e = u32::try_from(self.type_exprs.len()).ok()?;
+        self.type_exprs.push(te);
+        self.cell_slots.insert(ty, e);
+        Some(TypeRef::Open(e))
     }
 
     /// This function's open-application table (empty outside a generic function).
@@ -1272,7 +1291,21 @@ impl<'a> Lowerer<'a> {
                 let local = self.alloc_local();
                 self.reg_of.insert(sym, local);
                 let r = self.lower_expr(init)?;
-                self.emit(Instr::Move { dst: local, src: r }, *span);
+                if self.model.is_cell(sym) {
+                    // A captured `var` lives in a cell from its declaration: a new cell each time the declaration
+                    // runs (so a `var` declared in a loop body gets a fresh cell per iteration).
+                    let ty = self.cell_type_ref(self.model.symbol(sym).ty)?;
+                    self.emit(
+                        Instr::CellNew {
+                            dst: local,
+                            src: r,
+                            ty,
+                        },
+                        *span,
+                    );
+                } else {
+                    self.emit(Instr::Move { dst: local, src: r }, *span);
+                }
                 Some(())
             }
             // A `const` is a compile-time value (step 3); it occupies no register and is loaded
@@ -1286,7 +1319,11 @@ impl<'a> Lowerer<'a> {
                 let r = self.lower_expr(value)?;
                 let sym = self.model.use_symbol(target.id)?;
                 let dst = *self.reg_of.get(&sym)?;
-                self.emit(Instr::Move { dst, src: r }, *span);
+                if self.model.is_cell(sym) {
+                    self.emit(Instr::CellSet { cell: dst, src: r }, *span);
+                } else {
+                    self.emit(Instr::Move { dst, src: r }, *span);
+                }
                 Some(())
             }
             Stmt::SetField {
@@ -1392,6 +1429,12 @@ impl<'a> Lowerer<'a> {
                 }
                 let sym = self.model.use_symbol(ident.id)?;
                 if let Some(&reg) = self.reg_of.get(&sym) {
+                    if self.model.is_cell(sym) {
+                        // A celled binding: a copy of the cell's content.
+                        let dst = self.alloc_temp();
+                        self.emit(Instr::CellGet { dst, cell: reg }, ident.span);
+                        return Some(dst);
+                    }
                     // A parameter or local binding: read its register directly.
                     Some(reg)
                 } else {
@@ -1560,8 +1603,14 @@ impl<'a> Lowerer<'a> {
         let ret_ty = self.tm.ty_expr(info.ret, &[])?;
         let mut captures = Vec::with_capacity(info.captures.len());
         for s in &info.captures {
+            // A celled `var` is captured as its cell (shared); anything else as a copy of its value.
+            let kind = if self.model.is_cell(*s) {
+                CaptureKind::Cell
+            } else {
+                CaptureKind::Value
+            };
             captures.push(CaptureSlot {
-                kind: CaptureKind::Value,
+                kind,
                 ty: self.tm.ty_expr(self.model.symbol(*s).ty, &[])?,
             });
         }
@@ -1968,7 +2017,16 @@ impl<'a> Lowerer<'a> {
                 Expr::Name(ident) => {
                     let sym = self.model.use_symbol(ident.id)?;
                     let dst = *self.reg_of.get(&sym)?;
-                    if dst != value_reg {
+                    if self.model.is_cell(sym) {
+                        // The new value of a celled binding (its updated copy, for a field path) is stored back.
+                        self.emit(
+                            Instr::CellSet {
+                                cell: dst,
+                                src: value_reg,
+                            },
+                            span,
+                        );
+                    } else if dst != value_reg {
                         self.emit(
                             Instr::Move {
                                 dst,

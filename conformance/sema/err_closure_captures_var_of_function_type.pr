@@ -1,0 +1,4 @@
+fn main() {
+    var f = fn() -> Int { return 1 }
+    let g = fn() -> Int { return f() }
+}

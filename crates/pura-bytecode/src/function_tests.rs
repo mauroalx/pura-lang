@@ -2322,3 +2322,51 @@ fn the_closed_table_of_a_non_generic_function_serves_cells_only() {
     assert_eq!(back.functions[0].code, more.functions[0].code);
     assert_eq!(encode(&back).unwrap(), bytes);
 }
+
+#[test]
+fn function_freedom_is_charged_to_l9_exactly() {
+    // The same defs (R { v: Int } and an enum) and `main` code, with no cell, a cell of `Int` (its table entry: one
+    // node = 1 unit), and a cell of `R` (the closed entry: memo lookup 1 + entry 1 + R's slot-function-freedom:
+    // lookup 1 + one slot node 1 = 4 units).
+    let (defs, closed) = cell_defs();
+    let build = |cell: Option<TypeRef>| {
+        let mut code = vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(0),
+            },
+            Instr::NewRecord {
+                dst: Reg(1),
+                ty: TypeRef::Instance(0),
+                field_regs: vec![Reg(0)],
+            },
+        ];
+        match cell {
+            Some(TypeRef::Open(e)) => code.push(Instr::CellNew {
+                dst: Reg(2),
+                src: Reg(0),
+                ty: TypeRef::Open(e),
+            }),
+            Some(t) => code.push(Instr::CellNew {
+                dst: Reg(2),
+                src: Reg(1),
+                ty: t,
+            }),
+            None => {}
+        }
+        code.push(ret_unit());
+        let mut main = plain("main", vec![], unit(), 3, code);
+        main.type_exprs = vec![int()];
+        let mut m = module(defs.clone(), closed.clone(), vec![main]);
+        m.consts.intern(Const::Int(1));
+        m
+    };
+    let l9 = |m: &BytecodeModule| {
+        let (r, s) = run(m, &VerifyLimits::default());
+        assert_eq!(r, Ok(()));
+        s.l9
+    };
+    let none = l9(&build(None));
+    assert_eq!(l9(&build(Some(TypeRef::Open(0)))) - none, 1);
+    assert_eq!(l9(&build(Some(TypeRef::Instance(0)))) - none, 4);
+}

@@ -952,3 +952,183 @@ fn a_deep_chain_of_closures_is_released_iteratively_on_a_small_stack() {
         .expect("no stack overflow while releasing the chain");
     assert!(r);
 }
+
+// ---- Cells and copy-on-write ordering ---------------------------------------------------------------------------
+
+#[test]
+fn closures_sharing_a_cell_see_each_other_and_are_reclaimed_together() {
+    // entry() -> fn() -> Int { r0 := 5; r1 := cell(r0); r2 := inc[r1]; r3 := get[r1]; r2(); r2(); return r3 }:
+    // inc() { c := cap0; v := c.get; v := v + 1; c.set(v) }, get() -> Int { c := cap0; return c.get }. The returned
+    // `get` reads 7. Afterwards the returned instance and the cell it holds are the only remaining objects: dropping the
+    // value reclaims both (no cycle through the cell).
+    use pura_bytecode::{CaptureKind, CaptureSlot, TypeRef};
+    let cell_slot = || CaptureSlot {
+        kind: CaptureKind::Cell,
+        ty: int(),
+    };
+    let mut inc = func(
+        "inc",
+        vec![],
+        unit(),
+        2,
+        vec![
+            get_cap(0, 0),
+            Instr::CellGet {
+                dst: Reg(1),
+                cell: Reg(0),
+            },
+            load(1, 1),
+            Instr::CellGet {
+                dst: Reg(1),
+                cell: Reg(0),
+            },
+            Instr::Return { src: None },
+        ],
+    );
+    // v := c.get; one := 1; v := v + one; c.set(v)
+    inc.code = vec![
+        get_cap(0, 0),
+        Instr::CellGet {
+            dst: Reg(1),
+            cell: Reg(0),
+        },
+        load(2, 1),
+        add(1, 1, 2),
+        Instr::CellSet {
+            cell: Reg(0),
+            src: Reg(1),
+        },
+        Instr::Return { src: None },
+    ];
+    inc.num_registers = 3;
+    inc.kind = pura_bytecode::FunctionKind::ClosureBody;
+    inc.captures = vec![cell_slot()];
+    let mut get = func(
+        "get",
+        vec![],
+        int(),
+        2,
+        vec![
+            get_cap(0, 0),
+            Instr::CellGet {
+                dst: Reg(1),
+                cell: Reg(0),
+            },
+            ret(1),
+        ],
+    );
+    get.kind = pura_bytecode::FunctionKind::ClosureBody;
+    get.captures = vec![cell_slot()];
+    let fty = TypeExpr::Func {
+        params: vec![],
+        ret: Box::new(int()),
+    };
+    let mut entry = func(
+        "entry",
+        vec![],
+        fty,
+        5,
+        vec![
+            load(0, 0),
+            Instr::CellNew {
+                dst: Reg(1),
+                src: Reg(0),
+                ty: TypeRef::Open(0),
+            },
+            make_closure(2, 1, vec![1]),
+            make_closure(3, 2, vec![1]),
+            call_ind(4, 0, 2),
+            call_ind(4, 0, 2),
+            ret(3),
+        ],
+    );
+    entry.type_exprs = vec![int()];
+    let m = module(vec![entry, inc, get], vec![Const::Int(5), Const::Int(1)]);
+    let Value::Func(getter) = exec(&m, 0).expect("runs") else {
+        panic!("a function value")
+    };
+    let env = getter.env.clone().expect("a closure");
+    let Some(Value::Cell(cell)) = env.field(0) else {
+        panic!("the captured cell")
+    };
+    assert!(matches!(cell.field(0), Some(Value::Int(7))));
+    let (weak_env, weak_cell) = (env.downgrade(), cell.downgrade());
+    drop((getter, env, cell));
+    assert!(weak_env.upgrade().is_none() && weak_cell.upgrade().is_none());
+}
+
+#[test]
+fn a_field_store_of_a_closure_capturing_its_target_copies_the_target() {
+    // r0 := Box { f: k, n: 1 } where k is a zero-capture closure; r1 := hold[r0] (captures the record);
+    // r0.f := r1. The stored closure holds the record, so the record is shared when it is written: the store takes
+    // the copy path, r0 becomes a new record, and the closure still holds the original — no cycle. The new record is
+    // returned; dropping it reclaims everything.
+    use pura_bytecode::{ClosedEntry, InstanceEntry, TypeDef, TypeRef};
+    let fty = TypeExpr::Func {
+        params: vec![],
+        ret: Box::new(int()),
+    };
+    let box_ty = TypeExpr::App {
+        base: 0,
+        args: vec![],
+    };
+    let k = closure("k", vec![], int(), 1, vec![], vec![load(0, 0), ret(0)]);
+    let hold = closure(
+        "hold",
+        vec![],
+        int(),
+        1,
+        vec![box_ty.clone()],
+        vec![load(0, 0), ret(0)],
+    );
+    let entry = func(
+        "entry",
+        vec![],
+        box_ty,
+        4,
+        vec![
+            make_closure(1, 1, vec![]),
+            load(2, 0),
+            Instr::NewRecord {
+                dst: Reg(0),
+                ty: TypeRef::Instance(0),
+                field_regs: vec![Reg(1), Reg(2)],
+            },
+            make_closure(3, 2, vec![0]),
+            Instr::SetField {
+                target: Reg(0),
+                field_idx: 0,
+                value: Reg(3),
+            },
+            ret(0),
+        ],
+    );
+    let mut m = module(vec![entry, k, hold], vec![Const::Int(1)]);
+    m.type_defs = vec![TypeDef::Record {
+        name: "Box".into(),
+        params: vec![],
+        fields: vec![("f".into(), fty), ("n".into(), int())],
+    }];
+    m.closed = vec![ClosedEntry::Instance(InstanceEntry {
+        base: 0,
+        args: vec![],
+    })];
+    let Value::Composite(new) = exec(&m, 0).expect("runs") else {
+        panic!("a record")
+    };
+    let Some(Value::Func(stored)) = new.obj.field(0) else {
+        panic!("the stored closure")
+    };
+    let Some(Value::Composite(held)) = stored.env.as_ref().and_then(|e| e.field(0)) else {
+        panic!("the record the closure captured")
+    };
+    assert!(held.obj != new.obj, "the store copied the shared target");
+    assert!(
+        matches!(held.obj.field(0), Some(Value::Func(ref f)) if f.env.as_ref().is_some_and(|e| e.field_count() == 0)),
+        "the captured original still holds the zero-capture closure"
+    );
+    let weak = new.obj.downgrade();
+    let weak_held = held.obj.downgrade();
+    drop((new, stored, held));
+    assert!(weak.upgrade().is_none() && weak_held.upgrade().is_none());
+}

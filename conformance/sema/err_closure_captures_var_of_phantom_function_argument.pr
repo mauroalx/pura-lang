@@ -1,0 +1,5 @@
+record Tag<T> { n: Int }
+fn main() {
+    var t = Tag::<fn() -> Int> { n: 1 }
+    let g = fn() -> Int { return t.n }
+}

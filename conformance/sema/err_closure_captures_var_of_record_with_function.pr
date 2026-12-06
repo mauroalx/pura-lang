@@ -1,0 +1,5 @@
+record H { run: fn() -> Int }
+fn main() {
+    var h = H { run: fn() -> Int { return 1 } }
+    let g = fn() -> Int { return h.run() }
+}
