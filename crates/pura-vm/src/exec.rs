@@ -1203,12 +1203,47 @@ pub(crate) fn execute(
                 f.write(dst, v);
                 f.pc += 1;
             }
-            Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
-                return Err(VmError::NotYetImplemented {
+            // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
+            Instr::CellNew { dst, src, .. } => {
+                let f = top(&mut state);
+                let v = f.read(src, pcu)?.clone();
+                f.write(dst, Value::Cell(Obj::new(vec![v])));
+                f.pc += 1;
+            }
+            // A copy of the cell's content.
+            Instr::CellGet { dst, cell } => {
+                let f = top(&mut state);
+                let Value::Cell(c) = f.read(cell, pcu)? else {
+                    return Err(VmError::TypeError {
+                        func: func_id,
+                        pc: pcu,
+                        expected: ValTy::Cell,
+                        found: f.read(cell, pcu)?.ty(),
+                    });
+                };
+                let v = c.field(0).ok_or(VmError::InstanceNotFound {
                     func: func_id,
                     pc: pcu,
-                    opcode: "cell operation",
-                })
+                })?;
+                f.write(dst, v);
+                f.pc += 1;
+            }
+            // Replaces the cell's content with a copy of `src`. The previous content is released after the write (its
+            // release is iterative, like every other).
+            Instr::CellSet { cell, src } => {
+                let f = top(&mut state);
+                let v = f.read(src, pcu)?.clone();
+                let Value::Cell(c) = f.read(cell, pcu)?.clone() else {
+                    return Err(VmError::TypeError {
+                        func: func_id,
+                        pc: pcu,
+                        expected: ValTy::Cell,
+                        found: f.read(cell, pcu)?.ty(),
+                    });
+                };
+                let old = c.set_field(0, v);
+                f.pc += 1;
+                drop(old);
             }
         }
     }

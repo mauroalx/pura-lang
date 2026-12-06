@@ -158,6 +158,10 @@ or naming itself never creates a reference cycle. Releasing a closure releases i
 iterative destruction engine as composites, so long chains of closures that capture closures are released without
 native recursion.
 
+A **cell** is a heap object with one field, created by `CellNew` and shared by the closures that capture a mutable
+binding. `CellGet` copies its content and `CellSet` replaces it (one step each); the previous content is released by
+the iterative engine. Cells are never compared or printed; they are released like composites.
+
 ## Limitations
 
 - Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations

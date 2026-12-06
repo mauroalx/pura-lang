@@ -64,7 +64,7 @@ struct ObjInner {
 fn drain_composite_fields(fields: &mut [Value], stack: &mut Vec<Obj>) {
     for v in fields.iter_mut() {
         let owns_obj = match v {
-            Value::Composite(_) => true,
+            Value::Composite(_) | Value::Cell(_) => true,
             Value::Func(f) => f.env.is_some(),
             _ => false,
         };
@@ -72,6 +72,7 @@ fn drain_composite_fields(fields: &mut [Value], stack: &mut Vec<Obj>) {
             match std::mem::replace(v, Value::Unit) {
                 Value::Composite(c) => stack.push(c.obj),
                 Value::Func(f) => stack.extend(f.env),
+                Value::Cell(o) => stack.push(o),
                 _ => {}
             }
         }

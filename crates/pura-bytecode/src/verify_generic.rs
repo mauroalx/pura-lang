@@ -476,9 +476,10 @@ pub(crate) fn prepass(
         if f.generic_params.len() > l1 {
             return Err(VerifyError::TooManyTypeParams { what: "function" });
         }
-        // A non-generic function has no type environment to resolve open types against, so its open-TypeExpr
-        // table must be empty (v4 function layout: `n_type_exprs = 0`). Checked before the table is traversed.
-        if f.generic_params.is_empty() && !f.type_exprs.is_empty() {
+        // A non-generic function has no type environment to resolve open types against, so its type table may hold
+        // only closed types (used by `CellNew`). Checked before the table is otherwise traversed; every entry is then
+        // validated and charged below like any other, used or not.
+        if f.generic_params.is_empty() && f.type_exprs.iter().any(mentions_param) {
             return Err(VerifyError::OpenTableInNonGeneric { func: fi as u32 });
         }
         if f.params_ty.len() != f.arity as usize {
@@ -613,6 +614,32 @@ pub(crate) fn prepass(
                         f_gcalls.push(pc);
                     }
                 }
+                // A cell's element type: a closed-table entry, or an entry of this function's table — in a non-generic
+                // function too (its table is closed). Referenced entries join the universe's roots (R9).
+                Instr::CellNew { ty, .. } => match *ty {
+                    TypeRef::Instance(i) => {
+                        if (i as usize) >= n_serialized {
+                            return Err(VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "cell element type index out of range",
+                            });
+                        }
+                    }
+                    TypeRef::Open(e) => {
+                        let seen = open_seen.get_mut(e as usize).ok_or(
+                            VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "open-TypeExpr index out of range",
+                            },
+                        )?;
+                        if !*seen {
+                            *seen = true;
+                            f_opens.push(e);
+                        }
+                    }
+                },
                 Instr::NewRecord { ty, .. } | Instr::NewEnum { ty, .. } => match *ty {
                     TypeRef::Instance(i) => {
                         let seen = inst_seen.get_mut(i as usize).ok_or(
@@ -696,16 +723,18 @@ pub(crate) fn reject_unsupported(module: &BytecodeModule) -> Result<(), VerifyEr
                 what: "generic closure body",
             });
         }
-        if f.captures.iter().any(|c| c.kind == CaptureKind::Cell) {
+        if f.is_generic() && f.captures.iter().any(|c| c.kind == CaptureKind::Cell) {
             return Err(VerifyError::Unsupported {
-                what: "cell capture slot",
+                what: "cell capture slot in a generic closure body",
             });
         }
         for instr in &f.code {
             match instr {
-                Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
+                Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. }
+                    if f.is_generic() =>
+                {
                     return Err(VerifyError::Unsupported {
-                        what: "cell operation",
+                        what: "cell operation in a generic function",
                     })
                 }
                 Instr::LoadSelf { .. } if f.is_generic() => {
@@ -1692,7 +1721,7 @@ fn prim_of(v: ValTy) -> Option<PrimTy> {
         ValTy::Int => Some(PrimTy::Int),
         ValTy::Float => Some(PrimTy::Float),
         ValTy::Str => Some(PrimTy::Str),
-        ValTy::Composite(_) | ValTy::Func(_) => None,
+        ValTy::Composite(_) | ValTy::Func(_) | ValTy::Cell => None,
     }
 }
 

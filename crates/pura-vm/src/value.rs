@@ -72,6 +72,10 @@ pub enum Value {
     Composite(Composite),
     /// A plain function value (identity equality by function and type arguments).
     Func(FuncValue),
+    /// A cell: an internal, identity-bearing reference to one mutable content value (a heap object with one field),
+    /// shared by the closures that capture a mutable binding. Verification guarantees it is only ever read by the cell
+    /// instructions, moved, or captured — never used as a value.
+    Cell(Obj),
 }
 
 /// Maximum work (comparisons + worklist pushes + per-char string cost) one structural-equality call may
@@ -262,6 +266,8 @@ fn eq_pair(
                 Ok(p.func == q.func && p.targs.as_deref() == q.targs.as_deref())
             }
         },
+        // Cells are never compared (verified); defensively, by identity.
+        (Value::Cell(p), Value::Cell(q)) => Ok(p == q),
         // Different runtime variants are unequal (verified operands share a type; defensive otherwise).
         _ => Ok(false),
     }
@@ -291,6 +297,7 @@ impl Value {
             Value::Unit => ValTy::Unit,
             Value::Composite(c) => ValTy::Composite(c.type_idx),
             Value::Func(f) => ValTy::Func(f.sig),
+            Value::Cell(_) => ValTy::Cell,
         }
     }
 

@@ -228,8 +228,20 @@ closure-generated instances.
   (`ClosureContract`) — and the result has the body's signature identity. `GetCapture` yields its slot's type; in a
   closure body, `LoadSelf` yields the called instance, typed by the body's signature identity. The parameter,
   return and capture-slot types of every closure body are frozen-universe entries.
-- **Unsupported constructs.** This build rejects, right after the structural pre-pass, generic closure bodies, cell
-  capture slots, cell operations, `LoadSelf` in a generic function, a function value whose type arguments mention a
+- **Cells.** A cell is an internal reference with an element type that must be **function-free** — a primitive, or a
+  composite application whose definition holds no function type through its fields (transitively) and whose
+  arguments are function-free; a function type or a type parameter is not. The check runs, on the acyclic definition
+  graph, for every `CellNew` operand and every cell capture slot, reachable or not, with explicit stacks and memoized
+  results, charged to the capability-derivation budget (one unit per node, child reference and memo lookup, hits
+  included); a failure is `CellNotFunctionFree` / `CellSlotNotFunctionFree`. In the dataflow a cell register has a cell
+  type; a join of a cell with anything else is poisoned. One central check rejects every value use of a cell or a
+  poisoned register (`CellMisuse`) before any other check of the instruction: return, call and native arguments,
+  record fields, enum payloads, field stores, comparisons, arithmetic, conditions, a cell stored in a cell, a cell in
+  a value slot and a value in a cell slot. A cell may only be moved, read (`CellGet`) or written (`CellSet`, with
+  content of exactly the element type) and captured by a cell slot. A non-generic function's type table holds closed
+  types only (`OpenTableInNonGeneric` otherwise); in non-generic code it is named only by `CellNew`.
+- **Unsupported constructs.** This build rejects, right after the structural pre-pass, generic closure bodies, cells in
+  generic functions, `LoadSelf` in a generic function, a function value whose type arguments mention a
   type parameter, and any function type that mentions a type parameter (`Unsupported`). They are never accepted and
   never executed.
 - **Function types.** A closed function type is a frozen-universe entry; two function types are the same type

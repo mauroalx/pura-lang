@@ -123,6 +123,7 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Unit => "Unit",
         ValTy::Composite(_) => "composite",
         ValTy::Func(_) => "function",
+        ValTy::Cell => "cell",
     }
 }
 

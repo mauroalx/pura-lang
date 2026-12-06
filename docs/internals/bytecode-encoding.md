@@ -87,9 +87,10 @@ this order:
 5. **Functions:** `u32` count, then each function: `name`, `arity: u16` (the parameter count; at most
    `max_params`), `num_registers: u32`, `n_generic_params: u16` (L1) + one capability byte per generic
    parameter, `arity` parameter `TypeExpr`s, the return `TypeExpr`, the function-owned open-type table
-   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions. A function without type parameters must
-   have an empty open-type table: a non-zero count is `OpenTableInNonGeneric`, reported before any entry is
-   read.
+   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions. In a function without type parameters the
+   table may hold only **closed** types (it names cell element types for `CellNew`): an entry mentioning a type
+   parameter is `OpenTableInNonGeneric`, reported as soon as it is read. Every entry is decoded and charged to L5
+   and L10 like any other, whether an instruction names it or not.
 
 **`TypeExpr`** (open type expression): a primitive tag `0x00` Unit, `0x01` Bool, `0x02` Int, `0x03` Float,
 `0x04` String; `0x06` + `u16` = type parameter `k` of the enclosing declaration; `0x07` + `base: u32` +
@@ -102,9 +103,11 @@ checked against L4 before descending; every node is charged to L5 and L10 before
 **Instructions** keep the version-1 encoding (one opcode byte + operands) with these additions: `Call`
 (opcode 13) is followed by `n_targs: u16` and that many `TypeExpr`s (its type arguments, in the caller's
 scope); `NewRecord` (16) and `NewEnum` (19) carry a **`TypeRef`** — `0x00` + `u32` (an instance-table id) or
-`0x01` + `u32` (an entry of this function's open-type table; only in a generic function) — and an explicit
+`0x01` + `u32` (an entry of this function's open-type table; only in a generic function, `OpenInNonGeneric`
+otherwise) — and an explicit
 `u16` operand count; `CompositeEq` (23), `ValueEq` (24, `ne` flag + 3 registers) and `ValueCmp` (25, comparison
-operator + 3 registers) are the equality and ordering opcodes. Unknown `TypeRef` tags are
+operator + 3 registers) are the equality and ordering opcodes. `CellNew` carries the same `TypeRef` for its element
+type; in a non-generic function it may name the function's (closed) table. Unknown `TypeRef` tags are
 `UnknownTypeRefTag`; unknown opcodes are rejected.
 
 **Staged validation.** Stage 1 is structural (tags, widths, counts, L1/L4/L5/L10, no truncation). References

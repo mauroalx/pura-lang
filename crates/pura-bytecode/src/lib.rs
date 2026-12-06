@@ -42,6 +42,7 @@ pub use verify::{
     MAX_SUPPORTED_GENERIC_METADATA_BYTES, MAX_SUPPORTED_SUBSTITUTION_WORK,
     MAX_SUPPORTED_TOTAL_INSTRUCTIONS, MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
+mod function_free;
 mod regmap;
 mod verify_generic;
 

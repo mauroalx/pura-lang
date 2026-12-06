@@ -154,10 +154,11 @@ pub enum DecodeError {
     MalformedClosedArg { value: u8 },
     /// A `TypeRef` tag byte was neither `Instance` (`0x00`) nor `Open` (`0x01`).
     UnknownTypeRefTag { value: u8 },
-    /// A non-generic function emitted a `TypeRef::Open` (it has no `tenv` to resolve against) (format v4).
+    /// A non-generic function used a `TypeRef::Open` other than as the element type of `CellNew` (it has no `tenv`
+    /// to resolve an open construction against).
     OpenInNonGeneric,
-    /// A non-generic function declared a non-empty open-`TypeExpr` table (v4 function layout:
-    /// `n_type_exprs = 0` for a function without type parameters).
+    /// A non-generic function's type-expression table holds an open expression (a type parameter): the table of a
+    /// function without type parameters may hold only closed types (used by `CellNew`).
     OpenTableInNonGeneric,
 }
 
@@ -333,10 +334,16 @@ impl fmt::Display for DecodeError {
                 write!(f, "unknown TypeRef tag {value:#04x}")
             }
             DecodeError::OpenInNonGeneric => {
-                write!(f, "TypeRef::Open used in a non-generic function")
+                write!(
+                    f,
+                    "TypeRef::Open used in a non-generic function outside CellNew"
+                )
             }
             DecodeError::OpenTableInNonGeneric => {
-                write!(f, "open type-expression table in a non-generic function")
+                write!(
+                    f,
+                    "open type expression in a non-generic function's type table"
+                )
             }
         }
     }
@@ -1390,6 +1397,23 @@ fn dec_cap_bounds(r: &mut Reader, n: u16) -> Result<Vec<CapabilityBits>, DecodeE
 /// charges **L5/L10** per node **before** building it. Recursion is bounded by the configured L4 (default
 /// 32, at most `MAX_SUPPORTED_INSTANTIATION_DEPTH`), so it stays within the supported host stack. `0x05` and tags `≥ 0x08` are rejected (the v3 inline-composite tag is not a
 /// v4 `TypeExpr`). The arg vector grows with real bytes (no pre-allocation — BC-04).
+/// Whether a (decoded, depth-bounded) type expression mentions a type parameter. Iterative.
+fn mentions_param(te: &TypeExpr) -> bool {
+    let mut stack: Vec<&TypeExpr> = vec![te];
+    while let Some(t) = stack.pop() {
+        match t {
+            TypeExpr::Prim(_) => {}
+            TypeExpr::Param(_) => return true,
+            TypeExpr::App { args, .. } => stack.extend(args.iter()),
+            TypeExpr::Func { params, ret } => {
+                stack.extend(params.iter());
+                stack.push(ret);
+            }
+        }
+    }
+    false
+}
+
 fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeExpr, DecodeError> {
     let tag = r.u8()?;
     if let Some(p) = PrimTy::from_byte(tag) {
@@ -1694,14 +1718,16 @@ fn dec_function(
     // Function-owned open-`TypeExpr` table. The count is a u32; L5 bounds the aggregate node
     // count, so a hostile count trips the L5 budget rather than forcing a large allocation (BC-04 growth).
     let n_type_exprs = r.u32()?;
-    // A function without type parameters has no type environment: its open table must be empty (v4 function
-    // layout). Rejected before any table entry is decoded.
-    if generic_params.is_empty() && n_type_exprs != 0 {
-        return Err(DecodeError::OpenTableInNonGeneric);
-    }
+    // A function without type parameters has no type environment: its table may hold only closed types (used by
+    // `CellNew`). Every entry is decoded and charged like any other (L5/L10, before it is stored), used or not; an
+    // entry mentioning a type parameter is rejected as soon as it is read.
     let mut type_exprs = Vec::new();
     for _ in 0..n_type_exprs {
-        type_exprs.push(dec_type_expr(r, acct, 0)?);
+        let te = dec_type_expr(r, acct, 0)?;
+        if generic_params.is_empty() && mentions_param(&te) {
+            return Err(DecodeError::OpenTableInNonGeneric);
+        }
+        type_exprs.push(te);
     }
     let n_code = r.u32()?;
     if n_code > limits.max_code_len {
@@ -2055,7 +2081,8 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
                     TypeRef::Instance(i) if (*i as usize) >= n_closed => {
                         return Err(DecodeError::IndexOutOfRange { what: "instance" });
                     }
-                    TypeRef::Open(_) if !f.is_generic() => {
+                    // A non-generic function may name its closed table only as a cell's element type.
+                    TypeRef::Open(_) if !f.is_generic() && !matches!(i, Instr::CellNew { .. }) => {
                         return Err(DecodeError::OpenInNonGeneric);
                     }
                     TypeRef::Open(e) if (*e as usize) >= n_type_exprs => {
@@ -3242,8 +3269,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_an_open_table_in_a_non_generic_function() {
-        // v4 function layout: a function without type parameters has `n_type_exprs = 0`. The empty table of
+    fn a_non_generic_function_type_table_holds_only_closed_entries() {
+        // A function without type parameters may carry a closed type table (used by `CellNew`). The empty table of
         // the non-generic `f` and the one-entry table of the generic `g` decode unchanged.
         let m = generic_module(vec![box_int()], CapabilityBits::empty());
         let base = encode(&m).unwrap();
@@ -3253,25 +3280,35 @@ mod tests {
             back.functions[1].type_exprs,
             vec![box_of(TypeExpr::Param(0))]
         );
-        // One entry (a closed primitive that no construction names) on `f`: rejected for that reason.
+        // A closed entry on `f` — here one no instruction names — decodes (it is validated and charged like any).
         let mut one = m.clone();
         one.functions[0].type_exprs = vec![int_te()];
         let bytes = encode(&one).unwrap();
         assert_eq!(
-            decode(&bytes).unwrap_err(),
-            DecodeError::OpenTableInNonGeneric
+            decode(&bytes).unwrap().functions[0].type_exprs,
+            vec![int_te()]
         );
-        // Rejected before any entry is read: a hostile count with no entries behind it is the same error,
-        // not a truncation or node-budget error. The first byte that differs from the empty-table encoding is
-        // the low byte of `f`'s little-endian table count.
+        // An entry mentioning a type parameter on `f` is rejected as soon as it is read.
+        for open in [TypeExpr::Param(0), box_of(TypeExpr::Param(0))] {
+            let mut bad = m.clone();
+            bad.functions[0].type_exprs = vec![int_te(), open];
+            assert_eq!(
+                decode(&encode(&bad).unwrap()).unwrap_err(),
+                DecodeError::OpenTableInNonGeneric
+            );
+        }
+        // A hostile count with no entries behind it allocates nothing up front: the table grows only with the
+        // entries actually read, each charged before it is stored, so the bytes that follow are read as entries
+        // until one is malformed — a controlled decode error. The first byte that differs from the empty-table
+        // encoding is the low byte of `f`'s little-endian table count.
         let at = (0..base.len()).find(|&i| base[i] != bytes[i]).unwrap();
         assert_eq!(&base[at..at + 4], &[0, 0, 0, 0]);
         let mut hostile = base.clone();
         hostile[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
+        assert!(matches!(
             decode(&hostile).unwrap_err(),
-            DecodeError::OpenTableInNonGeneric
-        );
+            DecodeError::UnknownTypeExprTag { .. }
+        ));
     }
 
     #[test]

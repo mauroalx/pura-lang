@@ -595,20 +595,14 @@ fn constructs_outside_this_build_are_rejected_before_execution() {
     gb.generic_params = vec![CapabilityBits::empty()];
     let m = module(vec![], vec![], vec![main(vec![ret_unit()]), gb]);
     assert_eq!(err(&m), unsupported("generic closure body"));
-    // Nor is a cell capture slot.
-    let m = module(
-        vec![],
-        vec![],
-        vec![
-            main(vec![ret_unit()]),
-            closure_body(vec![CaptureSlot {
-                kind: CaptureKind::Cell,
-                ty: int(),
-            }]),
-        ],
-    );
-    assert_eq!(err(&m), unsupported("cell capture slot"));
-    // Cell operations.
+    // Cell operations and cell capture slots in a generic function are not executed yet.
+    let mut gc = closure_body(vec![CaptureSlot {
+        kind: CaptureKind::Cell,
+        ty: int(),
+    }]);
+    gc.generic_params = vec![CapabilityBits::empty()];
+    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), gc]);
+    assert_eq!(err(&m), unsupported("generic closure body"));
     for i in [
         Instr::CellGet {
             dst: Reg(0),
@@ -619,8 +613,10 @@ fn constructs_outside_this_build_are_rejected_before_execution() {
             src: Reg(1),
         },
     ] {
-        let m = module(vec![], vec![], vec![main(vec![i, ret_unit()])]);
-        assert_eq!(err(&m), unsupported("cell operation"));
+        let mut g = plain("g", vec![], unit(), 2, vec![i, ret_unit()]);
+        g.generic_params = vec![CapabilityBits::empty()];
+        let m = module(vec![], vec![], vec![main(vec![ret_unit()]), g]);
+        assert_eq!(err(&m), unsupported("cell operation in a generic function"));
     }
     // `LoadSelf` in a generic function.
     let mut g = plain(
@@ -1882,4 +1878,447 @@ fn generic_and_metadata_budgets_have_supported_ceilings_checked_before_any_modul
             }
         }
     }
+}
+
+// ---- Cells: authorized ownership, exposure, function-free element types, the closed table ------------------------
+
+/// `R { v: Int }` (def 0, closed entry 0) and `E { A(Int) }` (def 1, closed entry 1).
+fn cell_defs() -> (Vec<TypeDef>, Vec<ClosedEntry>) {
+    (
+        vec![
+            TypeDef::Record {
+                name: "R".into(),
+                params: vec![],
+                fields: vec![("v".into(), int())],
+            },
+            TypeDef::Enum {
+                name: "E".into(),
+                params: vec![],
+                variants: vec![EnumVariant {
+                    name: "A".into(),
+                    payloads: vec![int()],
+                }],
+            },
+        ],
+        vec![
+            ClosedEntry::Instance(InstanceEntry {
+                base: 0,
+                args: vec![],
+            }),
+            ClosedEntry::Instance(InstanceEntry {
+                base: 1,
+                args: vec![],
+            }),
+        ],
+    )
+}
+
+/// A module whose `main` starts with `r0 := 1; r1 := cell(r0)` (an `Int` cell, its type in `main`'s closed table),
+/// then runs `rest`. Function 1 is `f(x: Int)`, 2 a closure body with an `Int` value slot, 3 one with an `Int` cell
+/// slot. Constants: 0 = `1`, 1 = `true`.
+fn with_cell(rest: Vec<Instr>) -> BytecodeModule {
+    let (defs, closed) = cell_defs();
+    let mut code = vec![
+        Instr::LoadConst {
+            dst: Reg(0),
+            k: ConstIdx(0),
+        },
+        Instr::CellNew {
+            dst: Reg(1),
+            src: Reg(0),
+            ty: TypeRef::Open(0),
+        },
+    ];
+    code.extend(rest);
+    let mut main = plain("main", vec![], unit(), 6, code);
+    main.type_exprs = vec![int()];
+    let f = plain("f", vec![int()], unit(), 1, vec![ret_unit()]);
+    let mut vbody = plain("vbody", vec![], unit(), 1, vec![ret_unit()]);
+    vbody.kind = FunctionKind::ClosureBody;
+    vbody.captures = vec![value_slot()];
+    let mut cbody = plain(
+        "cbody",
+        vec![],
+        unit(),
+        2,
+        vec![
+            Instr::GetCapture {
+                dst: Reg(0),
+                idx: 0,
+            },
+            Instr::CellGet {
+                dst: Reg(1),
+                cell: Reg(0),
+            },
+            Instr::CellSet {
+                cell: Reg(0),
+                src: Reg(1),
+            },
+            ret_unit(),
+        ],
+    );
+    cbody.kind = FunctionKind::ClosureBody;
+    cbody.captures = vec![CaptureSlot {
+        kind: CaptureKind::Cell,
+        ty: int(),
+    }];
+    let mut m = module(defs, closed, vec![main, f, vbody, cbody]);
+    m.consts.intern(Const::Int(1));
+    m.consts.intern(Const::Bool(true));
+    m
+}
+
+#[test]
+fn cells_verify_in_every_authorized_position() {
+    // A cell moved, read, written, captured by a cell slot, and read and written through the capture in the body.
+    let m = with_cell(vec![
+        Instr::Move {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        Instr::CellGet {
+            dst: Reg(3),
+            cell: Reg(2),
+        },
+        Instr::CellSet {
+            cell: Reg(2),
+            src: Reg(3),
+        },
+        make_closure(4, 3, vec![2]),
+        ret_unit(),
+    ]);
+    ok(&m);
+}
+
+#[test]
+fn every_value_use_of_a_cell_is_a_cell_misuse() {
+    let r = Reg;
+    let misuse = |pc: u32| VerifyError::CellMisuse { func: 0, pc };
+    let cases: Vec<(&str, Vec<Instr>, u32)> = vec![
+        ("return", vec![Instr::Return { src: Some(r(1)) }], 2),
+        (
+            "call argument",
+            vec![
+                Instr::Call {
+                    func: FuncIdx(1),
+                    base: r(1),
+                    argc: 1,
+                    dst: r(2),
+                    targs: vec![],
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "native argument (print)",
+            vec![
+                Instr::CallNative {
+                    native: NativeIdx(0),
+                    base: r(1),
+                    argc: 1,
+                    dst: r(2),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        ("indirect callee", vec![call_ind(1, 0, 1), ret_unit()], 2),
+        (
+            "record field",
+            vec![
+                Instr::NewRecord {
+                    dst: r(2),
+                    ty: TypeRef::Instance(0),
+                    field_regs: vec![r(1)],
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "enum payload",
+            vec![
+                Instr::NewEnum {
+                    dst: r(2),
+                    ty: TypeRef::Instance(1),
+                    variant: 0,
+                    arg_regs: vec![r(1)],
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "field-store source",
+            vec![
+                Instr::NewRecord {
+                    dst: r(2),
+                    ty: TypeRef::Instance(0),
+                    field_regs: vec![r(0)],
+                },
+                Instr::SetField {
+                    target: r(2),
+                    field_idx: 0,
+                    value: r(1),
+                },
+                ret_unit(),
+            ],
+            3,
+        ),
+        (
+            "value equality",
+            vec![
+                Instr::ValueEq {
+                    ne: false,
+                    dst: r(2),
+                    a: r(1),
+                    b: r(1),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "composite equality",
+            vec![
+                Instr::CompositeEq {
+                    ne: false,
+                    dst: r(2),
+                    a: r(1),
+                    b: r(1),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "ordering",
+            vec![
+                Instr::ValueCmp {
+                    op: CmpOp::Lt,
+                    dst: r(2),
+                    a: r(1),
+                    b: r(1),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "arithmetic",
+            vec![
+                Instr::IntArith {
+                    op: NumBinOp::Add,
+                    dst: r(2),
+                    a: r(1),
+                    b: r(0),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "a cell of cells",
+            vec![
+                Instr::CellSet {
+                    cell: r(1),
+                    src: r(1),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+        (
+            "a cell in a value slot",
+            vec![make_closure(2, 2, vec![1]), ret_unit()],
+            2,
+        ),
+        (
+            "a value in a cell slot",
+            vec![make_closure(2, 3, vec![0]), ret_unit()],
+            2,
+        ),
+        (
+            "a cell read of a value",
+            vec![
+                Instr::CellGet {
+                    dst: r(2),
+                    cell: r(0),
+                },
+                ret_unit(),
+            ],
+            2,
+        ),
+    ];
+    for (what, rest, pc) in cases {
+        assert_eq!(err(&with_cell(rest)), misuse(pc), "{what}");
+    }
+}
+
+#[test]
+fn a_register_joining_a_cell_and_a_value_cannot_be_used() {
+    // r4 := true; if !r4 goto L; r5 := r1 (the cell); goto M; L: r5 := r0 (an Int); M: <use r5>. The join poisons r5:
+    // reading it as a value, and reading it as a cell, are both misuses.
+    let join = |use_: Instr| {
+        with_cell(vec![
+            Instr::LoadConst {
+                dst: Reg(4),
+                k: ConstIdx(1),
+            }, // 2
+            Instr::JumpIfFalse {
+                cond: Reg(4),
+                target: CodeOffset(6),
+            }, // 3
+            Instr::Move {
+                dst: Reg(5),
+                src: Reg(1),
+            }, // 4
+            Instr::Jump {
+                target: CodeOffset(7),
+            }, // 5
+            Instr::Move {
+                dst: Reg(5),
+                src: Reg(0),
+            }, // 6
+            use_, // 7
+            ret_unit(),
+        ])
+    };
+    let value_use = Instr::IntArith {
+        op: NumBinOp::Add,
+        dst: Reg(2),
+        a: Reg(5),
+        b: Reg(0),
+    };
+    let cell_use = Instr::CellGet {
+        dst: Reg(2),
+        cell: Reg(5),
+    };
+    for u in [value_use, cell_use] {
+        assert_eq!(err(&join(u)), VerifyError::CellMisuse { func: 0, pc: 7 });
+    }
+}
+
+#[test]
+fn cell_element_types_must_be_function_free() {
+    // Function-typed and function-containing element types — directly, through a record field, through a record of a
+    // record with a function field, and through a phantom argument of a generic record — are rejected; a generic
+    // record applied to Int is accepted.
+    let fn_ty = fty(vec![], int());
+    let defs = vec![
+        TypeDef::Record {
+            name: "WithFn".into(),
+            params: vec![],
+            fields: vec![("f".into(), fn_ty.clone())],
+        },
+        TypeDef::Record {
+            name: "Outer".into(),
+            params: vec![],
+            fields: vec![("w".into(), app(0, vec![]))],
+        },
+        TypeDef::Record {
+            name: "Phantom".into(),
+            params: vec![CapabilityBits::empty()],
+            fields: vec![("n".into(), int())],
+        },
+    ];
+    let cell_of = |te: TypeExpr| {
+        let mut main = plain(
+            "main",
+            vec![],
+            unit(),
+            2,
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(0),
+                },
+                Instr::CellNew {
+                    dst: Reg(1),
+                    src: Reg(0),
+                    ty: TypeRef::Open(0),
+                },
+                ret_unit(),
+            ],
+        );
+        main.type_exprs = vec![te];
+        let mut m = module(defs.clone(), vec![], vec![main]);
+        m.consts.intern(Const::Int(1));
+        m
+    };
+    let not_ff = VerifyError::CellNotFunctionFree { func: 0, pc: 1 };
+    for te in [
+        fn_ty.clone(),
+        app(0, vec![]),
+        app(1, vec![]),
+        app(2, vec![fn_ty.clone()]),
+    ] {
+        assert_eq!(err(&cell_of(te.clone())), not_ff, "{te:?}");
+    }
+    // Function-free: the element type check passes (the content's own type then decides).
+    assert_eq!(
+        err(&cell_of(app(2, vec![int()]))),
+        VerifyError::TypeMismatch {
+            func: 0,
+            pc: 1,
+            expected: "composite",
+            found: "Int"
+        }
+    );
+    // A cell capture slot with a function element type, in a non-generic closure body.
+    let mut body = plain("body", vec![], unit(), 1, vec![ret_unit()]);
+    body.kind = FunctionKind::ClosureBody;
+    body.captures = vec![CaptureSlot {
+        kind: CaptureKind::Cell,
+        ty: fn_ty,
+    }];
+    let m = module(
+        defs.clone(),
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit()]), body],
+    );
+    assert_eq!(
+        err(&m),
+        VerifyError::CellSlotNotFunctionFree { func: 1, slot: 0 }
+    );
+}
+
+#[test]
+fn the_closed_table_of_a_non_generic_function_serves_cells_only() {
+    // An open construction in non-generic code stays rejected, even with a closed table to name.
+    let m = with_cell(vec![
+        Instr::NewRecord {
+            dst: Reg(2),
+            ty: TypeRef::Open(0),
+            field_regs: vec![Reg(0)],
+        },
+        ret_unit(),
+    ]);
+    assert_eq!(
+        err(&m),
+        VerifyError::CompositeContract {
+            func: 0,
+            pc: 2,
+            what: "open TypeRef in a non-generic function"
+        }
+    );
+    // An unused entry is validated and charged like a used one: one more `Int` entry costs exactly one more L5 node
+    // and L10's one byte; a malformed unused entry is rejected.
+    let base = with_cell(vec![ret_unit()]);
+    let mut more = base.clone();
+    more.functions[0].type_exprs.push(int());
+    let (r0, s0) = run(&base, &VerifyLimits::default());
+    let (r1, s1) = run(&more, &VerifyLimits::default());
+    assert_eq!((r0, r1), (Ok(()), Ok(())));
+    assert_eq!((s1.l5 - s0.l5, s1.l10 - s0.l10), (1, 1));
+    let mut bad = base.clone();
+    bad.functions[0].type_exprs.push(app(99, vec![]));
+    assert!(matches!(err(&bad), VerifyError::TypeArityMismatch { .. }));
+    // Round trip through the format.
+    let bytes = encode(&more).unwrap();
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.functions[0].type_exprs, more.functions[0].type_exprs);
+    assert_eq!(back.functions[0].code, more.functions[0].code);
+    assert_eq!(encode(&back).unwrap(), bytes);
 }

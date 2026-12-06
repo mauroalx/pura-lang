@@ -228,6 +228,8 @@ fn format_nested(
         Value::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
         Value::Str(s) => push_quoted(s, buf),
         Value::Unit => buf.push_str("()"),
+        // A cell is never printed (verified); defensively, a controlled failure.
+        Value::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
         Value::Func(fv) => {
             // An opaque rendering from the static type only: `<fn(P…) -> R>`. No address, captured state,
             // function name or instance distinction is shown.

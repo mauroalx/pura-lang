@@ -72,6 +72,9 @@ pub enum ValTy {
     /// A structural function type (v5), identified by its canonical function-type id (index into the
     /// module's frozen closed table). Two function values have the same type iff their ids are equal.
     Func(u32),
+    /// The run-time tag of a cell — an internal reference created by `CellNew`. Never the type of a value position:
+    /// the verifier rejects every value use of a cell, so no signature, field or check ever has this type.
+    Cell,
 }
 
 impl ValTy {
@@ -84,6 +87,7 @@ impl ValTy {
             ValTy::Unit => "Unit",
             ValTy::Composite(_) => "composite",
             ValTy::Func(_) => "function",
+            ValTy::Cell => "cell",
         }
     }
 
@@ -332,6 +336,14 @@ pub enum VerifyError {
     MakeClosureOnPlain { func: u32, pc: u32 },
     /// A `GetCapture` outside a closure body, or naming a capture slot out of range.
     GetCaptureInvalid { func: u32, pc: u32 },
+    /// A `CellNew` element type is not function-free (a cell may hold only a value that reaches no closure and no
+    /// cell).
+    CellNotFunctionFree { func: u32, pc: u32 },
+    /// A cell capture slot's element type is not function-free.
+    CellSlotNotFunctionFree { func: u32, slot: u32 },
+    /// A cell (an internal reference) used anywhere but as a `CellGet`/`CellSet` cell, a `Move` source, a cell capture
+    /// operand of `MakeClosure` or a cell capture read — or a register that merges a cell with a non-cell.
+    CellMisuse { func: u32, pc: u32 },
     /// A closure instruction violated its operand contract (`what` names it).
     ClosureContract {
         func: u32,
@@ -612,6 +624,18 @@ impl fmt::Display for VerifyError {
                 f,
                 "function {func} instr {pc}: capture read outside a closure body or out of range"
             ),
+            E::CellNotFunctionFree { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: cell element type is not function-free"
+            ),
+            E::CellSlotNotFunctionFree { func, slot } => write!(
+                f,
+                "function {func} capture slot {slot}: cell element type is not function-free"
+            ),
+            E::CellMisuse { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: a cell is used where only a value is allowed"
+            ),
             E::ClosureContract { func, pc, what } => {
                 write!(f, "function {func} instr {pc}: closure contract violated ({what})")
             }
@@ -837,12 +861,82 @@ impl<'a> Verified<'a> {
 enum AbsTy {
     Ty(VTy),
     Unknown,
+    /// A cell (an internal reference) holding values of the element type.
+    Cell(VTy),
+    /// A register that merges a cell with anything else (another cell type, a value, an unknown value): poisoned —
+    /// every read of it is rejected (`CellMisuse`).
+    CellConflict,
 }
 
 fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
     match (a, b) {
         (AbsTy::Ty(p), AbsTy::Ty(q)) if p == q => AbsTy::Ty(p),
+        (AbsTy::Cell(p), AbsTy::Cell(q)) if p == q => AbsTy::Cell(p),
+        (AbsTy::Cell(_) | AbsTy::CellConflict, _) | (_, AbsTy::Cell(_) | AbsTy::CellConflict) => {
+            AbsTy::CellConflict
+        }
         _ => AbsTy::Unknown,
+    }
+}
+
+/// A display name for an abstract register type (diagnostics only).
+fn absty_name(t: AbsTy) -> &'static str {
+    match t {
+        AbsTy::Ty(v) => v.name(),
+        AbsTy::Unknown => "unknown (merged control-flow join)",
+        AbsTy::Cell(_) => "cell",
+        AbsTy::CellConflict => "cell merged with a non-cell",
+    }
+}
+
+/// Whether an abstract register type is a cell or a poisoned cell merge.
+fn is_cellish(t: Option<AbsTy>) -> bool {
+    matches!(t, Some(AbsTy::Cell(_) | AbsTy::CellConflict))
+}
+
+/// The registers an instruction **reads** as values, where a cell is never allowed. The cell positions — a
+/// `CellGet`/`CellSet` cell, a `Move` source, a `MakeClosure` operand (checked against its slot kind) and the
+/// `CellSet` source (checked separately) — are not listed.
+fn value_reads(instr: &Instr) -> Vec<u32> {
+    let window = |base: crate::Reg, argc: u16| (0..u32::from(argc)).map(move |i| base.0 + i);
+    match instr {
+        Instr::LoadConst { .. }
+        | Instr::Jump { .. }
+        | Instr::MakeFunc { .. }
+        | Instr::GetCapture { .. }
+        | Instr::LoadSelf { .. }
+        | Instr::Move { .. }
+        | Instr::MakeClosure { .. }
+        | Instr::CellGet { .. }
+        | Instr::CellSet { .. } => Vec::new(),
+        Instr::IntArith { a, b, .. }
+        | Instr::FloatArith { a, b, .. }
+        | Instr::IntCmp { a, b, .. }
+        | Instr::FloatCmp { a, b, .. }
+        | Instr::BoolEq { a, b, .. }
+        | Instr::StrEq { a, b, .. }
+        | Instr::CompositeEq { a, b, .. }
+        | Instr::ValueEq { a, b, .. }
+        | Instr::ValueCmp { a, b, .. } => vec![a.0, b.0],
+        Instr::NegInt { a, .. } | Instr::NegFloat { a, .. } | Instr::Not { a, .. } => vec![a.0],
+        Instr::JumpIfFalse { cond, .. } => vec![cond.0],
+        Instr::Call { base, argc, .. } | Instr::CallNative { base, argc, .. } => {
+            window(*base, *argc).collect()
+        }
+        Instr::CallIndirect { base, argc, callee } => {
+            let mut v: Vec<u32> = window(*base, *argc).collect();
+            v.push(callee.0);
+            v
+        }
+        Instr::Return { src } => src.iter().map(|r| r.0).collect(),
+        Instr::NewRecord { field_regs, .. } => field_regs.iter().map(|r| r.0).collect(),
+        Instr::NewEnum { arg_regs, .. } => arg_regs.iter().map(|r| r.0).collect(),
+        Instr::GetField { src, .. } | Instr::GetTag { src, .. } | Instr::GetPayload { src, .. } => {
+            vec![src.0]
+        }
+        Instr::SetField { target, value, .. } => vec![target.0, value.0],
+        Instr::MatchDispatch { scrutinee, .. } => vec![scrutinee.0],
+        Instr::CellNew { src, .. } => vec![src.0],
     }
 }
 
@@ -875,6 +969,49 @@ fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
 /// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
 /// A register present on only one side is dropped (uninitialized on the other path); the parameter
 /// baseline is identical on all paths, so it never needs storing.
+/// Every cell element type is function-free: each cell capture slot (in use position, where a type parameter is not
+/// function-free) and each `CellNew` operand (a closed-table entry, or an entry of the function's table).
+fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<(), VerifyError> {
+    let defs = &module.type_defs;
+    let mut ff = crate::function_free::FfEval::new(defs.len(), module.closed.len());
+    for (fi, f) in module.functions.iter().enumerate() {
+        let fi = fi as u32;
+        for (k, c) in f.captures.iter().enumerate() {
+            if c.kind == crate::CaptureKind::Cell && !ff.open(defs, &c.ty, budget)? {
+                return Err(VerifyError::CellSlotNotFunctionFree {
+                    func: fi,
+                    slot: k as u32,
+                });
+            }
+        }
+        for (pc, instr) in f.code.iter().enumerate() {
+            if let Instr::CellNew { ty, .. } = instr {
+                let free = match *ty {
+                    TypeRef::Instance(i) => ff.closed(defs, &module.closed, i, budget)?,
+                    TypeRef::Open(e) => {
+                        let te =
+                            f.type_exprs
+                                .get(e as usize)
+                                .ok_or(VerifyError::CompositeContract {
+                                    func: fi,
+                                    pc: pc as u32,
+                                    what: "open-TypeExpr index out of range",
+                                })?;
+                        ff.open(defs, te, budget)?
+                    }
+                };
+                if !free {
+                    return Err(VerifyError::CellNotFunctionFree {
+                        func: fi,
+                        pc: pc as u32,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn meet_into(slot: &mut Option<FrameMap>, incoming: &FrameMap) -> bool {
     FrameMap::meet_into(slot, incoming, absty_meet)
 }
@@ -1071,6 +1208,9 @@ fn verify_generic_and_functions(
     // (2) Definition well-formedness: an acyclic definition graph (nested bases included), then the universal
     // bound-entailment rule on every application in every slot, with the definition's own bounds as Γ.
     check_def_graph(defs)?;
+    // Cell element types are function-free (on the acyclic definition graph), for every cell capture slot and every
+    // `CellNew`, reachable or not, charged to L9.
+    check_cell_types(module, budget)?;
     let mut caps = CapsEval::default();
     for d in defs {
         for s in crate::verify_generic::slots(d) {
@@ -1163,11 +1303,11 @@ fn verify_generic_and_functions(
         let sig = if needs_sig[fi] {
             let mut cparams = Vec::with_capacity(ps.len());
             for v in &ps {
-                cparams.push(closed_arg_of(*v));
+                cparams.push(closed_arg_of(*v)?);
             }
             let key = ClosedEntry::Func(FuncTypeEntry {
                 params: cparams,
-                ret: closed_arg_of(r),
+                ret: closed_arg_of(r)?,
             });
             budget.l7(1 + ps.len() as u64 + 1)?; // hashing/comparison over the key's arguments
             Some(
@@ -1424,16 +1564,22 @@ fn closed_arg(
     }
 }
 
-/// The closed argument denoting a concrete type (a primitive, or a reference to its closed entry).
-fn closed_arg_of(v: ValTy) -> ClosedArg {
-    match v {
+/// The closed argument denoting a concrete type (a primitive, or a reference to its closed entry). A cell has none
+/// (it is never a signature type); asking for one fails closed.
+fn closed_arg_of(v: ValTy) -> Result<ClosedArg, VerifyError> {
+    Ok(match v {
         ValTy::Int => ClosedArg::Prim(crate::PrimTy::Int),
         ValTy::Float => ClosedArg::Prim(crate::PrimTy::Float),
         ValTy::Bool => ClosedArg::Prim(crate::PrimTy::Bool),
         ValTy::Str => ClosedArg::Prim(crate::PrimTy::Str),
         ValTy::Unit => ClosedArg::Prim(crate::PrimTy::Unit),
         ValTy::Composite(id) | ValTy::Func(id) => ClosedArg::Ref(id),
-    }
+        ValTy::Cell => {
+            return Err(VerifyError::InstanceMalformed {
+                what: "a cell has no closed type",
+            })
+        }
+    })
 }
 
 // ---- Per-function verification -------------------------------------------------------------
@@ -1993,12 +2139,39 @@ fn transfer<'m>(
             out.insert(dst.0, ty);
         }
         Instr::GetCapture { dst, idx } => {
+            // A value slot yields a copy of its value; a cell slot yields the cell.
+            let is_cell = st
+                .func
+                .captures
+                .get(usize::from(idx))
+                .is_some_and(|c| c.kind == crate::CaptureKind::Cell);
             let ty = ft
                 .cap_tys
                 .get(usize::from(idx))
-                .map_or(AbsTy::Unknown, |t| known(*t));
+                .map_or(AbsTy::Unknown, |t| {
+                    if is_cell {
+                        AbsTy::Cell(*t)
+                    } else {
+                        known(*t)
+                    }
+                });
             out.insert(dst.0, ty);
         }
+        Instr::CellNew { dst, ty, .. } => {
+            let elem = match ty {
+                TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
+                TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+            };
+            out.insert(dst.0, elem.map_or(AbsTy::CellConflict, AbsTy::Cell));
+        }
+        Instr::CellGet { dst, cell } => {
+            let ty = match classify(&out, cell.0, &ft.params) {
+                Some(AbsTy::Cell(t)) => known(t),
+                _ => AbsTy::Unknown, // rejected in the read pass
+            };
+            out.insert(dst.0, ty);
+        }
+        Instr::CellSet { .. } => {}
         Instr::CallIndirect { base, callee, .. } => {
             // The result is the callee's static function type's return type; an unknown callee type yields
             // `Unknown` (rejected in the read pass).
@@ -2024,8 +2197,6 @@ fn transfer<'m>(
                 .map_or(AbsTy::Unknown, |id| known(VTy::C(ValTy::Func(id))));
             out.insert(dst.0, ty);
         }
-        // Rejected before the per-function analyses (`reject_unsupported`); never reached.
-        Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {}
     }
     Ok(out)
 }
@@ -2275,6 +2446,13 @@ fn check_reads_and_types<'m>(
         let state = in_states[pc].as_ref().unwrap_or(&empty);
         let pcu = pc as u32;
         let generic = ft.generic();
+        // A cell is an internal reference: no instruction may read one as a value (one central check, before every
+        // other check, so a misuse is always reported as such). The cell positions are checked below.
+        for r in value_reads(instr) {
+            if is_cellish(classify(state, r, &ft.params)) {
+                return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+            }
+        }
         // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
         if matches!(
             instr,
@@ -2600,9 +2778,15 @@ fn check_reads_and_types<'m>(
                     });
                 }
             }
-            Instr::MakeClosure { ref caps, .. } => {
-                // Every capture operand is definitely initialized and has exactly its slot's type: the closure's
-                // environment is fixed and well typed from creation on (an unknown or merged type fails closed).
+            Instr::MakeClosure {
+                func: body,
+                ref caps,
+                ..
+            } => {
+                // Every capture operand is definitely initialized and has exactly its slot's type — a value of it for a
+                // value slot, a cell of it for a cell slot: the closure's environment is fixed and well typed from
+                // creation on (an unknown or merged type fails closed). A cell in a value slot, or a non-cell in a cell
+                // slot, is a cell misuse.
                 let expected: &[VTy] = ft.site_caps.get(&pc).map_or(&[], Vec::as_slice);
                 if expected.len() != caps.len() {
                     return Err(VerifyError::ClosureContract {
@@ -2611,10 +2795,23 @@ fn check_reads_and_types<'m>(
                         what: "capture operand count != closure body capture-slot count",
                     });
                 }
-                for (r, want) in caps.iter().zip(expected) {
+                let slots = st
+                    .module
+                    .functions
+                    .get(body.0 as usize)
+                    .map_or(&[][..], |b| b.captures.as_slice());
+                for (k, (r, want)) in caps.iter().zip(expected).enumerate() {
                     require_init(state, params, r.0, fi, pcu)?;
-                    match classify(state, r.0, params) {
-                        Some(AbsTy::Ty(t)) if t == *want => {}
+                    let cell_slot = slots
+                        .get(k)
+                        .is_some_and(|c| c.kind == crate::CaptureKind::Cell);
+                    match (cell_slot, classify(state, r.0, params)) {
+                        (false, Some(AbsTy::Ty(t))) | (true, Some(AbsTy::Cell(t)))
+                            if t == *want => {}
+                        (false, Some(AbsTy::Cell(_) | AbsTy::CellConflict))
+                        | (true, Some(AbsTy::Ty(_) | AbsTy::Unknown | AbsTy::CellConflict)) => {
+                            return Err(VerifyError::CellMisuse { func: fi, pc: pcu })
+                        }
                         _ => {
                             return Err(VerifyError::ClosureContract {
                                 func: fi,
@@ -2627,11 +2824,55 @@ fn check_reads_and_types<'m>(
             }
             // The slot index was range-checked by the pre-pass; the result is the slot's type.
             Instr::GetCapture { .. } => {}
-            // Rejected before the per-function analyses (`reject_unsupported`); never reached.
-            Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
-                return Err(VerifyError::Unsupported {
-                    what: "cell instruction",
-                })
+            // A new cell: its initial content has exactly the element type (a cell or a merged register was rejected
+            // above; an unknown value fails closed).
+            Instr::CellNew { src, ty, .. } => {
+                require_init(state, params, src.0, fi, pcu)?;
+                let elem = match ty {
+                    TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
+                    TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+                };
+                match (elem, classify(state, src.0, params)) {
+                    (Some(e), Some(AbsTy::Ty(t))) if t == e => {}
+                    (_, found) => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: elem.map_or("cell element type", |e| e.name()),
+                            found: found.map_or("uninitialized", absty_name),
+                        })
+                    }
+                }
+            }
+            // The cell operand must be a cell (never a value or a merged register).
+            Instr::CellGet { cell, .. } => {
+                require_init(state, params, cell.0, fi, pcu)?;
+                if !matches!(classify(state, cell.0, params), Some(AbsTy::Cell(_))) {
+                    return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+                }
+            }
+            // The cell operand must be a cell, and the new content a value of exactly its element type (a cell of
+            // cells is a misuse; an unknown value fails closed).
+            Instr::CellSet { cell, src } => {
+                require_init(state, params, cell.0, fi, pcu)?;
+                require_init(state, params, src.0, fi, pcu)?;
+                let Some(AbsTy::Cell(e)) = classify(state, cell.0, params) else {
+                    return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+                };
+                match classify(state, src.0, params) {
+                    Some(AbsTy::Ty(t)) if t == e => {}
+                    Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                        return Err(VerifyError::CellMisuse { func: fi, pc: pcu })
+                    }
+                    found => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: e.name(),
+                            found: found.map_or("uninitialized", absty_name),
+                        })
+                    }
+                }
             }
             // Composite ops carry operand vectors and are checked by `check_composite_op` before this
             // match; they never reach here.
@@ -2683,6 +2924,9 @@ fn check_return(
             }
         }
         Some(r) => match classify(state, r, params) {
+            Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                Err(VerifyError::CellMisuse { func: fi, pc })
+            }
             Some(AbsTy::Ty(t)) => {
                 if t == ret {
                     Ok(())
@@ -2748,6 +2992,9 @@ fn check_call_arg_types(
             });
         };
         match classify(state, base + i, params) {
+            Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                return Err(VerifyError::CellMisuse { func: fi, pc })
+            }
             Some(AbsTy::Ty(t)) => {
                 if t != expected {
                     return Err(VerifyError::CallArgTypeMismatch {
@@ -2832,6 +3079,7 @@ fn require_ty(
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
     match classify(state, r, params) {
+        Some(AbsTy::Cell(_) | AbsTy::CellConflict) => Err(VerifyError::CellMisuse { func: fi, pc }),
         Some(AbsTy::Ty(t)) => {
             if t == VTy::C(want) {
                 Ok(())

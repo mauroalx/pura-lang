@@ -78,7 +78,7 @@ documents its operands, register effects, preconditions, and possible failures.
 | 27 | `MakeClosure dst, func, targs, caps` | A new closure instance of closure body `func`, capturing a copy of each `caps` register in slot order. Every execution allocates a distinct instance, also without captures; identity is that allocation. Costs `1 + n_caps + n_targs` steps, charged before the instance is built. Generic closure bodies are rejected in this build. |
 | 28 | `CallIndirect base, argc, callee` | Calls the function value in `callee` with the arguments in `[base, base + argc)`; the result lands in `base`. |
 | 29 | `GetCapture dst, idx` | A copy of value slot `idx` of the active closure instance (closure bodies only). |
-| 30–32 | `CellNew`, `CellGet`, `CellSet` | Shared cells for captured mutable bindings (rejected in this build, as are cell capture slots). |
+| 30–32 | `CellNew dst, src, ty`, `CellGet dst, cell`, `CellSet cell, src` | Cells for captured mutable bindings: a new cell holding a copy of `src` (its element type `ty` must be function-free), a copy of a cell's content, a new content of exactly the element type. One step each. A cell is an internal reference: it may only be moved, read or written by these instructions, and captured by a cell slot; every other use is rejected (`CellMisuse`). Generic functions may not use cells yet. |
 | 33 | `LoadSelf dst` | The active callee: in a plain function, its own plain function value; in a closure body, the closure instance that was called. It is held by the frame, never stored in a heap object. |
 
 ## Module model

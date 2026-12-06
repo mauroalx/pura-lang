@@ -2149,10 +2149,10 @@ fn acceptance_reserved_type_expression_tags_are_rejected() {
     // longer an unknown tag (here the bytes that follow are not a well-formed function type).
     let mut x = a.clone();
     x[diffs[0]] = 0x09;
-    assert!(!matches!(
-        crate::decode(&x),
-        Err(crate::DecodeError::UnknownTypeExprTag { .. })
-    ));
+    assert_ne!(
+        crate::decode(&x).unwrap_err(),
+        crate::DecodeError::UnknownTypeExprTag { value: 0x09 }
+    );
 }
 
 #[test]
@@ -2479,9 +2479,11 @@ fn symbolic_application_depth_exact_boundary() {
 }
 
 #[test]
-fn non_generic_function_open_table_must_be_empty() {
-    // v4 function layout: a function without type parameters has `n_type_exprs = 0`, also for a module built
-    // directly (not decoded). An empty table verifies; one entry is rejected, naming the function.
+fn non_generic_function_type_table_holds_only_closed_entries() {
+    // A function without type parameters may carry a type table of closed entries (used by `CellNew`), also in a
+    // module built directly (not decoded). Closed entries verify, used or not — an unused entry is still validated
+    // and charged; an entry mentioning a type parameter is rejected, naming the function, before the table is
+    // otherwise examined; a closed but malformed entry gets its own error.
     let boxd = rec("Box", vec![NONE], vec![p(0)]);
     let main = func("main", vec![], vec![], unit(), 1, vec![ret_unit()]);
     let f = func("f", vec![], vec![int()], unit(), 1, vec![ret_unit()]);
@@ -2489,11 +2491,20 @@ fn non_generic_function_open_table_must_be_empty() {
         ok(&module(vec![boxd.clone()], vec![main.clone(), f.clone()])),
         0
     );
+    for table in [vec![app(0, vec![int()])], vec![int()]] {
+        let mut g = f.clone();
+        g.type_exprs = table;
+        assert!(run(
+            &module(vec![boxd.clone()], vec![main.clone(), g]),
+            &VerifyLimits::default()
+        )
+        .0
+        .is_ok());
+    }
     for table in [
-        vec![app(0, vec![int()])],
-        vec![int()],
-        // An entry that would itself be malformed (unknown base): the table is rejected first.
-        vec![app(99, vec![])],
+        vec![p(0)],
+        vec![app(0, vec![p(0)])],
+        vec![int(), app(0, vec![p(0)])],
     ] {
         let mut g = f.clone();
         g.type_exprs = table;
@@ -2502,8 +2513,10 @@ fn non_generic_function_open_table_must_be_empty() {
             VerifyError::OpenTableInNonGeneric { func: 1 }
         );
     }
-    // A generic function keeps its open table: the same entry on `mk<T>`, named by an open construction.
-    let mut generic = module(vec![boxd], vec![generic_with_closed_open_construction()]);
-    generic.consts.intern(crate::Const::Int(1));
-    assert_eq!(ok(&generic), 0);
+    let mut g = f.clone();
+    g.type_exprs = vec![app(99, vec![])];
+    assert_ne!(
+        err(&module(vec![boxd.clone()], vec![main.clone(), g])),
+        VerifyError::OpenTableInNonGeneric { func: 1 }
+    );
 }
