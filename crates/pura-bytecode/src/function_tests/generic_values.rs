@@ -555,3 +555,50 @@ fn an_open_function_type_provides_equality_and_printing_only() {
         "{e:?}"
     );
 }
+
+#[test]
+fn a_closed_function_type_has_one_representation_in_a_generic_scope() {
+    // g<T>(f: fn(Int) -> Int) passes `f` — and a value of `inc` made in its body — to the non-generic
+    // apply(f: fn(Int) -> Int). A closed function type is the frozen entry in a generic scope too, so both arguments
+    // have exactly the parameter's type.
+    let apply = plain(
+        "apply",
+        vec![fty(vec![int()], int()), int()],
+        int(),
+        2,
+        vec![call_ind(1, 1, 0), ret(1)],
+    );
+    let g = generic(
+        plain(
+            "g",
+            vec![fty(vec![int()], int())],
+            unit(),
+            3,
+            vec![
+                Instr::Move {
+                    dst: Reg(1),
+                    src: Reg(0),
+                },
+                load(2, 0),
+                call(1, 1, 2, 1, vec![]),
+                make_func(1, 3, vec![]),
+                load(2, 0),
+                call(1, 1, 2, 1, vec![]),
+                ret_unit(),
+            ],
+        ),
+        1,
+    );
+    let mut m = module(
+        vec![],
+        vec![],
+        vec![
+            plain("main", vec![], unit(), 1, vec![ret_unit()]),
+            apply,
+            g,
+            inc(),
+        ],
+    );
+    m.consts.intern(Const::Int(1));
+    assert_eq!(run(&m, &VerifyLimits::default()).0, Ok(()));
+}

@@ -9386,6 +9386,7 @@ mod generic_value_tests {
         fn twice<T>(f: fn(T) -> T) -> fn(T) -> T { return fn(x: T) -> T { return f(f(x)) } }\n\
         fn ident<T>(x: T) -> T { return x }\n\
         fn wrap<T>(x: T) -> fn(Box<T>) -> Box<T> { return ident::<Box<T>> }\n\
+        fn boxed<T>(f: fn(T) -> T) -> Box<fn(T) -> T> { return Box { v: f } }\n\
         fn inc(x: Int) -> Int { return x + 1 }\n\
         fn main() { let t = twice::<Int>(inc)\n let w = wrap::<Bool>(true)\n print(ap::<Int>(t, 1)) }\n";
 
@@ -9402,7 +9403,11 @@ mod generic_value_tests {
             }
         }
         for i in m.instances() {
-            assert!(i.args.iter().all(|a| !a.is_symbolic()));
+            assert!(
+                i.args.iter().all(|a| !a.is_symbolic()),
+                "a concrete instance holds a symbolic argument: {:?}",
+                i.args
+            );
         }
         let names: Vec<(&str, usize)> = m
             .generic_funcs()
@@ -9410,10 +9415,17 @@ mod generic_value_tests {
             .map(|g| (g.name.as_str(), g.open_funcs.len()))
             .collect();
         // ap: fn(T) -> T. twice: fn(T) -> T (shared by the signature, the closure and its type). ident: none.
-        // wrap: fn(Box<T>) -> Box<T> (the return type and the value's type are one entry).
+        // wrap: fn(Box<T>) -> Box<T> (the return type and the value's type are one entry). boxed: fn(T) -> T, also as
+        // the argument of the open application `Box<fn(T) -> T>`.
         assert_eq!(
             names,
-            vec![("ap", 1), ("twice", 1), ("ident", 0), ("wrap", 1)]
+            vec![
+                ("ap", 1),
+                ("twice", 1),
+                ("ident", 0),
+                ("wrap", 1),
+                ("boxed", 1)
+            ]
         );
     }
 
