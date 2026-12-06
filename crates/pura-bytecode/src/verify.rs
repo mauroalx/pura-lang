@@ -403,7 +403,9 @@ pub struct VerifyLimits {
     // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
     // Each is a controlled, charge-before-work aggregate. The decoder enforces the decode side of
     // L1/L3/L4/L5/L10; the verifier re-checks everything (it trusts no source) plus the generated side.
-    /// **L1** — maximum type parameters per definition/function (default 16).
+    /// **L1** — maximum type parameters per definition/function (default 16; at most
+    /// [`MAX_SUPPORTED_TYPE_PARAMS_PER_DECL`](crate::MAX_SUPPORTED_TYPE_PARAMS_PER_DECL), otherwise
+    /// [`VerifyError::UnsupportedLimit`] before any module-dependent work).
     pub max_type_params_per_decl: u32,
     /// **L3** — maximum distinct concrete instances of generic definitions in the frozen universe
     /// (serialized + closure-built). The trivial instance `App(d, [])` of a non-generic definition does not
@@ -1125,6 +1127,13 @@ pub(crate) fn verify_impl<'a>(
                 supported_max,
             });
         }
+    }
+    if limits.max_type_params_per_decl > u32::from(crate::MAX_SUPPORTED_TYPE_PARAMS_PER_DECL) {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_type_params_per_decl",
+            configured: u64::from(limits.max_type_params_per_decl),
+            supported_max: u64::from(crate::MAX_SUPPORTED_TYPE_PARAMS_PER_DECL),
+        });
     }
     if limits.max_captures_per_closure > crate::MAX_SUPPORTED_CAPTURES_PER_CLOSURE {
         return Err(VerifyError::UnsupportedLimit {

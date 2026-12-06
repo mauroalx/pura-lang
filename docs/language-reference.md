@@ -489,7 +489,7 @@ called. This is the only behavior change for previously accepted programs.
 expected type as listed in §13.2, never from later uses of the value. `match` on a generic enum inside a generic
 function (an open application such as `Step<T>`) is not supported (`E0030`), whatever its payloads. Very long
 expressions and assignment paths are bounded by the register, instruction and verifier budgets. See
-[`known-limitations.md`](known-limitations.md) (KL-A2-01 to KL-A2-06).
+[`known-limitations.md`](known-limitations.md) (KL-A2-01 to KL-A2-07).
 
 ## References
 

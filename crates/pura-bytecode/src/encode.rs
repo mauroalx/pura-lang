@@ -47,6 +47,11 @@ pub const MAX_FORMAT_FIELD: u64 = u32::MAX as u64;
 /// such a host-built value recurses and is the host's responsibility.
 pub const MAX_SUPPORTED_INSTANTIATION_DEPTH: u32 = 256;
 
+/// The supported ceiling of the configurable type-parameter limit per declaration (L1) of [`DecodeLimits`] and
+/// [`VerifyLimits`](crate::VerifyLimits), equal to its default. A configuration above it is rejected before any input
+/// is processed (or, by the verifier, before any module-dependent work); it is never clamped.
+pub const MAX_SUPPORTED_TYPE_PARAMS_PER_DECL: u16 = 16;
+
 /// The hard ceiling of the configurable capture-slot limit (L14) of [`DecodeLimits`] and
 /// [`VerifyLimits`](crate::VerifyLimits). A configuration above it is rejected before any input is processed.
 pub const MAX_SUPPORTED_CAPTURES_PER_CLOSURE: u16 = 4096;
@@ -197,7 +202,8 @@ pub struct DecodeLimits {
     pub max_variant_payloads: u16,
 
     // ---- v4 generics (A1.3; ratified initial Alpha defaults) -------------------------
-    /// **L1** — maximum type parameters per definition/function (default 16).
+    /// **L1** — maximum type parameters per definition/function (default 16; at most
+    /// [`MAX_SUPPORTED_TYPE_PARAMS_PER_DECL`], otherwise [`DecodeError::UnsupportedLimit`] before any input is read).
     pub max_type_params_per_decl: u16,
     /// **L3** — maximum serialized instance-table entries that apply a generic definition (default 4096).
     /// The trivial entry `App(d, [])` of a non-generic definition does not count; the table may hold at
@@ -1159,6 +1165,13 @@ pub fn decode_with_limits(
             what: "max_instantiation_depth",
             configured: u64::from(limits.max_instantiation_depth),
             supported_max: u64::from(MAX_SUPPORTED_INSTANTIATION_DEPTH),
+        });
+    }
+    if limits.max_type_params_per_decl > MAX_SUPPORTED_TYPE_PARAMS_PER_DECL {
+        return Err(DecodeError::UnsupportedLimit {
+            what: "max_type_params_per_decl",
+            configured: u64::from(limits.max_type_params_per_decl),
+            supported_max: u64::from(MAX_SUPPORTED_TYPE_PARAMS_PER_DECL),
         });
     }
     if limits.max_captures_per_closure > MAX_SUPPORTED_CAPTURES_PER_CLOSURE {

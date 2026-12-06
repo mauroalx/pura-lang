@@ -2471,3 +2471,61 @@ fn a_non_generic_table_is_checked_for_parameters_by_its_charged_walk() {
         DecodeError::InstantiationTooDeep
     );
 }
+
+#[test]
+fn the_type_parameter_limit_has_a_supported_ceiling() {
+    // L1's supported ceiling equals its default (16). The ceiling itself is accepted on both layers (a module with a
+    // 16-parameter declaration verifies under it); 17 and the largest representable value are configuration errors
+    // reported before any input is read or any module-dependent work, never clamped; lower values stay valid.
+    assert_eq!(MAX_SUPPORTED_TYPE_PARAMS_PER_DECL, 16);
+    assert_eq!(DecodeLimits::default().max_type_params_per_decl, 16);
+    assert_eq!(VerifyLimits::default().max_type_params_per_decl, 16);
+    let mut g = plain("g", vec![], unit(), 1, vec![ret_unit()]);
+    g.generic_params = vec![CapabilityBits::empty(); 16];
+    let m = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit()]), g],
+    );
+    let bytes = encode(&m).unwrap();
+    let dl = |n: u16| DecodeLimits {
+        max_type_params_per_decl: n,
+        ..DecodeLimits::default()
+    };
+    let vl = |n: u32| VerifyLimits {
+        max_type_params_per_decl: n,
+        ..VerifyLimits::default()
+    };
+    assert!(decode_with_limits(&bytes, &dl(16)).is_ok());
+    assert_eq!(run(&m, &vl(16)).0, Ok(()));
+    for n in [17, u16::MAX] {
+        // Rejected even for an empty (invalid) input: the configuration is checked first.
+        assert_eq!(
+            decode_with_limits(&[], &dl(n)).unwrap_err(),
+            DecodeError::UnsupportedLimit {
+                what: "max_type_params_per_decl",
+                configured: u64::from(n),
+                supported_max: 16
+            }
+        );
+    }
+    for n in [17, u32::MAX] {
+        assert_eq!(
+            run(&m, &vl(n)).0,
+            Err(VerifyError::UnsupportedLimit {
+                what: "max_type_params_per_decl",
+                configured: u64::from(n),
+                supported_max: 16
+            })
+        );
+    }
+    // A lower configuration still bounds declarations exactly.
+    assert!(matches!(
+        decode_with_limits(&bytes, &dl(15)).unwrap_err(),
+        DecodeError::TooManyTypeParams { .. }
+    ));
+    assert!(matches!(
+        run(&m, &vl(15)).0,
+        Err(VerifyError::TooManyTypeParams { .. })
+    ));
+}

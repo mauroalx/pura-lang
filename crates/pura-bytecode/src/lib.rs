@@ -30,7 +30,7 @@ pub mod encode;
 pub use encode::{
     decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError, MAX_FORMAT_FIELD,
     MAX_SUPPORTED_CAPTURES_PER_CLOSURE, MAX_SUPPORTED_FUNCTION_TYPE_PARAMS,
-    MAX_SUPPORTED_INSTANTIATION_DEPTH,
+    MAX_SUPPORTED_INSTANTIATION_DEPTH, MAX_SUPPORTED_TYPE_PARAMS_PER_DECL,
 };
 
 pub mod verify;

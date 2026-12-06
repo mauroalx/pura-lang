@@ -62,6 +62,11 @@
   above their defaults (exported as `MAX_SUPPORTED_*`). A larger value is rejected with `VerifyError::UnsupportedLimit`
   before the module is examined, never clamped. Lower values and the defaults behave as before; a caller that configured
   higher values must lower them.
+- **Compatibility: the type-parameter limit has a supported ceiling.** `DecodeLimits::max_type_params_per_decl` and
+  `VerifyLimits::max_type_params_per_decl` (16 type parameters per declaration by default) may no longer be configured
+  above 16 (exported as `MAX_SUPPORTED_TYPE_PARAMS_PER_DECL`). A larger value is rejected with `UnsupportedLimit` before
+  any input is read (decoder) or before the module is examined (verifier), never clamped. Lower values and the default
+  behave as before. The ceiling bounds the per-step work of lookups keyed by a value's type arguments.
 - **Compatibility: verifier work limits have supported ceilings.** `VerifyLimits::max_fixpoint_work` and
   `VerifyLimits::max_total_instructions` may no longer be configured above their defaults (67,108,864 and
   4,194,304, exported as `MAX_SUPPORTED_FIXPOINT_WORK` and `MAX_SUPPORTED_TOTAL_INSTRUCTIONS`). A larger value is
