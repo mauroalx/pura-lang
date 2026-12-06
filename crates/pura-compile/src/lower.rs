@@ -470,10 +470,17 @@ pub fn lower_module_with_budget(
     )
 }
 
-/// Type-expression nodes (L5) of a closed-table entry, in the decoder's unit: `1 + p`, with `p` the primitive
-/// arguments (a reference names an entry already counted).
+/// Type-expression nodes (L5) of a serialized closed-table entry, in the decoder's unit (a reference names an entry
+/// already counted).
 fn closed_entry_nodes(e: &ClosedEntry) -> u64 {
-    1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64
+    match e {
+        // A serialized instance charges no L5 node (the v4 rule; it is bounded by L3 and L10).
+        ClosedEntry::Instance(_) => 0,
+        // A function type charges `1 + p` (`p` = primitive parameters and return).
+        ClosedEntry::Func(_) => {
+            1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64
+        }
+    }
 }
 
 /// The substitution-work (L7) budget left to lowering: the analysis layer's limit minus what semantic
@@ -665,8 +672,8 @@ pub(crate) fn lower_module_with_budgets(
             }),
         };
         match entry {
-            // Each closed entry consumes `1 + p` nodes of the module's type-expression budget (the decoder's
-            // unit for a closed entry), charged before it is emitted.
+            // Each closed entry consumes the decoder's L5 charge for it — `1 + p` for a function type, none for an
+            // instance — charged before it is emitted.
             Some(e) => {
                 if tm.charge_nodes(closed_entry_nodes(&e)) {
                     module.closed.push(e);
@@ -3049,10 +3056,12 @@ mod tests {
                 _ => 1,
             }
         }
-        // v5: every closed-table entry counts `1 + p` nodes (`p` = primitive arguments).
+        // v5: a closed-table function type counts `1 + p` nodes (`p` = primitive parameters and return); a
+        // serialized instance counts none (the inherited rule).
         let mut n: u64 = m
             .closed
             .iter()
+            .filter(|e| matches!(e, ClosedEntry::Func(_)))
             .map(|e| 1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64)
             .sum();
         for d in &m.type_defs {
@@ -3154,15 +3163,14 @@ mod tests {
                 vec!["semantic:E0031".to_string()]
             );
         }
-        // Under the default budget (65,536), nesting 14 fits and 15 does not. `dup_chain(n)` serializes the
-        // call type arguments `Pair^k<Int>` for k < n as trees, Σ (2^(k+1) − 1) = 2^(n+1) − n − 2 nodes, plus
-        // the fixed signature and slot nodes, plus (v5) `1 + p` per closed-table entry — the `n` instances
-        // `Pair^k<Int>` (3 nodes for the innermost, 1 for each other) and `App(d, [])` entries. For n = 15 the
-        // trees alone are 65,519 nodes and the closed entries push the module past the budget; in v4, whose
-        // serialized instance table was not charged, the boundary was 15/16.
-        assert!(!lower(&dup_chain(14)).diagnostics.has_errors());
+        // Under the default budget (65,536), nesting 15 fits and 16 does not — the inherited boundary.
+        // `dup_chain(n)` serializes the call type arguments `Pair^k<Int>` for k < n as trees,
+        // Σ (2^(k+1) − 1) = 2^(n+1) − n − 2 nodes, plus 10 fixed signature and slot nodes; its closed table holds
+        // only instances, which charge no node (serialized instance entries keep the inherited accounting). So
+        // n = 15 needs 65,519 + 10 = 65,529 nodes (7 to spare) and n = 16 needs 131,054 + 10 = 131,064.
+        assert!(!lower(&dup_chain(15)).diagnostics.has_errors());
         assert_eq!(
-            lower(&dup_chain(15)).diagnostics.semantic_ids(),
+            lower(&dup_chain(16)).diagnostics.semantic_ids(),
             vec!["semantic:E0031".to_string()]
         );
     }

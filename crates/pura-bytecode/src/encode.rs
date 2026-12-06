@@ -1222,12 +1222,19 @@ pub fn decode_with_limits(
     // L3 counts applications of generic definitions only: neither the trivial entry `App(d, [])` of a
     // non-generic definition `d` nor a function-type entry consumes it. Every other instance entry counts,
     // including malformed ones (an unknown base, or arguments on a non-generic base), which the verifier
-    // rejects anyway. Every entry charges at least one L5 node (and three L10 bytes) when its header is read,
-    // before anything is stored, so the declared count is bounded by the remaining L5 budget **before any entry
-    // is read**: a count that cannot fit is rejected outright. The table grows only with the bytes present.
+    // rejects anyway. Every entry's header charges at least three L10 metadata bytes when it is read (an
+    // instance header 7, a function-type header 3), before anything is stored, so the declared count is bounded by
+    // the remaining L10 budget / 3 **before any entry is read**: a count that cannot fit is rejected outright. No
+    // capacity is reserved from the declared count; the table grows only with the bytes present. (A serialized
+    // instance entry is not charged to L5, the v4 rule; a function-type entry is: `1 + p`.)
     let n_closed = r.u32()?;
-    if u64::from(n_closed) > limits.max_type_expr_nodes.saturating_sub(acct.te_nodes) {
-        return Err(DecodeError::TypeExprBudget);
+    if u64::from(n_closed)
+        > limits
+            .max_generic_metadata_bytes
+            .saturating_sub(acct.meta_bytes)
+            / MIN_CLOSED_ENTRY_META
+    {
+        return Err(DecodeError::MetadataBudget);
     }
     let mut closed: Vec<ClosedEntry> = Vec::new();
     let mut seen: std::collections::HashSet<ClosedEntry> = std::collections::HashSet::new();
@@ -1441,10 +1448,16 @@ fn dec_closed_arg(
     r: &mut Reader,
     acct: &mut GenAcct,
     self_idx: u32,
+    charges_nodes: bool,
 ) -> Result<ClosedArg, DecodeError> {
     let tag = r.u8()?;
     if let Some(p) = PrimTy::from_byte(tag) {
-        acct.te_node(1)?;
+        // A primitive argument of a function type is one L5 node; of an instance, metadata only (the v4 rule).
+        if charges_nodes {
+            acct.te_node(1)?;
+        } else {
+            acct.meta(1)?;
+        }
         Ok(ClosedArg::Prim(p))
     } else if tag == ia::CLOSED_REF {
         acct.meta(5)?; // tag + u32; a reference names an entry already charged (no L5 node)
@@ -1462,11 +1475,17 @@ fn dec_closed_arg(
     }
 }
 
+/// The smallest L10 charge of a closed-table entry's header (a function type's kind byte + `u16 n_params`); the
+/// declared table count is pre-bounded by the remaining L10 budget divided by it.
+pub(crate) const MIN_CLOSED_ENTRY_META: u64 = 3;
+
 /// Decode one closed-table entry at serialized index `self_idx` (format v5). The header (kind byte plus the
 /// instance's `u32 base` + `u16 n_args`, or the function type's `u16 n_params`) charges its exact wire
-/// bytes and one L5 node **before** the argument vector is allocated; each argument is charged as read
-/// (`dec_closed_arg`). Exact sizes: instance `7 + Σ args`, function type `3 + Σ params + ret`; L5 `1 + p`
-/// (`p` = primitive arguments). A function type's parameter count is checked against L15 first.
+/// bytes **before** the argument vector is allocated; each argument is charged as read (`dec_closed_arg`).
+/// Exact sizes (L10): instance `7 + Σ args`, function type `3 + Σ params + ret`. L5: a function type charges
+/// `1 + p` (`p` = primitive parameters and return); a serialized instance charges no L5 node — the v4 rule — and
+/// stays bounded by L3 (applications of generic definitions) and L10. A function type's parameter count is checked
+/// against L15 first.
 fn dec_closed_entry(
     r: &mut Reader,
     acct: &mut GenAcct,
@@ -1475,12 +1494,12 @@ fn dec_closed_entry(
     let kind = r.u8()?;
     match kind {
         ck::INSTANCE => {
-            acct.te_node(7)?; // kind + u32 base + u16 n_args
+            acct.meta(7)?; // kind + u32 base + u16 n_args
             let base = r.u32()?;
             let n_args = r.u16()?;
             let mut args = Vec::new();
             for _ in 0..n_args {
-                args.push(dec_closed_arg(r, acct, self_idx)?);
+                args.push(dec_closed_arg(r, acct, self_idx, false)?);
             }
             Ok(ClosedEntry::Instance(InstanceEntry { base, args }))
         }
@@ -1492,9 +1511,9 @@ fn dec_closed_entry(
             }
             let mut params = Vec::new();
             for _ in 0..n_params {
-                params.push(dec_closed_arg(r, acct, self_idx)?);
+                params.push(dec_closed_arg(r, acct, self_idx, true)?);
             }
-            let ret = dec_closed_arg(r, acct, self_idx)?;
+            let ret = dec_closed_arg(r, acct, self_idx, true)?;
             Ok(ClosedEntry::Func(FuncTypeEntry { params, ret }))
         }
         other => Err(DecodeError::UnknownClosedKind { value: other }),
@@ -3083,10 +3102,11 @@ mod tests {
     fn decode_generic_budgets_at_exact_boundaries() {
         let bytes = encode(&generic_module(vec![box_int()], CapabilityBits::EQUATABLE)).unwrap();
         assert!(decode(&bytes).is_ok());
-        // L5 = 11 nodes (9 type-expression nodes + the closed entry's 2).
-        assert!(decode_with(&bytes, |l| l.max_type_expr_nodes = 11).is_ok());
+        // L5 = 9 type-expression nodes: the serialized instance entry `Box<Int>` charges no L5 node (the inherited
+        // rule; it is bounded by L3 and L10).
+        assert!(decode_with(&bytes, |l| l.max_type_expr_nodes = 9).is_ok());
         assert_eq!(
-            decode_with(&bytes, |l| l.max_type_expr_nodes = 10).unwrap_err(),
+            decode_with(&bytes, |l| l.max_type_expr_nodes = 8).unwrap_err(),
             DecodeError::TypeExprBudget
         );
         // L10 = 37 generic metadata bytes.
@@ -3511,10 +3531,11 @@ mod tests {
 
     #[test]
     fn instance_table_header_is_bounded_before_any_entry_is_read() {
-        // v5: every closed entry costs at least one L5 node, so the declared closed-table count is checked
-        // against the **remaining** L5 budget before any entry is read. The definitions before the table hold
-        // one node (the `Box` slot `T`); with L5 = 3, a declared count of 2 passes the header (then the
-        // missing bytes are end of input), 3 is the budget error. (L3 still counts applications of generic
+        // v5: every closed entry's header charges at least 3 L10 bytes, so the declared closed-table count is
+        // checked against the **remaining** L10 budget / 3 before any entry is read. The definitions before the
+        // table charge 3 bytes (the `Box` slot `T`, a `Param`). With L10 = 3 + 3·2 = 9, a declared count of 2
+        // passes the header (then the missing bytes are end of input), 3 is the budget error. L5 does not bound
+        // the count (serialized instances charge no L5 node). (L3 still counts applications of generic
         // definitions entry by entry; see the L3 tests.)
         let a = encode(&l3_mixed_module(vec![])).unwrap();
         let b = encode(&l3_mixed_module(vec![trivial(0)])).unwrap();
@@ -3525,22 +3546,38 @@ mod tests {
             v.extend_from_slice(&n.to_le_bytes());
             v
         };
+        // The 3 bytes charged before the table: 2 is a budget error before the table, 3 reaches it.
         assert_eq!(
-            decode_with(&header_only(2), |l| l.max_type_expr_nodes = 3).unwrap_err(),
+            decode_with(&header_only(0), |l| l.max_generic_metadata_bytes = 2).unwrap_err(),
+            DecodeError::MetadataBudget
+        );
+        assert_eq!(
+            decode_with(&header_only(0), |l| l.max_generic_metadata_bytes = 3).unwrap_err(),
             DecodeError::UnexpectedEof
         );
         assert_eq!(
-            decode_with(&header_only(3), |l| l.max_type_expr_nodes = 3).unwrap_err(),
-            DecodeError::TypeExprBudget
+            decode_with(&header_only(2), |l| l.max_generic_metadata_bytes = 9).unwrap_err(),
+            DecodeError::UnexpectedEof
         );
         assert_eq!(
-            decode_with(&header_only(u32::MAX), |l| l.max_type_expr_nodes = u64::MAX).unwrap_err(),
+            decode_with(&header_only(3), |l| l.max_generic_metadata_bytes = 9).unwrap_err(),
+            DecodeError::MetadataBudget
+        );
+        assert_eq!(
+            decode_with(&header_only(3), |l| l.max_type_expr_nodes = 1).unwrap_err(),
+            DecodeError::UnexpectedEof,
+            "L5 does not bound the declared count"
+        );
+        assert_eq!(
+            decode_with(&header_only(u32::MAX), |l| l.max_generic_metadata_bytes =
+                u64::MAX)
+            .unwrap_err(),
             DecodeError::UnexpectedEof,
             "the remaining-budget bound does not overflow"
         );
         assert_eq!(
             decode(&header_only(u32::MAX)).unwrap_err(),
-            DecodeError::TypeExprBudget,
+            DecodeError::MetadataBudget,
             "a huge declared count is rejected before any entry is read"
         );
     }

@@ -222,8 +222,10 @@ closure-generated instances.
   counts toward L6). `LoadSelf` in a non-generic plain function `f` is typed `Sig(f, ∅)`, which is interned for every
   function whose body uses `LoadSelf`. These are exactly the identities execution can require (a function value exists only through
   `MakeFunc` or `LoadSelf`), so the VM resolves every function type by lookup, never by creation.
-- **Accounting.** Closed entries, serialized or generated, charge L5 `1 + p` and their exact L10 size before they
-  are accepted; every interning attempt of a generated entry charges L7 `1 + n` before hashing (a hit is never free);
+- **Accounting.** Closed entries charge their exact L10 size before they are accepted. L5: a function type charges
+  `1 + p` on every path; an instance charges `1 + p` when the verifier generates it and nothing when it is serialized
+  or directly constructed (bounded by L3 and L10). A directly constructed table longer than the remaining L10 budget
+  allows (at least 3 bytes per entry) is rejected before any per-entry storage is reserved; every interning attempt of a generated entry charges L7 `1 + n` before hashing (a hit is never free);
   function-type parameter counts are checked against L15 at every insertion point.
 
 ## Known gaps (documented, not silent)

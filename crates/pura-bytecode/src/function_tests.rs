@@ -1103,9 +1103,11 @@ fn function_capabilities_are_equatable_and_printable_only() {
 
 /// A mixed closed table (instances and a function type): typedefs `Box<T>{v: T}` and `Pair<A, B>{a: A, b: B}`;
 /// entries `E0 = Box<Int>` (8 bytes / 2 nodes), `E1 = fn(Int) -> E0` (3 + 1 + 5 = 9 / 2), `E2 = Pair<E1, Bool>`
-/// (7 + 5 + 1 = 13 / 2): 30 bytes and 6 nodes for the closed table. Every other charged structure, by the
-/// unit table: the slot `Box.v` = `Param` (3 bytes, 1 node); `Pair.a`, `Pair.b` = `Param` each (3, 1); `main`'s
-/// return `Unit` (1, 1). Total `T₁₀ = 30 + 3 + 6 + 1 = 40`, `T₅ = 6 + 1 + 2 + 1 = 10`.
+/// (7 + 5 + 1 = 13 / 2): 30 bytes for the closed table. Serialized L5: only the function type `E1` charges its
+/// `1 + p` = 2 nodes; the serialized instances `E0` and `E2` charge none (the v4 rule, kept by the ratified
+/// accounting; a *generated* instance would charge `1 + p`). Every other charged structure, by the unit table: the
+/// slot `Box.v` = `Param` (3 bytes, 1 node); `Pair.a`, `Pair.b` = `Param` each (3, 1); `main`'s return `Unit`
+/// (1, 1). Total `T₁₀ = 30 + 3 + 6 + 1 = 40`, `T₅ = 2 + 1 + 2 + 1 = 6`.
 fn mixed_table_module() -> BytecodeModule {
     module(
         vec![
@@ -1143,15 +1145,18 @@ fn mixed_table_module() -> BytecodeModule {
 
 #[test]
 fn mixed_closed_table_is_charged_exactly_on_both_entry_paths() {
-    use crate::verify_generic::{entry_nodes, entry_wire};
+    use crate::verify_generic::{entry_nodes, entry_wire, serialized_entry_nodes};
     let m = mixed_table_module();
-    let sizes: Vec<(u64, u64)> = m
+    // (exact wire bytes, generated-entry L5, serialized-entry L5) per entry.
+    let sizes: Vec<(u64, u64, u64)> = m
         .closed
         .iter()
-        .map(|e| (entry_wire(e), entry_nodes(e)))
+        .map(|e| (entry_wire(e), entry_nodes(e), serialized_entry_nodes(e)))
         .collect();
-    assert_eq!(sizes, vec![(8, 2), (9, 2), (13, 2)]);
-    let (t10, t5) = (40u64, 10u64);
+    assert_eq!(sizes, vec![(8, 2, 0), (9, 2, 2), (13, 2, 0)]);
+    // T₅ = 6 discriminates the accounting: charging the serialized instances (`1 + p` each) would need 10, and
+    // not charging the function type would accept 5.
+    let (t10, t5) = (40u64, 6u64);
     // Decoder path.
     let bytes = encode(&m).unwrap();
     let dl = |b: u64, n: u64| DecodeLimits {
@@ -1188,6 +1193,15 @@ fn mixed_closed_table_is_charged_exactly_on_both_entry_paths() {
         run(&m, &vl(t10, t5 - 1)).0,
         Err(VerifyError::TypeExprBudget)
     );
+    // The table pre-bound of a directly constructed module: before the 3 entries, 10 L10 bytes are charged (the
+    // definitions and signature); every entry charges at least 3. With 10 + 3·3 − 1 = 18 the table is rejected
+    // before any entry is charged (L10 stays at 10); with 19 it passes the pre-bound and fails on an entry (L10 has
+    // grown past 10).
+    let (r, st) = run(&m, &vl(18, t5));
+    assert_eq!((r, st.l10), (Err(VerifyError::MetadataBudget), 10));
+    let (r, st) = run(&m, &vl(19, t5));
+    assert_eq!(r, Err(VerifyError::MetadataBudget));
+    assert!(st.l10 > 10, "{}", st.l10);
 }
 
 /// `answer<T>() -> Int`; `main` makes `answer::<Int>` at `sites` sites.
@@ -1240,4 +1254,44 @@ fn generated_duplicates_charge_interning_twice_and_retention_once() {
     let v2 = verify(&m2, &reg).unwrap();
     assert_eq!(v1.frozen_instances(), v2.frozen_instances());
     assert_eq!(v1.generated_instances(), 1);
+}
+
+#[test]
+fn a_generated_instance_charges_l5_and_the_same_serialized_instance_does_not() {
+    // `f(x: Box<Int>)`. Generated path: the closed table is empty, so the verifier interns `Box<Int>` from the
+    // signature (`1 + p` = 2 L5 nodes). Serialized path: the table holds `Box<Int>`, which charges no L5 node (the
+    // inherited rule) and the signature's interning attempt is a hit. Identical L10, L5 differing by exactly 2.
+    let gen = module(
+        vec![TypeDef::Record {
+            name: "Box".into(),
+            params: vec![CapabilityBits::empty()],
+            fields: vec![("v".into(), TypeExpr::Param(0))],
+        }],
+        vec![],
+        vec![
+            plain("main", vec![], unit(), 1, vec![ret_unit()]),
+            plain("f", vec![app(0, vec![int()])], unit(), 2, vec![ret_unit()]),
+        ],
+    );
+    let mut ser = gen.clone();
+    ser.closed = vec![ClosedEntry::Instance(InstanceEntry {
+        base: 0,
+        args: vec![ClosedArg::Prim(PrimTy::Int)],
+    })];
+    let (rg, sg) = run(&gen, &VerifyLimits::default());
+    let (rs, ss) = run(&ser, &VerifyLimits::default());
+    assert_eq!((rg, rs), (Ok(()), Ok(())));
+    assert_eq!(sg.l5, ss.l5 + 2, "generated {} serialized {}", sg.l5, ss.l5);
+    assert_eq!(sg.l10, ss.l10);
+    // The same serialized module through the decoder charges the same L5 as the verifier's serialized path.
+    let bytes = encode(&ser).unwrap();
+    let dl = |n: u64| DecodeLimits {
+        max_type_expr_nodes: n,
+        ..DecodeLimits::default()
+    };
+    let decoded_l5 = (0..=64u64)
+        .find(|&n| decode_with_limits(&bytes, &dl(n)).is_ok())
+        .expect("decodes within 64 nodes");
+    // The decoder sees only the serialized type expressions (the generated entry does not exist on the wire).
+    assert_eq!(decoded_l5, ss.l5);
 }

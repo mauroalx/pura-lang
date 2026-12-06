@@ -59,11 +59,13 @@ function values:
    (`dst`, `cell`), `CellSet` (`cell`, `src`), `LoadSelf` (`dst`). Opcodes `≥ 34` are unknown.
 
 **Accounting (exact, aggregate per module, checked before the structure is stored).** L5: one node per serialized
-`TypeExpr` node, plus `1 + p` per closed entry (`p` = primitive arguments; a reference names an entry already
-counted). L10: the exact encoded size — `TypeExpr` primitive 1, parameter 3, application header 7, function header
-3, each child by its own rule; closed instance `7 + Σ args`, closed function type `3 + Σ params + ret`, with a
-primitive argument 1 byte and a reference 5. The closed-table count itself is checked against the remaining L5
-budget before any entry is read (each entry needs at least one node).
+`TypeExpr` node, plus `1 + p` per closed **function type** (`p` = primitive parameters and return; a reference names
+an entry already counted). A serialized closed **instance** counts no node, as in format v4: it is bounded by L3
+(applications of generic definitions) and L10. L10: the exact encoded size — `TypeExpr` primitive 1, parameter 3,
+application header 7, function header 3, each child by its own rule; closed instance `7 + Σ args`, closed function
+type `3 + Σ params + ret`, with a primitive argument 1 byte and a reference 5. The closed-table count itself is
+checked against the remaining L10 budget before any entry is read (every entry header costs at least 3 bytes); no
+storage is reserved from the declared count.
 
 ## Format version 4 (previous)
 

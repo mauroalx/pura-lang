@@ -1038,6 +1038,16 @@ pub(crate) fn entry_nodes(e: &ClosedEntry) -> u64 {
     1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64
 }
 
+/// L5 nodes charged for a **serialized** (or directly constructed) closed entry: a function type's
+/// [`entry_nodes`]; an instance charges none (the v4 rule — it is bounded by L3 and L10). The decoder charges the
+/// same amount.
+pub(crate) fn serialized_entry_nodes(e: &ClosedEntry) -> u64 {
+    match e {
+        ClosedEntry::Instance(_) => 0,
+        ClosedEntry::Func(_) => entry_nodes(e),
+    }
+}
+
 impl Frozen {
     /// The canonical form of a closed argument (the kind of a referenced entry is read from the table).
     pub(crate) fn canon_of(&self, a: &ClosedArg) -> Result<Canon, VerifyError> {
@@ -1070,11 +1080,18 @@ impl Frozen {
     }
 
     /// Insert a new canonical entry after checking L4 (depth), L3 (count of applications of generic
-    /// definitions), L5 (`1 + p`) and L10 (exact wire bytes), all before the insertion. Every instance reaching
-    /// here has its arity checked against its base, so non-empty arguments identify an application of a generic
-    /// definition; the trivial `App(d, [])` of a non-generic definition and every function type do not consume
-    /// L3 (they still pay L5 and L10).
-    fn insert(&mut self, entry: ClosedEntry, budget: &mut Budget) -> Result<u32, VerifyError> {
+    /// definitions), L5 and L10 (exact wire bytes), all before the insertion. Every instance reaching here has its
+    /// arity checked against its base, so non-empty arguments identify an application of a generic definition; the
+    /// trivial `App(d, [])` of a non-generic definition and every function type do not consume L3.
+    ///
+    /// L5 (`1 + p`): every function type and every **generated** instance. A **serialized** (or directly
+    /// constructed) instance charges no L5 node — the v4 rule — and stays bounded by L3 and L10.
+    fn insert(
+        &mut self,
+        entry: ClosedEntry,
+        serialized: bool,
+        budget: &mut Budget,
+    ) -> Result<u32, VerifyError> {
         let limits = budget.limits();
         // L15 at the single insertion point: a serialized, directly constructed or generated function type
         // (e.g. the signature identity of a function with many parameters) never exceeds the limit.
@@ -1093,7 +1110,11 @@ impl Frozen {
         {
             return Err(VerifyError::InstantiationBudget);
         }
-        budget.l5(entry_nodes(&entry))?;
+        budget.l5(if serialized {
+            serialized_entry_nodes(&entry)
+        } else {
+            entry_nodes(&entry)
+        })?;
         budget.l10(entry_wire(&entry))?;
         // Closed ids are u32; trivial and function-type entries are not bounded by L3, so the conversion is
         // checked.
@@ -1111,6 +1132,16 @@ impl Frozen {
     /// function-type parameter count within L15, references strictly earlier, no duplicate), preserving ids.
     /// Every entry is charged exactly as the decoder charges it, before it is accepted.
     fn seed(module: &BytecodeModule, budget: &mut Budget) -> Result<Self, VerifyError> {
+        // Every entry charges at least `MIN_CLOSED_ENTRY_META` L10 bytes, so a table longer than the remaining L10
+        // budget allows is rejected before any per-entry storage is reserved (the decoder's pre-bound, applied to a
+        // directly constructed module).
+        let remaining = budget
+            .limits()
+            .max_generic_metadata_bytes
+            .saturating_sub(budget.l10);
+        if module.closed.len() as u64 > remaining / crate::encode::MIN_CLOSED_ENTRY_META {
+            return Err(VerifyError::MetadataBudget);
+        }
         let mut fz = Frozen {
             entries: Vec::with_capacity(module.closed.len()),
             ids: HashMap::with_capacity(module.closed.len()),
@@ -1163,7 +1194,7 @@ impl Frozen {
                     },
                 });
             }
-            fz.insert(e.clone(), budget)?;
+            fz.insert(e.clone(), true, budget)?;
         }
         Ok(fz)
     }
@@ -1180,7 +1211,7 @@ impl Frozen {
         if let Some(&id) = self.ids.get(&entry) {
             return Ok(id);
         }
-        self.insert(entry, budget)
+        self.insert(entry, false, budget)
     }
 }
 
