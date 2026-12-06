@@ -1458,6 +1458,46 @@ fn the_signature_of_a_make_func_in_an_uncalled_generic_function_is_interned() {
 // ---- Supported ceilings of the verifier's aggregate work limits -----------------------------------------------------
 
 #[test]
+fn an_unsupported_work_limit_is_rejected_before_the_module_instruction_count_is_checked() {
+    use crate::verify::MAX_SUPPORTED_FIXPOINT_WORK;
+    // The first check that depends on the module is its total instruction count. A two-instruction module fails it
+    // under a supported limit of one instruction...
+    let two = module(
+        vec![],
+        vec![],
+        vec![plain(
+            "main",
+            vec![],
+            unit(),
+            1,
+            vec![ret_unit(), ret_unit()],
+        )],
+    );
+    let limits = |fixpoint: u64| VerifyLimits {
+        max_total_instructions: 1,
+        max_fixpoint_work: fixpoint,
+        ..VerifyLimits::default()
+    };
+    assert_eq!(
+        run(&two, &limits(MAX_SUPPORTED_FIXPOINT_WORK)).0,
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "total instructions"
+        })
+    );
+    // ...but with an unsupported fixpoint-work limit the configuration is reported instead: it is validated first.
+    for configured in [MAX_SUPPORTED_FIXPOINT_WORK + 1, u64::MAX] {
+        assert_eq!(
+            run(&two, &limits(configured)).0,
+            Err(VerifyError::UnsupportedLimit {
+                what: "max_fixpoint_work",
+                configured,
+                supported_max: MAX_SUPPORTED_FIXPOINT_WORK,
+            })
+        );
+    }
+}
+
+#[test]
 fn work_limit_ceilings_are_enforced_before_any_module_dependent_work() {
     use crate::verify::{MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS};
     assert_eq!(MAX_SUPPORTED_FIXPOINT_WORK, 67_108_864);

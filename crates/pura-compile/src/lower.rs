@@ -3475,6 +3475,21 @@ mod tests {
     }
 
     #[test]
+    fn the_default_instruction_budget_is_the_specified_program_limit() {
+        // Pinned to the specified value, not derived from the code under test: 4,194,304 instructions per program,
+        // the same as the verifier's default and its supported ceiling.
+        assert_eq!(default_max_instructions(), 4_194_304);
+        assert_eq!(
+            default_max_instructions(),
+            pura_bytecode::VerifyLimits::default().max_total_instructions
+        );
+        assert_eq!(
+            default_max_instructions(),
+            pura_bytecode::MAX_SUPPORTED_TOTAL_INSTRUCTIONS
+        );
+    }
+
+    #[test]
     fn instruction_budget_is_exact_and_aggregate_over_the_module() {
         let src =
             "fn f(x: Int) -> Int { return x + 1 + 2 }\nfn g(x: Int) -> Int { return x * 2 }\n\

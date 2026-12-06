@@ -584,3 +584,48 @@ fn call_indirect_charges_its_argument_window_and_environment_copy_exactly() {
         VmError::StepBudgetExceeded { max: 14 }
     );
 }
+
+#[test]
+fn call_indirect_charges_its_arguments_before_allocating_the_callee_frame() {
+    // The callee needs 3 registers but the run allows frames of 2, so creating its frame would fail. With a step
+    // budget that covers the call's base step but not its argument, the budget is exceeded first: the charge
+    // precedes the callee's frame. main { r0 := f; r1 := 5; r1 := r0(r1); return r1 }: MakeFunc 1 + LoadConst 1 +
+    // CallIndirect base 1 = 3 steps, then its argument 1.
+    let f = func("f", vec![int()], int(), 3, vec![ret(0)]);
+    let m = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                2,
+                vec![
+                    make_func(0, 1, vec![]),
+                    load(1, 0),
+                    call_ind(1, 1, 0),
+                    ret(1),
+                ],
+            ),
+            f,
+        ],
+        vec![Const::Int(5)],
+    );
+    let limits = |max_steps: u64| Limits {
+        max_steps,
+        max_frame_registers: 2,
+        ..Limits::default()
+    };
+    assert_eq!(
+        exec_with(&m, 0, &[], &limits(3)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: 3 }
+    );
+    // With the argument paid for, the frame limit is what fails.
+    assert!(matches!(
+        exec_with(&m, 0, &[], &limits(4)).0.unwrap_err(),
+        VmError::FrameTooLarge {
+            requested: 3,
+            max: 2,
+            ..
+        }
+    ));
+}
