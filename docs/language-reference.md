@@ -398,8 +398,9 @@ called. This is the only behavior change for previously accepted programs.
 Closure literals (`fn(x: Int) -> Int { … }` in expression position) are not implemented yet and are rejected
 as before (`S0004`); `|x|` remains a lexical error (`L0005`). Function types that mention a type parameter
 (`fn(T) -> T` inside a generic declaration) and generic function values whose type arguments mention a type
-parameter are not supported yet (`E0031`). See [`known-limitations.md`](known-limitations.md) (KL-A2-01 to
-KL-A2-03).
+parameter are not supported yet (`E0031`). Very long expressions and assignment paths are bounded by the
+register, instruction and verifier budgets. See [`known-limitations.md`](known-limitations.md) (KL-A2-01 to
+KL-A2-05).
 
 ## References
 

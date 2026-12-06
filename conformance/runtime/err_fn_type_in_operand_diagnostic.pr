@@ -1,0 +1,5 @@
+// A diagnostic names function types by their signature: an operator applied to a function value and a Bool.
+fn inc(x: Int) -> Int { return x + 1 }
+fn main() {
+    print(inc == true)
+}

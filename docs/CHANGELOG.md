@@ -27,6 +27,10 @@
 
 ### Changed (A2 functions, in progress)
 
+- **Diagnostics name types as written.** Messages that mention a type now render function types by their
+  signature (`fn(Int) -> Int`) instead of the bare word `function`, and every type rendering in a diagnostic is
+  limited to 64 type nodes, the rest elided as `…`: a short program whose generic types form a large shared
+  structure can no longer make a diagnostic message exponentially long. Diagnostic codes are unchanged.
 - **Compatibility: lexical call resolution.** A call `f(…)` resolves its callee like a value reference: a local
   or parameter named `f` shadows a top-level function `f`. A non-function binding is now `E0007` (previously the
   top-level function was called); a binding of a function type is called. This is the only behavior change for

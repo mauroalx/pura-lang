@@ -409,6 +409,9 @@ fn lvalue_root(e: &Expr) -> Option<&Ident> {
     }
 }
 
+/// The most type nodes a diagnostic renders for one type (see `Analyzer::ty_display`).
+const TY_DISPLAY_NODES: usize = 64;
+
 /// Signature of a declared function.
 struct FuncSig {
     params: Vec<Ty>,
@@ -1779,7 +1782,7 @@ impl Analyzer {
                 format!(
                     "function `{}` must return a value of type `{}` on all paths",
                     f.name.name,
-                    self.current_ret.name()
+                    self.ty_display(self.current_ret)
                 ),
                 f.name.span,
             );
@@ -3261,8 +3264,8 @@ impl Analyzer {
                 codes::ANNOTATION_MISMATCH,
                 format!(
                     "annotation `{}` does not match initializer type `{}`",
-                    decl.name(),
-                    init_ty.name()
+                    self.ty_display(decl),
+                    self.ty_display(init_ty)
                 ),
                 t.span,
             );
@@ -3377,7 +3380,7 @@ impl Analyzer {
         if ty != Ty::Error && ty != Ty::Bool {
             self.error(
                 codes::COND_NOT_BOOL,
-                format!("condition must be `Bool`, found `{}`", ty.name()),
+                format!("condition must be `Bool`, found `{}`", self.ty_display(ty)),
                 cond.span(),
             );
         }
@@ -3411,8 +3414,8 @@ impl Analyzer {
                 codes::ASSIGN_TYPE,
                 format!(
                     "cannot assign `{}` to a field of type `{}`",
-                    value_ty.name(),
-                    target_ty.name()
+                    self.ty_display(value_ty),
+                    self.ty_display(target_ty)
                 ),
                 target.span(),
             );
@@ -3444,9 +3447,9 @@ impl Analyzer {
                 codes::ASSIGN_TYPE,
                 format!(
                     "cannot assign `{}` to variable `{}` of type `{}`",
-                    value_ty.name(),
+                    self.ty_display(value_ty),
                     target.name,
-                    res.ty.name()
+                    self.ty_display(res.ty)
                 ),
                 target.span,
             );
@@ -3462,8 +3465,8 @@ impl Analyzer {
                 codes::RETURN_TYPE,
                 format!(
                     "return type mismatch: expected `{}`, found `{}`",
-                    expected.name(),
-                    ty.name()
+                    self.ty_display(expected),
+                    self.ty_display(ty)
                 ),
                 span,
             );
@@ -3650,8 +3653,8 @@ impl Analyzer {
                         i,
                         enum_name.name,
                         variant.name,
-                        pty.name(),
-                        aty.name()
+                        self.ty_display(pty),
+                        self.ty_display(*aty)
                     ),
                     *aspan,
                 );
@@ -3894,8 +3897,8 @@ impl Analyzer {
                             format!(
                                 "field `{}` expects `{}`, found `{}`",
                                 dname,
-                                dty.name(),
-                                vty.name()
+                                self.ty_display(*dty),
+                                self.ty_display(*vty)
                             ),
                             *vspan,
                         );
@@ -4070,66 +4073,85 @@ impl Analyzer {
     /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Depth-
     /// capped so a (separately-rejected) cyclic instance cannot diverge here. 64 exceeds the ratified max
     /// instantiation depth (L4=32), so a well-formed type always renders fully.
+    /// The type `ty` as written in source (`Pair<Int, Bool>`, `fn(Int) -> Int`), for diagnostics. Types are shared
+    /// DAGs whose tree form can be exponentially large, so at most [`TY_DISPLAY_NODES`] type nodes are rendered;
+    /// the rest of the type is elided as `…`. Rendering work, output size and recursion depth are bounded by that
+    /// budget.
     fn ty_display(&self, ty: Ty) -> String {
-        self.ty_display_b(ty, 64)
+        let mut left = TY_DISPLAY_NODES;
+        let mut out = String::new();
+        self.ty_display_into(ty, &mut left, &mut out);
+        out
     }
 
-    fn ty_display_b(&self, ty: Ty, budget: usize) -> String {
+    fn ty_display_into(&self, ty: Ty, left: &mut usize, out: &mut String) {
+        if *left == 0 {
+            out.push('…');
+            return;
+        }
+        *left -= 1;
         match ty {
-            Ty::Instance(id) if budget > 0 => {
+            Ty::Instance(id) => {
                 let inst = &self.instances[id as usize];
                 let base = match inst.base {
-                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
-                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                    GenericBase::Record(r) => &self.generic_records[r as usize].name,
+                    GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
                 };
-                let args = inst
-                    .args
-                    .iter()
-                    .map(|&a| self.ty_display_b(a, budget - 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{base}<{args}>")
+                out.push_str(base);
+                self.ty_display_list(&inst.args, '<', '>', left, out);
             }
-            Ty::Instance(_) => "<recursive>".to_string(),
-            Ty::OpenApp(id) if budget > 0 => {
+            Ty::OpenApp(id) => {
                 let open = &self.open_apps[id as usize];
                 let base = match open.base {
-                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
-                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                    GenericBase::Record(r) => &self.generic_records[r as usize].name,
+                    GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
                 };
-                let args = open
-                    .args
-                    .iter()
-                    .map(|&a| self.ty_display_b(a, budget - 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{base}<{args}>")
+                out.push_str(base);
+                self.ty_display_list(&open.args, '<', '>', left, out);
             }
-            Ty::Func(f) if budget > 0 => {
+            Ty::Func(f) => {
                 let ft = &self.func_types[f as usize];
-                let ps = ft
-                    .params
-                    .iter()
-                    .map(|&a| self.ty_display_b(a, budget - 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("fn({ps}) -> {}", self.ty_display_b(ft.ret, budget - 1))
+                out.push_str("fn");
+                self.ty_display_list(&ft.params, '(', ')', left, out);
+                out.push_str(" -> ");
+                self.ty_display_into(ft.ret, left, out);
             }
-            Ty::Func(_) => "<recursive>".to_string(),
-            Ty::Record(idx) => self.records[idx as usize].name.clone(),
-            Ty::Enum(idx) => self.enums[idx as usize].name.clone(),
-            Ty::Param(k) => self
-                .current_generic_names
-                .get(k as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("<type parameter {k}>")),
-            other => other.name().to_string(),
+            Ty::Record(idx) => out.push_str(&self.records[idx as usize].name),
+            Ty::Enum(idx) => out.push_str(&self.enums[idx as usize].name),
+            Ty::Param(k) => match self.current_generic_names.get(k as usize) {
+                Some(n) => out.push_str(n),
+                None => out.push_str(&format!("<type parameter {k}>")),
+            },
+            other => out.push_str(other.name()),
         }
     }
 
-    /// Type-checks field access `base.field`: `base` must be a record (or generic instance) that declares
-    /// `field`; the result is the field's type (substituted, for an instance).
-    /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]).
+    /// `open` args `close`, separated by `, `; once the node budget is spent, one `…` stands for the rest.
+    fn ty_display_list(
+        &self,
+        args: &[Ty],
+        open: char,
+        close: char,
+        left: &mut usize,
+        out: &mut String,
+    ) {
+        out.push(open);
+        for (i, &a) in args.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            if *left == 0 {
+                out.push('…');
+                break;
+            }
+            self.ty_display_into(a, left, out);
+        }
+        out.push(close);
+    }
+
+    /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]): `base` must be
+    /// a record (or generic instance) that declares `field`; the result is the field's type (substituted, for an
+    /// instance).
     fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
         match base_ty {
             Ty::Record(idx) => {
@@ -4602,8 +4624,8 @@ impl Analyzer {
                             codes::MATCH_ARM_TYPE,
                             format!(
                                 "match arms have incompatible result types: `{}` and `{}`",
-                                prev.name(),
-                                bty.name()
+                                self.ty_display(prev),
+                                self.ty_display(bty)
                             ),
                             arm.span,
                         );
@@ -4674,7 +4696,7 @@ impl Analyzer {
                 codes::MATCH_PATTERN,
                 format!(
                     "{litname} literal pattern does not match scrutinee type `{}`",
-                    ety.name()
+                    self.ty_display(ety)
                 ),
                 span,
             );
@@ -4713,8 +4735,8 @@ impl Analyzer {
                         format!(
                             "constant `{}` of type `{}` does not match scrutinee type `{}`",
                             ident.name,
-                            res.ty.name(),
-                            ety.name()
+                            self.ty_display(res.ty),
+                            self.ty_display(ety)
                         ),
                         ident.span,
                     );
@@ -4955,8 +4977,8 @@ impl Analyzer {
                             "argument {} of `{}` expects `{}`, found `{}`",
                             i + 1,
                             callee.name,
-                            expected.name(),
-                            got.name()
+                            self.ty_display(*expected),
+                            self.ty_display(*got)
                         ),
                         args[i].span(),
                     );
@@ -5181,8 +5203,8 @@ impl Analyzer {
                     format!(
                         "argument {} of native `{name}` expects `{}`, found `{}`",
                         i + 1,
-                        expected.name(),
-                        got.name()
+                        self.ty_display(*expected),
+                        self.ty_display(got)
                     ),
                     args[i].span(),
                 );
@@ -5195,7 +5217,7 @@ impl Analyzer {
                         codes::ARG_TYPE,
                         format!(
                             "native `{name}` cannot format a value of type `{}`",
-                            got.name()
+                            self.ty_display(*got)
                         ),
                         args[i].span(),
                     );
@@ -5207,7 +5229,7 @@ impl Analyzer {
     fn operand_error(&mut self, msg: &str, t: Ty, span: Span) {
         self.error(
             codes::OPERAND_TYPE,
-            format!("{msg}, found `{}`", t.name()),
+            format!("{msg}, found `{}`", self.ty_display(t)),
             span,
         );
     }
@@ -5218,8 +5240,8 @@ impl Analyzer {
             format!(
                 "operator `{}` cannot be applied to `{}` and `{}`",
                 op.as_str(),
-                lt.name(),
-                rt.name()
+                self.ty_display(lt),
+                self.ty_display(rt)
             ),
             span,
         );

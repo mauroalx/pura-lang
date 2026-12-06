@@ -1,0 +1,5 @@
+// A diagnostic names function types by their signature: an annotation that does not match its initializer.
+fn inc(x: Int) -> Int { return x + 1 }
+fn main() {
+    let f: fn(Int) -> Bool = inc
+}

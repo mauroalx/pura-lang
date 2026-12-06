@@ -1104,8 +1104,8 @@ fn function_capabilities_are_equatable_and_printable_only() {
 /// A mixed closed table (instances and a function type): typedefs `Box<T>{v: T}` and `Pair<A, B>{a: A, b: B}`;
 /// entries `E0 = Box<Int>` (8 bytes / 2 nodes), `E1 = fn(Int) -> E0` (3 + 1 + 5 = 9 / 2), `E2 = Pair<E1, Bool>`
 /// (7 + 5 + 1 = 13 / 2): 30 bytes for the closed table. Serialized L5: only the function type `E1` charges its
-/// `1 + p` = 2 nodes; the serialized instances `E0` and `E2` charge none (the v4 rule, kept by the ratified
-/// accounting; a *generated* instance would charge `1 + p`). Every other charged structure, by the unit table: the
+/// `1 + p` = 2 nodes; the serialized instances `E0` and `E2` charge none (the format-v4 rule, kept in
+/// format v5; a *generated* instance would charge `1 + p`). Every other charged structure, by the unit table: the
 /// slot `Box.v` = `Param` (3 bytes, 1 node); `Pair.a`, `Pair.b` = `Param` each (3, 1); `main`'s return `Unit`
 /// (1, 1). Total `T₁₀ = 30 + 3 + 6 + 1 = 40`, `T₅ = 2 + 1 + 2 + 1 = 6`.
 fn mixed_table_module() -> BytecodeModule {
