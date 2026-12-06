@@ -412,6 +412,162 @@ fn lvalue_root(e: &Expr) -> Option<&Ident> {
 /// The most type nodes a diagnostic renders for one type (see `Analyzer::ty_display`).
 const TY_DISPLAY_NODES: usize = 64;
 
+/// The most UTF-8 bytes of one type rendered in a diagnostic, elision marker included (see `Analyzer::ty_display`).
+const TY_DISPLAY_BYTES: usize = 4096;
+
+/// The marker that stands for the elided rest of a type rendering.
+const TY_ELISION: &str = "…";
+
+/// The largest `i <= at` such that `s[..i]` ends on a character boundary.
+fn char_floor(s: &str, at: usize) -> usize {
+    let mut i = at.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// A type rendering in progress under its two presentation budgets: at most `nodes_left` more type nodes and at most
+/// `max_bytes` bytes in total. Every piece of text goes through [`Self::push`], which never copies more than the byte
+/// budget leaves room for. When a piece does not fit, the rendering is closed: it keeps the longest prefix that ends on
+/// a character boundary and leaves room for the elision marker, the marker is appended, and every later piece is
+/// ignored, so the caller stops traversing the type.
+struct TyRendering {
+    out: String,
+    nodes_left: usize,
+    max_bytes: usize,
+    closed: bool,
+}
+
+impl TyRendering {
+    fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        debug_assert!(max_bytes >= TY_ELISION.len());
+        TyRendering {
+            out: String::new(),
+            nodes_left: max_nodes,
+            max_bytes,
+            closed: false,
+        }
+    }
+
+    /// Whether the byte budget is spent: nothing more is written.
+    fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Appends `piece`, or closes the rendering if it does not fit in the byte budget.
+    fn push(&mut self, piece: &str) {
+        if self.closed {
+            return;
+        }
+        if piece.len() <= self.max_bytes - self.out.len() {
+            self.out.push_str(piece);
+            return;
+        }
+        // The full rendering is longer than the budget: keep its longest prefix of at most `max_bytes - marker` bytes
+        // that ends on a character boundary, then the marker. Only the part of `piece` that stays is copied.
+        let keep = self.max_bytes - TY_ELISION.len();
+        if self.out.len() > keep {
+            let cut = char_floor(&self.out, keep);
+            self.out.truncate(cut);
+        } else {
+            let take = char_floor(piece, keep - self.out.len());
+            self.out.push_str(&piece[..take]);
+        }
+        self.out.push_str(TY_ELISION);
+        self.closed = true;
+    }
+}
+
+#[cfg(test)]
+mod ty_rendering_tests {
+    use super::{TyRendering, TY_DISPLAY_BYTES, TY_DISPLAY_NODES, TY_ELISION};
+
+    fn render(max_bytes: usize, pieces: &[&str]) -> (String, bool) {
+        let mut r = TyRendering::new(TY_DISPLAY_NODES, max_bytes);
+        for p in pieces {
+            r.push(p);
+        }
+        (r.out, r.closed)
+    }
+
+    #[test]
+    fn the_presentation_budgets_have_their_specified_values() {
+        // Pinned independently of the implementation: 64 type nodes and 4,096 bytes per rendered type.
+        assert_eq!(TY_DISPLAY_NODES, 64);
+        assert_eq!(TY_DISPLAY_BYTES, 4096);
+        assert_eq!(TY_ELISION, "\u{2026}");
+        assert_eq!(TY_ELISION.len(), 3);
+    }
+
+    #[test]
+    fn a_rendering_of_exactly_the_budget_is_complete_and_one_byte_more_is_elided() {
+        // 10-byte budget: exactly 10 bytes are kept in full.
+        assert_eq!(
+            render(10, &["Pair<", "Int", ", "]),
+            ("Pair<Int, ".to_string(), false)
+        );
+        assert_eq!(
+            render(10, &["abcde", "fghij"]),
+            ("abcdefghij".to_string(), false)
+        );
+        // 11 bytes: the longest prefix of at most 7 bytes, then the marker — exactly 10 bytes.
+        assert_eq!(
+            render(10, &["abcde", "fghijk"]),
+            ("abcdefg\u{2026}".to_string(), true)
+        );
+        // Empty rendering and an empty piece.
+        assert_eq!(render(10, &[]), (String::new(), false));
+        assert_eq!(render(10, &["", "abc"]), ("abc".to_string(), false));
+    }
+
+    #[test]
+    fn content_already_written_is_cut_back_to_leave_room_for_the_marker() {
+        // 9 bytes fit; the 10th and 11th do not: the prefix is cut back to 7 bytes.
+        assert_eq!(
+            render(10, &["abcdefghi", "xy"]),
+            ("abcdefg\u{2026}".to_string(), true)
+        );
+        // A single piece longer than the budget: only 7 of its bytes are kept.
+        assert_eq!(
+            render(10, &["abcdefghijklmnop"]),
+            ("abcdefg\u{2026}".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn truncation_never_splits_a_multibyte_character() {
+        // `ç` and `ã` are 2 bytes each; `…` is 3. Every cut position inside them falls back to the previous boundary.
+        let name = "A\u{e7}\u{e3}o\u{2026}xyz\u{e7}"; // A ç ã o … x y z ç
+        for budget in TY_ELISION.len()..=name.len() + 2 {
+            let (out, closed) = render(budget, &[name]);
+            assert!(out.len() <= budget, "{budget}: {} bytes", out.len());
+            if name.len() <= budget {
+                assert_eq!((out.as_str(), closed), (name, false), "{budget}");
+            } else {
+                let keep = budget - TY_ELISION.len();
+                let mut cut = keep;
+                while !name.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                assert_eq!(out, format!("{}{TY_ELISION}", &name[..cut]), "{budget}");
+                assert!(closed);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_once_the_budget_is_spent() {
+        let mut r = TyRendering::new(TY_DISPLAY_NODES, 10);
+        r.push("abcdefghijk");
+        let after = r.out.clone();
+        r.push("more");
+        r.push(TY_ELISION);
+        assert_eq!(r.out, after);
+        assert!(r.closed());
+    }
+}
+
 /// Signature of a declared function.
 struct FuncSig {
     params: Vec<Ty>,
@@ -4070,81 +4226,83 @@ impl Analyzer {
         self.intern_instance(GenericBase::Record(gid), args, span)
     }
 
-    /// The type `ty` as written in source (`Pair<Int, Bool>`, `fn(Int) -> Int`), for diagnostics. Types are shared
-    /// DAGs whose tree form can be exponentially large, so at most [`TY_DISPLAY_NODES`] type nodes are rendered;
-    /// the rest of the type is elided as `…`. Rendering work and recursion depth are bounded by that budget. The
-    /// output is bounded structurally, not in bytes: it holds at most that many type names, each printed in full as
-    /// declared, plus punctuation, so its length also depends on the length of the names in the program.
+    /// The type `ty` as written in source (`Pair<Int, Bool>`, `fn(Int) -> Int`), for diagnostics, under two
+    /// presentation budgets. Types are shared DAGs whose tree form can be exponentially large, so at most
+    /// [`TY_DISPLAY_NODES`] type nodes are rendered and the rest of the type is elided as `…`; this bounds the
+    /// rendering work and recursion depth. Names are as long as their declarations, so the result is also limited to
+    /// [`TY_DISPLAY_BYTES`] bytes: a longer rendering keeps its longest prefix that ends on a character boundary and
+    /// leaves room for a final `…`. No text beyond that budget is copied, and traversal stops once it is spent. A
+    /// rendering within both budgets is complete. The budgets apply to one rendering, not to a whole diagnostic or
+    /// compilation; they limit presentation only, not which names or types a program may use.
     fn ty_display(&self, ty: Ty) -> String {
-        let mut left = TY_DISPLAY_NODES;
-        let mut out = String::new();
-        self.ty_display_into(ty, &mut left, &mut out);
-        out
+        let mut r = TyRendering::new(TY_DISPLAY_NODES, TY_DISPLAY_BYTES);
+        self.ty_display_into(ty, &mut r);
+        r.out
     }
 
-    fn ty_display_into(&self, ty: Ty, left: &mut usize, out: &mut String) {
-        if *left == 0 {
-            out.push('…');
+    fn ty_display_into(&self, ty: Ty, r: &mut TyRendering) {
+        if r.closed() {
             return;
         }
-        *left -= 1;
+        if r.nodes_left == 0 {
+            r.push(TY_ELISION);
+            return;
+        }
+        r.nodes_left -= 1;
         match ty {
             Ty::Instance(id) => {
                 let inst = &self.instances[id as usize];
                 let base = match inst.base {
-                    GenericBase::Record(r) => &self.generic_records[r as usize].name,
+                    GenericBase::Record(g) => &self.generic_records[g as usize].name,
                     GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
                 };
-                out.push_str(base);
-                self.ty_display_list(&inst.args, '<', '>', left, out);
+                r.push(base);
+                self.ty_display_list(&inst.args, "<", ">", r);
             }
             Ty::OpenApp(id) => {
                 let open = &self.open_apps[id as usize];
                 let base = match open.base {
-                    GenericBase::Record(r) => &self.generic_records[r as usize].name,
+                    GenericBase::Record(g) => &self.generic_records[g as usize].name,
                     GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
                 };
-                out.push_str(base);
-                self.ty_display_list(&open.args, '<', '>', left, out);
+                r.push(base);
+                self.ty_display_list(&open.args, "<", ">", r);
             }
             Ty::Func(f) => {
                 let ft = &self.func_types[f as usize];
-                out.push_str("fn");
-                self.ty_display_list(&ft.params, '(', ')', left, out);
-                out.push_str(" -> ");
-                self.ty_display_into(ft.ret, left, out);
+                r.push("fn");
+                self.ty_display_list(&ft.params, "(", ")", r);
+                r.push(" -> ");
+                self.ty_display_into(ft.ret, r);
             }
-            Ty::Record(idx) => out.push_str(&self.records[idx as usize].name),
-            Ty::Enum(idx) => out.push_str(&self.enums[idx as usize].name),
+            Ty::Record(idx) => r.push(&self.records[idx as usize].name),
+            Ty::Enum(idx) => r.push(&self.enums[idx as usize].name),
             Ty::Param(k) => match self.current_generic_names.get(k as usize) {
-                Some(n) => out.push_str(n),
-                None => out.push_str(&format!("<type parameter {k}>")),
+                Some(n) => r.push(n),
+                None => r.push(&format!("<type parameter {k}>")),
             },
-            other => out.push_str(other.name()),
+            other => r.push(other.name()),
         }
     }
 
-    /// `open` args `close`, separated by `, `; once the node budget is spent, one `…` stands for the rest.
-    fn ty_display_list(
-        &self,
-        args: &[Ty],
-        open: char,
-        close: char,
-        left: &mut usize,
-        out: &mut String,
-    ) {
-        out.push(open);
+    /// `open` args `close`, separated by `, `; once the node budget is spent, one `…` stands for the rest. Stops as soon
+    /// as the byte budget is spent.
+    fn ty_display_list(&self, args: &[Ty], open: &str, close: &str, r: &mut TyRendering) {
+        r.push(open);
         for (i, &a) in args.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
+            if r.closed() {
+                return;
             }
-            if *left == 0 {
-                out.push('…');
+            if i > 0 {
+                r.push(", ");
+            }
+            if r.nodes_left == 0 {
+                r.push(TY_ELISION);
                 break;
             }
-            self.ty_display_into(a, left, out);
+            self.ty_display_into(a, r);
         }
-        out.push(close);
+        r.push(close);
     }
 
     /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]): `base` must be

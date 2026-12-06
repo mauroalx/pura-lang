@@ -35,9 +35,12 @@
 - **Diagnostics name types as written.** Messages that mention a type now render function types by their
   signature (`fn(Int) -> Int`) instead of the bare word `function`, and every type rendering in a diagnostic is
   limited to 64 type nodes, the rest elided as `…`: a short program whose generic types form a large shared
-  structure can no longer make a diagnostic message exponentially long. The bound is structural, not a byte
-  count: type names are printed in full, so a message's length still depends on the names in the program, and
-  the number of diagnostics per compilation keeps its existing limit. Diagnostic codes are unchanged.
+  structure can no longer make a diagnostic message exponentially long. A rendered type is also limited to
+  4,096 bytes, the marker included: a longer rendering — for example one that repeats a very long type name —
+  keeps its longest prefix that ends on a character boundary, followed by `…`. Renderings within both limits are
+  complete. The limits apply to each rendered type, not to a whole message or compilation, and limit
+  presentation only: names of any length are still accepted. The number of diagnostics per compilation keeps its
+  existing limit. Diagnostic codes are unchanged.
 - **Compatibility: lexical call resolution.** A call `f(…)` resolves its callee like a value reference: a local
   or parameter named `f` shadows a top-level function `f`. A non-function binding is now `E0007` (previously the
   top-level function was called); a binding of a function type is called. This is the only behavior change for
