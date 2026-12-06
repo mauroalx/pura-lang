@@ -54,7 +54,10 @@ Build the AST from the token stream, with deterministic precedence/associativity
   evaluation, lowering (including `&&`/`||` and field write-back), `to_sexpr`, and the destructors of `Expr` and
   `ElseBranch` (which detach boxed children into a worklist). Call suffixes (`f(a)(b)`) do hold depth levels.
   A new stage that walks the syntax tree must do the same; `crates/pura-cli/tests/chain_stack_safety.rs` runs
-  the whole pipeline on such chains on a 1 MiB stack.
+  the whole pipeline on such chains on a 1 MiB stack. Loops remove the stack limit, not the cost: a stage whose
+  output grows faster than its input (field write-back is quadratic in the path length) must charge that output
+  against a budget before producing it — lowering charges every emitted instruction against the program's
+  instruction limit.
 
 ### Node identity (M0.3)
 

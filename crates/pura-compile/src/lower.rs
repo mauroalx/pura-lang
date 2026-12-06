@@ -94,6 +94,13 @@ struct TypeMap<'a> {
     remaining_nodes: Cell<u64>,
     /// Set once an expansion did not fit the node budget; the module is then rejected with one diagnostic.
     node_budget_exceeded: Cell<bool>,
+    /// Instructions the whole module may still emit: the verifier's aggregate total-instruction limit, applied
+    /// while the code is produced so that no function's code vector grows past what verification would accept.
+    /// Every emission is charged here **before** the instruction is stored.
+    remaining_instrs: Cell<u64>,
+    /// The span of the first instruction that did not fit (set once); lowering then stops and the module is
+    /// rejected with one diagnostic located there.
+    instr_budget_exceeded: Cell<Option<Span>>,
     /// Substitution/traversal work (L7) still available to this layer (semantic analysis consumed the rest):
     /// every expanded-size estimation charges its distinct nodes and child references here, before each is
     /// examined.
@@ -105,7 +112,12 @@ struct TypeMap<'a> {
 }
 
 impl<'a> TypeMap<'a> {
-    fn new(model: &'a SemanticModel, max_type_expr_nodes: u64, l7_remaining: u64) -> Self {
+    fn new(
+        model: &'a SemanticModel,
+        max_type_expr_nodes: u64,
+        l7_remaining: u64,
+        max_instructions: u64,
+    ) -> Self {
         let instances = model
             .instances()
             .iter()
@@ -141,6 +153,8 @@ impl<'a> TypeMap<'a> {
             func_ids,
             remaining_nodes: Cell::new(max_type_expr_nodes),
             node_budget_exceeded: Cell::new(false),
+            remaining_instrs: Cell::new(max_instructions),
+            instr_budget_exceeded: Cell::new(None),
             remaining_work: Cell::new(l7_remaining),
             work_used: Cell::new(0),
             work_exceeded: Cell::new(false),
@@ -150,6 +164,29 @@ impl<'a> TypeMap<'a> {
     /// Whether some type expression did not fit the node budget.
     fn node_budget_exceeded(&self) -> bool {
         self.node_budget_exceeded.get()
+    }
+
+    /// Charges one instruction against the module's instruction budget before it is stored; `false` (and the
+    /// exceeded marker, at `span`) when it does not fit. Once exceeded, every later charge fails too.
+    fn charge_instr(&self, span: Span) -> bool {
+        if self.instr_budget_exceeded.get().is_some() {
+            return false;
+        }
+        match self.remaining_instrs.get().checked_sub(1) {
+            Some(r) => {
+                self.remaining_instrs.set(r);
+                true
+            }
+            None => {
+                self.instr_budget_exceeded.set(Some(span));
+                false
+            }
+        }
+    }
+
+    /// Whether the module's code did not fit the instruction budget (lowering stops at the first excess).
+    fn instr_budget_exceeded(&self) -> bool {
+        self.instr_budget_exceeded.get().is_some()
     }
 
     /// Whether the estimation work did not fit the substitution-work budget (L7).
@@ -483,6 +520,23 @@ fn closed_entry_nodes(e: &ClosedEntry) -> u64 {
     }
 }
 
+/// The resource budgets of one lowering: type-expression nodes (L5), substitution work left to lowering (L7)
+/// and the module's total instructions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LowerBudgets {
+    pub(crate) max_type_expr_nodes: u64,
+    pub(crate) l7: u64,
+    pub(crate) max_instructions: u64,
+}
+
+/// The module's instruction budget at compile time: the verifier's default aggregate limit on the total
+/// instructions of a module (`VerifyLimits::max_total_instructions`). A module whose code exceeds it is rejected by
+/// verification anyway; charging it while the code is emitted rejects such a program before its code is
+/// materialized, without changing which programs are accepted.
+pub(crate) fn default_max_instructions() -> u64 {
+    pura_bytecode::VerifyLimits::default().max_total_instructions
+}
+
 /// The substitution-work (L7) budget left to lowering: the analysis layer's limit minus what semantic
 /// analysis consumed (one budget for the semantic layer, sema and lowering together).
 fn l7_remaining(model: &SemanticModel) -> u64 {
@@ -509,8 +563,11 @@ pub(crate) fn lower_module_with_limits(
         consts,
         source,
         budget,
-        max_type_expr_nodes,
-        l7_remaining(model),
+        LowerBudgets {
+            max_type_expr_nodes,
+            l7: l7_remaining(model),
+            max_instructions: default_max_instructions(),
+        },
     )
     .0
 }
@@ -523,13 +580,17 @@ pub(crate) fn lower_module_with_budgets(
     consts: &ConstValues,
     source: &str,
     budget: usize,
-    max_type_expr_nodes: u64,
-    l7: u64,
+    limits: LowerBudgets,
 ) -> (LowerResult, u64) {
+    let LowerBudgets {
+        max_type_expr_nodes,
+        l7,
+        max_instructions,
+    } = limits;
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
-    let tm = TypeMap::new(model, max_type_expr_nodes, l7);
+    let tm = TypeMap::new(model, max_type_expr_nodes, l7, max_instructions);
     let internal = |msg: String| {
         Diagnostic::error(
             Category::Semantic,
@@ -718,6 +779,11 @@ pub(crate) fn lower_module_with_budgets(
         }
     }
     for (f, generic) in jobs {
+        // The instruction budget is aggregate over the whole module: once it is exhausted, no further function
+        // is lowered (its code could not be accepted either).
+        if tm.instr_budget_exceeded() {
+            break;
+        }
         let (lowered, lw_had_errors) = {
             let mut lw = Lowerer::new(model, &tm, consts, &mut module.consts, generic);
             let c = lw.lower_function(f);
@@ -730,7 +796,11 @@ pub(crate) fn lower_module_with_budgets(
         if let Some((chunk, spans)) = lowered {
             module.functions.push(chunk);
             source_map.push_function(FunctionSpans::new(spans));
-        } else if !lw_had_errors && !tm.node_budget_exceeded() && !tm.work_exceeded() {
+        } else if !lw_had_errors
+            && !tm.node_budget_exceeded()
+            && !tm.work_exceeded()
+            && !tm.instr_budget_exceeded()
+        {
             // Explicit diagnosis: never leave a valid program with a silently incomplete module.
             diagnostics.push(Diagnostic::error(
                 Category::Semantic,
@@ -750,6 +820,19 @@ pub(crate) fn lower_module_with_budgets(
                  nested generic types expand to more nodes than the module can hold"
             ),
             Span::new(0, 0),
+        ));
+    }
+    if let Some(at) = tm.instr_budget_exceeded.get() {
+        // One controlled diagnostic for the whole module, located at the first instruction that did not fit: the
+        // module's code would exceed the instruction limit that verification enforces, so it is rejected while it
+        // is produced instead of being materialized first (the bytecode representation-limit family of `E0026`).
+        diagnostics.push(Diagnostic::error(
+            Category::Semantic,
+            codes::LOWERING_FAILED,
+            format!(
+                "program too large: its bytecode would exceed the limit of {max_instructions} instructions"
+            ),
+            at,
         ));
     }
     if tm.work_exceeded() {
@@ -845,11 +928,22 @@ impl<'a> Lowerer<'a> {
     /// Emits an instruction with its source span, keeping `code` and `spans` in lockstep. Returns
     /// the instruction's index. Synthetic control-flow instructions take the span of the construct
     /// they implement (there is no one-to-one AST↔instruction correspondence).
+    ///
+    /// Every emission is charged against the module's aggregate instruction budget **before** it is stored. When
+    /// it does not fit, nothing is stored and lowering stops: every `lower_*` entry then returns `None` (see
+    /// [`Lowerer::over_budget`]), so the work after the first excess is bounded by the current construct.
     fn emit(&mut self, instr: Instr, span: Span) -> usize {
         let idx = self.code.len();
-        self.code.push(instr);
-        self.spans.push(span);
+        if self.tm.charge_instr(span) {
+            self.code.push(instr);
+            self.spans.push(span);
+        }
         idx
+    }
+
+    /// Whether the module's instruction budget is exhausted (lowering must stop).
+    fn over_budget(&self) -> bool {
+        self.tm.instr_budget_exceeded()
     }
 
     /// Emits a placeholder `JumpIfFalse` and returns its index for later patching.
@@ -875,6 +969,12 @@ impl<'a> Lowerer<'a> {
 
     /// Patches a previously emitted jump at `idx` to point at `target`.
     fn patch(&mut self, idx: usize, target: CodeOffset) {
+        // A jump that was not stored because the instruction budget ran out is not patched (lowering is being
+        // abandoned; the module is rejected).
+        if idx >= self.code.len() {
+            debug_assert!(self.over_budget(), "patching a jump that was never emitted");
+            return;
+        }
         match &mut self.code[idx] {
             Instr::Jump { target: t } | Instr::JumpIfFalse { target: t, .. } => *t = target,
             _ => unreachable!("patch target is not a jump"),
@@ -1101,6 +1201,9 @@ impl<'a> Lowerer<'a> {
     /// Lowers a block in its own register scope: locals declared inside are freed on exit, so
     /// their registers can be reused by sibling/later code (the high-water mark is unchanged).
     fn lower_block(&mut self, b: &Block) -> Option<()> {
+        if self.over_budget() {
+            return None;
+        }
         let saved_locals = self.num_locals;
         for st in &b.stmts {
             self.reset_temps();
@@ -1112,6 +1215,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
+        if self.over_budget() {
+            return None;
+        }
         match st {
             Stmt::Binding {
                 name, init, span, ..
@@ -1220,6 +1326,9 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers `e` into a register holding its value, or `None` if it uses a step-5 construct.
     fn lower_expr(&mut self, e: &Expr) -> Option<Reg> {
+        if self.over_budget() {
+            return None;
+        }
         if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
             return self.lower_spine(e);
         }
@@ -1753,6 +1862,9 @@ impl<'a> Lowerer<'a> {
         }
         let mut reg = self.lower_expr(cur)?;
         for &(node, dst) in spine.iter().rev() {
+            if self.over_budget() {
+                return None;
+            }
             reg = match (node, dst) {
                 (Expr::Binary { op, rhs, span, .. }, Some(dst)) => {
                     self.lower_short_circuit(*op, dst, reg, rhs, *span)?
@@ -3203,8 +3315,11 @@ mod tests {
             &consts,
             "t.pr",
             DEFAULT_DIAGNOSTIC_BUDGET,
-            l5,
-            l7,
+            LowerBudgets {
+                max_type_expr_nodes: l5,
+                l7,
+                max_instructions: default_max_instructions(),
+            },
         )
     }
 
@@ -3258,7 +3373,7 @@ mod tests {
         let (_, parsed) = pura_parser::parse_source("t.pr", &src);
         let model = pura_sema::analyze(&parsed.program).model.expect("valid");
         let bk = Ty::Func(model.func_types().len() as u32 - 1);
-        let tm = TypeMap::new(&model, b_size(k), u64::MAX / 2);
+        let tm = TypeMap::new(&model, b_size(k), u64::MAX / 2, u64::MAX);
         let te = tm.ty_expr(bk, &[]).expect("fits exactly");
         fn count(t: &TypeExpr) -> u64 {
             match t {
@@ -3272,7 +3387,7 @@ mod tests {
         assert_eq!(count(&te), b_size(k));
         assert!(!tm.node_budget_exceeded());
         assert_eq!(tm.work_used.get(), u64::from(4 * k + 1));
-        let tight = TypeMap::new(&model, b_size(k) - 1, u64::MAX / 2);
+        let tight = TypeMap::new(&model, b_size(k) - 1, u64::MAX / 2, u64::MAX);
         assert!(tight.ty_expr(bk, &[]).is_none());
         assert!(tight.node_budget_exceeded());
         assert_eq!(
@@ -3297,8 +3412,168 @@ mod tests {
         let (_, parsed) = pura_parser::parse_source("t.pr", &src);
         let model = pura_sema::analyze(&parsed.program).model.expect("valid");
         let wide = Ty::Func(model.func_types().len() as u32 - 1);
-        let tm = TypeMap::new(&model, u64::MAX / 2, u64::MAX / 2);
+        let tm = TypeMap::new(&model, u64::MAX / 2, u64::MAX / 2, u64::MAX);
         assert!(tm.ty_expr(wide, &[]).is_some());
         assert_eq!(tm.work_used.get(), m as u64 + 3);
+    }
+
+    // ---- Aggregate instruction budget (code is charged while it is emitted) ----------------------------------
+
+    /// Lowers `src` with the default type budgets and an explicit module instruction budget.
+    fn lower_instr_budget(src: &str, max_instructions: u64) -> LowerResult {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse errors");
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        lower_module_with_budgets(
+            &parsed.program,
+            &model,
+            &consts,
+            "t.pr",
+            DEFAULT_DIAGNOSTIC_BUDGET,
+            LowerBudgets {
+                max_type_expr_nodes: u64::from(
+                    pura_sema::generics::GenericsLimits::DEFAULT.max_type_expr_nodes,
+                ),
+                l7: l7_remaining(&model),
+                max_instructions,
+            },
+        )
+        .0
+    }
+
+    fn total_instructions(m: &BytecodeModule) -> u64 {
+        m.functions.iter().map(|f| f.code.len() as u64).sum()
+    }
+
+    /// Records `R0 … R{n}` (`R{i}.a: R{i+1}`, `R{n}.v: Int`) and a function `w{tag}` that builds a value and
+    /// assigns through the whole `n`-link path (`r0.a.….a.v = 9`): its write-back reloads every prefix, so its
+    /// code grows quadratically with `n`.
+    fn write_back_fn(n: usize, tag: &str) -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            s.push_str(&format!("record {tag}R{i} {{ a: {tag}R{} }}\n", i + 1));
+        }
+        s.push_str(&format!("record {tag}R{n} {{ v: Int }}\nfn w{tag}() {{\n"));
+        s.push_str(&format!("    let r{n} = {tag}R{n} {{ v: 7 }}\n"));
+        for i in (0..n).rev() {
+            let kw = if i == 0 { "var" } else { "let" };
+            s.push_str(&format!("    {kw} r{i} = {tag}R{i} {{ a: r{} }}\n", i + 1));
+        }
+        s.push_str(&format!(
+            "    r0{}.v = 9\n    print(r0{}.v)\n}}\n",
+            ".a".repeat(n),
+            ".a".repeat(n)
+        ));
+        s
+    }
+
+    #[test]
+    fn instruction_budget_is_exact_and_aggregate_over_the_module() {
+        let src =
+            "fn f(x: Int) -> Int { return x + 1 + 2 }\nfn g(x: Int) -> Int { return x * 2 }\n\
+                   fn main() {\n    print(f(1) + g(2))\n}\n";
+        let full = lower(src);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        let n = total_instructions(&full.module);
+        let largest = full
+            .module
+            .functions
+            .iter()
+            .map(|f| f.code.len() as u64)
+            .max()
+            .unwrap();
+        assert!(largest < n - 1, "the program needs several functions' code");
+        // Exactly the module's instruction count fits, with byte-identical output.
+        let ok = lower_instr_budget(src, n);
+        assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
+        assert_eq!(
+            pura_bytecode::encode(&ok.module).unwrap(),
+            pura_bytecode::encode(&full.module).unwrap()
+        );
+        // One less is one controlled diagnostic, although every single function fits the budget: the budget is
+        // aggregate over the module.
+        for budget in [n - 1, largest] {
+            let over = lower_instr_budget(src, budget);
+            assert_eq!(
+                over.diagnostics.semantic_ids(),
+                vec!["semantic:E0026".to_string()],
+                "budget {budget}"
+            );
+            assert!(total_instructions(&over.module) <= budget);
+        }
+    }
+
+    #[test]
+    fn quadratic_write_back_is_charged_before_its_code_is_stored() {
+        // A 60-link write-back: its exact code size fits, one instruction less does not.
+        let src60 = format!("{}fn main() {{\n    wA()\n}}\n", write_back_fn(60, "A"));
+        let full = lower(&src60);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        let n = total_instructions(&full.module);
+        assert!(
+            n > 60 * 60 / 2,
+            "the write-back is quadratic: {n} instructions"
+        );
+        assert!(!lower_instr_budget(&src60, n).diagnostics.has_errors());
+        let over = lower_instr_budget(&src60, n - 1);
+        assert_eq!(
+            over.diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+        // A 400-link write-back (about 80,000 instructions) under a 10,000-instruction budget: rejected once the
+        // budget is spent; no stored code exceeds it.
+        let src400 = format!("{}fn main() {{\n    wB()\n}}\n", write_back_fn(400, "B"));
+        let big = lower_instr_budget(&src400, 10_000);
+        assert_eq!(
+            big.diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+        assert!(total_instructions(&big.module) <= 10_000);
+        // Two independently valid write-back paths in separate functions, each fitting the budget alone, are
+        // rejected together.
+        let two = format!(
+            "{}{}fn main() {{\n    wC()\n    wD()\n}}\n",
+            write_back_fn(60, "C"),
+            write_back_fn(60, "D")
+        );
+        let full_two = lower(&two);
+        assert!(!full_two.diagnostics.has_errors());
+        let each = full_two
+            .module
+            .functions
+            .iter()
+            .map(|f| f.code.len() as u64)
+            .max()
+            .unwrap();
+        let total_two = total_instructions(&full_two.module);
+        assert!(each < total_two - 1);
+        assert!(!lower_instr_budget(&two, total_two).diagnostics.has_errors());
+        assert_eq!(
+            lower_instr_budget(&two, total_two - 1)
+                .diagnostics
+                .semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_write_back_beyond_the_verifier_limit_is_rejected_while_lowering() {
+        // Through the public entry point and the default limit (the verifier's 4,194,304 instructions): a 3,000-link
+        // write-back needs about 4.5 million instructions. It is rejected with one diagnostic located at the
+        // assignment, and no function's code is stored beyond the limit.
+        let src = format!("{}fn main() {{\n    wE()\n}}\n", write_back_fn(3000, "E"));
+        let r = lower(&src);
+        assert_eq!(
+            r.diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+        assert!(total_instructions(&r.module) <= default_max_instructions());
+        let d = &r.diagnostics.items()[0];
+        let at = &src[d.span.lo as usize..d.span.hi as usize];
+        assert!(
+            at.starts_with("r0.a"),
+            "located at the write-back: {at:.40}"
+        );
     }
 }
