@@ -349,7 +349,7 @@ pub(crate) struct Prepass {
     /// Per function: the pcs of every `MakeFunc` and `MakeClosure` (generic or not): the sites that make a function
     /// value, whose target's signature identity execution needs.
     pub(crate) fvals: Vec<Vec<usize>>,
-    /// Per function: whether its body contains `LoadSelf` (R10: its executable instances need their signature
+    /// Per function: whether its body contains `LoadSelf` (then each of its executable instances needs its signature
     /// identity). Determined once per function here, so the closure never rescans a body per instance.
     pub(crate) load_self: Vec<bool>,
     /// The distinct serialized instance ids named by `TypeRef::Instance` constructions (closure root R4).
@@ -618,7 +618,8 @@ pub(crate) fn prepass(
                     }
                 }
                 // A cell's element type: a closed-table entry, or an entry of this function's table — in a non-generic
-                // function too (its table is closed). Referenced entries join the universe's roots (R9).
+                // function too (its table is closed). Referenced entries are substituted and interned for every
+                // executable instance of the function.
                 Instr::CellNew { ty, .. } => match *ty {
                     TypeRef::Instance(i) => {
                         if (i as usize) >= n_serialized {
@@ -1399,9 +1400,9 @@ impl Closure {
 
 /// Build the frozen canonical universe: seed the serialized table, then run the bounded worklist
 /// from the roots — R1 serialized entries, R2 closed slot types, R3 closed signature types, R4
-/// `TypeRef::Instance` constructions, R5 closed generic calls, R6 every non-generic function as an executable
-/// instance, R8 every `MakeFunc` site with closed type arguments — visiting every substituted
-/// slot/signature/argument.
+/// `TypeRef::Instance` constructions, R5 closed generic calls; every non-generic function as an executable
+/// instance; and every `MakeFunc`/`MakeClosure` site with closed type arguments, whose target becomes an executable
+/// instance with its signature identity — visiting every substituted slot/signature/argument.
 ///
 /// **Signature identities.** `Sig(g, σ)` is interned exactly where execution can require it: at every
 /// `MakeFunc` of `(g, σ)` (the only way a plain function value, hence an indirect-call target, comes to
@@ -1466,9 +1467,9 @@ pub(crate) fn build_closure(
                 }
             }
         }
-        // R8 roots: the closed `MakeFunc` sites of **generic** functions (which may never be instantiated, so
-        // the worklist alone would not reach them). A non-generic function is an executable instance (R6): its
-        // sites are processed once, when the worklist processes it, so each site is interned exactly once.
+        // Function-value roots: the closed `MakeFunc`/`MakeClosure` sites of **generic** functions (which may never be
+        // instantiated, so the worklist alone would not reach them). A non-generic function is an executable instance
+        // itself: its sites are processed once, when the worklist processes it, so each site is interned exactly once.
         for &pc in pre.fvals[fi].iter().filter(|_| f.is_generic()) {
             if let Some(
                 Instr::MakeFunc {
@@ -1499,12 +1500,12 @@ pub(crate) fn build_closure(
                     let sig = intern_sig(&mut fz, target, &cargs, budget)?; // Sig(g, σ)
                     record_sig(&mut fz.inst_sigs, g.0, &cargs, sig, budget)?;
                     cl.push_inst(sig);
-                    cl.push_func(module, g.0, cargs, budget)?; // R8
+                    cl.push_func(module, g.0, cargs, budget)?; // the site's target
                 }
             }
         }
         if f.generic_params.is_empty() {
-            cl.push_func(module, fi as u32, Vec::new(), budget)?; // R6 (and entry points)
+            cl.push_func(module, fi as u32, Vec::new(), budget)?; // every non-generic function (entry points too)
         }
     }
 
@@ -1545,8 +1546,8 @@ pub(crate) fn build_closure(
                 for a in &targs {
                     cl.push_canon(*a);
                 }
-                // R9: the parameter, return and capture-slot types of this executable instance (component types,
-                // never its signature identity).
+                // The parameter, return and capture-slot types of this executable instance (component types, never its
+                // signature identity).
                 for t in f
                     .params_ty
                     .iter()
@@ -1607,7 +1608,7 @@ pub(crate) fn build_closure(
                         let sig = intern_sig(&mut fz, target, &cargs, budget)?; // Sig(g, σ)
                         record_sig(&mut fz.inst_sigs, g.0, &cargs, sig, budget)?;
                         cl.push_inst(sig);
-                        cl.push_func(module, g.0, cargs, budget)?; // R8 through the worklist
+                        cl.push_func(module, g.0, cargs, budget)?; // the site's target, through the worklist
                     }
                 }
             }
