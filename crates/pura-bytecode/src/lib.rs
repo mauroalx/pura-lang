@@ -37,7 +37,10 @@ pub mod verify;
 pub use verify::{
     first_generic_construct, verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig,
     TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
-    MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+    MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
+    MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_FUNCTION_INSTANTIATIONS,
+    MAX_SUPPORTED_GENERIC_METADATA_BYTES, MAX_SUPPORTED_SUBSTITUTION_WORK,
+    MAX_SUPPORTED_TOTAL_INSTRUCTIONS, MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
 mod regmap;
 mod verify_generic;

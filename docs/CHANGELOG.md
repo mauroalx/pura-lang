@@ -40,6 +40,12 @@
   budgets); the memory retained shrinks sharply on long straight-line code — for example from about 1.4 GB to
   27 MB for a function writing 12,000 registers, and from 1.38 GB to 24 MB for a 5,700-operand sum. Retained memory
   still grows with the work performed; it is not a fixed bound.
+- **Compatibility: the generic and metadata budgets have supported ceilings.** `VerifyLimits::max_distinct_instantiations`
+  (4,096), `max_type_expr_nodes` (65,536), `max_function_instantiations` (4,096), `max_substitution_work` (1,048,576),
+  `max_capability_derivation_work` (1,048,576) and `max_generic_metadata_bytes` (16,777,216) may no longer be configured
+  above their defaults (exported as `MAX_SUPPORTED_*`). A larger value is rejected with `VerifyError::UnsupportedLimit`
+  before the module is examined, never clamped. Lower values and the defaults behave as before; a caller that configured
+  higher values must lower them.
 - **Compatibility: verifier work limits have supported ceilings.** `VerifyLimits::max_fixpoint_work` and
   `VerifyLimits::max_total_instructions` may no longer be configured above their defaults (67,108,864 and
   4,194,304, exported as `MAX_SUPPORTED_FIXPOINT_WORK` and `MAX_SUPPORTED_TOTAL_INSTRUCTIONS`). A larger value is

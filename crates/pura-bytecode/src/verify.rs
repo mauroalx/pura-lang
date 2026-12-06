@@ -351,6 +351,30 @@ pub const MAX_SUPPORTED_FIXPOINT_WORK: u64 = 1 << 26;
 /// is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
 pub const MAX_SUPPORTED_TOTAL_INSTRUCTIONS: u64 = 1 << 22;
 
+/// The supported ceiling of [`VerifyLimits::max_distinct_instantiations`] (L3, equal to its default): a larger configured
+/// value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_DISTINCT_INSTANTIATIONS: u32 = 4096;
+
+/// The supported ceiling of [`VerifyLimits::max_type_expr_nodes`] (L5, equal to its default); a larger configured value is
+/// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_TYPE_EXPR_NODES: u64 = 65_536;
+
+/// The supported ceiling of [`VerifyLimits::max_function_instantiations`] (L6, equal to its default); a larger configured
+/// value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_FUNCTION_INSTANTIATIONS: u32 = 4096;
+
+/// The supported ceiling of [`VerifyLimits::max_substitution_work`] (L7, equal to its default); a larger configured value
+/// is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_SUBSTITUTION_WORK: u64 = 1 << 20;
+
+/// The supported ceiling of [`VerifyLimits::max_capability_derivation_work`] (L9, equal to its default); a larger
+/// configured value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK: u64 = 1 << 20;
+
+/// The supported ceiling of [`VerifyLimits::max_generic_metadata_bytes`] (L10, equal to its default); a larger configured
+/// value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_GENERIC_METADATA_BYTES: u64 = 1 << 24;
+
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
 /// dataflow analyses may do on a module **from any source** (including a directly-constructed one),
 /// so analysis cannot be driven into unbounded work. The verifier is `O(code)` with an
@@ -410,16 +434,16 @@ impl Default for VerifyLimits {
             max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS, // 4,194,304
             max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK, // 67,108,864 effective-work units
             // v4 generics — ratified initial Alpha defaults, matching the decoder and sema.
-            max_type_params_per_decl: 16,            // L1
-            max_distinct_instantiations: 4096,       // L3
-            max_instantiation_depth: 32,             // L4
-            max_type_expr_nodes: 65_536,             // L5
-            max_function_instantiations: 4096,       // L6
-            max_substitution_work: 1 << 20,          // L7
-            max_capability_derivation_work: 1 << 20, // L9
-            max_generic_metadata_bytes: 1 << 24,     // L10
-            max_captures_per_closure: 256,           // L14
-            max_function_type_params: 255,           // L15
+            max_type_params_per_decl: 16, // L1
+            max_distinct_instantiations: MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, // L3
+            max_instantiation_depth: 32,  // L4
+            max_type_expr_nodes: MAX_SUPPORTED_TYPE_EXPR_NODES, // L5
+            max_function_instantiations: MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, // L6
+            max_substitution_work: MAX_SUPPORTED_SUBSTITUTION_WORK, // L7
+            max_capability_derivation_work: MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, // L9
+            max_generic_metadata_bytes: MAX_SUPPORTED_GENERIC_METADATA_BYTES, // L10
+            max_captures_per_closure: 256, // L14
+            max_function_type_params: 255, // L15
         }
     }
 }
@@ -930,6 +954,49 @@ pub(crate) fn verify_impl<'a>(
             configured: limits.max_total_instructions,
             supported_max: MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
         });
+    }
+    // The generic and metadata budgets (L3, L5, L6, L7, L9, L10) have supported ceilings equal to their defaults, checked
+    // here, before any module-dependent work, and never clamped.
+    let ceilings: [(&'static str, u64, u64); 6] = [
+        (
+            "max_distinct_instantiations",
+            u64::from(limits.max_distinct_instantiations),
+            u64::from(MAX_SUPPORTED_DISTINCT_INSTANTIATIONS),
+        ),
+        (
+            "max_type_expr_nodes",
+            limits.max_type_expr_nodes,
+            MAX_SUPPORTED_TYPE_EXPR_NODES,
+        ),
+        (
+            "max_function_instantiations",
+            u64::from(limits.max_function_instantiations),
+            u64::from(MAX_SUPPORTED_FUNCTION_INSTANTIATIONS),
+        ),
+        (
+            "max_substitution_work",
+            limits.max_substitution_work,
+            MAX_SUPPORTED_SUBSTITUTION_WORK,
+        ),
+        (
+            "max_capability_derivation_work",
+            limits.max_capability_derivation_work,
+            MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK,
+        ),
+        (
+            "max_generic_metadata_bytes",
+            limits.max_generic_metadata_bytes,
+            MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+        ),
+    ];
+    for (what, configured, supported_max) in ceilings {
+        if configured > supported_max {
+            return Err(VerifyError::UnsupportedLimit {
+                what,
+                configured,
+                supported_max,
+            });
+        }
     }
     if limits.max_captures_per_closure > crate::MAX_SUPPORTED_CAPTURES_PER_CLOSURE {
         return Err(VerifyError::UnsupportedLimit {

@@ -1776,3 +1776,110 @@ fn load_self_in_a_closure_body_has_the_body_signature() {
     );
     ok(&m);
 }
+
+#[test]
+fn generic_and_metadata_budgets_have_supported_ceilings_checked_before_any_module_work() {
+    use crate::verify::{
+        MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
+        MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+        MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TYPE_EXPR_NODES,
+    };
+    // Pinned independently of the implementation.
+    assert_eq!(MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, 4096);
+    assert_eq!(MAX_SUPPORTED_TYPE_EXPR_NODES, 65_536);
+    assert_eq!(MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, 4096);
+    assert_eq!(MAX_SUPPORTED_SUBSTITUTION_WORK, 1_048_576);
+    assert_eq!(MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, 1_048_576);
+    assert_eq!(MAX_SUPPORTED_GENERIC_METADATA_BYTES, 16_777_216);
+    let d = VerifyLimits::default();
+    assert_eq!(
+        (
+            u64::from(d.max_distinct_instantiations),
+            d.max_type_expr_nodes,
+            u64::from(d.max_function_instantiations),
+            d.max_substitution_work,
+            d.max_capability_derivation_work,
+            d.max_generic_metadata_bytes
+        ),
+        (4096, 65_536, 4096, 1_048_576, 1_048_576, 16_777_216),
+        "the ceilings equal the defaults"
+    );
+    let valid = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit()])],
+    );
+    // A module that fails the first module-dependent check (its instruction count) under a supported limit of one.
+    let two = module(
+        vec![],
+        vec![],
+        vec![plain(
+            "main",
+            vec![],
+            unit(),
+            1,
+            vec![ret_unit(), ret_unit()],
+        )],
+    );
+    type Set = fn(&mut VerifyLimits, u64);
+    let cases: [(&str, u64, Set); 6] = [
+        ("max_distinct_instantiations", 4096, |l, v| {
+            l.max_distinct_instantiations = u32::try_from(v).unwrap_or(u32::MAX)
+        }),
+        ("max_type_expr_nodes", 65_536, |l, v| {
+            l.max_type_expr_nodes = v
+        }),
+        ("max_function_instantiations", 4096, |l, v| {
+            l.max_function_instantiations = u32::try_from(v).unwrap_or(u32::MAX)
+        }),
+        ("max_substitution_work", 1_048_576, |l, v| {
+            l.max_substitution_work = v
+        }),
+        ("max_capability_derivation_work", 1_048_576, |l, v| {
+            l.max_capability_derivation_work = v
+        }),
+        ("max_generic_metadata_bytes", 16_777_216, |l, v| {
+            l.max_generic_metadata_bytes = v
+        }),
+    ];
+    for (what, ceiling, set) in cases {
+        let with = |v: u64, max_total: u64| {
+            let mut l = VerifyLimits {
+                max_total_instructions: max_total,
+                ..VerifyLimits::default()
+            };
+            set(&mut l, v);
+            l
+        };
+        // The ceiling and a lower value are supported: the module checks are reached.
+        for v in [ceiling, ceiling / 2] {
+            assert_eq!(run(&valid, &with(v, 4)).0, Ok(()), "{what} = {v}");
+            assert_eq!(
+                run(&two, &with(v, 1)).0,
+                Err(VerifyError::ResourceLimitExceeded {
+                    what: "total instructions"
+                }),
+                "{what} = {v}"
+            );
+        }
+        // One above and the largest representable value are rejected first, never clamped.
+        let max = if what.ends_with("instantiations") {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        for v in [ceiling + 1, max] {
+            for m in [&valid, &two] {
+                assert_eq!(
+                    run(m, &with(v, 1)).0,
+                    Err(VerifyError::UnsupportedLimit {
+                        what,
+                        configured: v,
+                        supported_max: ceiling,
+                    }),
+                    "{what} = {v}"
+                );
+            }
+        }
+    }
+}

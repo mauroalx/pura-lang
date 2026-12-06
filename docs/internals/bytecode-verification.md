@@ -88,6 +88,11 @@ configurable admissibility budget; its default thresholds are **ratified provisi
 (revisable per milestone), **not** hard-coded here. Both have a **supported ceiling equal to the default**
 (`MAX_SUPPORTED_TOTAL_INSTRUCTIONS` = 4,194,304, `MAX_SUPPORTED_FIXPOINT_WORK` = 67,108,864): a configuration may lower
 them, but a value above the ceiling is `VerifyError::UnsupportedLimit` before any module is examined — never clamped.
+The generic and metadata budgets L3, L5, L6, L7, L9 and L10 have supported ceilings equal to their defaults too
+(`MAX_SUPPORTED_DISTINCT_INSTANTIATIONS`, `MAX_SUPPORTED_TYPE_EXPR_NODES`, `MAX_SUPPORTED_FUNCTION_INSTANTIATIONS`,
+`MAX_SUPPORTED_SUBSTITUTION_WORK`, `MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK`, `MAX_SUPPORTED_GENERIC_METADATA_BYTES`),
+checked the same way. The VM's frame-register limit is a separate, run-time admission policy: the verifier does not
+restrict module validity by it.
 The ceilings bound the configuration, not the verifier's memory as such: retained analysis state grows with the work
 actually performed, up to the work budget.
 

@@ -1188,19 +1188,28 @@ fn decoder_load_limits_are_not_verifier_admissibility_limits() {
 #[test]
 fn super_linear_verifier_work_over_many_definitions_is_budgeted_first() {
     // 70 000 generic definitions with 16 parameters each: the growth graph would need 1 120 000 vertices. The
-    // vertex count is charged to L7 (default 1 048 576) BEFORE the distance table is allocated: a controlled
-    // rejection; with a larger L7 the module verifies.
+    // vertex count is charged to L7 (default and supported ceiling 1 048 576) BEFORE the distance table is
+    // allocated: a controlled rejection. 60 000 definitions (960 000 vertices) fit and verify. A configuration above
+    // the ceiling is not a way around the budget: it is rejected before the module is examined.
     let m = many_defs(70_000, 16);
     let reg = NativeHost::with_print().registry();
     assert_eq!(
         verify(&m, &reg).unwrap_err(),
         pura_bytecode::VerifyError::SubstitutionBudget
     );
+    assert!(verify(&many_defs(60_000, 16), &reg).is_ok());
     let limits = pura_bytecode::VerifyLimits {
         max_substitution_work: 2_000_000,
         ..pura_bytecode::VerifyLimits::default()
     };
-    assert!(pura_bytecode::verify_with_limits(&m, &reg, &limits).is_ok());
+    assert_eq!(
+        pura_bytecode::verify_with_limits(&m, &reg, &limits).unwrap_err(),
+        pura_bytecode::VerifyError::UnsupportedLimit {
+            what: "max_substitution_work",
+            configured: 2_000_000,
+            supported_max: 1 << 20,
+        }
+    );
 }
 
 #[test]
