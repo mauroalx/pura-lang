@@ -959,7 +959,10 @@ pub(crate) fn execute(
                     (sig, None)
                 } else {
                     // One resolution site (L13, also charged to the global step budget): the type arguments in
-                    // the current environment, then the signature identity `Sig(g, σ)` by lookup only.
+                    // the current environment — the value's identity carries them. The signature identity
+                    // `Sig(g, σ)` of this site was computed once by verification (the site's type arguments are
+                    // closed) and is only looked up here: no signature is rebuilt or resolved per execution, and
+                    // an absent identity fails closed.
                     let mut meter = ResolveMeter::new(func_id, pcu);
                     let ExecState { stack, steps, .. } = &mut state;
                     let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
@@ -974,15 +977,12 @@ pub(crate) fn execute(
                             limits,
                         )?);
                     }
-                    let sig_te = TypeExpr::Func {
-                        params: callee.params_ty.clone(),
-                        ret: Box::new(callee.ret_ty.clone()),
-                    };
-                    let ClosedArg::Ref(sig) =
-                        resolve_arg(&sig_te, &env, &resolver, &mut meter, steps, limits)?
-                    else {
-                        return Err(meter.not_found());
-                    };
+                    let sig = verified.make_func_sig(FuncIdx(func_id), pcu).ok_or(
+                        VmError::InstanceNotFound {
+                            func: func_id,
+                            pc: pcu,
+                        },
+                    )?;
                     (sig, Some(Rc::new(env)))
                 };
                 let f = top(&mut state);

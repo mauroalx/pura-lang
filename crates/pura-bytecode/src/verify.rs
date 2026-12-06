@@ -638,7 +638,13 @@ type VerifiedParts = (
     ClosedSignatures,
     Vec<Option<u32>>,
     FuncTypes,
+    MakeFuncSigs,
 );
+
+/// The signature identity of every `MakeFunc` site whose target is generic, keyed by (function, pc): the frozen
+/// function-type id of the target's parameter and return types under the site's (closed) type arguments, as
+/// verification computed it.
+type MakeFuncSigs = HashMap<(u32, u32), u32>;
 
 /// Proof that a module passed verification **against a specific native registry**.
 ///
@@ -663,6 +669,7 @@ type VerifiedParts = (
 ///     signatures: Vec::new(),
 ///     sig_ids: Vec::new(),
 ///     func_types: Vec::new(),
+///     make_func_sigs: Default::default(),
 /// };
 /// ```
 ///
@@ -689,11 +696,16 @@ pub struct Verified<'a> {
     /// verification in the frozen universe above (`None` for a generic function, whose signature depends on
     /// each call's type arguments). Immutable, like the universe it was resolved in.
     signatures: ClosedSignatures,
-    /// The signature identity `Sig(f, ∅)` (a frozen function-type id) of every non-generic function (`None`
-    /// for a generic one).
+    /// The signature identity `Sig(f, ∅)` (a frozen function-type id) of every non-generic function whose identity
+    /// execution can require — a `MakeFunc` target or a function whose body uses `LoadSelf` — and `None` for every
+    /// other function (including every generic one).
     sig_ids: Vec<Option<u32>>,
     /// The resolved parameter and return types of every frozen function-type entry.
     func_types: FuncTypes,
+    /// The signature identity `Sig(g, σ)` of every `MakeFunc` site with a generic target, keyed by (function, pc),
+    /// computed once by verification (the site's type arguments are closed). Execution looks it up instead of
+    /// re-resolving the target's signature.
+    make_func_sigs: MakeFuncSigs,
 }
 
 impl<'a> Verified<'a> {
@@ -734,10 +746,19 @@ impl<'a> Verified<'a> {
     }
 
     /// The signature identity `Sig(f, ∅)` of non-generic function `func`: the frozen function-type id of its
-    /// parameter and return types. `None` for a generic function or an index out of range.
+    /// parameter and return types. Present only when execution can require it (`func` is a `MakeFunc` target or
+    /// uses `LoadSelf`); `None` otherwise, for a generic function, or for an index out of range.
     #[must_use]
     pub fn sig_id(&self, func: FuncIdx) -> Option<u32> {
         *self.sig_ids.get(func.0 as usize)?
+    }
+
+    /// The signature identity `Sig(g, σ)` of the `MakeFunc` at `pc` in function `func`, when its target `g` is
+    /// generic: the frozen function-type id verification computed for that site. `None` for any other position (a
+    /// `MakeFunc` of a non-generic target uses [`Verified::sig_id`]).
+    #[must_use]
+    pub fn make_func_sig(&self, func: FuncIdx, pc: u32) -> Option<u32> {
+        self.make_func_sigs.get(&(func.0, pc)).copied()
     }
 
     /// The resolved parameter and return types of the frozen function type `id`, or `None` when `id` is not a
@@ -942,7 +963,7 @@ pub(crate) fn verify_impl<'a>(
     stats.l9 = budget.l9;
     stats.l10 = budget.l10;
     stats.body_scans = budget.body_scans;
-    let (frozen, signatures, sig_ids, func_types) = result?;
+    let (frozen, signatures, sig_ids, func_types, make_func_sigs) = result?;
     Ok(Verified {
         module,
         natives,
@@ -951,6 +972,7 @@ pub(crate) fn verify_impl<'a>(
         signatures,
         sig_ids,
         func_types,
+        make_func_sigs,
     })
 }
 
@@ -1098,6 +1120,7 @@ fn verify_generic_and_functions(
     std::mem::swap(&mut gen.budget, budget);
     let mut work: u64 = 0;
     let mut res = Ok(());
+    let mut make_func_sigs: MakeFuncSigs = HashMap::new();
     for (fi, func) in module.functions.iter().enumerate() {
         let ctx = FnStatic {
             module,
@@ -1111,7 +1134,8 @@ fn verify_generic_and_functions(
             const_types: &const_types,
             natives,
         };
-        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations) {
+        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations, &mut make_func_sigs)
+        {
             res = Err(e);
             break;
         }
@@ -1121,7 +1145,7 @@ fn verify_generic_and_functions(
     // frozen entries out of `gen` first ends that borrow, so no copy is made).
     let func_types = gen.uni.funcs;
     let entries = gen.uni.frozen.entries;
-    res.map(|()| (entries, nongen, sig_ids, func_types))
+    res.map(|()| (entries, nongen, sig_ids, func_types, make_func_sigs))
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or
@@ -1463,6 +1487,7 @@ fn verify_function<'m>(
     gen: &mut Gen<'m, '_>,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
+    make_func_sigs: &mut MakeFuncSigs,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
@@ -1491,6 +1516,18 @@ fn verify_function<'m>(
 
     // (3)+(4) Function-scoped types, definite initialization (fixpoint, budgeted) and static type checks.
     let mut ft = fn_types(st, gen)?;
+    // The signature identity of each `MakeFunc` of a generic target: a per-site constant (its type arguments are
+    // closed), recorded for execution. A site whose identity is not a concrete frozen function type is not
+    // recorded, so execution fails closed there instead of creating an identity.
+    for &pc in &st.pre.fvals[st.fi as usize] {
+        if let Some(Instr::MakeFunc { targs, .. }) = st.func.code.get(pc) {
+            if !targs.is_empty() {
+                if let Some(VTy::C(ValTy::Func(id))) = ft.fval_tys.get(&pc) {
+                    make_func_sigs.insert((st.fi, pc as u32), *id);
+                }
+            }
+        }
+    }
     let limits = *gen.budget.limits();
     let in_states = init_fixpoint(st, gen, &mut ft, &reachable, &limits, work)?;
     check_reads_and_types(

@@ -6,7 +6,7 @@ use std::io::Write;
 
 use pura_bytecode::{
     verify, BytecodeModule, CapabilityBits, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk,
-    Instr, NativeIdx, PrimTy, Reg, TypeExpr,
+    Instr, NativeIdx, PrimTy, Reg, TypeExpr, ValTy,
 };
 
 use crate::error::VmError;
@@ -158,10 +158,11 @@ fn answer() -> FunctionChunk {
 
 #[test]
 fn generic_function_value_charges_its_type_arguments_and_resolution() {
-    // main: r0 := answer::<Int>; r1 := r0(); return r1. Steps: MakeFunc 1 + 1 type argument + L13 units
-    // (the type argument `Int` 1; the signature `fn() -> Int`: the function node 1, its return 1, the lookup
-    // 1) = 6; CallIndirect 1 + argc 0 + the 1-entry environment = 2; answer: LoadConst 1, Return 1 + its
-    // generic return-type resolution 1 = 3; main's Return 1 — 12.
+    // main: r0 := answer::<Int>; r1 := r0(); return r1. Steps, as the runtime charge table specifies: MakeFunc
+    // 1 + 1 type argument + the L13 resolution of that type argument (`Int`: 1 unit) = 3 — the signature identity
+    // `Sig(answer, [Int])` was computed by verification for this site and is only looked up, never re-resolved;
+    // CallIndirect 1 + argc 0 + the 1-entry environment = 2; answer: LoadConst 1, Return 1 + its generic
+    // return-type resolution 1 = 3; main's Return 1 — 9.
     let m = module(
         vec![
             func(
@@ -177,28 +178,28 @@ fn generic_function_value_charges_its_type_arguments_and_resolution() {
     );
     assert!(matches!(exec(&m, 0), Ok(Value::Int(42))));
     assert!(matches!(
-        exec_with(&m, 0, &[], &steps(12)).0,
+        exec_with(&m, 0, &[], &steps(9)).0,
         Ok(Value::Int(42))
     ));
     assert_eq!(
-        exec_with(&m, 0, &[], &steps(11)).0.unwrap_err(),
-        VmError::StepBudgetExceeded { max: 11 }
+        exec_with(&m, 0, &[], &steps(8)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: 8 }
     );
-    // The `MakeFunc` site is one resolution site of 4 units (L13).
+    // The `MakeFunc` site is one resolution site of 1 unit (L13): its type argument only.
     let l13 = |n: u64| Limits {
         max_resolve_work: n,
         ..Limits::default()
     };
     assert!(matches!(
-        exec_with(&m, 0, &[], &l13(4)).0,
+        exec_with(&m, 0, &[], &l13(1)).0,
         Ok(Value::Int(42))
     ));
     assert_eq!(
-        exec_with(&m, 0, &[], &l13(3)).0.unwrap_err(),
+        exec_with(&m, 0, &[], &l13(0)).0.unwrap_err(),
         VmError::ResolveLimitExceeded {
             func: 0,
             pc: 0,
-            max: 3
+            max: 0
         }
     );
 }
@@ -453,4 +454,53 @@ fn a_function_value_prints_as_its_static_type() {
     let (r, out) = exec_with(&m, 0, &[], &Limits::default());
     assert!(r.is_ok());
     assert_eq!(out, "<fn(Int) -> Int>\n");
+}
+
+/// `wide<T>(x₁: T, …, x_p: T) -> T { return x₁ }`; `main` makes `wide::<Int>` `k` times, then returns `Unit`.
+fn repeated_make_func(p: usize, k: usize) -> BytecodeModule {
+    let wide = generic(
+        func(
+            "wide",
+            (0..p).map(|_| TypeExpr::Param(0)).collect(),
+            TypeExpr::Param(0),
+            p as u32,
+            vec![ret(0)],
+        ),
+        1,
+    );
+    let mut code: Vec<Instr> = (0..k).map(|_| make_func(0, 1, vec![int()])).collect();
+    code.push(Instr::Return { src: None });
+    module(vec![func("main", vec![], unit(), 1, code), wide], vec![])
+}
+
+#[test]
+fn make_func_charges_exactly_its_type_arguments_whatever_the_signature_size() {
+    // Each execution of `MakeFunc wide::<Int>` costs 1 + 1 type argument + 1 L13 unit (`Int`) = 3 steps,
+    // independent of the target's 200-parameter signature (its identity was computed by verification for the
+    // site). 50 executions + main's Return = 151 steps, exactly; the same as for a 1-parameter target.
+    for p in [1usize, 200] {
+        let m = repeated_make_func(p, 50);
+        assert!(
+            exec_with(&m, 0, &[], &steps(151)).0.is_ok(),
+            "p = {p}: 151 steps suffice"
+        );
+        assert_eq!(
+            exec_with(&m, 0, &[], &steps(150)).0.unwrap_err(),
+            VmError::StepBudgetExceeded { max: 150 },
+            "p = {p}"
+        );
+    }
+    // The values made at the site carry the signature identity verification recorded for it, so they compare
+    // equal and have the function type of `wide` under `Int`.
+    let m = repeated_make_func(200, 2);
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(&m, &reg).unwrap();
+    let sig = v
+        .make_func_sig(FuncIdx(0), 0)
+        .expect("recorded for the site");
+    assert_eq!(v.make_func_sig(FuncIdx(0), 1), Some(sig));
+    let (ps, r) = v.func_type(sig).expect("a function type");
+    assert_eq!((ps.len(), r), (200, ValTy::Int));
+    assert!(ps.iter().all(|t| *t == ValTy::Int));
 }
