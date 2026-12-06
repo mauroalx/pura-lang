@@ -198,7 +198,7 @@ impl Evaluator<'_> {
             | Expr::EnumCtor { .. }
             | Expr::Match { .. } => None,
             // A closure is not a constant expression (sema rejects it, E0020).
-            Expr::Closure { .. } => None,
+            Expr::Closure(_) => None,
         }
     }
 
@@ -238,7 +238,7 @@ impl Evaluator<'_> {
                         }
                     }
                 }
-                Expr::Closure { body, .. } => self.eval_block_consts(body),
+                Expr::Closure(c) => self.eval_block_consts(&c.body),
             }
         }
     }

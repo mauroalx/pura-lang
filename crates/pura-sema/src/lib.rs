@@ -3691,9 +3691,9 @@ impl Analyzer {
                     BindKind::Let
                 };
                 self.declare(name, decl_ty, kind);
-                if let (false, Expr::Closure { id, .. }) = (*mutable, init) {
+                if let (false, Expr::Closure(c)) = (*mutable, init) {
                     if let Some(&sym) = self.model.decls.get(&name.id) {
-                        self.closure_bound.insert(sym, *id);
+                        self.closure_bound.insert(sym, c.id);
                     }
                 }
                 false
@@ -3969,14 +3969,14 @@ impl Analyzer {
                 span,
                 ..
             } => self.infer_match(scrutinee, arms, *span),
-            Expr::Closure {
-                id,
-                name,
-                params,
-                ret,
-                body,
-                span,
-            } => self.infer_closure(*id, name.as_ref(), params, ret.as_ref(), body, *span),
+            Expr::Closure(c) => self.infer_closure(
+                c.id,
+                c.name.as_ref(),
+                &c.params,
+                c.ret.as_ref(),
+                &c.body,
+                c.span,
+            ),
         }
     }
 
@@ -4088,7 +4088,7 @@ impl Analyzer {
     /// initialized with one (escape metadata; no effect on typing).
     fn note_escape(&mut self, e: &Expr, kind: EscapeKind) {
         let lit = match e {
-            Expr::Closure { id, .. } => Some(*id),
+            Expr::Closure(c) => Some(c.id),
             Expr::Name(ident) => self
                 .model
                 .uses
@@ -8352,21 +8352,15 @@ mod tests {
                         }
                     }
                 }
-                Expr::Closure {
-                    id,
-                    name,
-                    params,
-                    body,
-                    ..
-                } => {
-                    out.push(*id);
-                    if let Some(n) = name {
+                Expr::Closure(c) => {
+                    out.push(c.id);
+                    if let Some(n) = &c.name {
                         out.push(n.id);
                     }
-                    for p in params {
+                    for p in &c.params {
                         out.push(p.name.id);
                     }
-                    walk_block(body, out);
+                    walk_block(&c.body, out);
                 }
             }
         }

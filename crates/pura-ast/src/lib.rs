@@ -318,17 +318,22 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
-    /// A closure literal `fn [name](params) [-> R] { body }` (A2). Each evaluation creates a new closure instance.
-    /// Parameter types are mandatory; without `-> R` the return type is `Unit`. The optional `name` is bound only
-    /// inside `body`, to the closure instance being called (named self-access).
-    Closure {
-        id: NodeId,
-        name: Option<Ident>,
-        params: Vec<Param>,
-        ret: Option<TypeRef>,
-        body: Block,
-        span: Span,
-    },
+    /// A closure literal `fn [name](params) [-> R] { body }` (A2), boxed so that adding it does not enlarge every
+    /// expression (and every recursive parser, analysis and lowering frame holding one).
+    Closure(Box<ClosureLit>),
+}
+
+/// A closure literal `fn [name](params) [-> R] { body }` (A2). Each evaluation creates a new closure instance.
+/// Parameter types are mandatory; without `-> R` the return type is `Unit`. The optional `name` is bound only
+/// inside `body`, to the closure instance being called (named self-access).
+#[derive(Clone, Debug)]
+pub struct ClosureLit {
+    pub id: NodeId,
+    pub name: Option<Ident>,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeRef>,
+    pub body: Block,
+    pub span: Span,
 }
 
 /// One arm of a `match`: a pattern and the body evaluated when it matches.
@@ -425,8 +430,8 @@ impl Expr {
             | Expr::RecordLit { span, .. }
             | Expr::Field { span, .. }
             | Expr::EnumCtor { span, .. }
-            | Expr::Match { span, .. }
-            | Expr::Closure { span, .. } => *span,
+            | Expr::Match { span, .. } => *span,
+            Expr::Closure(c) => c.span,
             Expr::Name(id) => id.span,
         }
     }
@@ -447,8 +452,8 @@ impl Expr {
             | Expr::RecordLit { id, .. }
             | Expr::Field { id, .. }
             | Expr::EnumCtor { id, .. }
-            | Expr::Match { id, .. }
-            | Expr::Closure { id, .. } => *id,
+            | Expr::Match { id, .. } => *id,
+            Expr::Closure(c) => c.id,
             Expr::Name(ident) => ident.id,
         }
     }
@@ -499,7 +504,7 @@ fn detach_boxed_children(e: &mut Expr, work: &mut Vec<Expr>) {
         | Expr::GenericName { .. }
         | Expr::RecordLit { .. }
         | Expr::EnumCtor { .. }
-        | Expr::Closure { .. } => {}
+        | Expr::Closure(_) => {}
     }
 }
 
@@ -929,13 +934,14 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             }
             s.push(')');
         }
-        Expr::Closure {
-            name,
-            params,
-            ret,
-            body,
-            ..
-        } => {
+        Expr::Closure(c) => {
+            let ClosureLit {
+                name,
+                params,
+                ret,
+                body,
+                ..
+            } = &**c;
             s.push_str("(closure");
             if let Some(n) = name {
                 s.push(' ');
@@ -974,5 +980,24 @@ fn pattern_sexpr(p: &Pattern, s: &mut String) {
         Pattern::Bool { value, .. } => s.push_str(&format!("(pat-bool {value})")),
         Pattern::Str { value, .. } => s.push_str(&format!("(pat-str {value:?})")),
         Pattern::Float { value, .. } => s.push_str(&format!("(pat-float {value})")),
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    /// Adding an expression form must not enlarge every expression: the frames of the recursive parser, analysis
+    /// and lowering paths hold expressions, so their size is a native-stack property. Larger forms are boxed.
+    #[test]
+    fn expressions_and_statements_keep_their_size() {
+        assert!(
+            std::mem::size_of::<super::Expr>() <= 144,
+            "{}",
+            std::mem::size_of::<super::Expr>()
+        );
+        assert!(
+            std::mem::size_of::<super::Stmt>() <= 296,
+            "{}",
+            std::mem::size_of::<super::Stmt>()
+        );
     }
 }

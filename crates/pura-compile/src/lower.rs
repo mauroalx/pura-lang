@@ -1460,14 +1460,9 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => self.lower_match(scrutinee, arms, *span),
-            Expr::Closure {
-                id,
-                name,
-                params,
-                body,
-                span,
-                ..
-            } => self.lower_closure(*id, name.as_ref(), params, body, *span),
+            Expr::Closure(c) => {
+                self.lower_closure(c.id, c.name.as_ref(), &c.params, &c.body, c.span)
+            }
         }
     }
 

@@ -9,9 +9,9 @@
 //! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FnTypeRef, FuncDecl,
-    GenericParam, Ident, Item, MatchArm, MatchBody, NodeId, Param, Pattern, Program, RecordDecl,
-    Stmt, TypeRef, UnOp, VariantDecl,
+    BinOp, Block, ClosureLit, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit,
+    FnTypeRef, FuncDecl, GenericParam, Ident, Item, MatchArm, MatchBody, NodeId, Param, Pattern,
+    Program, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -577,14 +577,14 @@ impl<'a> Parser<'a> {
         let body = self.parse_block()?;
         let span = start.to(body.span);
         let id = self.fresh();
-        Some(Expr::Closure {
+        Some(Expr::Closure(Box::new(ClosureLit {
             id,
             name,
             params,
             ret,
             body,
             span,
-        })
+        })))
     }
 
     fn parse_const(&mut self) -> Option<ConstDecl> {
