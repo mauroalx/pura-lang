@@ -2490,7 +2490,11 @@ impl<'a> Lowerer<'a> {
                     }
                     // Equality on a type parameter or an open application: value-polymorphic equality. On a
                     // function type: value identity, through the same value-polymorphic opcode.
-                    Ty::Param(_) | Ty::OpenApp(_) | Ty::Func(_) => Instr::ValueEq { ne, dst, a, b },
+                    // Function values (closed or open types) compare by identity; parameters and open applications by
+                    // their run-time types.
+                    Ty::Param(_) | Ty::OpenApp(_) | Ty::Func(_) | Ty::OpenFunc(_) => {
+                        Instr::ValueEq { ne, dst, a, b }
+                    }
                     _ => return None,
                 }
             }

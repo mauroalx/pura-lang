@@ -1,0 +1,46 @@
+// Equality and inequality of function values whose type mentions a type parameter: generic function values, parameters
+// with open signatures, closures in generic bodies, a closure's own value (named self), and an inferred value. Values
+// compare by identity: the same function under the same type arguments, or the same closure evaluation.
+fn ident<T>(x: T) -> T { return x }
+fn other<T>(x: T) -> T { return x }
+fn inc(x: Int) -> Int { return x + 1 }
+fn same<T>(x: T) -> Bool {
+    let a = ident::<T>
+    let b = ident::<T>
+    return a == b
+}
+fn eq_params<T>(f: fn(T) -> T, g: fn(T) -> T) -> Bool { return f == g }
+fn ne_params<T>(f: fn(T) -> T, g: fn(T) -> T) -> Bool { return f != g }
+fn differ<T>(x: T) -> Bool { return ident::<T> == other::<T> }
+fn closures<T>(x: T) -> Bool {
+    let c = fn() -> T { return x }
+    let d = c
+    let e = fn() -> T { return x }
+    print(c == d)
+    print(c != e)
+    return c == e
+}
+fn inferred<T>(x: T) -> Bool {
+    let a: fn(T) -> T = ident
+    let b = ident::<T>
+    print(a)
+    return a == b
+}
+fn selfeq<T>(x: T) -> Bool {
+    let f = fn me(y: T) -> Bool {
+        let s = me
+        return s == me
+    }
+    return f(x)
+}
+fn main() {
+    print(same::<Int>(1))
+    print(eq_params::<Int>(inc, inc))
+    print(ne_params::<Int>(inc, inc))
+    print(eq_params::<Int>(inc, ident::<Int>))
+    print(differ::<Bool>(true))
+    print(closures::<Int>(1))
+    print(inferred::<Int>(1))
+    print(inferred::<String>("s"))
+    print(selfeq::<Int>(3))
+}

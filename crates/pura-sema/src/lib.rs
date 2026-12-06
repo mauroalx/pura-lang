@@ -6947,7 +6947,7 @@ mod tests {
         for inst in m.instances() {
             for &arg in &inst.args {
                 assert!(
-                    !matches!(arg, Ty::Param(_) | Ty::OpenApp(_)),
+                    !arg.is_symbolic(),
                     "the concrete universe must never hold open/body-scoped args; found {arg:?}"
                 );
             }
@@ -7002,7 +7002,7 @@ mod tests {
         for inst in m.instances() {
             for &a in &inst.args {
                 assert!(
-                    !matches!(a, Ty::Param(_) | Ty::OpenApp(_)),
+                    !a.is_symbolic(),
                     "concrete instance universe must never hold a symbolic argument; found {a:?} in {inst:?}"
                 );
             }
