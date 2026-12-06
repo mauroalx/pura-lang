@@ -1,4 +1,4 @@
-//! The format-v4 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
+//! The format-v5 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
 //! public conformance programs, compiled with the production pipeline and encoded. Generation is
 //! deterministic (the compiler is), so the corpus is reproduced from source instead of being stored as
 //! binary files. Shared by the `fuzz_seeds` example (which writes the files) and its integration test.
@@ -7,10 +7,16 @@ use std::path::{Path, PathBuf};
 
 /// Conformance programs (relative to the repository root) compiled into the corpus, in output order. The
 /// generic runtime programs that compile — the positive ones, the prohibited-growth module (rejected by
-/// the verifier) and the generic entry point (refused at run time) — plus three non-generic programs.
+/// the verifier) and the generic entry point (refused at run time) — three non-generic programs, and the
+/// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`).
 pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/eq_record.pr",
     "conformance/runtime/factorial.pr",
+    "conformance/runtime/fn_cross_feature.pr",
+    "conformance/runtime/fn_lexical_resolution.pr",
+    "conformance/runtime/fn_postfix_chain.pr",
+    "conformance/runtime/fn_value_identity_generic.pr",
+    "conformance/runtime/fn_values_and_indirect_calls.pr",
     "conformance/runtime/generic_activation_isolation.pr",
     "conformance/runtime/generic_bounds_ops.pr",
     "conformance/runtime/generic_cross_feature.pr",
@@ -34,13 +40,13 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Seed file name for a program path: `v4_<file stem>.bc`.
+/// Seed file name for a program path: `v5_<file stem>.bc`.
 pub fn seed_name(program: &str) -> String {
     let stem = Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .expect("program path has a UTF-8 file stem");
-    format!("v4_{stem}.bc")
+    format!("v5_{stem}.bc")
 }
 
 /// Compiles one program to encoded bytecode. The module is named by its file name only, so the bytes do

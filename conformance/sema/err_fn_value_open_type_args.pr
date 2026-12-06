@@ -1,0 +1,3 @@
+fn id<T>(x: T) -> T { return x }
+fn outer<U>(u: U) { let g = id::<U> }
+fn main() {}

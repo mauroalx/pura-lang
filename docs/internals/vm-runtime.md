@@ -133,6 +133,20 @@ line + caret). Runtime errors render with a source location **only** when the so
 never fabricated; errors without a single-instruction span render without a location. Handles a missing
 file and invalid UTF-8. `.pr` is the official extension. `main`'s normative signature is unchanged.
 
+## Function values (format v5)
+
+A plain function value is a function index, its canonical type arguments (a shared, reference-counted vector of
+type ids — no heap value) and its signature identity, which is its runtime type. `MakeFunc` costs `1 + n_targs`
+steps, plus the resolution of its type arguments and signature (one L13 site, also charged to steps); for a
+non-generic function the signature identity was resolved once by verification. `CallIndirect` costs like `Call`:
+the argument window plus the callee's environment, charged before any argument is read; it checks every argument
+against the callee's signature identity (constant-time comparisons) before the frame exists, and the callee's own
+return check covers the result. `LoadSelf` yields the active plain function value. Equality of two plain function
+values compares the function index and then the type arguments element by element: `1 + n_targs` equality-work
+units, never an environment traversal. A function value prints as `<fn(P…) -> R>`, rendered from its type (one
+print-work unit per rendered type node). Indirect recursion uses the VM's frame stack and is bounded by
+`max_call_depth`.
+
 ## Limitations
 
 - Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations

@@ -52,6 +52,58 @@ fn run_decoded(name: &str, src: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "stdout not UTF-8".into())
 }
 
+/// Every successful runtime fixture whose name starts with `prefix`: (name, source, expected stdout).
+fn fixtures(prefix: &str) -> Vec<(String, String, String)> {
+    let dir = runtime_dir();
+    let mut cases: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("conformance/runtime")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "pr")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+        })
+        .collect();
+    cases.sort();
+    let mut out = Vec::new();
+    for pr in &cases {
+        let expected = fs::read_to_string(pr.with_extension("expected")).expect(".expected");
+        let (header, stdout) = expected.split_once('\n').unwrap_or((&expected, ""));
+        if header.trim() != "exit=0" {
+            continue;
+        }
+        let name = pr.file_name().unwrap().to_string_lossy().to_string();
+        out.push((
+            name,
+            fs::read_to_string(pr).expect("source"),
+            stdout.to_string(),
+        ));
+    }
+    out
+}
+
+/// The function-value fixtures (`fn_*`): plain function values, indirect calls, function types in records,
+/// enums and generic arguments, and the closed function-type entries of the closed type table survive
+/// serialization with their meaning intact.
+#[test]
+fn function_fixtures_run_from_decoded_bytecode() {
+    let mut ran = 0;
+    let mut failures = Vec::new();
+    for (name, src, stdout) in fixtures("fn_") {
+        match run_decoded(&name, &src) {
+            Ok(got) if got == stdout => ran += 1,
+            Ok(got) => failures.push(format!("[{name}] stdout {got:?} != expected {stdout:?}")),
+            Err(e) => failures.push(format!("[{name}] {e}")),
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    assert!(
+        ran >= 8,
+        "too few function fixtures executed from decoded bytecode: {ran}"
+    );
+}
+
 #[test]
 fn generic_fixtures_run_from_decoded_bytecode() {
     let dir = runtime_dir();

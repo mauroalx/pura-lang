@@ -1,0 +1,2 @@
+fn a() {}
+fn main() { print(a < a) }

@@ -1,0 +1,15 @@
+// Call resolution is lexical: the innermost binding of the callee name wins, exactly as for a value
+// reference. A local or parameter of a function type shadows a same-named top-level function.
+fn f() -> Int { return 1 }
+fn g() -> Int { return 2 }
+fn call_param(f: fn() -> Int) -> Int { return f() }
+fn main() {
+    print(f())
+    if true {
+        let f = g
+        print(f())
+    }
+    print(f())
+    print(call_param(g))
+    print(call_param(f))
+}

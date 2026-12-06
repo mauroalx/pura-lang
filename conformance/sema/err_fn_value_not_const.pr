@@ -1,0 +1,3 @@
+fn a() {}
+const C = a
+fn main() {}

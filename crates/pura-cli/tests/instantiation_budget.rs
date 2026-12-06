@@ -87,8 +87,11 @@ fn generic_instance_boundary_agrees_across_layers() {
     let bytes = compile(&boxed_records(4096)).expect("4096 generic instances compile");
     assert_eq!(run_bytes(&bytes), Ok("1\n".to_string()));
     let m = decode(&bytes).unwrap();
-    let applied = m.instances.iter().filter(|e| !e.args.is_empty()).count();
-    let trivial = m.instances.iter().filter(|e| e.args.is_empty()).count();
+    let insts = || m.closed.iter().filter_map(|e| e.as_instance());
+    let applied = insts().filter(|e| !e.args.is_empty()).count();
+    let trivial = insts().filter(|e| e.args.is_empty()).count();
+    // No function type occurs in this program, so every closed entry is an instance.
+    assert_eq!(m.closed.len(), applied + trivial);
     assert_eq!((applied, trivial), (4096, 4096));
     // The over-limit instance is reported (possibly at more than one resolution of the same signature),
     // and nothing but the instantiation-budget diagnostic is reported.

@@ -1,0 +1,3 @@
+fn answer<T>() -> Int { return 1 }
+fn id<T>(x: T) -> T { return x }
+fn main() { print(id::<Int> == id::<Bool>) }

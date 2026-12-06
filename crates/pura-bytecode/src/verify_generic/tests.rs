@@ -85,10 +85,12 @@ fn func(
         name: name.into(),
         arity: params.len() as u16,
         num_registers: nreg,
+        kind: crate::FunctionKind::Plain,
         generic_params: gp,
         params_ty: params,
         ret_ty: ret,
         type_exprs: Vec::new(),
+        captures: Vec::new(),
         code,
     }
 }
@@ -174,6 +176,10 @@ fn ref_subst(te: &TypeExpr, args: &[TypeExpr]) -> TypeExpr {
             base: *base,
             args: inner.iter().map(|a| ref_subst(a, args)).collect(),
         },
+        TypeExpr::Func { params, ret } => TypeExpr::Func {
+            params: params.iter().map(|a| ref_subst(a, args)).collect(),
+            ret: Box::new(ref_subst(ret, args)),
+        },
     }
 }
 
@@ -183,6 +189,9 @@ fn ref_caps(defs: &[TypeDef], te: &TypeExpr, gamma: &[CapabilityBits]) -> Capabi
     match te {
         TypeExpr::Prim(p) => ref_prim(*p),
         TypeExpr::Param(k) => gamma[*k as usize],
+        TypeExpr::Func { .. } => {
+            CapabilityBits(CapabilityBits::EQUATABLE.0 | CapabilityBits::PRINTABLE.0)
+        }
         TypeExpr::App { base, args } => {
             let def = &defs[*base as usize];
             let slot_types: Vec<TypeExpr> = match def {
@@ -491,16 +500,19 @@ fn closed_instance_argument_entailment_positive_and_negative() {
     ];
     let with_instances = |inner: PrimTy| {
         let mut m = module(defs.clone(), vec![]);
-        m.instances = vec![
+        m.closed = (vec![
             InstanceEntry {
                 base: 1,
-                args: vec![InstanceArg::Prim(inner)],
+                args: vec![ClosedArg::Prim(inner)],
             },
             InstanceEntry {
                 base: 0,
-                args: vec![InstanceArg::InstanceRef(0)],
+                args: vec![ClosedArg::Ref(0)],
             },
-        ];
+        ])
+        .into_iter()
+        .map(crate::ClosedEntry::from)
+        .collect::<Vec<_>>();
         m
     };
     assert_eq!(ok(&with_instances(PrimTy::Int)), 0);
@@ -570,10 +582,13 @@ fn pre_interned_instance_dependencies_are_traversed() {
             ],
         )],
     );
-    m.instances = vec![InstanceEntry {
+    m.closed = (vec![InstanceEntry {
         base: 1,
-        args: vec![InstanceArg::Prim(PrimTy::Int)],
-    }];
+        args: vec![ClosedArg::Prim(PrimTy::Int)],
+    }])
+    .into_iter()
+    .map(crate::ClosedEntry::from)
+    .collect::<Vec<_>>();
     assert_eq!(ok(&m), 1); // exactly Box<Int> was generated
 }
 
@@ -589,10 +604,13 @@ fn serialized_instances_are_roots_even_when_unreferenced() {
         ],
         vec![],
     );
-    m.instances = vec![InstanceEntry {
+    m.closed = (vec![InstanceEntry {
         base: 1,
-        args: vec![InstanceArg::Prim(PrimTy::Int)],
-    }];
+        args: vec![ClosedArg::Prim(PrimTy::Int)],
+    }])
+    .into_iter()
+    .map(crate::ClosedEntry::from)
+    .collect::<Vec<_>>();
     assert_eq!(ok(&m), 1);
 }
 
@@ -671,15 +689,18 @@ fn equal_structures_canonicalize_to_one_instance() {
 #[test]
 fn serialized_table_defects_are_rejected() {
     let defs = vec![rec("Box", vec![NONE], vec![p(0)])];
-    let bx = |a: InstanceArg| InstanceEntry {
+    let bx = |a: ClosedArg| InstanceEntry {
         base: 0,
         args: vec![a],
     };
     let mut dup = module(defs.clone(), vec![]);
-    dup.instances = vec![
-        bx(InstanceArg::Prim(PrimTy::Int)),
-        bx(InstanceArg::Prim(PrimTy::Int)),
-    ];
+    dup.closed = (vec![
+        bx(ClosedArg::Prim(PrimTy::Int)),
+        bx(ClosedArg::Prim(PrimTy::Int)),
+    ])
+    .into_iter()
+    .map(crate::ClosedEntry::from)
+    .collect::<Vec<_>>();
     assert_eq!(
         err(&dup),
         VerifyError::InstanceMalformed {
@@ -687,7 +708,10 @@ fn serialized_table_defects_are_rejected() {
         }
     );
     let mut fwd = module(defs.clone(), vec![]);
-    fwd.instances = vec![bx(InstanceArg::InstanceRef(0))];
+    fwd.closed = (vec![bx(ClosedArg::Ref(0))])
+        .into_iter()
+        .map(crate::ClosedEntry::from)
+        .collect::<Vec<_>>();
     assert_eq!(
         err(&fwd),
         VerifyError::InstanceMalformed {
@@ -695,10 +719,13 @@ fn serialized_table_defects_are_rejected() {
         }
     );
     let mut arity = module(defs, vec![]);
-    arity.instances = vec![InstanceEntry {
+    arity.closed = (vec![InstanceEntry {
         base: 0,
         args: vec![],
-    }];
+    }])
+    .into_iter()
+    .map(crate::ClosedEntry::from)
+    .collect::<Vec<_>>();
     assert_eq!(
         err(&arity),
         VerifyError::InstanceMalformed {
@@ -1797,10 +1824,11 @@ fn l6_non_generic_functions_do_not_consume_the_budget() {
 fn l7_is_one_aggregate_budget_with_an_exact_boundary() {
     // Box<T>{v: T}; f(x: Box<Int>) -> Unit { return }. Hand count (L7 units):
     //   growth: 1 vertex (Box.T) + scan of Box's slot `T` (1 node); no edges, no relaxations      =  2
-    //   closure: R3 is_closed(Box<Int>) 2 + subst 2 → Box<Int>; pop f 1 + subst Box<Int> 2 (hit)
-    //            + subst Unit 1; pop Box<Int> 1 + subst slot `T` 1                                    = 10
+    //   closure: R3 is_closed(Box<Int>) 2 + subst 2 → Box<Int>, whose interning attempt charges
+    //            1 + 1 (one argument; a miss); pop f 1 + subst Box<Int> 2 with its interning attempt
+    //            1 + 1 (a hit, never free) + subst Unit 1; pop Box<Int> 1 + subst slot `T` 1          = 14
     //   universe: Box<Int>.v resolve 1; f's concrete signature: Box<Int> 2 + Unit 1                  =  4
-    // Total 16.
+    // Total 20. (v5: every interning attempt of a generated entry charges `1 + n` before hashing.)
     let m = module(
         vec![rec("Box", vec![NONE], vec![p(0)])],
         vec![func(
@@ -1815,20 +1843,20 @@ fn l7_is_one_aggregate_budget_with_an_exact_boundary() {
     let (r, st) = run(&m, &VerifyLimits::default());
     assert_eq!(r, Ok(1));
     assert_eq!(st.l7_after_growth, 2);
-    assert_eq!(st.l7_after_closure - st.l7_after_growth, 10);
-    assert_eq!(st.l7, 16);
+    assert_eq!(st.l7_after_closure - st.l7_after_growth, 14);
+    assert_eq!(st.l7, 20);
     assert_eq!(
-        run(&m, &limits_with(|l| l.max_substitution_work = 16)).0,
+        run(&m, &limits_with(|l| l.max_substitution_work = 20)).0,
         Ok(1)
     );
     assert_eq!(
-        run(&m, &limits_with(|l| l.max_substitution_work = 15)).0,
+        run(&m, &limits_with(|l| l.max_substitution_work = 19)).0,
         Err(VerifyError::SubstitutionBudget)
     );
-    // Combined-phase exhaustion: with L7 = 12, growth (2) and closure (10) each fit, but not their sum
+    // Combined-phase exhaustion: with L7 = 14, growth (2) and closure (14) each fit, but not their sum
     // with the later phases — a single aggregate counter must reject.
     assert_eq!(
-        run(&m, &limits_with(|l| l.max_substitution_work = 12)).0,
+        run(&m, &limits_with(|l| l.max_substitution_work = 14)).0,
         Err(VerifyError::SubstitutionBudget)
     );
 }
@@ -1853,7 +1881,8 @@ fn l7_growth_and_closure_share_the_counter() {
 #[test]
 fn l10_counts_serialized_plus_generated_bytes_exactly() {
     // Box<T>{v: T}: Param 3. f(x: Box<Int>) -> Unit: App 7 + Int 1 + Unit 1 = 9. Generated Box<Int>:
-    // base+count 6 + one primitive 1 = 7. Total 19.
+    // kind+base+count 7 + one primitive 1 = 8 (v5: one byte more than v4, the closed-entry kind byte).
+    // Total 20.
     let m = module(
         vec![rec("Box", vec![NONE], vec![p(0)])],
         vec![func(
@@ -1865,13 +1894,13 @@ fn l10_counts_serialized_plus_generated_bytes_exactly() {
             vec![ret_unit()],
         )],
     );
-    assert_eq!(run(&m, &VerifyLimits::default()).1.l10, 19);
+    assert_eq!(run(&m, &VerifyLimits::default()).1.l10, 20);
     assert_eq!(
-        run(&m, &limits_with(|l| l.max_generic_metadata_bytes = 19)).0,
+        run(&m, &limits_with(|l| l.max_generic_metadata_bytes = 20)).0,
         Ok(1)
     );
     assert_eq!(
-        run(&m, &limits_with(|l| l.max_generic_metadata_bytes = 18)).0,
+        run(&m, &limits_with(|l| l.max_generic_metadata_bytes = 19)).0,
         Err(VerifyError::MetadataBudget)
     );
 }
@@ -1941,12 +1970,15 @@ fn l3_is_bounded_before_the_rest_of_the_structural_prepass() {
         vec![def],
         vec![func("main", vec![], vec![], unit(), 1, vec![ret_unit()])],
     );
-    m.instances = (0..3)
+    m.closed = ((0..3)
         .map(|_| InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::Prim(PrimTy::Int)],
+            args: vec![ClosedArg::Prim(PrimTy::Int)],
         })
-        .collect();
+        .collect::<Vec<InstanceEntry>>())
+    .into_iter()
+    .map(crate::ClosedEntry::from)
+    .collect::<Vec<_>>();
     let l3 = |n: u32| limits_with(|l| l.max_distinct_instantiations = n);
     assert_eq!(
         run(&m, &l3(2)).0.unwrap_err(),
@@ -2050,16 +2082,19 @@ fn acceptance_module() -> BytecodeModule {
         ],
     );
     m.consts.intern(crate::Const::Int(1));
-    m.instances = vec![
+    m.closed = (vec![
         InstanceEntry {
             base: 1,
-            args: vec![InstanceArg::Prim(PrimTy::Bool)],
+            args: vec![ClosedArg::Prim(PrimTy::Bool)],
         },
         InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::Prim(PrimTy::Int), InstanceArg::InstanceRef(0)],
+            args: vec![ClosedArg::Prim(PrimTy::Int), ClosedArg::Ref(0)],
         },
-    ];
+    ])
+    .into_iter()
+    .map(crate::ClosedEntry::from)
+    .collect::<Vec<_>>();
     m
 }
 
@@ -2089,8 +2124,9 @@ fn acceptance_every_truncation_of_a_generic_module_is_a_controlled_error() {
 
 #[test]
 fn acceptance_reserved_type_expression_tags_are_rejected() {
-    // (C) a TypeExpr tag of 0x05 or ≥ 0x08 is BadTag. The tag is located by encoding a parameter type of
-    // Int against one of Bool (they differ in exactly that byte).
+    // (C) a TypeExpr tag outside the defined set (`0x05`, `0x08`, `0x0A..=0xFF`; `0x09` is the v5 function
+    // type) is `UnknownTypeExprTag`. The tag is located by encoding a parameter type of Int against one of Bool
+    // (they differ in exactly that byte).
     let sig = |t: TypeExpr| {
         crate::encode(&module(
             vec![],
@@ -2101,17 +2137,22 @@ fn acceptance_reserved_type_expression_tags_are_rejected() {
     let (a, b) = (sig(int()), sig(boolean()));
     let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
     assert_eq!(diffs.len(), 1);
-    for tag in [0x05u8, 0x08, 0x09, 0x7f, 0xff] {
+    for tag in [0x05u8, 0x08, 0x0a, 0x7f, 0xff] {
         let mut x = a.clone();
         x[diffs[0]] = tag;
         assert_eq!(
             crate::decode(&x).unwrap_err(),
-            crate::DecodeError::BadTag {
-                what: "TypeExpr",
-                value: tag
-            }
+            crate::DecodeError::UnknownTypeExprTag { value: tag }
         );
     }
+    // `0x09` is a defined tag now: in that position it starts a function type, so the same mutation is no
+    // longer an unknown tag (here the bytes that follow are not a well-formed function type).
+    let mut x = a.clone();
+    x[diffs[0]] = 0x09;
+    assert!(!matches!(
+        crate::decode(&x),
+        Err(crate::DecodeError::UnknownTypeExprTag { .. })
+    ));
 }
 
 #[test]
@@ -2294,17 +2335,19 @@ fn acceptance_signature_introduced_composite_joins_the_closure_through_the_insta
             ),
         ],
     );
-    assert!(m.instances.is_empty());
+    assert!(m.closed.is_empty());
     let reg = natives();
     let mut stats = PhaseStats::default();
     let v =
         verify_impl(&m, &reg, &VerifyLimits::default(), &mut stats).expect("the module verifies");
+    // The only generated entry is `Box<Int>`, from `mk<Int>`'s substituted return type. (No function value is
+    // made and no body uses `LoadSelf`, so no signature identity is interned.)
     assert_eq!(
         v.frozen_instances(),
-        &[InstanceEntry {
+        &[crate::ClosedEntry::Instance(InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::Prim(PrimTy::Int)],
-        }][..]
+            args: vec![ClosedArg::Prim(PrimTy::Int)],
+        })][..]
     );
     assert_eq!(v.generated_instances(), 1);
 }

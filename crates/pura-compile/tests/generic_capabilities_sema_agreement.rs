@@ -7,8 +7,8 @@
 //! entry point, on hand-built v4 modules, so the two implementations are compared by behavior.
 
 use pura_bytecode::{
-    verify, BytecodeModule, CapabilityBits, CmpOp, FunctionChunk, InstanceArg, InstanceEntry,
-    Instr, NativeArity, NativeRegistry, NativeSig, PrimTy, Reg, TypeDef, TypeExpr, ValTy,
+    verify, BytecodeModule, CapabilityBits, ClosedArg, CmpOp, FunctionChunk, InstanceEntry, Instr,
+    NativeArity, NativeRegistry, NativeSig, PrimTy, Reg, TypeDef, TypeExpr, ValTy,
 };
 use pura_sema::identity::{primitive_capabilities, Capability};
 use pura_sema::Ty;
@@ -50,23 +50,26 @@ fn need_instance(bound: CapabilityBits, p: PrimTy, boxed: bool) -> BytecodeModul
         def("Need", vec![bound]),
         def("Box", vec![CapabilityBits::empty()]),
     ];
-    m.instances = if boxed {
+    m.closed = (if boxed {
         vec![
             InstanceEntry {
                 base: 1,
-                args: vec![InstanceArg::Prim(p)],
+                args: vec![ClosedArg::Prim(p)],
             },
             InstanceEntry {
                 base: 0,
-                args: vec![InstanceArg::InstanceRef(0)],
+                args: vec![ClosedArg::Ref(0)],
             },
         ]
     } else {
         vec![InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::Prim(p)],
+            args: vec![ClosedArg::Prim(p)],
         }]
-    };
+    })
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     m
 }
 

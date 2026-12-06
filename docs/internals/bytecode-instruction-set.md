@@ -70,6 +70,17 @@ documents its operands, register effects, preconditions, and possible failures.
 | `ValueEq { ne, dst, a, b }` | value-polymorphic `==`/`!=` (type parameters, open applications) | structural, IEEE `NaN != NaN`; operand type must be Equatable |
 | `ValueCmp { op, dst, a, b }` | value-polymorphic ordering | `Int` signed, `Float` IEEE (ordered comparisons with `NaN` are false), `String` by Unicode scalar; operand type must be Comparable |
 
+### Functions and closures (format v5)
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 26 | `MakeFunc dst, func, targs` | The plain function value of plain function `func` under the type arguments (resolved in the current environment). Identity: (`func`, canonical type arguments); type: the function's signature under them. |
+| 27 | `MakeClosure dst, func, targs, caps` | A new closure instance of closure body `func` (recognized; rejected by the verifier in this build). |
+| 28 | `CallIndirect base, argc, callee` | Calls the function value in `callee` with the arguments in `[base, base + argc)`; the result lands in `base`. |
+| 29 | `GetCapture dst, idx` | Capture slot `idx` of the active closure (closure bodies only; rejected in this build). |
+| 30–32 | `CellNew`, `CellGet`, `CellSet` | Shared cells for captured mutable bindings (rejected in this build). |
+| 33 | `LoadSelf dst` | The active callee: in a plain function, its own plain function value. |
+
 ## Module model
 
 - `BytecodeModule { format_version, consts: ConstPool, type_defs, instances, functions: Vec<FunctionChunk> }` —

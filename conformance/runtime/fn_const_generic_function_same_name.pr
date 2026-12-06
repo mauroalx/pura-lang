@@ -1,0 +1,8 @@
+// A top-level constant and a generic function that share a name: a call still resolves to the function
+// and a value reference to the constant.
+const id: Int = 7
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    print(id(1))
+    print(id)
+}

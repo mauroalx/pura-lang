@@ -20,6 +20,8 @@ pub mod native;
 pub mod value;
 
 #[cfg(test)]
+mod function_tests;
+#[cfg(test)]
 mod functional_tests;
 #[cfg(test)]
 mod generic_tests;

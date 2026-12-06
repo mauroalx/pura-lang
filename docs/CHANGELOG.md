@@ -6,6 +6,39 @@
 
 ## [Unreleased]
 
+### Added (A2 functions, in progress — EXPERIMENTAL Alpha)
+
+- **Function types and function values.** `fn(P…) -> R` is a structural, invariant type (at most 255 parameters,
+  `E0033` above). A top-level function's name in value position is its function value; a generic function becomes
+  a value with explicit type arguments (`ident::<Int>`). Calls work on any postfix expression (`f(a)(b)`,
+  `r.run(x)`, `(g)(1)`), with the callee evaluated before the arguments. Function values are `Equatable` (by
+  value identity: the function and its type arguments) and `Printable` (`<fn(Int) -> Int>`), never `Hashable`
+  or `Comparable`. See the language reference §13.
+- **Bytecode format v5.** The instance table becomes a closed type table holding instances and closed function
+  types; a `Func` type expression (tag `0x09`); every function carries a kind (plain function or closure body)
+  and a capture-slot list; opcodes 26–33 are appended (`MakeFunc`, `MakeClosure`, `CallIndirect`, `GetCapture`,
+  `CellNew`, `CellGet`, `CellSet`, `LoadSelf`). The pipeline accepts only v5 and rejects v1–v4
+  (`UnsupportedVersion`). At this stage the verifier executes `MakeFunc`, `CallIndirect` and `LoadSelf` (in
+  a non-generic plain function) and rejects closure bodies, closure creation, capture reads and cell operations
+  as unsupported constructs.
+- **Limits.** `max_function_type_params` (default 255, ceiling 4096) and `max_captures_per_closure` (default
+  256, ceiling 4096) in `DecodeLimits` and `VerifyLimits`; a value above the ceiling is `UnsupportedLimit`
+  before any input is read.
+
+### Changed (A2 functions, in progress)
+
+- **Compatibility: lexical call resolution.** A call `f(…)` resolves its callee like a value reference: a local
+  or parameter named `f` shadows a top-level function `f`. A non-function binding is now `E0007` (previously the
+  top-level function was called); a binding of a function type is called. This is the only behavior change for
+  previously accepted programs. The `E0007` message for a non-callable binding now names its type.
+- **Resource accounting of the closed type table.** At decode and in the verifier, every closed-table entry
+  counts `1 + p` type-expression nodes (`p` = primitive arguments) toward the node budget, and its metadata cost is
+  its exact encoded size (an instance costs one byte more than before: the entry kind byte). Every interning
+  attempt of a verifier-generated entry charges the substitution-work budget `1 + n` before hashing, whether it
+  hits or misses. The compiler charges the expansion-size estimation of each serialized type (distinct nodes
+  plus child references) to the same substitution-work budget, before the work. Modules within a few nodes of
+  the node budget can therefore be rejected where they were accepted before.
+
 ### Changed (A1.3 generics — EXPERIMENTAL Alpha)
 
 - **`Unit` is `Equatable`.** Two `Unit` values compare equal (e.g. the results of two `Unit` functions:

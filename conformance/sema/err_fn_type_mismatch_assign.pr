@@ -1,0 +1,6 @@
+fn inc(x: Int) -> Int { return x }
+fn neg(b: Bool) -> Bool { return !b }
+fn main() {
+    var f = inc
+    f = neg
+}

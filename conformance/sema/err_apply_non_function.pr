@@ -1,0 +1,5 @@
+record R { n: String }
+fn main() {
+    let r = R { n: "a" }
+    print(r.n(1))
+}

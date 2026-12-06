@@ -15,7 +15,7 @@
 use std::io::Write;
 
 use pura_bytecode::{
-    CapabilityBits, InstanceEntry, NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy,
+    CapabilityBits, ClosedArg, ClosedEntry, NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy,
 };
 
 use crate::value::Value;
@@ -45,7 +45,7 @@ pub enum NativeFailure {
 }
 
 type NativeFn =
-    dyn Fn(&[Value], &[TypeDef], &[InstanceEntry], &mut dyn Write) -> Result<Value, NativeFailure>;
+    dyn Fn(&[Value], &[TypeDef], &[ClosedEntry], &mut dyn Write) -> Result<Value, NativeFailure>;
 
 /// One native: its name (for diagnostics only — never used for dispatch), its contract, and its
 /// implementation.
@@ -103,12 +103,7 @@ impl NativeHost {
         &mut self,
         name: &'static str,
         sig: NativeSig,
-        func: impl Fn(
-                &[Value],
-                &[TypeDef],
-                &[InstanceEntry],
-                &mut dyn Write,
-            ) -> Result<Value, NativeFailure>
+        func: impl Fn(&[Value], &[TypeDef], &[ClosedEntry], &mut dyn Write) -> Result<Value, NativeFailure>
             + 'static,
     ) {
         self.entries.push(NativeEntry {
@@ -145,7 +140,7 @@ impl NativeHost {
         idx: usize,
         args: &[Value],
         type_defs: &[TypeDef],
-        instances: &[InstanceEntry],
+        instances: &[ClosedEntry],
         out: &mut dyn Write,
     ) -> Option<Result<Value, NativeFailure>> {
         self.entries.get(idx).map(|e| {
@@ -170,7 +165,7 @@ impl NativeHost {
 fn print_impl(
     args: &[Value],
     type_defs: &[TypeDef],
-    instances: &[InstanceEntry],
+    instances: &[ClosedEntry],
     out: &mut dyn Write,
 ) -> Result<Value, NativeFailure> {
     for (i, a) in args.iter().enumerate() {
@@ -195,7 +190,7 @@ fn print_impl(
 fn format_printable(
     v: &Value,
     type_defs: &[TypeDef],
-    instances: &[InstanceEntry],
+    instances: &[ClosedEntry],
 ) -> Result<String, NativeFailure> {
     match v {
         Value::Str(s) => Ok(s.to_string()), // top-level string: unquoted (M0)
@@ -215,7 +210,7 @@ fn format_printable(
 fn format_nested(
     v: &Value,
     type_defs: &[TypeDef],
-    instances: &[InstanceEntry],
+    instances: &[ClosedEntry],
     depth: u32,
     work: &mut u64,
     buf: &mut String,
@@ -233,12 +228,20 @@ fn format_nested(
         Value::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
         Value::Str(s) => push_quoted(s, buf),
         Value::Unit => buf.push_str("()"),
+        Value::Func(fv) => {
+            // An opaque rendering from the static type only: `<fn(P…) -> R>`. No address, captured state,
+            // function name or instance distinction is shown.
+            buf.push('<');
+            render_func_type(fv.sig, type_defs, instances, 0, work, buf)?;
+            buf.push('>');
+        }
         Value::Composite(c) => {
             // v4: a composite's `type_idx` is its canonical `TypeInstanceId`. Map it through the module
             // instance table to the backing type definition; an out-of-range id is a corrupted value,
             // reported as a controlled not-printable (never a panic).
             let base = instances
                 .get(c.type_idx as usize)
+                .and_then(ClosedEntry::as_instance)
                 .ok_or(NativeFailure::NotPrintable {
                     found: ValTy::Composite(c.type_idx),
                 })?
@@ -298,6 +301,86 @@ fn format_nested(
     Ok(())
 }
 
+/// Append the rendering of the closed function type `id` (`fn(P…) -> R`). One print-work unit per rendered
+/// type node, charged before it is rendered; nesting is bounded by the verified closed-table depth (and by
+/// `MAX_PRINT_DEPTH`). A shared subterm is rendered at each occurrence, so its cost is the expanded size,
+/// which the per-operation work limit bounds.
+fn render_func_type(
+    id: u32,
+    type_defs: &[TypeDef],
+    entries: &[ClosedEntry],
+    depth: u32,
+    work: &mut u64,
+    buf: &mut String,
+) -> Result<(), NativeFailure> {
+    let f = entries
+        .get(id as usize)
+        .and_then(ClosedEntry::as_func)
+        .ok_or(NativeFailure::NotPrintable {
+            found: ValTy::Func(id),
+        })?;
+    buf.push_str("fn(");
+    for (i, a) in f.params.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        render_closed_arg(a, type_defs, entries, depth + 1, work, buf)?;
+    }
+    buf.push_str(") -> ");
+    render_closed_arg(&f.ret, type_defs, entries, depth + 1, work, buf)
+}
+
+/// Append the rendering of one closed type argument: a primitive name, an instance (`Name` or
+/// `Name<A, …>`), or a function type.
+fn render_closed_arg(
+    a: &ClosedArg,
+    type_defs: &[TypeDef],
+    entries: &[ClosedEntry],
+    depth: u32,
+    work: &mut u64,
+    buf: &mut String,
+) -> Result<(), NativeFailure> {
+    if depth > MAX_PRINT_DEPTH {
+        return Err(NativeFailure::FormatLimitExceeded);
+    }
+    *work += 1;
+    if *work > MAX_PRINT_WORK {
+        return Err(NativeFailure::FormatLimitExceeded);
+    }
+    match a {
+        ClosedArg::Prim(p) => buf.push_str(p.name()),
+        ClosedArg::Ref(j) => match entries.get(*j as usize) {
+            Some(ClosedEntry::Func(_)) => {
+                render_func_type(*j, type_defs, entries, depth, work, buf)?;
+            }
+            Some(ClosedEntry::Instance(inst)) => {
+                let def = type_defs
+                    .get(inst.base as usize)
+                    .ok_or(NativeFailure::NotPrintable {
+                        found: ValTy::Composite(*j),
+                    })?;
+                buf.push_str(def.name());
+                if !inst.args.is_empty() {
+                    buf.push('<');
+                    for (i, x) in inst.args.iter().enumerate() {
+                        if i > 0 {
+                            buf.push_str(", ");
+                        }
+                        render_closed_arg(x, type_defs, entries, depth + 1, work, buf)?;
+                    }
+                    buf.push('>');
+                }
+            }
+            None => {
+                return Err(NativeFailure::NotPrintable {
+                    found: ValTy::Composite(*j),
+                })
+            }
+        },
+    }
+    Ok(())
+}
+
 /// Append a `String` in quoted, escaped form (`"..."`), for a string nested inside a composite.
 fn push_quoted(s: &str, buf: &mut String) {
     buf.push('"');
@@ -318,7 +401,7 @@ fn push_quoted(s: &str, buf: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pura_bytecode::{InstanceEntry, PrimTy, TypeExpr};
+    use pura_bytecode::{ClosedEntry, InstanceEntry, PrimTy, TypeExpr};
     use std::rc::Rc;
 
     fn print_to_string(args: &[Value]) -> Result<String, NativeFailure> {
@@ -359,14 +442,14 @@ mod tests {
         // v4: a composite's type_idx is its TypeInstanceId; map each via the module instance table
         // (one App(i, []) per type def, so instance id == type-def index).
         let instances = vec![
-            InstanceEntry {
+            ClosedEntry::Instance(InstanceEntry {
                 base: 0,
                 args: vec![],
-            },
-            InstanceEntry {
+            }),
+            ClosedEntry::Instance(InstanceEntry {
                 base: 1,
                 args: vec![],
-            },
+            }),
         ];
         // Record: fields in declaration order; nested String is quoted+escaped.
         let rec = Value::Composite(Composite {

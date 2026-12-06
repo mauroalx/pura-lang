@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use pura_bytecode::{Const, ValTy};
+use pura_bytecode::{ClosedArg, Const, ValTy};
 
 use crate::heap::Obj;
 
@@ -27,7 +27,29 @@ pub struct Composite {
     pub obj: Obj,
 }
 
-/// A runtime value of the Milestone-0 subset, plus composite values (records/enums, A1.1–A1.2).
+/// A runtime **plain function value** (A2): a top-level function named by its index, with the canonical
+/// closed type-argument ids it was instantiated with, and its signature identity `Sig` (the frozen
+/// function-type id that is the value's type). It holds **no heap value**: the type-argument vector carries
+/// type ids only (reference-counted and shared, never traversed for values), so a plain function value has no
+/// strong edge to any object. Identity is (`func`, `targs`); equality never traverses an environment.
+#[derive(Clone, Debug)]
+pub struct FuncValue {
+    pub func: u32,
+    pub sig: u32,
+    /// The canonical closed type arguments (`None` for a non-generic function).
+    pub targs: Option<Rc<Vec<ClosedArg>>>,
+}
+
+impl FuncValue {
+    /// The number of type arguments (0 for a non-generic function).
+    #[must_use]
+    pub fn n_targs(&self) -> usize {
+        self.targs.as_ref().map_or(0, |t| t.len())
+    }
+}
+
+/// A runtime value of the Milestone-0 subset, plus composite values (records/enums, A1.1–A1.2) and plain
+/// function values (A2).
 #[derive(Clone, Debug)]
 pub enum Value {
     Int(i64),
@@ -38,6 +60,8 @@ pub enum Value {
     Unit,
     /// A record or enum value (nominal, value semantics, structural equality).
     Composite(Composite),
+    /// A plain function value (identity equality by function and type arguments).
+    Func(FuncValue),
 }
 
 /// Maximum work (comparisons + worklist pushes + per-char string cost) one structural-equality call may
@@ -215,6 +239,13 @@ fn eq_pair(
             work.push((p.obj.clone(), q.obj.clone()));
             Ok(true)
         }
+        (Value::Func(p), Value::Func(q)) => {
+            // Value identity: the function index, then the type-argument id vectors element by element. The
+            // pair visit is charged above; the element comparisons are charged on top (`1 + n_targs` in
+            // total), before they are made. No environment is ever traversed.
+            budget.charge(p.n_targs() as u64)?;
+            Ok(p.func == q.func && p.targs.as_deref() == q.targs.as_deref())
+        }
         // Different runtime variants are unequal (verified operands share a type; defensive otherwise).
         _ => Ok(false),
     }
@@ -243,6 +274,7 @@ impl Value {
             Value::Str(_) => ValTy::Str,
             Value::Unit => ValTy::Unit,
             Value::Composite(c) => ValTy::Composite(c.type_idx),
+            Value::Func(f) => ValTy::Func(f.sig),
         }
     }
 

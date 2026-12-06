@@ -1,0 +1,38 @@
+// Function values inside records, enums and generic containers; structural equality and printing
+// with function leaves (compared by identity, rendered from the static type); copy-on-write field update;
+// closed function types as generic type arguments.
+fn inc(x: Int) -> Int { return x + 1 }
+fn dbl(x: Int) -> Int { return x * 2 }
+record Op { name: String, f: fn(Int) -> Int }
+enum Action { Skip, Run(fn(Int) -> Int) }
+record Box<T> { v: T }
+fn ident<T>(x: T) -> T { return x }
+fn same<T: Equatable>(a: T, b: T) -> Bool { return a == b }
+fn show<T: Printable>(x: T) { print(x) }
+fn perform(a: Action, x: Int) -> Int {
+    return match a {
+        Skip => x,
+        Run(f) => f(x)
+    }
+}
+fn main() {
+    var op = Op { name: "inc", f: inc }
+    let copy = op
+    op.f = dbl
+    print(op.f(10))
+    print(copy.f(10))
+    print(op == copy)
+    print(copy == Op { name: "inc", f: inc })
+    print(op)
+    print(perform(Action::Run(dbl), 4))
+    print(perform(Action::Skip, 4))
+    print(Action::Run(inc))
+    let b = Box::<fn(Int) -> Int> { v: inc }
+    print(b.v(1))
+    let g = ident(dbl)
+    print(g(8))
+    print(same(inc, inc))
+    print(same(inc, dbl))
+    show(inc)
+    print(b)
+}

@@ -29,6 +29,7 @@ use std::collections::HashMap;
 pub mod encode;
 pub use encode::{
     decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError, MAX_FORMAT_FIELD,
+    MAX_SUPPORTED_CAPTURES_PER_CLOSURE, MAX_SUPPORTED_FUNCTION_TYPE_PARAMS,
     MAX_SUPPORTED_INSTANTIATION_DEPTH,
 };
 
@@ -38,6 +39,9 @@ pub use verify::{
     TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
 };
 mod verify_generic;
+
+#[cfg(test)]
+mod function_tests;
 
 // ---- Versioned format identity (MILESTONE_0 §7) ----------------------------------------
 
@@ -60,11 +64,16 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// **module instance table** (closed canonical instantiations) between the type-definition section and
 /// the function table, extends `FunctionChunk` with generic parameters + a function-owned
 /// open-`TypeExpr` table, changes the `Call`/`NewRecord`/`NewEnum` operand encodings, and appends the
-/// `ValueEq`/`ValueCmp` opcodes. The active pipeline accepts **only v4** and **rejects v1, v2, AND v3**
-/// (`UnsupportedVersion`); there is no dual runtime. Historical v1/v2/v3 layouts are preserved in
-/// Git/ADRs; M0 source-level behavior is unchanged (M0 programs recompile to v4; a non-generic composite
-/// `Foo` becomes the single instance `App(Foo, [])`).
-pub const BYTECODE_FORMAT_VERSION: u16 = 4;
+/// `ValueEq`/`ValueCmp` opcodes.
+///
+/// **v5 (Alpha Batch 04, functions):** generalizes the instance table to a **closed type table** whose
+/// entries are either instances or structural function types ([`ClosedEntry`]), adds the `Func` type
+/// expression, gives every `FunctionChunk` an explicit kind (plain function or closure body) and a
+/// capture-slot list, and appends opcodes 26–33 (`MakeFunc`, `MakeClosure`, `CallIndirect`, `GetCapture`,
+/// `CellNew`, `CellGet`, `CellSet`, `LoadSelf`). The active pipeline accepts **only v5** and rejects every
+/// earlier version (`UnsupportedVersion`); there is no dual runtime. Historical layouts are preserved in
+/// Git; previously accepted source programs recompile to v5.
+pub const BYTECODE_FORMAT_VERSION: u16 = 5;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -382,6 +391,41 @@ pub enum Instr {
     /// lexicographic by Unicode scalar value. The verifier requires both operands to have the **same**
     /// static type and that type to be `Comparable`. Writes `dst` with a `Bool`.
     ValueCmp { op: CmpOp, dst: Reg, a: Reg, b: Reg },
+
+    // ---- Functions and closures (bytecode v5; A2) ----------------------------------------------------
+    /// `dst := ` the **plain function value** of `func` (opcode 26) under the type arguments `targs`
+    /// (resolved against the current activation's environment). Pre: `func` is a plain function;
+    /// `targs.len()` equals its generic-parameter count. The value's identity is (`func`, canonical
+    /// closed type-argument ids); its type is the function's signature under those arguments.
+    MakeFunc {
+        dst: Reg,
+        func: FuncIdx,
+        targs: Vec<TypeExpr>,
+    },
+    /// `dst := ` a **new closure instance** (opcode 27) of the closure body `func`, with stored type
+    /// environment `targs` and capture operands `caps` (one per capture slot; may be empty). Every
+    /// execution allocates a new instance.
+    MakeClosure {
+        dst: Reg,
+        func: FuncIdx,
+        targs: Vec<TypeExpr>,
+        caps: Vec<Reg>,
+    },
+    /// Calls the function value in `callee` (opcode 28) with the arguments in `[base, base + argc)`;
+    /// the result is written to `base` (the call-window convention). Pre: `callee`'s static type is a
+    /// function type with exactly `argc` parameters whose types match the arguments.
+    CallIndirect { base: Reg, argc: u16, callee: Reg },
+    /// `dst := ` capture slot `idx` of the active closure (opcode 29). Valid only in a closure body.
+    GetCapture { dst: Reg, idx: u16 },
+    /// `dst := ` a new cell holding `src` (opcode 30), element type `ty`.
+    CellNew { dst: Reg, src: Reg, ty: TypeRef },
+    /// `dst := ` a copy of the content of the cell in `cell` (opcode 31).
+    CellGet { dst: Reg, cell: Reg },
+    /// Replaces the content of the cell in `cell` with `src` (opcode 32).
+    CellSet { cell: Reg, src: Reg },
+    /// `dst := ` the **active callee value** (opcode 33): the plain function value (function, frame type
+    /// arguments) in a plain function, or the closure instance being called in a closure body.
+    LoadSelf { dst: Reg },
 }
 
 // ---- Module / function model -----------------------------------------------------------
@@ -457,7 +501,7 @@ impl TypeTag {
 // wire encoding and all staged structural/reference validation live in `encode`/`verify`. Identity is
 // positional (a def/instance is its index), never its name.
 
-/// A primitive leaf of a [`TypeExpr`] or [`InstanceArg`] (format v4). The five M0 primitive categories,
+/// A primitive leaf of a [`TypeExpr`] or [`ClosedArg`] (format v4). The five M0 primitive categories,
 /// with the **same** stable discriminant bytes as the primitive [`TypeTag`]s (`0x00..=0x04`), so v4
 /// primitives and v3 signature primitives share one byte encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -558,11 +602,13 @@ impl CapabilityBits {
     }
 }
 
-/// An **open** type expression (format v4): the form used in generic def slots, function signatures, and
+/// An **open** type expression: the form used in generic def slots, function signatures, and
 /// function-owned open-`TypeExpr` tables. It may contain `Param(k)` (the k-th parameter of the
-/// enclosing generic scope) and an inline `App` (a generic application whose arguments may themselves
-/// be open). A fully closed `TypeExpr` (no `Param`) canonicalizes to an [`InstanceEntry`]. Wire tags:
-/// `0x00..=0x04` prim, `0x06` `Param`, `0x07` `App` (`0x05` and `≥0x08` are rejected at decode).
+/// enclosing generic scope), an inline `App` (a generic application whose arguments may themselves
+/// be open) and a structural function type `Func`. A fully closed `TypeExpr` (no `Param`) canonicalizes to
+/// a [`ClosedEntry`]. Wire tags: `0x00..=0x04` prim, `0x06` `Param`, `0x07` `App`, `0x09` `Func` (`0x05`,
+/// `0x08` and `≥0x0A` are rejected at decode). A serialized `TypeExpr` is a tree: repeated subterms are
+/// serialized repeatedly and every node counts toward the type-expression node budget.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum TypeExpr {
     /// A primitive leaf.
@@ -573,40 +619,136 @@ pub enum TypeExpr {
     /// must equal `typedefs[base].n_params` (checked at decode/verify). `App` nesting depth is bounded
     /// by L4 (`max_instantiation_depth`).
     App { base: u32, args: Vec<TypeExpr> },
+    /// A structural function type `fn(params…) -> ret` (format v5). Invariant: it matches only an
+    /// identical function type. Its parameter count is bounded by `max_function_type_params`, checked
+    /// before any child is read; it adds one nesting level, shared with `App`, for the depth limit.
+    Func {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
 }
 
-/// A **closed, canonical** argument of an [`InstanceEntry`] (format v4): a primitive, or a reference to a
-/// strictly-earlier canonical instance (giving structural sharing + the acyclic/occurs-check
-/// guarantee). It contains **no** `Param` and **no** inline `App`. Wire tags: `0x00..=0x04` prim,
-/// `0x08` `InstanceRef` (`instance_idx < this entry's index`).
+/// A **closed, canonical** argument of a [`ClosedEntry`] (format v5): a primitive, or a reference to a
+/// strictly-earlier closed entry (an instance or a function type), giving structural sharing and the
+/// acyclic/occurs-check guarantee. It contains **no** `Param` and **no** inline `App`/`Func`. Wire tags:
+/// `0x00..=0x04` prim, `0x08` reference (`idx < this entry's index`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum InstanceArg {
+pub enum ClosedArg {
     Prim(PrimTy),
-    /// A nested composite argument: an earlier canonical instance (`idx < this entry's index`).
-    InstanceRef(u32),
+    /// A nested closed argument: a strictly-earlier closed entry (`idx < this entry's index`).
+    Ref(u32),
 }
 
-/// A **closed canonical instance** in the module instance table (format v4): a generic base applied to
-/// ordered closed canonical arguments. The table is structurally interned (duplicate-free) and
-/// topologically ordered (every `InstanceRef` points to a strictly-earlier index). Its position is its
-/// `TypeInstanceId`; runtime composite values carry that id.
+/// A **closed canonical instance** (an entry of the closed type table): a generic base applied to ordered
+/// closed canonical arguments. The table is structurally interned (duplicate-free) and topologically
+/// ordered (every reference points to a strictly-earlier index). Its position is its type identity; runtime
+/// composite values carry that id.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct InstanceEntry {
     /// The generic base typedef index (`< n_typedefs`).
     pub base: u32,
     /// Ordered closed canonical arguments (`len == typedefs[base].n_params`).
-    pub args: Vec<InstanceArg>,
+    pub args: Vec<ClosedArg>,
+}
+
+/// A closed structural **function type** (an entry of the closed type table, format v5): ordered closed
+/// parameter types and a closed return type. Two function types are the same type iff their parameter
+/// counts are equal and their parameter and return identities are pairwise identical; the entry's index
+/// is that identity. This is **type** identity only: function *value* identity is separate.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FuncTypeEntry {
+    pub params: Vec<ClosedArg>,
+    pub ret: ClosedArg,
+}
+
+/// One entry of the module's **closed type table** (format v5): a closed canonical instance or a closed
+/// structural function type. The table is structurally interned, duplicate-free and topologically ordered;
+/// an entry's index is its type identity (`TypeInstanceId` for instances, the function-type identity for
+/// function types). Wire kinds: `0x00` instance, `0x01` function type.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum ClosedEntry {
+    Instance(InstanceEntry),
+    Func(FuncTypeEntry),
+}
+
+impl ClosedEntry {
+    /// The instance view, or `None` for a function type.
+    #[must_use]
+    pub fn as_instance(&self) -> Option<&InstanceEntry> {
+        match self {
+            ClosedEntry::Instance(e) => Some(e),
+            ClosedEntry::Func(_) => None,
+        }
+    }
+
+    /// The function-type view, or `None` for an instance.
+    #[must_use]
+    pub fn as_func(&self) -> Option<&FuncTypeEntry> {
+        match self {
+            ClosedEntry::Func(f) => Some(f),
+            ClosedEntry::Instance(_) => None,
+        }
+    }
+
+    /// The closed arguments in order (an instance's arguments, or a function type's parameters followed by
+    /// its return type).
+    pub fn args(&self) -> impl Iterator<Item = &ClosedArg> {
+        let (a, r): (&[ClosedArg], Option<&ClosedArg>) = match self {
+            ClosedEntry::Instance(e) => (&e.args, None),
+            ClosedEntry::Func(f) => (&f.params, Some(&f.ret)),
+        };
+        a.iter().chain(r)
+    }
+}
+
+impl From<InstanceEntry> for ClosedEntry {
+    fn from(e: InstanceEntry) -> Self {
+        ClosedEntry::Instance(e)
+    }
+}
+
+impl From<FuncTypeEntry> for ClosedEntry {
+    fn from(f: FuncTypeEntry) -> Self {
+        ClosedEntry::Func(f)
+    }
 }
 
 /// A construction/operand **type reference** (format v4), used by `NewRecord`/`NewEnum`. Either a closed
 /// canonical module instance, or an open expression resolved against the current activation's `tenv`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TypeRef {
-    /// Index into the MODULE `instances` table (closed, canonical). Non-generic code uses only this.
+    /// Index into the MODULE closed type table (closed, canonical; must name an instance for a
+    /// construction). Non-generic code uses only this.
     Instance(u32),
     /// Index into the ENCLOSING FUNCTION's `type_exprs` table (open; resolved against `tenv`). Barred
     /// in a non-generic function.
     Open(u32),
+}
+
+/// The explicit kind of a function chunk (format v5). Wire byte `0` plain, `1` closure body.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FunctionKind {
+    /// A top-level function: directly callable by `Call` and referenceable by `MakeFunc`. Has no captures.
+    Plain,
+    /// The body of a closure literal: runs only through a closure instance created by `MakeClosure`.
+    ClosureBody,
+}
+
+/// The kind of one capture slot of a closure body (format v5). Wire byte `0` value, `1` cell.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CaptureKind {
+    /// A read-only copy of the captured value, taken when the closure is created.
+    Value,
+    /// A shared cell holding a captured mutable binding.
+    Cell,
+}
+
+/// One capture slot of a closure body (format v5): its kind and its type (for a cell slot, the element
+/// type), scoped to the chunk's generic parameters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CaptureSlot {
+    pub kind: CaptureKind,
+    pub ty: TypeExpr,
 }
 
 /// One function's compiled body. `num_registers` is the size of the register window the function
@@ -624,6 +766,8 @@ pub struct FunctionChunk {
     pub name: String,
     pub arity: u16,
     pub num_registers: u32,
+    /// The function's kind (format v5). A plain function has no captures.
+    pub kind: FunctionKind,
     /// Type-parameter capability bounds (v4). Empty for a non-generic function.
     pub generic_params: Vec<CapabilityBits>,
     /// Ordered parameter types (v4), scoped to `generic_params`. Length must equal `arity`.
@@ -633,6 +777,9 @@ pub struct FunctionChunk {
     /// Function-owned open-`TypeExpr` table (format v4); `TypeRef::Open(i)` indexes `type_exprs[i]`. Each
     /// `Param(k)` within it requires `k < generic_params.len()`. Empty for a non-generic function.
     pub type_exprs: Vec<TypeExpr>,
+    /// Capture slots (format v5): empty for a plain function; at most `max_captures_per_closure` for a
+    /// closure body.
+    pub captures: Vec<CaptureSlot>,
     pub code: Vec<Instr>,
 }
 
@@ -648,10 +795,12 @@ impl FunctionChunk {
             name: name.into(),
             arity,
             num_registers: 0,
+            kind: FunctionKind::Plain,
             generic_params: Vec::new(),
             params_ty: vec![TypeExpr::Prim(PrimTy::Unit); arity as usize],
             ret_ty: TypeExpr::Prim(PrimTy::Unit),
             type_exprs: Vec::new(),
+            captures: Vec::new(),
             code: Vec::new(),
         }
     }
@@ -719,8 +868,8 @@ impl TypeDef {
     }
 }
 
-/// A compiled module: the format version, the constant pool, the **type-definition section** (v3),
-/// and the function table. This is the in-memory model; the on-disk/wire encoding is step 6, and
+/// A compiled module: the format version, the constant pool, the **type-definition section**, the closed
+/// type table (v5), and the function table. This is the in-memory model; the on-disk/wire encoding is step 6, and
 /// verification is step 7.
 #[derive(Clone, Debug)]
 pub struct BytecodeModule {
@@ -728,11 +877,10 @@ pub struct BytecodeModule {
     pub consts: ConstPool,
     /// Composite type definitions (v4). Empty for M0/primitive-only modules. Referenced by index.
     pub type_defs: Vec<TypeDef>,
-    /// The canonical module **instance table** (format v4): closed canonical generic instantiations,
-    /// structurally interned and topologically ordered. `TypeInstanceId(i)` ≡ `instances[i]`. Empty
-    /// for a module with no composite instantiations. A non-generic composite `Foo` appears here as the
-    /// single instance `App(Foo, [])`.
-    pub instances: Vec<InstanceEntry>,
+    /// The canonical module **closed type table** (format v5): closed canonical instances and closed
+    /// structural function types, structurally interned and topologically ordered. An entry's index is its
+    /// type identity. A non-generic composite `Foo` appears here as the single instance `App(Foo, [])`.
+    pub closed: Vec<ClosedEntry>,
     pub functions: Vec<FunctionChunk>,
 }
 
@@ -742,7 +890,7 @@ impl Default for BytecodeModule {
             format_version: BYTECODE_FORMAT_VERSION,
             consts: ConstPool::new(),
             type_defs: Vec::new(),
-            instances: Vec::new(),
+            closed: Vec::new(),
             functions: Vec::new(),
         }
     }
@@ -865,12 +1013,12 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v4 (Alpha Batch 03: generics — generic type defs, canonical instance table,
-        // generic function chunks, ValueEq/ValueCmp). Historical v1/v2/v3 identities are preserved in
-        // ADR-0023/ADR-0025 and in the Git history of this test.
+        // Current format is v5 (functions: closed type table with function types, function kinds and
+        // capture slots, opcodes 26–33). Historical identities are preserved in the Git history of this
+        // test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 4);
-        assert_eq!(BytecodeModule::new().format_version, 4);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 5);
+        assert_eq!(BytecodeModule::new().format_version, 5);
     }
 
     #[test]

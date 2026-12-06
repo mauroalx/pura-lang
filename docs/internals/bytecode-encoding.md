@@ -31,7 +31,41 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format version 4 (current)
+## Format version 5 (current)
+
+Version 5 extends version 4 (described below, whose rules carry over unless stated here) for function types and
+function values:
+
+1. **Header:** `format_version: u16 = 5`. Versions 1–4 are `UnsupportedVersion`.
+2. **Closed type table** (replaces the instance table, same position): `u32` count, then each entry starts with a
+   **kind** byte: `0x00` instance (`base: u32`, `n_args: u16`, arguments — as in version 4) or `0x01` function
+   type (`n_params: u16`, the parameters, then the return), every argument being a primitive tag or `0x08` +
+   `u32` (a reference to an **earlier** entry, instance or function type). Unknown kinds are
+   `UnknownClosedKind`; a type-parameter tag is `OpenClosedType`; a forward or self reference is `ClosedCycle`; a
+   repeated entry is `DuplicateClosedType`; a function type with more than `max_function_type_params` parameters is
+   `TooManyFunctionTypeParams`, checked before its parameters are read. Every entry adds one nesting level for
+   L4. Only instances that apply a generic definition count toward L3.
+3. **Functions:** after `num_registers`, a **kind** byte — `0` plain function, `1` closure body (anything else is
+   `MalformedFunctionKind`); after the return `TypeExpr`, `n_captures: u16` (at most `max_captures_per_closure`,
+   `TooManyCaptures`, checked before any slot is read) and the capture slots, each a kind byte (`0` value, `1`
+   cell; otherwise `MalformedCaptureSlot`) plus a `TypeExpr`. A plain function with captures is
+   `MalformedFunctionKind`.
+4. **`TypeExpr`:** tag `0x09` is a function type — `n_params: u16` (checked against `max_function_type_params`
+   before any child is read), the parameters, then the return; it adds one nesting level for L4, shared with
+   applications. Tags `0x05`, `0x08` and `≥ 0x0A` are `UnknownTypeExprTag`.
+5. **Instructions:** opcodes 26–33 — `MakeFunc` (`dst`, `func: u32`, `n_targs: u16` + `TypeExpr`s), `MakeClosure`
+   (`dst`, `func`, type arguments, `n_caps: u16` + registers), `CallIndirect` (`base`, `argc: u16`, `callee`; the
+   result lands in `base`), `GetCapture` (`dst`, `idx: u16`), `CellNew` (`dst`, `src`, `TypeRef`), `CellGet`
+   (`dst`, `cell`), `CellSet` (`cell`, `src`), `LoadSelf` (`dst`). Opcodes `≥ 34` are unknown.
+
+**Accounting (exact, aggregate per module, checked before the structure is stored).** L5: one node per serialized
+`TypeExpr` node, plus `1 + p` per closed entry (`p` = primitive arguments; a reference names an entry already
+counted). L10: the exact encoded size — `TypeExpr` primitive 1, parameter 3, application header 7, function header
+3, each child by its own rule; closed instance `7 + Σ args`, closed function type `3 + Σ params + ret`, with a
+primitive argument 1 byte and a reference 5. The closed-table count itself is checked against the remaining L5
+budget before any entry is read (each entry needs at least one node).
+
+## Format version 4 (previous)
 
 All integers are little-endian. Strings are a `u32` byte length followed by UTF-8 bytes. Sections appear in
 this order:

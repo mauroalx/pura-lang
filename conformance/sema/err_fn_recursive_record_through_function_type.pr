@@ -1,0 +1,2 @@
+record R { f: fn(R) -> Int }
+fn main() {}

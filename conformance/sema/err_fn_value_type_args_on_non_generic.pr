@@ -1,0 +1,2 @@
+fn inc(x: Int) -> Int { return x + 1 }
+fn main() { let g = inc::<Int> }

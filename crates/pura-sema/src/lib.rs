@@ -113,10 +113,21 @@ pub mod codes {
     /// failed inference or an exceeded generics resource limit. Fail-closed: such a program is rejected
     /// with this diagnostic, never silently mis-compiled. The code and its name are stable.
     pub const GENERICS_SEMA_PENDING: &str = "E0031";
+    /// A function or closure resource limit is exceeded: a function type with more parameters than the
+    /// function-type parameter limit (and, for closures, the capture, nesting and capture-analysis limits).
+    pub const FUNCTION_LIMIT: &str = "E0033";
 }
+
+/// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
+/// default the bytecode decoder and verifier apply. A function type above it is rejected with
+/// [`codes::FUNCTION_LIMIT`] before its components are resolved.
+pub const MAX_FUNCTION_TYPE_PARAMS: usize = 255;
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
 /// cascading errors (it is compatible with everything).
+///
+/// A function type (A2) is the structural, interned `Ty::Func(i)` (`func_types[i]`): equal parameter and
+/// return types give one index, so type identity is an index comparison.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Int,
@@ -146,6 +157,10 @@ pub enum Ty {
     /// concrete instance universe; lowering emits it through the function's open-type table. Its arguments
     /// may be `Param`/`OpenApp`.
     OpenApp(u32),
+    /// A structural **function type** `fn(P…) -> R` (A2), identified by its index into the analysis's
+    /// structurally-interned function-type table: equal parameter and return types share one index.
+    /// Invariant (no subtyping). Its components are closed types in this build.
+    Func(u32),
     Error,
 }
 
@@ -163,6 +178,7 @@ impl Ty {
             Ty::Instance(_) => "generic instance",
             Ty::Param(_) => "type parameter",
             Ty::OpenApp(_) => "open generic application",
+            Ty::Func(_) => "function",
             Ty::Error => "<error>",
         }
     }
@@ -259,6 +275,30 @@ pub struct GenericFuncDef {
 pub enum GenericBase {
     Record(u32),
     Enum(u32),
+}
+
+/// A structural function type (A2): ordered parameter types and a return type, structurally interned so equal
+/// signatures share one [`Ty::Func`] index.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FuncTypeData {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+/// One closed type created by the analysis, in creation order (A2): a concrete instance or a function type.
+/// Every closed type is created after its components, so this order is topological across both tables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClosedTypeRef {
+    Instance(u32),
+    Func(u32),
+}
+
+/// What a function-value expression denotes (A2): a non-generic top-level function, or a generic top-level
+/// function with its explicit concrete type arguments. Its value identity is (declaration, type arguments).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FuncValueRef {
+    Plain(FuncId),
+    Generic(GenericFuncId, Vec<Ty>),
 }
 
 /// A concrete generic instantiation (A1.3): the generic base and its ordered, already-resolved concrete
@@ -486,6 +526,9 @@ pub struct NativeInfo {
 pub enum Callable {
     Func(FuncId),
     Native(NativeId),
+    /// A call through a function value (A2): the callee is a binding (for a named call, the binding the
+    /// callee identifier resolves to — see [`SemanticModel::use_symbol`]) or an arbitrary expression.
+    Indirect,
 }
 
 /// A lexical scope and its parent (scope tree). `ScopeId(0)` is global (`parent == None`).
@@ -554,6 +597,16 @@ pub struct SemanticModel {
     instances: Vec<InstanceData>,
     /// Generic call node id → its resolved `(generic function, concrete type arguments)`.
     generic_calls: HashMap<NodeId, GenericCallResolution>,
+    // ---- Resolved function model (A2) --------------------------------------------------------------
+    /// The structurally-interned function types (`Ty::Func(i)` ↔ `func_types[i]`).
+    func_types: Vec<FuncTypeData>,
+    /// Every closed type (instance or function type) in creation order — topological across both tables.
+    closed_order: Vec<ClosedTypeRef>,
+    /// Function-value expression node id (a name or a `name::<…>`) → the function it denotes.
+    func_values: HashMap<NodeId, FuncValueRef>,
+    /// The substitution/traversal work (L7) the analysis consumed; later phases of the same layer charge the
+    /// remaining budget.
+    subst_work_used: u64,
 }
 
 impl SemanticModel {
@@ -665,6 +718,28 @@ impl SemanticModel {
     #[must_use]
     pub fn generic_call(&self, id: NodeId) -> Option<&GenericCallResolution> {
         self.generic_calls.get(&id)
+    }
+
+    // ---- Resolved function model (A2) --------------------------------------------------------------
+    /// The interned function types; `Ty::Func(i)` refers to index `i`.
+    #[must_use]
+    pub fn func_types(&self) -> &[FuncTypeData] {
+        &self.func_types
+    }
+    /// Every closed type in creation order (topological across instances and function types).
+    #[must_use]
+    pub fn closed_order(&self) -> &[ClosedTypeRef] {
+        &self.closed_order
+    }
+    /// The function a function-value expression node `id` denotes, if it is one.
+    #[must_use]
+    pub fn func_value(&self, id: NodeId) -> Option<&FuncValueRef> {
+        self.func_values.get(&id)
+    }
+    /// The substitution/traversal work (L7) consumed by semantic analysis.
+    #[must_use]
+    pub fn substitution_work_used(&self) -> u64 {
+        self.subst_work_used
     }
 }
 
@@ -832,6 +907,14 @@ struct Analyzer {
     /// Set once the L8 inference-work budget is exceeded: generic-call inference then fails **closed**
     /// (the call resolves to `Ty::Error`) with one controlled diagnostic.
     infer_exhausted: bool,
+    /// Interned function types (A2); `func_types[i]` ↔ `Ty::Func(i)`.
+    func_types: Vec<FuncTypeData>,
+    /// Structural interning key `(params, ret)` → index into `func_types`.
+    func_type_index: HashMap<(Vec<Ty>, Ty), u32>,
+    /// The nesting depth of each function type (parallel to `func_types`), counted like an application.
+    func_type_depths: Vec<u32>,
+    /// Every closed type in creation order (instances and function types).
+    closed_order: Vec<ClosedTypeRef>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -979,6 +1062,10 @@ impl Analyzer {
             subst_exhausted: false,
             infer_work: 0,
             infer_exhausted: false,
+            func_types: Vec::new(),
+            func_type_index: HashMap::new(),
+            func_type_depths: Vec::new(),
+            closed_order: Vec::new(),
         };
         a.model.scopes.push(ScopeInfo {
             id: ScopeId(0),
@@ -1068,6 +1155,9 @@ impl Analyzer {
         self.model.generic_enums = self.generic_enums.clone();
         self.model.generic_funcs = self.generic_funcs.clone();
         self.model.instances = self.instances.clone();
+        self.model.func_types = self.func_types.clone();
+        self.model.closed_order = self.closed_order.clone();
+        self.model.subst_work_used = self.subst_work;
     }
 
     /// Registers every record and enum declaration with a nominal index. A name may be declared only
@@ -1371,7 +1461,10 @@ impl Analyzer {
         let n_gr = self.generic_records.len();
         let n_ge = self.generic_enums.len();
         let n_defs = n_r + n_e + n_gr + n_ge;
-        let n = n_defs + self.instances.len();
+        let n_inst = self.instances.len();
+        // One node per function type too: a definition naming a function type reaches the bases named in its
+        // parameter and return types (no recursion through a function type is accepted).
+        let n = n_defs + n_inst + self.func_types.len();
         let base_node = |b: GenericBase| match b {
             GenericBase::Record(r) => n_r + n_e + r as usize,
             GenericBase::Enum(e) => n_r + n_e + n_gr + e as usize,
@@ -1380,6 +1473,7 @@ impl Analyzer {
             Ty::Record(j) => Some(*j as usize),
             Ty::Enum(j) => Some(n_r + *j as usize),
             Ty::Instance(i) => Some(n_defs + *i as usize),
+            Ty::Func(f) => Some(n_defs + n_inst + *f as usize),
             _ => None,
         };
         // Edges of a definition: walk its open field types with an explicit stack (bounded by the syntax).
@@ -1424,6 +1518,15 @@ impl Analyzer {
             out.extend(inst.args.iter().filter_map(ty_node));
             adj.push(out);
         }
+        for ft in &self.func_types {
+            adj.push(
+                ft.params
+                    .iter()
+                    .chain(std::iter::once(&ft.ret))
+                    .filter_map(ty_node)
+                    .collect(),
+            );
+        }
         // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS; the first cycle is reported at a
         // definition on it (instances alone cannot form a cycle: their arguments are earlier instances).
         let mut color = vec![0u8; n];
@@ -1451,7 +1554,9 @@ impl Analyzer {
                             // the base of an instance on it) is marked reported, so the instantiation
                             // occurs-check does not report the same cycle again.
                             for &k in &cycle {
-                                let base = if k >= n_defs {
+                                let base = if k >= n_defs + n_inst {
+                                    None
+                                } else if k >= n_defs {
                                     Some(self.instances[k - n_defs].base)
                                 } else if k >= n_r + n_e + n_gr {
                                     Some(GenericBase::Enum((k - n_r - n_e - n_gr) as u32))
@@ -1821,6 +1926,22 @@ impl Analyzer {
         );
     }
 
+    /// Resolves a name among the **local** bindings only (parameters and `let`/`var`/`const` in the
+    /// enclosing scopes, innermost first) — never a top-level item.
+    fn resolve_local(&self, name: &str) -> Option<Resolved> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(b) = scope.bindings.get(name) {
+                return Some(Resolved {
+                    ty: b.ty,
+                    mutable: b.kind.is_mutable(),
+                    is_global_const: false,
+                    symbol: b.symbol,
+                });
+            }
+        }
+        None
+    }
+
     fn resolve(&self, name: &str) -> Option<Resolved> {
         for scope in self.scopes.iter().rev() {
             if let Some(b) = scope.bindings.get(name) {
@@ -1843,6 +1964,10 @@ impl Analyzer {
     // ---- types -------------------------------------------------------------------------
 
     fn resolve_type(&mut self, t: &pura_ast::TypeRef) -> Ty {
+        // A function type `fn(P…) -> R` (A2).
+        if let Some(f) = &t.func {
+            return self.resolve_fn_type(f, t);
+        }
         // A type application `Name<…>` (A1.3): resolved to a concrete generic instance below.
         if !t.args.is_empty() {
             return self.resolve_generic_application(t);
@@ -1880,6 +2005,117 @@ impl Analyzer {
                     Ty::Error
                 }
             }
+        }
+    }
+
+    /// Resolves a function type `fn(P…) -> R` (A2). The parameter count is checked against the function-type
+    /// parameter limit and the nesting depth against L4 (a function type adds one level, like an application)
+    /// **before** any component is resolved. Every component must be a closed type: a function type over a type
+    /// parameter is not supported by this build (fail-closed `E0031`).
+    fn resolve_fn_type(&mut self, f: &pura_ast::FnTypeRef, t: &pura_ast::TypeRef) -> Ty {
+        if f.params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "function type has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    f.params.len()
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
+        if self
+            .generics_limits
+            .check_depth(Self::type_app_depth(t))
+            .is_err()
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
+        let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(p)).collect();
+        let ret = self.resolve_type(&f.ret);
+        if params.contains(&Ty::Error) || ret == Ty::Error {
+            return Ty::Error;
+        }
+        self.intern_func_type(params, ret, t.span)
+    }
+
+    /// Interns the function type `fn(params) -> ret`, the single creation point of function types: equal
+    /// structures share one [`Ty::Func`] index. A component that mentions a type parameter is rejected
+    /// (`E0031`: function types over type parameters are not supported by this build); the nesting depth
+    /// (L4) is checked before creation.
+    fn intern_func_type(&mut self, params: Vec<Ty>, ret: Ty, span: Span) -> Ty {
+        if params
+            .iter()
+            .chain(std::iter::once(&ret))
+            .any(|c| matches!(c, Ty::Param(_) | Ty::OpenApp(_)))
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                "a function type over a type parameter is not supported yet",
+                span,
+            );
+            return Ty::Error;
+        }
+        if let Some(&id) = self.func_type_index.get(&(params.clone(), ret)) {
+            return Ty::Func(id);
+        }
+        // The parameter limit is enforced here, at the single creation point, so no path (a function type
+        // written in source, or the signature of a function used as a value) can create a function type
+        // that the bytecode layers would reject.
+        if params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "function type has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    params.len()
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let depth = 1 + params
+            .iter()
+            .chain(std::iter::once(&ret))
+            .map(|c| self.closed_depth(*c))
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let id = self.func_types.len() as u32;
+        self.func_types.push(FuncTypeData {
+            params: params.clone(),
+            ret,
+        });
+        self.func_type_depths.push(depth);
+        self.func_type_index.insert((params, ret), id);
+        self.closed_order.push(ClosedTypeRef::Func(id));
+        Ty::Func(id)
+    }
+
+    /// The nesting depth of a closed type: 0 for a primitive or a non-generic composite, the recorded depth of
+    /// an instance or a function type.
+    fn closed_depth(&self, ty: Ty) -> u32 {
+        match ty {
+            Ty::Instance(j) => self.instance_depths[j as usize],
+            Ty::Func(f) => self.func_type_depths[f as usize],
+            _ => 0,
         }
     }
 
@@ -2015,6 +2251,16 @@ impl Analyzer {
 
     /// Syntactic `App`-nesting depth of a type reference (0 for a leaf, 1 + deepest arg for an application).
     fn type_app_depth(t: &pura_ast::TypeRef) -> u32 {
+        if let Some(f) = &t.func {
+            // A function type adds one nesting level, shared with applications.
+            return 1 + f
+                .params
+                .iter()
+                .chain(std::iter::once(&f.ret))
+                .map(Self::type_app_depth)
+                .max()
+                .unwrap_or(0);
+        }
         if t.args.is_empty() {
             0
         } else {
@@ -2044,6 +2290,21 @@ impl Analyzer {
         // budget; the normative L5 enforcement is at bytecode decode/verify, a separate later obligation.
         if !self.charge_type_expr_nodes(1) {
             return FieldTy::Closed(Ty::Error);
+        }
+        if t.func.is_some() {
+            // A function type in a generic declaration must be closed in this build (fail-closed otherwise).
+            if Self::type_ref_mentions_param(t, param_map) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "function type `{}` over a type parameter is not supported yet",
+                        t.render()
+                    ),
+                    t.span,
+                );
+                return FieldTy::Closed(Ty::Error);
+            }
+            return FieldTy::Closed(self.resolve_type(t));
         }
         if t.args.is_empty() {
             if let Some(&k) = param_map.get(&t.name) {
@@ -2217,6 +2478,13 @@ impl Analyzer {
     /// Whether a type reference mentions any of the enclosing declaration's type parameters (a bare
     /// parameter name anywhere in the application tree).
     fn type_ref_mentions_param(t: &pura_ast::TypeRef, param_map: &HashMap<String, u32>) -> bool {
+        if let Some(f) = &t.func {
+            return f
+                .params
+                .iter()
+                .chain(std::iter::once(&f.ret))
+                .any(|a| Self::type_ref_mentions_param(a, param_map));
+        }
         (t.args.is_empty() && param_map.contains_key(&t.name))
             || t.args
                 .iter()
@@ -2356,6 +2624,12 @@ impl Analyzer {
                     let leaf = match ty {
                         Ty::Param(k) => self.param_bound(k),
                         Ty::Error => CapabilitySet::all(),
+                        // A function type is Equatable (by value identity) and Printable (opaque
+                        // rendering), never Hashable or Comparable, whatever its components.
+                        Ty::Func(_) => CapabilitySet::from_slice(&[
+                            Capability::Equatable,
+                            Capability::Printable,
+                        ]),
                         prim => primitive_capabilities(prim),
                     };
                     self.caps_memo.insert(ty, leaf);
@@ -2926,10 +3200,7 @@ impl Analyzer {
         // inference (`Box{..Box{..}}`) or substitution is bounded, not only explicit nesting.
         let depth = 1 + args
             .iter()
-            .map(|a| match a {
-                Ty::Instance(j) => self.instance_depths[*j as usize],
-                _ => 0,
-            })
+            .map(|a| self.closed_depth(*a))
             .max()
             .unwrap_or(0);
         if self.generics_limits.check_depth(depth).is_err() {
@@ -2963,6 +3234,7 @@ impl Analyzer {
         });
         self.instance_depths.push(depth);
         self.instance_index.insert((base, args), id);
+        self.closed_order.push(ClosedTypeRef::Instance(id));
         Ty::Instance(id)
     }
 
@@ -3210,6 +3482,15 @@ impl Analyzer {
                 args,
                 ..
             } => self.infer_call(*id, callee, type_args, args),
+            Expr::Apply {
+                callee, args, span, ..
+            } => self.infer_apply(callee, args, *span),
+            Expr::GenericName {
+                id,
+                name,
+                type_args,
+                ..
+            } => self.infer_generic_name(*id, name, type_args),
             Expr::RecordLit {
                 type_name,
                 type_args,
@@ -3775,6 +4056,17 @@ impl Analyzer {
                     .join(", ");
                 format!("{base}<{args}>")
             }
+            Ty::Func(f) if budget > 0 => {
+                let ft = &self.func_types[f as usize];
+                let ps = ft
+                    .params
+                    .iter()
+                    .map(|&a| self.ty_display_b(a, budget - 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("fn({ps}) -> {}", self.ty_display_b(ft.ret, budget - 1))
+            }
+            Ty::Func(_) => "<recursive>".to_string(),
             Ty::Record(idx) => self.records[idx as usize].name.clone(),
             Ty::Enum(idx) => self.enums[idx as usize].name.clone(),
             Ty::Param(k) => self
@@ -3888,6 +4180,7 @@ impl Analyzer {
     }
 
     fn infer_name(&mut self, ident: &Ident) -> Ty {
+        // Lexical resolution: local → parameter → top-level `const` → top-level function → native.
         match self.resolve(&ident.name) {
             Some(res) => {
                 if self.const_depth > 0 && !res.is_global_const {
@@ -3902,10 +4195,231 @@ impl Analyzer {
                 res.ty
             }
             None => {
+                // A top-level function name in value position is its function value (A2).
+                if let Some(&fid) = self.func_ids.get(&ident.name) {
+                    if self.const_depth > 0 {
+                        self.error(
+                            codes::NON_CONST,
+                            format!(
+                                "function value `{}` is not a constant expression",
+                                ident.name
+                            ),
+                            ident.span,
+                        );
+                    }
+                    let sig = &self.model.functions[fid.0 as usize];
+                    let (params, ret) = (sig.params.clone(), sig.ret);
+                    if params.contains(&Ty::Error) || ret == Ty::Error {
+                        return Ty::Error;
+                    }
+                    let ty = self.intern_func_type(params, ret, ident.span);
+                    if ty != Ty::Error {
+                        self.model
+                            .func_values
+                            .insert(ident.id, FuncValueRef::Plain(fid));
+                    }
+                    return ty;
+                }
+                if self.generic_func_index.contains_key(&ident.name) {
+                    // Without explicit type arguments a generic function value is accepted only when an
+                    // expected function type fixes every type parameter; that inference is not part of this
+                    // build, so the turbofish is required.
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "cannot determine the type arguments of generic function `{}` used as a value; use `{}::<…>`",
+                            ident.name, ident.name
+                        ),
+                        ident.span,
+                    );
+                    return Ty::Error;
+                }
                 self.error(
                     codes::UNRESOLVED_NAME,
                     format!("cannot find `{}` in this scope", ident.name),
                     ident.span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// Type-checks `name::<T, …>` in value position (A2): the name must resolve (lexically) to a generic
+    /// top-level function; the type arguments are explicit, closed, of the right count, and satisfy the
+    /// declared bounds. The value is the generic function's plain function value under those arguments, typed
+    /// by its substituted signature.
+    fn infer_generic_name(
+        &mut self,
+        node: NodeId,
+        name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+    ) -> Ty {
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                format!(
+                    "function value `{}` is not a constant expression",
+                    name.name
+                ),
+                name.span,
+            );
+        }
+        if let Some(res) = self.resolve(&name.name) {
+            // A binding shadows a same-named function; a value takes no type arguments.
+            self.model.uses.insert(name.id, res.symbol);
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!("`{}` is a value and takes no type arguments", name.name),
+                name.span,
+            );
+            return Ty::Error;
+        }
+        let Some(&geid) = self.generic_func_index.get(&name.name) else {
+            if self.func_ids.contains_key(&name.name) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "function `{}` is not generic and takes no type arguments",
+                        name.name
+                    ),
+                    name.span,
+                );
+            } else {
+                self.error(
+                    codes::UNRESOLVED_NAME,
+                    format!("cannot find `{}` in this scope", name.name),
+                    name.span,
+                );
+            }
+            return Ty::Error;
+        };
+        let bounds = self.generic_funcs[geid as usize].params.clone();
+        if type_args.len() != bounds.len() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic function `{}` expects {} type argument(s), found {}",
+                    name.name,
+                    bounds.len(),
+                    type_args.len()
+                ),
+                name.span,
+            );
+            return Ty::Error;
+        }
+        let targs: Vec<Ty> = type_args.iter().map(|t| self.resolve_type(t)).collect();
+        if targs.contains(&Ty::Error) {
+            return Ty::Error;
+        }
+        if targs
+            .iter()
+            .any(|t| matches!(t, Ty::Param(_) | Ty::OpenApp(_)))
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "a function value of `{}` over a type parameter is not supported yet",
+                    name.name
+                ),
+                name.span,
+            );
+            return Ty::Error;
+        }
+        let mut ok = true;
+        for (i, (&targ, &need)) in targs.iter().zip(bounds.iter()).enumerate() {
+            if !need.is_subset_of(self.ty_capabilities(targ)) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        name.name
+                    ),
+                    type_args[i].span,
+                );
+                ok = false;
+            }
+        }
+        if !ok {
+            return Ty::Error;
+        }
+        let param_types = self.generic_funcs[geid as usize].param_types.clone();
+        let ret_ft = self.generic_funcs[geid as usize].ret.clone();
+        let params: Vec<Ty> = param_types
+            .iter()
+            .map(|p| self.subst_field(p, &targs, name.span))
+            .collect();
+        let ret = self.subst_field(&ret_ft, &targs, name.span);
+        if params.contains(&Ty::Error) || ret == Ty::Error {
+            return Ty::Error;
+        }
+        let ty = self.intern_func_type(params, ret, name.span);
+        if ty != Ty::Error {
+            self.model
+                .func_values
+                .insert(node, FuncValueRef::Generic(GenericFuncId(geid), targs));
+        }
+        ty
+    }
+
+    /// Checks the arguments of a call through a function value of type `fn(params) -> ret` and returns `ret`.
+    fn check_indirect_args(
+        &mut self,
+        f: u32,
+        what: &str,
+        args: &[Expr],
+        arg_tys: &[Ty],
+        span: Span,
+    ) -> Ty {
+        let ft = self.func_types[f as usize].clone();
+        if ft.params.len() != arg_tys.len() {
+            self.error(
+                codes::ARITY,
+                format!(
+                    "{what} expects {} argument(s), found {}",
+                    ft.params.len(),
+                    arg_tys.len()
+                ),
+                span,
+            );
+            return ft.ret;
+        }
+        for (i, (expected, got)) in ft.params.iter().zip(arg_tys.iter()).enumerate() {
+            if *expected != Ty::Error && *got != Ty::Error && expected != got {
+                let (ev, gv) = (self.ty_display(*expected), self.ty_display(*got));
+                self.error(
+                    codes::ARG_TYPE,
+                    format!("argument {} of {what} expects `{ev}`, found `{gv}`", i + 1),
+                    args[i].span(),
+                );
+            }
+        }
+        ft.ret
+    }
+
+    /// Type-checks a call whose callee is an arbitrary postfix expression (A2): the callee must have a function
+    /// type; the arguments must match its parameters; the result is its return type.
+    fn infer_apply(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
+        let callee_ty = self.infer_expr(callee);
+        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a)).collect();
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a function call is not a constant expression",
+                span,
+            );
+        }
+        match callee_ty {
+            Ty::Func(f) => {
+                self.check_indirect_args(f, "the called function value", args, &arg_tys, span)
+            }
+            Ty::Error => Ty::Error,
+            other => {
+                let shown = self.ty_display(other);
+                self.error(
+                    codes::NOT_CALLABLE,
+                    format!("a value of type `{shown}` is not callable"),
+                    callee.span(),
                 );
                 Ty::Error
             }
@@ -4300,6 +4814,41 @@ impl Analyzer {
                 callee.span,
             );
         }
+        // A2 lexical call resolution: the innermost binding wins, exactly as for a value reference. A local or
+        // parameter named like the callee shadows every top-level function of that name: a binding of a
+        // function type is called through its value; any other binding is not callable (`E0007`) — there is
+        // never a fallback to a same-named top-level function.
+        if let Some(res) = self.resolve_local(&callee.name) {
+            self.model.uses.insert(callee.id, res.symbol);
+            if !type_args.is_empty() {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!("`{}` is a value and takes no type arguments", callee.name),
+                    callee.span,
+                );
+                return Ty::Error;
+            }
+            return match res.ty {
+                Ty::Func(f) => {
+                    self.model.calls.insert(call_id, Callable::Indirect);
+                    let what = format!("`{}`", callee.name);
+                    self.check_indirect_args(f, &what, args, &arg_tys, callee.span)
+                }
+                Ty::Error => Ty::Error,
+                other => {
+                    let shown = self.ty_display(other);
+                    self.error(
+                        codes::NOT_CALLABLE,
+                        format!(
+                            "`{}` is not callable: it is a value of type `{shown}`",
+                            callee.name
+                        ),
+                        callee.span,
+                    );
+                    Ty::Error
+                }
+            };
+        }
         // A1.3: a call to a generic function (`id(5)` inferred, or `id::<Int>(5)` turbofish).
         if self.generic_func_index.contains_key(&callee.name) {
             return self.infer_generic_call(call_id, callee, type_args, &arg_tys, &arg_spans);
@@ -4354,9 +4903,10 @@ impl Analyzer {
             }
             return ret;
         }
-        // A name that resolves to a value binding (local, parameter, or global const) is not
-        // callable — report it loudly rather than silently falling through to a native builtin.
-        if self.resolve(&callee.name).is_some() {
+        // A top-level `const` (never of a function type: a function value is not a constant expression) is
+        // not callable — report it loudly rather than silently falling through to a native builtin.
+        if let Some(res) = self.resolve(&callee.name) {
+            self.model.uses.insert(callee.id, res.symbol);
             self.error(
                 codes::NOT_CALLABLE,
                 format!("`{}` is a value, not a function", callee.name),
@@ -7093,6 +7643,19 @@ mod tests {
                         walk_expr(a, out);
                     }
                 }
+                Expr::Apply {
+                    id, callee, args, ..
+                } => {
+                    out.push(*id);
+                    walk_expr(callee, out);
+                    for a in args {
+                        walk_expr(a, out);
+                    }
+                }
+                Expr::GenericName { id, name, .. } => {
+                    out.push(*id);
+                    out.push(name.id);
+                }
                 Expr::RecordLit {
                     id,
                     type_name,
@@ -7316,7 +7879,7 @@ mod tests {
         let target = m.calls.values().next().copied().unwrap();
         match target {
             Callable::Func(fid) => assert_eq!(m.function(fid).name, "f"),
-            Callable::Native(_) => panic!("expected a Pura function"),
+            Callable::Native(_) | Callable::Indirect => panic!("expected a Pura function"),
         }
     }
 
@@ -7328,7 +7891,7 @@ mod tests {
         let target = m.calls.values().next().copied().unwrap();
         match target {
             Callable::Func(fid) => assert_eq!(m.function(fid).name, "f"),
-            Callable::Native(_) => panic!("expected recursion into `f`"),
+            Callable::Native(_) | Callable::Indirect => panic!("expected recursion into `f`"),
         }
     }
 

@@ -1,0 +1,31 @@
+// Function values of top-level functions, calls through a function value, function parameters and
+// results of function type, equality by value identity, and the opaque printed form.
+fn inc(x: Int) -> Int { return x + 1 }
+fn dbl(x: Int) -> Int { return x * 2 }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { return f(x) }
+fn twice(f: fn(Int) -> Int, x: Int) -> Int { return f(f(x)) }
+fn pick(b: Bool) -> fn(Int) -> Int {
+    if b { return inc }
+    return dbl
+}
+fn unit_fn() {}
+fn main() {
+    let f = inc
+    print(f(1))
+    print(apply(dbl, 5))
+    print(twice(inc, 5))
+    print(pick(true)(10))
+    print(pick(false)(10))
+    var g = inc
+    g = dbl
+    print(g(7))
+    print(f == inc)
+    print(f != inc)
+    print(f == dbl)
+    print(inc)
+    print(unit_fn)
+    print(pick)
+    let h: fn() -> Unit = unit_fn
+    h()
+    print(h == unit_fn)
+}

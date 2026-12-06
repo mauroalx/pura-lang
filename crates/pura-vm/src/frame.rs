@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use pura_bytecode::{FuncIdx, InstanceArg, Reg, ValTy};
+use pura_bytecode::{ClosedArg, FuncIdx, Reg, ValTy};
 
 use crate::error::VmError;
 use crate::limits::Limits;
@@ -26,7 +26,7 @@ pub struct Frame {
     /// This activation's generic type environment: the concrete canonical type argument of each of the
     /// function's type parameters (`Param(k)` ↦ `tenv[k]`), resolved by the caller at the call site. Empty for
     /// a non-generic function. Owned by the activation, so nested and recursive calls never share it.
-    pub tenv: Vec<InstanceArg>,
+    pub tenv: Vec<ClosedArg>,
 }
 
 impl Frame {

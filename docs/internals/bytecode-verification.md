@@ -198,6 +198,34 @@ to the global step budget. A generic **entry point** is refused (`UnsupportedGen
 supply type arguments. The VM executes everything else the verifier accepts, including modules relying on
 closure-generated instances.
 
+## Function values (format v5)
+
+- **Function kinds.** A plain function has no capture slots; a closure body has at most
+  `max_captures_per_closure`. A `Call` or a `MakeFunc` must name a plain function (`DirectCallToClosureBody`,
+  `MakeFuncOnClosureBody`); a `MakeClosure` must name a closure body (`MakeClosureOnPlain`) with exactly one
+  capture operand per slot; a `GetCapture` is valid only in a closure body, naming one of its slots
+  (`GetCaptureInvalid`). These structural rules are checked for every instruction, reachable or not, before any
+  typing.
+- **Unsupported constructs.** This build rejects, right after the structural pre-pass, every closure body, closure
+  creation, capture read and cell operation, `LoadSelf` in a generic function, a function value whose type arguments
+  mention a type parameter, and any function type that mentions a type parameter (`Unsupported`). They are never
+  accepted and never executed.
+- **Function types.** A closed function type is a frozen-universe entry; two function types are the same type
+  exactly when their ids are equal. Function types are `Equatable` and `Printable` (never `Hashable` or
+  `Comparable`), whatever their components; their components are still checked for bound entailment. The definition
+  graph stays acyclic through function types.
+- **Indirect calls.** The callee register of `CallIndirect` must have a statically known function type — an
+  unknown or merged type fails closed, even in a non-generic function — and `argc` must equal its parameter count;
+  the arguments are checked against its parameter types like a direct call's, and the result has its return type.
+- **Signature identities.** `MakeFunc` of `(g, σ)` interns the signature identity `Sig(g, σ)` — the closed function
+  type of `g`'s parameter and return types under `σ` — and makes `(g, σ)` an executable instance (a generic one
+  counts toward L6). `LoadSelf` in a non-generic plain function `f` is typed `Sig(f, ∅)`, which is interned for every
+  function whose body uses `LoadSelf`. These are exactly the identities execution can require (a function value exists only through
+  `MakeFunc` or `LoadSelf`), so the VM resolves every function type by lookup, never by creation.
+- **Accounting.** Closed entries, serialized or generated, charge L5 `1 + p` and their exact L10 size before they
+  are accepted; every interning attempt of a generated entry charges L7 `1 + n` before hashing (a hit is never free);
+  function-type parameter counts are checked against L15 at every insertion point.
+
 ## Known gaps (documented, not silent)
 
 - **Joins of different concrete types** remain statically `Unknown` and become `DynamicTypeCheck`

@@ -163,9 +163,9 @@ impl Evaluator<'_> {
             Expr::Binary {
                 op, lhs, rhs, span, ..
             } => self.eval_binary(*op, lhs, rhs, *span),
-            // A call is not a constant expression (sema rejects it, E0020); unreachable on a valid
-            // model.
-            Expr::Call { .. } => None,
+            // A call (direct or through a function value) and a function value are not constant expressions
+            // (sema rejects them, E0020); unreachable on a valid model.
+            Expr::Call { .. } | Expr::Apply { .. } | Expr::GenericName { .. } => None,
             // Records, enums, and match are not constant expressions in this batch (sema rejects composite
             // and match expressions in a const context before const-eval).
             Expr::RecordLit { .. }

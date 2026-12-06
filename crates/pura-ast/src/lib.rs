@@ -34,7 +34,18 @@ pub struct TypeRef {
     /// Type arguments in type position (A1.3). Empty ⇒ non-generic. A bare type parameter use (`T`) is
     /// a `TypeRef` with `name = "T"` and no args; sema resolves it against the enclosing generic scope.
     pub args: Vec<TypeRef>,
+    /// A structural function type `fn(P, …) -> R` (A2). When present, `name` is `"fn"` and `args` is
+    /// empty: the parameter and return types live here.
+    pub func: Option<Box<FnTypeRef>>,
     pub span: Span,
+}
+
+/// The parameter and return types of a function type `fn(P, …) -> R` (A2). The return type is
+/// mandatory in a function type (`fn() -> Unit`).
+#[derive(Clone, Debug)]
+pub struct FnTypeRef {
+    pub params: Vec<TypeRef>,
+    pub ret: TypeRef,
 }
 
 impl TypeRef {
@@ -42,6 +53,15 @@ impl TypeRef {
     /// arguments. Backward-compatible: a non-generic `TypeRef` renders exactly as its `name`.
     #[must_use]
     pub fn render(&self) -> String {
+        if let Some(f) = &self.func {
+            let ps = f
+                .params
+                .iter()
+                .map(TypeRef::render)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("fn({}) -> {}", ps, f.ret.render());
+        }
         if self.args.is_empty() {
             self.name.clone()
         } else {
@@ -244,6 +264,24 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// A call whose callee is an arbitrary postfix expression (A2): the result of a call, a field
+    /// access, or a parenthesized expression — `f(a)(b)`, `r.handler(x)`, `(g)(1)`. The callee is
+    /// evaluated (once) to a function value, which is then called. A bare-identifier callee is the
+    /// [`Expr::Call`] form.
+    Apply {
+        id: NodeId,
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    /// A name with explicit type arguments in value position, `name::<T, …>`, not followed by a call
+    /// (A2): a generic function value with its type arguments fixed.
+    GenericName {
+        id: NodeId,
+        name: Ident,
+        type_args: Vec<TypeRef>,
+        span: Span,
+    },
     /// A record literal `TypeName { field: expr, … }` (A1.1), optionally `TypeName::<…> { … }` (A1.3).
     RecordLit {
         id: NodeId,
@@ -371,6 +409,8 @@ impl Expr {
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
             | Expr::Call { span, .. }
+            | Expr::Apply { span, .. }
+            | Expr::GenericName { span, .. }
             | Expr::RecordLit { span, .. }
             | Expr::Field { span, .. }
             | Expr::EnumCtor { span, .. }
@@ -390,6 +430,8 @@ impl Expr {
             | Expr::Unary { id, .. }
             | Expr::Binary { id, .. }
             | Expr::Call { id, .. }
+            | Expr::Apply { id, .. }
+            | Expr::GenericName { id, .. }
             | Expr::RecordLit { id, .. }
             | Expr::Field { id, .. }
             | Expr::EnumCtor { id, .. }
@@ -669,6 +711,22 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 s.push(' ');
                 expr_sexpr(a, s);
             }
+            s.push(')');
+        }
+        Expr::Apply { callee, args, .. } => {
+            s.push_str("(apply ");
+            expr_sexpr(callee, s);
+            for a in args {
+                s.push(' ');
+                expr_sexpr(a, s);
+            }
+            s.push(')');
+        }
+        Expr::GenericName {
+            name, type_args, ..
+        } => {
+            s.push_str(&format!("(name {}", name.name));
+            s.push_str(&type_args_sexpr(type_args));
             s.push(')');
         }
         Expr::RecordLit {
