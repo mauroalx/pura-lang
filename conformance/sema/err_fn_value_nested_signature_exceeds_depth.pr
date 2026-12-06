@@ -1,0 +1,9 @@
+// A function-typed parameter at the depth limit (fn(B^31) -> Int, depth 32) is accepted; a value of the function
+// taking it needs a signature of depth 33: rejected.
+record B<T> { v: T }
+fn k(x: B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int { return 1 }
+fn h(c: fn(B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int) -> Int { return 2 }
+fn main() {
+    print(h(k))
+    let hv = h
+}

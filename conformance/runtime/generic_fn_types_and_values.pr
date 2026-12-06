@@ -1,0 +1,32 @@
+// Function types over type parameters, generic closures capturing open-typed values, and generic function values
+// whose type arguments mention the enclosing type parameter (`ident::<T>`).
+fn apply<T>(f: fn(T) -> T, x: T) -> T {
+    return f(x)
+}
+
+fn twice<T>(f: fn(T) -> T) -> fn(T) -> T {
+    return fn(x: T) -> T { return f(f(x)) }
+}
+
+fn ident<T>(x: T) -> T {
+    return x
+}
+
+fn self_of<T>(x: T) -> fn(T) -> T {
+    return ident::<T>
+}
+
+fn inc(x: Int) -> Int {
+    return x + 1
+}
+
+fn main() {
+    print(apply::<Int>(inc, 1))
+    let t = twice::<Int>(inc)
+    print(t(5))
+    let s = twice::<Float>(fn(x: Float) -> Float { return x * 2.0 })
+    print(s(1.5))
+    let i = self_of::<Bool>(true)
+    print(i(false))
+    print(i == ident::<Bool>)
+}

@@ -1,0 +1,5 @@
+// A type parameter that does not occur in the signature cannot be fixed by an expected type.
+fn phantom<T>(x: Int) -> Int { return x }
+fn main() {
+    let b: fn(Int) -> Int = phantom
+}

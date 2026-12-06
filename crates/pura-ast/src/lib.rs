@@ -34,7 +34,18 @@ pub struct TypeRef {
     /// Type arguments in type position (A1.3). Empty ⇒ non-generic. A bare type parameter use (`T`) is
     /// a `TypeRef` with `name = "T"` and no args; sema resolves it against the enclosing generic scope.
     pub args: Vec<TypeRef>,
+    /// A structural function type `fn(P, …) -> R` (A2). When present, `name` is `"fn"` and `args` is
+    /// empty: the parameter and return types live here.
+    pub func: Option<Box<FnTypeRef>>,
     pub span: Span,
+}
+
+/// The parameter and return types of a function type `fn(P, …) -> R` (A2). The return type is
+/// mandatory in a function type (`fn() -> Unit`).
+#[derive(Clone, Debug)]
+pub struct FnTypeRef {
+    pub params: Vec<TypeRef>,
+    pub ret: TypeRef,
 }
 
 impl TypeRef {
@@ -42,6 +53,15 @@ impl TypeRef {
     /// arguments. Backward-compatible: a non-generic `TypeRef` renders exactly as its `name`.
     #[must_use]
     pub fn render(&self) -> String {
+        if let Some(f) = &self.func {
+            let ps = f
+                .params
+                .iter()
+                .map(TypeRef::render)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!("fn({}) -> {}", ps, f.ret.render());
+        }
         if self.args.is_empty() {
             self.name.clone()
         } else {
@@ -244,6 +264,24 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// A call whose callee is an arbitrary postfix expression (A2): the result of a call, a field
+    /// access, or a parenthesized expression — `f(a)(b)`, `r.handler(x)`, `(g)(1)`. The callee is
+    /// evaluated (once) to a function value, which is then called. A bare-identifier callee is the
+    /// [`Expr::Call`] form.
+    Apply {
+        id: NodeId,
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    /// A name with explicit type arguments in value position, `name::<T, …>`, not followed by a call
+    /// (A2): a generic function value with its type arguments fixed.
+    GenericName {
+        id: NodeId,
+        name: Ident,
+        type_args: Vec<TypeRef>,
+        span: Span,
+    },
     /// A record literal `TypeName { field: expr, … }` (A1.1), optionally `TypeName::<…> { … }` (A1.3).
     RecordLit {
         id: NodeId,
@@ -280,6 +318,22 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
+    /// A closure literal `fn [name](params) [-> R] { body }` (A2), boxed so that adding it does not enlarge every
+    /// expression (and every recursive parser, analysis and lowering frame holding one).
+    Closure(Box<ClosureLit>),
+}
+
+/// A closure literal `fn [name](params) [-> R] { body }` (A2). Each evaluation creates a new closure instance.
+/// Parameter types are mandatory; without `-> R` the return type is `Unit`. The optional `name` is bound only
+/// inside `body`, to the closure instance being called (named self-access).
+#[derive(Clone, Debug)]
+pub struct ClosureLit {
+    pub id: NodeId,
+    pub name: Option<Ident>,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeRef>,
+    pub body: Block,
+    pub span: Span,
 }
 
 /// One arm of a `match`: a pattern and the body evaluated when it matches.
@@ -371,10 +425,13 @@ impl Expr {
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
             | Expr::Call { span, .. }
+            | Expr::Apply { span, .. }
+            | Expr::GenericName { span, .. }
             | Expr::RecordLit { span, .. }
             | Expr::Field { span, .. }
             | Expr::EnumCtor { span, .. }
             | Expr::Match { span, .. } => *span,
+            Expr::Closure(c) => c.span,
             Expr::Name(id) => id.span,
         }
     }
@@ -390,12 +447,109 @@ impl Expr {
             | Expr::Unary { id, .. }
             | Expr::Binary { id, .. }
             | Expr::Call { id, .. }
+            | Expr::Apply { id, .. }
+            | Expr::GenericName { id, .. }
             | Expr::RecordLit { id, .. }
             | Expr::Field { id, .. }
             | Expr::EnumCtor { id, .. }
             | Expr::Match { id, .. } => *id,
+            Expr::Closure(c) => c.id,
             Expr::Name(ident) => ident.id,
         }
+    }
+}
+
+/// Destruction without native recursion along unbounded chains.
+///
+/// The syntax-depth guard bounds *nesting* (parentheses, blocks, prefix operators, call suffixes), but a
+/// left-associative chain — `a + b + c + …` or `r.a.b.c…` — is built by a loop and can be arbitrarily long
+/// while staying within that bound. Its tree is nevertheless as deep as it is long, so the derived (recursive)
+/// destructor would exhaust the native stack. Every boxed sub-expression is therefore detached into an explicit
+/// worklist and destroyed iteratively; vectors of sub-expressions (arguments, fields, arms) are destroyed by
+/// their own elements' `drop`, whose native nesting is bounded by the syntax-depth guard.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut work: Vec<Expr> = Vec::new();
+        detach_boxed_children(self, &mut work);
+        while let Some(mut e) = work.pop() {
+            detach_boxed_children(&mut e, &mut work);
+            // `e` is dropped here; its boxed children are detached placeholders.
+        }
+    }
+}
+
+/// Moves every boxed child of `e` that itself has boxed children into `work`, leaving a childless placeholder
+/// in its slot (leaf children are left in place: dropping them cannot recurse).
+fn detach_boxed_children(e: &mut Expr, work: &mut Vec<Expr>) {
+    let mut take = |b: &mut Box<Expr>| {
+        if has_boxed_children(b) {
+            work.push(std::mem::replace(&mut **b, detached_placeholder()));
+        }
+    };
+    match e {
+        Expr::Unary { expr, .. } => take(expr),
+        Expr::Binary { lhs, rhs, .. } => {
+            take(lhs);
+            take(rhs);
+        }
+        Expr::Apply { callee, .. } => take(callee),
+        Expr::Field { base, .. } => take(base),
+        Expr::Match { scrutinee, .. } => take(scrutinee),
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Bool { .. }
+        | Expr::Str { .. }
+        | Expr::Name(_)
+        | Expr::Call { .. }
+        | Expr::GenericName { .. }
+        | Expr::RecordLit { .. }
+        | Expr::EnumCtor { .. }
+        | Expr::Closure(_) => {}
+    }
+}
+
+fn has_boxed_children(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::Apply { .. }
+            | Expr::Field { .. }
+            | Expr::Match { .. }
+    )
+}
+
+/// A childless expression left in a slot whose subtree was detached for destruction; never observed.
+fn detached_placeholder() -> Expr {
+    Expr::Bool {
+        id: NodeId(0),
+        value: false,
+        span: Span::new(0, 0),
+    }
+}
+
+/// An `else if` chain is a linked list (`ElseBranch::If` → `Stmt::If` → its `else_branch`) as long as the chain,
+/// with no nesting bound; it is unlinked iteratively, so destroying it never recurses along the chain.
+impl Drop for ElseBranch {
+    fn drop(&mut self) {
+        let mut next = match self {
+            ElseBranch::If(s) => detach_else(s),
+            ElseBranch::Block(_) => None,
+        };
+        while let Some(mut b) = next {
+            next = match &mut *b {
+                ElseBranch::If(s) => detach_else(s),
+                ElseBranch::Block(_) => None,
+            };
+            // `b` is dropped here, its own continuation already detached.
+        }
+    }
+}
+
+fn detach_else(s: &mut Stmt) -> Option<Box<ElseBranch>> {
+    match s {
+        Stmt::If { else_branch, .. } => else_branch.take(),
+        _ => None,
     }
 }
 
@@ -595,25 +749,40 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
             expr_sexpr(value, s);
             s.push(')');
         }
-        Stmt::If {
-            cond,
-            then_block,
-            else_branch,
-            ..
-        } => {
-            s.push_str("(if ");
-            expr_sexpr(cond, s);
-            s.push(' ');
-            block_sexpr(then_block, s);
-            if let Some(eb) = else_branch {
+        Stmt::If { .. } => {
+            // An `else if` chain is rendered by a loop (it may be arbitrarily long; see `parse_if`).
+            let mut cur = st;
+            let mut closers = 0usize;
+            while let Stmt::If {
+                cond,
+                then_block,
+                else_branch,
+                ..
+            } = cur
+            {
+                s.push_str("(if ");
+                expr_sexpr(cond, s);
+                s.push(' ');
+                block_sexpr(then_block, s);
+                closers += 1;
+                let Some(eb) = else_branch else { break };
                 s.push_str(" (else ");
+                closers += 1;
                 match eb.as_ref() {
-                    ElseBranch::Block(b) => block_sexpr(b, s),
-                    ElseBranch::If(i) => stmt_sexpr(i, s),
+                    ElseBranch::Block(b) => {
+                        block_sexpr(b, s);
+                        break;
+                    }
+                    ElseBranch::If(i) if matches!(**i, Stmt::If { .. }) => cur = i,
+                    ElseBranch::If(i) => {
+                        stmt_sexpr(i, s);
+                        break;
+                    }
                 }
+            }
+            for _ in 0..closers {
                 s.push(')');
             }
-            s.push(')');
         }
         Stmt::While { cond, body, .. } => {
             s.push_str("(while ");
@@ -639,6 +808,41 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
 }
 
 fn expr_sexpr(e: &Expr, s: &mut String) {
+    // A left spine of binary operators and field accesses may be arbitrarily long (see `impl Drop for Expr`):
+    // print its prefixes top-down, the innermost operand once, then the suffixes bottom-up — no recursion
+    // along the spine.
+    if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
+        let mut spine: Vec<&Expr> = Vec::new();
+        let mut cur = e;
+        loop {
+            match cur {
+                Expr::Binary { op, lhs, .. } => {
+                    s.push_str(&format!("(binary {} ", op.as_str()));
+                    spine.push(cur);
+                    cur = lhs;
+                }
+                Expr::Field { base, .. } => {
+                    s.push_str("(field ");
+                    spine.push(cur);
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        expr_sexpr(cur, s);
+        for node in spine.iter().rev() {
+            match node {
+                Expr::Binary { rhs, .. } => {
+                    s.push(' ');
+                    expr_sexpr(rhs, s);
+                    s.push(')');
+                }
+                Expr::Field { field, .. } => s.push_str(&format!(" {})", field.name)),
+                _ => {}
+            }
+        }
+        return;
+    }
     match e {
         Expr::Int { value, .. } => s.push_str(&format!("(int {value})")),
         Expr::Float { value, .. } => s.push_str(&format!("(float {value})")),
@@ -650,12 +854,8 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             expr_sexpr(expr, s);
             s.push(')');
         }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            s.push_str(&format!("(binary {} ", op.as_str()));
-            expr_sexpr(lhs, s);
-            s.push(' ');
-            expr_sexpr(rhs, s);
-            s.push(')');
+        Expr::Binary { .. } | Expr::Field { .. } => {
+            unreachable!("binary and field chains are printed by the spine loop above")
         }
         Expr::Call {
             callee,
@@ -669,6 +869,22 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 s.push(' ');
                 expr_sexpr(a, s);
             }
+            s.push(')');
+        }
+        Expr::Apply { callee, args, .. } => {
+            s.push_str("(apply ");
+            expr_sexpr(callee, s);
+            for a in args {
+                s.push(' ');
+                expr_sexpr(a, s);
+            }
+            s.push(')');
+        }
+        Expr::GenericName {
+            name, type_args, ..
+        } => {
+            s.push_str(&format!("(name {}", name.name));
+            s.push_str(&type_args_sexpr(type_args));
             s.push(')');
         }
         Expr::RecordLit {
@@ -685,11 +901,6 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 s.push(')');
             }
             s.push(')');
-        }
-        Expr::Field { base, field, .. } => {
-            s.push_str("(field ");
-            expr_sexpr(base, s);
-            s.push_str(&format!(" {})", field.name));
         }
         Expr::EnumCtor {
             enum_name,
@@ -723,6 +934,31 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             }
             s.push(')');
         }
+        Expr::Closure(c) => {
+            let ClosureLit {
+                name,
+                params,
+                ret,
+                body,
+                ..
+            } = &**c;
+            s.push_str("(closure");
+            if let Some(n) = name {
+                s.push(' ');
+                s.push_str(&n.name);
+            }
+            s.push_str(" (params");
+            for p in params {
+                s.push_str(&format!(" ({}:{})", p.name.name, p.ty.render()));
+            }
+            s.push(')');
+            if let Some(r) = ret {
+                s.push_str(&format!(" (ret {})", r.render()));
+            }
+            s.push(' ');
+            block_sexpr(body, s);
+            s.push(')');
+        }
     }
 }
 
@@ -744,5 +980,24 @@ fn pattern_sexpr(p: &Pattern, s: &mut String) {
         Pattern::Bool { value, .. } => s.push_str(&format!("(pat-bool {value})")),
         Pattern::Str { value, .. } => s.push_str(&format!("(pat-str {value:?})")),
         Pattern::Float { value, .. } => s.push_str(&format!("(pat-float {value})")),
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    /// Adding an expression form must not enlarge every expression: the frames of the recursive parser, analysis
+    /// and lowering paths hold expressions, so their size is a native-stack property. Larger forms are boxed.
+    #[test]
+    fn expressions_and_statements_keep_their_size() {
+        assert!(
+            std::mem::size_of::<super::Expr>() <= 144,
+            "{}",
+            std::mem::size_of::<super::Expr>()
+        );
+        assert!(
+            std::mem::size_of::<super::Stmt>() <= 296,
+            "{}",
+            std::mem::size_of::<super::Stmt>()
+        );
     }
 }

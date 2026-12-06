@@ -1,0 +1,5 @@
+fn inc(x: Int) -> Int { return x }
+fn main() {
+    let f = inc
+    print(f("s"))
+}

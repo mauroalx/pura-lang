@@ -1,0 +1,23 @@
+// Function-free composites may be captured mutably; field updates go through the cell, and copies keep value
+// semantics.
+record P { x: Int, y: Int }
+record Box<T> { v: T }
+enum Shape { Circle(Int), Square(Int) }
+fn main() {
+    var p = P { x: 1, y: 2 }
+    let snapshot = p
+    let setx = fn(v: Int) { p.x = v }
+    setx(42)
+    print(p.x)
+    print(snapshot.x)
+    var b = Box { v: 3 }
+    var s = Shape::Circle(2)
+    let g = fn() -> Int {
+        b.v = b.v + 1
+        s = Shape::Square(9)
+        return b.v
+    }
+    print(g())
+    print(b.v)
+    match s { Circle(r) => print(r), Square(x) => print(x) }
+}

@@ -1,0 +1,7 @@
+// An open function type does not satisfy a Comparable bound.
+fn c<T: Comparable>(x: T) -> T { return x }
+fn g<T>(f: fn(T) -> T) -> Bool {
+    let y = c::<fn(T) -> T>(f)
+    return true
+}
+fn main() {}

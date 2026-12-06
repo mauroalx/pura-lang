@@ -1,0 +1,27 @@
+// Plain function value identity is (declaration, type arguments). Instantiations of a generic function
+// whose type parameter does not occur in the signature have the same type, are type-compatible, and are
+// unequal; the same instantiation is equal to itself and to its copies.
+fn answer<T>() -> Int { return 42 }
+fn phantom<T, U>(x: Int) -> Int { return x }
+fn ident<T>(x: T) -> T { return x }
+fn main() {
+    let a = answer::<Int>
+    let b = answer::<Bool>
+    print(a == b)
+    print(a == answer::<Int>)
+    let c = a
+    print(c == a)
+    var d = a
+    d = b
+    print(d == b)
+    print(a())
+    print(b())
+    let p = phantom::<Int, String>
+    let q = phantom::<Int, Bool>
+    print(p == q)
+    print(p(5) + q(6))
+    let i = ident::<Int>
+    print(i(9))
+    print(i == ident::<Int>)
+    print(a)
+}

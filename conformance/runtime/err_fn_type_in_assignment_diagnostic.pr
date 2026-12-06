@@ -1,0 +1,8 @@
+// A diagnostic names function types by their signature: assigning a `fn(Bool) -> Bool` to a `fn(Int) -> Int`
+// variable.
+fn inc(x: Int) -> Int { return x + 1 }
+fn flip(b: Bool) -> Bool { return !b }
+fn main() {
+    var f: fn(Int) -> Int = inc
+    f = flip
+}

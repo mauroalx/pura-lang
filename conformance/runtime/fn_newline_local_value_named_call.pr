@@ -1,0 +1,8 @@
+// A bare local name followed by `(` on the next line is a call of that local function value.
+fn inc(x: Int) -> Int { return x + 1 }
+fn main() {
+    let g = inc
+    let y = g
+    (41)
+    print(y)
+}

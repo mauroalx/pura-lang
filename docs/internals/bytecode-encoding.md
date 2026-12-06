@@ -31,7 +31,43 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format version 4 (current)
+## Format version 5 (current)
+
+Version 5 extends version 4 (described below, whose rules carry over unless stated here) for function types and
+function values:
+
+1. **Header:** `format_version: u16 = 5`. Versions 1–4 are `UnsupportedVersion`.
+2. **Closed type table** (replaces the instance table, same position): `u32` count, then each entry starts with a
+   **kind** byte: `0x00` instance (`base: u32`, `n_args: u16`, arguments — as in version 4) or `0x01` function
+   type (`n_params: u16`, the parameters, then the return), every argument being a primitive tag or `0x08` +
+   `u32` (a reference to an **earlier** entry, instance or function type). Unknown kinds are
+   `UnknownClosedKind`; a type-parameter tag is `OpenClosedType`; a forward or self reference is `ClosedCycle`; a
+   repeated entry is `DuplicateClosedType`; a function type with more than `max_function_type_params` parameters is
+   `TooManyFunctionTypeParams`, checked before its parameters are read. Every entry adds one nesting level for
+   L4. Only instances that apply a generic definition count toward L3.
+3. **Functions:** after `num_registers`, a **kind** byte — `0` plain function, `1` closure body (anything else is
+   `MalformedFunctionKind`); after the return `TypeExpr`, `n_captures: u16` (at most `max_captures_per_closure`,
+   `TooManyCaptures`, checked before any slot is read) and the capture slots, each a kind byte (`0` value, `1`
+   cell; otherwise `MalformedCaptureSlot`) plus a `TypeExpr`. A plain function with captures is
+   `MalformedFunctionKind`.
+4. **`TypeExpr`:** tag `0x09` is a function type — `n_params: u16` (checked against `max_function_type_params`
+   before any child is read), the parameters, then the return; it adds one nesting level for L4, shared with
+   applications. Tags `0x05`, `0x08` and `≥ 0x0A` are `UnknownTypeExprTag`.
+5. **Instructions:** opcodes 26–33 — `MakeFunc` (`dst`, `func: u32`, `n_targs: u16` + `TypeExpr`s), `MakeClosure`
+   (`dst`, `func`, type arguments, `n_caps: u16` + registers), `CallIndirect` (`base`, `argc: u16`, `callee`; the
+   result lands in `base`), `GetCapture` (`dst`, `idx: u16`), `CellNew` (`dst`, `src`, `TypeRef`), `CellGet`
+   (`dst`, `cell`), `CellSet` (`cell`, `src`), `LoadSelf` (`dst`). Opcodes `≥ 34` are unknown.
+
+**Accounting (exact, aggregate per module, checked before the structure is stored).** L5: one node per serialized
+`TypeExpr` node, plus `1 + p` per closed **function type** (`p` = primitive parameters and return; a reference names
+an entry already counted). A serialized closed **instance** counts no node, as in format v4: it is bounded by L3
+(applications of generic definitions) and L10. L10: the exact encoded size — `TypeExpr` primitive 1, parameter 3,
+application header 7, function header 3, each child by its own rule; closed instance `7 + Σ args`, closed function
+type `3 + Σ params + ret`, with a primitive argument 1 byte and a reference 5. The closed-table count itself is
+checked against the remaining L10 budget before any entry is read (every entry header costs at least 3 bytes); no
+storage is reserved from the declared count.
+
+## Format version 4 (previous)
 
 All integers are little-endian. Strings are a `u32` byte length followed by UTF-8 bytes. Sections appear in
 this order:
@@ -51,9 +87,10 @@ this order:
 5. **Functions:** `u32` count, then each function: `name`, `arity: u16` (the parameter count; at most
    `max_params`), `num_registers: u32`, `n_generic_params: u16` (L1) + one capability byte per generic
    parameter, `arity` parameter `TypeExpr`s, the return `TypeExpr`, the function-owned open-type table
-   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions. A function without type parameters must
-   have an empty open-type table: a non-zero count is `OpenTableInNonGeneric`, reported before any entry is
-   read.
+   (`u32` count + `TypeExpr`s), then `n_code: u32` + instructions. In a function without type parameters the
+   table may hold only **closed** types (it names cell element types for `CellNew`): an entry mentioning a type
+   parameter is `OpenTableInNonGeneric`, reported as soon as it is read. Every entry is decoded and charged to L5
+   and L10 like any other, whether an instruction names it or not.
 
 **`TypeExpr`** (open type expression): a primitive tag `0x00` Unit, `0x01` Bool, `0x02` Int, `0x03` Float,
 `0x04` String; `0x06` + `u16` = type parameter `k` of the enclosing declaration; `0x07` + `base: u32` +
@@ -66,9 +103,11 @@ checked against L4 before descending; every node is charged to L5 and L10 before
 **Instructions** keep the version-1 encoding (one opcode byte + operands) with these additions: `Call`
 (opcode 13) is followed by `n_targs: u16` and that many `TypeExpr`s (its type arguments, in the caller's
 scope); `NewRecord` (16) and `NewEnum` (19) carry a **`TypeRef`** — `0x00` + `u32` (an instance-table id) or
-`0x01` + `u32` (an entry of this function's open-type table; only in a generic function) — and an explicit
+`0x01` + `u32` (an entry of this function's open-type table; only in a generic function, `OpenInNonGeneric`
+otherwise) — and an explicit
 `u16` operand count; `CompositeEq` (23), `ValueEq` (24, `ne` flag + 3 registers) and `ValueCmp` (25, comparison
-operator + 3 registers) are the equality and ordering opcodes. Unknown `TypeRef` tags are
+operator + 3 registers) are the equality and ordering opcodes. `CellNew` carries the same `TypeRef` for its element
+type; in a non-generic function it may name the function's (closed) table. Unknown `TypeRef` tags are
 `UnknownTypeRefTag`; unknown opcodes are rejected.
 
 **Staged validation.** Stage 1 is structural (tags, widths, counts, L1/L4/L5/L10, no truncation). References

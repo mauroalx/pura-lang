@@ -1,0 +1,11 @@
+// Function types, closed or open, are Equatable and Printable only: ordering them and instantiating a Hashable or
+// Comparable bound with them are rejected.
+fn h<T: Hashable>(x: T) -> T { return x }
+fn c<T: Comparable>(x: T) -> T { return x }
+fn inc(x: Int) -> Int { return x + 1 }
+fn order<T>(f: fn(T) -> T, g: fn(T) -> T) -> Bool { return f < g }
+fn main() {
+    let a = inc < inc
+    let b = h::<fn(Int) -> Int>(inc)
+    let d = c::<fn(Int) -> Int>(inc)
+}

@@ -30,22 +30,45 @@ bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so t
 check. The fuzzer's expanded working corpus (`corpus/`) is regenerable and git-ignored; `seeds/` is the
 reproducible starting point.
 
-### Format-v4 bytecode corpus (generated, not stored)
+### Format-v5 bytecode corpus (generated, not stored)
 
-Seeds that reach v4 decoding, verification and execution are generated from public conformance programs
+Seeds that reach v5 decoding, verification and execution are generated from public conformance programs
 by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
-in its `corpus.rs` with the production pipeline and writes `v4_<name>.bc`. Generation is deterministic,
-so no binary seed is stored: `seeds/v4-corpus.sha256` is the manifest of the expected files. The
+in its `corpus.rs` with the production pipeline and writes `v5_<name>.bc`. Generation is deterministic,
+so no binary seed is stored: `seeds/v5-corpus.sha256` is the manifest of the expected files. The
 `fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
 exactly the generated seeds, and that the corpus covers generic definitions, applied instances, open-type
-tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, verifier rejection
-and execution.
+tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, plain function values
+(`MakeFunc`), indirect calls (`CallIndirect`), closed function-type entries, closures (`MakeClosure`,
+`GetCapture`, `LoadSelf`), cells and cell capture slots, generic closure bodies, function values with open type
+arguments, verifier rejection and execution.
+
+The same example also writes hand-constructed **malformed and boundary seeds** (`v5m_<family>.bc`), each with a
+required outcome checked by `fuzz_seed_corpus`: an invalid function kind or capture-slot kind byte, a plain function
+with captures, `MakeClosure` on a plain function, a direct `Call` of a closure body, `MakeFunc` of a closure body,
+`GetCapture` outside a closure, cell misuse (a cell used as a value or placed in a value slot), a cell of function
+type or of a closed instance with a function argument, an open entry in a non-generic function's type table, function-type confusion (`CallIndirect` on an `Int`, a
+construction naming a function type), type expressions at exactly the node budget and one node over, and a shared
+closed function-type DAG at the depth limit.
 
 ```
 # from the repository root
-cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v4
-(cd fuzz/corpus/v4 && sha256sum -c ../../seeds/v4-corpus.sha256)
-# then pass fuzz/corpus/v4 as an extra corpus directory to decode, verify or exec
+cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v5
+(cd fuzz/corpus/v5 && sha256sum -c ../../seeds/v5-corpus.sha256)
+# then pass fuzz/corpus/v5 as an extra corpus directory to decode, verify or exec
+```
+
+### Format-v4 rejection seeds (stored)
+
+The previous generated corpus (format v4) is kept in `seeds/v4-rejection/` as hex text (`<seed>.bc.hex`),
+together with its original manifest (`v4-corpus.sha256`, over the binary files). The active pipeline accepts
+only format v5, so these seeds exercise the version check; the `fuzz_seed_corpus` test asserts that every one
+of them is rejected with `UnsupportedVersion`.
+
+```
+mkdir -p fuzz/corpus/v4-rejection
+for f in fuzz/seeds/v4-rejection/*.hex; do xxd -r -p "$f" > "fuzz/corpus/v4-rejection/$(basename "$f" .hex)"; done
+(cd fuzz/corpus/v4-rejection && sha256sum -c ../../seeds/v4-rejection/v4-corpus.sha256)
 ```
 
 ## Reproduction

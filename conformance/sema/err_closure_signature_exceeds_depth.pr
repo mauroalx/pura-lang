@@ -1,0 +1,6 @@
+// A closure whose parameter type is at the depth limit needs a signature one level deeper (33): rejected where
+// the closure is written.
+record B<T> { v: T }
+fn main() {
+    let c = fn(x: B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int { return 7 }
+}

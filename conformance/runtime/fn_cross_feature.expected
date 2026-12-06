@@ -1,0 +1,15 @@
+exit=0
+20
+11
+false
+true
+Op { name: "inc", f: <fn(Int) -> Int> }
+8
+4
+Action::Run(<fn(Int) -> Int>)
+2
+16
+true
+false
+<fn(Int) -> Int>
+Box { v: <fn(Int) -> Int> }

@@ -1,0 +1,29 @@
+// A captured `var` is one cell shared by the enclosing function and every closure that captures it, also through a
+// nested closure.
+fn make_counter() -> fn() -> Int {
+    var n = 0
+    return fn() -> Int {
+        n = n + 1
+        return n
+    }
+}
+fn main() {
+    let c = make_counter()
+    let d = make_counter()
+    print(c())
+    print(c())
+    print(d())
+    var shared = 10
+    let inc = fn() { shared = shared + 1 }
+    let get = fn() -> Int { return shared }
+    inc()
+    inc()
+    print(get())
+    shared = 100
+    print(get())
+    let outer = fn() -> fn() -> Unit {
+        return fn() { shared = shared * 2 }
+    }
+    outer()()
+    print(shared)
+}

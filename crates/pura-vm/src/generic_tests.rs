@@ -7,8 +7,8 @@
 use std::io::Write;
 
 use pura_bytecode::{
-    verify, BytecodeModule, CapabilityBits, CmpOp, CodeOffset, Const, ConstIdx, EnumVariant,
-    FloatBits, FuncIdx, FunctionChunk, InstanceArg, InstanceEntry, Instr, NativeIdx, NumBinOp,
+    verify, BytecodeModule, CapabilityBits, ClosedArg, CmpOp, CodeOffset, Const, ConstIdx,
+    EnumVariant, FloatBits, FuncIdx, FunctionChunk, InstanceEntry, Instr, NativeIdx, NumBinOp,
     PrimTy, Reg, TypeDef, TypeExpr, TypeRef, TypeResolver, ValTy, Verified,
 };
 
@@ -56,10 +56,12 @@ fn func(
         name: name.into(),
         arity: params.len() as u16,
         num_registers: nreg,
+        kind: pura_bytecode::FunctionKind::Plain,
         generic_params: gp,
         params_ty: params,
         ret_ty: ret,
         type_exprs: Vec::new(),
+        captures: Vec::new(),
         code,
     }
 }
@@ -140,12 +142,15 @@ fn exec(m: &BytecodeModule, entry: u32) -> Result<Value, VmError> {
 }
 
 /// The frozen-universe id of `base<args…>` for a module verified with the standard registry.
-fn id_of(m: &BytecodeModule, base: u32, args: Vec<InstanceArg>) -> u32 {
+fn id_of(m: &BytecodeModule, base: u32, args: Vec<ClosedArg>) -> u32 {
     let host = NativeHost::with_print();
     let reg = host.registry();
     let v: Verified = verify(m, &reg).expect("the module verifies");
     v.type_resolver()
-        .lookup(&InstanceEntry { base, args })
+        .lookup(&pura_bytecode::ClosedEntry::Instance(InstanceEntry {
+            base,
+            args,
+        }))
         .expect("instance present in the frozen universe")
 }
 
@@ -193,7 +198,7 @@ fn generic_functions_run_at_primitive_and_composite_instantiations() {
     );
     assert_eq!(exec(&m, 2), Ok(Value::Int(7)));
     let boxed = exec(&m, 3).unwrap();
-    let box_int = id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]);
+    let box_int = id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]);
     assert_eq!(composite(&boxed), (box_int, Value::Int(7)));
 }
 
@@ -247,7 +252,7 @@ fn activation_environments_are_isolated_across_nested_calls() {
     assert_eq!(
         composite(&r),
         (
-            id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]),
+            id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]),
             Value::Int(7)
         )
     );
@@ -353,7 +358,7 @@ fn recursive_generic_activations_keep_their_own_environment() {
     assert_eq!(
         composite(&r),
         (
-            id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]),
+            id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]),
             Value::Int(7)
         )
     );
@@ -402,10 +407,13 @@ fn identity_module() -> BytecodeModule {
         vec![mk_fn(), build],
         vec![Const::Int(7)],
     );
-    m.instances = vec![InstanceEntry {
+    m.closed = (vec![InstanceEntry {
         base: 1,
-        args: vec![InstanceArg::Prim(PrimTy::Int)],
-    }];
+        args: vec![ClosedArg::Prim(PrimTy::Int)],
+    }])
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     m
 }
 
@@ -413,7 +421,7 @@ fn identity_module() -> BytecodeModule {
 fn serialized_and_generated_instances_share_one_identity() {
     let m = identity_module();
     // Box<Int> is generated (id 1, after the serialized Wrapper<Int> at id 0).
-    assert_eq!(id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]), 1);
+    assert_eq!(id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]), 1);
     assert_eq!(exec(&m, 1), Ok(Value::Bool(true)));
     // When Box<Int> is serialized instead, runtime resolution returns that serialized id.
     let mut ser = module(
@@ -435,10 +443,13 @@ fn serialized_and_generated_instances_share_one_identity() {
         ],
         vec![Const::Int(7)],
     );
-    ser.instances = vec![InstanceEntry {
+    ser.closed = (vec![InstanceEntry {
         base: 0,
-        args: vec![InstanceArg::Prim(PrimTy::Int)],
-    }];
+        args: vec![ClosedArg::Prim(PrimTy::Int)],
+    }])
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     assert_eq!(composite(&exec(&ser, 1).unwrap()).0, 0);
 }
 
@@ -1014,14 +1025,17 @@ fn runtime_resolution_never_expands_the_universe() {
     // inserted by a failed lookup), and a parameter outside the environment is the same controlled miss.
     let mut m = BytecodeModule::new();
     m.type_defs = vec![box_def()];
-    m.instances = vec![InstanceEntry {
+    m.closed = (vec![InstanceEntry {
         base: 0,
-        args: vec![InstanceArg::Prim(PrimTy::Bool)],
-    }];
+        args: vec![ClosedArg::Prim(PrimTy::Bool)],
+    }])
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     let resolver = TypeResolver::new(&m);
     let box_int = InstanceEntry {
         base: 0,
-        args: vec![InstanceArg::Prim(PrimTy::Int)],
+        args: vec![ClosedArg::Prim(PrimTy::Int)],
     };
     let limits = Limits::default();
     let mut steps = 0u64;
@@ -1036,13 +1050,16 @@ fn runtime_resolution_never_expands_the_universe() {
             &limits,
         );
         assert_eq!(r, Err(VmError::InstanceNotFound { func: 0, pc: 0 }));
-        assert_eq!(resolver.lookup(&box_int), None);
+        assert_eq!(
+            resolver.lookup(&pura_bytecode::ClosedEntry::Instance(box_int.clone())),
+            None
+        );
     }
     let mut meter = ResolveMeter::new(0, 0);
     assert_eq!(
         resolve_arg(
             &p(3),
-            &[InstanceArg::Prim(PrimTy::Int)],
+            &[ClosedArg::Prim(PrimTy::Int)],
             &resolver,
             &mut meter,
             &mut steps,
@@ -1055,13 +1072,13 @@ fn runtime_resolution_never_expands_the_universe() {
     assert_eq!(
         resolve_arg(
             &app(0, vec![p(0)]),
-            &[InstanceArg::Prim(PrimTy::Bool)],
+            &[ClosedArg::Prim(PrimTy::Bool)],
             &resolver,
             &mut meter,
             &mut steps,
             &limits
         ),
-        Ok(InstanceArg::InstanceRef(0))
+        Ok(ClosedArg::Ref(0))
     );
     // Units charged: 2 failed resolutions × (Box 1 + Int 1 + lookup 1) + the out-of-scope parameter 1
     // + the successful resolution (Box 1 + T 1 + lookup 1) = 10, all on the global counter.
@@ -1113,8 +1130,8 @@ fn obligation_checks_on_generated_types_use_the_frozen_universe() {
         exec_with(&m, 2, &[Value::Bool(true)], &Limits::default()).0,
         Ok(Value::Unit)
     );
-    let box_int = id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Int)]);
-    let box_bool = id_of(&m, 0, vec![InstanceArg::Prim(PrimTy::Bool)]);
+    let box_int = id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]);
+    let box_bool = id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Bool)]);
     assert_eq!(
         exec_with(&m, 2, &[Value::Bool(false)], &Limits::default()).0,
         Err(VmError::ArgTypeMismatch {
@@ -1171,19 +1188,28 @@ fn decoder_load_limits_are_not_verifier_admissibility_limits() {
 #[test]
 fn super_linear_verifier_work_over_many_definitions_is_budgeted_first() {
     // 70 000 generic definitions with 16 parameters each: the growth graph would need 1 120 000 vertices. The
-    // vertex count is charged to L7 (default 1 048 576) BEFORE the distance table is allocated: a controlled
-    // rejection; with a larger L7 the module verifies.
+    // vertex count is charged to L7 (default and supported ceiling 1 048 576) BEFORE the distance table is
+    // allocated: a controlled rejection. 60 000 definitions (960 000 vertices) fit and verify. A configuration above
+    // the ceiling is not a way around the budget: it is rejected before the module is examined.
     let m = many_defs(70_000, 16);
     let reg = NativeHost::with_print().registry();
     assert_eq!(
         verify(&m, &reg).unwrap_err(),
         pura_bytecode::VerifyError::SubstitutionBudget
     );
+    assert!(verify(&many_defs(60_000, 16), &reg).is_ok());
     let limits = pura_bytecode::VerifyLimits {
         max_substitution_work: 2_000_000,
         ..pura_bytecode::VerifyLimits::default()
     };
-    assert!(pura_bytecode::verify_with_limits(&m, &reg, &limits).is_ok());
+    assert_eq!(
+        pura_bytecode::verify_with_limits(&m, &reg, &limits).unwrap_err(),
+        pura_bytecode::VerifyError::UnsupportedLimit {
+            what: "max_substitution_work",
+            configured: 2_000_000,
+            supported_max: 1 << 20,
+        }
+    );
 }
 
 #[test]
@@ -1191,10 +1217,13 @@ fn malformed_hand_built_references_are_controlled_verifier_errors() {
     let reg = NativeHost::with_print().registry();
     // An instance whose base is out of range.
     let mut m = many_defs(1, 0);
-    m.instances = vec![InstanceEntry {
+    m.closed = (vec![InstanceEntry {
         base: 7,
         args: vec![],
-    }];
+    }])
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     assert_eq!(
         verify(&m, &reg).unwrap_err(),
         pura_bytecode::VerifyError::InstanceMalformed {
@@ -1511,10 +1540,13 @@ fn composite_compare_loop(
             .map(|i| (format!("f{i}"), prim(PrimTy::Int)))
             .collect(),
     }];
-    m.instances = vec![InstanceEntry {
+    m.closed = (vec![InstanceEntry {
         base: 0,
         args: vec![],
-    }];
+    }])
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     m.functions = vec![func(
         "main",
         vec![],
@@ -1594,16 +1626,19 @@ fn l3_module(n_records: u32, n_boxes: u32, generated: &[u32]) -> BytecodeModule 
             fields: vec![],
         }))
         .collect();
-    m.instances = (0..n_records)
+    m.closed = ((0..n_records)
         .map(|i| InstanceEntry {
             base: 1 + i,
             args: vec![],
         })
         .chain((0..n_boxes).map(|i| InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::InstanceRef(i)],
+            args: vec![ClosedArg::Ref(i)],
         }))
-        .collect();
+        .collect::<Vec<InstanceEntry>>())
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     let mut code = Vec::new();
     for &k in generated {
         code.push(Instr::NewRecord {
@@ -1647,7 +1682,7 @@ fn l3_at_default_limit_counts_only_generic_applications() {
     // `Box<R{i}>`: 8,193 entries in all, accepted by decoder, verifier and runtime. One more `Box` exceeds
     // L3 = 4,096 on both paths.
     let ok = l3_module(4097, 4096, &[]);
-    assert_eq!(ok.instances.len(), 8193);
+    assert_eq!(ok.closed.len(), 8193);
     assert_eq!(l3_outcome(&ok), (Ok(()), Ok(())));
     let over = l3_module(4097, 4097, &[]);
     assert_eq!(
@@ -1691,16 +1726,19 @@ fn box_chain(d: u32, leaf: TypeExpr) -> TypeExpr {
 fn deep_module(d: u32) -> BytecodeModule {
     let mut m = BytecodeModule::new();
     m.type_defs = vec![box_def()];
-    m.instances = (0..d)
+    m.closed = ((0..d)
         .map(|i| InstanceEntry {
             base: 0,
             args: vec![if i == 0 {
-                InstanceArg::Prim(PrimTy::Int)
+                ClosedArg::Prim(PrimTy::Int)
             } else {
-                InstanceArg::InstanceRef(i - 1)
+                ClosedArg::Ref(i - 1)
             }],
         })
-        .collect();
+        .collect::<Vec<InstanceEntry>>())
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     let k = m.consts.intern(Const::Int(1));
     let mut code = vec![
         load(2, k.0),
@@ -1926,19 +1964,22 @@ fn shared_signature_loop(k: u32) -> BytecodeModule {
         params: vec![NONE, NONE],
         fields: vec![("a".into(), p(0)), ("b".into(), p(1))],
     }];
-    m.instances = (0..k)
+    m.closed = ((0..k)
         .map(|i| {
             let a = if i == 0 {
-                InstanceArg::Prim(PrimTy::Int)
+                ClosedArg::Prim(PrimTy::Int)
             } else {
-                InstanceArg::InstanceRef(i - 1)
+                ClosedArg::Ref(i - 1)
             };
             InstanceEntry {
                 base: 0,
                 args: vec![a.clone(), a],
             }
         })
-        .collect();
+        .collect::<Vec<InstanceEntry>>())
+    .into_iter()
+    .map(pura_bytecode::ClosedEntry::from)
+    .collect::<Vec<_>>();
     let one = m.consts.intern(Const::Int(1));
     let f = func("f", vec![], vec![chain(k)], chain(k), 1, vec![ret(0)]);
     let mut code = vec![load(0, one.0)];

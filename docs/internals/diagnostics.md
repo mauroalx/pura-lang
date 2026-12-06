@@ -47,7 +47,7 @@ diagnostic rather than a cascade (tested by `primary_error_does_not_cascade`).
 | `syntax:` | `S0001`–`S0008` | parser |
 | `semantic:` | `E0001`–`E0022` | sema |
 | `semantic:` | `E0023`–`E0025` | constant evaluation (`pura-compile`) |
-| `semantic:` | `E0026` | lowering guard — a valid program never silently yields an incomplete module (`pura-compile`) |
+| `semantic:` | `E0026` | lowering guard — a valid program never silently yields an incomplete module, and bytecode representation limits enforced while lowering (call-argument count; a program's total instructions, 4,194,304) (`pura-compile`) |
 
 The authoritative list lives in code: `pura_sema::codes` (documented constants) and the lexer/parser
 sources. Conformance fixtures reference `category:code` only.

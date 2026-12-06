@@ -1,0 +1,6 @@
+// Ordering closures created in a generic body is rejected (their open function types are not Comparable).
+fn oc<T>(x: T) -> Bool {
+    let c = fn() -> T { return x }
+    return c < c
+}
+fn main() { print(oc::<Int>(1)) }

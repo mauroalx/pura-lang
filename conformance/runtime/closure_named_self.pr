@@ -1,0 +1,15 @@
+fn main() {
+    let fact = fn f(n: Int) -> Int {
+        if n == 0 { return 1 }
+        return n * f(n - 1)
+    }
+    print(fact(10))
+    let same = fn me() -> Bool { return me == me }
+    print(same())
+    let outer = fn o(n: Int) -> Int {
+        let inner = fn() -> Int { return o(n - 1) }
+        if n == 0 { return 0 }
+        return inner() + 1
+    }
+    print(outer(4))
+}

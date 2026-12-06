@@ -85,7 +85,24 @@ memory). Checked `base + argc` uses 64-bit arithmetic. This is the verifier's ow
 a *separate* concern from decoder **load limits** (see *Limit layers*). An explicit **verifier budget**
 (max instructions / fixpoint work, with a controlled `VerifyError` on exceed) is **implemented** as a
 configurable admissibility budget; its default thresholds are **ratified provisionally for M0**
-(revisable per milestone), **not** hard-coded here.
+(revisable per milestone), **not** hard-coded here. Both have a **supported ceiling equal to the default**
+(`MAX_SUPPORTED_TOTAL_INSTRUCTIONS` = 4,194,304, `MAX_SUPPORTED_FIXPOINT_WORK` = 67,108,864): a configuration may lower
+them, but a value above the ceiling is `VerifyError::UnsupportedLimit` before any module is examined — never clamped.
+The generic and metadata budgets L3, L5, L6, L7, L9 and L10 have supported ceilings equal to their defaults too
+(`MAX_SUPPORTED_DISTINCT_INSTANTIATIONS`, `MAX_SUPPORTED_TYPE_EXPR_NODES`, `MAX_SUPPORTED_FUNCTION_INSTANTIATIONS`,
+`MAX_SUPPORTED_SUBSTITUTION_WORK`, `MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK`, `MAX_SUPPORTED_GENERIC_METADATA_BYTES`),
+checked the same way. The VM's frame-register limit is a separate, run-time admission policy: the verifier does not
+restrict module validity by it.
+The ceilings bound the configuration, not the verifier's memory as such: retained analysis state grows with the work
+actually performed, up to the work budget.
+
+The per-instruction dataflow states are **persistent**: a state is a short chain of single-register changes over a
+sorted base, flattened into a new base every 32 changes, and cloning one is a reference-count bump. A straight-line
+instruction's state therefore shares its predecessor's instead of copying it, and a join materializes both sides and
+intersects them exactly as a plain map would. The contents of every state, the order of the analysis, the work charged
+and therefore every verdict are unchanged; only the memory retained for the states shrinks — on straight-line code from
+quadratic in the function's length to roughly linear. The states remain keyed by the registers actually written,
+never by `num_registers`.
 
 ## Native-contract binding and the execution boundary
 
@@ -197,6 +214,63 @@ type environment, resolved by its caller. A resolution that finds no instance is
 to the global step budget. A generic **entry point** is refused (`UnsupportedGenerics`): it has no caller to
 supply type arguments. The VM executes everything else the verifier accepts, including modules relying on
 closure-generated instances.
+
+## Function values (format v5)
+
+- **Function kinds.** A plain function has no capture slots; a closure body has at most
+  `max_captures_per_closure`. A `Call` or a `MakeFunc` must name a plain function (`DirectCallToClosureBody`,
+  `MakeFuncOnClosureBody`); a `MakeClosure` must name a closure body (`MakeClosureOnPlain`) with exactly one
+  capture operand per slot; a `GetCapture` is valid only in a closure body, naming one of its slots
+  (`GetCaptureInvalid`). These structural rules are checked for every instruction, reachable or not, before any
+  typing.
+- **Closures.** A closure body runs only through a closure instance. Each `MakeClosure` operand must be definitely
+  initialized and have exactly the type of its capture slot under the creation's type arguments — an unknown or
+  merged type fails closed (`ClosureContract`) — and the result has the body's signature under those arguments.
+  `GetCapture` yields its slot's type; in a closure body, `LoadSelf` yields the called instance, typed by the body's
+  signature. The parameter, return and capture-slot types of every executable closure-body instance are
+  frozen-universe entries.
+- **Cells.** A cell is an internal reference with an element type that must be **function-free** — a primitive, or a
+  composite application whose definition holds no function type through its fields (transitively) and whose
+  arguments are function-free; a function type or a type parameter is not. The check runs, on the acyclic definition
+  graph, for every `CellNew` operand and every cell capture slot, reachable or not, with explicit stacks and memoized
+  results, charged to the capability-derivation budget (one unit per node, child reference and memo lookup, hits
+  included); a failure is `CellNotFunctionFree` / `CellSlotNotFunctionFree`. In the dataflow a cell register has a cell
+  type; a join of a cell with anything else is poisoned. One central check rejects every value use of a cell or a
+  poisoned register (`CellMisuse`) before any other check of the instruction: return, call and native arguments,
+  record fields, enum payloads, field stores, comparisons, arithmetic, conditions, a cell stored in a cell, a cell in
+  a value slot and a value in a cell slot. A cell may only be moved, read (`CellGet`) or written (`CellSet`, with
+  content of exactly the element type) and captured by a cell slot. A non-generic function's type table holds closed
+  types only (`OpenTableInNonGeneric` otherwise); in non-generic code it is named only by `CellNew`.
+- **Generic code.** A function type may mention the enclosing declaration's type parameters, in signatures, slots,
+  capture slots, type tables and type arguments; it is validated and charged like an application (L4, L5, L10, L15)
+  and substituted per executable instance. A shared generic body is verified once, with its parameters abstract: a
+  function type with an abstract component is a node of the function's symbolic scope, interned once per structure
+  (L5/L10 charged when it is created; a closed function type is always the frozen entry, so each structure has one
+  representation). `MakeFunc` and `MakeClosure` may carry type arguments that mention the enclosing parameters; a
+  closure body may be generic, and each creation passes the type arguments its body runs under. Their type arguments
+  satisfy the target's bounds like a call's, and their edges join the growth graph. `LoadSelf` in a generic function
+  is typed by the function's signature over its abstract parameters. Cells are allowed in generic functions; a type
+  parameter, or anything mentioning one, is not function-free.
+- **Function types.** A closed function type is a frozen-universe entry; two function types are the same type
+  exactly when their ids are equal. Function types are `Equatable` and `Printable` (never `Hashable` or
+  `Comparable`), whatever their components; their components are still checked for bound entailment. The definition
+  graph stays acyclic through function types.
+- **Indirect calls.** The callee register of `CallIndirect` must have a statically known function type — an
+  unknown or merged type fails closed, even in a non-generic function — and `argc` must equal its parameter count;
+  the arguments are checked against its parameter types like a direct call's, and the result has its return type.
+- **Signature identities.** `MakeFunc` or `MakeClosure` of `(g, σ)` — with `σ` substituted in each executable instance
+  of the enclosing function, through the worklist — interns the signature identity `Sig(g, σ)`, the closed function
+  type of `g`'s parameter and return types under `σ`, and makes `(g, σ)` an executable instance (a generic one,
+  closure bodies included, counts toward L6). Every executable instance `(f, τ)` whose body uses `LoadSelf` has
+  `Sig(f, τ)` interned. These are exactly the identities execution can require (a function value exists only through
+  `MakeFunc`, `MakeClosure` or `LoadSelf`). The witness records them per instance (`Verified::sig_id` for a function
+  without type parameters, `Verified::instance_sig` for a generic one), so the VM looks every identity up — after
+  resolving the type arguments by lookup — and never creates one.
+- **Accounting.** Closed entries charge their exact L10 size before they are accepted. L5: a function type charges
+  `1 + p` on every path; an instance charges `1 + p` when the verifier generates it and nothing when it is serialized
+  or directly constructed (bounded by L3 and L10). A directly constructed table longer than the remaining L10 budget
+  allows (at least 3 bytes per entry) is rejected before any per-entry storage is reserved; every interning attempt of a generated entry charges L7 `1 + n` before hashing (a hit is never free);
+  function-type parameter counts are checked against L15 at every insertion point.
 
 ## Known gaps (documented, not silent)
 

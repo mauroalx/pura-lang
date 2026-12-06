@@ -146,6 +146,19 @@ name resolution, expression types, forward references, recursion, Pura-vs-native
 completeness for lowering, invalid-program-yields-no-model, and warning-only-still-yields-model.
 Implementation-independent fixtures live in `conformance/sema/` (`OK/WARN/ERR`).
 
+## Closures
+
+A closure literal is the expression `Expr::Closure` (optional own name, parameters, optional return type, body).
+Analysis keeps a stack of the literals whose bodies are being checked, each with the index of its first scope: a
+reference to a local binding declared below that index is a **capture**, recorded — in first-use order — by every
+literal between the use and the binding, so a nested literal captures through its parents. Local constants and
+top-level items are never captured. For each literal the model records a `ClosureInfo`: the captured bindings
+(capture-slot order), the binding of its own name, its parameter and return types, its function type, and the
+places where its value escapes (returned, stored in a record or enum, passed as an argument), for later analyses.
+Three limits are checked before the guarded work: captures per closure (256), lexical nesting (64, checked before
+the body is entered) and the aggregate capture-analysis work of a compilation (2^20 units: `1 + b` per name
+resolved inside a closure body, `b` being the boundaries crossed, plus 1 per capture recorded); each is `E0033`.
+
 ## References
 
 `MILESTONE_0.md` §2/§5/§12, RFC-0001, RFC-0003, RFC-0019, `docs/known-limitations.md`.

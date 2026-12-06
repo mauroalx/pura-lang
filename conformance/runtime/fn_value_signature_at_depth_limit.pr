@@ -1,0 +1,8 @@
+// A function value whose signature is nested exactly at the depth limit (32 = parameter depth 31 + 1) is
+// accepted.
+record B<T> { v: T }
+fn f(x: B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int { return 7 }
+fn main() {
+    let g = f
+    print(g(B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }))
+}

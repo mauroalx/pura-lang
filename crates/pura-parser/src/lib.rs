@@ -9,9 +9,9 @@
 //! Normative M0 EBNF: `docs/spec/grammar-m0.ebnf`.
 
 use pura_ast::{
-    BinOp, Block, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit, FuncDecl,
-    GenericParam, Ident, Item, MatchArm, MatchBody, NodeId, Param, Pattern, Program, RecordDecl,
-    Stmt, TypeRef, UnOp, VariantDecl,
+    BinOp, Block, ClosureLit, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit,
+    FnTypeRef, FuncDecl, GenericParam, Ident, Item, MatchArm, MatchBody, NodeId, Param, Pattern,
+    Program, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_budget, Token, TokenKind};
@@ -311,6 +311,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_inner(&mut self) -> Option<TypeRef> {
+        if matches!(self.peek(), TokenKind::KwFn) {
+            return self.parse_fn_type();
+        }
         if let TokenKind::Ident(name) = self.peek().clone() {
             let start = self.peek_span();
             self.bump();
@@ -322,11 +325,54 @@ impl<'a> Parser<'a> {
             } else {
                 (Vec::new(), start)
             };
-            Some(TypeRef { name, args, span })
+            Some(TypeRef {
+                name,
+                args,
+                func: None,
+                span,
+            })
         } else {
             self.error("S0006", "type expected", self.peek_span());
             None
         }
+    }
+
+    /// Parses a function type `fn ( [Type {, Type} [,]] ) -> Type` (A2), with `fn` as the current token. The
+    /// return type is mandatory; the type is right-associative through its return (`fn(Int) -> fn(Int) -> Int`).
+    /// Each component is parsed through the depth-guarded [`Parser::parse_type`].
+    fn parse_fn_type(&mut self) -> Option<TypeRef> {
+        let start = self.peek_span();
+        self.bump(); // fn
+        if !self.expect(&TokenKind::LParen, "S0003", "(") {
+            return None;
+        }
+        let mut params = Vec::new();
+        if !matches!(self.peek(), TokenKind::RParen) {
+            loop {
+                params.push(self.parse_type()?);
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RParen) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        if !self.expect(&TokenKind::RParen, "S0003", ")") {
+            return None;
+        }
+        if !self.expect(&TokenKind::Arrow, "S0003", "->") {
+            return None;
+        }
+        let ret = self.parse_type()?;
+        let span = start.to(ret.span);
+        Some(TypeRef {
+            name: "fn".to_string(),
+            args: Vec::new(),
+            func: Some(Box::new(FnTypeRef { params, ret })),
+            span,
+        })
     }
 
     /// Parses a `< Type (, Type)* >` argument list, with the opening `<` as the current token. Shared by
@@ -415,6 +461,26 @@ impl<'a> Parser<'a> {
         self.bump(); // fn
         let name = self.expect_ident("S0002")?;
         let generic_params = self.parse_generic_params()?;
+        let params = self.parse_params()?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let span = start.to(body.span);
+        Some(FuncDecl {
+            name,
+            generic_params,
+            params,
+            ret,
+            body,
+            span,
+        })
+    }
+
+    /// `( name: Type, … )` with an optional trailing comma; every parameter type is mandatory.
+    fn parse_params(&mut self) -> Option<Vec<Param>> {
         if !self.expect(&TokenKind::LParen, "S0003", "(") {
             return None;
         }
@@ -444,6 +510,65 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::RParen, "S0003", ")") {
             return None;
         }
+        Some(params)
+    }
+
+    /// A statement starting with `fn`: nested function items are not supported (a local function is a binding of
+    /// a closure literal). The item is still consumed, as a literal, so recovery resumes after it without
+    /// cascading errors; the program is already rejected. Kept out of `parse_stmt` (not inlined) so the frames of
+    /// the recursive statement path stay small.
+    #[inline(never)]
+    fn parse_nested_fn_item(&mut self) -> Option<Stmt> {
+        self.error(
+            "S0013",
+            "a statement cannot start with `fn`; bind a closure instead: `let name = fn(…) { … }`",
+            self.peek_span(),
+        );
+        let e = self.parse_closure()?;
+        self.terminate_stmt();
+        Some(Stmt::Expr(e))
+    }
+
+    /// A closure literal as an atom. Directly followed by `(` on its line it is not a call: an immediately invoked
+    /// closure must be parenthesized, `(fn(x: Int) -> Int { … })(1)`. Kept out of `parse_atom` (not inlined) so the
+    /// frames of the recursive expression path stay small.
+    #[inline(never)]
+    fn parse_closure_atom(&mut self) -> Option<Expr> {
+        let c = self.parse_closure()?;
+        if matches!(self.peek(), TokenKind::LParen)
+            && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+        {
+            self.error(
+                "S0012",
+                "a closure literal cannot be called directly; parenthesize it: `(fn(…) { … })(…)`",
+                self.peek_span(),
+            );
+            return None;
+        }
+        Some(c)
+    }
+
+    /// A closure literal `fn [name](params) [-> R] { body }` in expression position (A2). Its nesting is counted by
+    /// its body's block (every recursion through a literal passes through that block), so each enclosing literal
+    /// costs the same syntax-depth levels as any other block-bodied construct in an expression. Record literals
+    /// are unrestricted inside it, as in parentheses.
+    fn parse_closure(&mut self) -> Option<Expr> {
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
+        let r = self.parse_closure_inner();
+        self.restrict_record_lit = saved;
+        r
+    }
+
+    fn parse_closure_inner(&mut self) -> Option<Expr> {
+        let start = self.peek_span();
+        self.bump(); // fn
+        let name = if matches!(self.peek(), TokenKind::Ident(_)) {
+            Some(self.expect_ident("S0002")?)
+        } else {
+            None
+        };
+        let params = self.parse_params()?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
@@ -451,14 +576,15 @@ impl<'a> Parser<'a> {
         };
         let body = self.parse_block()?;
         let span = start.to(body.span);
-        Some(FuncDecl {
+        let id = self.fresh();
+        Some(Expr::Closure(Box::new(ClosureLit {
+            id,
             name,
-            generic_params,
             params,
             ret,
             body,
             span,
-        })
+        })))
     }
 
     fn parse_const(&mut self) -> Option<ConstDecl> {
@@ -660,6 +786,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwWhile => self.parse_while(),
             TokenKind::KwReturn => self.parse_return(),
+            TokenKind::KwFn => self.parse_nested_fn_item(),
             _ => self.parse_assign_or_expr(),
         }
     }
@@ -699,31 +826,49 @@ impl<'a> Parser<'a> {
         e
     }
 
+    /// `if c { … } else if c2 { … } … else { … }`. An `else if` chain is parsed by a **loop**, not by recursion:
+    /// the chain is not nesting (it is bounded by no syntax-depth level), so it may be arbitrarily long. Its links
+    /// are collected and then folded, innermost first, into the nested `ElseBranch::If` form; every `if` statement's
+    /// span runs from its own `if` to the end of the whole chain.
     fn parse_if(&mut self) -> Option<Stmt> {
-        let start = self.peek_span();
-        self.bump(); // if
-        let cond = self.parse_cond()?;
-        let then_block = self.parse_block()?;
-        let mut span = start.to(then_block.span);
-        let else_branch = if self.eat(&TokenKind::KwElse) {
-            if matches!(self.peek(), TokenKind::KwIf) {
-                let inner = self.parse_if()?;
-                span = span.to(stmt_span(&inner));
-                Some(Box::new(ElseBranch::If(Box::new(inner))))
-            } else {
-                let b = self.parse_block()?;
-                span = span.to(b.span);
-                Some(Box::new(ElseBranch::Block(b)))
+        // (start of `if`, condition, then-block) per link, outermost first.
+        let mut links: Vec<(Span, Expr, Block)> = Vec::new();
+        let final_else = loop {
+            let start = self.peek_span();
+            self.bump(); // if
+            let cond = self.parse_cond()?;
+            let then_block = self.parse_block()?;
+            links.push((start, cond, then_block));
+            if !self.eat(&TokenKind::KwElse) {
+                break None;
             }
-        } else {
-            None
+            if !matches!(self.peek(), TokenKind::KwIf) {
+                break Some(self.parse_block()?);
+            }
         };
-        Some(Stmt::If {
-            cond,
-            then_block,
-            else_branch,
-            span,
-        })
+        let mut else_branch = final_else.map(|b| Box::new(ElseBranch::Block(b)));
+        let mut end: Option<Span> = else_branch.as_ref().map(|eb| match eb.as_ref() {
+            ElseBranch::Block(b) => b.span,
+            ElseBranch::If(s) => stmt_span(s),
+        });
+        let mut stmt = None;
+        while let Some((start, cond, then_block)) = links.pop() {
+            let mut span = start.to(then_block.span);
+            if let Some(e) = end {
+                span = span.to(e);
+            }
+            if let Some(inner) = stmt.take() {
+                else_branch = Some(Box::new(ElseBranch::If(Box::new(inner))));
+            }
+            stmt = Some(Stmt::If {
+                cond,
+                then_block,
+                else_branch: else_branch.take(),
+                span,
+            });
+            end = Some(span);
+        }
+        stmt
     }
 
     fn parse_while(&mut self) -> Option<Stmt> {
@@ -764,9 +909,10 @@ impl<'a> Parser<'a> {
             let value = self.parse_expr()?;
             let span = e.span().to(value.span());
             self.terminate_stmt();
-            return match e {
+            // `Expr` has a custom (iterative) destructor, so the name is cloned out rather than moved out.
+            return match &e {
                 Expr::Name(target) => Some(Stmt::Assign {
-                    target,
+                    target: target.clone(),
                     value,
                     span,
                 }),
@@ -873,22 +1019,68 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A primary expression plus any postfix `.field` accesses (A1.1 field access).
+    /// A primary expression plus its postfix chain: `.field` accesses (A1.1) and call suffixes `( … )` (A2),
+    /// left-associative (`f(a)(b).c` = `((f(a))(b)).c`). A call suffix on a postfix expression requires its `(`
+    /// on the **same line** as the end of the callee, so a `(` on a following line still starts a new statement
+    /// (the optional-semicolon rule is unchanged). A bare identifier followed by `(` is the named call form,
+    /// parsed by [`Parser::parse_atom`].
     fn parse_primary(&mut self) -> Option<Expr> {
         let mut e = self.parse_atom()?;
-        while matches!(self.peek(), TokenKind::Dot) {
-            self.bump(); // .
-            let field = self.expect_ident("S0002")?;
-            let span = e.span().to(field.span);
-            let id = self.fresh();
-            e = Expr::Field {
-                id,
-                base: Box::new(e),
-                field,
-                span,
-            };
+        // Every call suffix nests the expression one level deeper (`f(a)(b)` is an application whose callee
+        // is an application), so each one holds a syntax-depth level until the whole postfix chain is parsed:
+        // a chain of call suffixes is bounded by the same guard as any other nesting.
+        let mut held = 0u32;
+        let r = self.parse_postfix_suffixes(&mut e, &mut held);
+        for _ in 0..held {
+            self.leave();
         }
-        Some(e)
+        r.map(|()| e)
+    }
+
+    /// Parses the suffixes of a postfix chain onto `e`, counting in `held` the depth levels taken by call
+    /// suffixes (released by the caller).
+    fn parse_postfix_suffixes(&mut self, e: &mut Expr, held: &mut u32) -> Option<()> {
+        loop {
+            if matches!(self.peek(), TokenKind::Dot) {
+                self.bump(); // .
+                let field = self.expect_ident("S0002")?;
+                let span = e.span().to(field.span);
+                let id = self.fresh();
+                let base = std::mem::replace(e, Expr::Name(field.clone()));
+                *e = Expr::Field {
+                    id,
+                    base: Box::new(base),
+                    field,
+                    span,
+                };
+            } else if matches!(self.peek(), TokenKind::LParen)
+                && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+            {
+                if !self.enter() {
+                    return None;
+                }
+                *held += 1;
+                let (args, end) = self.parse_call_args()?;
+                let span = e.span().to(end);
+                let id = self.fresh();
+                let callee = std::mem::replace(
+                    e,
+                    Expr::Name(Ident {
+                        id,
+                        name: String::new(),
+                        span,
+                    }),
+                );
+                *e = Expr::Apply {
+                    id,
+                    callee: Box::new(callee),
+                    args,
+                    span,
+                };
+            } else {
+                return Some(());
+            }
+        }
     }
 
     fn parse_atom(&mut self) -> Option<Expr> {
@@ -952,7 +1144,7 @@ impl<'a> Parser<'a> {
                         // way to pass explicit type arguments in expression position — a bare `<` after a
                         // name is a comparison, never type arguments. The turbofish is then followed by
                         // `::Variant` (enum ctor), `(` (call), or `{` (record literal).
-                        let (type_args, _close) = self.parse_type_args_angle()?;
+                        let (type_args, close) = self.parse_type_args_angle()?;
                         if matches!(self.peek(), TokenKind::ColonColon) {
                             self.bump(); // :: → Name::<T>::Variant
                             self.parse_enum_ctor_tail(ident, type_args)
@@ -963,12 +1155,16 @@ impl<'a> Parser<'a> {
                         {
                             self.parse_record_lit(ident, type_args)
                         } else {
-                            self.error(
-                                "S0004",
-                                "expected `::Variant`, `(`, or `{` after type arguments",
-                                self.peek_span(),
-                            );
-                            None
+                            // A2: `name::<T, …>` as a value — a generic function value with explicit type
+                            // arguments (semantic analysis decides what `name` denotes).
+                            let span = ident.span.to(close);
+                            let id = self.fresh();
+                            Some(Expr::GenericName {
+                                id,
+                                name: ident,
+                                type_args,
+                                span,
+                            })
                         }
                     } else {
                         // Enum constructor `EnumName::Variant` / `EnumName::Variant(args)` (A1.2).
@@ -985,6 +1181,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::KwMatch => self.parse_match(),
+            TokenKind::KwFn => self.parse_closure_atom(),
             TokenKind::LParen => {
                 self.bump();
                 // Inside parentheses, record literals are unambiguous again (NA-04).
@@ -1004,6 +1201,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self, callee: Ident, type_args: Vec<TypeRef>) -> Option<Expr> {
+        let (args, end) = self.parse_call_args()?;
+        let id = self.fresh();
+        Some(Expr::Call {
+            id,
+            callee: callee.clone(),
+            type_args,
+            args,
+            span: callee.span.to(end),
+        })
+    }
+
+    /// Parses a parenthesized argument list `( [expr {, expr} [,]] )`, with `(` as the current token.
+    /// Returns the arguments and the span of the closing token.
+    fn parse_call_args(&mut self) -> Option<(Vec<Expr>, Span)> {
         self.bump(); // (
                      // Inside parentheses, record literals are unambiguous again.
         let saved = self.restrict_record_lit;
@@ -1030,14 +1241,7 @@ impl<'a> Parser<'a> {
         self.restrict_record_lit = saved;
         let end = self.peek_span();
         self.expect(&TokenKind::RParen, "S0003", ")");
-        let id = self.fresh();
-        Some(Expr::Call {
-            id,
-            callee: callee.clone(),
-            type_args,
-            args,
-            span: callee.span.to(end),
-        })
+        Some((args, end))
     }
 
     /// Parses `Variant` or `Variant(args)` of an enum constructor after the enum name and the `::` have
@@ -1915,6 +2119,190 @@ mod tests {
         assert!(
             to_sexpr(&p.program).contains("(fn ok "),
             "valid fn after deep recovered blocks must parse (depth restored)"
+        );
+    }
+
+    // ---- A2: function types, the postfix call chain, value turbofish ---------------------------------
+
+    #[test]
+    fn postfix_call_chain_is_left_associative() {
+        let s = sexpr("fn main() { f(1)(2) }");
+        assert!(s.contains("(apply (call f (int 1)) (int 2))"), "{s}");
+        let s = sexpr("fn main() { a.b(1).c }");
+        assert!(
+            s.contains("(field (apply (field (name a) b) (int 1)) c)"),
+            "{s}"
+        );
+        let s = sexpr("fn main() { (g)(1) }");
+        assert!(s.contains("(apply (name g) (int 1))"), "{s}");
+    }
+
+    #[test]
+    fn postfix_binds_tighter_than_unary() {
+        let s = sexpr("fn main() { let x = -f(1)\n let y = !g()(2) }");
+        assert!(s.contains("(unary - (call f (int 1)))"), "{s}");
+        assert!(s.contains("(unary ! (apply (call g) (int 2)))"), "{s}");
+    }
+
+    #[test]
+    fn value_turbofish_is_a_generic_name() {
+        let s = sexpr("fn main() { let f = id::<Int>\n id::<Int>(1) }");
+        assert!(s.contains("(name id (type-args Int))"), "{s}");
+        assert!(s.contains("(call id (type-args Int) (int 1))"), "{s}");
+    }
+
+    #[test]
+    fn function_types_parse_right_associatively() {
+        let s = sexpr("fn main() { let f: fn(Int) -> fn(Int) -> Int = g\n let h: fn() -> Unit = k\n let t: fn(Int, Bool,) -> Box<fn(Int) -> Int> = u }");
+        assert!(s.contains("fn(Int) -> fn(Int) -> Int"), "{s}");
+        assert!(s.contains("fn() -> Unit"), "{s}");
+        assert!(s.contains("fn(Int, Bool) -> Box<fn(Int) -> Int>"), "{s}");
+        // The return type is mandatory in a function type.
+        assert_eq!(
+            errors("fn main() { let f: fn(Int) = g }"),
+            vec!["syntax:S0003"]
+        );
+    }
+
+    #[test]
+    fn a_call_suffix_on_a_postfix_expression_needs_its_paren_on_the_same_line() {
+        // After a call result, a `(` on the next line starts a new statement; after a bare name the named
+        // call form still applies (unchanged).
+        let s = sexpr("fn main() {\n let y = f(1)\n (2)\n}");
+        assert!(!s.contains("apply"), "{s}");
+        let s = sexpr("fn main() {\n let y = f\n (2)\n}");
+        assert!(s.contains("(call f (int 2))"), "{s}");
+    }
+
+    #[test]
+    fn deeply_nested_function_types_and_call_chains_are_depth_guarded() {
+        // Both are recursive productions bounded by the syntax-depth guard: a controlled S0007, never a stack
+        // overflow.
+        let ty = format!("{}Int{}", "fn(".repeat(400), ") -> Int".repeat(400));
+        let ids = errors(&format!("fn main() {{ let f: {ty} = g }}"));
+        assert!(ids.iter().any(|d| d == "syntax:S0007"), "{ids:?}");
+        let chain = format!("fn main() {{ f{} }}", "(1)".repeat(400));
+        let ids = errors(&chain);
+        assert!(ids.iter().any(|d| d == "syntax:S0007"), "{ids:?}");
+    }
+
+    /// Parses `src` on a thread with a 1 MiB stack, renders it, and destroys the tree there.
+    fn render_on_small_stack(src: String) -> (Vec<String>, String) {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let (_, parsed) = parse_source("t.pr", src);
+                let ids = parsed.diagnostics.semantic_ids();
+                let text = pura_ast::to_sexpr(&parsed.program);
+                (ids, text)
+            })
+            .expect("spawn")
+            .join()
+            .expect("parsed, rendered and dropped on a 1 MiB stack")
+    }
+
+    #[test]
+    fn unbounded_chains_parse_render_and_drop_iteratively() {
+        // Binary-operator, field-access and `else if` chains are bounded by no syntax-depth level; parsing,
+        // rendering and destroying them must not recurse along the chain. The rendering is exactly the
+        // recursive form's.
+        let n = 200_000;
+        let (ids, text) = render_on_small_stack(format!(
+            "fn main() {{ let x = {} }}",
+            vec!["1"; n].join(" + ")
+        ));
+        assert!(ids.is_empty(), "{ids:?}");
+        let expected = format!(
+            "{}(int 1){}",
+            "(binary + ".repeat(n - 1),
+            " (int 1))".repeat(n - 1)
+        );
+        assert!(text.contains(&format!("(let x {expected})")));
+
+        let (ids, text) =
+            render_on_small_stack(format!("fn main() {{ print(r{}) }}", ".a".repeat(n)));
+        assert!(ids.is_empty(), "{ids:?}");
+        let expected = format!("{}(name r){}", "(field ".repeat(n), " a)".repeat(n));
+        assert!(text.contains(&expected));
+
+        let mut src = "fn main() { if c { f(0) }".to_string();
+        for i in 1..n {
+            src.push_str(&format!(" else if c {{ f({i}) }}"));
+        }
+        src.push_str(" else { f(-1) } }");
+        let (ids, text) = render_on_small_stack(src);
+        assert!(ids.is_empty(), "{ids:?}");
+        let link = |i: i64| format!("(if (name c) (block (expr (call f (int {i})))) (else ");
+        let mut expected: String = (0..n as i64).map(link).collect();
+        expected.push_str("(block (expr (call f (unary - (int 1)))))");
+        expected.push_str(&"))".repeat(n));
+        assert!(text.contains(&expected));
+    }
+
+    #[test]
+    fn if_chain_spans_run_to_the_end_of_the_chain() {
+        // Every `if` of an `else if` chain spans from its own `if` to the end of the whole chain.
+        let src = "fn main() {\n    if a { f() } else if b { g() } else { h() }\n}";
+        let (_, parsed) = parse_source("t.pr", src);
+        let Item::Func(f) = &parsed.program.items[0] else {
+            panic!("function expected")
+        };
+        let Stmt::If {
+            span, else_branch, ..
+        } = &f.body.stmts[0]
+        else {
+            panic!("if expected")
+        };
+        // One past the `}` closing the `else` block (spans are half-open); it precedes `\n}`.
+        let end = src.rfind('}').unwrap() as u32 - 1;
+        assert_eq!((span.lo, span.hi), (16, end));
+        let Some(eb) = else_branch else {
+            panic!("else expected")
+        };
+        let ElseBranch::If(inner) = eb.as_ref() else {
+            panic!("else if expected")
+        };
+        assert_eq!(
+            (stmt_span(inner).lo, stmt_span(inner).hi),
+            (src.find("if b").unwrap() as u32, end)
+        );
+    }
+
+    #[test]
+    fn closure_literals_parse_in_expression_position() {
+        let s = sexpr("fn main() { let f = fn(x: Int) -> Int { return x } }");
+        assert!(
+            s.contains("(closure (params (x:Int)) (ret Int) (block (return (name x))))"),
+            "{s}"
+        );
+        // A named literal, no return type, a trailing comma, nested literals.
+        let s = sexpr("fn main() { let f = fn me(a: Int,) { let g = fn() {} } }");
+        assert!(s.contains("(closure me (params (a:Int)) (block"), "{s}");
+        assert!(s.contains("(closure (params) (block))"), "{s}");
+        // A parenthesized literal may be called; record literals are allowed inside a literal in a condition.
+        assert!(errors("fn main() { let x = (fn(a: Int) -> Int { return a })(1) }").is_empty());
+        assert!(errors("fn main() { if g(fn() -> R { return R { a: 1 } }) { } }").is_empty());
+    }
+
+    #[test]
+    fn a_closure_literal_called_directly_is_rejected() {
+        assert_eq!(
+            errors("fn main() { let x = fn(a: Int) -> Int { return a }(1) }"),
+            vec!["syntax:S0012".to_string()]
+        );
+        // On the next line, `(` starts a new statement instead (the line rule for calls).
+        assert!(errors("fn main() { let f = fn() {}\n(1) }").is_empty());
+    }
+
+    #[test]
+    fn a_statement_starting_with_fn_is_rejected_without_cascading_errors() {
+        assert_eq!(
+            errors("fn main() {\n    fn inner(a: Int) { }\n    let x = 1\n}"),
+            vec!["syntax:S0013".to_string()]
+        );
+        assert_eq!(
+            errors("fn main() {\n    fn() { }\n}"),
+            vec!["syntax:S0013".to_string()]
         );
     }
 }

@@ -1,0 +1,6 @@
+// The expected type disagrees with a closed component of the signature (`Int` against `Bool`): the inference fails with
+// E0031 instead of fixing `T` from the other components.
+fn g<T>(x: T, n: Int) -> T { return x }
+fn main() {
+    let f: fn(Bool, Bool) -> Bool = g
+}

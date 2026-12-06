@@ -1,0 +1,7 @@
+// An open function type does not satisfy a Hashable bound.
+fn h<T: Hashable>(x: T) -> T { return x }
+fn g<T>(f: fn(T) -> T) -> Bool {
+    let y = h::<fn(T) -> T>(f)
+    return true
+}
+fn main() {}

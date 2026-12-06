@@ -15,7 +15,8 @@
 //! and reset after each statement. Register *reuse* beyond this (e.g. liveness-based coloring) is a
 //! future optimization **[OF]**. A `Move` copies a value and is **not** an ownership transfer.
 
-use std::cell::Cell;
+use pura_diagnostics::presented;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use pura_ast::{
@@ -23,13 +24,15 @@ use pura_ast::{
     Stmt, UnOp,
 };
 use pura_bytecode::{
-    BytecodeModule, CapabilityBits, CmpOp, CodeOffset, Const, ConstPool, FloatBits, FuncIdx,
-    FunctionChunk, InstanceArg, InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
+    CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind,
+    InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
 use pura_sema::{
-    Callable, FieldTy, GenericBase, GenericFuncDef, OpenAppData, SemanticModel, SymbolId, Ty,
+    Callable, ClosedTypeRef, ClosureInfo, FieldTy, FuncTypeData, FuncValueRef, GenericBase,
+    GenericFuncDef, OpenAppData, SemanticModel, SymbolId, Ty,
 };
 use pura_span::Span;
 
@@ -48,9 +51,25 @@ fn prim_of(ty: Ty) -> Option<PrimTy> {
     }
 }
 
-/// Whether a semantic type is closed (mentions no type parameter or open application).
+/// Whether a semantic type is closed (mentions no type parameter, open application or open function type).
 fn is_closed(ty: Ty) -> bool {
-    !matches!(ty, Ty::Param(_) | Ty::OpenApp(_) | Ty::Error)
+    !ty.is_symbolic() && ty != Ty::Error
+}
+
+/// The body-scoped open tables of the generic function being lowered (its open applications and open function
+/// types), which give `Ty::OpenApp(i)` and `Ty::OpenFunc(i)` their structure. Empty outside a generic function.
+#[derive(Clone, Copy)]
+struct Open<'a> {
+    apps: &'a [OpenAppData],
+    funcs: &'a [FuncTypeData],
+}
+
+impl Open<'_> {
+    /// No open tables (a non-generic scope).
+    const NONE: Open<'static> = Open {
+        apps: &[],
+        funcs: &[],
+    };
 }
 
 /// The capability bounds of a semantic `CapabilitySet`, mapped capability by capability.
@@ -66,14 +85,19 @@ fn caps_of(set: CapabilitySet) -> CapabilityBits {
     .fold(CapabilityBits::empty(), |acc, (_, b)| acc.union(*b))
 }
 
+/// A lowered function: its chunk and the source span of each instruction.
+type LoweredFunction = (FunctionChunk, Vec<Span>);
+
 /// The deterministic mapping from the semantic model's identities to bytecode identities. It only reads the
 /// resolved model (no inference):
 /// - **type definitions:** non-generic records `[0, R)`, non-generic enums `[R, R+E)`, generic records
 ///   `[R+E, R+E+GR)`, then generic enums — each table in declaration order;
-/// - **instance table:** one `App(d, [])` per non-generic definition `d` (id `d`), then every concrete generic
-///   instance of the model's frozen universe in interning order (`Ty::Instance(i)` ↔ id `R+E+i`);
+/// - **closed type table:** one `App(d, [])` per non-generic definition `d` (id `d`), then every closed type
+///   of the model (concrete generic instances and function types) in creation order, which is topological
+///   (`closed_order[k]` ↔ id `R+E+k`);
 /// - **functions:** non-generic functions in `FuncId` order, then generic functions in `GenericFuncId` order
-///   (`GenericFuncId(g)` ↔ function index `F+g`), each lowered **once** as a shared body.
+///   (`GenericFuncId(g)` ↔ function index `F+g`), each lowered **once** as a shared body, then the closure
+///   bodies in the order their literals are met.
 struct TypeMap<'a> {
     model: &'a SemanticModel,
     records: u32,
@@ -82,40 +106,75 @@ struct TypeMap<'a> {
     funcs: u32,
     /// Structural index of the model's concrete instances, for resolving a substituted payload type.
     instances: HashMap<(GenericBase, Vec<Ty>), u32>,
-    /// Node count of each concrete instance's fully expanded type expression (`inst_sizes[i]` for
-    /// `Ty::Instance(i)`), computed once in topological order with saturating arithmetic. The bytecode
-    /// `TypeExpr` has no instance-reference form, so a closed type the model shares as a DAG is serialized as
-    /// a tree; these sizes let every expansion be charged **before** it is built.
-    inst_sizes: Vec<u64>,
+    /// Structural index of the model's closed function types, for resolving a substituted slot type.
+    func_shapes: HashMap<(Vec<Ty>, Ty), u32>,
+    /// Closed-table id of each concrete instance (`inst_ids[i]` for `Ty::Instance(i)`).
+    inst_ids: Vec<u32>,
+    /// Closed-table id of each function type (`func_ids[f]` for `Ty::Func(f)`).
+    func_ids: Vec<u32>,
     /// Type-expression nodes still available to the module (the type-expression node budget, L5, in the
-    /// decoder's unit: one per primitive, parameter or application node).
+    /// decoder's unit: one per primitive, parameter, application or function-type node).
     remaining_nodes: Cell<u64>,
     /// Set once an expansion did not fit the node budget; the module is then rejected with one diagnostic.
     node_budget_exceeded: Cell<bool>,
+    /// Instructions the whole module may still emit: the verifier's aggregate total-instruction limit, applied
+    /// while the code is produced so that no function's code vector grows past what verification would accept.
+    /// Every emission is charged here **before** the instruction is stored.
+    remaining_instrs: Cell<u64>,
+    /// The span of the first instruction that did not fit (set once); lowering then stops and the module is
+    /// rejected with one diagnostic located there.
+    instr_budget_exceeded: Cell<Option<Span>>,
+    /// Substitution/traversal work (L7) still available to this layer (semantic analysis consumed the rest):
+    /// every expanded-size estimation charges its distinct nodes and child references here, before each is
+    /// examined.
+    remaining_work: Cell<u64>,
+    /// L7 consumed by the estimations of this lowering.
+    work_used: Cell<u64>,
+    /// Set once the L7 budget was exhausted; the module is then rejected with one diagnostic.
+    work_exceeded: Cell<bool>,
+    /// The function index of the first closure body: closure bodies follow every top-level function.
+    closure_base: Cell<u32>,
+    /// The lowered closure bodies, by index after `closure_base` (an index is reserved when the literal is met,
+    /// before its body — and the bodies nested in it — are lowered; `None` until then, or if lowering failed).
+    closure_chunks: RefCell<Vec<Option<LoweredFunction>>>,
 }
 
 impl<'a> TypeMap<'a> {
-    fn new(model: &'a SemanticModel, max_type_expr_nodes: u64) -> Self {
+    fn new(
+        model: &'a SemanticModel,
+        max_type_expr_nodes: u64,
+        l7_remaining: u64,
+        max_instructions: u64,
+    ) -> Self {
         let instances = model
             .instances()
             .iter()
             .enumerate()
             .map(|(i, d)| ((d.base, d.args.clone()), i as u32))
             .collect();
-        // Expanded sizes: an argument that is not an earlier instance (never the case in a valid model, whose
-        // instance table is topological) is charged as unbounded, so it can only fail closed.
-        let mut inst_sizes: Vec<u64> = Vec::with_capacity(model.instances().len());
-        for (i, d) in model.instances().iter().enumerate() {
-            let mut size = 1u64;
-            for a in &d.args {
-                let s = match *a {
-                    Ty::Instance(j) if (j as usize) < i => inst_sizes[j as usize],
-                    Ty::Instance(_) | Ty::Param(_) | Ty::OpenApp(_) => u64::MAX,
-                    _ => 1,
-                };
-                size = size.saturating_add(s);
+        let func_shapes = model
+            .func_types()
+            .iter()
+            .enumerate()
+            .map(|(i, d)| ((d.params.clone(), d.ret), i as u32))
+            .collect();
+        let nongeneric = (model.record_defs().len() + model.enum_defs().len()) as u32;
+        let mut inst_ids = vec![u32::MAX; model.instances().len()];
+        let mut func_ids = vec![u32::MAX; model.func_types().len()];
+        for (k, c) in model.closed_order().iter().enumerate() {
+            let id = nongeneric.saturating_add(k as u32);
+            match *c {
+                ClosedTypeRef::Instance(i) => {
+                    if let Some(slot) = inst_ids.get_mut(i as usize) {
+                        *slot = id;
+                    }
+                }
+                ClosedTypeRef::Func(f) => {
+                    if let Some(slot) = func_ids.get_mut(f as usize) {
+                        *slot = id;
+                    }
+                }
             }
-            inst_sizes.push(size);
         }
         TypeMap {
             model,
@@ -124,15 +183,52 @@ impl<'a> TypeMap<'a> {
             grecords: model.generic_records().len() as u32,
             funcs: model.functions().len() as u32,
             instances,
-            inst_sizes,
+            func_shapes,
+            inst_ids,
+            func_ids,
             remaining_nodes: Cell::new(max_type_expr_nodes),
             node_budget_exceeded: Cell::new(false),
+            remaining_instrs: Cell::new(max_instructions),
+            instr_budget_exceeded: Cell::new(None),
+            remaining_work: Cell::new(l7_remaining),
+            work_used: Cell::new(0),
+            work_exceeded: Cell::new(false),
+            closure_base: Cell::new(0),
+            closure_chunks: RefCell::new(Vec::new()),
         }
     }
 
     /// Whether some type expression did not fit the node budget.
     fn node_budget_exceeded(&self) -> bool {
         self.node_budget_exceeded.get()
+    }
+
+    /// Charges one instruction against the module's instruction budget before it is stored; `false` (and the
+    /// exceeded marker, at `span`) when it does not fit. Once exceeded, every later charge fails too.
+    fn charge_instr(&self, span: Span) -> bool {
+        if self.instr_budget_exceeded.get().is_some() {
+            return false;
+        }
+        match self.remaining_instrs.get().checked_sub(1) {
+            Some(r) => {
+                self.remaining_instrs.set(r);
+                true
+            }
+            None => {
+                self.instr_budget_exceeded.set(Some(span));
+                false
+            }
+        }
+    }
+
+    /// Whether the module's code did not fit the instruction budget (lowering stops at the first excess).
+    fn instr_budget_exceeded(&self) -> bool {
+        self.instr_budget_exceeded.get().is_some()
+    }
+
+    /// Whether the estimation work did not fit the substitution-work budget (L7).
+    fn work_exceeded(&self) -> bool {
+        self.work_exceeded.get()
     }
 
     /// Charges `nodes` against the node budget before the expansion is built; `false` (and the exceeded
@@ -150,43 +246,127 @@ impl<'a> TypeMap<'a> {
         }
     }
 
-    /// Node count of `ty`'s expanded type expression without building it. Instances use the precomputed
-    /// sizes; open applications are memoized in `memo` (keyed by their index in `open_apps`), so shared
-    /// structure is counted in time linear in the distinct types, never by walking the expansion.
-    fn expanded_size(
-        &self,
-        ty: Ty,
-        open_apps: &[OpenAppData],
-        memo: &mut HashMap<u32, u64>,
-    ) -> u64 {
-        match ty {
-            Ty::Instance(i) => self.inst_sizes.get(i as usize).copied().unwrap_or(u64::MAX),
-            Ty::OpenApp(j) => {
-                if let Some(&s) = memo.get(&j) {
-                    return s;
-                }
-                let Some(d) = open_apps.get(j as usize) else {
-                    return u64::MAX;
-                };
-                let mut size = 1u64;
-                for a in &d.args {
-                    size = size.saturating_add(self.expanded_size(*a, open_apps, memo));
-                }
-                memo.insert(j, size);
-                size
+    /// Charges one unit of estimation work (L7) before the node or child reference it accounts for is
+    /// examined; `false` (and the exceeded flag) once the budget is exhausted.
+    fn charge_work(&self) -> bool {
+        match self.remaining_work.get().checked_sub(1) {
+            Some(r) if !self.work_exceeded.get() => {
+                self.remaining_work.set(r);
+                self.work_used.set(self.work_used.get().saturating_add(1));
+                true
             }
-            _ => 1,
+            _ => {
+                self.work_exceeded.set(true);
+                false
+            }
         }
     }
 
-    /// Node count of a generic declaration's open field/signature type, without building it.
+    /// The child references of a type node in the model's shared DAG: an instance's arguments, a function
+    /// type's parameters and return, an open application's arguments. Leaves have none.
+    fn children(&self, ty: Ty, open_apps: Open<'_>) -> Vec<Ty> {
+        match ty {
+            Ty::Instance(i) => self
+                .model
+                .instances()
+                .get(i as usize)
+                .map_or_else(Vec::new, |d| d.args.clone()),
+            Ty::Func(f) => self
+                .model
+                .func_types()
+                .get(f as usize)
+                .map_or_else(Vec::new, |d| {
+                    let mut v = d.params.clone();
+                    v.push(d.ret);
+                    v
+                }),
+            Ty::OpenApp(j) => open_apps
+                .apps
+                .get(j as usize)
+                .map_or_else(Vec::new, |d| d.args.clone()),
+            Ty::OpenFunc(j) => open_apps.funcs.get(j as usize).map_or_else(Vec::new, |d| {
+                let mut v = d.params.clone();
+                v.push(d.ret);
+                v
+            }),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Node count of `ty`'s expanded (tree) type expression, computed **without building it** by a memoized
+    /// traversal of the shared DAG: `size(node) = 1 + Σ size(child)`. The work is `V + E` — one unit per
+    /// distinct node visited and one per child reference examined (a repeated reference is a memo hit, still
+    /// examined and counted) — charged to L7 before each examination. Arithmetic saturates at `u64::MAX`, which
+    /// exceeds any budget, so an exhausted or overflowing estimation can only fail closed.
+    fn expanded_size(&self, ty: Ty, open_apps: Open<'_>) -> u64 {
+        let mut memo: HashMap<Ty, u64> = HashMap::new();
+        if !self.charge_work() {
+            return u64::MAX; // the root node
+        }
+        self.est(ty, open_apps, &mut memo)
+    }
+
+    /// The memoized estimation of one node whose visit was already charged. Recursion follows the DAG, whose
+    /// depth semantic analysis bounded (L4).
+    fn est(&self, ty: Ty, open_apps: Open<'_>, memo: &mut HashMap<Ty, u64>) -> u64 {
+        let mut size = 1u64;
+        for c in self.children(ty, open_apps) {
+            if !self.charge_work() {
+                return u64::MAX; // the child reference
+            }
+            let s = match memo.get(&c) {
+                Some(&s) => s,
+                None => {
+                    if !self.charge_work() {
+                        return u64::MAX; // a newly visited node
+                    }
+                    let s = self.est(c, open_apps, memo);
+                    memo.insert(c, s);
+                    s
+                }
+            };
+            size = size.saturating_add(s);
+        }
+        size
+    }
+
+    /// Node count of a generic declaration's open field/signature type, without building it. A tree node
+    /// charges its visit and each child reference (L7); a closed leaf is estimated over the shared DAG.
     fn field_size(&self, ft: &FieldTy) -> u64 {
         match ft {
-            FieldTy::Param(_) => 1,
-            FieldTy::Closed(t) => self.expanded_size(*t, &[], &mut HashMap::new()),
-            FieldTy::App(_, xs) => xs
-                .iter()
-                .fold(1u64, |acc, x| acc.saturating_add(self.field_size(x))),
+            FieldTy::Param(_) => {
+                if !self.charge_work() {
+                    return u64::MAX;
+                }
+                1
+            }
+            FieldTy::Closed(t) => self.expanded_size(*t, Open::NONE),
+            FieldTy::App(_, xs) => {
+                if !self.charge_work() {
+                    return u64::MAX;
+                }
+                let mut size = 1u64;
+                for x in xs {
+                    if !self.charge_work() {
+                        return u64::MAX;
+                    }
+                    size = size.saturating_add(self.field_size(x));
+                }
+                size
+            }
+            FieldTy::Func(ps, r) => {
+                if !self.charge_work() {
+                    return u64::MAX;
+                }
+                let mut size = 1u64;
+                for x in ps.iter().chain(std::iter::once(&**r)) {
+                    if !self.charge_work() {
+                        return u64::MAX;
+                    }
+                    size = size.saturating_add(self.field_size(x));
+                }
+                size
+            }
         }
     }
 
@@ -203,12 +383,16 @@ impl<'a> TypeMap<'a> {
         }
     }
 
-    /// The canonical instance id of a closed composite type.
+    /// The canonical closed-table id of a closed composite type.
     fn composite_id(&self, ty: Ty) -> Option<u32> {
         match ty {
             Ty::Record(k) => Some(k),
             Ty::Enum(e) => Some(self.records + e),
-            Ty::Instance(i) => Some(self.nongeneric_defs() + i),
+            Ty::Instance(i) => self
+                .inst_ids
+                .get(i as usize)
+                .copied()
+                .filter(|&id| id != u32::MAX),
             _ => None,
         }
     }
@@ -216,19 +400,22 @@ impl<'a> TypeMap<'a> {
     /// The bytecode type expression of a semantic type, in the scope of a function whose open-application
     /// table is `open_apps` (empty outside a generic function). `Param(k)` stays the function's k-th
     /// parameter; an open application expands to `App(base, args)`; a closed instance expands to its full
-    /// closed application. `None` for the poison type (never present in a valid model).
+    /// closed application; a function type to `Func(params, ret)`. `None` for the poison type (never present
+    /// in a valid model).
     ///
     /// Its expanded node count is charged against the module's node budget **before** it is built; `None` when
     /// it does not fit (see [`TypeMap::node_budget_exceeded`]).
-    fn ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
-        if !self.charge_nodes(self.expanded_size(ty, open_apps, &mut HashMap::new())) {
+    fn ty_expr(&self, ty: Ty, open_apps: Open<'_>) -> Option<TypeExpr> {
+        let size = self.expanded_size(ty, open_apps);
+        // An estimation stopped by the work budget is that budget's failure, not a node-budget one.
+        if self.work_exceeded() || !self.charge_nodes(size) {
             return None;
         }
         self.build_ty_expr(ty, open_apps)
     }
 
     /// Builds the expansion charged by [`TypeMap::ty_expr`].
-    fn build_ty_expr(&self, ty: Ty, open_apps: &[OpenAppData]) -> Option<TypeExpr> {
+    fn build_ty_expr(&self, ty: Ty, open_apps: Open<'_>) -> Option<TypeExpr> {
         if let Some(p) = prim_of(ty) {
             return Some(TypeExpr::Prim(p));
         }
@@ -248,9 +435,21 @@ impl<'a> TypeMap<'a> {
                     args,
                 })
             }
+            Ty::Func(f) => {
+                let d = self.model.func_types().get(f as usize)?;
+                let mut params = Vec::with_capacity(d.params.len());
+                for a in &d.params {
+                    params.push(self.build_ty_expr(*a, open_apps)?);
+                }
+                let ret = self.build_ty_expr(d.ret, open_apps)?;
+                Some(TypeExpr::Func {
+                    params,
+                    ret: Box::new(ret),
+                })
+            }
             Ty::Param(k) => u16::try_from(k).ok().map(TypeExpr::Param),
             Ty::OpenApp(j) => {
-                let d = open_apps.get(j as usize)?;
+                let d = open_apps.apps.get(j as usize)?;
                 let mut args = Vec::with_capacity(d.args.len());
                 for a in &d.args {
                     args.push(self.build_ty_expr(*a, open_apps)?);
@@ -260,6 +459,18 @@ impl<'a> TypeMap<'a> {
                     args,
                 })
             }
+            Ty::OpenFunc(j) => {
+                let d = open_apps.funcs.get(j as usize)?;
+                let mut params = Vec::with_capacity(d.params.len());
+                for a in &d.params {
+                    params.push(self.build_ty_expr(*a, open_apps)?);
+                }
+                let ret = self.build_ty_expr(d.ret, open_apps)?;
+                Some(TypeExpr::Func {
+                    params,
+                    ret: Box::new(ret),
+                })
+            }
             _ => None,
         }
     }
@@ -267,7 +478,8 @@ impl<'a> TypeMap<'a> {
     /// The bytecode type expression of a generic declaration's open field/signature type, charged against the
     /// node budget before it is built (as [`TypeMap::ty_expr`]).
     fn field_expr(&self, ft: &FieldTy) -> Option<TypeExpr> {
-        if !self.charge_nodes(self.field_size(ft)) {
+        let size = self.field_size(ft);
+        if self.work_exceeded() || !self.charge_nodes(size) {
             return None;
         }
         self.build_field_expr(ft)
@@ -277,7 +489,7 @@ impl<'a> TypeMap<'a> {
     fn build_field_expr(&self, ft: &FieldTy) -> Option<TypeExpr> {
         match ft {
             FieldTy::Param(k) => u16::try_from(*k).ok().map(TypeExpr::Param),
-            FieldTy::Closed(t) => self.build_ty_expr(*t, &[]),
+            FieldTy::Closed(t) => self.build_ty_expr(*t, Open::NONE),
             FieldTy::App(b, xs) => {
                 let mut args = Vec::with_capacity(xs.len());
                 for x in xs {
@@ -288,14 +500,33 @@ impl<'a> TypeMap<'a> {
                     args,
                 })
             }
+            FieldTy::Func(ps, r) => {
+                let mut params = Vec::with_capacity(ps.len());
+                for x in ps {
+                    params.push(self.build_field_expr(x)?);
+                }
+                Some(TypeExpr::Func {
+                    params,
+                    ret: Box::new(self.build_field_expr(r)?),
+                })
+            }
         }
     }
 
-    /// The canonical instance argument of a closed type.
-    fn inst_arg(&self, ty: Ty) -> Option<InstanceArg> {
+    /// The canonical closed argument of a closed type: a primitive, or a reference to its closed-table entry
+    /// (an instance or a function type).
+    fn inst_arg(&self, ty: Ty) -> Option<ClosedArg> {
         match prim_of(ty) {
-            Some(p) => Some(InstanceArg::Prim(p)),
-            None => self.composite_id(ty).map(InstanceArg::InstanceRef),
+            Some(p) => Some(ClosedArg::Prim(p)),
+            None => match ty {
+                Ty::Func(f) => self
+                    .func_ids
+                    .get(f as usize)
+                    .copied()
+                    .filter(|&id| id != u32::MAX)
+                    .map(ClosedArg::Ref),
+                _ => self.composite_id(ty).map(ClosedArg::Ref),
+            },
         }
     }
 
@@ -304,6 +535,11 @@ impl<'a> TypeMap<'a> {
         self.instances
             .get(&(base, args.to_vec()))
             .map(|&i| Ty::Instance(i))
+    }
+
+    /// The model's closed function type `fn(params…) -> ret`, if interned.
+    fn find_func_type(&self, params: Vec<Ty>, ret: Ty) -> Option<Ty> {
+        self.func_shapes.get(&(params, ret)).map(|&f| Ty::Func(f))
     }
 }
 
@@ -354,6 +590,44 @@ pub fn lower_module_with_budget(
     )
 }
 
+/// Type-expression nodes (L5) of a serialized closed-table entry, in the decoder's unit (a reference names an entry
+/// already counted).
+fn closed_entry_nodes(e: &ClosedEntry) -> u64 {
+    match e {
+        // A serialized instance charges no L5 node (the v4 rule; it is bounded by L3 and L10).
+        ClosedEntry::Instance(_) => 0,
+        // A function type charges `1 + p` (`p` = primitive parameters and return).
+        ClosedEntry::Func(_) => {
+            1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64
+        }
+    }
+}
+
+/// The resource budgets of one lowering: type-expression nodes (L5), substitution work left to lowering (L7)
+/// and the module's total instructions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LowerBudgets {
+    pub(crate) max_type_expr_nodes: u64,
+    pub(crate) l7: u64,
+    pub(crate) max_instructions: u64,
+}
+
+/// The module's instruction budget at compile time: the verifier's default aggregate limit on the total
+/// instructions of a module (`VerifyLimits::max_total_instructions`). A module whose code exceeds it is rejected by
+/// verification anyway; charging it while the code is emitted rejects such a program before its code is
+/// materialized, without changing which programs are accepted.
+pub(crate) fn default_max_instructions() -> u64 {
+    pura_bytecode::VerifyLimits::default().max_total_instructions
+}
+
+/// The substitution-work (L7) budget left to lowering: the analysis layer's limit minus what semantic
+/// analysis consumed (one budget for the semantic layer, sema and lowering together).
+fn l7_remaining(model: &SemanticModel) -> u64 {
+    pura_sema::generics::GenericsLimits::DEFAULT
+        .max_substitution_work
+        .saturating_sub(model.substitution_work_used())
+}
+
 /// Lowers a module with an explicit type-expression node budget: the total number of type-expression nodes
 /// the module serializes (L5, in the decoder's unit). Every type expression is charged before it is built,
 /// so a program whose shared types would expand past the budget is rejected with one controlled diagnostic
@@ -366,10 +640,40 @@ pub(crate) fn lower_module_with_limits(
     budget: usize,
     max_type_expr_nodes: u64,
 ) -> LowerResult {
+    lower_module_with_budgets(
+        program,
+        model,
+        consts,
+        source,
+        budget,
+        LowerBudgets {
+            max_type_expr_nodes,
+            l7: l7_remaining(model),
+            max_instructions: default_max_instructions(),
+        },
+    )
+    .0
+}
+
+/// Lowers a module with explicit type-expression node (L5) and substitution-work (L7) budgets, returning the
+/// L7 units the expansion estimations consumed (for exact accounting evidence).
+pub(crate) fn lower_module_with_budgets(
+    program: &Program,
+    model: &SemanticModel,
+    consts: &ConstValues,
+    source: &str,
+    budget: usize,
+    limits: LowerBudgets,
+) -> (LowerResult, u64) {
+    let LowerBudgets {
+        max_type_expr_nodes,
+        l7,
+        max_instructions,
+    } = limits;
     let mut module = BytecodeModule::new();
     let mut source_map = SourceMap::new(source);
     let mut diagnostics = Diagnostics::with_budget(budget);
-    let tm = TypeMap::new(model, max_type_expr_nodes);
+    let tm = TypeMap::new(model, max_type_expr_nodes, l7, max_instructions);
     let internal = |msg: String| {
         Diagnostic::error(
             Category::Semantic,
@@ -383,12 +687,13 @@ pub(crate) fn lower_module_with_limits(
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields.len());
         for (fname, fty) in &rd.fields {
-            match tm.ty_expr(*fty, &[]) {
+            match tm.ty_expr(*fty, Open::NONE) {
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
-                    "internal: record `{}` field `{fname}` has no representable type",
-                    rd.name
+                    "internal: record `{}` field `{}` has no representable type",
+                    presented(&rd.name),
+                    presented(fname)
                 ))),
             }
         }
@@ -403,12 +708,13 @@ pub(crate) fn lower_module_with_limits(
         for v in &ed.variants {
             let mut payloads = Vec::with_capacity(v.payloads.len());
             for pty in &v.payloads {
-                match tm.ty_expr(*pty, &[]) {
+                match tm.ty_expr(*pty, Open::NONE) {
                     Some(te) => payloads.push(te),
                     None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
                         "internal: enum `{}` variant `{}` has a payload with no representable type",
-                        ed.name, v.name
+                        presented(&ed.name),
+                        presented(&v.name)
                     ))),
                 }
             }
@@ -430,8 +736,9 @@ pub(crate) fn lower_module_with_limits(
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
-                    "internal: generic record `{}` field `{fname}` has no representable type",
-                    gr.name
+                    "internal: generic record `{}` field `{}` has no representable type",
+                    presented(&gr.name),
+                    presented(fname)
                 ))),
             }
         }
@@ -450,8 +757,9 @@ pub(crate) fn lower_module_with_limits(
                     Some(te) => payloads.push(te),
                     None if tm.node_budget_exceeded() => {}
                     None => diagnostics.push(internal(format!(
-                        "internal: generic enum `{}` variant `{vname}` has a payload with no representable type",
-                        ge.name
+                        "internal: generic enum `{}` variant `{}` has a payload with no representable type",
+                        presented(&ge.name),
+                        presented(vname)
                     ))),
                 }
             }
@@ -467,37 +775,62 @@ pub(crate) fn lower_module_with_limits(
         });
     }
 
-    // Module instance table (format v4): the canonical `App(d, [])` of each non-generic definition (id `d`), then
-    // the model's concrete generic instances in interning order (`Ty::Instance(i)` ↔ id `R+E+i`). The model
-    // interns an instance only after its arguments, so every argument reference points to an earlier id
-    // (topological order, checked here). Instances the verifier's closure adds are not emitted.
+    // Closed type table (format v5): the canonical `App(d, [])` of each non-generic definition (id `d`), then the
+    // model's closed types — concrete generic instances and function types — in creation order (`closed_order[k]`
+    // ↔ id `R+E+k`). The model creates a closed type only after its components, so every reference points to an
+    // earlier id (topological order, checked here). Entries the verifier's closure adds are not emitted.
     for d in 0..tm.nongeneric_defs() {
-        module.instances.push(InstanceEntry {
+        let e = ClosedEntry::Instance(InstanceEntry {
             base: d,
             args: Vec::new(),
         });
+        if tm.charge_nodes(closed_entry_nodes(&e)) {
+            module.closed.push(e);
+        }
     }
-    for (i, inst) in model.instances().iter().enumerate() {
-        let id = tm.nongeneric_defs() + i as u32;
-        let mut args = Vec::with_capacity(inst.args.len());
-        let mut ok = true;
-        for a in &inst.args {
-            match tm.inst_arg(*a) {
-                Some(InstanceArg::InstanceRef(r)) if r >= id => ok = false,
-                Some(arg) => args.push(arg),
-                None => ok = false,
+    for (k, c) in model.closed_order().iter().enumerate() {
+        let id = tm.nongeneric_defs() + k as u32;
+        // Every component must already have an earlier closed id (or be a primitive).
+        let arg = |t: Ty| -> Option<ClosedArg> {
+            match tm.inst_arg(t)? {
+                ClosedArg::Ref(r) if r >= id => None,
+                a => Some(a),
             }
+        };
+        let entry = match *c {
+            ClosedTypeRef::Instance(i) => model.instances().get(i as usize).and_then(|inst| {
+                let args = inst
+                    .args
+                    .iter()
+                    .map(|a| arg(*a))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(ClosedEntry::Instance(InstanceEntry {
+                    base: tm.base_idx(inst.base),
+                    args,
+                }))
+            }),
+            ClosedTypeRef::Func(f) => model.func_types().get(f as usize).and_then(|ft| {
+                let params = ft
+                    .params
+                    .iter()
+                    .map(|a| arg(*a))
+                    .collect::<Option<Vec<_>>>()?;
+                let ret = arg(ft.ret)?;
+                Some(ClosedEntry::Func(FuncTypeEntry { params, ret }))
+            }),
+        };
+        match entry {
+            // Each closed entry consumes the decoder's L5 charge for it — `1 + p` for a function type, none for an
+            // instance — charged before it is emitted.
+            Some(e) => {
+                if tm.charge_nodes(closed_entry_nodes(&e)) {
+                    module.closed.push(e);
+                }
+            }
+            None => diagnostics.push(internal(format!(
+                "internal: closed type #{k} is not closed and topologically ordered"
+            ))),
         }
-        if !ok {
-            diagnostics.push(internal(format!(
-                "internal: generic instance #{i} is not closed and topologically ordered"
-            )));
-            continue;
-        }
-        module.instances.push(InstanceEntry {
-            base: tm.base_idx(inst.base),
-            args,
-        });
     }
 
     // Functions: non-generic functions in `FuncId` order (source order), then each generic function once, as
@@ -525,14 +858,22 @@ pub(crate) fn lower_module_with_limits(
             if def.name != f.name.name {
                 diagnostics.push(internal(format!(
                     "internal: generic function `{}` does not match the resolved model",
-                    f.name.name
+                    presented(&f.name.name)
                 )));
                 continue;
             }
             jobs.push((f, Some(def)));
         }
     }
+    // Closure bodies are numbered after every top-level function.
+    tm.closure_base
+        .set(u32::try_from(jobs.len()).unwrap_or(u32::MAX));
     for (f, generic) in jobs {
+        // The instruction budget is aggregate over the whole module: once it is exhausted, no further function
+        // is lowered (its code could not be accepted either).
+        if tm.instr_budget_exceeded() {
+            break;
+        }
         let (lowered, lw_had_errors) = {
             let mut lw = Lowerer::new(model, &tm, consts, &mut module.consts, generic);
             let c = lw.lower_function(f);
@@ -545,14 +886,39 @@ pub(crate) fn lower_module_with_limits(
         if let Some((chunk, spans)) = lowered {
             module.functions.push(chunk);
             source_map.push_function(FunctionSpans::new(spans));
-        } else if !lw_had_errors && !tm.node_budget_exceeded() {
+        } else if !lw_had_errors
+            && !tm.node_budget_exceeded()
+            && !tm.work_exceeded()
+            && !tm.instr_budget_exceeded()
+        {
             // Explicit diagnosis: never leave a valid program with a silently incomplete module.
             diagnostics.push(Diagnostic::error(
                 Category::Semantic,
                 codes::LOWERING_FAILED,
-                format!("internal: could not lower function `{}`", f.name.name),
+                format!(
+                    "internal: could not lower function `{}`",
+                    presented(&f.name.name)
+                ),
                 f.name.span,
             ));
+        }
+    }
+    // The closure bodies, in function-index order. A missing body (its lowering failed) leaves the module
+    // incomplete: that is diagnosed, never silently accepted.
+    for (k, c) in tm.closure_chunks.take().into_iter().enumerate() {
+        match c {
+            Some((chunk, spans)) => {
+                module.functions.push(chunk);
+                source_map.push_function(FunctionSpans::new(spans));
+            }
+            None if !diagnostics.has_errors()
+                && !tm.node_budget_exceeded()
+                && !tm.work_exceeded()
+                && !tm.instr_budget_exceeded() =>
+            {
+                diagnostics.push(internal(format!("internal: could not lower closure #{k}")));
+            }
+            None => {}
         }
     }
     if tm.node_budget_exceeded() {
@@ -567,11 +933,37 @@ pub(crate) fn lower_module_with_limits(
             Span::new(0, 0),
         ));
     }
-    LowerResult {
-        module,
-        source_map,
-        diagnostics,
+    if let Some(at) = tm.instr_budget_exceeded.get() {
+        // One controlled diagnostic for the whole module, located at the first instruction that did not fit: the
+        // module's code would exceed the instruction limit that verification enforces, so it is rejected while it
+        // is produced instead of being materialized first (the bytecode representation-limit family of `E0026`).
+        diagnostics.push(Diagnostic::error(
+            Category::Semantic,
+            codes::LOWERING_FAILED,
+            format!(
+                "program too large: its bytecode would exceed the limit of {max_instructions} instructions"
+            ),
+            at,
+        ));
     }
+    if tm.work_exceeded() {
+        // One controlled diagnostic: the type-expansion estimation exceeded the substitution-work budget (L7).
+        diagnostics.push(Diagnostic::error(
+            Category::Semantic,
+            pura_sema::codes::GENERICS_SEMA_PENDING,
+            "type-expansion estimation exceeds the substitution-work budget".to_string(),
+            Span::new(0, 0),
+        ));
+    }
+    let used = tm.work_used.get();
+    (
+        LowerResult {
+            module,
+            source_map,
+            diagnostics,
+        },
+        used,
+    )
 }
 
 /// The resolved target of a call: a non-generic function index, a generic function index with its
@@ -592,6 +984,8 @@ struct Lowerer<'a> {
     type_exprs: Vec<TypeExpr>,
     /// Open application id (in this function's table) → its index in `type_exprs`.
     open_slots: HashMap<u32, u32>,
+    /// Cell element type → its index in `type_exprs`.
+    cell_slots: HashMap<Ty, u32>,
     consts: &'a ConstValues,
     pool: &'a mut ConstPool,
     /// Register holding each parameter / `let` / `var` binding (consts are not registers).
@@ -623,6 +1017,7 @@ impl<'a> Lowerer<'a> {
             generic,
             type_exprs: Vec::new(),
             open_slots: HashMap::new(),
+            cell_slots: HashMap::new(),
             consts,
             pool,
             reg_of: HashMap::new(),
@@ -647,11 +1042,28 @@ impl<'a> Lowerer<'a> {
     /// Emits an instruction with its source span, keeping `code` and `spans` in lockstep. Returns
     /// the instruction's index. Synthetic control-flow instructions take the span of the construct
     /// they implement (there is no one-to-one AST↔instruction correspondence).
+    ///
+    /// Every emission is charged against the module's aggregate instruction budget **before** it is stored. When
+    /// it does not fit, nothing is stored and lowering stops: every `lower_*` entry then returns `None` (see
+    /// [`Lowerer::over_budget`]), so the work after the first excess is bounded by the current construct.
+    ///
+    /// The budget bounds the number of instructions generated, not lowering's total memory or time: the memory of the
+    /// code stored up to the limit also depends on vector capacity, on operands held on the heap and on the source
+    /// map. The work that precedes an emission is not charged here, and part of it is not bounded by the instruction
+    /// count: resolving a field, for example, searches the record's fields and copies their names, so its cost grows
+    /// with the record's width.
     fn emit(&mut self, instr: Instr, span: Span) -> usize {
         let idx = self.code.len();
-        self.code.push(instr);
-        self.spans.push(span);
+        if self.tm.charge_instr(span) {
+            self.code.push(instr);
+            self.spans.push(span);
+        }
         idx
+    }
+
+    /// Whether the module's instruction budget is exhausted (lowering must stop).
+    fn over_budget(&self) -> bool {
+        self.tm.instr_budget_exceeded()
     }
 
     /// Emits a placeholder `JumpIfFalse` and returns its index for later patching.
@@ -677,6 +1089,12 @@ impl<'a> Lowerer<'a> {
 
     /// Patches a previously emitted jump at `idx` to point at `target`.
     fn patch(&mut self, idx: usize, target: CodeOffset) {
+        // A jump that was not stored because the instruction budget ran out is not patched (lowering is being
+        // abandoned; the module is rejected).
+        if idx >= self.code.len() {
+            debug_assert!(self.over_budget(), "patching a jump that was never emitted");
+            return;
+        }
         match &mut self.code[idx] {
             Instr::Jump { target: t } | Instr::JumpIfFalse { target: t, .. } => *t = target,
             _ => unreachable!("patch target is not a jump"),
@@ -737,9 +1155,9 @@ impl<'a> Lowerer<'a> {
                 let sig = self.model.function(fid);
                 let mut ps = Vec::with_capacity(sig.params.len());
                 for &pty in &sig.params {
-                    ps.push(self.tm.ty_expr(pty, &[])?);
+                    ps.push(self.tm.ty_expr(pty, Open::NONE)?);
                 }
-                (Vec::new(), ps, self.tm.ty_expr(sig.ret, &[])?)
+                (Vec::new(), ps, self.tm.ty_expr(sig.ret, Open::NONE)?)
             }
         };
         if params_ty.len() != f.params.len() {
@@ -749,25 +1167,46 @@ impl<'a> Lowerer<'a> {
             name: f.name.name.clone(),
             arity: f.params.len() as u16,
             num_registers: self.max_reg,
+            kind: FunctionKind::Plain,
             generic_params,
             params_ty,
             ret_ty,
             type_exprs: std::mem::take(&mut self.type_exprs),
+            captures: Vec::new(),
             code: std::mem::take(&mut self.code),
         };
         Some((chunk, std::mem::take(&mut self.spans)))
     }
 
-    /// This function's open-application table (empty outside a generic function).
-    fn open_apps(&self) -> &'a [OpenAppData] {
-        self.generic.map_or(&[], |d| d.open_apps.as_slice())
+    /// The element-type operand of `CellNew` for a cell holding `ty`: its closed instance when it is a composite, or
+    /// otherwise an entry of this function's (closed) type table, added on first use.
+    fn cell_type_ref(&mut self, ty: Ty) -> Option<TypeRef> {
+        if let Some(id) = self.tm.composite_id(ty) {
+            return Some(TypeRef::Instance(id));
+        }
+        if let Some(&e) = self.cell_slots.get(&ty) {
+            return Some(TypeRef::Open(e));
+        }
+        let te = self.tm.ty_expr(ty, self.open_apps())?;
+        let e = u32::try_from(self.type_exprs.len()).ok()?;
+        self.type_exprs.push(te);
+        self.cell_slots.insert(ty, e);
+        Some(TypeRef::Open(e))
+    }
+
+    /// This function's open tables (empty outside a generic function).
+    fn open_apps(&self) -> Open<'a> {
+        self.generic.map_or(Open::NONE, |d| Open {
+            apps: &d.open_apps,
+            funcs: &d.open_funcs,
+        })
     }
 
     /// The generic base of a generic composite type (a concrete instance or an open application).
     fn generic_base(&self, ty: Ty) -> Option<GenericBase> {
         match ty {
             Ty::Instance(i) => Some(self.model.instances().get(i as usize)?.base),
-            Ty::OpenApp(j) => Some(self.open_apps().get(j as usize)?.base),
+            Ty::OpenApp(j) => Some(self.open_apps().apps.get(j as usize)?.base),
             _ => None,
         }
     }
@@ -859,6 +1298,14 @@ impl<'a> Lowerer<'a> {
                 }
                 self.tm.find_instance(*b, &ys)?
             }
+            FieldTy::Func(ps, r) => {
+                let mut ys = Vec::with_capacity(ps.len());
+                for x in ps {
+                    ys.push(self.subst_field(x, args)?);
+                }
+                let ret = self.subst_field(r, args)?;
+                self.tm.find_func_type(ys, ret)?
+            }
         };
         is_closed(r).then_some(r)
     }
@@ -901,6 +1348,9 @@ impl<'a> Lowerer<'a> {
     /// Lowers a block in its own register scope: locals declared inside are freed on exit, so
     /// their registers can be reused by sibling/later code (the high-water mark is unchanged).
     fn lower_block(&mut self, b: &Block) -> Option<()> {
+        if self.over_budget() {
+            return None;
+        }
         let saved_locals = self.num_locals;
         for st in &b.stmts {
             self.reset_temps();
@@ -912,6 +1362,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
+        if self.over_budget() {
+            return None;
+        }
         match st {
             Stmt::Binding {
                 name, init, span, ..
@@ -920,7 +1373,21 @@ impl<'a> Lowerer<'a> {
                 let local = self.alloc_local();
                 self.reg_of.insert(sym, local);
                 let r = self.lower_expr(init)?;
-                self.emit(Instr::Move { dst: local, src: r }, *span);
+                if self.model.is_cell(sym) {
+                    // A captured `var` lives in a cell from its declaration: a new cell each time the declaration
+                    // runs (so a `var` declared in a loop body gets a fresh cell per iteration).
+                    let ty = self.cell_type_ref(self.model.symbol(sym).ty)?;
+                    self.emit(
+                        Instr::CellNew {
+                            dst: local,
+                            src: r,
+                            ty,
+                        },
+                        *span,
+                    );
+                } else {
+                    self.emit(Instr::Move { dst: local, src: r }, *span);
+                }
                 Some(())
             }
             // A `const` is a compile-time value (step 3); it occupies no register and is loaded
@@ -934,7 +1401,11 @@ impl<'a> Lowerer<'a> {
                 let r = self.lower_expr(value)?;
                 let sym = self.model.use_symbol(target.id)?;
                 let dst = *self.reg_of.get(&sym)?;
-                self.emit(Instr::Move { dst, src: r }, *span);
+                if self.model.is_cell(sym) {
+                    self.emit(Instr::CellSet { cell: dst, src: r }, *span);
+                } else {
+                    self.emit(Instr::Move { dst, src: r }, *span);
+                }
                 Some(())
             }
             Stmt::SetField {
@@ -954,44 +1425,53 @@ impl<'a> Lowerer<'a> {
                 self.lower_expr(e)?;
                 Some(())
             }
-            Stmt::If {
-                cond,
-                then_block,
-                else_branch,
-                span,
-            } => {
-                let rc = self.lower_expr(cond)?;
-                // Synthetic control-flow jumps take the `if` statement's span.
-                let jf = self.emit_jump_if_false(rc, *span);
-                self.lower_block(then_block)?;
-                match else_branch {
-                    None => {
+            Stmt::If { .. } => {
+                // An `else if` chain may be arbitrarily long: it is lowered by a loop, not recursion. Each link
+                // emits exactly what the recursive form emitted; the "jump over else" of every link targets the
+                // end of the whole chain (nothing is emitted between the inner and outer ends).
+                let mut cur = st;
+                let mut jends: Vec<usize> = Vec::new();
+                loop {
+                    let Stmt::If {
+                        cond,
+                        then_block,
+                        else_branch,
+                        span,
+                    } = cur
+                    else {
+                        self.lower_stmt(cur)?;
+                        break;
+                    };
+                    let rc = self.lower_expr(cond)?;
+                    // Synthetic control-flow jumps take the `if` statement's span.
+                    let jf = self.emit_jump_if_false(rc, *span);
+                    self.lower_block(then_block)?;
+                    let Some(eb) = else_branch else {
                         let end = self.here();
                         self.patch(jf, end);
+                        break;
+                    };
+                    // Skip the "jump over else" only if the then-branch can fall through. When it ends in a
+                    // `return`, that jump would be dead code and, if the else is the last code, its backpatched
+                    // target would be one-past-the-end (an invalid target). So emit it only when the
+                    // then-branch does not terminate.
+                    let then_terminates = matches!(self.code.last(), Some(Instr::Return { .. }));
+                    if !then_terminates {
+                        jends.push(self.emit_jump(*span));
                     }
-                    Some(eb) => {
-                        // Skip the "jump over else" only if the then-branch can fall through. When
-                        // it ends in a `return`, that jump would be dead code and, if the else is
-                        // the last code, its backpatched target would be one-past-the-end (an
-                        // invalid target). So emit it only when the then-branch does not terminate.
-                        let then_terminates =
-                            matches!(self.code.last(), Some(Instr::Return { .. }));
-                        let jend = if then_terminates {
-                            None
-                        } else {
-                            Some(self.emit_jump(*span))
-                        };
-                        let else_start = self.here();
-                        self.patch(jf, else_start);
-                        match eb.as_ref() {
-                            ElseBranch::Block(b) => self.lower_block(b)?,
-                            ElseBranch::If(s) => self.lower_stmt(s)?,
+                    let else_start = self.here();
+                    self.patch(jf, else_start);
+                    match eb.as_ref() {
+                        ElseBranch::Block(b) => {
+                            self.lower_block(b)?;
+                            break;
                         }
-                        if let Some(j) = jend {
-                            let end = self.here();
-                            self.patch(j, end);
-                        }
+                        ElseBranch::If(s) => cur = s,
                     }
+                }
+                let end = self.here();
+                for j in jends {
+                    self.patch(j, end);
                 }
                 Some(())
             }
@@ -1011,6 +1491,12 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers `e` into a register holding its value, or `None` if it uses a step-5 construct.
     fn lower_expr(&mut self, e: &Expr) -> Option<Reg> {
+        if self.over_budget() {
+            return None;
+        }
+        if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
+            return self.lower_spine(e);
+        }
         match e {
             Expr::Int { value, span, .. } => self.load_const(Const::Int(*value), *span),
             Expr::Float { value, span, .. } => {
@@ -1019,8 +1505,18 @@ impl<'a> Lowerer<'a> {
             Expr::Bool { value, span, .. } => self.load_const(Const::Bool(*value), *span),
             Expr::Str { value, span, .. } => self.load_const(Const::Str(value.clone()), *span),
             Expr::Name(ident) => {
+                // A top-level function name in value position: its plain function value.
+                if let Some(fv) = self.model.func_value(ident.id) {
+                    return self.lower_func_value(fv.clone(), ident.span);
+                }
                 let sym = self.model.use_symbol(ident.id)?;
                 if let Some(&reg) = self.reg_of.get(&sym) {
+                    if self.model.is_cell(sym) {
+                        // A celled binding: a copy of the cell's content.
+                        let dst = self.alloc_temp();
+                        self.emit(Instr::CellGet { dst, cell: reg }, ident.span);
+                        return Some(dst);
+                    }
                     // A parameter or local binding: read its register directly.
                     Some(reg)
                 } else {
@@ -1042,35 +1538,40 @@ impl<'a> Lowerer<'a> {
                 self.emit(instr, *span);
                 Some(dst)
             }
-            Expr::Binary {
-                op, lhs, rhs, span, ..
-            } => {
-                if matches!(op, BinOp::And | BinOp::Or) {
-                    return self.lower_short_circuit(*op, lhs, rhs, *span);
-                }
-                let a = self.lower_expr(lhs)?;
-                let b = self.lower_expr(rhs)?;
-                let lty = self.model.expr_type(lhs.id())?;
-                // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
-                // above, preserving evaluation order and side effects; the single `Unit` value makes the
-                // result constant (`()==()` → true, `()!=()` → false), so load it directly — there is no
-                // `Unit` comparison opcode and none is needed.
-                if matches!(op, BinOp::Eq | BinOp::Ne) && lty == Ty::Unit {
-                    let _ = (a, b);
-                    return self.load_const(Const::Bool(matches!(op, BinOp::Eq)), *span);
-                }
-                let dst = self.alloc_temp();
-                let instr = self.binary_instr(*op, lty, dst, a, b)?;
-                self.emit(instr, *span);
-                Some(dst)
+            Expr::Binary { .. } | Expr::Field { .. } => {
+                unreachable!("binary and field chains are lowered by `lower_spine`")
             }
-            Expr::Call { id, args, span, .. } => self.lower_call(*id, args, *span),
+            Expr::Call {
+                id,
+                callee,
+                args,
+                span,
+                ..
+            } => {
+                if matches!(self.model.call_target(*id), Some(Callable::Indirect)) {
+                    // A named call through a local binding of a function type (lexical resolution): the
+                    // callee is that binding's register.
+                    let sym = self.model.use_symbol(callee.id)?;
+                    let callee_reg = *self.reg_of.get(&sym)?;
+                    self.lower_indirect_call(callee_reg, args, *span)
+                } else {
+                    self.lower_call(*id, args, *span)
+                }
+            }
+            Expr::Apply {
+                callee, args, span, ..
+            } => {
+                // The callee expression is evaluated first, then the arguments, left to right.
+                let callee_reg = self.lower_expr(callee)?;
+                self.lower_indirect_call(callee_reg, args, *span)
+            }
+            Expr::GenericName { id, span, .. } => {
+                let fv = self.model.func_value(*id)?.clone();
+                self.lower_func_value(fv, *span)
+            }
             Expr::RecordLit {
                 id, fields, span, ..
             } => self.lower_record_lit(*id, fields, *span),
-            Expr::Field {
-                base, field, span, ..
-            } => self.lower_field(base, field, *span),
             Expr::EnumCtor {
                 id,
                 variant,
@@ -1084,7 +1585,147 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => self.lower_match(scrutinee, arms, *span),
+            Expr::Closure(c) => {
+                self.lower_closure(c.id, c.name.as_ref(), &c.params, &c.body, c.span)
+            }
         }
+    }
+
+    /// Lowers a closure literal: its body becomes a closure-body chunk (lowered by its own lowerer, numbered after
+    /// the top-level functions), and the literal becomes a `MakeClosure` capturing, in slot order, the registers
+    /// that hold the captured bindings here. Every evaluation creates a new instance.
+    fn lower_closure(
+        &mut self,
+        id: pura_ast::NodeId,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        body: &Block,
+        span: Span,
+    ) -> Option<Reg> {
+        let info = self.model.closure(id)?.clone();
+        let mut caps = Vec::with_capacity(info.captures.len());
+        for s in &info.captures {
+            caps.push(*self.reg_of.get(s)?);
+        }
+        let slot = {
+            let mut chunks = self.tm.closure_chunks.borrow_mut();
+            chunks.push(None);
+            chunks.len() - 1
+        };
+        let func = self
+            .tm
+            .closure_base
+            .get()
+            .checked_add(u32::try_from(slot).ok()?)?;
+        // A closure in a generic function is generic over all of the enclosing function's type parameters (with
+        // their bounds): its body is lowered once, in the enclosing scope's open tables, and each creation passes
+        // the enclosing parameters through as its type arguments.
+        let lowered = {
+            let mut lw = Lowerer::new(
+                self.model,
+                self.tm,
+                self.consts,
+                &mut *self.pool,
+                self.generic,
+            );
+            let r = lw.lower_closure_body(&info, name, params, body);
+            for d in lw.diags.items() {
+                self.diags.push(d.clone());
+            }
+            r
+        };
+        let (chunk, spans) = lowered?;
+        if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
+            *c = Some((chunk, spans));
+        }
+        let n_targs = self.generic.map_or(0, |d| d.params.len());
+        let mut targs = Vec::with_capacity(n_targs);
+        for k in 0..n_targs {
+            targs.push(TypeExpr::Param(u16::try_from(k).ok()?));
+        }
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::MakeClosure {
+                dst,
+                func: FuncIdx(func),
+                targs,
+                caps,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers a closure body: parameters in the first registers, then one local per captured binding, read from
+    /// its capture slot on entry, and the literal's own name (if any) bound to the called instance.
+    fn lower_closure_body(
+        &mut self,
+        info: &ClosureInfo,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        body: &Block,
+    ) -> Option<(FunctionChunk, Vec<Span>)> {
+        for (i, p) in params.iter().enumerate() {
+            let sym = self.model.decl_symbol(p.name.id)?;
+            self.reg_of.insert(sym, Reg(u32::try_from(i).ok()?));
+        }
+        self.num_locals = u32::try_from(params.len()).ok()?;
+        self.temp_top = self.num_locals;
+        self.max_reg = self.num_locals;
+        for (i, s) in info.captures.iter().enumerate() {
+            let r = self.alloc_local();
+            self.emit(
+                Instr::GetCapture {
+                    dst: r,
+                    idx: u16::try_from(i).ok()?,
+                },
+                body.span,
+            );
+            self.reg_of.insert(*s, r);
+        }
+        if let Some(s) = info.self_symbol {
+            let r = self.alloc_local();
+            self.emit(Instr::LoadSelf { dst: r }, body.span);
+            self.reg_of.insert(s, r);
+        }
+        self.lower_block(body)?;
+        if !matches!(self.code.last(), Some(Instr::Return { .. })) {
+            self.emit(Instr::Return { src: None }, body.span);
+        }
+        let open = self.open_apps();
+        let mut params_ty = Vec::with_capacity(info.params.len());
+        for &t in &info.params {
+            params_ty.push(self.tm.ty_expr(t, open)?);
+        }
+        let ret_ty = self.tm.ty_expr(info.ret, open)?;
+        let mut captures = Vec::with_capacity(info.captures.len());
+        for s in &info.captures {
+            // A celled `var` is captured as its cell (shared); anything else as a copy of its value.
+            let kind = if self.model.is_cell(*s) {
+                CaptureKind::Cell
+            } else {
+                CaptureKind::Value
+            };
+            captures.push(CaptureSlot {
+                kind,
+                ty: self.tm.ty_expr(self.model.symbol(*s).ty, open)?,
+            });
+        }
+        let chunk = FunctionChunk {
+            name: name.map_or_else(|| "closure".to_string(), |n| n.name.clone()),
+            arity: u16::try_from(params.len()).ok()?,
+            num_registers: self.max_reg,
+            kind: FunctionKind::ClosureBody,
+            generic_params: self
+                .generic
+                .map_or_else(Vec::new, |d| d.params.iter().map(|c| caps_of(*c)).collect()),
+            params_ty,
+            ret_ty,
+            type_exprs: std::mem::take(&mut self.type_exprs),
+            captures,
+            code: std::mem::take(&mut self.code),
+        };
+        Some((chunk, std::mem::take(&mut self.spans)))
     }
 
     /// Lowers an enum constructor `EnumName::Variant(args)` to `NewEnum`. The enum's type-def index comes
@@ -1468,44 +2109,133 @@ impl<'a> Lowerer<'a> {
     ///   copy-on-write on that register), then recurses to write the possibly-new base back into
     ///   ITS lvalue. Recursion terminates at the leaf `Name`.
     fn assign_into_lvalue(&mut self, target: &Expr, value_reg: Reg, span: Span) -> Option<()> {
-        match target {
-            Expr::Name(ident) => {
-                let sym = self.model.use_symbol(ident.id)?;
-                let dst = *self.reg_of.get(&sym)?;
-                if dst != value_reg {
+        // The write-back walks the field path with a loop (the path may be arbitrarily long).
+        let (mut target, mut value_reg) = (target, value_reg);
+        loop {
+            match target {
+                Expr::Name(ident) => {
+                    let sym = self.model.use_symbol(ident.id)?;
+                    let dst = *self.reg_of.get(&sym)?;
+                    if self.model.is_cell(sym) {
+                        // The new value of a celled binding (its updated copy, for a field path) is stored back.
+                        self.emit(
+                            Instr::CellSet {
+                                cell: dst,
+                                src: value_reg,
+                            },
+                            span,
+                        );
+                    } else if dst != value_reg {
+                        self.emit(
+                            Instr::Move {
+                                dst,
+                                src: value_reg,
+                            },
+                            span,
+                        );
+                    }
+                    return Some(());
+                }
+                Expr::Field { base, field, .. } => {
+                    let base_reg = self.lower_expr(base)?;
+                    let slot = self
+                        .record_fields(self.model.expr_type(base.id())?)?
+                        .iter()
+                        .position(|n| n == &field.name)? as u16;
                     self.emit(
-                        Instr::Move {
-                            dst,
-                            src: value_reg,
+                        Instr::SetField {
+                            target: base_reg,
+                            field_idx: slot,
+                            value: value_reg,
                         },
                         span,
                     );
+                    (target, value_reg) = (base, base_reg);
                 }
-                Some(())
+                _ => return None,
             }
-            Expr::Field { base, field, .. } => {
-                let base_reg = self.lower_expr(base)?;
-                let slot = self
-                    .record_fields(self.model.expr_type(base.id())?)?
-                    .iter()
-                    .position(|n| n == &field.name)? as u16;
-                self.emit(
-                    Instr::SetField {
-                        target: base_reg,
-                        field_idx: slot,
-                        value: value_reg,
-                    },
-                    span,
-                );
-                self.assign_into_lvalue(base, base_reg, span)
-            }
-            _ => None,
         }
     }
 
     /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
-    fn lower_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Option<Reg> {
-        let src = self.lower_expr(base)?;
+    /// Lowers a left spine of binary operators and field accesses (`a + b + …`, `r.a.b…`), which may be
+    /// arbitrarily long, **iteratively**. The emitted code and register allocation are exactly those of the
+    /// recursive definition: descending the spine, each `&&`/`||` allocates its result register before its left
+    /// operand is lowered (as the recursive form did); then the innermost operand is lowered, and each link is
+    /// completed bottom-up — its right operand (lowered after the left one) or its field.
+    fn lower_spine(&mut self, top: &Expr) -> Option<Reg> {
+        let mut spine: Vec<(&Expr, Option<Reg>)> = Vec::new();
+        let mut cur = top;
+        loop {
+            match cur {
+                Expr::Binary { op, lhs, .. } => {
+                    let dst = matches!(op, BinOp::And | BinOp::Or).then(|| self.alloc_temp());
+                    spine.push((cur, dst));
+                    cur = lhs;
+                }
+                Expr::Field { base, .. } => {
+                    spine.push((cur, None));
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        let mut reg = self.lower_expr(cur)?;
+        for &(node, dst) in spine.iter().rev() {
+            if self.over_budget() {
+                return None;
+            }
+            reg = match (node, dst) {
+                (Expr::Binary { op, rhs, span, .. }, Some(dst)) => {
+                    self.lower_short_circuit(*op, dst, reg, rhs, *span)?
+                }
+                (
+                    Expr::Binary {
+                        op, lhs, rhs, span, ..
+                    },
+                    None,
+                ) => self.lower_binary(*op, lhs, reg, rhs, *span)?,
+                (
+                    Expr::Field {
+                        base, field, span, ..
+                    },
+                    _,
+                ) => self.lower_field(base, reg, field, *span)?,
+                _ => unreachable!("only binary and field links are collected"),
+            };
+        }
+        Some(reg)
+    }
+
+    /// Completes a (non-logical) binary operator whose left operand `lhs` is already in register `a`: lowers the
+    /// right operand, then the operator.
+    fn lower_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        a: Reg,
+        rhs: &Expr,
+        span: Span,
+    ) -> Option<Reg> {
+        let b = self.lower_expr(rhs)?;
+        let lty = self.model.expr_type(lhs.id())?;
+        // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
+        // above, preserving evaluation order and side effects; the single `Unit` value makes the
+        // result constant (`()==()` → true, `()!=()` → false), so load it directly — there is no
+        // `Unit` comparison opcode and none is needed.
+        if matches!(op, BinOp::Eq | BinOp::Ne) && lty == Ty::Unit {
+            let _ = (a, b);
+            return self.load_const(Const::Bool(matches!(op, BinOp::Eq)), span);
+        }
+        let dst = self.alloc_temp();
+        let instr = self.binary_instr(op, lty, dst, a, b)?;
+        self.emit(instr, span);
+        Some(dst)
+    }
+
+    /// Lowers field access to `GetField` on the already-lowered base in `src`, resolving the field name to its
+    /// declared slot index.
+    fn lower_field(&mut self, base: &Expr, src: Reg, field: &Ident, span: Span) -> Option<Reg> {
         let slot = self
             .record_fields(self.model.expr_type(base.id())?)?
             .iter()
@@ -1526,15 +2256,16 @@ impl<'a> Lowerer<'a> {
     /// path where it is needed, left to right. The result is a `Bool` in `dst`.
     ///
     /// `a && b` = if `a` then `b` else `false`; `a || b` = if `a` then `true` else `b`.
+    ///
+    /// `dst` was allocated, and the left operand lowered into `la`, by [`Self::lower_spine`].
     fn lower_short_circuit(
         &mut self,
         op: BinOp,
-        lhs: &Expr,
+        dst: Reg,
+        la: Reg,
         rhs: &Expr,
         span: Span,
     ) -> Option<Reg> {
-        let dst = self.alloc_temp();
-        let la = self.lower_expr(lhs)?;
         // The branch and the result Moves are synthetic: attribute them to the whole `&&`/`||`
         // expression span.
         let jf = self.emit_jump_if_false(la, span);
@@ -1587,6 +2318,8 @@ impl<'a> Lowerer<'a> {
             None => match self.model.call_target(call_id)? {
                 Callable::Func(fid) => CallTarget::Func(fid.0),
                 Callable::Native(nid) => CallTarget::Native(nid.0),
+                // Lowered by `lower_indirect_call`; never routed here.
+                Callable::Indirect => return None,
             },
         };
         // Controlled limit (not a silent truncation): the calling convention encodes the argument
@@ -1648,6 +2381,72 @@ impl<'a> Lowerer<'a> {
         Some(dst)
     }
 
+    /// Lowers a function-value expression to `MakeFunc`: a non-generic function, or a generic function with its
+    /// explicit type arguments (expanded in this function's scope).
+    fn lower_func_value(&mut self, fv: FuncValueRef, span: Span) -> Option<Reg> {
+        let (func, targs) = match fv {
+            FuncValueRef::Plain(fid) => (fid.0, Vec::new()),
+            FuncValueRef::Generic(g, tys) => {
+                let mut targs = Vec::with_capacity(tys.len());
+                for t in &tys {
+                    targs.push(self.tm.ty_expr(*t, self.open_apps())?);
+                }
+                (self.tm.funcs.checked_add(g.0)?, targs)
+            }
+        };
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::MakeFunc {
+                dst,
+                func: FuncIdx(func),
+                targs,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers a call through the function value in `callee` to `CallIndirect`: the arguments are evaluated
+    /// left to right into the window `[base, base + argc)` above every live register (so the callee register is
+    /// preserved), and the result lands in `base` (the call-window convention).
+    fn lower_indirect_call(&mut self, callee: Reg, args: &[Expr], span: Span) -> Option<Reg> {
+        if args.len() > u16::MAX as usize {
+            let diag_span = args.first().map_or(span, Expr::span);
+            self.diags.push(Diagnostic::error(
+                Category::Semantic,
+                codes::LOWERING_FAILED,
+                "too many call arguments (exceeds the bytecode argument-count limit)",
+                diag_span,
+            ));
+            return None;
+        }
+        let argc = args.len() as u32;
+        let base = self.temp_top;
+        for (i, arg) in args.iter().enumerate() {
+            self.temp_top = base + argc;
+            self.bump_max();
+            let r = self.lower_expr(arg)?;
+            self.emit(
+                Instr::Move {
+                    dst: Reg(base + i as u32),
+                    src: r,
+                },
+                arg.span(),
+            );
+        }
+        self.temp_top = base;
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::CallIndirect {
+                base: Reg(base),
+                argc: argc as u16,
+                callee,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
     fn load_const(&mut self, c: Const, span: Span) -> Option<Reg> {
         let k = self.pool.intern(c);
         let dst = self.alloc_temp();
@@ -1689,8 +2488,13 @@ impl<'a> Lowerer<'a> {
                     Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {
                         Instr::CompositeEq { ne, dst, a, b }
                     }
-                    // Equality on a type parameter or an open application: value-polymorphic equality.
-                    Ty::Param(_) | Ty::OpenApp(_) => Instr::ValueEq { ne, dst, a, b },
+                    // Equality on a type parameter or an open application: value-polymorphic equality. On a
+                    // function type: value identity, through the same value-polymorphic opcode.
+                    // Function values (closed or open types) compare by identity; parameters and open applications by
+                    // their run-time types.
+                    Ty::Param(_) | Ty::OpenApp(_) | Ty::Func(_) | Ty::OpenFunc(_) => {
+                        Instr::ValueEq { ne, dst, a, b }
+                    }
                     _ => return None,
                 }
             }
@@ -1781,11 +2585,11 @@ mod tests {
         ));
         // The model's concrete instance `Box<Int>` is serialized as instance 0.
         assert_eq!(
-            r.module.instances,
-            vec![InstanceEntry {
+            r.module.closed,
+            vec![ClosedEntry::Instance(InstanceEntry {
                 base: 0,
-                args: vec![InstanceArg::Prim(PrimTy::Int)],
-            }]
+                args: vec![ClosedArg::Prim(PrimTy::Int)],
+            })]
         );
         let f = r.module.function(FuncIdx(0)).unwrap();
         assert_eq!(
@@ -1889,25 +2693,27 @@ mod tests {
         assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
         assert_eq!(model.instances().len(), 2);
         // Instance table: `App(R, [])`, then the model's instance i at id 1 + i, same base and arguments.
-        assert_eq!(r.module.instances.len(), 3);
+        assert_eq!(r.module.closed.len(), 3);
         assert_eq!(
-            r.module.instances[0],
-            InstanceEntry {
+            r.module.closed[0],
+            ClosedEntry::Instance(InstanceEntry {
                 base: 0,
                 args: vec![]
-            }
+            })
         );
         for (i, d) in model.instances().iter().enumerate() {
-            let e = &r.module.instances[1 + i];
+            let e = r.module.closed[1 + i]
+                .as_instance()
+                .expect("an instance entry");
             assert_eq!(e.base, 1, "generic base Pair is definition 1");
-            let expect: Vec<InstanceArg> = d
+            let expect: Vec<ClosedArg> = d
                 .args
                 .iter()
-                .map(|a| InstanceArg::Prim(prim_of(*a).expect("primitive arguments")))
+                .map(|a| ClosedArg::Prim(prim_of(*a).expect("primitive arguments")))
                 .collect();
             assert_eq!(e.args, expect);
         }
-        assert_ne!(r.module.instances[1], r.module.instances[2]);
+        assert_ne!(r.module.closed[1], r.module.closed[2]);
         // The signature's first and third parameters denote the same canonical type.
         let f = func_named(&r, "f");
         assert_eq!(f.params_ty[0], f.params_ty[2]);
@@ -2680,10 +3486,20 @@ mod tests {
         fn count(t: &TypeExpr) -> u64 {
             match t {
                 TypeExpr::App { args, .. } => 1 + args.iter().map(count).sum::<u64>(),
+                TypeExpr::Func { params, ret } => {
+                    1 + params.iter().map(count).sum::<u64>() + count(ret)
+                }
                 _ => 1,
             }
         }
-        let mut n = 0;
+        // v5: a closed-table function type counts `1 + p` nodes (`p` = primitive parameters and return); a
+        // serialized instance counts none (the inherited rule).
+        let mut n: u64 = m
+            .closed
+            .iter()
+            .filter(|e| matches!(e, ClosedEntry::Func(_)))
+            .map(|e| 1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64)
+            .sum();
         for d in &m.type_defs {
             match d {
                 pura_bytecode::TypeDef::Record { fields, .. } => {
@@ -2783,11 +3599,379 @@ mod tests {
                 vec!["semantic:E0031".to_string()]
             );
         }
-        // Under the default budget, nesting 15 fits and 16 does not.
+        // Under the default budget (65,536), nesting 15 fits and 16 does not — the inherited boundary.
+        // `dup_chain(n)` serializes the call type arguments `Pair^k<Int>` for k < n as trees,
+        // Σ (2^(k+1) − 1) = 2^(n+1) − n − 2 nodes, plus 10 fixed signature and slot nodes; its closed table holds
+        // only instances, which charge no node (serialized instance entries keep the inherited accounting). So
+        // n = 15 needs 65,519 + 10 = 65,529 nodes (7 to spare) and n = 16 needs 131,054 + 10 = 131,064.
         assert!(!lower(&dup_chain(15)).diagnostics.has_errors());
         assert_eq!(
             lower(&dup_chain(16)).diagnostics.semantic_ids(),
             vec!["semantic:E0031".to_string()]
+        );
+    }
+
+    // ---- Function-type expansion accounting (shared subterms) ----------------------------------------
+
+    /// `B₀ = Int`, `Bₖ₊₁ = fn(Bₖ, Bₖ) -> Bₖ`, as source text (a tree of `s(k) = (3^(k+1) − 1) / 2` nodes, which
+    /// semantic analysis interns into a DAG of `k + 1` nodes).
+    fn b_type(k: u32) -> String {
+        let mut t = "Int".to_string();
+        for _ in 0..k {
+            t = format!("fn({t}, {t}) -> {t}");
+        }
+        t
+    }
+
+    fn b_size(k: u32) -> u64 {
+        (3u64.pow(k + 1) - 1) / 2
+    }
+
+    /// Lowers `src` with explicit L5 and L7 budgets; returns the result and the L7 the estimations consumed.
+    fn lower_budgets(src: &str, l5: u64, l7: u64) -> (LowerResult, u64) {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse errors");
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        lower_module_with_budgets(
+            &parsed.program,
+            &model,
+            &consts,
+            "t.pr",
+            DEFAULT_DIAGNOSTIC_BUDGET,
+            LowerBudgets {
+                max_type_expr_nodes: l5,
+                l7,
+                max_instructions: default_max_instructions(),
+            },
+        )
+    }
+
+    #[test]
+    fn function_type_expansion_estimation_costs_distinct_nodes_plus_child_references() {
+        // `fn f(x: Bₖ) {}` + `fn main() {}`: the estimations are Bₖ (V = k + 1 distinct nodes, E = 3k child
+        // references: 4k + 1 units) and the two `Unit` returns (1 each) — exactly 4k + 3, independent of the
+        // expanded size.
+        for k in [1u32, 5, 9] {
+            let src = format!("fn f(x: {}) {{}}\nfn main() {{}}\n", b_type(k));
+            let (r, used) = lower_budgets(&src, u64::MAX / 2, u64::MAX / 2);
+            assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+            assert_eq!(used, u64::from(4 * k + 3), "k = {k}");
+        }
+        // B₁₀ expands to 88,573 nodes: rejected by the default L5 before it is built, after an estimation of
+        // exactly 4·10 + 1 = 41 units (its function's return is then not estimated; `main`'s return is: 42).
+        let src = format!("fn f(x: {}) {{}}\nfn main() {{}}\n", b_type(10));
+        let (r, used) = lower_budgets(&src, 65_536, u64::MAX / 2);
+        assert_eq!(
+            r.diagnostics.semantic_ids(),
+            vec!["semantic:E0031".to_string()]
+        );
+        assert_eq!(used, 42);
+        assert_eq!(b_size(9), 29_524);
+        assert_eq!(b_size(10), 88_573);
+    }
+
+    #[test]
+    fn function_type_expansion_estimation_is_charged_to_l7_before_the_work() {
+        // With exactly the estimation work available the module lowers; one unit less fails closed with one
+        // diagnostic.
+        let k = 5u32;
+        let src = format!("fn f(x: {}) {{}}\nfn main() {{}}\n", b_type(k));
+        let need = u64::from(4 * k + 3);
+        let (ok, used) = lower_budgets(&src, u64::MAX / 2, need);
+        assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
+        assert_eq!(used, need);
+        let (bad, _) = lower_budgets(&src, u64::MAX / 2, need - 1);
+        assert_eq!(
+            bad.diagnostics.semantic_ids(),
+            vec!["semantic:E0031".to_string()]
+        );
+    }
+
+    /// A generic body whose local `fₖ` has the open type `Bₖ` over `T` (`B₀ = T`, `Bₖ₊₁ = fn(Bₖ, Bₖ) -> Bₖ`), built
+    /// from linear source text by inference: `dup(x)` returns `fn(X, X) -> X` for an argument of type `X`.
+    fn open_b_src(k: u32) -> String {
+        let mut body = "    let f0 = x\n".to_string();
+        for i in 1..=k {
+            body.push_str(&format!("    let f{i} = dup(f{})\n", i - 1));
+        }
+        format!(
+            "fn dup<X>(x: X) -> fn(X, X) -> X {{ return fn(a: X, b: X) -> X {{ return a }} }}\nfn g<T>(x: T) {{\n{body}}}\nfn main() {{}}\n"
+        )
+    }
+
+    #[test]
+    fn an_open_function_type_family_is_precharged_exactly_over_its_shared_dag() {
+        // In `g`, `Bₖ` is an open function type interned as a DAG of k open nodes over `T`; its expansion has
+        // s(k) = (3^(k+1) − 1) / 2 nodes. The estimation costs 4k + 1 L7 units (V = k + 1 distinct nodes, E = 3k child
+        // references); the L5 precharge accepts with exactly s(k) remaining and rejects with one node less, building
+        // nothing.
+        let k = 9u32;
+        let src = open_b_src(k);
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        assert!(!parsed.diagnostics.has_errors());
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let g = model
+            .generic_funcs()
+            .iter()
+            .find(|d| d.name == "g")
+            .expect("g");
+        assert_eq!(g.open_funcs.len(), k as usize);
+        let open = Open {
+            apps: &g.open_apps,
+            funcs: &g.open_funcs,
+        };
+        let bk = Ty::OpenFunc(k - 1);
+        let tm = TypeMap::new(&model, b_size(k), u64::MAX / 2, u64::MAX);
+        let te = tm.ty_expr(bk, open).expect("fits exactly");
+        fn count(t: &TypeExpr) -> (u64, u64) {
+            match t {
+                TypeExpr::Func { params, ret } => {
+                    let mut n = (1, 0);
+                    for c in params.iter().chain(std::iter::once(&**ret)) {
+                        let (a, p) = count(c);
+                        n = (n.0 + a, n.1 + p);
+                    }
+                    n
+                }
+                TypeExpr::Param(_) => (1, 1),
+                _ => (1, 0),
+            }
+        }
+        // s(k) nodes, of which 3^k are the parameter leaves.
+        assert_eq!(count(&te), (b_size(k), 3u64.pow(k)));
+        assert_eq!(tm.work_used.get(), u64::from(4 * k + 1));
+        let tight = TypeMap::new(&model, b_size(k) - 1, u64::MAX / 2, u64::MAX);
+        assert!(tight.ty_expr(bk, open).is_none());
+        assert!(tight.node_budget_exceeded());
+        assert_eq!(tight.work_used.get(), u64::from(4 * k + 1));
+    }
+
+    #[test]
+    fn function_type_precharge_is_exact_before_materialization() {
+        // The L5 precharge of Bₖ accepts with a remaining budget of exactly its expanded size and rejects with
+        // one node less, returning no tree (nothing is built) and setting the module-level limit flag.
+        let k = 9u32;
+        let src = format!("fn f(x: {}) {{}}\nfn main() {{}}\n", b_type(k));
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let bk = Ty::Func(model.func_types().len() as u32 - 1);
+        let tm = TypeMap::new(&model, b_size(k), u64::MAX / 2, u64::MAX);
+        let te = tm.ty_expr(bk, Open::NONE).expect("fits exactly");
+        fn count(t: &TypeExpr) -> u64 {
+            match t {
+                TypeExpr::Func { params, ret } => {
+                    1 + params.iter().map(count).sum::<u64>() + count(ret)
+                }
+                TypeExpr::App { args, .. } => 1 + args.iter().map(count).sum::<u64>(),
+                _ => 1,
+            }
+        }
+        assert_eq!(count(&te), b_size(k));
+        assert!(!tm.node_budget_exceeded());
+        assert_eq!(tm.work_used.get(), u64::from(4 * k + 1));
+        let tight = TypeMap::new(&model, b_size(k) - 1, u64::MAX / 2, u64::MAX);
+        assert!(tight.ty_expr(bk, Open::NONE).is_none());
+        assert!(tight.node_budget_exceeded());
+        assert_eq!(
+            tight.work_used.get(),
+            u64::from(4 * k + 1),
+            "estimated, then refused"
+        );
+    }
+
+    #[test]
+    fn repeated_child_references_are_each_examined_and_counted() {
+        // `fn(Int, …, Int) -> Int` with m parameters: V = 2 distinct nodes, E = m + 1 references — m + 3 units.
+        let m = 200usize;
+        let ps = vec!["Int"; m].join(", ");
+        let args: String = (0..m)
+            .map(|i| format!("a{i}: Int"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let src = format!(
+            "fn g({args}) -> Int {{ return 0 }}\nfn main() {{\n    let f: fn({ps}) -> Int = g\n}}\n"
+        );
+        let (_, parsed) = pura_parser::parse_source("t.pr", &src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let wide = Ty::Func(model.func_types().len() as u32 - 1);
+        let tm = TypeMap::new(&model, u64::MAX / 2, u64::MAX / 2, u64::MAX);
+        assert!(tm.ty_expr(wide, Open::NONE).is_some());
+        assert_eq!(tm.work_used.get(), m as u64 + 3);
+    }
+
+    // ---- Aggregate instruction budget (code is charged while it is emitted) ----------------------------------
+
+    /// Lowers `src` with the default type budgets and an explicit module instruction budget.
+    fn lower_instr_budget(src: &str, max_instructions: u64) -> LowerResult {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse errors");
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        lower_module_with_budgets(
+            &parsed.program,
+            &model,
+            &consts,
+            "t.pr",
+            DEFAULT_DIAGNOSTIC_BUDGET,
+            LowerBudgets {
+                max_type_expr_nodes: u64::from(
+                    pura_sema::generics::GenericsLimits::DEFAULT.max_type_expr_nodes,
+                ),
+                l7: l7_remaining(&model),
+                max_instructions,
+            },
+        )
+        .0
+    }
+
+    fn total_instructions(m: &BytecodeModule) -> u64 {
+        m.functions.iter().map(|f| f.code.len() as u64).sum()
+    }
+
+    /// Records `R0 … R{n}` (`R{i}.a: R{i+1}`, `R{n}.v: Int`) and a function `w{tag}` that builds a value and
+    /// assigns through the whole `n`-link path (`r0.a.….a.v = 9`): its write-back reloads every prefix, so its
+    /// code grows quadratically with `n`.
+    fn write_back_fn(n: usize, tag: &str) -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            s.push_str(&format!("record {tag}R{i} {{ a: {tag}R{} }}\n", i + 1));
+        }
+        s.push_str(&format!("record {tag}R{n} {{ v: Int }}\nfn w{tag}() {{\n"));
+        s.push_str(&format!("    let r{n} = {tag}R{n} {{ v: 7 }}\n"));
+        for i in (0..n).rev() {
+            let kw = if i == 0 { "var" } else { "let" };
+            s.push_str(&format!("    {kw} r{i} = {tag}R{i} {{ a: r{} }}\n", i + 1));
+        }
+        s.push_str(&format!(
+            "    r0{}.v = 9\n    print(r0{}.v)\n}}\n",
+            ".a".repeat(n),
+            ".a".repeat(n)
+        ));
+        s
+    }
+
+    #[test]
+    fn the_default_instruction_budget_is_the_specified_program_limit() {
+        // Pinned to the specified value, not derived from the code under test: 4,194,304 instructions per program,
+        // the same as the verifier's default and its supported ceiling.
+        assert_eq!(default_max_instructions(), 4_194_304);
+        assert_eq!(
+            default_max_instructions(),
+            pura_bytecode::VerifyLimits::default().max_total_instructions
+        );
+        assert_eq!(
+            default_max_instructions(),
+            pura_bytecode::MAX_SUPPORTED_TOTAL_INSTRUCTIONS
+        );
+    }
+
+    #[test]
+    fn instruction_budget_is_exact_and_aggregate_over_the_module() {
+        let src =
+            "fn f(x: Int) -> Int { return x + 1 + 2 }\nfn g(x: Int) -> Int { return x * 2 }\n\
+                   fn main() {\n    print(f(1) + g(2))\n}\n";
+        let full = lower(src);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        let n = total_instructions(&full.module);
+        let largest = full
+            .module
+            .functions
+            .iter()
+            .map(|f| f.code.len() as u64)
+            .max()
+            .unwrap();
+        assert!(largest < n - 1, "the program needs several functions' code");
+        // Exactly the module's instruction count fits, with byte-identical output.
+        let ok = lower_instr_budget(src, n);
+        assert!(!ok.diagnostics.has_errors(), "{:?}", ok.diagnostics);
+        assert_eq!(
+            pura_bytecode::encode(&ok.module).unwrap(),
+            pura_bytecode::encode(&full.module).unwrap()
+        );
+        // One less is one controlled diagnostic, although every single function fits the budget: the budget is
+        // aggregate over the module.
+        for budget in [n - 1, largest] {
+            let over = lower_instr_budget(src, budget);
+            assert_eq!(
+                over.diagnostics.semantic_ids(),
+                vec!["semantic:E0026".to_string()],
+                "budget {budget}"
+            );
+            assert!(total_instructions(&over.module) <= budget);
+        }
+    }
+
+    #[test]
+    fn quadratic_write_back_is_charged_before_its_code_is_stored() {
+        // A 60-link write-back: its exact code size fits, one instruction less does not.
+        let src60 = format!("{}fn main() {{\n    wA()\n}}\n", write_back_fn(60, "A"));
+        let full = lower(&src60);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        let n = total_instructions(&full.module);
+        assert!(
+            n > 60 * 60 / 2,
+            "the write-back is quadratic: {n} instructions"
+        );
+        assert!(!lower_instr_budget(&src60, n).diagnostics.has_errors());
+        let over = lower_instr_budget(&src60, n - 1);
+        assert_eq!(
+            over.diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+        // A 400-link write-back (about 80,000 instructions) under a 10,000-instruction budget: rejected once the
+        // budget is spent; no stored code exceeds it.
+        let src400 = format!("{}fn main() {{\n    wB()\n}}\n", write_back_fn(400, "B"));
+        let big = lower_instr_budget(&src400, 10_000);
+        assert_eq!(
+            big.diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+        assert!(total_instructions(&big.module) <= 10_000);
+        // Two independently valid write-back paths in separate functions, each fitting the budget alone, are
+        // rejected together.
+        let two = format!(
+            "{}{}fn main() {{\n    wC()\n    wD()\n}}\n",
+            write_back_fn(60, "C"),
+            write_back_fn(60, "D")
+        );
+        let full_two = lower(&two);
+        assert!(!full_two.diagnostics.has_errors());
+        let each = full_two
+            .module
+            .functions
+            .iter()
+            .map(|f| f.code.len() as u64)
+            .max()
+            .unwrap();
+        let total_two = total_instructions(&full_two.module);
+        assert!(each < total_two - 1);
+        assert!(!lower_instr_budget(&two, total_two).diagnostics.has_errors());
+        assert_eq!(
+            lower_instr_budget(&two, total_two - 1)
+                .diagnostics
+                .semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_write_back_beyond_the_verifier_limit_is_rejected_while_lowering() {
+        // Through the public entry point and the default limit (the verifier's 4,194,304 instructions): a 3,000-link
+        // write-back needs about 4.5 million instructions. It is rejected with one diagnostic located at the
+        // assignment, and no function's code is stored beyond the limit.
+        let src = format!("{}fn main() {{\n    wE()\n}}\n", write_back_fn(3000, "E"));
+        let r = lower(&src);
+        assert_eq!(
+            r.diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+        assert!(total_instructions(&r.module) <= default_max_instructions());
+        let d = &r.diagnostics.items()[0];
+        let at = &src[d.span.lo as usize..d.span.hi as usize];
+        assert!(
+            at.starts_with("r0.a"),
+            "located at the write-back: {at:.40}"
         );
     }
 }

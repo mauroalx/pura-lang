@@ -33,6 +33,7 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+mod ff;
 pub mod generics;
 pub mod identity;
 
@@ -113,10 +114,84 @@ pub mod codes {
     /// failed inference or an exceeded generics resource limit. Fail-closed: such a program is rejected
     /// with this diagnostic, never silently mis-compiled. The code and its name are stable.
     pub const GENERICS_SEMA_PENDING: &str = "E0031";
+    /// A function or closure resource limit is exceeded: a function type with more parameters than the
+    /// function-type parameter limit (and, for closures, the capture, nesting and capture-analysis limits).
+    pub const FUNCTION_LIMIT: &str = "E0033";
+    /// A closure captures a mutable (`var`) binding whose type is not function-free: it contains a function type
+    /// (directly, through a field or payload of a composite, or through a type argument), or a type parameter.
+    pub const CAPTURED_VAR_NOT_FUNCTION_FREE: &str = "E0032";
+}
+
+/// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
+/// default the bytecode decoder and verifier apply. A function type above it is rejected with
+/// [`codes::FUNCTION_LIMIT`] before its components are resolved.
+pub const MAX_FUNCTION_TYPE_PARAMS: usize = 255;
+
+/// Resource limits of closure analysis: the captures of one closure (L14), the lexical nesting of closure literals
+/// (L17) and the aggregate capture-analysis work of one compilation (L18). Each is checked before the guarded work;
+/// exceeding one is [`codes::FUNCTION_LIMIT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureLimits {
+    /// The most bindings one closure may capture (L14).
+    pub max_captures_per_closure: usize,
+    /// The most closure literals that may enclose one another lexically (L17).
+    pub max_closure_nesting: usize,
+    /// The most capture-analysis work units one compilation may spend (L18): `1 + b` per name resolved inside a
+    /// closure body, where `b` is the number of closure boundaries between the use and its binding, plus 1 per
+    /// capture recorded.
+    pub max_capture_analysis_work: u64,
+}
+
+impl ClosureLimits {
+    /// The default limits: 256 captures, 64 nesting levels, 2^20 work units.
+    pub const DEFAULT: ClosureLimits = ClosureLimits {
+        max_captures_per_closure: 256,
+        max_closure_nesting: 64,
+        max_capture_analysis_work: 1 << 20,
+    };
+}
+
+/// How a closure value leaves the place where it was created (escape metadata, recorded for later analyses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeKind {
+    /// Returned from the enclosing function or closure.
+    Returned,
+    /// Stored into a record or enum value.
+    StoredInComposite,
+    /// Passed as an argument of a call.
+    PassedAsArgument,
+}
+
+/// One place where a closure value escapes: the closure literal itself, or an immutable binding initialized with
+/// it, used as a return value, a composite field or payload, or a call argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscapeSite {
+    pub kind: EscapeKind,
+    pub span: Span,
+}
+
+/// What semantic analysis records for one closure literal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosureInfo {
+    /// The captured bindings, in capture-slot order. A binding of an enclosing function or closure used in the
+    /// body (or in a nested closure) is captured by every closure between the use and the binding.
+    pub captures: Vec<SymbolId>,
+    /// The binding of the literal's own name (`fn name(…) { … }`), bound inside the body to the called instance.
+    pub self_symbol: Option<SymbolId>,
+    /// The parameter types and the return type.
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    /// The literal's function type.
+    pub ty: Ty,
+    /// Where the closure value escapes (see [`EscapeSite`]).
+    pub escapes: Vec<EscapeSite>,
 }
 
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
 /// cascading errors (it is compatible with everything).
+///
+/// A function type (A2) is the structural, interned `Ty::Func(i)` (`func_types[i]`): equal parameter and
+/// return types give one index, so type identity is an index comparison.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Ty {
     Int,
@@ -146,6 +221,15 @@ pub enum Ty {
     /// concrete instance universe; lowering emits it through the function's open-type table. Its arguments
     /// may be `Param`/`OpenApp`.
     OpenApp(u32),
+    /// A structural **function type** `fn(P…) -> R` (A2), identified by its index into the analysis's
+    /// structurally-interned function-type table: equal parameter and return types share one index.
+    /// Invariant (no subtyping). Its components are closed types.
+    Func(u32),
+    /// An **open** function type (A2): a function type with at least one component that mentions a type
+    /// parameter (`fn(T) -> T` inside `fn f<T>`), an index into the generic body's open function-type arena
+    /// (`open_funcs`). Like `OpenApp`, it is valid **only** inside that body, is never interned into the concrete
+    /// universe, and is emitted by lowering through the function's open-type table.
+    OpenFunc(u32),
     Error,
 }
 
@@ -163,12 +247,20 @@ impl Ty {
             Ty::Instance(_) => "generic instance",
             Ty::Param(_) => "type parameter",
             Ty::OpenApp(_) => "open generic application",
+            Ty::Func(_) | Ty::OpenFunc(_) => "function",
             Ty::Error => "<error>",
         }
     }
 
     fn is_numeric(self) -> bool {
         matches!(self, Ty::Int | Ty::Float)
+    }
+
+    /// Whether this is a body-scoped **symbolic** type (a type parameter, an open application or an open function
+    /// type): valid only inside its generic body, never part of the concrete universe.
+    #[must_use]
+    pub fn is_symbolic(self) -> bool {
+        matches!(self, Ty::Param(_) | Ty::OpenApp(_) | Ty::OpenFunc(_))
     }
 }
 
@@ -212,6 +304,8 @@ pub enum FieldTy {
     Closed(Ty),
     /// An **open** generic application `base<args...>` where at least one argument mentions a parameter.
     App(GenericBase, Vec<FieldTy>),
+    /// An **open** function type `fn(params…) -> ret` where at least one component mentions a parameter.
+    Func(Vec<FieldTy>, Box<FieldTy>),
 }
 
 /// A generic record definition (A1.3): the declaration name, the ordered bounds of its type parameters,
@@ -252,6 +346,9 @@ pub struct GenericFuncDef {
     pub ret: FieldTy,
     /// Declaration-scoped open-application table; `Ty::OpenApp(i)` in this function's body ↔ `open_apps[i]`.
     pub open_apps: Vec<OpenAppData>,
+    /// Declaration-scoped open function-type table; `Ty::OpenFunc(i)` in this function's body ↔ `open_funcs[i]`
+    /// (components may be `Param`/`OpenApp`/`OpenFunc` of the same function, each created before its user).
+    pub open_funcs: Vec<FuncTypeData>,
 }
 
 /// The generic base of a concrete instantiation: either a generic record or a generic enum.
@@ -259,6 +356,30 @@ pub struct GenericFuncDef {
 pub enum GenericBase {
     Record(u32),
     Enum(u32),
+}
+
+/// A structural function type (A2): ordered parameter types and a return type, structurally interned so equal
+/// signatures share one [`Ty::Func`] index.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FuncTypeData {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+}
+
+/// One closed type created by the analysis, in creation order (A2): a concrete instance or a function type.
+/// Every closed type is created after its components, so this order is topological across both tables.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClosedTypeRef {
+    Instance(u32),
+    Func(u32),
+}
+
+/// What a function-value expression denotes (A2): a non-generic top-level function, or a generic top-level
+/// function with its explicit concrete type arguments. Its value identity is (declaration, type arguments).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FuncValueRef {
+    Plain(FuncId),
+    Generic(GenericFuncId, Vec<Ty>),
 }
 
 /// A concrete generic instantiation (A1.3): the generic base and its ordered, already-resolved concrete
@@ -358,10 +479,168 @@ fn specialize_variant(matrix: &[Vec<NPat>], tag: u16, arity: usize) -> Vec<Vec<N
 /// The root binding of an lvalue expression (`x` in `x`, `x.a`, `x.a.b`, …), or `None` if the lvalue is
 /// not rooted in a name (not a valid assignment target).
 fn lvalue_root(e: &Expr) -> Option<&Ident> {
-    match e {
-        Expr::Name(id) => Some(id),
-        Expr::Field { base, .. } => lvalue_root(base),
-        _ => None,
+    // A field path may be arbitrarily long: walk it with a loop, not recursion.
+    let mut cur = e;
+    loop {
+        match cur {
+            Expr::Name(id) => return Some(id),
+            Expr::Field { base, .. } => cur = base,
+            _ => return None,
+        }
+    }
+}
+
+/// The most type nodes a diagnostic renders for one type (see `Analyzer::ty_display`).
+const TY_DISPLAY_NODES: usize = 64;
+
+/// The most UTF-8 bytes of one type rendered in a diagnostic, elision marker included (see `Analyzer::ty_display`):
+/// the shared presentation budget.
+const TY_DISPLAY_BYTES: usize = pura_diagnostics::PRESENTATION_MAX_BYTES;
+
+/// The marker that stands for the elided rest of a type rendering.
+const TY_ELISION: &str = pura_diagnostics::ELISION;
+
+use pura_diagnostics::floor_char_boundary as char_floor;
+use pura_diagnostics::presented;
+
+/// A type rendering in progress under its two presentation budgets: at most `nodes_left` more type nodes and at most
+/// `max_bytes` bytes in total. Every piece of text goes through [`Self::push`], which never copies more than the byte
+/// budget leaves room for. When a piece does not fit, the rendering is closed: it keeps the longest prefix that ends on
+/// a character boundary and leaves room for the elision marker, the marker is appended, and every later piece is
+/// ignored, so the caller stops traversing the type.
+struct TyRendering {
+    out: String,
+    nodes_left: usize,
+    max_bytes: usize,
+    closed: bool,
+}
+
+impl TyRendering {
+    fn new(max_nodes: usize, max_bytes: usize) -> Self {
+        debug_assert!(max_bytes >= TY_ELISION.len());
+        TyRendering {
+            out: String::new(),
+            nodes_left: max_nodes,
+            max_bytes,
+            closed: false,
+        }
+    }
+
+    /// Whether the byte budget is spent: nothing more is written.
+    fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Appends `piece`, or closes the rendering if it does not fit in the byte budget.
+    fn push(&mut self, piece: &str) {
+        if self.closed {
+            return;
+        }
+        if piece.len() <= self.max_bytes - self.out.len() {
+            self.out.push_str(piece);
+            return;
+        }
+        // The full rendering is longer than the budget: keep its longest prefix of at most `max_bytes - marker` bytes
+        // that ends on a character boundary, then the marker. Only the part of `piece` that stays is copied.
+        let keep = self.max_bytes - TY_ELISION.len();
+        if self.out.len() > keep {
+            let cut = char_floor(&self.out, keep);
+            self.out.truncate(cut);
+        } else {
+            let take = char_floor(piece, keep - self.out.len());
+            self.out.push_str(&piece[..take]);
+        }
+        self.out.push_str(TY_ELISION);
+        self.closed = true;
+    }
+}
+
+#[cfg(test)]
+mod ty_rendering_tests {
+    use super::{TyRendering, TY_DISPLAY_BYTES, TY_DISPLAY_NODES, TY_ELISION};
+
+    fn render(max_bytes: usize, pieces: &[&str]) -> (String, bool) {
+        let mut r = TyRendering::new(TY_DISPLAY_NODES, max_bytes);
+        for p in pieces {
+            r.push(p);
+        }
+        (r.out, r.closed)
+    }
+
+    #[test]
+    fn the_presentation_budgets_have_their_specified_values() {
+        // Pinned independently of the implementation: 64 type nodes and 4,096 bytes per rendered type.
+        assert_eq!(TY_DISPLAY_NODES, 64);
+        assert_eq!(TY_DISPLAY_BYTES, 4096);
+        assert_eq!(TY_ELISION, "\u{2026}");
+        assert_eq!(TY_ELISION.len(), 3);
+    }
+
+    #[test]
+    fn a_rendering_of_exactly_the_budget_is_complete_and_one_byte_more_is_elided() {
+        // 10-byte budget: exactly 10 bytes are kept in full.
+        assert_eq!(
+            render(10, &["Pair<", "Int", ", "]),
+            ("Pair<Int, ".to_string(), false)
+        );
+        assert_eq!(
+            render(10, &["abcde", "fghij"]),
+            ("abcdefghij".to_string(), false)
+        );
+        // 11 bytes: the longest prefix of at most 7 bytes, then the marker — exactly 10 bytes.
+        assert_eq!(
+            render(10, &["abcde", "fghijk"]),
+            ("abcdefg\u{2026}".to_string(), true)
+        );
+        // Empty rendering and an empty piece.
+        assert_eq!(render(10, &[]), (String::new(), false));
+        assert_eq!(render(10, &["", "abc"]), ("abc".to_string(), false));
+    }
+
+    #[test]
+    fn content_already_written_is_cut_back_to_leave_room_for_the_marker() {
+        // 9 bytes fit; the 10th and 11th do not: the prefix is cut back to 7 bytes.
+        assert_eq!(
+            render(10, &["abcdefghi", "xy"]),
+            ("abcdefg\u{2026}".to_string(), true)
+        );
+        // A single piece longer than the budget: only 7 of its bytes are kept.
+        assert_eq!(
+            render(10, &["abcdefghijklmnop"]),
+            ("abcdefg\u{2026}".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn truncation_never_splits_a_multibyte_character() {
+        // `ç` and `ã` are 2 bytes each; `…` is 3. Every cut position inside them falls back to the previous boundary.
+        let name = "A\u{e7}\u{e3}o\u{2026}xyz\u{e7}"; // A ç ã o … x y z ç
+        for budget in TY_ELISION.len()..=name.len() + 2 {
+            let (out, closed) = render(budget, &[name]);
+            assert!(out.len() <= budget, "{budget}: {} bytes", out.len());
+            if name.len() <= budget {
+                assert_eq!((out.as_str(), closed), (name, false), "{budget}");
+            } else {
+                let keep = budget - TY_ELISION.len();
+                let mut cut = keep;
+                while !name.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                assert_eq!(out, format!("{}{TY_ELISION}", &name[..cut]), "{budget}");
+                assert!(closed);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_once_the_budget_is_spent() {
+        let mut r = TyRendering::new(TY_DISPLAY_NODES, 10);
+        r.push("abcdefghijk");
+        let after = r.out.clone();
+        r.push("more");
+        r.push(TY_ELISION);
+        assert_eq!(r.out, after);
+        assert!(r.closed());
     }
 }
 
@@ -486,6 +765,9 @@ pub struct NativeInfo {
 pub enum Callable {
     Func(FuncId),
     Native(NativeId),
+    /// A call through a function value (A2): the callee is a binding (for a named call, the binding the
+    /// callee identifier resolves to — see [`SemanticModel::use_symbol`]) or an arbitrary expression.
+    Indirect,
 }
 
 /// A lexical scope and its parent (scope tree). `ScopeId(0)` is global (`parent == None`).
@@ -517,6 +799,10 @@ pub struct GenericCallResolution {
 /// mutability, scopes and spans — without any re-resolution.
 #[derive(Clone, Debug, Default)]
 pub struct SemanticModel {
+    /// Closure literals (by literal node): captures, self binding, signature and escape sites.
+    closures: HashMap<NodeId, ClosureInfo>,
+    /// The `var` bindings captured by some closure: each is stored in a cell from its declaration.
+    cell_vars: std::collections::HashSet<SymbolId>,
     expr_types: HashMap<NodeId, Ty>,
     uses: HashMap<NodeId, SymbolId>,
     calls: HashMap<NodeId, Callable>,
@@ -554,6 +840,16 @@ pub struct SemanticModel {
     instances: Vec<InstanceData>,
     /// Generic call node id → its resolved `(generic function, concrete type arguments)`.
     generic_calls: HashMap<NodeId, GenericCallResolution>,
+    // ---- Resolved function model (A2) --------------------------------------------------------------
+    /// The structurally-interned function types (`Ty::Func(i)` ↔ `func_types[i]`).
+    func_types: Vec<FuncTypeData>,
+    /// Every closed type (instance or function type) in creation order — topological across both tables.
+    closed_order: Vec<ClosedTypeRef>,
+    /// Function-value expression node id (a name or a `name::<…>`) → the function it denotes.
+    func_values: HashMap<NodeId, FuncValueRef>,
+    /// The substitution/traversal work (L7) the analysis consumed; later phases of the same layer charge the
+    /// remaining budget.
+    subst_work_used: u64,
 }
 
 impl SemanticModel {
@@ -666,6 +962,38 @@ impl SemanticModel {
     pub fn generic_call(&self, id: NodeId) -> Option<&GenericCallResolution> {
         self.generic_calls.get(&id)
     }
+
+    // ---- Resolved function model (A2) --------------------------------------------------------------
+    /// Whether the binding `s` is a captured `var`, stored in a cell from its declaration.
+    #[must_use]
+    pub fn is_cell(&self, s: SymbolId) -> bool {
+        self.cell_vars.contains(&s)
+    }
+    /// What analysis recorded for the closure literal `id`.
+    #[must_use]
+    pub fn closure(&self, id: NodeId) -> Option<&ClosureInfo> {
+        self.closures.get(&id)
+    }
+    /// The interned function types; `Ty::Func(i)` refers to index `i`.
+    #[must_use]
+    pub fn func_types(&self) -> &[FuncTypeData] {
+        &self.func_types
+    }
+    /// Every closed type in creation order (topological across instances and function types).
+    #[must_use]
+    pub fn closed_order(&self) -> &[ClosedTypeRef] {
+        &self.closed_order
+    }
+    /// The function a function-value expression node `id` denotes, if it is one.
+    #[must_use]
+    pub fn func_value(&self, id: NodeId) -> Option<&FuncValueRef> {
+        self.func_values.get(&id)
+    }
+    /// The substitution/traversal work (L7) consumed by semantic analysis.
+    #[must_use]
+    pub fn substitution_work_used(&self) -> u64 {
+        self.subst_work_used
+    }
 }
 
 /// Result of a full analysis: the diagnostics plus, **only when there are no errors**, the
@@ -699,8 +1027,36 @@ struct Resolved {
     symbol: SymbolId,
 }
 
+/// The analysis state of one closure literal whose body is being checked.
+struct ClosureFrame {
+    /// Index in `Analyzer::scopes` of the closure's first own scope: a binding in a scope below it is outside
+    /// the closure, so using it captures it.
+    floor: usize,
+    span: Span,
+    captures: Vec<SymbolId>,
+    index: HashMap<SymbolId, u16>,
+    /// Whether the capture limit was already reported for this closure.
+    over_limit: bool,
+}
+
 /// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
 struct Analyzer {
+    closure_limits: ClosureLimits,
+    /// The closure literals enclosing the code being checked, outermost first.
+    closure_frames: Vec<ClosureFrame>,
+    /// Capture-analysis work spent so far (L18) and whether its limit was reported.
+    capture_work: u64,
+    capture_work_reported: bool,
+    /// Immutable bindings initialized directly with a closure literal (for escape metadata).
+    closure_bound: HashMap<SymbolId, NodeId>,
+    /// Slot function-freedom per definition (memoized for the compilation).
+    ff_memo: ff::FfMemo,
+    /// `var` bindings already reported as not capturable (one diagnostic per binding).
+    ff_rejected: std::collections::HashSet<SymbolId>,
+    /// The expected function type of the bare name being inferred, when it denotes a generic function used as a
+    /// value without type arguments (set by [`Analyzer::infer_expr_expecting`] around that one leaf, never
+    /// visible to any other expression).
+    expected_fn: Option<Ty>,
     diags: Diagnostics,
     functions: HashMap<String, FuncSig>,
     func_ids: HashMap<String, FuncId>,
@@ -799,6 +1155,11 @@ struct Analyzer {
     /// universe enforces the same depth limit (L4) as the concrete universe — covering nesting produced by
     /// inference and substitution inside a generic body, not only explicit syntax.
     open_app_depths: Vec<u32>,
+    /// Body-scoped arena of open function types (`Ty::OpenFunc(i)` indexes this), with its structural interning
+    /// index and per-entry depth (L4); cleared with the open applications at the start of each generic body.
+    open_funcs: Vec<FuncTypeData>,
+    open_func_index: HashMap<(Vec<Ty>, Ty), u32>,
+    open_func_depths: Vec<u32>,
     /// Aggregate count of **generated** `TypeExpr` nodes retained as symbolic open applications, charged
     /// against L5 (`max_type_expr_nodes`). The per-expression node check at declaration resolution bounds
     /// explicit syntax; this bounds the symbolic nodes created by inference/substitution across the module.
@@ -832,6 +1193,14 @@ struct Analyzer {
     /// Set once the L8 inference-work budget is exceeded: generic-call inference then fails **closed**
     /// (the call resolves to `Ty::Error`) with one controlled diagnostic.
     infer_exhausted: bool,
+    /// Interned function types (A2); `func_types[i]` ↔ `Ty::Func(i)`.
+    func_types: Vec<FuncTypeData>,
+    /// Structural interning key `(params, ret)` → index into `func_types`.
+    func_type_index: HashMap<(Vec<Ty>, Ty), u32>,
+    /// The nesting depth of each function type (parallel to `func_types`), counted like an application.
+    func_type_depths: Vec<u32>,
+    /// Every closed type in creation order (instances and function types).
+    closed_order: Vec<ClosedTypeRef>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -926,6 +1295,14 @@ impl Analyzer {
     /// (production always uses [`crate::generics::GenericsLimits::DEFAULT`]).
     fn new(budget: usize, generics_limits: crate::generics::GenericsLimits) -> Self {
         let mut a = Analyzer {
+            closure_limits: ClosureLimits::DEFAULT,
+            closure_frames: Vec::new(),
+            capture_work: 0,
+            capture_work_reported: false,
+            closure_bound: HashMap::new(),
+            ff_memo: HashMap::new(),
+            ff_rejected: std::collections::HashSet::new(),
+            expected_fn: None,
             diags: Diagnostics::with_budget(budget),
             functions: HashMap::new(),
             func_ids: HashMap::new(),
@@ -969,6 +1346,9 @@ impl Analyzer {
             open_apps: Vec::new(),
             open_app_index: HashMap::new(),
             open_app_depths: Vec::new(),
+            open_funcs: Vec::new(),
+            open_func_index: HashMap::new(),
+            open_func_depths: Vec::new(),
             type_expr_nodes: 0,
             type_expr_exhausted: false,
             deferred_open_app_checks: Vec::new(),
@@ -979,6 +1359,10 @@ impl Analyzer {
             subst_exhausted: false,
             infer_work: 0,
             infer_exhausted: false,
+            func_types: Vec::new(),
+            func_type_index: HashMap::new(),
+            func_type_depths: Vec::new(),
+            closed_order: Vec::new(),
         };
         a.model.scopes.push(ScopeInfo {
             id: ScopeId(0),
@@ -1068,6 +1452,9 @@ impl Analyzer {
         self.model.generic_enums = self.generic_enums.clone();
         self.model.generic_funcs = self.generic_funcs.clone();
         self.model.instances = self.instances.clone();
+        self.model.func_types = self.func_types.clone();
+        self.model.closed_order = self.closed_order.clone();
+        self.model.subst_work_used = self.subst_work;
     }
 
     /// Registers every record and enum declaration with a nominal index. A name may be declared only
@@ -1244,7 +1631,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate field `{}` in record `{}`",
-                                    fd.name.name, r.name.name
+                                    fd.name.name,
+                                    presented(&r.name.name)
                                 ),
                                 fd.name.span,
                             );
@@ -1275,7 +1663,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate field `{}` in record `{}`",
-                                    fd.name.name, r.name.name
+                                    fd.name.name,
+                                    presented(&r.name.name)
                                 ),
                                 fd.name.span,
                             );
@@ -1298,7 +1687,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate variant `{}` in enum `{}`",
-                                    v.name.name, e.name.name
+                                    v.name.name,
+                                    presented(&e.name.name)
                                 ),
                                 v.name.span,
                             );
@@ -1332,7 +1722,8 @@ impl Analyzer {
                                 codes::REDECLARATION,
                                 format!(
                                     "duplicate variant `{}` in enum `{}`",
-                                    v.name.name, e.name.name
+                                    v.name.name,
+                                    presented(&e.name.name)
                                 ),
                                 v.name.span,
                             );
@@ -1371,7 +1762,10 @@ impl Analyzer {
         let n_gr = self.generic_records.len();
         let n_ge = self.generic_enums.len();
         let n_defs = n_r + n_e + n_gr + n_ge;
-        let n = n_defs + self.instances.len();
+        let n_inst = self.instances.len();
+        // One node per function type too: a definition naming a function type reaches the bases named in its
+        // parameter and return types (no recursion through a function type is accepted).
+        let n = n_defs + n_inst + self.func_types.len();
         let base_node = |b: GenericBase| match b {
             GenericBase::Record(r) => n_r + n_e + r as usize,
             GenericBase::Enum(e) => n_r + n_e + n_gr + e as usize,
@@ -1380,6 +1774,7 @@ impl Analyzer {
             Ty::Record(j) => Some(*j as usize),
             Ty::Enum(j) => Some(n_r + *j as usize),
             Ty::Instance(i) => Some(n_defs + *i as usize),
+            Ty::Func(f) => Some(n_defs + n_inst + *f as usize),
             _ => None,
         };
         // Edges of a definition: walk its open field types with an explicit stack (bounded by the syntax).
@@ -1393,6 +1788,10 @@ impl Analyzer {
                     FieldTy::App(b, args) => {
                         out.push(base_node(*b));
                         stack.extend(args.iter());
+                    }
+                    FieldTy::Func(ps, r) => {
+                        stack.extend(ps.iter());
+                        stack.push(r);
                     }
                 }
             }
@@ -1424,6 +1823,15 @@ impl Analyzer {
             out.extend(inst.args.iter().filter_map(ty_node));
             adj.push(out);
         }
+        for ft in &self.func_types {
+            adj.push(
+                ft.params
+                    .iter()
+                    .chain(std::iter::once(&ft.ret))
+                    .filter_map(ty_node)
+                    .collect(),
+            );
+        }
         // 0 = unvisited, 1 = on current path, 2 = done. Iterative DFS; the first cycle is reported at a
         // definition on it (instances alone cannot form a cycle: their arguments are earlier instances).
         let mut color = vec![0u8; n];
@@ -1451,7 +1859,9 @@ impl Analyzer {
                             // the base of an instance on it) is marked reported, so the instantiation
                             // occurs-check does not report the same cycle again.
                             for &k in &cycle {
-                                let base = if k >= n_defs {
+                                let base = if k >= n_defs + n_inst {
+                                    None
+                                } else if k >= n_defs {
                                     Some(self.instances[k - n_defs].base)
                                 } else if k >= n_r + n_e + n_gr {
                                     Some(GenericBase::Enum((k - n_r - n_e - n_gr) as u32))
@@ -1510,7 +1920,10 @@ impl Analyzer {
         };
         self.error(
             codes::RECURSIVE_RECORD,
-            format!("recursive {kind} definition involving `{name}` is not supported"),
+            format!(
+                "recursive {kind} definition involving `{}` is not supported",
+                presented(&name)
+            ),
             span,
         );
     }
@@ -1562,6 +1975,7 @@ impl Analyzer {
                     param_types,
                     ret,
                     open_apps: Vec::new(), // filled when the body is checked (check_generic_func)
+                    open_funcs: Vec::new(),
                 });
                 continue;
             }
@@ -1669,8 +2083,8 @@ impl Analyzer {
                 codes::MISSING_RETURN,
                 format!(
                     "function `{}` must return a value of type `{}` on all paths",
-                    f.name.name,
-                    self.current_ret.name()
+                    presented(&f.name.name),
+                    self.ty_display(self.current_ret)
                 ),
                 f.name.span,
             );
@@ -1708,11 +2122,13 @@ impl Analyzer {
         self.open_apps.clear();
         self.open_app_index.clear();
         self.open_app_depths.clear();
+        self.open_funcs.clear();
+        self.open_func_index.clear();
+        self.open_func_depths.clear();
         // Capabilities of `Ty::Param`/`Ty::OpenApp` depend on THIS body's bounds and arena, so purge any
         // memoized body-scoped capability entries from a previous body (concrete-type caps are stable and
         // kept). Without this, e.g. an unbounded `T` would inherit a prior body's `T: Equatable` caps.
-        self.caps_memo
-            .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+        self.caps_memo.retain(|k, _| !k.is_symbolic());
         let n = def.params.len();
         self.current_ret = self.field_to_abstract(&def.ret, n);
         self.scopes.clear();
@@ -1727,7 +2143,7 @@ impl Analyzer {
                 codes::MISSING_RETURN,
                 format!(
                     "function `{}` must return a value of type `{}` on all paths",
-                    f.name.name,
+                    presented(&f.name.name),
                     self.ty_display(self.current_ret)
                 ),
                 f.name.span,
@@ -1738,6 +2154,7 @@ impl Analyzer {
         // resolvable for the life of the model — declaration-scoped and self-contained, not a transient
         // arena that the next generic body overwrites.
         self.generic_funcs[geid as usize].open_apps = self.open_apps.clone();
+        self.generic_funcs[geid as usize].open_funcs = self.open_funcs.clone();
         self.scopes.clear();
         self.current_generic_bounds.clear();
         self.current_generic_names.clear();
@@ -1821,16 +2238,29 @@ impl Analyzer {
         );
     }
 
-    fn resolve(&self, name: &str) -> Option<Resolved> {
-        for scope in self.scopes.iter().rev() {
+    /// The innermost **local** binding of `name` (parameters and `let`/`var`/`const` in the enclosing scopes) and
+    /// the index of its scope. A pure lookup: it records no reference and no capture.
+    fn lookup_local(&self, name: &str) -> Option<(usize, Resolved)> {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(b) = scope.bindings.get(name) {
-                return Some(Resolved {
-                    ty: b.ty,
-                    mutable: b.kind.is_mutable(),
-                    is_global_const: false,
-                    symbol: b.symbol,
-                });
+                return Some((
+                    i,
+                    Resolved {
+                        ty: b.ty,
+                        mutable: b.kind.is_mutable(),
+                        is_global_const: false,
+                        symbol: b.symbol,
+                    },
+                ));
             }
+        }
+        None
+    }
+
+    /// The binding `name` denotes as a value (a local, else a top-level `const`), without recording anything.
+    fn lookup(&self, name: &str) -> Option<Resolved> {
+        if let Some((_, r)) = self.lookup_local(name) {
+            return Some(r);
         }
         self.global_const_ids.get(name).map(|&symbol| Resolved {
             ty: self.global_consts[name],
@@ -1840,9 +2270,173 @@ impl Analyzer {
         })
     }
 
+    /// Resolves a reference to a **local** binding only — never a top-level item — recording the capture it makes
+    /// when it crosses closure boundaries.
+    fn resolve_local(&mut self, name: &str, span: Span) -> Option<Resolved> {
+        let Some((i, r)) = self.lookup_local(name) else {
+            self.charge_closure_lookup(span);
+            return None;
+        };
+        self.note_reference(i, &r, span);
+        Some(r)
+    }
+
+    /// Charges one unit of capture-analysis work for a name lookup inside a closure body that finds no local
+    /// binding (a top-level item, a native, or nothing): every lookup there is charged, found or not.
+    fn charge_closure_lookup(&mut self, span: Span) {
+        if !self.closure_frames.is_empty() {
+            self.charge_capture_work(1, span);
+        }
+    }
+
+    /// A pure lookup of the constant a pattern name may denote, charged like any other name lookup inside a
+    /// closure body (`1 + b`), but never recorded as a capture: a pattern references only constants.
+    fn lookup_pattern_const(&mut self, name: &str, span: Span) -> Option<Resolved> {
+        if !self.closure_frames.is_empty() {
+            let units = match self.lookup_local(name) {
+                Some((i, _)) => {
+                    1 + self.closure_frames.iter().filter(|f| f.floor > i).count() as u64
+                }
+                None => 1,
+            };
+            self.charge_capture_work(units, span);
+        }
+        self.lookup(name)
+    }
+
+    /// Resolves a reference to a value binding (a local, else a top-level `const`), recording the capture it makes
+    /// when it crosses closure boundaries.
+    fn resolve(&mut self, name: &str, span: Span) -> Option<Resolved> {
+        if let Some((i, r)) = self.lookup_local(name) {
+            self.note_reference(i, &r, span);
+            return Some(r);
+        }
+        self.charge_closure_lookup(span);
+        self.lookup(name)
+    }
+
+    /// Charges `units` of capture-analysis work (L18) before the work; the first excess is reported once.
+    fn charge_capture_work(&mut self, units: u64, span: Span) -> bool {
+        match self.capture_work.checked_add(units) {
+            Some(w) if w <= self.closure_limits.max_capture_analysis_work => {
+                self.capture_work = w;
+                true
+            }
+            _ => {
+                if !self.capture_work_reported {
+                    self.capture_work_reported = true;
+                    self.error(
+                        codes::FUNCTION_LIMIT,
+                        format!(
+                            "capture analysis exceeded its work limit ({})",
+                            self.closure_limits.max_capture_analysis_work
+                        ),
+                        span,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// A reference, inside the closures being checked, to the local binding `r` declared in scope `scope_idx`:
+    /// charges the lookup (`1 + b` units, `b` closure boundaries crossed) and records the capture in every closure
+    /// it crosses, outermost first, so a nested closure captures through its parent. A local `const` is a constant,
+    /// never captured; a `var` cannot be captured yet.
+    fn note_reference(&mut self, scope_idx: usize, r: &Resolved, span: Span) {
+        if self.closure_frames.is_empty() {
+            return;
+        }
+        let crossed = self
+            .closure_frames
+            .iter()
+            .filter(|f| f.floor > scope_idx)
+            .count();
+        if !self.charge_capture_work(1 + crossed as u64, span) || crossed == 0 {
+            return;
+        }
+        let sym = r.symbol;
+        match self.model.symbol(sym).kind {
+            SymbolKind::Const => return,
+            SymbolKind::Var => {
+                // A captured `var` becomes a shared cell, which may hold only a function-free value (so the heap
+                // stays acyclic). Classified once per binding.
+                if self.ff_rejected.contains(&sym) {
+                    return;
+                }
+                if !self.model.cell_vars.contains(&sym) {
+                    let ty = self.model.symbol(sym).ty;
+                    match self.function_free(ty) {
+                        Some(ff::Ff::Free) => {
+                            self.model.cell_vars.insert(sym);
+                        }
+                        // The type reaches a recursive definition, already rejected (`E0024`): no second diagnostic.
+                        Some(ff::Ff::Recursive) => {
+                            self.ff_rejected.insert(sym);
+                            return;
+                        }
+                        Some(ff::Ff::NotFree) => {
+                            self.ff_rejected.insert(sym);
+                            let name = presented(&self.model.symbol(sym).name).into_owned();
+                            // A type that mentions a type parameter is not function-free: the parameter may be
+                            // instantiated with a function type.
+                            let why = if matches!(ty, Ty::Param(_) | Ty::OpenApp(_)) {
+                                "mentions a type parameter, which may stand for a function type"
+                            } else {
+                                "contains a function"
+                            };
+                            self.error(
+                                codes::CAPTURED_VAR_NOT_FUNCTION_FREE,
+                                format!(
+                                    "a closure cannot capture the mutable binding `{name}` of type `{}`: its type \
+                                     {why} (only function-free values can be shared mutably)",
+                                    self.ty_display(ty)
+                                ),
+                                span,
+                            );
+                            return;
+                        }
+                        None => return, // the capability-derivation budget ran out (reported)
+                    }
+                }
+            }
+            SymbolKind::Let | SymbolKind::Param => {}
+        }
+        let n = self.closure_frames.len();
+        let limit = self.closure_limits.max_captures_per_closure;
+        for k in (n - crossed)..n {
+            if self.closure_frames[k].index.contains_key(&sym) {
+                continue;
+            }
+            if self.closure_frames[k].captures.len() >= limit {
+                if !self.closure_frames[k].over_limit {
+                    self.closure_frames[k].over_limit = true;
+                    let at = self.closure_frames[k].span;
+                    self.error(
+                        codes::FUNCTION_LIMIT,
+                        format!("a closure captures more than {limit} bindings"),
+                        at,
+                    );
+                }
+                continue;
+            }
+            if !self.charge_capture_work(1, span) {
+                return;
+            }
+            let frame = &mut self.closure_frames[k];
+            let slot = u16::try_from(frame.captures.len()).unwrap_or(u16::MAX);
+            frame.index.insert(sym, slot);
+            frame.captures.push(sym);
+        }
+    }
+
     // ---- types -------------------------------------------------------------------------
 
     fn resolve_type(&mut self, t: &pura_ast::TypeRef) -> Ty {
+        // A function type `fn(P…) -> R` (A2).
+        if let Some(f) = &t.func {
+            return self.resolve_fn_type(f, t);
+        }
         // A type application `Name<…>` (A1.3): resolved to a concrete generic instance below.
         if !t.args.is_empty() {
             return self.resolve_generic_application(t);
@@ -1881,6 +2475,182 @@ impl Analyzer {
                 }
             }
         }
+    }
+
+    /// Resolves a function type `fn(P…) -> R` (A2). The parameter count is checked against the function-type
+    /// parameter limit and the nesting depth against L4 (a function type adds one level, like an application)
+    /// **before** any component is resolved. Every component must be a closed type: a function type over a type
+    /// parameter is not supported by this build (fail-closed `E0031`).
+    fn resolve_fn_type(&mut self, f: &pura_ast::FnTypeRef, t: &pura_ast::TypeRef) -> Ty {
+        if f.params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "function type has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    f.params.len()
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
+        if self
+            .generics_limits
+            .check_depth(Self::type_app_depth(t))
+            .is_err()
+        {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                t.span,
+            );
+            return Ty::Error;
+        }
+        let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(p)).collect();
+        let ret = self.resolve_type(&f.ret);
+        if params.contains(&Ty::Error) || ret == Ty::Error {
+            return Ty::Error;
+        }
+        self.intern_func_type(params, ret, t.span)
+    }
+
+    /// Interns the function type `fn(params) -> ret`, the single creation point of function types: equal
+    /// structures share one index. A function type with a symbolic component (one that mentions a type
+    /// parameter) is routed to the body-scoped open function-type arena ([`Analyzer::intern_open_func`]) and never
+    /// enters the concrete table; the parameter limit (L15) and the nesting depth (L4) are checked before creation
+    /// on both paths.
+    fn intern_func_type(&mut self, params: Vec<Ty>, ret: Ty, span: Span) -> Ty {
+        if params
+            .iter()
+            .chain(std::iter::once(&ret))
+            .any(|c| c.is_symbolic())
+        {
+            return self.intern_open_func(params, ret, span);
+        }
+        if let Some(&id) = self.func_type_index.get(&(params.clone(), ret)) {
+            return Ty::Func(id);
+        }
+        // The parameter limit is enforced here, at the single creation point, so no path (a function type
+        // written in source, or the signature of a function used as a value) can create a function type
+        // that the bytecode layers would reject.
+        if params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "function type has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    params.len()
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let depth = 1 + params
+            .iter()
+            .chain(std::iter::once(&ret))
+            .map(|c| self.closed_depth(*c))
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let id = self.func_types.len() as u32;
+        self.func_types.push(FuncTypeData {
+            params: params.clone(),
+            ret,
+        });
+        self.func_type_depths.push(depth);
+        self.func_type_index.insert((params, ret), id);
+        self.closed_order.push(ClosedTypeRef::Func(id));
+        Ty::Func(id)
+    }
+
+    /// The nesting depth of a closed type: 0 for a primitive or a non-generic composite, the recorded depth of
+    /// an instance or a function type.
+    fn closed_depth(&self, ty: Ty) -> u32 {
+        match ty {
+            Ty::Instance(j) => self.instance_depths[j as usize],
+            Ty::Func(f) => self.func_type_depths[f as usize],
+            _ => 0,
+        }
+    }
+
+    /// The nesting depth of any type of the current scope: a closed type's ([`Analyzer::closed_depth`]), or the
+    /// recorded depth of a body-scoped open application or open function type (0 for a parameter).
+    fn type_depth(&self, ty: Ty) -> u32 {
+        match ty {
+            Ty::OpenApp(j) => self.open_app_depths[j as usize],
+            Ty::OpenFunc(j) => self.open_func_depths[j as usize],
+            _ => self.closed_depth(ty),
+        }
+    }
+
+    /// Interns a body-scoped **open** function type (at least one component is symbolic), returning its
+    /// `Ty::OpenFunc` index: equal structures reuse one index. Before retention it checks the parameter limit
+    /// (L15), the depth limit (L4) and charges the aggregate retained-node budget (L5) — as for open applications;
+    /// every check fails closed. Never enters the concrete function-type table.
+    fn intern_open_func(&mut self, params: Vec<Ty>, ret: Ty, span: Span) -> Ty {
+        if let Some(&i) = self.open_func_index.get(&(params.clone(), ret)) {
+            return Ty::OpenFunc(i);
+        }
+        if params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "function type has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    params.len()
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let depth = 1 + params
+            .iter()
+            .chain(std::iter::once(&ret))
+            .map(|c| self.type_depth(*c))
+            .max()
+            .unwrap_or(0);
+        if self.generics_limits.check_depth(depth).is_err() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "type nesting too deep (limit {})",
+                    self.generics_limits.max_instantiation_depth
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        if !self.charge_type_expr_nodes(2 + params.len() as u64) {
+            return Ty::Error;
+        }
+        let i = self.open_funcs.len() as u32;
+        self.open_funcs.push(FuncTypeData {
+            params: params.clone(),
+            ret,
+        });
+        self.open_func_depths.push(depth);
+        self.open_func_index.insert((params, ret), i);
+        Ty::OpenFunc(i)
+    }
+
+    /// The parameter and return types of a function type (closed or open), or `None` for any other type.
+    fn func_parts(&self, ty: Ty) -> Option<(Vec<Ty>, Ty)> {
+        let d = match ty {
+            Ty::Func(f) => self.func_types.get(f as usize)?,
+            Ty::OpenFunc(f) => self.open_funcs.get(f as usize)?,
+            _ => return None,
+        };
+        Some((d.params.clone(), d.ret))
     }
 
     /// Resolves a type application `Base<arg, …>` (A1.3). The base must be a **generic record or generic
@@ -2004,7 +2774,7 @@ impl Analyzer {
                         format!(
                             "type argument #{} of `{}` does not satisfy its declared bounds",
                             i + 1,
-                            name
+                            presented(&name)
                         ),
                         span,
                     );
@@ -2015,6 +2785,16 @@ impl Analyzer {
 
     /// Syntactic `App`-nesting depth of a type reference (0 for a leaf, 1 + deepest arg for an application).
     fn type_app_depth(t: &pura_ast::TypeRef) -> u32 {
+        if let Some(f) = &t.func {
+            // A function type adds one nesting level, shared with applications.
+            return 1 + f
+                .params
+                .iter()
+                .chain(std::iter::once(&f.ret))
+                .map(Self::type_app_depth)
+                .max()
+                .unwrap_or(0);
+        }
         if t.args.is_empty() {
             0
         } else {
@@ -2044,6 +2824,54 @@ impl Analyzer {
         // budget; the normative L5 enforcement is at bytecode decode/verify, a separate later obligation.
         if !self.charge_type_expr_nodes(1) {
             return FieldTy::Closed(Ty::Error);
+        }
+        if let Some(f) = &t.func {
+            // A closed function type resolves eagerly; an open one (mentioning a parameter) becomes an open
+            // `FieldTy::Func`, its parameter count (L15) and nesting depth (L4) checked before its components are
+            // resolved.
+            if !Self::type_ref_mentions_param(t, param_map) {
+                return FieldTy::Closed(self.resolve_type(t));
+            }
+            if f.params.len() > MAX_FUNCTION_TYPE_PARAMS {
+                self.error(
+                    codes::FUNCTION_LIMIT,
+                    format!(
+                        "function type has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                        f.params.len()
+                    ),
+                    t.span,
+                );
+                return FieldTy::Closed(Ty::Error);
+            }
+            if self
+                .generics_limits
+                .check_depth(Self::type_app_depth(t))
+                .is_err()
+            {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic type nesting too deep (limit {})",
+                        self.generics_limits.max_instantiation_depth
+                    ),
+                    t.span,
+                );
+                return FieldTy::Closed(Ty::Error);
+            }
+            let params: Vec<FieldTy> = f
+                .params
+                .iter()
+                .map(|p| self.resolve_generic_field(p, param_map, encl_bounds, allow_open_app))
+                .collect();
+            let ret = self.resolve_generic_field(&f.ret, param_map, encl_bounds, allow_open_app);
+            if params
+                .iter()
+                .chain(std::iter::once(&ret))
+                .any(|c| matches!(c, FieldTy::Closed(Ty::Error)))
+            {
+                return FieldTy::Closed(Ty::Error);
+            }
+            return FieldTy::Func(params, Box::new(ret));
         }
         if t.args.is_empty() {
             if let Some(&k) = param_map.get(&t.name) {
@@ -2191,6 +3019,11 @@ impl Analyzer {
                 .copied()
                 .unwrap_or(crate::identity::CapabilitySet::EMPTY),
             FieldTy::Closed(t) => self.ty_capabilities(*t),
+            // A function type provides `Equatable` and `Printable`, whatever its components.
+            FieldTy::Func(..) => crate::identity::CapabilitySet::from_slice(&[
+                crate::identity::Capability::Equatable,
+                crate::identity::Capability::Printable,
+            ]),
             FieldTy::App(..) => {
                 // A nested open application's symbolic capabilities = those of the open application built
                 // with abstract arguments `Param(k)` carrying the enclosing declaration's bounds. Reuses
@@ -2203,12 +3036,10 @@ impl Analyzer {
                 let open_ty = self.subst_field_open(fty, &ident, Span::point(0));
                 let saved =
                     std::mem::replace(&mut self.current_generic_bounds, encl_bounds.to_vec());
-                self.caps_memo
-                    .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+                self.caps_memo.retain(|k, _| !k.is_symbolic());
                 let caps = self.ty_capabilities(open_ty);
                 self.current_generic_bounds = saved;
-                self.caps_memo
-                    .retain(|k, _| !matches!(k, Ty::Param(_) | Ty::OpenApp(_)));
+                self.caps_memo.retain(|k, _| !k.is_symbolic());
                 caps
             }
         }
@@ -2217,6 +3048,13 @@ impl Analyzer {
     /// Whether a type reference mentions any of the enclosing declaration's type parameters (a bare
     /// parameter name anywhere in the application tree).
     fn type_ref_mentions_param(t: &pura_ast::TypeRef, param_map: &HashMap<String, u32>) -> bool {
+        if let Some(f) = &t.func {
+            return f
+                .params
+                .iter()
+                .chain(std::iter::once(&f.ret))
+                .any(|a| Self::type_ref_mentions_param(a, param_map));
+        }
         (t.args.is_empty() && param_map.contains_key(&t.name))
             || t.args
                 .iter()
@@ -2356,6 +3194,12 @@ impl Analyzer {
                     let leaf = match ty {
                         Ty::Param(k) => self.param_bound(k),
                         Ty::Error => CapabilitySet::all(),
+                        // A function type is Equatable (by value identity) and Printable (opaque
+                        // rendering), never Hashable or Comparable, whatever its components.
+                        Ty::Func(_) | Ty::OpenFunc(_) => CapabilitySet::from_slice(&[
+                            Capability::Equatable,
+                            Capability::Printable,
+                        ]),
                         prim => primitive_capabilities(prim),
                     };
                     self.caps_memo.insert(ty, leaf);
@@ -2499,6 +3343,9 @@ impl Analyzer {
         match f {
             FieldTy::Param(_) | FieldTy::Closed(_) => 1,
             FieldTy::App(_, sub) => 1 + sub.iter().map(Self::field_ty_nodes).sum::<u64>(),
+            FieldTy::Func(ps, r) => {
+                1 + ps.iter().map(Self::field_ty_nodes).sum::<u64>() + Self::field_ty_nodes(r)
+            }
         }
     }
 
@@ -2715,7 +3562,8 @@ impl Analyzer {
             self.error(
                 codes::RECURSIVE_RECORD,
                 format!(
-                    "generic type `{name}` is instantiated recursively; a finite value representation is required"
+                    "generic type `{}` is instantiated recursively; a finite value representation is required",
+                    presented(&name)
                 ),
                 span,
             );
@@ -2775,7 +3623,35 @@ impl Analyzer {
                 }
                 self.intern_instance(*base, sargs, span)
             }
+            FieldTy::Func(ps, r) => self.subst_func(ps, r, args, span, false),
         }
+    }
+
+    /// Substitutes into an open function type's components (`open`: through [`Analyzer::subst_field_open`], else
+    /// [`Analyzer::subst_field`]) and interns the result, which [`Analyzer::intern_func_type`] routes to the
+    /// concrete table or to the body-scoped open arena according to the substituted components.
+    fn subst_func(
+        &mut self,
+        ps: &[FieldTy],
+        r: &FieldTy,
+        args: &[Ty],
+        span: Span,
+        open: bool,
+    ) -> Ty {
+        let mut sp = Vec::with_capacity(ps.len());
+        for x in ps.iter().chain(std::iter::once(r)) {
+            let t = if open {
+                self.subst_field_open(x, args, span)
+            } else {
+                self.subst_field(x, args, span)
+            };
+            if t == Ty::Error {
+                return Ty::Error;
+            }
+            sp.push(t);
+        }
+        let ret = sp.pop().unwrap_or(Ty::Error);
+        self.intern_func_type(sp, ret, span)
     }
 
     /// Interns a body-scoped open application into the open-application arena, returning its
@@ -2791,15 +3667,7 @@ impl Analyzer {
         }
         // L4 depth (symbolic): `1 + the deepest argument's depth` (open-app or concrete), covering nesting
         // produced by inference/substitution, not only explicit syntax.
-        let depth = 1 + args
-            .iter()
-            .map(|a| match a {
-                Ty::OpenApp(j) => self.open_app_depths[*j as usize],
-                Ty::Instance(j) => self.instance_depths[*j as usize],
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
+        let depth = 1 + args.iter().map(|a| self.type_depth(*a)).max().unwrap_or(0);
         if self.generics_limits.check_depth(depth).is_err() {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
@@ -2852,6 +3720,7 @@ impl Analyzer {
                 // and symbolic args to the open-application universe, each depth/limit-checked.
                 self.intern_instance(*base, sargs, span)
             }
+            FieldTy::Func(ps, r) => self.subst_func(ps, r, args, span, true),
         }
     }
 
@@ -2912,10 +3781,7 @@ impl Analyzer {
     ///   created, so inference-/substitution-produced nesting (not only explicit syntax) is bounded.
     fn intern_instance(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
         // Closed-universe invariant, centralized: a symbolic argument routes to the open-application table.
-        if args
-            .iter()
-            .any(|a| matches!(a, Ty::Param(_) | Ty::OpenApp(_)))
-        {
+        if args.iter().any(|a| a.is_symbolic()) {
             return self.intern_open_app(base, args, span);
         }
         if let Some(&id) = self.instance_index.get(&(base, args.clone())) {
@@ -2926,10 +3792,7 @@ impl Analyzer {
         // inference (`Box{..Box{..}}`) or substitution is bounded, not only explicit nesting.
         let depth = 1 + args
             .iter()
-            .map(|a| match a {
-                Ty::Instance(j) => self.instance_depths[*j as usize],
-                _ => 0,
-            })
+            .map(|a| self.closed_depth(*a))
             .max()
             .unwrap_or(0);
         if self.generics_limits.check_depth(depth).is_err() {
@@ -2963,6 +3826,7 @@ impl Analyzer {
         });
         self.instance_depths.push(depth);
         self.instance_index.insert((base, args), id);
+        self.closed_order.push(ClosedTypeRef::Instance(id));
         Ty::Instance(id)
     }
 
@@ -2980,13 +3844,18 @@ impl Analyzer {
     fn apply_annotation(&mut self, ann: Option<&pura_ast::TypeRef>, init_ty: Ty) -> Ty {
         let Some(t) = ann else { return init_ty };
         let decl = self.resolve_type(t);
+        self.check_annotation(t, decl, init_ty)
+    }
+
+    /// Checks an initializer's type against the resolved annotation `decl` and returns the declared type.
+    fn check_annotation(&mut self, t: &pura_ast::TypeRef, decl: Ty, init_ty: Ty) -> Ty {
         if decl != Ty::Error && init_ty != Ty::Error && decl != init_ty {
             self.error(
                 codes::ANNOTATION_MISMATCH,
                 format!(
                     "annotation `{}` does not match initializer type `{}`",
-                    decl.name(),
-                    init_ty.name()
+                    self.ty_display(decl),
+                    self.ty_display(init_ty)
                 ),
                 t.span,
             );
@@ -3027,14 +3896,30 @@ impl Analyzer {
                 init,
                 ..
             } => {
-                let init_ty = self.infer_expr(init);
-                let decl_ty = self.apply_annotation(ty.as_ref(), init_ty);
+                // An annotated binding initialized by a generic function used as a value: the annotation is the
+                // expected type that fixes its type arguments, so it is resolved first.
+                let decl_ty = match ty.as_ref() {
+                    Some(t) if self.denotes_generic_fn_value(init) => {
+                        let decl = self.resolve_type(t);
+                        let init_ty = self.infer_expr_expecting(init, decl);
+                        self.check_annotation(t, decl, init_ty)
+                    }
+                    _ => {
+                        let init_ty = self.infer_expr(init);
+                        self.apply_annotation(ty.as_ref(), init_ty)
+                    }
+                };
                 let kind = if *mutable {
                     BindKind::Var
                 } else {
                     BindKind::Let
                 };
                 self.declare(name, decl_ty, kind);
+                if let (false, Expr::Closure(c)) = (*mutable, init) {
+                    if let Some(&sym) = self.model.decls.get(&name.id) {
+                        self.closure_bound.insert(sym, c.id);
+                    }
+                }
                 false
             }
             Stmt::Const(c) => {
@@ -3050,24 +3935,35 @@ impl Analyzer {
                 self.check_set_field(target, value);
                 false
             }
-            Stmt::If {
-                cond,
-                then_block,
-                else_branch,
-                ..
-            } => {
-                self.check_condition(cond);
-                let then_t = self.check_block(then_block);
-                let else_t = match else_branch {
-                    None => {
-                        return false;
+            Stmt::If { .. } => {
+                // An `else if` chain may be arbitrarily long: it is checked by a loop, not recursion, in the
+                // recursive order (each condition, then its block). The chain terminates (every path returns)
+                // iff every then-block terminates and it ends in an `else` block that terminates.
+                let mut all_then = true;
+                let mut cur = st;
+                loop {
+                    let Stmt::If {
+                        cond,
+                        then_block,
+                        else_branch,
+                        ..
+                    } = cur
+                    else {
+                        let tail = self.check_stmt(cur);
+                        return all_then && tail;
+                    };
+                    self.check_condition(cond);
+                    let then_t = self.check_block(then_block);
+                    all_then = all_then && then_t;
+                    match else_branch.as_deref() {
+                        None => return false,
+                        Some(ElseBranch::Block(b)) => {
+                            let else_t = self.check_block(b);
+                            return all_then && else_t;
+                        }
+                        Some(ElseBranch::If(inner)) => cur = inner,
                     }
-                    Some(eb) => match eb.as_ref() {
-                        ElseBranch::Block(b) => self.check_block(b),
-                        ElseBranch::If(inner) => self.check_stmt(inner),
-                    },
-                };
-                then_t && else_t
+                }
             }
             Stmt::While { cond, body, .. } => {
                 self.check_condition(cond);
@@ -3076,6 +3972,9 @@ impl Analyzer {
             }
             Stmt::Return { value, .. } => {
                 self.check_return(value.as_ref());
+                if let Some(v) = value {
+                    self.note_escape(v, EscapeKind::Returned);
+                }
                 true
             }
             Stmt::Expr(e) => {
@@ -3090,7 +3989,7 @@ impl Analyzer {
         if ty != Ty::Error && ty != Ty::Bool {
             self.error(
                 codes::COND_NOT_BOOL,
-                format!("condition must be `Bool`, found `{}`", ty.name()),
+                format!("condition must be `Bool`, found `{}`", self.ty_display(ty)),
                 cond.span(),
             );
         }
@@ -3101,12 +4000,19 @@ impl Analyzer {
     /// a mutation of the binding (RFC-0003 C-ALPHA-TYPE-1; mutability is binding-level, enforced here in
     /// semantic analysis, not in the bytecode verifier).
     fn check_set_field(&mut self, target: &Expr, value: &Expr) {
-        let value_ty = self.infer_expr(value);
-        // Infer (and type-check) the lvalue — reports non-record base / unknown field.
-        let target_ty = self.infer_expr(target);
+        // A generic function used as a value takes its type arguments from the field's type, so the lvalue is
+        // inferred first in that case only.
+        let (value_ty, target_ty) = if self.denotes_generic_fn_value(value) {
+            let target_ty = self.infer_expr(target);
+            (self.infer_expr_expecting(value, target_ty), target_ty)
+        } else {
+            let value_ty = self.infer_expr(value);
+            // Infer (and type-check) the lvalue — reports non-record base / unknown field.
+            (value_ty, self.infer_expr(target))
+        };
         // The root of the lvalue must be a mutable binding.
         if let Some(root) = lvalue_root(target) {
-            if let Some(res) = self.resolve(&root.name) {
+            if let Some(res) = self.resolve(&root.name, root.span) {
                 if !res.mutable {
                     self.error(
                         codes::ASSIGN_IMMUTABLE,
@@ -3124,8 +4030,8 @@ impl Analyzer {
                 codes::ASSIGN_TYPE,
                 format!(
                     "cannot assign `{}` to a field of type `{}`",
-                    value_ty.name(),
-                    target_ty.name()
+                    self.ty_display(value_ty),
+                    self.ty_display(target_ty)
                 ),
                 target.span(),
             );
@@ -3133,8 +4039,13 @@ impl Analyzer {
     }
 
     fn check_assign(&mut self, target: &Ident, value: &Expr) {
-        let value_ty = self.infer_expr(value);
-        let Some(res) = self.resolve(&target.name) else {
+        // The target's declared type is the expected type of a generic function used as a value (a pure lookup;
+        // the target is resolved and recorded below as usual).
+        let value_ty = match self.lookup(&target.name) {
+            Some(r) => self.infer_expr_expecting(value, r.ty),
+            None => self.infer_expr(value),
+        };
+        let Some(res) = self.resolve(&target.name, target.span) else {
             self.error(
                 codes::ASSIGN_UNKNOWN,
                 format!("cannot assign to unknown variable `{}`", target.name),
@@ -3157,9 +4068,9 @@ impl Analyzer {
                 codes::ASSIGN_TYPE,
                 format!(
                     "cannot assign `{}` to variable `{}` of type `{}`",
-                    value_ty.name(),
+                    self.ty_display(value_ty),
                     target.name,
-                    res.ty.name()
+                    self.ty_display(res.ty)
                 ),
                 target.span,
             );
@@ -3167,16 +4078,16 @@ impl Analyzer {
     }
 
     fn check_return(&mut self, value: Option<&Expr>) {
-        let ty = value.map_or(Ty::Unit, |e| self.infer_expr(e));
         let expected = self.current_ret;
+        let ty = value.map_or(Ty::Unit, |e| self.infer_expr_expecting(e, expected));
         if ty != Ty::Error && expected != Ty::Error && ty != expected {
             let span = value.map_or_else(|| Span::point(0), Expr::span);
             self.error(
                 codes::RETURN_TYPE,
                 format!(
                     "return type mismatch: expected `{}`, found `{}`",
-                    expected.name(),
-                    ty.name()
+                    self.ty_display(expected),
+                    self.ty_display(ty)
                 ),
                 span,
             );
@@ -3187,8 +4098,45 @@ impl Analyzer {
 
     /// Infers the type of `e` and records it in the model (keyed by the expression's `NodeId`).
     fn infer_expr(&mut self, e: &Expr) -> Ty {
+        if matches!(e, Expr::Binary { .. } | Expr::Field { .. }) {
+            return self.infer_spine(e);
+        }
         let ty = self.infer_expr_inner(e);
         self.model.expr_types.insert(e.id(), ty);
+        ty
+    }
+
+    /// Types a left spine of binary operators and field accesses (`a + b + …`, `r.a.b…`) **iteratively**. Such
+    /// a chain is built by a loop in the parser and may be arbitrarily long, so recursing along it would exhaust
+    /// the native stack. The innermost operand is typed first, then each link bottom-up — its right operand (a
+    /// binary operator) or its field — which is exactly the order of the recursive definition, so diagnostics
+    /// and recorded types are unchanged. Right operands are nested expressions, bounded by the syntax-depth
+    /// guard.
+    fn infer_spine(&mut self, top: &Expr) -> Ty {
+        let mut spine: Vec<&Expr> = Vec::new();
+        let mut cur = top;
+        loop {
+            match cur {
+                Expr::Binary { lhs, .. } => {
+                    spine.push(cur);
+                    cur = lhs;
+                }
+                Expr::Field { base, .. } => {
+                    spine.push(cur);
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        let mut ty = self.infer_expr(cur);
+        for node in spine.iter().rev() {
+            ty = match node {
+                Expr::Binary { op, rhs, span, .. } => self.infer_binary(*op, ty, rhs, *span),
+                Expr::Field { field, span, .. } => self.infer_field(ty, field, *span),
+                _ => unreachable!("only binary and field links are collected"),
+            };
+            self.model.expr_types.insert(node.id(), ty);
+        }
         ty
     }
 
@@ -3200,39 +4148,194 @@ impl Analyzer {
             Expr::Str { .. } => Ty::Str,
             Expr::Name(ident) => self.infer_name(ident),
             Expr::Unary { op, expr, span, .. } => self.infer_unary(*op, expr, *span),
-            Expr::Binary {
-                op, lhs, rhs, span, ..
-            } => self.infer_binary(*op, lhs, rhs, *span),
+            Expr::Binary { .. } | Expr::Field { .. } => {
+                unreachable!("binary and field chains are typed by `infer_spine`")
+            }
             Expr::Call {
                 id,
                 callee,
                 type_args,
                 args,
                 ..
-            } => self.infer_call(*id, callee, type_args, args),
+            } => {
+                let t = self.infer_call(*id, callee, type_args, args);
+                self.note_escapes(args, EscapeKind::PassedAsArgument);
+                t
+            }
+            Expr::Apply {
+                callee, args, span, ..
+            } => {
+                let t = self.infer_apply(callee, args, *span);
+                self.note_escapes(args, EscapeKind::PassedAsArgument);
+                t
+            }
+            Expr::GenericName {
+                id,
+                name,
+                type_args,
+                ..
+            } => self.infer_generic_name(*id, name, type_args),
             Expr::RecordLit {
                 type_name,
                 type_args,
                 fields,
                 span,
                 ..
-            } => self.infer_record_lit(type_name, type_args, fields, *span),
-            Expr::Field {
-                base, field, span, ..
-            } => self.infer_field(base, field, *span),
+            } => {
+                let t = self.infer_record_lit(type_name, type_args, fields, *span);
+                for f in fields {
+                    self.note_escape(&f.value, EscapeKind::StoredInComposite);
+                }
+                t
+            }
             Expr::EnumCtor {
                 enum_name,
                 type_args,
                 variant,
                 args,
                 ..
-            } => self.infer_enum_ctor(enum_name, type_args, variant, args),
+            } => {
+                let t = self.infer_enum_ctor(enum_name, type_args, variant, args);
+                self.note_escapes(args, EscapeKind::StoredInComposite);
+                t
+            }
             Expr::Match {
                 scrutinee,
                 arms,
                 span,
                 ..
             } => self.infer_match(scrutinee, arms, *span),
+            Expr::Closure(c) => self.infer_closure(
+                c.id,
+                c.name.as_ref(),
+                &c.params,
+                c.ret.as_ref(),
+                &c.body,
+                c.span,
+            ),
+        }
+    }
+
+    /// Types a closure literal (A2): its parameters and return type are written, so its type is
+    /// `fn(params) -> ret` (`Unit` when `-> R` is omitted). Its body is checked once, with `return` returning from
+    /// the closure; the bindings of enclosing functions and closures it uses are its captures (see
+    /// [`Analyzer::note_reference`]). The literal's own name, if any, is an immutable binding visible only inside
+    /// the body. The nesting limit (L17) is checked before the body is entered.
+    fn infer_closure(
+        &mut self,
+        id: NodeId,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        ret: Option<&pura_ast::TypeRef>,
+        body: &Block,
+        span: Span,
+    ) -> Ty {
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a closure is not a constant expression",
+                span,
+            );
+            return Ty::Error;
+        }
+        let nesting = self.closure_limits.max_closure_nesting;
+        if self.closure_frames.len() >= nesting {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!("closures are nested more than {nesting} deep"),
+                span,
+            );
+            return Ty::Error;
+        }
+        if params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "a closure has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    params.len()
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let ptys: Vec<Ty> = params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+        let rty = ret.map_or(Ty::Unit, |t| self.resolve_type(t));
+        let ty = if ptys.contains(&Ty::Error) || rty == Ty::Error {
+            Ty::Error
+        } else {
+            self.intern_func_type(ptys.clone(), rty, span)
+        };
+        let saved_ret = std::mem::replace(&mut self.current_ret, rty);
+        let floor = self.scopes.len();
+        self.closure_frames.push(ClosureFrame {
+            floor,
+            span,
+            captures: Vec::new(),
+            index: HashMap::new(),
+            over_limit: false,
+        });
+        self.push_scope(); // the literal's own name
+        let self_symbol = name.and_then(|n| {
+            self.declare(n, ty, BindKind::Let);
+            self.model.decls.get(&n.id).copied()
+        });
+        self.push_scope(); // parameters
+        for (p, t) in params.iter().zip(&ptys) {
+            self.declare(&p.name, *t, BindKind::Param);
+        }
+        let terminates = self.check_block(body);
+        if rty != Ty::Unit && rty != Ty::Error && !terminates {
+            self.error(
+                codes::MISSING_RETURN,
+                format!(
+                    "closure must return a value of type `{}` on all paths",
+                    self.ty_display(rty)
+                ),
+                span,
+            );
+        }
+        self.pop_scope();
+        self.pop_scope();
+        let frame = self.closure_frames.pop().expect("pushed above");
+        self.current_ret = saved_ret;
+        self.model.closures.insert(
+            id,
+            ClosureInfo {
+                captures: frame.captures,
+                self_symbol,
+                params: ptys,
+                ret: rty,
+                ty,
+                escapes: Vec::new(),
+            },
+        );
+        ty
+    }
+
+    /// Records an escape of the closure value `e` denotes, when it is a closure literal or an immutable binding
+    /// initialized with one (escape metadata; no effect on typing).
+    fn note_escape(&mut self, e: &Expr, kind: EscapeKind) {
+        let lit = match e {
+            Expr::Closure(c) => Some(c.id),
+            Expr::Name(ident) => self
+                .model
+                .uses
+                .get(&ident.id)
+                .and_then(|s| self.closure_bound.get(s))
+                .copied(),
+            _ => None,
+        };
+        if let Some(info) = lit.and_then(|l| self.model.closures.get_mut(&l)) {
+            info.escapes.push(EscapeSite {
+                kind,
+                span: e.span(),
+            });
+        }
+    }
+
+    fn note_escapes(&mut self, es: &[Expr], kind: EscapeKind) {
+        for e in es {
+            self.note_escape(e, kind);
         }
     }
 
@@ -3247,9 +4350,18 @@ impl Analyzer {
         variant: &Ident,
         args: &[Expr],
     ) -> Ty {
+        // A generic function used as a payload value of a non-generic enum's variant takes the declared payload type
+        // as its expected type.
         let arg_tys: Vec<(Ty, Span)> = args
             .iter()
-            .map(|a| (self.infer_expr(a), a.span()))
+            .enumerate()
+            .map(|(i, a)| {
+                let ty = match self.declared_payload_ty(enum_name, variant, i, a) {
+                    Some(t) => self.infer_expr_expecting(a, t),
+                    None => self.infer_expr(a),
+                };
+                (ty, a.span())
+            })
             .collect();
         // A1.3: a generic enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish).
         if self.generic_enum_index.contains_key(&enum_name.name) {
@@ -3320,8 +4432,8 @@ impl Analyzer {
                         i,
                         enum_name.name,
                         variant.name,
-                        pty.name(),
-                        aty.name()
+                        self.ty_display(pty),
+                        self.ty_display(*aty)
                     ),
                     *aspan,
                 );
@@ -3495,10 +4607,19 @@ impl Analyzer {
         fields: &[pura_ast::FieldInit],
         span: Span,
     ) -> Ty {
-        // Infer every field value first (records the value types regardless of the type being valid).
+        // Infer every field value first (records the value types regardless of the type being valid). A generic
+        // function used as the value of a declared field of a non-generic record takes that field's type as its
+        // expected type.
         let value_tys: Vec<(String, Ty, Span)> = fields
             .iter()
-            .map(|fi| (fi.name.name.clone(), self.infer_expr(&fi.value), fi.span))
+            .map(|fi| {
+                let expected = self.declared_field_ty(type_name, &fi.name.name, &fi.value);
+                let ty = match expected {
+                    Some(t) => self.infer_expr_expecting(&fi.value, t),
+                    None => self.infer_expr(&fi.value),
+                };
+                (fi.name.name.clone(), ty, fi.span)
+            })
             .collect();
         // A1.3: a generic record literal (`Pair { … }` inferred, or `Pair::<Int,String> { … }` turbofish).
         if self.generic_record_index.contains_key(&type_name.name) {
@@ -3554,7 +4675,11 @@ impl Analyzer {
             match value_tys.iter().find(|(n, _, _)| n == dname) {
                 None => self.error(
                     codes::RECORD_SHAPE,
-                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    format!(
+                        "missing field `{}` for record `{}`",
+                        presented(dname),
+                        type_name.name
+                    ),
                     span,
                 ),
                 Some((_, vty, vspan)) => {
@@ -3563,9 +4688,9 @@ impl Analyzer {
                             codes::RECORD_SHAPE,
                             format!(
                                 "field `{}` expects `{}`, found `{}`",
-                                dname,
-                                dty.name(),
-                                vty.name()
+                                presented(dname),
+                                self.ty_display(*dty),
+                                self.ty_display(*vty)
                             ),
                             *vspan,
                         );
@@ -3715,7 +4840,11 @@ impl Analyzer {
             match value_index.get(dname.as_str()) {
                 None => self.error(
                     codes::RECORD_SHAPE,
-                    format!("missing field `{}` for record `{}`", dname, type_name.name),
+                    format!(
+                        "missing field `{}` for record `{}`",
+                        presented(dname),
+                        type_name.name
+                    ),
                     span,
                 ),
                 Some(&(vty, vspan)) => {
@@ -3723,7 +4852,7 @@ impl Analyzer {
                         let (ev, vv) = (self.ty_display(expected), self.ty_display(vty));
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("field `{dname}` expects `{ev}`, found `{vv}`"),
+                            format!("field `{}` expects `{ev}`, found `{vv}`", presented(dname)),
                             vspan,
                         );
                     }
@@ -3737,59 +4866,96 @@ impl Analyzer {
         self.intern_instance(GenericBase::Record(gid), args, span)
     }
 
-    /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Depth-
-    /// capped so a (separately-rejected) cyclic instance cannot diverge here. 64 exceeds the ratified max
-    /// instantiation depth (L4=32), so a well-formed type always renders fully.
+    /// The type `ty` as written in source (`Pair<Int, Bool>`, `fn(Int) -> Int`), for diagnostics, under two
+    /// presentation budgets. Types are shared DAGs whose tree form can be exponentially large, so at most
+    /// [`TY_DISPLAY_NODES`] type nodes are rendered and the rest of the type is elided as `…`; this bounds the
+    /// rendering work and recursion depth. Names are as long as their declarations, so the result is also limited to
+    /// [`TY_DISPLAY_BYTES`] bytes: a longer rendering keeps its longest prefix that ends on a character boundary and
+    /// leaves room for a final `…`. No text beyond that budget is copied, and traversal stops once it is spent. A
+    /// rendering within both budgets is complete. The budgets apply to one rendering, not to a whole diagnostic or
+    /// compilation; they limit presentation only, not which names or types a program may use.
     fn ty_display(&self, ty: Ty) -> String {
-        self.ty_display_b(ty, 64)
+        let mut r = TyRendering::new(TY_DISPLAY_NODES, TY_DISPLAY_BYTES);
+        self.ty_display_into(ty, &mut r);
+        r.out
     }
 
-    fn ty_display_b(&self, ty: Ty, budget: usize) -> String {
+    fn ty_display_into(&self, ty: Ty, r: &mut TyRendering) {
+        if r.closed() {
+            return;
+        }
+        if r.nodes_left == 0 {
+            r.push(TY_ELISION);
+            return;
+        }
+        r.nodes_left -= 1;
         match ty {
-            Ty::Instance(id) if budget > 0 => {
+            Ty::Instance(id) => {
                 let inst = &self.instances[id as usize];
                 let base = match inst.base {
-                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
-                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                    GenericBase::Record(g) => &self.generic_records[g as usize].name,
+                    GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
                 };
-                let args = inst
-                    .args
-                    .iter()
-                    .map(|&a| self.ty_display_b(a, budget - 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{base}<{args}>")
+                r.push(base);
+                self.ty_display_list(&inst.args, "<", ">", r);
             }
-            Ty::Instance(_) => "<recursive>".to_string(),
-            Ty::OpenApp(id) if budget > 0 => {
+            Ty::OpenApp(id) => {
                 let open = &self.open_apps[id as usize];
                 let base = match open.base {
-                    GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
-                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+                    GenericBase::Record(g) => &self.generic_records[g as usize].name,
+                    GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
                 };
-                let args = open
-                    .args
-                    .iter()
-                    .map(|&a| self.ty_display_b(a, budget - 1))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{base}<{args}>")
+                r.push(base);
+                self.ty_display_list(&open.args, "<", ">", r);
             }
-            Ty::Record(idx) => self.records[idx as usize].name.clone(),
-            Ty::Enum(idx) => self.enums[idx as usize].name.clone(),
-            Ty::Param(k) => self
-                .current_generic_names
-                .get(k as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("<type parameter {k}>")),
-            other => other.name().to_string(),
+            Ty::Func(f) => {
+                let ft = &self.func_types[f as usize];
+                r.push("fn");
+                self.ty_display_list(&ft.params, "(", ")", r);
+                r.push(" -> ");
+                self.ty_display_into(ft.ret, r);
+            }
+            Ty::OpenFunc(f) => {
+                let ft = &self.open_funcs[f as usize];
+                r.push("fn");
+                self.ty_display_list(&ft.params, "(", ")", r);
+                r.push(" -> ");
+                self.ty_display_into(ft.ret, r);
+            }
+            Ty::Record(idx) => r.push(&self.records[idx as usize].name),
+            Ty::Enum(idx) => r.push(&self.enums[idx as usize].name),
+            Ty::Param(k) => match self.current_generic_names.get(k as usize) {
+                Some(n) => r.push(n),
+                None => r.push(&format!("<type parameter {k}>")),
+            },
+            other => r.push(other.name()),
         }
     }
 
-    /// Type-checks field access `base.field`: `base` must be a record (or generic instance) that declares
-    /// `field`; the result is the field's type (substituted, for an instance).
-    fn infer_field(&mut self, base: &Expr, field: &Ident, span: Span) -> Ty {
-        let base_ty = self.infer_expr(base);
+    /// `open` args `close`, separated by `, `; once the node budget is spent, one `…` stands for the rest. Stops as soon
+    /// as the byte budget is spent.
+    fn ty_display_list(&self, args: &[Ty], open: &str, close: &str, r: &mut TyRendering) {
+        r.push(open);
+        for (i, &a) in args.iter().enumerate() {
+            if r.closed() {
+                return;
+            }
+            if i > 0 {
+                r.push(", ");
+            }
+            if r.nodes_left == 0 {
+                r.push(TY_ELISION);
+                break;
+            }
+            self.ty_display_into(a, r);
+        }
+        r.push(close);
+    }
+
+    /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]): `base` must be
+    /// a record (or generic instance) that declares `field`; the result is the field's type (substituted, for an
+    /// instance).
+    fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
         match base_ty {
             Ty::Record(idx) => {
                 match self.records[idx as usize]
@@ -3802,7 +4968,11 @@ impl Analyzer {
                         let rname = self.records[idx as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("record `{rname}` has no field `{}`", field.name),
+                            format!(
+                                "record `{}` has no field `{}`",
+                                presented(&rname),
+                                field.name
+                            ),
                             field.span,
                         );
                         Ty::Error
@@ -3834,7 +5004,11 @@ impl Analyzer {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("record `{rname}` has no field `{}`", field.name),
+                            format!(
+                                "record `{}` has no field `{}`",
+                                presented(&rname),
+                                field.name
+                            ),
                             field.span,
                         );
                         Ty::Error
@@ -3868,7 +5042,11 @@ impl Analyzer {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
                             codes::RECORD_SHAPE,
-                            format!("record `{rname}` has no field `{}`", field.name),
+                            format!(
+                                "record `{}` has no field `{}`",
+                                presented(&rname),
+                                field.name
+                            ),
                             field.span,
                         );
                         Ty::Error
@@ -3887,8 +5065,197 @@ impl Analyzer {
         }
     }
 
+    /// Whether `e` is a bare name denoting a generic top-level function in value position (not shadowed by a
+    /// binding or a constant): the only expression whose typing uses an expected function type. A pure check.
+    fn denotes_generic_fn_value(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Name(id) => {
+                self.lookup(&id.name).is_none()
+                    && !self.func_ids.contains_key(&id.name)
+                    && self.generic_func_index.contains_key(&id.name)
+            }
+            _ => false,
+        }
+    }
+
+    /// Infers `e` with `expected` as the expected type of a generic function used as a value (a bare name); any
+    /// other expression is inferred as usual and `expected` plays no part in its typing.
+    fn infer_expr_expecting(&mut self, e: &Expr, expected: Ty) -> Ty {
+        if self.denotes_generic_fn_value(e) && self.func_parts(expected).is_some() {
+            self.expected_fn = Some(expected);
+        }
+        let ty = self.infer_expr(e);
+        self.expected_fn = None;
+        ty
+    }
+
+    /// The parameter types of a direct call's callee when they are known without inference: a binding of function
+    /// type, or a non-generic top-level function (no type arguments written). `None` otherwise. A pure lookup.
+    fn known_param_types(
+        &self,
+        callee: &Ident,
+        type_args: &[pura_ast::TypeRef],
+    ) -> Option<Vec<Ty>> {
+        if !type_args.is_empty() {
+            return None;
+        }
+        if let Some((_, r)) = self.lookup_local(&callee.name) {
+            return self.func_parts(r.ty).map(|(ps, _)| ps);
+        }
+        let fid = self.func_ids.get(&callee.name)?;
+        Some(self.model.functions.get(fid.0 as usize)?.params.clone())
+    }
+
+    /// The declared type of field `field` of the non-generic record `type_name`, when `value` is a generic function
+    /// used as a value (its expected type); `None` otherwise. A pure lookup.
+    fn declared_field_ty(&self, type_name: &Ident, field: &str, value: &Expr) -> Option<Ty> {
+        if !self.denotes_generic_fn_value(value) {
+            return None;
+        }
+        let idx = *self.record_index.get(&type_name.name)?;
+        self.records
+            .get(idx as usize)?
+            .fields
+            .iter()
+            .find(|(n, _)| n == field)
+            .map(|(_, t)| *t)
+    }
+
+    /// The declared type of payload `i` of variant `variant` of the non-generic enum `enum_name`, when `value` is a
+    /// generic function used as a value (its expected type); `None` otherwise. A pure lookup.
+    fn declared_payload_ty(
+        &self,
+        enum_name: &Ident,
+        variant: &Ident,
+        i: usize,
+        value: &Expr,
+    ) -> Option<Ty> {
+        if !self.denotes_generic_fn_value(value) {
+            return None;
+        }
+        let idx = *self.enum_index.get(&enum_name.name)?;
+        self.enums
+            .get(idx as usize)?
+            .variants
+            .iter()
+            .find(|v| v.name == variant.name)?
+            .payloads
+            .get(i)
+            .copied()
+    }
+
+    /// Infers the type arguments of generic function `geid`, named by `ident` in value position without type
+    /// arguments, from the expected function type `expected`: the declared signature is matched structurally and
+    /// exactly against it, and every type parameter must be fixed by that match. A structural mismatch, a parameter
+    /// bound to two different types, and a parameter the signature does not fix (including one that does not occur
+    /// in it) are `E0031`; there is no defaulting. The matching work is charged to the substitution budget (L7)
+    /// before each node, and fails closed when it is exhausted.
+    fn infer_generic_value_expected(&mut self, ident: &Ident, geid: u32, expected: Ty) -> Ty {
+        let def = &self.generic_funcs[geid as usize];
+        let (param_types, ret_ft, n) = (def.param_types.clone(), def.ret.clone(), def.params.len());
+        let fail = |a: &mut Self, why: String| {
+            let shown = a.ty_display(expected);
+            a.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "cannot determine the type arguments of generic function `{}` from the expected type `{shown}`: {why}",
+                    presented(&ident.name)
+                ),
+                ident.span,
+            );
+            Ty::Error
+        };
+        let Some((eps, eret)) = self.func_parts(expected) else {
+            return fail(self, "it is not a function type".to_string());
+        };
+        if eps.len() != param_types.len() {
+            return fail(
+                self,
+                format!(
+                    "it has {} parameter(s), the function has {}",
+                    eps.len(),
+                    param_types.len()
+                ),
+            );
+        }
+        let mut sol: Vec<Option<Ty>> = vec![None; n];
+        let mut stack: Vec<(&FieldTy, Ty)> = param_types
+            .iter()
+            .zip(eps)
+            .chain(std::iter::once((&ret_ft, eret)))
+            .collect();
+        while let Some((ft, t)) = stack.pop() {
+            if !self.charge_subst_work() {
+                return Ty::Error; // reported once by the budget
+            }
+            match ft {
+                FieldTy::Param(k) => match sol.get(*k as usize).copied() {
+                    Some(None) => sol[*k as usize] = Some(t),
+                    Some(Some(prev)) if prev == t => {}
+                    Some(Some(prev)) => {
+                        let (a, b) = (self.ty_display(prev), self.ty_display(t));
+                        return fail(
+                            self,
+                            format!("type parameter #{} would be both `{a}` and `{b}`", *k + 1),
+                        );
+                    }
+                    None => return Ty::Error,
+                },
+                FieldTy::Closed(Ty::Error) => return Ty::Error, // the signature was already reported
+                FieldTy::Closed(c) => {
+                    if *c != t {
+                        return fail(self, "the signature does not match it".to_string());
+                    }
+                }
+                FieldTy::App(b, sub) => {
+                    let args = match t {
+                        Ty::Instance(i) if self.instances[i as usize].base == *b => {
+                            self.instances[i as usize].args.clone()
+                        }
+                        Ty::OpenApp(j) if self.open_apps[j as usize].base == *b => {
+                            self.open_apps[j as usize].args.clone()
+                        }
+                        _ => return fail(self, "the signature does not match it".to_string()),
+                    };
+                    if args.len() != sub.len() {
+                        return fail(self, "the signature does not match it".to_string());
+                    }
+                    stack.extend(sub.iter().zip(args));
+                }
+                FieldTy::Func(ps, r) => {
+                    let Some((tps, tr)) = self.func_parts(t) else {
+                        return fail(self, "the signature does not match it".to_string());
+                    };
+                    if tps.len() != ps.len() {
+                        return fail(self, "the signature does not match it".to_string());
+                    }
+                    stack.extend(ps.iter().zip(tps));
+                    stack.push((r, tr));
+                }
+            }
+        }
+        let mut targs = Vec::with_capacity(n);
+        for (k, t) in sol.iter().enumerate() {
+            match t {
+                Some(t) => targs.push(*t),
+                None => {
+                    return fail(
+                        self,
+                        format!(
+                            "type parameter #{} is not fixed by the signature; use `{}::<…>`",
+                            k + 1,
+                            presented(&ident.name)
+                        ),
+                    )
+                }
+            }
+        }
+        self.finish_generic_value(ident.id, &ident.name, ident.span, geid, targs, &[])
+    }
+
     fn infer_name(&mut self, ident: &Ident) -> Ty {
-        match self.resolve(&ident.name) {
+        // Lexical resolution: local → parameter → top-level `const` → top-level function → native.
+        match self.resolve(&ident.name, ident.span) {
             Some(res) => {
                 if self.const_depth > 0 && !res.is_global_const {
                     self.error(
@@ -3902,10 +5269,270 @@ impl Analyzer {
                 res.ty
             }
             None => {
+                // A top-level function name in value position is its function value (A2).
+                if let Some(&fid) = self.func_ids.get(&ident.name) {
+                    if self.const_depth > 0 {
+                        self.error(
+                            codes::NON_CONST,
+                            format!(
+                                "function value `{}` is not a constant expression",
+                                ident.name
+                            ),
+                            ident.span,
+                        );
+                    }
+                    let sig = &self.model.functions[fid.0 as usize];
+                    let (params, ret) = (sig.params.clone(), sig.ret);
+                    if params.contains(&Ty::Error) || ret == Ty::Error {
+                        return Ty::Error;
+                    }
+                    let ty = self.intern_func_type(params, ret, ident.span);
+                    if ty != Ty::Error {
+                        self.model
+                            .func_values
+                            .insert(ident.id, FuncValueRef::Plain(fid));
+                    }
+                    return ty;
+                }
+                if let Some(&geid) = self.generic_func_index.get(&ident.name) {
+                    // Without explicit type arguments a generic function value is accepted only when an expected
+                    // function type fixes every type parameter.
+                    if self.const_depth > 0 {
+                        self.error(
+                            codes::NON_CONST,
+                            format!(
+                                "function value `{}` is not a constant expression",
+                                ident.name
+                            ),
+                            ident.span,
+                        );
+                    }
+                    if let Some(expected) = self.expected_fn.take() {
+                        return self.infer_generic_value_expected(ident, geid, expected);
+                    }
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "cannot determine the type arguments of generic function `{}` used as a value: no expected function type fixes them; use `{}::<…>`",
+                            ident.name, ident.name
+                        ),
+                        ident.span,
+                    );
+                    return Ty::Error;
+                }
                 self.error(
                     codes::UNRESOLVED_NAME,
                     format!("cannot find `{}` in this scope", ident.name),
                     ident.span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// Type-checks `name::<T, …>` in value position (A2): the name must resolve (lexically) to a generic
+    /// top-level function; the type arguments are explicit, closed, of the right count, and satisfy the
+    /// declared bounds. The value is the generic function's plain function value under those arguments, typed
+    /// by its substituted signature.
+    fn infer_generic_name(
+        &mut self,
+        node: NodeId,
+        name: &Ident,
+        type_args: &[pura_ast::TypeRef],
+    ) -> Ty {
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                format!(
+                    "function value `{}` is not a constant expression",
+                    name.name
+                ),
+                name.span,
+            );
+        }
+        // A name with explicit type arguments resolves in the call-position order: the innermost lexical binding
+        // (which takes no type arguments), then a top-level function, then a top-level const — so a generic
+        // function wins over a same-named const, as `name::<T>(…)` does.
+        if let Some(res) = self.resolve_local(&name.name, name.span) {
+            // A binding shadows a same-named function; a value takes no type arguments.
+            self.model.uses.insert(name.id, res.symbol);
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!("`{}` is a value and takes no type arguments", name.name),
+                name.span,
+            );
+            return Ty::Error;
+        }
+        let Some(&geid) = self.generic_func_index.get(&name.name) else {
+            if self.func_ids.contains_key(&name.name) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "function `{}` is not generic and takes no type arguments",
+                        name.name
+                    ),
+                    name.span,
+                );
+            } else if let Some(res) = self.resolve(&name.name, name.span) {
+                // A top-level const: a value, which takes no type arguments.
+                self.model.uses.insert(name.id, res.symbol);
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!("`{}` is a value and takes no type arguments", name.name),
+                    name.span,
+                );
+            } else {
+                self.error(
+                    codes::UNRESOLVED_NAME,
+                    format!("cannot find `{}` in this scope", name.name),
+                    name.span,
+                );
+            }
+            return Ty::Error;
+        };
+        let bounds = self.generic_funcs[geid as usize].params.clone();
+        if type_args.len() != bounds.len() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "generic function `{}` expects {} type argument(s), found {}",
+                    name.name,
+                    bounds.len(),
+                    type_args.len()
+                ),
+                name.span,
+            );
+            return Ty::Error;
+        }
+        let targs: Vec<Ty> = type_args.iter().map(|t| self.resolve_type(t)).collect();
+        if targs.contains(&Ty::Error) {
+            return Ty::Error;
+        }
+        let spans: Vec<Span> = type_args.iter().map(|t| t.span).collect();
+        self.finish_generic_value(node, &name.name, name.span, geid, targs, &spans)
+    }
+
+    /// The value of generic function `geid` under the type arguments `targs` (explicit, or inferred from an expected
+    /// type): each argument must satisfy its parameter's bounds (reported at `spans[i]`, else at `span`); the value
+    /// is typed by the substituted signature — a closed function type, or an open one inside a generic body — and
+    /// recorded for lowering.
+    fn finish_generic_value(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        span: Span,
+        geid: u32,
+        targs: Vec<Ty>,
+        spans: &[Span],
+    ) -> Ty {
+        let bounds = self.generic_funcs[geid as usize].params.clone();
+        let mut ok = true;
+        for (i, (&targ, &need)) in targs.iter().zip(bounds.iter()).enumerate() {
+            if !need.is_subset_of(self.ty_capabilities(targ)) {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "type argument #{} of `{}` does not satisfy its declared bounds",
+                        i + 1,
+                        presented(name)
+                    ),
+                    spans.get(i).copied().unwrap_or(span),
+                );
+                ok = false;
+            }
+        }
+        if !ok {
+            return Ty::Error;
+        }
+        let param_types = self.generic_funcs[geid as usize].param_types.clone();
+        let ret_ft = self.generic_funcs[geid as usize].ret.clone();
+        let params: Vec<Ty> = param_types
+            .iter()
+            .map(|p| self.subst_field(p, &targs, span))
+            .collect();
+        let ret = self.subst_field(&ret_ft, &targs, span);
+        if params.contains(&Ty::Error) || ret == Ty::Error {
+            return Ty::Error;
+        }
+        let ty = self.intern_func_type(params, ret, span);
+        if ty != Ty::Error {
+            self.model
+                .func_values
+                .insert(node, FuncValueRef::Generic(GenericFuncId(geid), targs));
+        }
+        ty
+    }
+
+    /// Checks the arguments of a call through a function value of type `fn(params) -> ret` (closed or open) and
+    /// returns `ret`.
+    fn check_indirect_args(
+        &mut self,
+        ft: FuncTypeData,
+        what: &str,
+        args: &[Expr],
+        arg_tys: &[Ty],
+        span: Span,
+    ) -> Ty {
+        if ft.params.len() != arg_tys.len() {
+            self.error(
+                codes::ARITY,
+                format!(
+                    "{what} expects {} argument(s), found {}",
+                    ft.params.len(),
+                    arg_tys.len()
+                ),
+                span,
+            );
+            return ft.ret;
+        }
+        for (i, (expected, got)) in ft.params.iter().zip(arg_tys.iter()).enumerate() {
+            if *expected != Ty::Error && *got != Ty::Error && expected != got {
+                let (ev, gv) = (self.ty_display(*expected), self.ty_display(*got));
+                self.error(
+                    codes::ARG_TYPE,
+                    format!("argument {} of {what} expects `{ev}`, found `{gv}`", i + 1),
+                    args[i].span(),
+                );
+            }
+        }
+        ft.ret
+    }
+
+    /// Type-checks a call whose callee is an arbitrary postfix expression (A2): the callee must have a function
+    /// type; the arguments must match its parameters; the result is its return type.
+    fn infer_apply(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
+        let callee_ty = self.infer_expr(callee);
+        let expected = self.func_parts(callee_ty).map(|(ps, _)| ps);
+        let arg_tys: Vec<Ty> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match expected.as_ref().and_then(|e| e.get(i)) {
+                Some(t) => self.infer_expr_expecting(a, *t),
+                None => self.infer_expr(a),
+            })
+            .collect();
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a function call is not a constant expression",
+                span,
+            );
+        }
+        match self.func_parts(callee_ty) {
+            Some((params, ret)) => self.check_indirect_args(
+                FuncTypeData { params, ret },
+                "the called function value",
+                args,
+                &arg_tys,
+                span,
+            ),
+            None if callee_ty == Ty::Error => Ty::Error,
+            None => {
+                let shown = self.ty_display(callee_ty);
+                self.error(
+                    codes::NOT_CALLABLE,
+                    format!("a value of type `{shown}` is not callable"),
+                    callee.span(),
                 );
                 Ty::Error
             }
@@ -3937,8 +5564,9 @@ impl Analyzer {
         }
     }
 
-    fn infer_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Ty {
-        let lt = self.infer_expr(lhs);
+    /// The type of `lhs op rhs`, given the already-inferred type `lt` of the left operand (see
+    /// [`Self::infer_spine`]); the right operand is inferred here, after the left one.
+    fn infer_binary(&mut self, op: BinOp, lt: Ty, rhs: &Expr, span: Span) -> Ty {
         let rt = self.infer_expr(rhs);
         if lt == Ty::Error || rt == Ty::Error {
             // Still produce the operator's nominal result type to limit cascades.
@@ -4027,8 +5655,8 @@ impl Analyzer {
                             codes::MATCH_ARM_TYPE,
                             format!(
                                 "match arms have incompatible result types: `{}` and `{}`",
-                                prev.name(),
-                                bty.name()
+                                self.ty_display(prev),
+                                self.ty_display(bty)
                             ),
                             arm.span,
                         );
@@ -4099,7 +5727,7 @@ impl Analyzer {
                 codes::MATCH_PATTERN,
                 format!(
                     "{litname} literal pattern does not match scrutinee type `{}`",
-                    ety.name()
+                    self.ty_display(ety)
                 ),
                 span,
             );
@@ -4129,8 +5757,9 @@ impl Analyzer {
                 return NPat::Variant(tag as u16, Vec::new());
             }
         }
-        // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param.
-        if let Some(res) = self.resolve(&ident.name) {
+        // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param. A pure
+        // lookup: a binding pattern that shadows an outer `let` references nothing.
+        if let Some(res) = self.lookup_pattern_const(&ident.name, ident.span) {
             if self.model.symbol(res.symbol).kind == SymbolKind::Const {
                 if ety != Ty::Error && res.ty != Ty::Error && res.ty != ety {
                     self.error(
@@ -4138,8 +5767,8 @@ impl Analyzer {
                         format!(
                             "constant `{}` of type `{}` does not match scrutinee type `{}`",
                             ident.name,
-                            res.ty.name(),
-                            ety.name()
+                            self.ty_display(res.ty),
+                            self.ty_display(ety)
                         ),
                         ident.span,
                     );
@@ -4292,13 +5921,69 @@ impl Analyzer {
         args: &[Expr],
     ) -> Ty {
         let arg_spans: Vec<Span> = args.iter().map(pura_ast::Expr::span).collect();
-        let arg_tys: Vec<Ty> = args.iter().map(|a| self.infer_expr(a)).collect();
+        // An argument that is a generic function used as a value takes the parameter's type as its expected type
+        // when the callee's parameter types are known without inference (a binding of function type, or a
+        // non-generic function).
+        let expected = if args.iter().any(|a| self.denotes_generic_fn_value(a)) {
+            self.known_param_types(callee, type_args)
+        } else {
+            None
+        };
+        let arg_tys: Vec<Ty> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match expected.as_ref().and_then(|e| e.get(i)) {
+                Some(t) => self.infer_expr_expecting(a, *t),
+                None => self.infer_expr(a),
+            })
+            .collect();
         if self.const_depth > 0 {
             self.error(
                 codes::NON_CONST,
                 "a function call is not a constant expression",
                 callee.span,
             );
+        }
+        // A2 lexical call resolution: the innermost binding wins, exactly as for a value reference. A local or
+        // parameter named like the callee shadows every top-level function of that name: a binding of a
+        // function type is called through its value; any other binding is not callable (`E0007`) — there is
+        // never a fallback to a same-named top-level function.
+        if let Some(res) = self.resolve_local(&callee.name, callee.span) {
+            self.model.uses.insert(callee.id, res.symbol);
+            if !type_args.is_empty() {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!("`{}` is a value and takes no type arguments", callee.name),
+                    callee.span,
+                );
+                return Ty::Error;
+            }
+            return match (self.func_parts(res.ty), res.ty) {
+                (Some((params, ret)), _) => {
+                    self.model.calls.insert(call_id, Callable::Indirect);
+                    let what = format!("`{}`", callee.name);
+                    self.check_indirect_args(
+                        FuncTypeData { params, ret },
+                        &what,
+                        args,
+                        &arg_tys,
+                        callee.span,
+                    )
+                }
+                (None, Ty::Error) => Ty::Error,
+                (None, other) => {
+                    let shown = self.ty_display(other);
+                    self.error(
+                        codes::NOT_CALLABLE,
+                        format!(
+                            "`{}` is not callable: it is a value of type `{shown}`",
+                            callee.name
+                        ),
+                        callee.span,
+                    );
+                    Ty::Error
+                }
+            };
         }
         // A1.3: a call to a generic function (`id(5)` inferred, or `id::<Int>(5)` turbofish).
         if self.generic_func_index.contains_key(&callee.name) {
@@ -4345,8 +6030,8 @@ impl Analyzer {
                             "argument {} of `{}` expects `{}`, found `{}`",
                             i + 1,
                             callee.name,
-                            expected.name(),
-                            got.name()
+                            self.ty_display(*expected),
+                            self.ty_display(*got)
                         ),
                         args[i].span(),
                     );
@@ -4354,9 +6039,10 @@ impl Analyzer {
             }
             return ret;
         }
-        // A name that resolves to a value binding (local, parameter, or global const) is not
-        // callable — report it loudly rather than silently falling through to a native builtin.
-        if self.resolve(&callee.name).is_some() {
+        // A top-level `const` (never of a function type: a function value is not a constant expression) is
+        // not callable — report it loudly rather than silently falling through to a native builtin.
+        if let Some(res) = self.resolve(&callee.name, callee.span) {
+            self.model.uses.insert(callee.id, res.symbol);
             self.error(
                 codes::NOT_CALLABLE,
                 format!("`{}` is a value, not a function", callee.name),
@@ -4570,8 +6256,8 @@ impl Analyzer {
                     format!(
                         "argument {} of native `{name}` expects `{}`, found `{}`",
                         i + 1,
-                        expected.name(),
-                        got.name()
+                        self.ty_display(*expected),
+                        self.ty_display(got)
                     ),
                     args[i].span(),
                 );
@@ -4584,7 +6270,7 @@ impl Analyzer {
                         codes::ARG_TYPE,
                         format!(
                             "native `{name}` cannot format a value of type `{}`",
-                            got.name()
+                            self.ty_display(*got)
                         ),
                         args[i].span(),
                     );
@@ -4596,7 +6282,7 @@ impl Analyzer {
     fn operand_error(&mut self, msg: &str, t: Ty, span: Span) {
         self.error(
             codes::OPERAND_TYPE,
-            format!("{msg}, found `{}`", t.name()),
+            format!("{msg}, found `{}`", self.ty_display(t)),
             span,
         );
     }
@@ -4607,8 +6293,8 @@ impl Analyzer {
             format!(
                 "operator `{}` cannot be applied to `{}` and `{}`",
                 op.as_str(),
-                lt.name(),
-                rt.name()
+                self.ty_display(lt),
+                self.ty_display(rt)
             ),
             span,
         );
@@ -5266,7 +6952,7 @@ mod tests {
         for inst in m.instances() {
             for &arg in &inst.args {
                 assert!(
-                    !matches!(arg, Ty::Param(_) | Ty::OpenApp(_)),
+                    !arg.is_symbolic(),
                     "the concrete universe must never hold open/body-scoped args; found {arg:?}"
                 );
             }
@@ -5321,7 +7007,7 @@ mod tests {
         for inst in m.instances() {
             for &a in &inst.args {
                 assert!(
-                    !matches!(a, Ty::Param(_) | Ty::OpenApp(_)),
+                    !a.is_symbolic(),
                     "concrete instance universe must never hold a symbolic argument; found {a:?} in {inst:?}"
                 );
             }
@@ -7093,6 +8779,19 @@ mod tests {
                         walk_expr(a, out);
                     }
                 }
+                Expr::Apply {
+                    id, callee, args, ..
+                } => {
+                    out.push(*id);
+                    walk_expr(callee, out);
+                    for a in args {
+                        walk_expr(a, out);
+                    }
+                }
+                Expr::GenericName { id, name, .. } => {
+                    out.push(*id);
+                    out.push(name.id);
+                }
                 Expr::RecordLit {
                     id,
                     type_name,
@@ -7142,6 +8841,16 @@ mod tests {
                             MatchBody::Block(b) => walk_block(b, out),
                         }
                     }
+                }
+                Expr::Closure(c) => {
+                    out.push(c.id);
+                    if let Some(n) = &c.name {
+                        out.push(n.id);
+                    }
+                    for p in &c.params {
+                        out.push(p.name.id);
+                    }
+                    walk_block(&c.body, out);
                 }
             }
         }
@@ -7316,7 +9025,7 @@ mod tests {
         let target = m.calls.values().next().copied().unwrap();
         match target {
             Callable::Func(fid) => assert_eq!(m.function(fid).name, "f"),
-            Callable::Native(_) => panic!("expected a Pura function"),
+            Callable::Native(_) | Callable::Indirect => panic!("expected a Pura function"),
         }
     }
 
@@ -7328,7 +9037,7 @@ mod tests {
         let target = m.calls.values().next().copied().unwrap();
         match target {
             Callable::Func(fid) => assert_eq!(m.function(fid).name, "f"),
-            Callable::Native(_) => panic!("expected recursion into `f`"),
+            Callable::Native(_) | Callable::Indirect => panic!("expected recursion into `f`"),
         }
     }
 
@@ -7433,6 +9142,401 @@ mod tests {
         assert!(
             analysis.model.is_some(),
             "a warning must not suppress the model"
+        );
+    }
+}
+
+#[cfg(test)]
+mod closure_tests {
+    use super::*;
+
+    fn analyze_with(src: &str, limits: ClosureLimits) -> Analysis {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.closure_limits = limits;
+        a.run(&p.program);
+        let model = if a.diags.has_errors() {
+            None
+        } else {
+            Some(a.model)
+        };
+        Analysis {
+            diagnostics: a.diags,
+            model,
+        }
+    }
+
+    fn ids(src: &str, limits: ClosureLimits) -> Vec<String> {
+        analyze_with(src, limits).diagnostics.semantic_ids()
+    }
+
+    fn model(src: &str) -> SemanticModel {
+        analyze_with(src, ClosureLimits::DEFAULT)
+            .model
+            .expect("a valid program")
+    }
+
+    fn the_closures(m: &SemanticModel) -> Vec<&ClosureInfo> {
+        let mut v: Vec<(&NodeId, &ClosureInfo)> = m.closures.iter().collect();
+        v.sort_by_key(|(id, _)| id.0);
+        v.into_iter().map(|(_, c)| c).collect()
+    }
+
+    #[test]
+    fn the_closure_limits_have_their_specified_defaults() {
+        assert_eq!(ClosureLimits::DEFAULT.max_captures_per_closure, 256);
+        assert_eq!(ClosureLimits::DEFAULT.max_closure_nesting, 64);
+        assert_eq!(ClosureLimits::DEFAULT.max_capture_analysis_work, 1 << 20);
+    }
+
+    /// A closure capturing `n` distinct `let` bindings.
+    fn capturing(n: usize) -> String {
+        let mut s = String::from("fn main() {\n");
+        for i in 0..n {
+            s.push_str(&format!("    let v{i} = {i}\n"));
+        }
+        s.push_str("    let f = fn() -> Int {\n        let t = 0");
+        for i in 0..n {
+            s.push_str(&format!(" + v{i}"));
+        }
+        s.push_str("\n        return t\n    }\n}\n");
+        s
+    }
+
+    #[test]
+    fn captures_per_closure_are_limited_exactly_at_the_default() {
+        assert!(ids(&capturing(256), ClosureLimits::DEFAULT).is_empty());
+        assert_eq!(
+            ids(&capturing(257), ClosureLimits::DEFAULT),
+            vec!["semantic:E0033".to_string()]
+        );
+        let m = model(&capturing(256));
+        assert_eq!(the_closures(&m)[0].captures.len(), 256);
+    }
+
+    /// `depth` closure literals nested in one another.
+    fn nested(depth: usize) -> String {
+        format!(
+            "fn main() {{\n    let f = {}1\n{}}}\n",
+            "fn() -> Int {\n let g = ".repeat(depth),
+            " return 1\n }\n".repeat(depth)
+        )
+    }
+
+    #[test]
+    fn closure_nesting_is_limited_exactly_at_the_default() {
+        assert!(ids(&nested(64), ClosureLimits::DEFAULT).is_empty());
+        assert_eq!(
+            ids(&nested(65), ClosureLimits::DEFAULT),
+            vec!["semantic:E0033".to_string()]
+        );
+    }
+
+    #[test]
+    fn capture_analysis_work_is_charged_exactly() {
+        // fn main() { let a = 1; let f = fn() -> Int { return a } }: inside the body, `a` crosses one boundary
+        // (2 units) and is captured (1 unit): 3 units in total.
+        let src = "fn main() {\n    let a = 1\n    let f = fn() -> Int { return a }\n}\n";
+        let lim = |w: u64| ClosureLimits {
+            max_capture_analysis_work: w,
+            ..ClosureLimits::DEFAULT
+        };
+        assert!(ids(src, lim(3)).is_empty());
+        assert_eq!(ids(src, lim(2)), vec!["semantic:E0033".to_string()]);
+        // Two levels: the inner use crosses two boundaries (3 units) and is captured by both closures (2 units),
+        // the outer closure's own name lookup of `g` is local (1 unit): 6 units.
+        let src2 = "fn main() {\n    let a = 1\n    let f = fn() -> Int {\n        let g = fn() -> Int { return a }\n        return g()\n    }\n}\n";
+        assert!(ids(src2, lim(6)).is_empty());
+        assert_eq!(ids(src2, lim(5)), vec!["semantic:E0033".to_string()]);
+        // A lookup that finds no local binding (a top-level function here) is charged too: 1 unit.
+        let src3 = "fn top() -> Int { return 1 }\nfn main() {\n    let f = fn() -> Int { return top() }\n}\n";
+        assert!(ids(src3, lim(1)).is_empty());
+        assert_eq!(ids(src3, lim(0)), vec!["semantic:E0033".to_string()]);
+        // Outside closures nothing is charged.
+        assert!(ids("fn main() { let a = 1; let b = a }", lim(0)).is_empty());
+    }
+
+    #[test]
+    fn a_nested_closure_captures_through_every_enclosing_closure() {
+        let m = model(
+            "fn main() {\n    let a = 1\n    let b = 2\n    let f = fn() -> Int {\n        let g = fn() -> Int { return a + b }\n        return g()\n    }\n}\n",
+        );
+        let cs = the_closures(&m);
+        let names = |c: &ClosureInfo| -> Vec<String> {
+            c.captures
+                .iter()
+                .map(|s| m.symbol(*s).name.clone())
+                .collect()
+        };
+        // The outer literal (smaller node id is the inner one, created first) — find by capture count.
+        assert!(cs.iter().all(|c| names(c) == vec!["a", "b"]), "{cs:?}");
+    }
+
+    #[test]
+    fn local_constants_and_top_level_items_are_not_captured() {
+        let m = model(
+            "const K = 1\nfn top() -> Int { return 2 }\nfn main() {\n    const L = 3\n    let f = fn() -> Int { return K + L + top() }\n}\n",
+        );
+        assert!(the_closures(&m)[0].captures.is_empty());
+    }
+
+    #[test]
+    fn the_own_name_is_bound_inside_the_body_only() {
+        let m = model("fn main() {\n    let f = fn me() -> Int { return 1 }\n}\n");
+        assert!(the_closures(&m)[0].self_symbol.is_some());
+        assert_eq!(
+            ids(
+                "fn main() {\n    let f = fn me() -> Int { return 1 }\n    let g = me\n}\n",
+                ClosureLimits::DEFAULT
+            ),
+            vec!["semantic:E0006".to_string()]
+        );
+    }
+
+    /// Analyzes `src`, returning the semantic ids, the capability-derivation work spent and the analyzer.
+    fn run_counting(src: &str) -> (Vec<String>, u64, Analyzer) {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        (a.diags.semantic_ids(), a.caps_work, a)
+    }
+
+    #[test]
+    fn a_captured_var_becomes_a_cell_only_when_its_type_is_function_free() {
+        let (ids, _, a) = run_counting(
+            "fn main() {\n    var n = 0\n    var m = 1\n    let f = fn() -> Int { return n }\n}\n",
+        );
+        assert!(ids.is_empty(), "{ids:?}");
+        let cells: Vec<String> = a
+            .model
+            .cell_vars
+            .iter()
+            .map(|s| a.model.symbol(*s).name.clone())
+            .collect();
+        assert_eq!(cells, vec!["n"], "only the captured var is a cell");
+        // A function-typed var used twice in a closure: one diagnostic for the binding.
+        let (ids, _, _) = run_counting(
+            "fn main() {\n    var f = fn() -> Int { return 1 }\n    let g = fn() -> Int { return f() + f() }\n}\n",
+        );
+        assert_eq!(ids, vec!["semantic:E0032".to_string()]);
+    }
+
+    #[test]
+    fn function_freedom_is_charged_per_node_reference_and_memo_lookup() {
+        // The capability-derivation work of a program without captured vars, and with one or two captured vars of
+        // type `R { a: Int, b: Int }`: the first classification costs the type node (1) + the memo lookup of `R` (1),
+        // then `R`'s two slot nodes (2) = 4; the second hits the memo: node (1) + lookup (1) = 2.
+        let base = "record R { a: Int, b: Int }\nfn main() {\n    var r = R { a: 1, b: 2 }\n    var q = R { a: 1, b: 2 }\n";
+        let none = format!("{base}}}\n");
+        let one = format!("{base}    let f = fn() -> Int {{ return r.a }}\n}}\n");
+        let two = format!("{base}    let f = fn() -> Int {{ return r.a + q.b }}\n}}\n");
+        let (i0, w0, _) = run_counting(&none);
+        let (i1, w1, _) = run_counting(&one);
+        let (i2, w2, _) = run_counting(&two);
+        assert!(i0.is_empty() && i1.is_empty() && i2.is_empty());
+        assert_eq!((w1 - w0, w2 - w1), (4, 2));
+    }
+
+    #[test]
+    fn escape_sites_are_recorded() {
+        let m = model(
+            "record Box { f: fn() -> Int }\nfn take(f: fn() -> Int) -> Int { return f() }\nfn mk() -> fn() -> Int {\n    let f = fn() -> Int { return 1 }\n    let b = Box { f: f }\n    let x = take(f)\n    return f\n}\nfn main() {}\n",
+        );
+        let kinds: Vec<EscapeKind> = the_closures(&m)[0].escapes.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EscapeKind::StoredInComposite,
+                EscapeKind::PassedAsArgument,
+                EscapeKind::Returned
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod generic_value_tests {
+    use super::*;
+
+    /// Runs the analysis with the given generics limits; returns the diagnostics' ids, the model (when valid) and
+    /// the substitution work (L7) consumed.
+    fn run_with(
+        src: &str,
+        limits: crate::generics::GenericsLimits,
+    ) -> (Vec<String>, Option<SemanticModel>, u64) {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET, limits);
+        a.run(&p.program);
+        let work = a.subst_work;
+        let ids = a.diags.semantic_ids();
+        let model = (!a.diags.has_errors()).then_some(a.model);
+        (ids, model, work)
+    }
+
+    fn run(src: &str) -> (Vec<String>, Option<SemanticModel>, u64) {
+        run_with(src, crate::generics::GenericsLimits::DEFAULT)
+    }
+
+    const OPEN: &str = "record Box<T> { v: T }\n\
+        fn ap<T>(f: fn(T) -> T, x: T) -> T { return f(x) }\n\
+        fn twice<T>(f: fn(T) -> T) -> fn(T) -> T { return fn(x: T) -> T { return f(f(x)) } }\n\
+        fn ident<T>(x: T) -> T { return x }\n\
+        fn wrap<T>(x: T) -> fn(Box<T>) -> Box<T> { return ident::<Box<T>> }\n\
+        fn boxed<T>(f: fn(T) -> T) -> Box<fn(T) -> T> { return Box { v: f } }\n\
+        fn inc(x: Int) -> Int { return x + 1 }\n\
+        fn main() { let t = twice::<Int>(inc)\n let w = wrap::<Bool>(true)\n print(ap::<Int>(t, 1)) }\n";
+
+    #[test]
+    fn open_function_types_stay_in_their_generic_body() {
+        // Every function type of the concrete table has closed components; every open one lives in the arena of the
+        // generic function whose body or signature names it.
+        let (ids, model, _) = run(OPEN);
+        assert!(ids.is_empty(), "{ids:?}");
+        let m = model.expect("valid");
+        for f in m.func_types() {
+            for c in f.params.iter().chain(std::iter::once(&f.ret)) {
+                assert!(!c.is_symbolic(), "a concrete function type holds {c:?}");
+            }
+        }
+        for i in m.instances() {
+            assert!(
+                i.args.iter().all(|a| !a.is_symbolic()),
+                "a concrete instance holds a symbolic argument: {:?}",
+                i.args
+            );
+        }
+        let names: Vec<(&str, usize)> = m
+            .generic_funcs()
+            .iter()
+            .map(|g| (g.name.as_str(), g.open_funcs.len()))
+            .collect();
+        // ap: fn(T) -> T. twice: fn(T) -> T (shared by the signature, the closure and its type). ident: none.
+        // wrap: fn(Box<T>) -> Box<T> (the return type and the value's type are one entry). boxed: fn(T) -> T, also as
+        // the argument of the open application `Box<fn(T) -> T>`.
+        assert_eq!(
+            names,
+            vec![
+                ("ap", 1),
+                ("twice", 1),
+                ("ident", 0),
+                ("wrap", 1),
+                ("boxed", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_captured_var_of_open_type_is_rejected_once_per_binding() {
+        let src = "record Box<T> { v: T }\n\
+            fn a<T>(x: T) -> fn() -> T { var y = x\n return fn() -> T { return y + y } }\n\
+            fn c<T>(x: Box<T>) -> fn() -> Box<T> { var y = x\n return fn() -> Box<T> { let z = y\n return y } }\n\
+            fn d<T>(f: fn(T) -> T) -> fn() -> Unit { var g = f\n return fn() { g = f } }\n\
+            fn e<T>(x: T) -> fn() -> Int { var n = 0\n return fn() -> Int { n = n + 1\n return n } }\n\
+            fn main() {}\n";
+        let (ids, _, _) = run(src);
+        let e32 = ids.iter().filter(|i| *i == "semantic:E0032").count();
+        // `a` (T; `y` read twice), `c` (Box<T>; read twice) and `d` (fn(T) -> T): one each. `e` captures an `Int`.
+        assert_eq!(e32, 3, "{ids:?}");
+    }
+
+    #[test]
+    fn an_inferred_generic_function_value_is_recorded_with_its_type_arguments() {
+        let src = "fn pair<A, B>(a: A, b: B) -> A { return a }\n\
+            fn main() { let q: fn(Int, Bool) -> Int = pair\n print(q(1, true)) }\n";
+        let (ids, model, _) = run(src);
+        assert!(ids.is_empty(), "{ids:?}");
+        let m = model.expect("valid");
+        let vals: Vec<&FuncValueRef> = m.func_values.values().collect();
+        assert_eq!(vals.len(), 1);
+        assert!(
+            matches!(vals[0], FuncValueRef::Generic(_, t) if t == &vec![Ty::Int, Ty::Bool]),
+            "{vals:?}"
+        );
+    }
+
+    #[test]
+    fn expected_type_matching_is_charged_to_l7_before_the_work() {
+        // Inferring `ident`'s type argument from `fn(Int) -> Int` examines the two signature nodes (parameter and
+        // return): exactly 2 more units than the same value with explicit type arguments.
+        let inferred =
+            "fn ident<T>(x: T) -> T { return x }\nfn main() { let a: fn(Int) -> Int = ident }\n";
+        let explicit =
+            "fn ident<T>(x: T) -> T { return x }\nfn main() { let a: fn(Int) -> Int = ident::<Int> }\n";
+        let (i1, _, w_inf) = run(inferred);
+        let (i2, _, w_exp) = run(explicit);
+        assert!(i1.is_empty() && i2.is_empty(), "{i1:?} {i2:?}");
+        assert_eq!(w_inf - w_exp, 2);
+        // With exactly that work the program is accepted; with one unit less the analysis fails closed (one budget
+        // diagnostic), never accepting a partial match.
+        let lim = |n: u64| crate::generics::GenericsLimits {
+            max_substitution_work: n,
+            ..crate::generics::GenericsLimits::DEFAULT
+        };
+        let (ok_ids, ok_model, _) = run_with(inferred, lim(w_inf));
+        assert!(ok_ids.is_empty() && ok_model.is_some(), "{ok_ids:?}");
+        let (bad_ids, bad_model, _) = run_with(inferred, lim(w_inf - 1));
+        assert_eq!(bad_ids, vec!["semantic:E0031".to_string()]);
+        assert!(bad_model.is_none());
+    }
+}
+
+#[cfg(test)]
+mod ff_recursion_tests {
+    use super::*;
+
+    #[test]
+    fn a_captured_var_of_a_recursive_record_reports_only_the_recursion() {
+        // `A` contains itself: E0024. Classifying the captured `var y: A` meets `A` while it is being examined and stops
+        // there (not function-free), so no capability-derivation budget is exhausted and no second diagnostic appears.
+        let src = "record A { n: Int, a: A }\n\
+            fn mk(v: A) -> fn() -> Int {\n    var y = v\n    return fn() -> Int { return y.n }\n}\nfn main() {}\n";
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors());
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        let ids = a.diags.semantic_ids();
+        assert!(ids.iter().any(|i| i == "semantic:E0024"), "{ids:?}");
+        assert!(!ids.iter().any(|i| i == "semantic:E0031"), "{ids:?}");
+        assert!(!ids.iter().any(|i| i == "semantic:E0032"), "{ids:?}");
+        // The work is proportional to the definition (a handful of units), far below the budget.
+        assert!(
+            a.caps_work < 64,
+            "capability-derivation work {}",
+            a.caps_work
+        );
+    }
+
+    #[test]
+    fn a_second_captured_var_of_the_same_recursive_record_reports_nothing_more() {
+        // The second binding finds `A` already classified; the memoized result keeps its "recursive" mark, so neither
+        // binding adds a diagnostic to the program's E0024.
+        let src = "record A { n: Int, a: A }\n\
+            fn mk(v: A, w: A) -> fn() -> Int {\n    var y = v\n    var z = w\n    return fn() -> Int { return y.n + z.n }\n}\nfn main() {}\n";
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors());
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        let ids = a.diags.semantic_ids();
+        assert!(ids.iter().any(|i| i == "semantic:E0024"), "{ids:?}");
+        assert!(
+            !ids.iter()
+                .any(|i| i == "semantic:E0032" || i == "semantic:E0031"),
+            "{ids:?}"
         );
     }
 }

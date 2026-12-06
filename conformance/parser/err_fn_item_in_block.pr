@@ -1,0 +1,4 @@
+fn main() {
+    fn helper(a: Int) -> Int { return a }
+    let x = 1
+}

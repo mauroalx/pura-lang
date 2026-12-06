@@ -45,11 +45,12 @@ use std::fmt;
 
 use crate::verify_generic::{
     build_closure, build_universe, check_def_graph, growth_check, instance_caps, prepass, Budget,
-    CapsEval, Gen, Prepass, Scope, VTy,
+    CapsEval, Gen, InstSigs, Prepass, Scope, VTy,
 };
 use crate::{
-    const_in_range, func_in_range, offset_in_range, BytecodeModule, CapabilityBits, FuncIdx,
-    FunctionChunk, InstanceArg, InstanceEntry, Instr, TypeDef, TypeExpr, TypeRef, TypeTag,
+    const_in_range, func_in_range, offset_in_range, BytecodeModule, CapabilityBits, ClosedArg,
+    ClosedEntry, FuncIdx, FuncTypeEntry, FunctionChunk, InstanceEntry, Instr, TypeDef, TypeExpr,
+    TypeRef, TypeTag,
 };
 
 // ---- Native registry (injected; no frontend dependency, no per-name logic) --------------
@@ -65,9 +66,15 @@ pub enum ValTy {
     Str,
     Unit,
     /// A composite instance type (v4), identified by its canonical `TypeInstanceId` (index into the
-    /// module's frozen instance table). Two composite values are the same verifier type iff their
+    /// module's frozen closed table). Two composite values are the same verifier type iff their
     /// instance ids are equal.
     Composite(u32),
+    /// A structural function type (v5), identified by its canonical function-type id (index into the
+    /// module's frozen closed table). Two function values have the same type iff their ids are equal.
+    Func(u32),
+    /// The run-time tag of a cell — an internal reference created by `CellNew`. Never the type of a value position:
+    /// the verifier rejects every value use of a cell, so no signature, field or check ever has this type.
+    Cell,
 }
 
 impl ValTy {
@@ -79,6 +86,8 @@ impl ValTy {
             ValTy::Str => "Str",
             ValTy::Unit => "Unit",
             ValTy::Composite(_) => "composite",
+            ValTy::Func(_) => "function",
+            ValTy::Cell => "cell",
         }
     }
 
@@ -310,25 +319,93 @@ pub enum VerifyError {
         configured: u64,
         supported_max: u64,
     },
+
+    // ---- v5 functions (A2) ----------------------------------------------------------------
+    /// A function's kind and capture count are not a valid combination: a plain function declares
+    /// capture slots (v5).
+    MalformedFunctionKind { func: u32 },
+    /// A closure body declares more capture slots than `max_captures_per_closure` (L14).
+    TooManyCaptures { func: u32 },
+    /// A function type declares more parameters than `max_function_type_params` (L15).
+    TooManyFunctionTypeParams,
+    /// A `Call` targets a closure body (a closure body runs only through a closure instance).
+    DirectCallToClosureBody { func: u32, pc: u32 },
+    /// A `MakeFunc` targets a closure body (only a plain function becomes a plain function value).
+    MakeFuncOnClosureBody { func: u32, pc: u32 },
+    /// A `MakeClosure` targets a plain function (only a closure body becomes a closure instance).
+    MakeClosureOnPlain { func: u32, pc: u32 },
+    /// A `GetCapture` outside a closure body, or naming a capture slot out of range.
+    GetCaptureInvalid { func: u32, pc: u32 },
+    /// A `CellNew` element type is not function-free (a cell may hold only a value that reaches no closure and no
+    /// cell).
+    CellNotFunctionFree { func: u32, pc: u32 },
+    /// A cell capture slot's element type is not function-free.
+    CellSlotNotFunctionFree { func: u32, slot: u32 },
+    /// A cell (an internal reference) used anywhere but as a `CellGet`/`CellSet` cell, a `Move` source, a cell capture
+    /// operand of `MakeClosure` or a cell capture read — or a register that merges a cell with a non-cell.
+    CellMisuse { func: u32, pc: u32 },
+    /// A closure instruction violated its operand contract (`what` names it).
+    ClosureContract {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
 }
+
+/// The supported ceiling of [`VerifyLimits::max_fixpoint_work`] (equal to its default): a larger configured value is
+/// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_FIXPOINT_WORK: u64 = 1 << 26;
+
+/// The supported ceiling of [`VerifyLimits::max_total_instructions`] (equal to its default): a larger configured value
+/// is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_TOTAL_INSTRUCTIONS: u64 = 1 << 22;
+
+/// The supported ceiling of [`VerifyLimits::max_distinct_instantiations`] (L3, equal to its default): a larger configured
+/// value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_DISTINCT_INSTANTIATIONS: u32 = 4096;
+
+/// The supported ceiling of [`VerifyLimits::max_type_expr_nodes`] (L5, equal to its default); a larger configured value is
+/// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_TYPE_EXPR_NODES: u64 = 65_536;
+
+/// The supported ceiling of [`VerifyLimits::max_function_instantiations`] (L6, equal to its default); a larger configured
+/// value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_FUNCTION_INSTANTIATIONS: u32 = 4096;
+
+/// The supported ceiling of [`VerifyLimits::max_substitution_work`] (L7, equal to its default); a larger configured value
+/// is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_SUBSTITUTION_WORK: u64 = 1 << 20;
+
+/// The supported ceiling of [`VerifyLimits::max_capability_derivation_work`] (L9, equal to its default); a larger
+/// configured value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK: u64 = 1 << 20;
+
+/// The supported ceiling of [`VerifyLimits::max_generic_metadata_bytes`] (L10, equal to its default); a larger configured
+/// value is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_GENERIC_METADATA_BYTES: u64 = 1 << 24;
 
 /// Configurable **verifier admissibility budget**: bounds the work the structural and
 /// dataflow analyses may do on a module **from any source** (including a directly-constructed one),
-/// so analysis cannot be driven into excessive time/memory. The verifier is `O(code)` with an
+/// so analysis cannot be driven into unbounded work. The verifier is `O(code)` with an
 /// aggregate `O(I·W)` fixpoint cost (not linear); this budget bounds `I` (total instructions) and the
-/// fixpoint work. Defaults are generous (they reject no realistic M0 module); tighter homologation
-/// values are proposed for ratification, not hard-coded.
+/// fixpoint work. The memory the analysis holds grows with the fixpoint work it is allowed, so the budget limits
+/// that memory only indirectly: it is not a fixed bound on the verifier's memory. Defaults are generous (they reject
+/// no realistic M0 module); tighter homologation values are proposed for ratification, not hard-coded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyLimits {
-    /// Maximum total instructions across all functions.
+    /// Maximum total instructions across all functions. At most [`MAX_SUPPORTED_TOTAL_INSTRUCTIONS`] (the default);
+    /// a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_total_instructions: u64,
-    /// Maximum fixpoint work units (worklist node visits) across all functions.
+    /// Maximum fixpoint work units (worklist node visits) across all functions. At most
+    /// [`MAX_SUPPORTED_FIXPOINT_WORK`] (the default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_fixpoint_work: u64,
 
     // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
     // Each is a controlled, charge-before-work aggregate. The decoder enforces the decode side of
     // L1/L3/L4/L5/L10; the verifier re-checks everything (it trusts no source) plus the generated side.
-    /// **L1** — maximum type parameters per definition/function (default 16).
+    /// **L1** — maximum type parameters per definition/function (default 16; at most
+    /// [`MAX_SUPPORTED_TYPE_PARAMS_PER_DECL`](crate::MAX_SUPPORTED_TYPE_PARAMS_PER_DECL), otherwise
+    /// [`VerifyError::UnsupportedLimit`] before any module-dependent work).
     pub max_type_params_per_decl: u32,
     /// **L3** — maximum distinct concrete instances of generic definitions in the frozen universe
     /// (serialized + closure-built). The trivial instance `App(d, [])` of a non-generic definition does not
@@ -348,6 +425,16 @@ pub struct VerifyLimits {
     pub max_capability_derivation_work: u64,
     /// **L10** — maximum aggregate generic-metadata bytes (serialized + generated).
     pub max_generic_metadata_bytes: u64,
+
+    // ---- v5 functions (A2) ----------------------------------------------------------------
+    /// **L14** — maximum capture slots per closure body (default 256; at most
+    /// [`MAX_SUPPORTED_CAPTURES_PER_CLOSURE`](crate::MAX_SUPPORTED_CAPTURES_PER_CLOSURE), otherwise
+    /// [`VerifyError::UnsupportedLimit`]).
+    pub max_captures_per_closure: u16,
+    /// **L15** — maximum parameters of one function type (default 255; at most
+    /// [`MAX_SUPPORTED_FUNCTION_TYPE_PARAMS`](crate::MAX_SUPPORTED_FUNCTION_TYPE_PARAMS), otherwise
+    /// [`VerifyError::UnsupportedLimit`]).
+    pub max_function_type_params: u16,
 }
 
 impl Default for VerifyLimits {
@@ -355,17 +442,19 @@ impl Default for VerifyLimits {
         // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` is in
         // **effective-work units** (1 + entries×successors per visit), not raw iterations.
         VerifyLimits {
-            max_total_instructions: 1 << 22, // 4,194,304
-            max_fixpoint_work: 1 << 26,      // 67,108,864 effective-work units
+            max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS, // 4,194,304
+            max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK, // 67,108,864 effective-work units
             // v4 generics — ratified initial Alpha defaults, matching the decoder and sema.
-            max_type_params_per_decl: 16,            // L1
-            max_distinct_instantiations: 4096,       // L3
-            max_instantiation_depth: 32,             // L4
-            max_type_expr_nodes: 65_536,             // L5
-            max_function_instantiations: 4096,       // L6
-            max_substitution_work: 1 << 20,          // L7
-            max_capability_derivation_work: 1 << 20, // L9
-            max_generic_metadata_bytes: 1 << 24,     // L10
+            max_type_params_per_decl: 16, // L1
+            max_distinct_instantiations: MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, // L3
+            max_instantiation_depth: 32,  // L4
+            max_type_expr_nodes: MAX_SUPPORTED_TYPE_EXPR_NODES, // L5
+            max_function_instantiations: MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, // L6
+            max_substitution_work: MAX_SUPPORTED_SUBSTITUTION_WORK, // L7
+            max_capability_derivation_work: MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, // L9
+            max_generic_metadata_bytes: MAX_SUPPORTED_GENERIC_METADATA_BYTES, // L10
+            max_captures_per_closure: 256, // L14
+            max_function_type_params: 255, // L15
         }
     }
 }
@@ -508,6 +597,47 @@ impl fmt::Display for VerifyError {
             E::CapabilityBudget => write!(f, "capability-derivation work budget exceeded (L9)"),
             E::MetadataBudget => write!(f, "generic metadata byte budget exceeded (L10)"),
             E::InstantiationTooDeep => write!(f, "type application nesting too deep (L4)"),
+            E::MalformedFunctionKind { func } => write!(
+                f,
+                "function {func}: invalid function kind / capture count (a plain function has captures)"
+            ),
+            E::TooManyCaptures { func } => {
+                write!(f, "function {func}: too many capture slots (L14)")
+            }
+            E::TooManyFunctionTypeParams => {
+                write!(f, "function type has too many parameters (L15)")
+            }
+            E::DirectCallToClosureBody { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: direct call to a closure body"
+            ),
+            E::MakeFuncOnClosureBody { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: plain function value of a closure body"
+            ),
+            E::MakeClosureOnPlain { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: closure instance of a plain function"
+            ),
+            E::GetCaptureInvalid { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: capture read outside a closure body or out of range"
+            ),
+            E::CellNotFunctionFree { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: cell element type is not function-free"
+            ),
+            E::CellSlotNotFunctionFree { func, slot } => write!(
+                f,
+                "function {func} capture slot {slot}: cell element type is not function-free"
+            ),
+            E::CellMisuse { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: a cell is used where only a value is allowed"
+            ),
+            E::ClosureContract { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: closure contract violated ({what})")
+            }
         }
     }
 }
@@ -552,6 +682,20 @@ pub enum VmObligation {
 /// non-generic function (resolved in the frozen universe), `None` for a generic one.
 type ClosedSignatures = Vec<Option<(Vec<ValTy>, ValTy)>>;
 
+/// The resolved parameter and return types of every frozen function-type entry, indexed by closed id
+/// (`None` for an instance entry).
+type FuncTypes = Vec<Option<(Vec<ValTy>, ValTy)>>;
+
+/// What a successful verification hands to the witness: the frozen universe, the non-generic functions'
+/// concrete signatures and signature identities, and the resolved function types.
+type VerifiedParts = (
+    Vec<ClosedEntry>,
+    ClosedSignatures,
+    Vec<Option<u32>>,
+    FuncTypes,
+    InstSigs,
+);
+
 /// Proof that a module passed verification **against a specific native registry**.
 ///
 /// It borrows **both** the module and the registry **immutably** for `'a`, so neither can be mutated
@@ -573,6 +717,9 @@ type ClosedSignatures = Vec<Option<(Vec<ValTy>, ValTy)>>;
 ///     obligations: Vec::new(),
 ///     frozen: Vec::new(),
 ///     signatures: Vec::new(),
+///     sig_ids: Vec::new(),
+///     func_types: Vec::new(),
+///     inst_sigs: Default::default(),
 /// };
 /// ```
 ///
@@ -590,15 +737,25 @@ pub struct Verified<'a> {
     module: &'a BytecodeModule,
     natives: &'a NativeRegistry,
     obligations: Vec<VmObligation>,
-    /// The verified **frozen canonical instance universe**: the module's serialized instance table (same ids)
-    /// followed by the instances the closure generated. Built once by verification, owned by the witness,
-    /// and never mutated afterwards; the witness borrows the module immutably, so this universe always
-    /// belongs to exactly the module it was computed for.
-    frozen: Vec<InstanceEntry>,
+    /// The verified **frozen canonical universe**: the module's serialized closed table (same ids) followed by
+    /// the entries the closure generated. Built once by verification, owned by the witness, and never mutated
+    /// afterwards; the witness borrows the module immutably, so this universe always belongs to exactly the
+    /// module it was computed for.
+    frozen: Vec<ClosedEntry>,
     /// The concrete signature (parameter types, return type) of every non-generic function, resolved once by
     /// verification in the frozen universe above (`None` for a generic function, whose signature depends on
     /// each call's type arguments). Immutable, like the universe it was resolved in.
     signatures: ClosedSignatures,
+    /// The signature identity `Sig(f, ∅)` (a frozen function-type id) of every non-generic function whose identity
+    /// execution can require — a `MakeFunc` target or a function whose body uses `LoadSelf` — and `None` for every
+    /// other function (including every generic one).
+    sig_ids: Vec<Option<u32>>,
+    /// The resolved parameter and return types of every frozen function-type entry.
+    func_types: FuncTypes,
+    /// The signature identity `Sig(g, σ)` of every executable instance of a **generic** function whose identity
+    /// execution can require (a `MakeFunc`/`MakeClosure` target, or a body using `LoadSelf`), keyed by the function
+    /// and its canonical closed type arguments. Computed by verification; execution only looks it up.
+    inst_sigs: InstSigs,
 }
 
 impl<'a> Verified<'a> {
@@ -623,21 +780,47 @@ impl<'a> Verified<'a> {
         &self.obligations
     }
 
-    /// How many canonical instances the verifier's frozen universe holds **beyond** the module's serialized
-    /// instance table (instances generated by the closure).
+    /// How many canonical closed entries the verifier's frozen universe holds **beyond** the module's
+    /// serialized closed table (entries generated by the closure).
     #[must_use]
     pub fn generated_instances(&self) -> usize {
-        self.frozen
-            .len()
-            .saturating_sub(self.module.instances.len())
+        self.frozen.len().saturating_sub(self.module.closed.len())
     }
 
-    /// The verified frozen canonical instance universe, indexed by `TypeInstanceId`: the serialized table
-    /// (ids preserved) followed by the closure-generated instances. Read-only — there is no way to add an
-    /// instance to it, so execution can only look identities up.
+    /// The verified frozen canonical universe, indexed by closed id: the serialized table (ids preserved)
+    /// followed by the closure-generated entries. Read-only — there is no way to add an entry to it, so
+    /// execution can only look identities up.
     #[must_use]
-    pub fn frozen_instances(&self) -> &[InstanceEntry] {
+    pub fn frozen_instances(&self) -> &[ClosedEntry] {
         &self.frozen
+    }
+
+    /// The signature identity `Sig(f, ∅)` of non-generic function `func`: the frozen function-type id of its
+    /// parameter and return types. Present only when execution can require it (`func` is a `MakeFunc` target or
+    /// uses `LoadSelf`); `None` otherwise, for a generic function, or for an index out of range.
+    #[must_use]
+    pub fn sig_id(&self, func: FuncIdx) -> Option<u32> {
+        *self.sig_ids.get(func.0 as usize)?
+    }
+
+    /// The signature identity `Sig(g, σ)` of the executable instance of **generic** function `func` under the
+    /// canonical closed type arguments `targs`: the frozen function-type id verification interned for it. Present
+    /// for every instance execution can make a value of (a `MakeFunc`/`MakeClosure` target) or whose body uses
+    /// `LoadSelf`; `None` otherwise (a non-generic function uses [`Verified::sig_id`]). Lookup only: the cost is
+    /// hashing at most L1 arguments.
+    #[must_use]
+    pub fn instance_sig(&self, func: FuncIdx, targs: &[ClosedArg]) -> Option<u32> {
+        self.inst_sigs.get(&func.0)?.get(targs).copied()
+    }
+
+    /// The resolved parameter and return types of the frozen function type `id`, or `None` when `id` is not a
+    /// function-type entry.
+    #[must_use]
+    pub fn func_type(&self, id: u32) -> Option<(&[ValTy], ValTy)> {
+        self.func_types
+            .get(id as usize)?
+            .as_ref()
+            .map(|(ps, r)| (ps.as_slice(), *r))
     }
 
     /// The verified concrete signature of non-generic function `func`: its parameter types and return type,
@@ -671,12 +854,82 @@ impl<'a> Verified<'a> {
 enum AbsTy {
     Ty(VTy),
     Unknown,
+    /// A cell (an internal reference) holding values of the element type.
+    Cell(VTy),
+    /// A register that merges a cell with anything else (another cell type, a value, an unknown value): poisoned —
+    /// every read of it is rejected (`CellMisuse`).
+    CellConflict,
 }
 
 fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
     match (a, b) {
         (AbsTy::Ty(p), AbsTy::Ty(q)) if p == q => AbsTy::Ty(p),
+        (AbsTy::Cell(p), AbsTy::Cell(q)) if p == q => AbsTy::Cell(p),
+        (AbsTy::Cell(_) | AbsTy::CellConflict, _) | (_, AbsTy::Cell(_) | AbsTy::CellConflict) => {
+            AbsTy::CellConflict
+        }
         _ => AbsTy::Unknown,
+    }
+}
+
+/// A display name for an abstract register type (diagnostics only).
+fn absty_name(t: AbsTy) -> &'static str {
+    match t {
+        AbsTy::Ty(v) => v.name(),
+        AbsTy::Unknown => "unknown (merged control-flow join)",
+        AbsTy::Cell(_) => "cell",
+        AbsTy::CellConflict => "cell merged with a non-cell",
+    }
+}
+
+/// Whether an abstract register type is a cell or a poisoned cell merge.
+fn is_cellish(t: Option<AbsTy>) -> bool {
+    matches!(t, Some(AbsTy::Cell(_) | AbsTy::CellConflict))
+}
+
+/// The registers an instruction **reads** as values, where a cell is never allowed. The cell positions — a
+/// `CellGet`/`CellSet` cell, a `Move` source, a `MakeClosure` operand (checked against its slot kind) and the
+/// `CellSet` source (checked separately) — are not listed.
+fn value_reads(instr: &Instr) -> Vec<u32> {
+    let window = |base: crate::Reg, argc: u16| (0..u32::from(argc)).map(move |i| base.0 + i);
+    match instr {
+        Instr::LoadConst { .. }
+        | Instr::Jump { .. }
+        | Instr::MakeFunc { .. }
+        | Instr::GetCapture { .. }
+        | Instr::LoadSelf { .. }
+        | Instr::Move { .. }
+        | Instr::MakeClosure { .. }
+        | Instr::CellGet { .. }
+        | Instr::CellSet { .. } => Vec::new(),
+        Instr::IntArith { a, b, .. }
+        | Instr::FloatArith { a, b, .. }
+        | Instr::IntCmp { a, b, .. }
+        | Instr::FloatCmp { a, b, .. }
+        | Instr::BoolEq { a, b, .. }
+        | Instr::StrEq { a, b, .. }
+        | Instr::CompositeEq { a, b, .. }
+        | Instr::ValueEq { a, b, .. }
+        | Instr::ValueCmp { a, b, .. } => vec![a.0, b.0],
+        Instr::NegInt { a, .. } | Instr::NegFloat { a, .. } | Instr::Not { a, .. } => vec![a.0],
+        Instr::JumpIfFalse { cond, .. } => vec![cond.0],
+        Instr::Call { base, argc, .. } | Instr::CallNative { base, argc, .. } => {
+            window(*base, *argc).collect()
+        }
+        Instr::CallIndirect { base, argc, callee } => {
+            let mut v: Vec<u32> = window(*base, *argc).collect();
+            v.push(callee.0);
+            v
+        }
+        Instr::Return { src } => src.iter().map(|r| r.0).collect(),
+        Instr::NewRecord { field_regs, .. } => field_regs.iter().map(|r| r.0).collect(),
+        Instr::NewEnum { arg_regs, .. } => arg_regs.iter().map(|r| r.0).collect(),
+        Instr::GetField { src, .. } | Instr::GetTag { src, .. } | Instr::GetPayload { src, .. } => {
+            vec![src.0]
+        }
+        Instr::SetField { target, value, .. } => vec![target.0, value.0],
+        Instr::MatchDispatch { scrutinee, .. } => vec![scrutinee.0],
+        Instr::CellNew { src, .. } => vec![src.0],
     }
 }
 
@@ -685,8 +938,10 @@ fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
 /// (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
-/// the verifier allocate a huge frame.
-type FrameMap = std::collections::HashMap<u32, AbsTy>;
+/// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): the state of a
+/// straight-line instruction shares its predecessor's instead of copying it, so retained states grow with the
+/// changes made, not with their accumulated size; its contents and joins are exactly those of a plain map.
+type FrameMap = crate::regmap::RegMap<AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
 /// A body-written register takes the type recorded in the map; otherwise the **parameter baseline**
@@ -694,8 +949,8 @@ type FrameMap = std::collections::HashMap<u32, AbsTy>;
 /// `params.len()` equals the function's arity (checked up front), so the length is the authoritative
 /// parameter-count bound.
 fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
-    if let Some(t) = map.get(&r) {
-        Some(*t)
+    if let Some(t) = map.get(r) {
+        Some(t)
     } else if (r as usize) < params.len() {
         Some(AbsTy::Ty(params[r as usize]))
     } else {
@@ -703,35 +958,55 @@ fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
     }
 }
 
+/// Every cell element type is function-free: each cell capture slot (in use position, where a type parameter is not
+/// function-free) and each `CellNew` operand (a closed-table entry, or an entry of the function's table).
+fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<(), VerifyError> {
+    let defs = &module.type_defs;
+    let mut ff = crate::function_free::FfEval::new(defs.len(), module.closed.len());
+    for (fi, f) in module.functions.iter().enumerate() {
+        let fi = fi as u32;
+        for (k, c) in f.captures.iter().enumerate() {
+            if c.kind == crate::CaptureKind::Cell && !ff.open(defs, &c.ty, budget)? {
+                return Err(VerifyError::CellSlotNotFunctionFree {
+                    func: fi,
+                    slot: k as u32,
+                });
+            }
+        }
+        for (pc, instr) in f.code.iter().enumerate() {
+            if let Instr::CellNew { ty, .. } = instr {
+                let free = match *ty {
+                    TypeRef::Instance(i) => ff.closed(defs, &module.closed, i, budget)?,
+                    TypeRef::Open(e) => {
+                        let te =
+                            f.type_exprs
+                                .get(e as usize)
+                                .ok_or(VerifyError::CompositeContract {
+                                    func: fi,
+                                    pc: pc as u32,
+                                    what: "open-TypeExpr index out of range",
+                                })?;
+                        ff.open(defs, te, budget)?
+                    }
+                };
+                if !free {
+                    return Err(VerifyError::CellNotFunctionFree {
+                        func: fi,
+                        pc: pc as u32,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Meets `incoming` into `slot` (intersection semantics over body-written registers), returning
 /// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
 /// A register present on only one side is dropped (uninitialized on the other path); the parameter
 /// baseline is identical on all paths, so it never needs storing.
 fn meet_into(slot: &mut Option<FrameMap>, incoming: &FrameMap) -> bool {
-    match slot {
-        None => {
-            *slot = Some(incoming.clone());
-            true
-        }
-        Some(cur) => {
-            let mut changed = false;
-            cur.retain(|k, cur_ty| match incoming.get(k) {
-                None => {
-                    changed = true;
-                    false // present on only one path → uninitialized at the join
-                }
-                Some(&in_ty) => {
-                    let m = absty_meet(*cur_ty, in_ty);
-                    if m != *cur_ty {
-                        *cur_ty = m;
-                        changed = true;
-                    }
-                    true
-                }
-            });
-            changed
-        }
-    }
+    FrameMap::meet_into(slot, incoming, absty_meet)
 }
 
 // ---- Public entry point -----------------------------------------------------------------
@@ -773,6 +1048,9 @@ pub(crate) struct PhaseStats {
     pub(crate) l7: u64,
     pub(crate) l9: u64,
     pub(crate) l10: u64,
+    /// Whole-body scans of function code performed outside the per-instruction analyses (evidence that no scan
+    /// is repeated per executable instance: one per function).
+    pub(crate) body_scans: u64,
 }
 
 pub(crate) fn verify_impl<'a>(
@@ -788,6 +1066,87 @@ pub(crate) fn verify_impl<'a>(
             what: "max_instantiation_depth",
             configured: u64::from(limits.max_instantiation_depth),
             supported_max: u64::from(crate::MAX_SUPPORTED_INSTANTIATION_DEPTH),
+        });
+    }
+    // The verifier's aggregate work limits have supported ceilings equal to their defaults: a configuration above
+    // one is rejected here, before any module-dependent work, and never clamped. (They bound configuration, not
+    // verifier memory as such.)
+    if limits.max_fixpoint_work > MAX_SUPPORTED_FIXPOINT_WORK {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_fixpoint_work",
+            configured: limits.max_fixpoint_work,
+            supported_max: MAX_SUPPORTED_FIXPOINT_WORK,
+        });
+    }
+    if limits.max_total_instructions > MAX_SUPPORTED_TOTAL_INSTRUCTIONS {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_total_instructions",
+            configured: limits.max_total_instructions,
+            supported_max: MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+        });
+    }
+    // The generic and metadata budgets (L3, L5, L6, L7, L9, L10) have supported ceilings equal to their defaults, checked
+    // here, before any module-dependent work, and never clamped.
+    let ceilings: [(&'static str, u64, u64); 6] = [
+        (
+            "max_distinct_instantiations",
+            u64::from(limits.max_distinct_instantiations),
+            u64::from(MAX_SUPPORTED_DISTINCT_INSTANTIATIONS),
+        ),
+        (
+            "max_type_expr_nodes",
+            limits.max_type_expr_nodes,
+            MAX_SUPPORTED_TYPE_EXPR_NODES,
+        ),
+        (
+            "max_function_instantiations",
+            u64::from(limits.max_function_instantiations),
+            u64::from(MAX_SUPPORTED_FUNCTION_INSTANTIATIONS),
+        ),
+        (
+            "max_substitution_work",
+            limits.max_substitution_work,
+            MAX_SUPPORTED_SUBSTITUTION_WORK,
+        ),
+        (
+            "max_capability_derivation_work",
+            limits.max_capability_derivation_work,
+            MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK,
+        ),
+        (
+            "max_generic_metadata_bytes",
+            limits.max_generic_metadata_bytes,
+            MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+        ),
+    ];
+    for (what, configured, supported_max) in ceilings {
+        if configured > supported_max {
+            return Err(VerifyError::UnsupportedLimit {
+                what,
+                configured,
+                supported_max,
+            });
+        }
+    }
+    if limits.max_type_params_per_decl > u32::from(crate::MAX_SUPPORTED_TYPE_PARAMS_PER_DECL) {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_type_params_per_decl",
+            configured: u64::from(limits.max_type_params_per_decl),
+            supported_max: u64::from(crate::MAX_SUPPORTED_TYPE_PARAMS_PER_DECL),
+        });
+    }
+    if limits.max_captures_per_closure > crate::MAX_SUPPORTED_CAPTURES_PER_CLOSURE {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_captures_per_closure",
+            configured: u64::from(limits.max_captures_per_closure),
+            supported_max: u64::from(crate::MAX_SUPPORTED_CAPTURES_PER_CLOSURE),
+        });
+    }
+    if limits.max_function_type_params > crate::MAX_SUPPORTED_FUNCTION_TYPE_PARAMS {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_function_type_params",
+            configured: u64::from(limits.max_function_type_params),
+            supported_max: u64::from(crate::MAX_SUPPORTED_FUNCTION_TYPE_PARAMS),
         });
     }
     let n_consts = module.consts.len();
@@ -814,13 +1173,17 @@ pub(crate) fn verify_impl<'a>(
     stats.l7 = budget.l7;
     stats.l9 = budget.l9;
     stats.l10 = budget.l10;
-    let (frozen, signatures) = result?;
+    stats.body_scans = budget.body_scans;
+    let (frozen, signatures, sig_ids, func_types, inst_sigs) = result?;
     Ok(Verified {
         module,
         natives,
         obligations,
         frozen,
         signatures,
+        sig_ids,
+        func_types,
+        inst_sigs,
     })
 }
 
@@ -834,14 +1197,18 @@ fn verify_generic_and_functions(
     budget: &mut Budget,
     stats: &mut PhaseStats,
     obligations: &mut Vec<VmObligation>,
-) -> Result<(Vec<InstanceEntry>, ClosedSignatures), VerifyError> {
+) -> Result<VerifiedParts, VerifyError> {
     let defs = &module.type_defs;
-    // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, every
-    // serialized type expression (scope/arity/base/L4/L5/L10), generic instruction operands.
+    // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, function
+    // kinds and capture counts (L14), every serialized type expression (scope/arity/base/L4/L5/L10/L15),
+    // generic and function-value instruction operands, and the function-kind target restrictions.
     let pre = prepass(module, budget)?;
     // (2) Definition well-formedness: an acyclic definition graph (nested bases included), then the universal
     // bound-entailment rule on every application in every slot, with the definition's own bounds as Γ.
     check_def_graph(defs)?;
+    // Cell element types are function-free (on the acyclic definition graph), for every cell capture slot and every
+    // `CellNew`, reachable or not, charged to L9.
+    check_cell_types(module, budget)?;
     let mut caps = CapsEval::default();
     for d in defs {
         for s in crate::verify_generic::slots(d) {
@@ -860,11 +1227,15 @@ fn verify_generic_and_functions(
             .iter()
             .chain(std::iter::once(&f.ret_ty))
             .chain(&f.type_exprs)
+            .chain(f.captures.iter().map(|c| &c.ty))
         {
             caps.type_expr(defs, t, gamma, true, budget)?;
         }
         for instr in &f.code {
-            if let Instr::Call { func, targs, .. } = instr {
+            if let Instr::Call { func, targs, .. }
+            | Instr::MakeFunc { func, targs, .. }
+            | Instr::MakeClosure { func, targs, .. } = instr
+            {
                 if targs.is_empty() {
                     continue;
                 }
@@ -894,9 +1265,32 @@ fn verify_generic_and_functions(
     // Concrete signatures of the non-generic functions (closed; resolved by lookup). A generic function's
     // signature is never shared across scopes: each caller substitutes its type arguments per call site.
     let mut nongen: ClosedSignatures = Vec::with_capacity(module.functions.len());
+    let mut sig_ids: Vec<Option<u32>> = Vec::with_capacity(module.functions.len());
+    // The non-generic functions whose signature identity execution can require: a `MakeFunc` or `MakeClosure`
+    // target, or a function whose body uses `LoadSelf` (the closure interned `Sig(f, ∅)` for exactly these).
+    let mut needs_sig = vec![false; module.functions.len()];
     for f in &module.functions {
+        for instr in &f.code {
+            if let Instr::MakeFunc { func, targs, .. } | Instr::MakeClosure { func, targs, .. } =
+                instr
+            {
+                if targs.is_empty() {
+                    if let Some(slot) = needs_sig.get_mut(func.0 as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    for (fi, uses) in pre.load_self.iter().enumerate() {
+        if *uses {
+            needs_sig[fi] = true;
+        }
+    }
+    for (fi, f) in module.functions.iter().enumerate() {
         if f.is_generic() {
             nongen.push(None);
+            sig_ids.push(None);
             continue;
         }
         let mut ps = Vec::with_capacity(f.params_ty.len());
@@ -904,7 +1298,32 @@ fn verify_generic_and_functions(
             ps.push(uni.resolve_closed(t, budget)?);
         }
         let r = uni.resolve_closed(&f.ret_ty, budget)?;
+        // `Sig(f, ∅)`: interned by the closure wherever execution can require it (a `MakeFunc` of `f`, or
+        // `LoadSelf` in `f`); looked up here, never created — an absent identity fails closed. A function no
+        // value can denote has none.
+        let sig = if needs_sig[fi] {
+            let mut cparams = Vec::with_capacity(ps.len());
+            for v in &ps {
+                cparams.push(closed_arg_of(*v)?);
+            }
+            let key = ClosedEntry::Func(FuncTypeEntry {
+                params: cparams,
+                ret: closed_arg_of(r)?,
+            });
+            budget.l7(1 + ps.len() as u64 + 1)?; // hashing/comparison over the key's arguments
+            Some(
+                *uni.frozen
+                    .ids
+                    .get(&key)
+                    .ok_or(VerifyError::InstanceMalformed {
+                        what: "signature identity absent from the frozen universe",
+                    })?,
+            )
+        } else {
+            None
+        };
         nongen.push(Some((ps, r)));
+        sig_ids.push(sig);
     }
     let const_types: Vec<ValTy> = module.consts.entries().iter().map(const_ty).collect();
     let func_arities: Vec<u16> = module.functions.iter().map(|f| f.arity).collect();
@@ -928,6 +1347,7 @@ fn verify_generic_and_functions(
             n_consts,
             func_arities: &func_arities,
             nongen: &nongen,
+            sig_ids: &sig_ids,
             const_types: &const_types,
             natives,
         };
@@ -939,8 +1359,10 @@ fn verify_generic_and_functions(
     std::mem::swap(&mut gen.budget, budget);
     // The per-function phase only borrowed the signatures; the witness takes ownership of them (moving the
     // frozen entries out of `gen` first ends that borrow, so no copy is made).
+    let func_types = gen.uni.funcs;
     let entries = gen.uni.frozen.entries;
-    res.map(|()| (entries, nongen))
+    let inst_sigs = gen.uni.frozen.inst_sigs;
+    res.map(|()| (entries, nongen, sig_ids, func_types, inst_sigs))
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or
@@ -976,6 +1398,11 @@ pub fn first_generic_construct(module: &BytecodeModule) -> Option<&'static str> 
                 Instr::Call { targs, .. } if !targs.is_empty() => {
                     return Some("generic call type arguments");
                 }
+                Instr::MakeFunc { targs, .. } | Instr::MakeClosure { targs, .. }
+                    if !targs.is_empty() =>
+                {
+                    return Some("generic function value type arguments");
+                }
                 Instr::ValueEq { .. } => return Some("ValueEq"),
                 Instr::ValueCmp { .. } => return Some("ValueCmp"),
                 Instr::NewRecord {
@@ -1001,33 +1428,53 @@ fn open_type_expr(te: &TypeExpr) -> Option<&'static str> {
         TypeExpr::App { args, .. } if args.is_empty() => None,
         TypeExpr::Param(_) => Some("open type parameter"),
         TypeExpr::App { .. } => Some("parameterized type application"),
+        // A function type is generic exactly when one of its components is.
+        TypeExpr::Func { params, ret } => params
+            .iter()
+            .chain(std::iter::once(&**ret))
+            .find_map(open_type_expr),
     }
 }
 
 // ---- Closed resolution shared with the VM -------------------------------------------------
 
-/// Resolve a **closed** `TypeExpr` to a `ValTy` against a frozen table, canonicalizing a composite and
-/// **looking it up**. An absent instance or an open expression is an error (never a new id).
+/// Resolve a **closed** `TypeExpr` to a `ValTy` against a frozen table, canonicalizing a composite or a
+/// function type and **looking it up**. An absent entry or an open expression is an error (never a new id).
 fn resolve_closed(
     te: &TypeExpr,
-    frozen: &HashMap<InstanceEntry, u32>,
+    frozen: &HashMap<ClosedEntry, u32>,
+    kinds: &[bool],
 ) -> Result<ValTy, VerifyError> {
     match te {
         TypeExpr::Prim(p) => Ok(crate::verify_generic::val_ty_of_prim(*p)),
         TypeExpr::App { base, args } => {
             let mut ia = Vec::with_capacity(args.len());
             for a in args {
-                ia.push(closed_arg(a, frozen)?);
+                ia.push(closed_arg(a, frozen, kinds)?);
             }
-            let key = InstanceEntry {
+            let key = ClosedEntry::Instance(InstanceEntry {
                 base: *base,
                 args: ia,
-            };
+            });
             frozen
                 .get(&key)
                 .map(|id| ValTy::Composite(*id))
                 .ok_or(VerifyError::InstanceMalformed {
                     what: "type not present in the frozen instance universe",
+                })
+        }
+        TypeExpr::Func { params, ret } => {
+            let mut ps = Vec::with_capacity(params.len());
+            for a in params {
+                ps.push(closed_arg(a, frozen, kinds)?);
+            }
+            let r = closed_arg(ret, frozen, kinds)?;
+            let key = ClosedEntry::Func(FuncTypeEntry { params: ps, ret: r });
+            frozen
+                .get(&key)
+                .map(|id| ValTy::Func(*id))
+                .ok_or(VerifyError::InstanceMalformed {
+                    what: "function type not present in the frozen universe",
                 })
         }
         TypeExpr::Param(_) => Err(VerifyError::InstanceMalformed {
@@ -1036,59 +1483,79 @@ fn resolve_closed(
     }
 }
 
-/// A reusable resolver from a module's serialized instance table (the closed-`TypeExpr`→`ValTy` resolution
-/// the VM uses at call/return/entry boundaries). Construct it from a module whose instance table is already
-/// valid (e.g. a `Verified` module with no generated instances), then resolve closed signature/operand
-/// types. A composite resolves to `ValTy::Composite(TypeInstanceId)`; an unresolvable or open expression
-/// yields `None`.
+/// A reusable resolver from a module's closed type table (the closed-`TypeExpr`→`ValTy` resolution the VM uses
+/// at call/return/entry boundaries). Construct it from a module whose closed table is already valid (e.g. a
+/// `Verified` module), then resolve closed signature/operand types. A composite resolves to
+/// `ValTy::Composite(id)` and a function type to `ValTy::Func(id)`; an unresolvable or open expression yields
+/// `None`.
 pub struct TypeResolver {
-    frozen: HashMap<InstanceEntry, u32>,
+    frozen: HashMap<ClosedEntry, u32>,
+    /// Whether each closed id names a function type (`true`) or an instance (`false`).
+    kinds: Vec<bool>,
 }
 
 impl TypeResolver {
-    /// Build the resolver from a module's instance table. (No validation — intended for an
-    /// already-verified module.)
+    /// Build the resolver from a module's closed table. (No validation — intended for an already-verified
+    /// module.)
     #[must_use]
     pub fn new(module: &BytecodeModule) -> Self {
-        Self::from_instances(&module.instances)
+        Self::from_instances(&module.closed)
     }
 
-    /// Build the resolver from an instance table whose index is the `TypeInstanceId` (e.g.
+    /// Build the resolver from a closed table whose index is the closed id (e.g.
     /// [`Verified::frozen_instances`]).
     #[must_use]
-    pub fn from_instances(instances: &[InstanceEntry]) -> Self {
-        let frozen = instances
+    pub fn from_instances(entries: &[ClosedEntry]) -> Self {
+        let frozen = entries
             .iter()
             .enumerate()
             .map(|(i, e)| (e.clone(), i as u32))
             .collect();
-        TypeResolver { frozen }
+        let kinds = entries
+            .iter()
+            .map(|e| matches!(e, ClosedEntry::Func(_)))
+            .collect();
+        TypeResolver { frozen, kinds }
     }
 
-    /// Look a canonical instance up: its `TypeInstanceId`, or `None` when absent. Lookup only — the resolver
-    /// has no operation that adds an instance.
+    /// Look a canonical closed entry up: its id, or `None` when absent. Lookup only — the resolver has no
+    /// operation that adds an entry.
     #[must_use]
-    pub fn lookup(&self, entry: &InstanceEntry) -> Option<u32> {
+    pub fn lookup(&self, entry: &ClosedEntry) -> Option<u32> {
         self.frozen.get(entry).copied()
     }
 
-    /// Resolve a closed `TypeExpr` to its `ValTy`, or `None` if it is open or references an instance not
-    /// in the table. The recursion follows the expression; a verified module's expressions are depth-bounded.
+    /// The runtime type a closed argument denotes: a primitive, `ValTy::Composite(id)` for an instance, or
+    /// `ValTy::Func(id)` for a function type. `None` for a reference out of range.
+    #[must_use]
+    pub fn arg_ty(&self, a: &ClosedArg) -> Option<ValTy> {
+        match a {
+            ClosedArg::Prim(p) => Some(crate::verify_generic::val_ty_of_prim(*p)),
+            ClosedArg::Ref(id) => match self.kinds.get(*id as usize)? {
+                true => Some(ValTy::Func(*id)),
+                false => Some(ValTy::Composite(*id)),
+            },
+        }
+    }
+
+    /// Resolve a closed `TypeExpr` to its `ValTy`, or `None` if it is open or references an entry not in the
+    /// table. The recursion follows the expression; a verified module's expressions are depth-bounded.
     #[must_use]
     pub fn resolve(&self, te: &TypeExpr) -> Option<ValTy> {
-        resolve_closed(te, &self.frozen).ok()
+        resolve_closed(te, &self.frozen, &self.kinds).ok()
     }
 }
 
-/// Canonicalize a closed `TypeExpr` argument into an `InstanceArg` (for the frozen-table key).
+/// Canonicalize a closed `TypeExpr` argument into a `ClosedArg` (for the frozen-table key).
 fn closed_arg(
     te: &TypeExpr,
-    frozen: &HashMap<InstanceEntry, u32>,
-) -> Result<InstanceArg, VerifyError> {
+    frozen: &HashMap<ClosedEntry, u32>,
+    kinds: &[bool],
+) -> Result<ClosedArg, VerifyError> {
     match te {
-        TypeExpr::Prim(p) => Ok(InstanceArg::Prim(*p)),
-        TypeExpr::App { .. } => match resolve_closed(te, frozen)? {
-            ValTy::Composite(id) => Ok(InstanceArg::InstanceRef(id)),
+        TypeExpr::Prim(p) => Ok(ClosedArg::Prim(*p)),
+        TypeExpr::App { .. } | TypeExpr::Func { .. } => match resolve_closed(te, frozen, kinds)? {
+            ValTy::Composite(id) | ValTy::Func(id) => Ok(ClosedArg::Ref(id)),
             _ => Err(VerifyError::InstanceMalformed {
                 what: "non-composite instance argument",
             }),
@@ -1097,6 +1564,24 @@ fn closed_arg(
             what: "open type in a closed resolution",
         }),
     }
+}
+
+/// The closed argument denoting a concrete type (a primitive, or a reference to its closed entry). A cell has none
+/// (it is never a signature type); asking for one fails closed.
+fn closed_arg_of(v: ValTy) -> Result<ClosedArg, VerifyError> {
+    Ok(match v {
+        ValTy::Int => ClosedArg::Prim(crate::PrimTy::Int),
+        ValTy::Float => ClosedArg::Prim(crate::PrimTy::Float),
+        ValTy::Bool => ClosedArg::Prim(crate::PrimTy::Bool),
+        ValTy::Str => ClosedArg::Prim(crate::PrimTy::Str),
+        ValTy::Unit => ClosedArg::Prim(crate::PrimTy::Unit),
+        ValTy::Composite(id) | ValTy::Func(id) => ClosedArg::Ref(id),
+        ValTy::Cell => {
+            return Err(VerifyError::InstanceMalformed {
+                what: "a cell has no closed type",
+            })
+        }
+    })
 }
 
 // ---- Per-function verification -------------------------------------------------------------
@@ -1110,6 +1595,8 @@ struct FnStatic<'a> {
     n_consts: usize,
     func_arities: &'a [u16],
     nongen: &'a [Option<(Vec<ValTy>, ValTy)>],
+    /// `Sig(f, ∅)` of every non-generic function (`None` for a generic one).
+    sig_ids: &'a [Option<u32>],
     const_types: &'a [ValTy],
     natives: &'a NativeRegistry,
 }
@@ -1123,6 +1610,17 @@ struct FnTypes<'m> {
     ret: VTy,
     call_sigs: HashMap<usize, (Vec<VTy>, VTy)>,
     open_tys: HashMap<u32, VTy>,
+    /// The function type of each `MakeFunc` and `MakeClosure` result (by pc): the target's signature under the type
+    /// arguments.
+    fval_tys: HashMap<usize, VTy>,
+    /// The type of each of this function's own capture slots (a closure body's; empty otherwise), for `GetCapture`.
+    cap_tys: Vec<VTy>,
+    /// The slot types each `MakeClosure` operand must have (by pc), in operand order.
+    site_caps: HashMap<usize, Vec<VTy>>,
+    /// The type of the active callee, for `LoadSelf` (only when the body uses it): `Sig(f, ∅)` for a non-generic
+    /// function (looked up; `None` when absent, which fails closed), or the function's own signature over its
+    /// abstract parameters for a generic one.
+    self_ty: Option<VTy>,
 }
 
 impl<'m> FnTypes<'m> {
@@ -1183,12 +1681,70 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
         let t = gen.canon(&mut sc, te, &env)?;
         open_tys.insert(e, t);
     }
+    // Each `MakeFunc` result has the callee's signature identity under the (closed) type arguments: the
+    // function type of its substituted parameter and return types, looked up in the frozen universe (it was
+    // interned for this executable instance by the closure).
+    let mut fval_tys = HashMap::new();
+    let mut site_caps = HashMap::new();
+    for &pc in &st.pre.fvals[st.fi as usize] {
+        if let Some(Instr::MakeFunc { func, targs, .. } | Instr::MakeClosure { func, targs, .. }) =
+            f.code.get(pc)
+        {
+            let callee =
+                st.module
+                    .functions
+                    .get(func.0 as usize)
+                    .ok_or(VerifyError::TypeArityMismatch {
+                        what: "make-func target out of range",
+                    })?;
+            let mut cenv = Vec::with_capacity(targs.len());
+            for t in targs {
+                cenv.push(gen.canon(&mut sc, t, &env)?);
+            }
+            let sig = TypeExpr::Func {
+                params: callee.params_ty.clone(),
+                ret: Box::new(callee.ret_ty.clone()),
+            };
+            let t = gen.canon(&mut sc, &sig, &cenv)?;
+            fval_tys.insert(pc, t);
+            if !callee.captures.is_empty() {
+                let mut slot_tys = Vec::with_capacity(callee.captures.len());
+                for c in &callee.captures {
+                    slot_tys.push(gen.canon(&mut sc, &c.ty, &cenv)?);
+                }
+                site_caps.insert(pc, slot_tys);
+            }
+        }
+    }
+    let mut cap_tys = Vec::with_capacity(f.captures.len());
+    for c in &f.captures {
+        cap_tys.push(gen.canon(&mut sc, &c.ty, &env)?);
+    }
+    let self_ty = if !st.pre.load_self[st.fi as usize] {
+        None
+    } else if f.is_generic() {
+        // The signature over the abstract parameters; each executable instance's identity `Sig(f, τ)` was interned
+        // by the closure, and the active callee carries it at run time.
+        let mut ps = Vec::with_capacity(params.len());
+        ps.extend_from_slice(&params);
+        Some(gen.mk_fn_ty(&mut sc, ps, ret)?)
+    } else {
+        st.sig_ids
+            .get(st.fi as usize)
+            .copied()
+            .flatten()
+            .map(|id| VTy::C(ValTy::Func(id)))
+    };
     Ok(FnTypes {
         sc,
         params,
         ret,
         call_sigs,
         open_tys,
+        fval_tys,
+        cap_tys,
+        site_caps,
+        self_ty,
     })
 }
 
@@ -1311,6 +1867,16 @@ fn check_structural(
                     found: u32::from(argc),
                 });
             }
+            check_arg_range(base.0, argc, nreg, fi, pc)?;
+        }
+        Instr::MakeFunc { func: callee, .. } | Instr::MakeClosure { func: callee, .. }
+            if !func_in_range(callee, func_arities.len()) =>
+        {
+            return Err(VerifyError::FuncIndexOutOfRange { func: fi, pc });
+        }
+        Instr::CallIndirect { base, argc, .. } => {
+            // The argument window must fit the frame; `base` is also the result register (checked with every
+            // register operand above).
             check_arg_range(base.0, argc, nreg, fi, pc)?;
         }
         Instr::CallNative {
@@ -1577,6 +2143,60 @@ fn transfer<'m>(
             out.insert(dst.0, ty);
         }
         Instr::SetField { .. } | Instr::MatchDispatch { .. } => {}
+        Instr::MakeFunc { dst, .. } | Instr::MakeClosure { dst, .. } => {
+            let ty = ft.fval_tys.get(&pc).map_or(AbsTy::Unknown, |t| known(*t));
+            out.insert(dst.0, ty);
+        }
+        Instr::GetCapture { dst, idx } => {
+            // A value slot yields a copy of its value; a cell slot yields the cell.
+            let is_cell = st
+                .func
+                .captures
+                .get(usize::from(idx))
+                .is_some_and(|c| c.kind == crate::CaptureKind::Cell);
+            let ty = ft
+                .cap_tys
+                .get(usize::from(idx))
+                .map_or(AbsTy::Unknown, |t| {
+                    if is_cell {
+                        AbsTy::Cell(*t)
+                    } else {
+                        known(*t)
+                    }
+                });
+            out.insert(dst.0, ty);
+        }
+        Instr::CellNew { dst, ty, .. } => {
+            let elem = match ty {
+                TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
+                TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+            };
+            out.insert(dst.0, elem.map_or(AbsTy::CellConflict, AbsTy::Cell));
+        }
+        Instr::CellGet { dst, cell } => {
+            let ty = match classify(&out, cell.0, &ft.params) {
+                Some(AbsTy::Cell(t)) => known(t),
+                _ => AbsTy::Unknown, // rejected in the read pass
+            };
+            out.insert(dst.0, ty);
+        }
+        Instr::CellSet { .. } => {}
+        Instr::CallIndirect { base, callee, .. } => {
+            // The result is the callee's static function type's return type; an unknown callee type yields
+            // `Unknown` (rejected in the read pass).
+            let ty = match classify(in_map, callee.0, &ft.params) {
+                Some(AbsTy::Ty(t)) => gen
+                    .func_parts(&ft.sc, t)
+                    .map_or(AbsTy::Unknown, |(_, r)| known(r)),
+                _ => AbsTy::Unknown,
+            };
+            out.insert(base.0, ty);
+        }
+        Instr::LoadSelf { dst } => {
+            // The active callee — the function's own plain function value, or the closure instance that was called —
+            // is typed by the function's signature (`Sig(f, ∅)`, or over the abstract parameters when generic).
+            out.insert(dst.0, ft.self_ty.map_or(AbsTy::Unknown, known));
+        }
     }
     Ok(out)
 }
@@ -1809,7 +2429,11 @@ fn check_reads_and_types<'m>(
         // call-site validation scans the argument window once for initialization and once for argument
         // types, so a call with many arguments is accounted for, not free.
         let instr_cost = 1 + match *instr {
-            Instr::Call { argc, .. } | Instr::CallNative { argc, .. } => 2 * u64::from(argc),
+            Instr::Call { argc, .. }
+            | Instr::CallNative { argc, .. }
+            | Instr::CallIndirect { argc, .. } => 2 * u64::from(argc),
+            // Each capture operand is checked once for initialization and once for its slot type.
+            Instr::MakeClosure { ref caps, .. } => 2 * caps.len() as u64,
             _ => 0,
         };
         *work = work.saturating_add(instr_cost);
@@ -1822,6 +2446,13 @@ fn check_reads_and_types<'m>(
         let state = in_states[pc].as_ref().unwrap_or(&empty);
         let pcu = pc as u32;
         let generic = ft.generic();
+        // A cell is an internal reference: no instruction may read one as a value (one central check, before every
+        // other check, so a misuse is always reported as such). The cell positions are checked below.
+        for r in value_reads(instr) {
+            if is_cellish(classify(state, r, &ft.params)) {
+                return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+            }
+        }
         // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
         if matches!(
             instr,
@@ -2085,6 +2716,160 @@ fn check_reads_and_types<'m>(
                     pcu,
                 )?;
             }
+            Instr::CallIndirect { base, argc, callee } => {
+                // The callee's static type must be a known function type: an unknown or merged type fails
+                // closed (no runtime-only fallback for the callee itself).
+                require_init(state, params, callee.0, fi, pcu)?;
+                let parts = match classify(state, callee.0, params) {
+                    Some(AbsTy::Ty(t)) => Some((t, gen.func_parts(&ft.sc, t))),
+                    _ => None,
+                };
+                let (cparams, _) = match parts {
+                    Some((_, Some(p))) => p,
+                    Some((t, None)) => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: "function",
+                            found: t.name(),
+                        })
+                    }
+                    _ => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: "function",
+                            found: "unknown (merged control-flow join)",
+                        })
+                    }
+                };
+                if cparams.len() != usize::from(argc) {
+                    return Err(VerifyError::ArityMismatch {
+                        func: fi,
+                        pc: pcu,
+                        expected: cparams.len() as u32,
+                        found: u32::from(argc),
+                    });
+                }
+                require_args_init(state, params, base.0, argc, fi, pcu)?;
+                check_call_arg_types(
+                    state,
+                    params,
+                    base.0,
+                    argc,
+                    &cparams,
+                    generic,
+                    fi,
+                    pcu,
+                    obligations,
+                )?;
+            }
+            Instr::MakeFunc { .. } => {}
+            Instr::LoadSelf { .. } => {
+                // The active callee's type is its signature (identity), which the closure interned for every executable
+                // instance containing `LoadSelf`; an absent identity fails closed.
+                if ft.self_ty.is_none() {
+                    return Err(VerifyError::InstanceMalformed {
+                        what: "signature identity absent from the frozen universe",
+                    });
+                }
+            }
+            Instr::MakeClosure {
+                func: body,
+                ref caps,
+                ..
+            } => {
+                // Every capture operand is definitely initialized and has exactly its slot's type — a value of it for a
+                // value slot, a cell of it for a cell slot: the closure's environment is fixed and well typed from
+                // creation on (an unknown or merged type fails closed). A cell in a value slot, or a non-cell in a cell
+                // slot, is a cell misuse.
+                let expected: &[VTy] = ft.site_caps.get(&pc).map_or(&[], Vec::as_slice);
+                if expected.len() != caps.len() {
+                    return Err(VerifyError::ClosureContract {
+                        func: fi,
+                        pc: pcu,
+                        what: "capture operand count != closure body capture-slot count",
+                    });
+                }
+                let slots = st
+                    .module
+                    .functions
+                    .get(body.0 as usize)
+                    .map_or(&[][..], |b| b.captures.as_slice());
+                for (k, (r, want)) in caps.iter().zip(expected).enumerate() {
+                    require_init(state, params, r.0, fi, pcu)?;
+                    let cell_slot = slots
+                        .get(k)
+                        .is_some_and(|c| c.kind == crate::CaptureKind::Cell);
+                    match (cell_slot, classify(state, r.0, params)) {
+                        (false, Some(AbsTy::Ty(t))) | (true, Some(AbsTy::Cell(t)))
+                            if t == *want => {}
+                        (false, Some(AbsTy::Cell(_) | AbsTy::CellConflict))
+                        | (true, Some(AbsTy::Ty(_) | AbsTy::Unknown | AbsTy::CellConflict)) => {
+                            return Err(VerifyError::CellMisuse { func: fi, pc: pcu })
+                        }
+                        _ => {
+                            return Err(VerifyError::ClosureContract {
+                                func: fi,
+                                pc: pcu,
+                                what: "capture operand type != capture slot type",
+                            })
+                        }
+                    }
+                }
+            }
+            // The slot index was range-checked by the pre-pass; the result is the slot's type.
+            Instr::GetCapture { .. } => {}
+            // A new cell: its initial content has exactly the element type (a cell or a merged register was rejected
+            // above; an unknown value fails closed).
+            Instr::CellNew { src, ty, .. } => {
+                require_init(state, params, src.0, fi, pcu)?;
+                let elem = match ty {
+                    TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
+                    TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+                };
+                match (elem, classify(state, src.0, params)) {
+                    (Some(e), Some(AbsTy::Ty(t))) if t == e => {}
+                    (_, found) => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: elem.map_or("cell element type", |e| e.name()),
+                            found: found.map_or("uninitialized", absty_name),
+                        })
+                    }
+                }
+            }
+            // The cell operand must be a cell (never a value or a merged register).
+            Instr::CellGet { cell, .. } => {
+                require_init(state, params, cell.0, fi, pcu)?;
+                if !matches!(classify(state, cell.0, params), Some(AbsTy::Cell(_))) {
+                    return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+                }
+            }
+            // The cell operand must be a cell, and the new content a value of exactly its element type (a cell of
+            // cells is a misuse; an unknown value fails closed).
+            Instr::CellSet { cell, src } => {
+                require_init(state, params, cell.0, fi, pcu)?;
+                require_init(state, params, src.0, fi, pcu)?;
+                let Some(AbsTy::Cell(e)) = classify(state, cell.0, params) else {
+                    return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+                };
+                match classify(state, src.0, params) {
+                    Some(AbsTy::Ty(t)) if t == e => {}
+                    Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                        return Err(VerifyError::CellMisuse { func: fi, pc: pcu })
+                    }
+                    found => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: e.name(),
+                            found: found.map_or("uninitialized", absty_name),
+                        })
+                    }
+                }
+            }
             // Composite ops carry operand vectors and are checked by `check_composite_op` before this
             // match; they never reach here.
             Instr::NewRecord { .. }
@@ -2135,6 +2920,9 @@ fn check_return(
             }
         }
         Some(r) => match classify(state, r, params) {
+            Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                Err(VerifyError::CellMisuse { func: fi, pc })
+            }
             Some(AbsTy::Ty(t)) => {
                 if t == ret {
                     Ok(())
@@ -2200,6 +2988,9 @@ fn check_call_arg_types(
             });
         };
         match classify(state, base + i, params) {
+            Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                return Err(VerifyError::CellMisuse { func: fi, pc })
+            }
             Some(AbsTy::Ty(t)) => {
                 if t != expected {
                     return Err(VerifyError::CallArgTypeMismatch {
@@ -2284,6 +3075,7 @@ fn require_ty(
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
     match classify(state, r, params) {
+        Some(AbsTy::Cell(_) | AbsTy::CellConflict) => Err(VerifyError::CellMisuse { func: fi, pc }),
         Some(AbsTy::Ty(t)) => {
             if t == VTy::C(want) {
                 Ok(())
@@ -2360,6 +3152,19 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         Instr::GetTag { dst, src } => vec![dst.0, src.0],
         Instr::GetPayload { dst, src, .. } => vec![dst.0, src.0],
         Instr::MatchDispatch { scrutinee, .. } => vec![scrutinee.0],
+        // Functions and closures (v5).
+        Instr::MakeFunc { dst, .. } | Instr::GetCapture { dst, .. } | Instr::LoadSelf { dst } => {
+            vec![dst.0]
+        }
+        Instr::MakeClosure { dst, caps, .. } => {
+            let mut v = vec![dst.0];
+            v.extend(caps.iter().map(|r| r.0));
+            v
+        }
+        Instr::CallIndirect { base, callee, .. } => vec![base.0, callee.0],
+        Instr::CellNew { dst, src, .. } => vec![dst.0, src.0],
+        Instr::CellGet { dst, cell } => vec![dst.0, cell.0],
+        Instr::CellSet { cell, src } => vec![cell.0, src.0],
     }
 }
 
@@ -2409,14 +3214,14 @@ mod tests {
     /// type-def index). A no-op for a module with no type defs. Call it after the type defs are pushed
     /// and before `verify` (these tests verify the in-memory module directly, not via decode).
     fn seed_instances(m: &mut BytecodeModule) {
-        if !m.instances.is_empty() {
+        if !m.closed.is_empty() {
             return; // idempotent: already seeded
         }
         for i in 0..m.type_defs.len() as u32 {
-            m.instances.push(InstanceEntry {
+            m.closed.push(crate::ClosedEntry::from(InstanceEntry {
                 base: i,
                 args: vec![],
-            });
+            }));
         }
     }
 
@@ -3310,6 +4115,47 @@ mod tests {
         };
         assert_eq!(
             verify_with_limits(&m, &empty_registry(), &limits).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "total instructions"
+            }
+        );
+    }
+
+    #[test]
+    fn verifier_work_and_instruction_totals_are_exact() {
+        // `r0 := 1; return`: the fixpoint charges 1 + 1 register × 1 successor = 2 at pc 0 and 1 at the return (3); the
+        // read pass charges 1 per instruction (2): 5 units in all. The module has 2 instructions.
+        let m = int_const_module(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(0),
+                },
+                Instr::Return { src: None },
+            ],
+            1,
+        );
+        let lim = |work: u64, instrs: u64| VerifyLimits {
+            max_fixpoint_work: work,
+            max_total_instructions: instrs,
+            ..VerifyLimits::default()
+        };
+        let reg = empty_registry();
+        assert!(verify_with_limits(&m, &reg, &lim(5, 2)).is_ok());
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(4, 2)).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "read/type analysis work"
+            }
+        );
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(2, 2)).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "fixpoint work"
+            }
+        );
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(5, 1)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "total instructions"
             }

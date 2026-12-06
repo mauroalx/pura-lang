@@ -9,11 +9,11 @@
 
 use std::rc::Rc;
 
-use pura_bytecode::{FuncIdx, InstanceArg, Reg, ValTy};
+use pura_bytecode::{ClosedArg, FuncIdx, Reg, ValTy};
 
 use crate::error::VmError;
 use crate::limits::Limits;
-use crate::value::{Slot, Value};
+use crate::value::{FuncValue, Slot, Value};
 
 /// One function activation record.
 #[derive(Debug)]
@@ -24,12 +24,23 @@ pub struct Frame {
     /// The caller register that receives this frame's return value.
     pub return_dst: Reg,
     /// This activation's generic type environment: the concrete canonical type argument of each of the
-    /// function's type parameters (`Param(k)` ↦ `tenv[k]`), resolved by the caller at the call site. Empty for
-    /// a non-generic function. Owned by the activation, so nested and recursive calls never share it.
-    pub tenv: Vec<InstanceArg>,
+    /// function's type parameters (`Param(k)` ↦ `tenv[k]`), resolved by the caller at the call site, or carried
+    /// by the function value called (`None` for a non-generic function). Immutable and reference-counted: a plain
+    /// function value made by `LoadSelf` and a frame entered through a value share it, never copy it.
+    pub tenv: Option<Rc<Vec<ClosedArg>>>,
+    /// The function value this activation was called through (`CallIndirect`), held by the frame — a root, never
+    /// a heap edge. For a closure body it is the closure instance whose captures `GetCapture` reads and which
+    /// `LoadSelf` yields; `None` for a direct call.
+    pub callee: Option<FuncValue>,
 }
 
 impl Frame {
+    /// This activation's type environment (empty for a non-generic function).
+    #[must_use]
+    pub fn tenv_slice(&self) -> &[ClosedArg] {
+        self.tenv.as_deref().map_or(&[], Vec::as_slice)
+    }
+
     /// Allocates a frame **after** validating its size against `limits` — the size check happens
     /// before the `Vec` is allocated, so a huge `num_registers` fails with a controlled error rather
     /// than an unbounded allocation.
@@ -54,7 +65,8 @@ impl Frame {
             registers: vec![Slot::Uninitialized; num_registers as usize],
             pc: 0,
             return_dst,
-            tenv: Vec::new(),
+            tenv: None,
+            callee: None,
         })
     }
 
@@ -279,6 +291,32 @@ mod tests {
         );
         st.pop();
         assert_eq!(st.active_registers, 0, "pop decrements the aggregate");
+    }
+
+    #[test]
+    fn frame_and_aggregate_register_limits_are_exact() {
+        let limits = Limits {
+            max_frame_registers: 4,
+            max_total_registers: 6,
+            ..Limits::default()
+        };
+        assert!(Frame::new(FuncIdx(0), 4, Reg(0), &limits).is_ok());
+        assert!(matches!(
+            Frame::new(FuncIdx(0), 5, Reg(0), &limits),
+            Err(VmError::FrameTooLarge { .. })
+        ));
+        // Two frames of 3 fill the aggregate exactly; one more register is refused.
+        let mut st = ExecState::new();
+        for _ in 0..2 {
+            st.push(Frame::new(FuncIdx(0), 3, Reg(0), &limits).unwrap(), &limits)
+                .unwrap();
+        }
+        assert_eq!(st.active_registers, 6);
+        assert_eq!(
+            st.push(Frame::new(FuncIdx(0), 1, Reg(0), &limits).unwrap(), &limits)
+                .unwrap_err(),
+            VmError::TotalFrameRegistersExceeded { max: 6 }
+        );
     }
 
     #[test]

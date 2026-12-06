@@ -1,0 +1,14 @@
+exit=0
+true
+true
+false
+false
+false
+true
+true
+false
+<fn(Int) -> Int>
+true
+<fn(String) -> String>
+true
+true

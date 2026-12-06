@@ -1,0 +1,4 @@
+// A closed function type does not satisfy a Comparable bound.
+fn c<T: Comparable>(x: T) -> T { return x }
+fn inc(x: Int) -> Int { return x + 1 }
+fn main() { let d = c::<fn(Int) -> Int>(inc) }

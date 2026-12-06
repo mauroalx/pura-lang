@@ -1,0 +1,17 @@
+// A call suffix applies to any postfix expression: the result of a call, a field access, or a
+// parenthesized expression, left-associative.
+fn inc(x: Int) -> Int { return x + 1 }
+fn adder(n: Int) -> fn(Int) -> Int {
+    if n == 1 { return inc }
+    return inc
+}
+fn chooser() -> fn(Int) -> fn(Int) -> Int { return adder }
+record Handler { name: String, run: fn(Int) -> Int }
+fn main() {
+    print(adder(1)(41))
+    print(chooser()(1)(1))
+    print((inc)(1))
+    let h = Handler { name: "h", run: inc }
+    print(h.run(9))
+    print(-inc(1))
+}

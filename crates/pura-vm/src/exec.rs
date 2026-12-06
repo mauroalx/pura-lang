@@ -18,10 +18,11 @@
 //! share one semantics.
 
 use std::io::Write;
+use std::rc::Rc;
 
 use pura_bytecode::{
-    ops, ops::ArithError, CmpOp, FuncIdx, InstanceArg, InstanceEntry, Instr, PrimTy, Reg, TypeExpr,
-    TypeRef, TypeResolver, ValTy, Verified,
+    ops, ops::ArithError, ClosedArg, ClosedEntry, CmpOp, FuncIdx, FuncTypeEntry, FunctionKind,
+    InstanceEntry, Instr, PrimTy, Reg, TypeExpr, TypeRef, TypeResolver, ValTy, Verified,
 };
 
 use crate::error::VmError;
@@ -30,7 +31,8 @@ use crate::heap::Obj;
 use crate::limits::Limits;
 use crate::native::{NativeFailure, NativeHost};
 use crate::value::{
-    extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite, Value,
+    extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite,
+    FuncValue, Value,
 };
 
 /// Meters **one** runtime type-resolution site execution (L13). Every unit — a type-expression node
@@ -80,15 +82,15 @@ impl ResolveMeter {
 /// controlled `InstanceNotFound`. Recursion follows the expression, whose depth the verifier bounded (L4).
 pub(crate) fn resolve_arg(
     te: &TypeExpr,
-    tenv: &[InstanceArg],
+    tenv: &[ClosedArg],
     resolver: &TypeResolver,
     meter: &mut ResolveMeter,
     steps: &mut u64,
     limits: &Limits,
-) -> Result<InstanceArg, VmError> {
+) -> Result<ClosedArg, VmError> {
     meter.charge(steps, limits)?; // substitute/canonicalize this node
     match te {
-        TypeExpr::Prim(p) => Ok(InstanceArg::Prim(*p)),
+        TypeExpr::Prim(p) => Ok(ClosedArg::Prim(*p)),
         TypeExpr::Param(k) => tenv
             .get(*k as usize)
             .cloned()
@@ -100,26 +102,37 @@ pub(crate) fn resolve_arg(
             }
             meter.charge(steps, limits)?; // the frozen-table lookup
             resolver
-                .lookup(&InstanceEntry {
+                .lookup(&ClosedEntry::Instance(InstanceEntry {
                     base: *base,
                     args: cargs,
-                })
-                .map(InstanceArg::InstanceRef)
+                }))
+                .map(ClosedArg::Ref)
+                .ok_or_else(|| meter.not_found())
+        }
+        TypeExpr::Func { params, ret } => {
+            let mut cparams = Vec::with_capacity(params.len());
+            for a in params {
+                cparams.push(resolve_arg(a, tenv, resolver, meter, steps, limits)?);
+            }
+            let cret = resolve_arg(ret, tenv, resolver, meter, steps, limits)?;
+            meter.charge(steps, limits)?; // the frozen-table lookup
+            resolver
+                .lookup(&ClosedEntry::Func(FuncTypeEntry {
+                    params: cparams,
+                    ret: cret,
+                }))
+                .map(ClosedArg::Ref)
                 .ok_or_else(|| meter.not_found())
         }
     }
 }
 
-/// The runtime type a resolved canonical argument denotes.
-fn arg_ty(a: &InstanceArg) -> ValTy {
-    match a {
-        InstanceArg::Prim(PrimTy::Unit) => ValTy::Unit,
-        InstanceArg::Prim(PrimTy::Bool) => ValTy::Bool,
-        InstanceArg::Prim(PrimTy::Int) => ValTy::Int,
-        InstanceArg::Prim(PrimTy::Float) => ValTy::Float,
-        InstanceArg::Prim(PrimTy::Str) => ValTy::Str,
-        InstanceArg::InstanceRef(id) => ValTy::Composite(*id),
-    }
+/// The runtime type a resolved canonical argument denotes (a primitive, an instance, or a function type),
+/// read from the verified frozen universe. A reference outside it is a controlled `InstanceNotFound`.
+fn arg_ty(a: &ClosedArg, resolver: &TypeResolver, func: u32, pc: u32) -> Result<ValTy, VmError> {
+    resolver
+        .arg_ty(a)
+        .ok_or(VmError::InstanceNotFound { func, pc })
 }
 
 /// D-CMP: charges the additional global steps of a comparison of `units` work units — `max(1, ceil(units / 64))`
@@ -245,6 +258,10 @@ pub fn run(
     // The entry point must be `() -> Unit` (ADR-0025): no parameters to supply at startup, and a
     // Unit result. Validated before execution so a malformed entry signature is a controlled failure.
     let main_fn = &module.functions[main_idx];
+    // The entry point must also be a plain function: a closure body runs only through a closure instance.
+    if main_fn.kind != FunctionKind::Plain {
+        return Err(VmError::BadEntryPointKind);
+    }
     if !main_fn.params_ty.is_empty() || main_fn.ret_ty != TypeExpr::Prim(PrimTy::Unit) {
         return Err(VmError::BadEntryPointSignature {
             arity: main_fn.arity,
@@ -300,6 +317,9 @@ pub(crate) fn execute(
         return Err(VmError::UnsupportedGenerics {
             what: "generic entry point",
         });
+    }
+    if entry_fn.kind != FunctionKind::Plain {
+        return Err(VmError::BadEntryPointKind);
     }
 
     // Entry boundary: each supplied argument must match the entry function's declared parameter
@@ -517,7 +537,7 @@ pub(crate) fn execute(
                 // environment — the callee's environment — and its declared parameter types under it. One
                 // resolution site (L13), every unit also charged to the global step budget, all before the
                 // callee frame exists.
-                let mut callee_tenv: Vec<InstanceArg> = Vec::new();
+                let mut callee_tenv: Vec<ClosedArg> = Vec::new();
                 let mut generic_params: Option<Vec<ValTy>> = None;
                 if callee.is_generic() || !targs.is_empty() {
                     let mut meter = ResolveMeter::new(func_id, pcu);
@@ -527,7 +547,7 @@ pub(crate) fn execute(
                     // Borrow the caller's environment (no copy: copying it would be uncharged work
                     // proportional to its type-parameter count) alongside the step counter.
                     let ExecState { stack, steps, .. } = &mut state;
-                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
                     for t in &targs {
                         callee_tenv.push(resolve_arg(
                             t,
@@ -540,14 +560,12 @@ pub(crate) fn execute(
                     }
                     let mut ps = Vec::with_capacity(callee.params_ty.len());
                     for t in &callee.params_ty {
-                        ps.push(arg_ty(&resolve_arg(
-                            t,
-                            &callee_tenv,
+                        ps.push(arg_ty(
+                            &resolve_arg(t, &callee_tenv, &resolver, &mut meter, steps, limits)?,
                             &resolver,
-                            &mut meter,
-                            steps,
-                            limits,
-                        )?));
+                            func_id,
+                            pcu,
+                        )?);
                     }
                     generic_params = Some(ps);
                 }
@@ -601,7 +619,9 @@ pub(crate) fn execute(
                 top(&mut state).pc = pc + 1;
                 // Validate the callee frame size before allocation; `dst` is where its result lands.
                 let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
-                callee_frame.tenv = callee_tenv;
+                if !callee_tenv.is_empty() {
+                    callee_frame.tenv = Some(Rc::new(callee_tenv));
+                }
                 for (i, v) in argvals.into_iter().enumerate() {
                     callee_frame.write(Reg(i as u32), v);
                 }
@@ -676,16 +696,14 @@ pub(crate) fn execute(
                 // environment (its own L13 site, charged to the global step budget too) and always checked.
                 let generic_ret = if this_fn.is_generic() {
                     let ExecState { stack, steps, .. } = &mut state;
-                    let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+                    let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
                     let mut meter = ResolveMeter::new(func_id, pcu);
-                    Some(arg_ty(&resolve_arg(
-                        &this_fn.ret_ty,
-                        tenv,
+                    Some(arg_ty(
+                        &resolve_arg(&this_fn.ret_ty, tenv, &resolver, &mut meter, steps, limits)?,
                         &resolver,
-                        &mut meter,
-                        steps,
-                        limits,
-                    )?))
+                        func_id,
+                        pcu,
+                    )?)
                 } else {
                     None
                 };
@@ -914,6 +932,341 @@ pub(crate) fn execute(
                     .map_or(default.0, |(_, off)| off.0);
                 f.pc = target as usize;
             }
+            // ---- Functions (v5) ------------------------------------------------------------------
+            Instr::MakeFunc { dst, func, targs } => {
+                // `1 + n_targs` steps (the base step is already charged), checked before any work.
+                state.steps = state.steps.saturating_add(targs.len() as u64);
+                if state.steps > limits.max_steps {
+                    return Err(VmError::StepBudgetExceeded {
+                        max: limits.max_steps,
+                    });
+                }
+                let callee = module
+                    .functions
+                    .get(func.0 as usize)
+                    .expect("verified: make-func target in range");
+                if callee.kind != FunctionKind::Plain {
+                    return Err(VmError::NotCallable {
+                        func: func_id,
+                        pc: pcu,
+                        found: ValTy::Unit,
+                    });
+                }
+                let (sig, env) = if targs.is_empty() {
+                    // A non-generic function's signature identity was resolved once by verification.
+                    let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    })?;
+                    (sig, None)
+                } else {
+                    // One resolution site (L13, also charged to the global step budget): the type arguments in
+                    // the current environment — the value's identity carries them, and they may mention the
+                    // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
+                    // executable instance was interned by verification and is only looked up here (hashing at
+                    // most L1 arguments): no signature is rebuilt or resolved per execution, and an absent
+                    // identity fails closed.
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+                    let mut env = Vec::with_capacity(targs.len());
+                    for t in &targs {
+                        env.push(resolve_arg(
+                            t,
+                            caller_tenv,
+                            &resolver,
+                            &mut meter,
+                            steps,
+                            limits,
+                        )?);
+                    }
+                    let sig =
+                        verified
+                            .instance_sig(func, &env)
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?;
+                    (sig, Some(Rc::new(env)))
+                };
+                let f = top(&mut state);
+                f.write(
+                    dst,
+                    Value::Func(FuncValue {
+                        func: func.0,
+                        sig,
+                        targs: env,
+                        env: None,
+                    }),
+                );
+                f.pc += 1;
+            }
+            Instr::CallIndirect { base, argc, callee } => {
+                let fv = match top(&mut state).read(callee, pcu)? {
+                    Value::Func(fv) => fv.clone(),
+                    other => {
+                        return Err(VmError::NotCallable {
+                            func: func_id,
+                            pc: pcu,
+                            found: other.ty(),
+                        })
+                    }
+                };
+                // As `Call`: the argument window, plus the callee environment copied into the new frame, are
+                // charged before any argument is read.
+                state.steps = state
+                    .steps
+                    .saturating_add(u64::from(argc))
+                    .saturating_add(fv.n_targs() as u64);
+                if state.steps > limits.max_steps {
+                    return Err(VmError::StepBudgetExceeded {
+                        max: limits.max_steps,
+                    });
+                }
+                // A plain function value calls a plain function; a closure instance runs its closure body.
+                let want = if fv.env.is_some() {
+                    FunctionKind::ClosureBody
+                } else {
+                    FunctionKind::Plain
+                };
+                let target = module
+                    .functions
+                    .get(fv.func as usize)
+                    .filter(|t| t.kind == want)
+                    .ok_or(VmError::NotCallable {
+                        func: func_id,
+                        pc: pcu,
+                        found: ValTy::Func(fv.sig),
+                    })?;
+                let mut argvals = Vec::with_capacity(argc as usize);
+                {
+                    let caller = state.stack.last().expect("caller frame");
+                    for i in 0..u32::from(argc) {
+                        argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
+                    }
+                }
+                // Call boundary against the callee's signature identity: constant-time id comparisons.
+                let (eparams, _) = verified
+                    .func_type(fv.sig)
+                    .ok_or(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    })?;
+                if eparams.len() != argvals.len() {
+                    return Err(VmError::NotCallable {
+                        func: func_id,
+                        pc: pcu,
+                        found: ValTy::Func(fv.sig),
+                    });
+                }
+                for (i, (v, expected)) in argvals.iter().zip(eparams).enumerate() {
+                    if v.ty() != *expected {
+                        return Err(VmError::ArgTypeMismatch {
+                            func: func_id,
+                            pc: pcu,
+                            arg: i as u16,
+                            expected: *expected,
+                            found: v.ty(),
+                        });
+                    }
+                }
+                top(&mut state).pc = pc + 1;
+                let mut callee_frame =
+                    Frame::new(FuncIdx(fv.func), target.num_registers, base, limits)?;
+                // The value's closed type environment becomes the activation's, shared (charged above as `n_targs`).
+                callee_frame.tenv = fv.targs.clone();
+                for (i, v) in argvals.into_iter().enumerate() {
+                    callee_frame.write(Reg(i as u32), v);
+                }
+                // The called value is the activation's callee (a root held by the frame, never a heap edge).
+                callee_frame.callee = Some(fv);
+                state.push(callee_frame, limits)?;
+            }
+            Instr::LoadSelf { dst } => {
+                // The active callee: the value this activation was called through (for a closure body, the
+                // closure instance itself — no copy, no heap edge); for a direct call of a plain function `f`
+                // under `τ`, the plain function value (`f`, `τ`), typed by the signature identity verification
+                // interned for that executable instance and sharing the frame's environment (no copy). Never
+                // fabricates an identity.
+                let f = top(&mut state);
+                if let Some(me) = f.callee.clone() {
+                    f.write(dst, Value::Func(me));
+                    f.pc += 1;
+                    continue;
+                }
+                if module
+                    .functions
+                    .get(f.func.0 as usize)
+                    .is_some_and(|c| c.kind != FunctionKind::Plain)
+                {
+                    // A closure body always runs through its instance (verified); defense in depth.
+                    return Err(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    });
+                }
+                let sig = match &f.tenv {
+                    None => verified.sig_id(f.func),
+                    Some(env) => verified.instance_sig(f.func, env),
+                }
+                .ok_or(VmError::InstanceNotFound {
+                    func: func_id,
+                    pc: pcu,
+                })?;
+                let me = f.func.0;
+                let targs = f.tenv.clone();
+                f.write(
+                    dst,
+                    Value::Func(FuncValue {
+                        func: me,
+                        sig,
+                        targs,
+                        env: None,
+                    }),
+                );
+                f.pc += 1;
+            }
+            Instr::MakeClosure {
+                dst,
+                func,
+                targs,
+                caps,
+            } => {
+                // `1 + n_caps + n_targs` steps (the base step is already charged), checked before any work.
+                state.steps = state
+                    .steps
+                    .saturating_add(caps.len() as u64)
+                    .saturating_add(targs.len() as u64);
+                if state.steps > limits.max_steps {
+                    return Err(VmError::StepBudgetExceeded {
+                        max: limits.max_steps,
+                    });
+                }
+                let body = module
+                    .functions
+                    .get(func.0 as usize)
+                    .expect("verified: make-closure target in range");
+                if body.kind != FunctionKind::ClosureBody {
+                    return Err(VmError::NotCallable {
+                        func: func_id,
+                        pc: pcu,
+                        found: ValTy::Unit,
+                    });
+                }
+                // A generic closure body's type arguments are resolved once, at creation, in the current environment
+                // (L13, charged to the global step budget); they become the closure's stored environment, shared by
+                // every activation of the instance. Its signature identity `Sig(b, σ)` was interned by verification
+                // and is only looked up (an absent identity fails closed).
+                let (sig, tenv) = if targs.is_empty() {
+                    let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    })?;
+                    (sig, None)
+                } else {
+                    let mut meter = ResolveMeter::new(func_id, pcu);
+                    let ExecState { stack, steps, .. } = &mut state;
+                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+                    let mut env = Vec::with_capacity(targs.len());
+                    for t in &targs {
+                        env.push(resolve_arg(
+                            t,
+                            caller_tenv,
+                            &resolver,
+                            &mut meter,
+                            steps,
+                            limits,
+                        )?);
+                    }
+                    let sig =
+                        verified
+                            .instance_sig(func, &env)
+                            .ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?;
+                    (sig, Some(Rc::new(env)))
+                };
+                // The captured values, copied from definitely initialized registers (verified), in slot order.
+                let mut captured = Vec::with_capacity(caps.len());
+                {
+                    let f = state.stack.last().expect("current frame");
+                    for r in &caps {
+                        captured.push(f.read(*r, pcu)?.clone());
+                    }
+                }
+                // Every evaluation allocates a new instance, including the zero-capture case (the object-id space
+                // is exhausted only after 2^64 allocations, as for composites).
+                let env = Obj::new(captured);
+                let f = top(&mut state);
+                f.write(
+                    dst,
+                    Value::Func(FuncValue {
+                        func: func.0,
+                        sig,
+                        targs: tenv,
+                        env: Some(env),
+                    }),
+                );
+                f.pc += 1;
+            }
+            Instr::GetCapture { dst, idx } => {
+                // A copy of the active closure's capture slot `idx` (range-checked by verification).
+                let f = top(&mut state);
+                let v = f
+                    .callee
+                    .as_ref()
+                    .and_then(|c| c.env.as_ref())
+                    .and_then(|env| env.field(usize::from(idx)))
+                    .ok_or(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    })?;
+                f.write(dst, v);
+                f.pc += 1;
+            }
+            // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
+            Instr::CellNew { dst, src, .. } => {
+                let f = top(&mut state);
+                let v = f.read(src, pcu)?.clone();
+                f.write(dst, Value::Cell(Obj::new(vec![v])));
+                f.pc += 1;
+            }
+            // A copy of the cell's content.
+            Instr::CellGet { dst, cell } => {
+                let f = top(&mut state);
+                let Value::Cell(c) = f.read(cell, pcu)? else {
+                    return Err(VmError::TypeError {
+                        func: func_id,
+                        pc: pcu,
+                        expected: ValTy::Cell,
+                        found: f.read(cell, pcu)?.ty(),
+                    });
+                };
+                let v = c.field(0).ok_or(VmError::InstanceNotFound {
+                    func: func_id,
+                    pc: pcu,
+                })?;
+                f.write(dst, v);
+                f.pc += 1;
+            }
+            // Replaces the cell's content with a copy of `src`. The previous content is released after the write (its
+            // release is iterative, like every other).
+            Instr::CellSet { cell, src } => {
+                let f = top(&mut state);
+                let v = f.read(src, pcu)?.clone();
+                let Value::Cell(c) = f.read(cell, pcu)?.clone() else {
+                    return Err(VmError::TypeError {
+                        func: func_id,
+                        pc: pcu,
+                        expected: ValTy::Cell,
+                        found: f.read(cell, pcu)?.ty(),
+                    });
+                };
+                let old = c.set_field(0, v);
+                f.pc += 1;
+                drop(old);
+            }
         }
     }
 }
@@ -944,11 +1297,12 @@ fn construction_type(
                     what: "open-TypeExpr index out of range",
                 })?;
             let ExecState { stack, steps, .. } = state;
-            let tenv = stack.last().map_or(&[][..], |f| f.tenv.as_slice());
+            let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
             let mut meter = ResolveMeter::new(func_id, pc);
-            match resolve_arg(te, tenv, resolver, &mut meter, steps, limits)? {
-                InstanceArg::InstanceRef(id) => Ok(id),
-                InstanceArg::Prim(_) => Err(VmError::CompositeRuntime {
+            let arg = resolve_arg(te, tenv, resolver, &mut meter, steps, limits)?;
+            match resolver.arg_ty(&arg) {
+                Some(ValTy::Composite(id)) => Ok(id),
+                _ => Err(VmError::CompositeRuntime {
                     func: func_id,
                     pc,
                     what: "open construction does not name a composite type",
@@ -995,14 +1349,15 @@ mod tests {
     /// `TypeRef::Instance(i)` construction resolves (instance id == type-def index). Idempotent; a no-op
     /// for a module with no type defs. Call it after the type defs are pushed and before verify.
     fn seed_instances(m: &mut BytecodeModule) {
-        if !m.instances.is_empty() {
+        if !m.closed.is_empty() {
             return;
         }
         for i in 0..m.type_defs.len() as u32 {
-            m.instances.push(InstanceEntry {
-                base: i,
-                args: vec![],
-            });
+            m.closed
+                .push(pura_bytecode::ClosedEntry::from(InstanceEntry {
+                    base: i,
+                    args: vec![],
+                }));
         }
     }
 
@@ -1823,7 +2178,7 @@ mod tests {
             },
             move |_args,
                   _type_defs: &[pura_bytecode::TypeDef],
-                  _instances: &[pura_bytecode::InstanceEntry],
+                  _instances: &[pura_bytecode::ClosedEntry],
                   out: &mut dyn std::io::Write| {
                 calls_c.set(calls_c.get() + 1);
                 out.write_all(b"SIDE_EFFECT")

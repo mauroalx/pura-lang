@@ -49,8 +49,11 @@ computed bottom-up from its operands and recorded in `SemanticModel.expr_types`.
 
 ## Calls
 
-A call resolves to a Pura function (`FuncId`) or a native (`NativeId`); arity and argument types are
-checked (`E0008`/`E0009`). `print` is the variadic native builtin (D1): zero or more printable
+A call resolves to a Pura function (`FuncId`), a native (`NativeId`), or — through a function value — an indirect
+call; arity and argument types are checked (`E0008`/`E0009`). A bare callee name resolves lexically, like a value
+reference: a local or parameter shadows a top-level function, and a non-function binding is `E0007`. A function
+type `fn(P…) -> R` is the structural, interned `Ty::Func`; a top-level function's name in value position is its
+function value (a generic one needs explicit type arguments). Function types are `Equatable` and `Printable` only. `print` is the variadic native builtin (D1): zero or more printable
 arguments (`Int/Float/Bool/String`), returns `Unit` (`MILESTONE_0.md` §9.1). Native names are
 reserved in the global namespace (`E0022`).
 

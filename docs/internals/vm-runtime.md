@@ -133,6 +133,35 @@ line + caret). Runtime errors render with a source location **only** when the so
 never fabricated; errors without a single-instruction span render without a location. Handles a missing
 file and invalid UTF-8. `.pr` is the official extension. `main`'s normative signature is unchanged.
 
+## Function values (format v5)
+
+A plain function value is a function index, its canonical type arguments (a shared, reference-counted vector of
+type ids — no heap value) and its signature identity, which is its runtime type. `MakeFunc` costs `1 + n_targs`
+steps, plus the resolution of its type arguments and signature (one L13 site, also charged to steps); for a
+non-generic function the signature identity was resolved once by verification. `CallIndirect` costs like `Call`:
+the argument window plus the callee's environment, charged before any argument is read; it checks every argument
+against the callee's signature identity (constant-time comparisons) before the frame exists, and the callee's own
+return check covers the result. `LoadSelf` yields the active plain function value. Equality of two plain function
+values compares the function index and then the type arguments element by element: `1 + n_targs` equality-work
+units, never an environment traversal. A function value prints as `<fn(P…) -> R>`, rendered from its type (one
+print-work unit per rendered type node). Indirect recursion uses the VM's frame stack and is bounded by
+`max_call_depth`.
+
+A **closure instance** is a heap object created by `MakeClosure`: its fields are copies of the captured values,
+fixed at creation, and its identity is that allocation — two evaluations of one literal are distinct instances,
+also without captures, and a closure never equals a plain function value. Closure equality is one pointer
+comparison (one equality-work unit). `MakeClosure` costs `1 + n_caps + n_targs` steps, charged before the captures
+are read or the instance is allocated. A closure is called only through `CallIndirect`, which runs its closure body
+with the instance held by the new frame: `GetCapture` copies a slot from it (one step), and `LoadSelf` yields it.
+The frame holds the instance for the duration of the call; nothing stores it into a heap object, so calling a closure
+or naming itself never creates a reference cycle. Releasing a closure releases its captured values through the same
+iterative destruction engine as composites, so long chains of closures that capture closures are released without
+native recursion.
+
+A **cell** is a heap object with one field, created by `CellNew` and shared by the closures that capture a mutable
+binding. `CellGet` copies its content and `CellSet` replaces it (one step each); the previous content is released by
+the iterative engine. Cells are never compared or printed; they are released like composites.
+
 ## Limitations
 
 - Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations

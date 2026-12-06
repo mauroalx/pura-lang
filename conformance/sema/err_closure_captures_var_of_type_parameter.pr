@@ -1,0 +1,15 @@
+// A `var` whose type mentions a type parameter is not function-free: the parameter may stand for a function type.
+record Box<T> { v: T }
+fn a<T>(x: T) -> fn() -> T {
+    var y = x
+    return fn() -> T { return y }
+}
+fn c<T>(x: Box<T>) -> fn() -> Box<T> {
+    var y = x
+    return fn() -> Box<T> { return y }
+}
+fn d<T>(f: fn(T) -> T) -> fn() -> Unit {
+    var g = f
+    return fn() { g = f }
+}
+fn main() {}

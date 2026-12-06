@@ -1,4 +1,4 @@
-//! The format-v4 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
+//! The format-v5 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
 //! public conformance programs, compiled with the production pipeline and encoded. Generation is
 //! deterministic (the compiler is), so the corpus is reproduced from source instead of being stored as
 //! binary files. Shared by the `fuzz_seeds` example (which writes the files) and its integration test.
@@ -7,10 +7,17 @@ use std::path::{Path, PathBuf};
 
 /// Conformance programs (relative to the repository root) compiled into the corpus, in output order. The
 /// generic runtime programs that compile — the positive ones, the prohibited-growth module (rejected by
-/// the verifier) and the generic entry point (refused at run time) — plus three non-generic programs.
+/// the verifier) and the generic entry point (refused at run time) — three non-generic programs, and the
+/// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`), and the closure
+/// programs (captures, cells, named self-reference, closures and function values in generic code).
 pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/eq_record.pr",
     "conformance/runtime/factorial.pr",
+    "conformance/runtime/fn_cross_feature.pr",
+    "conformance/runtime/fn_lexical_resolution.pr",
+    "conformance/runtime/fn_postfix_chain.pr",
+    "conformance/runtime/fn_value_identity_generic.pr",
+    "conformance/runtime/fn_values_and_indirect_calls.pr",
     "conformance/runtime/generic_activation_isolation.pr",
     "conformance/runtime/generic_bounds_ops.pr",
     "conformance/runtime/generic_cross_feature.pr",
@@ -23,6 +30,15 @@ pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/generic_prohibited_growth.pr",
     "conformance/runtime/generic_record_basic.pr",
     "conformance/runtime/match_nested.pr",
+    "conformance/runtime/closure_captures_and_escape.pr",
+    "conformance/runtime/closure_cells_composites.pr",
+    "conformance/runtime/closure_cells_fresh_per_iteration.pr",
+    "conformance/runtime/closure_cells_shared.pr",
+    "conformance/runtime/closure_identity.pr",
+    "conformance/runtime/closure_named_self.pr",
+    "conformance/runtime/fn_value_expected_type.pr",
+    "conformance/runtime/generic_closures.pr",
+    "conformance/runtime/generic_fn_types_and_values.pr",
 ];
 
 /// The repository root (two levels above this crate).
@@ -34,13 +50,13 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Seed file name for a program path: `v4_<file stem>.bc`.
+/// Seed file name for a program path: `v5_<file stem>.bc`.
 pub fn seed_name(program: &str) -> String {
     let stem = Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .expect("program path has a UTF-8 file stem");
-    format!("v4_{stem}.bc")
+    format!("v5_{stem}.bc")
 }
 
 /// Compiles one program to encoded bytecode. The module is named by its file name only, so the bytes do
@@ -67,10 +83,454 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
     pura_bytecode::encode(&low.module).map_err(|e| format!("{program}: encode: {e:?}"))
 }
 
-/// The whole corpus, as `(seed file name, bytes)` in [`PROGRAMS`] order.
+/// The whole corpus, as `(seed file name, bytes)`: the compiled programs in [`PROGRAMS`] order, then the malformed
+/// and boundary families ([`malformed`]).
 pub fn generate() -> Result<Vec<(String, Vec<u8>)>, String> {
-    PROGRAMS
+    let mut out: Vec<(String, Vec<u8>)> = PROGRAMS
         .iter()
         .map(|p| Ok((seed_name(p), compile_seed(p)?)))
+        .collect::<Result<_, String>>()?;
+    out.extend(malformed().into_iter().map(|(n, b, _)| (n, b)));
+    Ok(out)
+}
+
+// ---- Malformed and boundary families (hand-constructed modules) ----------------------------------------------------
+
+use pura_bytecode::{
+    BytecodeModule, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, Const, ConstIdx, FuncIdx,
+    FuncTypeEntry, FunctionChunk, FunctionKind, InstanceEntry, Instr, NativeIdx, PrimTy, Reg,
+    TypeDef, TypeExpr, TypeRef,
+};
+
+/// What a malformed or boundary seed must produce: a decoder rejection, a verifier rejection (both named by the
+/// error's variant), or acceptance by the decoder with the verifier's verdict left to the test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expect {
+    Decode(&'static str),
+    Verify(&'static str),
+}
+
+fn int() -> TypeExpr {
+    TypeExpr::Prim(PrimTy::Int)
+}
+fn unit() -> TypeExpr {
+    TypeExpr::Prim(PrimTy::Unit)
+}
+fn fty(params: Vec<TypeExpr>, ret: TypeExpr) -> TypeExpr {
+    TypeExpr::Func {
+        params,
+        ret: Box::new(ret),
+    }
+}
+
+fn func(
+    name: &str,
+    params: Vec<TypeExpr>,
+    ret: TypeExpr,
+    regs: u32,
+    code: Vec<Instr>,
+) -> FunctionChunk {
+    let mut f = FunctionChunk::new(name, params.len() as u16);
+    f.params_ty = params;
+    f.ret_ty = ret;
+    f.num_registers = regs;
+    f.code = code;
+    f
+}
+
+fn body(captures: Vec<CaptureSlot>) -> FunctionChunk {
+    let mut f = func("body", vec![], unit(), 1, vec![Instr::Return { src: None }]);
+    f.kind = FunctionKind::ClosureBody;
+    f.captures = captures;
+    f
+}
+
+fn slot(kind: CaptureKind, ty: TypeExpr) -> CaptureSlot {
+    CaptureSlot { kind, ty }
+}
+
+fn module(funcs: Vec<FunctionChunk>) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    m.functions = funcs;
+    m.consts.intern(Const::Int(1));
+    m
+}
+
+fn main_with(code: Vec<Instr>, regs: u32) -> FunctionChunk {
+    func("main", vec![], unit(), regs, code)
+}
+
+fn enc(m: &BytecodeModule) -> Vec<u8> {
+    pura_bytecode::encode(m).expect("a hand-built seed encodes")
+}
+
+/// Encodes `a`, then sets to `value` the single byte where `a` and `b` (which differ in one encoded byte) differ.
+fn patched(a: &BytecodeModule, b: &BytecodeModule, value: u8) -> Vec<u8> {
+    let (mut x, y) = (enc(a), enc(b));
+    assert_eq!(x.len(), y.len());
+    let diffs: Vec<usize> = (0..x.len()).filter(|&i| x[i] != y[i]).collect();
+    assert_eq!(diffs.len(), 1, "the two modules differ in exactly one byte");
+    x[diffs[0]] = value;
+    x
+}
+
+/// `B₀ = Int`, `Bₖ₊₁ = fn(Bₖ, Bₖ) -> Bₖ`: a serialized tree of `(3^(k+1) − 1) / 2` nodes.
+fn b_tree(k: u32) -> TypeExpr {
+    let mut t = int();
+    for _ in 0..k {
+        t = fty(vec![t.clone(), t.clone()], t);
+    }
+    t
+}
+
+/// A module whose serialized type expressions total exactly `65_536 + extra` nodes (the default node budget):
+/// `main() -> Unit` (1) and `g(B₉, B₉, F₂₅₄ × 25, Fₙ) -> Unit` with `Fₚ = fn(Int × p) -> Int` (p + 2 nodes), where
+/// 2 · 29,524 + 25 · 256 + (n + 2) + 1 + 1 = 65,536 for n = 84.
+fn l5_boundary(extra: usize) -> BytecodeModule {
+    let wide = |p: usize| fty(vec![int(); p], int());
+    let mut params = vec![b_tree(9), b_tree(9)];
+    params.extend((0..25).map(|_| wide(254)));
+    params.push(wide(84 + extra));
+    let n = params.len() as u32;
+    let g = func("g", params, unit(), n, vec![Instr::Return { src: None }]);
+    module(vec![main_with(vec![Instr::Return { src: None }], 1), g])
+}
+
+/// A closed-table DAG of 32 shared function types (`Cₖ₊₁ = fn(Cₖ, Cₖ) -> Cₖ` by reference, depth 32 = the
+/// default depth limit): its expansion would exceed every node budget, but shared references are never expanded.
+fn shared_closed_dag() -> BytecodeModule {
+    let mut m = module(vec![main_with(vec![Instr::Return { src: None }], 1)]);
+    m.closed.push(ClosedEntry::Func(FuncTypeEntry {
+        params: vec![ClosedArg::Prim(PrimTy::Int)],
+        ret: ClosedArg::Prim(PrimTy::Int),
+    }));
+    for k in 0..31u32 {
+        m.closed.push(ClosedEntry::Func(FuncTypeEntry {
+            params: vec![ClosedArg::Ref(k), ClosedArg::Ref(k)],
+            ret: ClosedArg::Ref(k),
+        }));
+    }
+    m
+}
+
+/// The malformed and boundary families of the v5 corpus, with their required outcome.
+pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
+    let ret = Instr::Return { src: None };
+    let load = Instr::LoadConst {
+        dst: Reg(0),
+        k: ConstIdx(0),
+    };
+    let mut out: Vec<(&str, Vec<u8>, Expect)> = Vec::new();
+    // Function kinds and capture slots.
+    let plain_f = module(vec![main_with(vec![ret.clone()], 1), body(vec![])]);
+    let mut as_plain = plain_f.clone();
+    as_plain.functions[1].kind = FunctionKind::Plain;
+    out.push((
+        "kind_invalid",
+        patched(&plain_f, &as_plain, 2),
+        Expect::Decode("MalformedFunctionKind"),
+    ));
+    let mut plain_caps = module(vec![
+        main_with(vec![ret.clone()], 1),
+        func("f", vec![], unit(), 1, vec![ret.clone()]),
+    ]);
+    plain_caps.functions[1].captures = vec![slot(CaptureKind::Value, int())];
+    out.push((
+        "plain_with_captures",
+        enc(&plain_caps),
+        Expect::Decode("MalformedFunctionKind"),
+    ));
+    let value_slot = module(vec![
+        main_with(vec![ret.clone()], 1),
+        body(vec![slot(CaptureKind::Value, int())]),
+    ]);
+    let mut cell_slot = value_slot.clone();
+    cell_slot.functions[1].captures[0].kind = CaptureKind::Cell;
+    out.push((
+        "capture_slot_kind_invalid",
+        patched(&value_slot, &cell_slot, 2),
+        Expect::Decode("MalformedCaptureSlot"),
+    ));
+    // Target restrictions.
+    out.push((
+        "make_closure_on_plain",
+        enc(&module(vec![
+            main_with(
+                vec![
+                    Instr::MakeClosure {
+                        dst: Reg(0),
+                        func: FuncIdx(1),
+                        targs: vec![],
+                        caps: vec![],
+                    },
+                    ret.clone(),
+                ],
+                1,
+            ),
+            func("f", vec![], unit(), 1, vec![ret.clone()]),
+        ])),
+        Expect::Verify("MakeClosureOnPlain"),
+    ));
+    out.push((
+        "direct_call_of_closure_body",
+        enc(&module(vec![
+            main_with(
+                vec![
+                    Instr::Call {
+                        func: FuncIdx(1),
+                        base: Reg(0),
+                        argc: 0,
+                        dst: Reg(0),
+                        targs: vec![],
+                    },
+                    ret.clone(),
+                ],
+                1,
+            ),
+            body(vec![]),
+        ])),
+        Expect::Verify("DirectCallToClosureBody"),
+    ));
+    out.push((
+        "make_func_on_closure_body",
+        enc(&module(vec![
+            main_with(
+                vec![
+                    Instr::MakeFunc {
+                        dst: Reg(0),
+                        func: FuncIdx(1),
+                        targs: vec![],
+                    },
+                    ret.clone(),
+                ],
+                1,
+            ),
+            body(vec![]),
+        ])),
+        Expect::Verify("MakeFuncOnClosureBody"),
+    ));
+    out.push((
+        "get_capture_outside_closure",
+        enc(&module(vec![main_with(
+            vec![
+                Instr::GetCapture {
+                    dst: Reg(0),
+                    idx: 0,
+                },
+                ret.clone(),
+            ],
+            1,
+        )])),
+        Expect::Verify("GetCaptureInvalid"),
+    ));
+    // Cells.
+    let mut cell_print = module(vec![main_with(
+        vec![
+            load.clone(),
+            Instr::CellNew {
+                dst: Reg(1),
+                src: Reg(0),
+                ty: TypeRef::Open(0),
+            },
+            Instr::CallNative {
+                native: NativeIdx(0),
+                base: Reg(1),
+                argc: 1,
+                dst: Reg(2),
+            },
+            ret.clone(),
+        ],
+        3,
+    )]);
+    cell_print.functions[0].type_exprs = vec![int()];
+    out.push((
+        "cell_used_as_value",
+        enc(&cell_print),
+        Expect::Verify("CellMisuse"),
+    ));
+    let mut cell_fn = module(vec![
+        main_with(
+            vec![
+                Instr::MakeFunc {
+                    dst: Reg(0),
+                    func: FuncIdx(1),
+                    targs: vec![],
+                },
+                Instr::CellNew {
+                    dst: Reg(1),
+                    src: Reg(0),
+                    ty: TypeRef::Open(0),
+                },
+                ret.clone(),
+            ],
+            2,
+        ),
+        func(
+            "inc",
+            vec![int()],
+            int(),
+            1,
+            vec![Instr::Return { src: Some(Reg(0)) }],
+        ),
+    ]);
+    cell_fn.functions[0].type_exprs = vec![fty(vec![int()], int())];
+    out.push((
+        "cell_of_function_type",
+        enc(&cell_fn),
+        Expect::Verify("CellNotFunctionFree"),
+    ));
+    let mut cell_in_value_slot = module(vec![
+        main_with(
+            vec![
+                load.clone(),
+                Instr::CellNew {
+                    dst: Reg(1),
+                    src: Reg(0),
+                    ty: TypeRef::Open(0),
+                },
+                Instr::MakeClosure {
+                    dst: Reg(2),
+                    func: FuncIdx(1),
+                    targs: vec![],
+                    caps: vec![Reg(1)],
+                },
+                ret.clone(),
+            ],
+            3,
+        ),
+        body(vec![slot(CaptureKind::Value, int())]),
+    ]);
+    cell_in_value_slot.functions[0].type_exprs = vec![int()];
+    out.push((
+        "cell_in_value_slot",
+        enc(&cell_in_value_slot),
+        Expect::Verify("CellMisuse"),
+    ));
+    // A cell whose element is a closed instance with a function argument (`Box<fn() -> Int>`), named by the closed table.
+    let mut closed_fn_cell = module(vec![
+        main_with(
+            vec![
+                Instr::MakeFunc {
+                    dst: Reg(0),
+                    func: FuncIdx(1),
+                    targs: vec![],
+                },
+                Instr::NewRecord {
+                    dst: Reg(1),
+                    ty: TypeRef::Instance(1),
+                    field_regs: vec![Reg(0)],
+                },
+                Instr::CellNew {
+                    dst: Reg(2),
+                    src: Reg(1),
+                    ty: TypeRef::Instance(1),
+                },
+                ret.clone(),
+            ],
+            3,
+        ),
+        func(
+            "k",
+            vec![],
+            int(),
+            1,
+            vec![load.clone(), Instr::Return { src: Some(Reg(0)) }],
+        ),
+    ]);
+    closed_fn_cell.type_defs = vec![TypeDef::Record {
+        name: "Box".into(),
+        params: vec![pura_bytecode::CapabilityBits::empty()],
+        fields: vec![("v".into(), TypeExpr::Param(0))],
+    }];
+    closed_fn_cell.closed = vec![
+        ClosedEntry::Func(FuncTypeEntry {
+            params: vec![],
+            ret: ClosedArg::Prim(PrimTy::Int),
+        }),
+        ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![ClosedArg::Ref(0)],
+        }),
+    ];
+    out.push((
+        "cell_of_closed_instance_with_function",
+        enc(&closed_fn_cell),
+        Expect::Verify("CellNotFunctionFree"),
+    ));
+    let mut open_entry = module(vec![main_with(vec![ret.clone()], 1)]);
+    open_entry.functions[0].type_exprs = vec![TypeExpr::Param(0)];
+    out.push((
+        "open_entry_in_non_generic_table",
+        enc(&open_entry),
+        Expect::Decode("OpenTableInNonGeneric"),
+    ));
+    // Function-type confusion.
+    out.push((
+        "call_indirect_on_int",
+        enc(&module(vec![main_with(
+            vec![
+                load.clone(),
+                Instr::CallIndirect {
+                    base: Reg(1),
+                    argc: 0,
+                    callee: Reg(0),
+                },
+                ret.clone(),
+            ],
+            2,
+        )])),
+        Expect::Verify("TypeMismatch"),
+    ));
+    let mut construct_func = module(vec![main_with(
+        vec![
+            Instr::NewRecord {
+                dst: Reg(0),
+                ty: TypeRef::Instance(1),
+                field_regs: vec![],
+            },
+            ret.clone(),
+        ],
+        1,
+    )]);
+    construct_func.type_defs = vec![TypeDef::Record {
+        name: "R".into(),
+        params: vec![],
+        fields: vec![],
+    }];
+    construct_func.closed = vec![
+        ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![],
+        }),
+        ClosedEntry::Func(FuncTypeEntry {
+            params: vec![],
+            ret: ClosedArg::Prim(PrimTy::Int),
+        }),
+    ];
+    out.push((
+        "construction_names_a_function_type",
+        enc(&construct_func),
+        Expect::Verify("CompositeContract"),
+    ));
+    // Function types at the node boundary: an exact tree (accepted by the decoder; the verifier's interning of the
+    // closed signature types then exceeds the same budget), one node over (refused at decode), and a shared closed DAG
+    // whose expansion is never materialized.
+    out.push((
+        "l5_tree_at_limit",
+        enc(&l5_boundary(0)),
+        Expect::Verify("TypeExprBudget"),
+    ));
+    out.push((
+        "l5_tree_over_limit",
+        enc(&l5_boundary(1)),
+        Expect::Decode("TypeExprBudget"),
+    ));
+    out.push((
+        "shared_closed_function_dag",
+        enc(&shared_closed_dag()),
+        Expect::Verify("none"),
+    ));
+    out.into_iter()
+        .map(|(n, b, e)| (format!("v5m_{n}.bc"), b, e))
         .collect()
 }

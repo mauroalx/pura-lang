@@ -1,0 +1,7 @@
+// A local binding shadows a same-named generic function for a name with explicit type arguments too; a value
+// takes no type arguments.
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let id = 9
+    let v = id::<Int>
+}

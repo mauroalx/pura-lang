@@ -1,0 +1,12 @@
+fn plain() -> Int { return 1 }
+fn main() {
+    let mk = fn() -> fn() -> Int { return fn() -> Int { return 1 } }
+    let a = mk()
+    let b = mk()
+    let c = a
+    print(a == b)
+    print(a == c)
+    print(a == plain)
+    print(plain == plain)
+    print(a)
+}

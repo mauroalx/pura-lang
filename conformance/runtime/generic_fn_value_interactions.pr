@@ -1,0 +1,29 @@
+// Function values across operations and type forms: an Equatable-bounded generic instantiated with a closed function
+// type and called with an open one; open function values stored in a generic record and read back, passed and
+// returned; printing values whose type mentions a type parameter (resolved per instantiation).
+record Holder<T> { f: fn(T) -> T, tag: T }
+fn ident<T>(x: T) -> T { return x }
+fn inc(x: Int) -> Int { return x + 1 }
+fn eq<T: Equatable>(a: T, b: T) -> Bool { return a == b }
+fn pass<T>(f: fn(T) -> T) -> fn(T) -> T { return f }
+fn hold<T>(f: fn(T) -> T, x: T) -> Holder<T> { return Holder { f: f, tag: x } }
+fn roundtrip<T: Equatable>(x: T) -> Bool {
+    let h = hold::<T>(ident::<T>, x)
+    let g = pass::<T>(h.f)
+    print(g)
+    print(g(h.tag) == x)
+    return eq::<fn(T) -> T>(g, ident::<T>)
+}
+fn show<T>(x: T) -> fn() -> T {
+    let c = fn() -> T { return x }
+    print(c)
+    return c
+}
+fn main() {
+    print(eq::<fn(Int) -> Int>(inc, inc))
+    print(eq::<fn(Int) -> Int>(inc, ident::<Int>))
+    print(roundtrip::<Int>(5))
+    print(roundtrip::<Bool>(true))
+    let c = show::<String>("s")
+    print(c())
+}

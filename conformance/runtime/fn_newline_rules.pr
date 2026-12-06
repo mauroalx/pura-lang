@@ -1,0 +1,11 @@
+// A `(` on the line after a bare function name still calls it (the named-call form is unchanged), while a
+// `(` on the line after any other postfix expression starts a new statement.
+fn f(x: Int) -> Int { return x + 1 }
+fn main() {
+    let y = f
+    (41)
+    print(y)
+    let z = f(1)
+    (41)
+    print(z)
+}

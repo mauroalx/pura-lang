@@ -1,0 +1,14 @@
+exit=0
+2
+10
+7
+11
+20
+14
+true
+false
+false
+<fn(Int) -> Int>
+<fn() -> Unit>
+<fn(Bool) -> fn(Int) -> Int>
+true

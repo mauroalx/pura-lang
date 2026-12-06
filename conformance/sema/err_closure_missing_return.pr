@@ -1,0 +1,5 @@
+fn main() {
+    let f = fn(a: Int) -> Int {
+        if a > 0 { return 1 }
+    }
+}

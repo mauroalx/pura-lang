@@ -1,0 +1,13 @@
+// A `(` on the line after a field access or a parenthesized expression starts a new statement: the callee is not
+// called there.
+record R { f: fn(Int) -> Int }
+fn inc(x: Int) -> Int { return x + 1 }
+fn main() {
+    let r = R { f: inc }
+    let z = r.f
+    (41)
+    print(z(1))
+    let q = (inc)
+    (2)
+    print(q(2))
+}

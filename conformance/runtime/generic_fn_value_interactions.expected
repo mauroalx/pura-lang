@@ -1,0 +1,11 @@
+exit=0
+true
+false
+<fn(Int) -> Int>
+true
+true
+<fn(Bool) -> Bool>
+true
+true
+<fn() -> String>
+s

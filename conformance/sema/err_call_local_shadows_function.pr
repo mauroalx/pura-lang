@@ -1,0 +1,7 @@
+// A local binding shadows a same-named top-level function in call position too: calling a non-function
+// binding is `E0007`, never a fallback to the function.
+fn f() -> Int { return 7 }
+fn main() {
+    let f = 1
+    print(f())
+}

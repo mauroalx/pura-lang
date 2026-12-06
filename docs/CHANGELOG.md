@@ -6,6 +6,124 @@
 
 ## [Unreleased]
 
+### Added (A2 functions, in progress — EXPERIMENTAL Alpha)
+
+- **Function types and function values.** `fn(P…) -> R` is a structural, invariant type (at most 255 parameters,
+  `E0033` above). A top-level function's name in value position is its function value; a generic function becomes
+  a value with explicit type arguments (`ident::<Int>`, also `ident::<T>` inside a generic function) or, without
+  them, with the type arguments its expected function type fixes (`let a: fn(Int) -> Int = ident`, a call argument,
+  a return, a field or payload of a non-generic record or enum, an assignment); an unfixed, conflicting or
+  mismatched inference is `E0031`. Function types may mention the type parameters of a generic declaration
+  (`fn apply<T>(f: fn(T) -> T, x: T) -> T`, `record Handler<T> { run: fn(T) -> T }`). Calls work on any postfix expression (`f(a)(b)`,
+  `r.run(x)`, `(g)(1)`), with the callee evaluated before the arguments. Function values are `Equatable` (by
+  value identity: the function and its type arguments) and `Printable` (`<fn(Int) -> Int>`), never `Hashable`
+  or `Comparable`. See the language reference §13.
+- **Closures with immutable captures.** A closure literal `fn(params) -> R { body }` is an expression of type
+  `fn(params) -> R`. Locals and parameters of enclosing functions and closures used in the body are captured by
+  value when the closure is created (nested closures capture through their parents); captured bindings cannot be
+  assigned. Every evaluation creates a new closure, compared by identity, also without captures. A literal may name
+  itself, `fn name(…) { … }`, to call itself from its body. A literal followed directly by `(` is `S0012`; a
+  statement starting with `fn` is `S0013`. At most 256 captures per closure and 64 nested literals (`E0033`).
+  Closures may appear in generic functions, where they are generic like the function. See the language reference
+  §13.5.
+- **Shared mutable captures.** A closure may capture a `var`: the enclosing function and the closures that capture it
+  share one variable (a cell), and a `var` declared in a loop body is a new variable per iteration. Its type must be
+  function-free — no function type directly, in a record or enum field at any depth, or in a type argument —
+  otherwise `E0032`. A type that mentions a type parameter is not function-free (the parameter may stand for a
+  function type), so such a `var` cannot be captured either. Bytecode: cells are verified and executed; a function
+  without type parameters may carry a closed type table naming cell element types; every value use of a cell is
+  rejected (`CellMisuse`).
+- **Bytecode format v5.** The instance table becomes a closed type table holding instances and closed function
+  types; a `Func` type expression (tag `0x09`); every function carries a kind (plain function or closure body)
+  and a capture-slot list; opcodes 26–33 are appended (`MakeFunc`, `MakeClosure`, `CallIndirect`, `GetCapture`,
+  `CellNew`, `CellGet`, `CellSet`, `LoadSelf`). The pipeline accepts only v5 and rejects v1–v4
+  (`UnsupportedVersion`). Every construct of the format is verified and executed, in generic code too: function
+  types over type parameters, `MakeFunc`/`MakeClosure` with type arguments that mention the enclosing type
+  parameters, generic closure bodies (whose creation stores the resolved type environment), cells and `LoadSelf` in
+  generic functions. The signature identity of every generic executable instance that execution can need is
+  established by verification and only looked up at run time (`Verified::instance_sig`, which replaces the earlier
+  per-site `Verified::make_func_sig`); `pura_vm::Frame::tenv` is now a shared `Option<Rc<Vec<ClosedArg>>>`
+  (`Frame::tenv_slice()` reads it), so a function value made by `LoadSelf` and an activation entered through a value
+  share their type environment instead of copying it.
+- **Limits.** `max_function_type_params` (default 255, ceiling 4096) and `max_captures_per_closure` (default
+  256, ceiling 4096) in `DecodeLimits` and `VerifyLimits`; a value above the ceiling is `UnsupportedLimit`
+  before any input is read.
+
+### Changed (A2 functions, in progress)
+
+- **Verifier memory.** The dataflow state kept for each instruction now shares structure with its predecessor's
+  instead of copying it. Verdicts and the work charged are unchanged (the same modules are accepted at the same
+  budgets); the memory retained shrinks sharply on long straight-line code — for example from about 1.4 GB to
+  27 MB for a function writing 12,000 registers, and from 1.38 GB to 24 MB for a 5,700-operand sum. Retained memory
+  still grows with the work performed; it is not a fixed bound.
+- **Compatibility: the generic and metadata budgets have supported ceilings.** `VerifyLimits::max_distinct_instantiations`
+  (4,096), `max_type_expr_nodes` (65,536), `max_function_instantiations` (4,096), `max_substitution_work` (1,048,576),
+  `max_capability_derivation_work` (1,048,576) and `max_generic_metadata_bytes` (16,777,216) may no longer be configured
+  above their defaults (exported as `MAX_SUPPORTED_*`). A larger value is rejected with `VerifyError::UnsupportedLimit`
+  before the module is examined, never clamped. Lower values and the defaults behave as before; a caller that configured
+  higher values must lower them.
+- **Compatibility: the type-parameter limit has a supported ceiling.** `DecodeLimits::max_type_params_per_decl` and
+  `VerifyLimits::max_type_params_per_decl` (16 type parameters per declaration by default) may no longer be configured
+  above 16 (exported as `MAX_SUPPORTED_TYPE_PARAMS_PER_DECL`). A larger value is rejected with `UnsupportedLimit` before
+  any input is read (decoder) or before the module is examined (verifier), never clamped. Lower values and the default
+  behave as before. The ceiling bounds the per-step work of lookups keyed by a value's type arguments.
+- **Compatibility: verifier work limits have supported ceilings.** `VerifyLimits::max_fixpoint_work` and
+  `VerifyLimits::max_total_instructions` may no longer be configured above their defaults (67,108,864 and
+  4,194,304, exported as `MAX_SUPPORTED_FIXPOINT_WORK` and `MAX_SUPPORTED_TOTAL_INSTRUCTIONS`). A larger value is
+  rejected with `VerifyError::UnsupportedLimit` before the module is examined, instead of being accepted. Lower
+  values and the defaults behave as before; a caller that configured higher values must lower them.
+- **Diagnostics name types as written.** Messages that mention a type now render function types by their
+  signature (`fn(Int) -> Int`) instead of the bare word `function`, and every type rendering in a diagnostic is
+  limited to 64 type nodes, the rest elided as `…`: a short program whose generic types form a large shared
+  structure can no longer make a diagnostic message exponentially long. A rendered type is also limited to
+  4,096 bytes, the marker included: a longer rendering — for example one that repeats a very long type name —
+  keeps its longest prefix that ends on a character boundary, followed by `…`. Renderings within both limits are
+  complete. Names that a message copies from their declarations rather than from the code it points at — a
+  record named in a missing-field error, a declared field missing from a literal, the record or enum of a
+  duplicate field or variant — are presented within the same 4,096 bytes. The limits apply to each rendered type
+  or name, not to a whole message or compilation, and limit presentation only: names of any length are still
+  accepted. The number of diagnostics per compilation keeps its
+  existing limit. Diagnostic codes are unchanged.
+- **Compatibility: lexical call resolution.** A call `f(…)` resolves its callee like a value reference: a local
+  or parameter named `f` shadows a top-level function `f`. A non-function binding is now `E0007` (previously the
+  top-level function was called); a binding of a function type is called. This is the only behavior change for
+  previously accepted programs. The `E0007` message for a non-callable binding now names its type.
+- **Resource accounting of the closed type table.** At decode, in the verifier and in the compiler, a
+  closed-table function type counts `1 + p` type-expression nodes (`p` = primitive parameters and return) toward
+  the node budget; a serialized instance counts no node, as before, and remains bounded by the instance budget and
+  the metadata budget; an instance generated by the verifier counts `1 + p`, as before. Every entry's metadata cost
+  is its exact encoded size (an instance costs one byte more than before: the entry kind byte). The declared
+  closed-table count is checked against the remaining metadata budget (at least 3 bytes per entry) before any
+  entry is read, and before a directly constructed table is copied. Every interning attempt of a
+  verifier-generated entry charges the substitution-work budget `1 + n` before hashing, whether it hits or misses.
+  The compiler charges the expansion-size estimation of each serialized type (distinct nodes plus child
+  references) to the same substitution-work budget, before the work. Node-budget boundaries of previously accepted
+  programs are unchanged; a module within a few bytes of the metadata budget can be rejected (one byte per
+  instance).
+
+### Fixed (A2 functions, in progress)
+
+- **Constants in match-arm blocks.** A `const` declared inside a block arm of a `match` was never evaluated, so a
+  program using it failed with an internal lowering error (`E0026`). Constant evaluation now visits every block nested
+  in an expression — match-arm blocks and closure bodies — like the statement blocks it already visited.
+- **Stack safety of long chains.** Binary-operator chains (`a + b + …`), field-access chains (`r.a.b.…`) and
+  `else if` chains are built by loops and bounded by no syntax-depth level, yet their syntax trees are as deep as
+  they are long; parsing (`else if`), semantic analysis, constant evaluation, lowering, AST rendering and AST
+  destruction followed them recursively and aborted with a native stack overflow on long enough chains (about
+  10⁴ links on an 8 MiB stack). Every stage now follows these chains with loops; behavior, diagnostics and
+  generated bytecode are unchanged. The native stack no longer limits chain length; the work a chain causes
+  remains limited by the compiler's and the verifier's budgets, which are not a fixed bound on memory (known
+  limitation KL-A2-05).
+- **Program size is limited while code is generated.** The compiler charges every instruction it emits against
+  the verifier's limit on a program's total instructions (4,194,304) before storing it, aggregated over the
+  whole program. A program over the limit — for example an assignment through a very long field path, whose code
+  grows quadratically — is rejected with `semantic:E0026` at the first instruction that does not fit, instead of
+  its code being produced in full and then rejected by verification. This limits the amount of generated code,
+  not the compiler's total memory or time: the code stored up to the limit and the work before code generation
+  still use memory of their own, and that work is not bounded by the instruction count — resolving a field takes
+  time proportional to the record's width (known limitation KL-A2-05). Accepted programs, their diagnostics and their bytecode are
+  unchanged.
+
 ### Changed (A1.3 generics — EXPERIMENTAL Alpha)
 
 - **`Unit` is `Equatable`.** Two `Unit` values compare equal (e.g. the results of two `Unit` functions:

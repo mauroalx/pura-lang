@@ -1,0 +1,8 @@
+// The expected type's shape differs from the signature (parameter count, or a closed component).
+record Box<T> { v: T }
+fn ident<T>(x: T) -> T { return x }
+fn unbox<T>(b: Box<T>) -> T { return b.v }
+fn main() {
+    let e: fn(Int, Int) -> Int = ident
+    let f: fn(Int) -> Int = unbox
+}

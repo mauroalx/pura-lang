@@ -22,9 +22,10 @@
 use std::fmt;
 
 use crate::{
-    BytecodeModule, CapabilityBits, CmpOp, Const, ConstPool, EnumVariant, FloatBits, FuncIdx,
-    FunctionChunk, InstanceArg, InstanceEntry, Instr, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef,
-    TypeExpr, TypeRef, BYTECODE_FORMAT_VERSION, MAGIC,
+    BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp, Const,
+    ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind,
+    InstanceEntry, Instr, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef,
+    BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -45,6 +46,19 @@ pub const MAX_FORMAT_FIELD: u64 = u32::MAX as u64;
 /// by the verifier's iterative structural pre-pass without recursing over it; encoding, cloning or dropping
 /// such a host-built value recurses and is the host's responsibility.
 pub const MAX_SUPPORTED_INSTANTIATION_DEPTH: u32 = 256;
+
+/// The supported ceiling of the configurable type-parameter limit per declaration (L1) of [`DecodeLimits`] and
+/// [`VerifyLimits`](crate::VerifyLimits), equal to its default. A configuration above it is rejected before any input
+/// is processed (or, by the verifier, before any module-dependent work); it is never clamped.
+pub const MAX_SUPPORTED_TYPE_PARAMS_PER_DECL: u16 = 16;
+
+/// The hard ceiling of the configurable capture-slot limit (L14) of [`DecodeLimits`] and
+/// [`VerifyLimits`](crate::VerifyLimits). A configuration above it is rejected before any input is processed.
+pub const MAX_SUPPORTED_CAPTURES_PER_CLOSURE: u16 = 4096;
+
+/// The hard ceiling of the configurable function-type parameter limit (L15) of [`DecodeLimits`] and
+/// [`VerifyLimits`](crate::VerifyLimits). A configuration above it is rejected before any input is processed.
+pub const MAX_SUPPORTED_FUNCTION_TYPE_PARAMS: u16 = 4096;
 
 /// A controlled encoding failure. Encoding a module the compiler built normally succeeds; the only
 /// failure is a model that **cannot be represented** in the binary format (a count or length that
@@ -121,21 +135,35 @@ pub enum DecodeError {
     TypeExprBudget,
     /// The aggregate generic-metadata byte estimate exceeds `max_generic_metadata_bytes` (L10, decode).
     MetadataBudget,
-    /// An `InstanceEntry` contained a `Param` (an instance must be closed) (format v4).
-    OpenInstance,
-    /// Two serialized instances canonicalize to the same structure (the table must be duplicate-free).
-    DuplicateInstance,
-    /// An `InstanceArg::InstanceRef` referenced this entry's own index or a later one (not acyclic /
-    /// topologically ordered) — doubles as the instance occurs-check (format v4).
-    InstanceCycle,
-    /// An `InstanceArg` tag byte was not a primitive (`0x00..=0x04`) or `InstanceRef` (`0x08`).
-    MalformedInstanceArg { value: u8 },
+    /// A closed-table entry contained a `Param` (a closed type must be closed).
+    OpenClosedType,
+    /// Two serialized closed entries are the same structure (the table must be duplicate-free).
+    DuplicateClosedType,
+    /// A closed-argument reference named this entry's own index or a later one (not acyclic /
+    /// topologically ordered) — doubles as the closed-type occurs-check.
+    ClosedCycle,
+    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x0A..=0xFF`) (format v5).
+    UnknownTypeExprTag { value: u8 },
+    /// A closed-table entry kind byte was neither `0x00` (instance) nor `0x01` (function type).
+    UnknownClosedKind { value: u8 },
+    /// A function kind byte was not `0` (plain) or `1` (closure body), or a plain function declared
+    /// capture slots (format v5).
+    MalformedFunctionKind,
+    /// A capture-slot kind byte was neither `0` (value) nor `1` (cell) (format v5).
+    MalformedCaptureSlot { value: u8 },
+    /// A function type declares more parameters than `max_function_type_params` (L15).
+    TooManyFunctionTypeParams,
+    /// A closure body declares more capture slots than `max_captures_per_closure` (L14).
+    TooManyCaptures,
+    /// A closed-argument tag byte was not a primitive (`0x00..=0x04`) or a reference (`0x08`).
+    MalformedClosedArg { value: u8 },
     /// A `TypeRef` tag byte was neither `Instance` (`0x00`) nor `Open` (`0x01`).
     UnknownTypeRefTag { value: u8 },
-    /// A non-generic function emitted a `TypeRef::Open` (it has no `tenv` to resolve against) (format v4).
+    /// A non-generic function used a `TypeRef::Open` other than as the element type of `CellNew` (it has no `tenv`
+    /// to resolve an open construction against).
     OpenInNonGeneric,
-    /// A non-generic function declared a non-empty open-`TypeExpr` table (v4 function layout:
-    /// `n_type_exprs = 0` for a function without type parameters).
+    /// A non-generic function's type-expression table holds an open expression (a type parameter): the table of a
+    /// function without type parameters may hold only closed types (used by `CellNew`).
     OpenTableInNonGeneric,
 }
 
@@ -174,7 +202,8 @@ pub struct DecodeLimits {
     pub max_variant_payloads: u16,
 
     // ---- v4 generics (A1.3; ratified initial Alpha defaults) -------------------------
-    /// **L1** — maximum type parameters per definition/function (default 16).
+    /// **L1** — maximum type parameters per definition/function (default 16; at most
+    /// [`MAX_SUPPORTED_TYPE_PARAMS_PER_DECL`], otherwise [`DecodeError::UnsupportedLimit`] before any input is read).
     pub max_type_params_per_decl: u16,
     /// **L3** — maximum serialized instance-table entries that apply a generic definition (default 4096).
     /// The trivial entry `App(d, [])` of a non-generic definition does not count; the table may hold at
@@ -189,6 +218,16 @@ pub struct DecodeLimits {
     pub max_type_expr_nodes: u64,
     /// **L10** — maximum aggregate generic-metadata bytes at decode pre-allocation (default 16 MiB).
     pub max_generic_metadata_bytes: u64,
+
+    // ---- v5 functions (A2) ------------------------------------------------------------
+    /// **L14** — maximum capture slots per closure body (default 256; at most
+    /// [`MAX_SUPPORTED_CAPTURES_PER_CLOSURE`], otherwise [`DecodeError::UnsupportedLimit`]). Checked before
+    /// the slots are read.
+    pub max_captures_per_closure: u16,
+    /// **L15** — maximum parameters of one function type (default 255; at most
+    /// [`MAX_SUPPORTED_FUNCTION_TYPE_PARAMS`], otherwise [`DecodeError::UnsupportedLimit`]). Checked before
+    /// any parameter is read.
+    pub max_function_type_params: u16,
 }
 
 impl Default for DecodeLimits {
@@ -215,6 +254,8 @@ impl Default for DecodeLimits {
             max_instantiation_depth: 32,          // L4
             max_type_expr_nodes: 65536,           // L5
             max_generic_metadata_bytes: 16 << 20, // L10 (16 MiB)
+            max_captures_per_closure: 256,        // L14
+            max_function_type_params: 255,        // L15
         }
     }
 }
@@ -264,27 +305,51 @@ impl fmt::Display for DecodeError {
             ),
             DecodeError::TypeExprBudget => write!(f, "type-expression node budget exceeded (L5)"),
             DecodeError::MetadataBudget => write!(f, "generic metadata byte budget exceeded (L10)"),
-            DecodeError::OpenInstance => write!(f, "instance-table entry contains an open Param"),
-            DecodeError::DuplicateInstance => {
-                write!(f, "duplicate canonical instance in the table")
+            DecodeError::OpenClosedType => write!(f, "closed-table entry contains an open Param"),
+            DecodeError::DuplicateClosedType => {
+                write!(f, "duplicate canonical entry in the closed type table")
             }
-            DecodeError::InstanceCycle => {
+            DecodeError::ClosedCycle => {
                 write!(
                     f,
-                    "instance reference is not acyclic / topologically ordered"
+                    "closed-type reference is not acyclic / topologically ordered"
                 )
             }
-            DecodeError::MalformedInstanceArg { value } => {
-                write!(f, "malformed instance-argument tag {value:#04x}")
+            DecodeError::MalformedClosedArg { value } => {
+                write!(f, "malformed closed-argument tag {value:#04x}")
+            }
+            DecodeError::UnknownTypeExprTag { value } => {
+                write!(f, "unknown type-expression tag {value:#04x}")
+            }
+            DecodeError::UnknownClosedKind { value } => {
+                write!(f, "unknown closed-table entry kind {value:#04x}")
+            }
+            DecodeError::MalformedFunctionKind => {
+                write!(f, "malformed function kind (unknown kind byte, or a plain function with captures)")
+            }
+            DecodeError::MalformedCaptureSlot { value } => {
+                write!(f, "malformed capture-slot kind {value:#04x}")
+            }
+            DecodeError::TooManyFunctionTypeParams => {
+                write!(f, "function type has too many parameters (exceeds L15)")
+            }
+            DecodeError::TooManyCaptures => {
+                write!(f, "closure body has too many capture slots (exceeds L14)")
             }
             DecodeError::UnknownTypeRefTag { value } => {
                 write!(f, "unknown TypeRef tag {value:#04x}")
             }
             DecodeError::OpenInNonGeneric => {
-                write!(f, "TypeRef::Open used in a non-generic function")
+                write!(
+                    f,
+                    "TypeRef::Open used in a non-generic function outside CellNew"
+                )
             }
             DecodeError::OpenTableInNonGeneric => {
-                write!(f, "open type-expression table in a non-generic function")
+                write!(
+                    f,
+                    "open type expression in a non-generic function's type table"
+                )
             }
         }
     }
@@ -323,18 +388,42 @@ mod op {
     // Generic value-polymorphic ops (bytecode v4; A1.3). Opcode numbers appended; no renumbering.
     pub const VALUE_EQ: u8 = 24;
     pub const VALUE_CMP: u8 = 25;
+    // Functions and closures (bytecode v5; A2). Appended; no renumbering.
+    pub const MAKE_FUNC: u8 = 26;
+    pub const MAKE_CLOSURE: u8 = 27;
+    pub const CALL_INDIRECT: u8 = 28;
+    pub const GET_CAPTURE: u8 = 29;
+    pub const CELL_NEW: u8 = 30;
+    pub const CELL_GET: u8 = 31;
+    pub const CELL_SET: u8 = 32;
+    pub const LOAD_SELF: u8 = 33;
 }
 
-/// `TypeExpr` wire tags (format v4). `0x00..=0x04` primitives, `0x06` `Param`, `0x07` `App`. `0x05` (the
-/// v3 inline-composite tag) and `≥0x08` are rejected.
+/// `TypeExpr` wire tags (format v5). `0x00..=0x04` primitives, `0x06` `Param`, `0x07` `App`, `0x09`
+/// `Func`. `0x05`, `0x08` and `≥0x0A` are rejected.
 mod te {
     pub const PARAM: u8 = 0x06;
     pub const APP: u8 = 0x07;
+    pub const FUNC: u8 = 0x09;
 }
 
-/// `InstanceArg` wire tags (format v4): `0x00..=0x04` primitives, `0x08` `InstanceRef`.
+/// Closed-argument wire tags (format v5): `0x00..=0x04` primitives, `0x08` reference.
 mod ia {
-    pub const INSTANCE_REF: u8 = 0x08;
+    pub const CLOSED_REF: u8 = 0x08;
+}
+
+/// Closed-table entry kinds (format v5).
+mod ck {
+    pub const INSTANCE: u8 = 0x00;
+    pub const FUNC_TYPE: u8 = 0x01;
+}
+
+/// Function kinds and capture-slot kinds (format v5).
+mod fk {
+    pub const PLAIN: u8 = 0;
+    pub const CLOSURE_BODY: u8 = 1;
+    pub const SLOT_VALUE: u8 = 0;
+    pub const SLOT_CELL: u8 = 1;
 }
 
 /// `TypeRef` wire tags (format v4).
@@ -548,11 +637,11 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     for t in &module.type_defs {
         enc_type_def(&mut w, t)?;
     }
-    // Module instance table (format v4): canonical closed instances, topologically ordered. Placed after
-    // the type-definition section and before the function table (functions reference instances).
-    w.u32(field_u32(module.instances.len(), "instance-table count")?);
-    for e in &module.instances {
-        enc_instance_entry(&mut w, e)?;
+    // Closed type table (format v5): canonical closed instances and function types, topologically ordered.
+    // Placed after the type-definition section and before the function table (functions reference them).
+    w.u32(field_u32(module.closed.len(), "closed-table count")?);
+    for e in &module.closed {
+        enc_closed_entry(&mut w, e)?;
     }
     // Functions.
     w.u32(field_u32(module.functions.len(), "function-table count")?);
@@ -585,21 +674,48 @@ fn enc_type_expr(w: &mut Writer, t: &TypeExpr) -> Result<(), EncodeError> {
                 enc_type_expr(w, a)?;
             }
         }
+        TypeExpr::Func { params, ret } => {
+            w.u8(te::FUNC);
+            w.u16(field_u16(params.len(), "function-type parameter count")?);
+            for p in params {
+                enc_type_expr(w, p)?;
+            }
+            enc_type_expr(w, ret)?;
+        }
     }
     Ok(())
 }
 
-/// Encode a closed canonical [`InstanceEntry`] (format v4): `u32 base`, `u16 n_args`, then each arg.
-fn enc_instance_entry(w: &mut Writer, e: &InstanceEntry) -> Result<(), EncodeError> {
-    w.u32(e.base);
-    w.u16(field_u16(e.args.len(), "instance argument count")?);
-    for a in &e.args {
-        match a {
-            InstanceArg::Prim(p) => w.u8(p.to_byte()),
-            InstanceArg::InstanceRef(idx) => {
-                w.u8(ia::INSTANCE_REF);
-                w.u32(*idx);
+/// Encode one closed argument: a primitive byte, or the reference tag plus a `u32` index.
+fn enc_closed_arg(w: &mut Writer, a: &ClosedArg) {
+    match a {
+        ClosedArg::Prim(p) => w.u8(p.to_byte()),
+        ClosedArg::Ref(idx) => {
+            w.u8(ia::CLOSED_REF);
+            w.u32(*idx);
+        }
+    }
+}
+
+/// Encode one closed-table entry (format v5): the kind byte, then an instance (`u32 base`, `u16 n_args`,
+/// the args) or a function type (`u16 n_params`, the params, the return).
+fn enc_closed_entry(w: &mut Writer, e: &ClosedEntry) -> Result<(), EncodeError> {
+    match e {
+        ClosedEntry::Instance(i) => {
+            w.u8(ck::INSTANCE);
+            w.u32(i.base);
+            w.u16(field_u16(i.args.len(), "instance argument count")?);
+            for a in &i.args {
+                enc_closed_arg(w, a);
             }
+        }
+        ClosedEntry::Func(f) => {
+            w.u8(ck::FUNC_TYPE);
+            w.u16(field_u16(f.params.len(), "function-type parameter count")?);
+            for a in &f.params {
+                enc_closed_arg(w, a);
+            }
+            enc_closed_arg(w, &f.ret);
         }
     }
     Ok(())
@@ -692,6 +808,10 @@ fn enc_function(w: &mut Writer, f: &FunctionChunk) -> Result<(), EncodeError> {
     w.bytes(f.name.as_bytes(), "function-name length")?;
     w.u16(f.arity);
     w.u32(f.num_registers);
+    w.u8(match f.kind {
+        FunctionKind::Plain => fk::PLAIN,
+        FunctionKind::ClosureBody => fk::CLOSURE_BODY,
+    });
     // v4 signature block: generic-parameter bounds, open-`TypeExpr` signature (params + ret),
     // the function-owned open-`TypeExpr` table, then the code.
     w.u16(field_u16(
@@ -706,6 +826,14 @@ fn enc_function(w: &mut Writer, f: &FunctionChunk) -> Result<(), EncodeError> {
         enc_type_expr(w, p)?;
     }
     enc_type_expr(w, &f.ret_ty)?;
+    w.u16(field_u16(f.captures.len(), "capture-slot count")?);
+    for c in &f.captures {
+        w.u8(match c.kind {
+            CaptureKind::Value => fk::SLOT_VALUE,
+            CaptureKind::Cell => fk::SLOT_CELL,
+        });
+        enc_type_expr(w, &c.ty)?;
+    }
     w.u32(field_u32(
         f.type_exprs.len(),
         "open-type-expr table length",
@@ -775,6 +903,35 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
             w.u16(field_u16(targs.len(), "call type-argument count")?);
             for t in targs {
                 enc_type_expr(w, t)?;
+            }
+            return Ok(());
+        }
+        Instr::MakeFunc { dst, func, targs } => {
+            w.u8(op::MAKE_FUNC);
+            w.reg(*dst);
+            w.u32(func.0);
+            w.u16(field_u16(targs.len(), "make-func type-argument count")?);
+            for t in targs {
+                enc_type_expr(w, t)?;
+            }
+            return Ok(());
+        }
+        Instr::MakeClosure {
+            dst,
+            func,
+            targs,
+            caps,
+        } => {
+            w.u8(op::MAKE_CLOSURE);
+            w.reg(*dst);
+            w.u32(func.0);
+            w.u16(field_u16(targs.len(), "make-closure type-argument count")?);
+            for t in targs {
+                enc_type_expr(w, t)?;
+            }
+            w.u16(field_u16(caps.len(), "make-closure capture count")?);
+            for r in caps {
+                w.reg(*r);
             }
             return Ok(());
         }
@@ -898,10 +1055,43 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
             w.u16(variant);
             w.u16(slot);
         }
+        Instr::CallIndirect { base, argc, callee } => {
+            w.u8(op::CALL_INDIRECT);
+            w.reg(base);
+            w.u16(argc);
+            w.reg(callee);
+        }
+        Instr::GetCapture { dst, idx } => {
+            w.u8(op::GET_CAPTURE);
+            w.reg(dst);
+            w.u16(idx);
+        }
+        Instr::CellNew { dst, src, ty } => {
+            w.u8(op::CELL_NEW);
+            w.reg(dst);
+            w.reg(src);
+            enc_type_ref(w, ty);
+        }
+        Instr::CellGet { dst, cell } => {
+            w.u8(op::CELL_GET);
+            w.reg(dst);
+            w.reg(cell);
+        }
+        Instr::CellSet { cell, src } => {
+            w.u8(op::CELL_SET);
+            w.reg(cell);
+            w.reg(src);
+        }
+        Instr::LoadSelf { dst } => {
+            w.u8(op::LOAD_SELF);
+            w.reg(dst);
+        }
         // Handled by reference at the top of the function (non-Copy operands).
         Instr::NewRecord { .. }
         | Instr::NewEnum { .. }
         | Instr::MatchDispatch { .. }
+        | Instr::MakeFunc { .. }
+        | Instr::MakeClosure { .. }
         | Instr::Call { .. } => {
             unreachable!("vec-carrying instrs are encoded by reference above")
         }
@@ -977,6 +1167,27 @@ pub fn decode_with_limits(
             supported_max: u64::from(MAX_SUPPORTED_INSTANTIATION_DEPTH),
         });
     }
+    if limits.max_type_params_per_decl > MAX_SUPPORTED_TYPE_PARAMS_PER_DECL {
+        return Err(DecodeError::UnsupportedLimit {
+            what: "max_type_params_per_decl",
+            configured: u64::from(limits.max_type_params_per_decl),
+            supported_max: u64::from(MAX_SUPPORTED_TYPE_PARAMS_PER_DECL),
+        });
+    }
+    if limits.max_captures_per_closure > MAX_SUPPORTED_CAPTURES_PER_CLOSURE {
+        return Err(DecodeError::UnsupportedLimit {
+            what: "max_captures_per_closure",
+            configured: u64::from(limits.max_captures_per_closure),
+            supported_max: u64::from(MAX_SUPPORTED_CAPTURES_PER_CLOSURE),
+        });
+    }
+    if limits.max_function_type_params > MAX_SUPPORTED_FUNCTION_TYPE_PARAMS {
+        return Err(DecodeError::UnsupportedLimit {
+            what: "max_function_type_params",
+            configured: u64::from(limits.max_function_type_params),
+            supported_max: u64::from(MAX_SUPPORTED_FUNCTION_TYPE_PARAMS),
+        });
+    }
     if bytes.len() > limits.max_input_len {
         return Err(DecodeError::LimitExceeded {
             what: "input length",
@@ -1024,34 +1235,41 @@ pub fn decode_with_limits(
         type_defs.push(dec_type_def(&mut r, limits, &mut total_str, &mut acct)?);
     }
 
-    // Module instance table (format v4): canonical, topologically ordered. Each entry's `InstanceRef`s must
-    // point strictly earlier (occurs-check, enforced in `dec_instance_entry`); the whole table must be
-    // duplicate-free (structural canonical identity).
+    // Closed type table (format v5): canonical instances and function types, topologically ordered. Each
+    // entry's references must point strictly earlier (occurs-check, enforced in `dec_closed_entry`); the
+    // whole table must be duplicate-free (structural canonical identity).
     //
-    // L3 counts applications of generic definitions only: the trivial entry `App(d, [])` of a non-generic
-    // definition `d` does not consume it. Every other entry counts, including malformed ones (an unknown
-    // base, or arguments on a non-generic base), which the verifier rejects anyway. A canonical table
-    // therefore has at most one trivial entry per non-generic definition plus at most L3 counted entries,
-    // and that bound is checked on the declared count before any entry is read.
-    let n_non_generic = type_defs.iter().filter(|d| d.n_params() == 0).count() as u64;
-    let n_instances = r.u32()?;
-    if u64::from(n_instances) > u64::from(limits.max_distinct_instantiations) + n_non_generic {
-        return Err(DecodeError::InstantiationBudget);
+    // L3 counts applications of generic definitions only: neither the trivial entry `App(d, [])` of a
+    // non-generic definition `d` nor a function-type entry consumes it. Every other instance entry counts,
+    // including malformed ones (an unknown base, or arguments on a non-generic base), which the verifier
+    // rejects anyway. Every entry's header charges at least three L10 metadata bytes when it is read (an
+    // instance header 7, a function-type header 3), before anything is stored, so the declared count is bounded by
+    // the remaining L10 budget / 3 **before any entry is read**: a count that cannot fit is rejected outright. No
+    // capacity is reserved from the declared count; the table grows only with the bytes present. (A serialized
+    // instance entry is not charged to L5, the v4 rule; a function-type entry is: `1 + p`.)
+    let n_closed = r.u32()?;
+    if u64::from(n_closed)
+        > limits
+            .max_generic_metadata_bytes
+            .saturating_sub(acct.meta_bytes)
+            / MIN_CLOSED_ENTRY_META
+    {
+        return Err(DecodeError::MetadataBudget);
     }
-    let mut instances: Vec<InstanceEntry> = Vec::new();
-    let mut seen: std::collections::HashSet<InstanceEntry> = std::collections::HashSet::new();
+    let mut closed: Vec<ClosedEntry> = Vec::new();
+    let mut seen: std::collections::HashSet<ClosedEntry> = std::collections::HashSet::new();
     let mut n_generic: u32 = 0;
     // L4 for the table itself: an entry's depth is one more than its deepest referenced entry (references
-    // point strictly earlier, so their depths are known); the same rule the verifier applies.
+    // point strictly earlier, so their depths are known); the same rule the verifier applies. A function
+    // type adds one nesting level, like an application.
     let mut depths: Vec<u32> = Vec::new();
-    for idx in 0..n_instances {
-        let e = dec_instance_entry(&mut r, &mut acct, idx)?;
+    for idx in 0..n_closed {
+        let e = dec_closed_entry(&mut r, &mut acct, idx)?;
         let depth = e
-            .args
-            .iter()
+            .args()
             .filter_map(|a| match a {
-                InstanceArg::InstanceRef(j) => depths.get(*j as usize).copied(),
-                InstanceArg::Prim(_) => None,
+                ClosedArg::Ref(j) => depths.get(*j as usize).copied(),
+                ClosedArg::Prim(_) => None,
             })
             .max()
             .unwrap_or(0)
@@ -1060,23 +1278,25 @@ pub fn decode_with_limits(
             return Err(DecodeError::InstantiationTooDeep);
         }
         depths.push(depth);
-        let trivial = e.args.is_empty()
-            && type_defs
-                .get(e.base as usize)
-                .is_some_and(|d| d.n_params() == 0);
-        if !trivial {
-            if n_generic >= limits.max_distinct_instantiations {
-                return Err(DecodeError::InstantiationBudget);
+        if let ClosedEntry::Instance(inst) = &e {
+            let trivial = inst.args.is_empty()
+                && type_defs
+                    .get(inst.base as usize)
+                    .is_some_and(|d| d.n_params() == 0);
+            if !trivial {
+                if n_generic >= limits.max_distinct_instantiations {
+                    return Err(DecodeError::InstantiationBudget);
+                }
+                n_generic += 1;
             }
-            n_generic += 1;
         }
-        // Structural canonical identity: because every `InstanceRef` points to a strictly-earlier
+        // Structural canonical identity: because every reference points to a strictly-earlier
         // (already-canonical) entry, structural equality of the entry IS canonical equality. A repeat is
         // a non-canonical (duplicate) table ⇒ fail-closed.
         if !seen.insert(e.clone()) {
-            return Err(DecodeError::DuplicateInstance);
+            return Err(DecodeError::DuplicateClosedType);
         }
-        instances.push(e);
+        closed.push(e);
     }
 
     let n_funcs = r.u32()?;
@@ -1098,7 +1318,7 @@ pub fn decode_with_limits(
         format_version,
         consts,
         type_defs,
-        instances,
+        closed,
         functions,
     };
     check_well_formed(&module)?;
@@ -1190,6 +1410,23 @@ fn dec_cap_bounds(r: &mut Reader, n: u16) -> Result<Vec<CapabilityBits>, DecodeE
 /// charges **L5/L10** per node **before** building it. Recursion is bounded by the configured L4 (default
 /// 32, at most `MAX_SUPPORTED_INSTANTIATION_DEPTH`), so it stays within the supported host stack. `0x05` and tags `≥ 0x08` are rejected (the v3 inline-composite tag is not a
 /// v4 `TypeExpr`). The arg vector grows with real bytes (no pre-allocation — BC-04).
+/// Whether a (decoded, depth-bounded) type expression mentions a type parameter. Iterative.
+fn mentions_param(te: &TypeExpr) -> bool {
+    let mut stack: Vec<&TypeExpr> = vec![te];
+    while let Some(t) = stack.pop() {
+        match t {
+            TypeExpr::Prim(_) => {}
+            TypeExpr::Param(_) => return true,
+            TypeExpr::App { args, .. } => stack.extend(args.iter()),
+            TypeExpr::Func { params, ret } => {
+                stack.extend(params.iter());
+                stack.push(ret);
+            }
+        }
+    }
+    false
+}
+
 fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeExpr, DecodeError> {
     let tag = r.u8()?;
     if let Some(p) = PrimTy::from_byte(tag) {
@@ -1215,47 +1452,109 @@ fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeE
             }
             Ok(TypeExpr::App { base, args })
         }
-        other => Err(DecodeError::BadTag {
-            what: "TypeExpr",
-            value: other,
-        }),
+        te::FUNC => {
+            acct.te_node(3)?; // tag + u16 n_params
+                              // L4: a function type adds one nesting level (shared with `App`); reject before
+                              // descending. L15: the parameter count is checked before any child is read.
+            if depth >= acct.limits.max_instantiation_depth {
+                return Err(DecodeError::InstantiationTooDeep);
+            }
+            let n_params = r.u16()?;
+            if n_params > acct.limits.max_function_type_params {
+                return Err(DecodeError::TooManyFunctionTypeParams);
+            }
+            let mut params = Vec::new();
+            for _ in 0..n_params {
+                params.push(dec_type_expr(r, acct, depth + 1)?);
+            }
+            let ret = dec_type_expr(r, acct, depth + 1)?;
+            Ok(TypeExpr::Func {
+                params,
+                ret: Box::new(ret),
+            })
+        }
+        other => Err(DecodeError::UnknownTypeExprTag { value: other }),
     }
 }
 
-/// Decode one closed canonical [`InstanceEntry`] at serialized index `self_idx` (format v4). An
-/// `InstanceRef` argument must point to a **strictly-earlier** entry (`idx < self_idx`) — the acyclic /
-/// occurs-check and topological-order guarantee. Charges L10 per wire byte. Primitive/`InstanceRef` only.
-fn dec_instance_entry(
+/// Decode one closed argument of the entry at serialized index `self_idx`: a primitive, or a reference to a
+/// **strictly-earlier** entry (`idx < self_idx`) — the acyclic / occurs-check and topological-order
+/// guarantee. Charges its exact wire bytes (L10: primitive 1, reference 5) and, for a primitive, one L5
+/// node, as it is read and before it is stored.
+fn dec_closed_arg(
     r: &mut Reader,
     acct: &mut GenAcct,
     self_idx: u32,
-) -> Result<InstanceEntry, DecodeError> {
-    acct.meta(6)?; // u32 base + u16 n_args
-    let base = r.u32()?;
-    let n_args = r.u16()?;
-    let mut args = Vec::new();
-    for _ in 0..n_args {
-        let tag = r.u8()?;
-        if let Some(p) = PrimTy::from_byte(tag) {
-            acct.meta(1)?;
-            args.push(InstanceArg::Prim(p));
-        } else if tag == ia::INSTANCE_REF {
-            acct.meta(5)?; // tag + u32
-            let idx = r.u32()?;
-            if idx >= self_idx {
-                // Forward or self reference ⇒ not topologically ordered / cyclic (occurs-check).
-                return Err(DecodeError::InstanceCycle);
-            }
-            args.push(InstanceArg::InstanceRef(idx));
-        } else if tag == te::PARAM {
-            // A type parameter cannot appear in a closed canonical instance (format v4: `Param` in an instance ⇒
-            // `OpenInstance`); every other unknown tag is a malformed argument.
-            return Err(DecodeError::OpenInstance);
+    charges_nodes: bool,
+) -> Result<ClosedArg, DecodeError> {
+    let tag = r.u8()?;
+    if let Some(p) = PrimTy::from_byte(tag) {
+        // A primitive argument of a function type is one L5 node; of an instance, metadata only (the v4 rule).
+        if charges_nodes {
+            acct.te_node(1)?;
         } else {
-            return Err(DecodeError::MalformedInstanceArg { value: tag });
+            acct.meta(1)?;
         }
+        Ok(ClosedArg::Prim(p))
+    } else if tag == ia::CLOSED_REF {
+        acct.meta(5)?; // tag + u32; a reference names an entry already charged (no L5 node)
+        let idx = r.u32()?;
+        if idx >= self_idx {
+            // Forward or self reference ⇒ not topologically ordered / cyclic (occurs-check).
+            return Err(DecodeError::ClosedCycle);
+        }
+        Ok(ClosedArg::Ref(idx))
+    } else if tag == te::PARAM {
+        // A type parameter cannot appear in a closed entry; every other unknown tag is a malformed argument.
+        Err(DecodeError::OpenClosedType)
+    } else {
+        Err(DecodeError::MalformedClosedArg { value: tag })
     }
-    Ok(InstanceEntry { base, args })
+}
+
+/// The smallest L10 charge of a closed-table entry's header (a function type's kind byte + `u16 n_params`); the
+/// declared table count is pre-bounded by the remaining L10 budget divided by it.
+pub(crate) const MIN_CLOSED_ENTRY_META: u64 = 3;
+
+/// Decode one closed-table entry at serialized index `self_idx` (format v5). The header (kind byte plus the
+/// instance's `u32 base` + `u16 n_args`, or the function type's `u16 n_params`) charges its exact wire
+/// bytes **before** the argument vector is allocated; each argument is charged as read (`dec_closed_arg`).
+/// Exact sizes (L10): instance `7 + Σ args`, function type `3 + Σ params + ret`. L5: a function type charges
+/// `1 + p` (`p` = primitive parameters and return); a serialized instance charges no L5 node — the v4 rule — and
+/// stays bounded by L3 (applications of generic definitions) and L10. A function type's parameter count is checked
+/// against L15 first.
+fn dec_closed_entry(
+    r: &mut Reader,
+    acct: &mut GenAcct,
+    self_idx: u32,
+) -> Result<ClosedEntry, DecodeError> {
+    let kind = r.u8()?;
+    match kind {
+        ck::INSTANCE => {
+            acct.meta(7)?; // kind + u32 base + u16 n_args
+            let base = r.u32()?;
+            let n_args = r.u16()?;
+            let mut args = Vec::new();
+            for _ in 0..n_args {
+                args.push(dec_closed_arg(r, acct, self_idx, false)?);
+            }
+            Ok(ClosedEntry::Instance(InstanceEntry { base, args }))
+        }
+        ck::FUNC_TYPE => {
+            acct.te_node(3)?; // kind + u16 n_params
+            let n_params = r.u16()?;
+            if n_params > acct.limits.max_function_type_params {
+                return Err(DecodeError::TooManyFunctionTypeParams);
+            }
+            let mut params = Vec::new();
+            for _ in 0..n_params {
+                params.push(dec_closed_arg(r, acct, self_idx, true)?);
+            }
+            let ret = dec_closed_arg(r, acct, self_idx, true)?;
+            Ok(ClosedEntry::Func(FuncTypeEntry { params, ret }))
+        }
+        other => Err(DecodeError::UnknownClosedKind { value: other }),
+    }
 }
 
 /// Decode a [`TypeRef`] operand (format v4). Unknown tag ⇒ fail-closed.
@@ -1392,6 +1691,11 @@ fn dec_function(
         });
     }
     let num_registers = r.u32()?;
+    let kind = match r.u8()? {
+        fk::PLAIN => FunctionKind::Plain,
+        fk::CLOSURE_BODY => FunctionKind::ClosureBody,
+        _ => return Err(DecodeError::MalformedFunctionKind),
+    };
     // v4 signature block: generic-parameter bounds (L1), then the open-`TypeExpr` signature.
     let n_generic = dec_n_params(r, limits, "function")?;
     let generic_params = dec_cap_bounds(r, n_generic)?;
@@ -1402,17 +1706,41 @@ fn dec_function(
         params_ty.push(dec_type_expr(r, acct, 0)?);
     }
     let ret_ty = dec_type_expr(r, acct, 0)?;
+    // Capture slots (format v5): the count is bounded by L14 before any slot is read, and a plain function
+    // must declare none (the valid kind/count combinations).
+    let n_captures = r.u16()?;
+    if n_captures > limits.max_captures_per_closure {
+        return Err(DecodeError::TooManyCaptures);
+    }
+    if kind == FunctionKind::Plain && n_captures != 0 {
+        return Err(DecodeError::MalformedFunctionKind);
+    }
+    let mut captures = Vec::new();
+    for _ in 0..n_captures {
+        let slot_kind = match r.u8()? {
+            fk::SLOT_VALUE => CaptureKind::Value,
+            fk::SLOT_CELL => CaptureKind::Cell,
+            other => return Err(DecodeError::MalformedCaptureSlot { value: other }),
+        };
+        let ty = dec_type_expr(r, acct, 0)?;
+        captures.push(CaptureSlot {
+            kind: slot_kind,
+            ty,
+        });
+    }
     // Function-owned open-`TypeExpr` table. The count is a u32; L5 bounds the aggregate node
     // count, so a hostile count trips the L5 budget rather than forcing a large allocation (BC-04 growth).
     let n_type_exprs = r.u32()?;
-    // A function without type parameters has no type environment: its open table must be empty (v4 function
-    // layout). Rejected before any table entry is decoded.
-    if generic_params.is_empty() && n_type_exprs != 0 {
-        return Err(DecodeError::OpenTableInNonGeneric);
-    }
+    // A function without type parameters has no type environment: its table may hold only closed types (used by
+    // `CellNew`). Every entry is decoded and charged like any other (L5/L10, before it is stored), used or not; an
+    // entry mentioning a type parameter is rejected as soon as it is read.
     let mut type_exprs = Vec::new();
     for _ in 0..n_type_exprs {
-        type_exprs.push(dec_type_expr(r, acct, 0)?);
+        let te = dec_type_expr(r, acct, 0)?;
+        if generic_params.is_empty() && mentions_param(&te) {
+            return Err(DecodeError::OpenTableInNonGeneric);
+        }
+        type_exprs.push(te);
     }
     let n_code = r.u32()?;
     if n_code > limits.max_code_len {
@@ -1429,10 +1757,12 @@ fn dec_function(
         name,
         arity,
         num_registers,
+        kind,
         generic_params,
         params_ty,
         ret_ty,
         type_exprs,
+        captures,
         code,
     })
 }
@@ -1634,6 +1964,60 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
                 default,
             }
         }
+        op::MAKE_FUNC => {
+            let dst = r.reg()?;
+            let func = FuncIdx(r.u32()?);
+            let n_targs = r.u16()?;
+            let mut targs = Vec::new();
+            for _ in 0..n_targs {
+                targs.push(dec_type_expr(r, acct, 0)?);
+            }
+            Instr::MakeFunc { dst, func, targs }
+        }
+        op::MAKE_CLOSURE => {
+            let dst = r.reg()?;
+            let func = FuncIdx(r.u32()?);
+            let n_targs = r.u16()?;
+            let mut targs = Vec::new();
+            for _ in 0..n_targs {
+                targs.push(dec_type_expr(r, acct, 0)?);
+            }
+            let n_caps = r.u16()?;
+            // Grows with real input bytes; the u16 count self-bounds the allocation.
+            let mut caps = Vec::new();
+            for _ in 0..n_caps {
+                caps.push(r.reg()?);
+            }
+            Instr::MakeClosure {
+                dst,
+                func,
+                targs,
+                caps,
+            }
+        }
+        op::CALL_INDIRECT => Instr::CallIndirect {
+            base: r.reg()?,
+            argc: r.u16()?,
+            callee: r.reg()?,
+        },
+        op::GET_CAPTURE => Instr::GetCapture {
+            dst: r.reg()?,
+            idx: r.u16()?,
+        },
+        op::CELL_NEW => Instr::CellNew {
+            dst: r.reg()?,
+            src: r.reg()?,
+            ty: dec_type_ref(r)?,
+        },
+        op::CELL_GET => Instr::CellGet {
+            dst: r.reg()?,
+            cell: r.reg()?,
+        },
+        op::CELL_SET => Instr::CellSet {
+            cell: r.reg()?,
+            src: r.reg()?,
+        },
+        op::LOAD_SELF => Instr::LoadSelf { dst: r.reg()? },
         other => return Err(DecodeError::BadOpcode(other)),
     };
     Ok(instr)
@@ -1646,16 +2030,18 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
     let n_consts = m.consts.len();
     let n_funcs = m.functions.len();
     let n_type_defs = m.type_defs.len();
-    let n_instances = m.instances.len();
+    let n_closed = m.closed.len();
 
-    // Instance-table structural resolution: every instance base is a real typedef. (Arity exactness
+    // Closed-table structural resolution: every instance base is a real typedef. (Arity exactness
     // `args.len() == typedefs[base].n_params`, canonical closure, and acyclicity-vs-growth are the
-    // verifier's job; `InstanceRef < self` is already enforced at decode.)
-    for e in &m.instances {
-        if (e.base as usize) >= n_type_defs {
-            return Err(DecodeError::IndexOutOfRange {
-                what: "instance base",
-            });
+    // verifier's job; references `< self` are already enforced at decode.)
+    for e in &m.closed {
+        if let ClosedEntry::Instance(i) = e {
+            if (i.base as usize) >= n_type_defs {
+                return Err(DecodeError::IndexOutOfRange {
+                    what: "instance base",
+                });
+            }
         }
     }
 
@@ -1691,18 +2077,25 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
                         what: "jump target",
                     });
                 }
-                Instr::Call { func, .. } if !crate::func_in_range(*func, n_funcs) => {
+                Instr::Call { func, .. }
+                | Instr::MakeFunc { func, .. }
+                | Instr::MakeClosure { func, .. }
+                    if !crate::func_in_range(*func, n_funcs) =>
+                {
                     return Err(DecodeError::IndexOutOfRange { what: "function" });
                 }
                 // v4 construction `TypeRef` resolution: `Instance(i)` must index the module instance
                 // table; `Open(e)` must index THIS function's open table and only appear in a generic
                 // function (it has no `tenv` otherwise). The resolved base's kind/arity/typing are the
                 // verifier's job.
-                Instr::NewRecord { ty, .. } | Instr::NewEnum { ty, .. } => match ty {
-                    TypeRef::Instance(i) if (*i as usize) >= n_instances => {
+                Instr::NewRecord { ty, .. }
+                | Instr::NewEnum { ty, .. }
+                | Instr::CellNew { ty, .. } => match ty {
+                    TypeRef::Instance(i) if (*i as usize) >= n_closed => {
                         return Err(DecodeError::IndexOutOfRange { what: "instance" });
                     }
-                    TypeRef::Open(_) if !f.is_generic() => {
+                    // A non-generic function may name its closed table only as a cell's element type.
+                    TypeRef::Open(_) if !f.is_generic() && !matches!(i, Instr::CellNew { .. }) => {
                         return Err(DecodeError::OpenInNonGeneric);
                     }
                     TypeRef::Open(e) if (*e as usize) >= n_type_exprs => {
@@ -1844,15 +2237,17 @@ mod tests {
         a.format_version == b.format_version
             && a.consts.entries() == b.consts.entries()
             && a.type_defs == b.type_defs
-            && a.instances == b.instances
+            && a.closed == b.closed
             && a.functions.len() == b.functions.len()
             && a.functions.iter().zip(&b.functions).all(|(x, y)| {
                 x.name == y.name
                     && x.arity == y.arity
                     && x.num_registers == y.num_registers
+                    && x.kind == y.kind
                     && x.generic_params == y.generic_params
                     && x.params_ty == y.params_ty
                     && x.ret_ty == y.ret_ty
+                    && x.captures == y.captures
                     && x.type_exprs == y.type_exprs
                     && x.code == y.code
             })
@@ -2169,14 +2564,14 @@ mod tests {
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // v4 layout, hand-derived from the format (NOT the encoder):
-        // MAGIC + version(4) + n_consts(0) + n_typedefs(0) + n_instances(0) + n_funcs(0).
+        // v5 layout, hand-derived from the format (NOT the encoder):
+        // MAGIC + version(5) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x04, 0x00, // format version = 4 (u16 LE)
+            0x05, 0x00, // format version = 5 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
-            0x00, 0x00, 0x00, 0x00, // n_instances = 0 (v4 instance table)
+            0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
             0x00, 0x00, 0x00, 0x00, // n_funcs = 0
         ];
         let m = BytecodeModule::new();
@@ -2194,13 +2589,14 @@ mod tests {
     fn fixture_full_module_exact_bytes() {
         // Model: consts [Int(1), Float(-0.0), Str("Oi"), Bool(true), Unit]; one function "f",
         // arity 1, num_registers 3, code [LoadConst r1,k0; Jump ->1; Return Some(r1)].
-        // v4 bytes, hand-derived from the v4 format (NOT the encoder): the v3 layout with
-        // version 4, an added n_instances=0 field, and the v4 function signature (n_generic_params=0;
-        // params_ty = one Prim(Int) TypeExpr, no count prefix; ret_ty = Prim(Int); n_type_exprs=0).
+        // v5 bytes, hand-derived from the v5 format (NOT the encoder): version 5, the closed type table
+        // count (0), and the v5 function layout (kind byte = 0 plain after num_registers; n_generic_params=0;
+        // params_ty = one Prim(Int) TypeExpr, no count prefix; ret_ty = Prim(Int); n_captures=0 (u16);
+        // n_type_exprs=0).
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x04, 0x00, // version 4 (Alpha Batch 03)
+            0x05, 0x00, // version 5 (Alpha Batch 04)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2211,15 +2607,17 @@ mod tests {
             0x03, 0x01, // const4 Unit: tag 4
             0x04, // type-definition section: count = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
-            0x00, 0x00, 0x00, 0x00, // n_instances = 0 (v4 instance table)
+            0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
             // function table: count = 1
             0x01, 0x00, 0x00, 0x00, // fn name "f": len(1) + 'f'
             0x01, 0x00, 0x00, 0x00, 0x66, // arity = 1 (u16 LE)
             0x01, 0x00, // num_registers = 3 (u32 LE)
-            0x03, 0x00, 0x00, 0x00, // v4 signature:
+            0x03, 0x00, 0x00, 0x00, // kind = 0 (plain)
+            0x00, // v5 signature:
             0x00, 0x00, // n_generic_params = 0 (u16)
             0x02, // params_ty[0] = TypeExpr::Prim(Int) (tag 0x02), arity=1 so no count prefix
             0x02, // ret_ty = TypeExpr::Prim(Int) (tag 0x02)
+            0x00, 0x00, // n_captures = 0 (u16)
             0x00, 0x00, 0x00, 0x00, // n_type_exprs = 0 (u32)
             0x03, 0x00, 0x00, 0x00, // code length = 3
             // instr0 LoadConst: op 0 + dst reg 1 + k 0
@@ -2285,7 +2683,7 @@ mod tests {
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
-        w.u32(0); // n_instances (v4)
+        w.u32(0); // n_closed (v5)
         w.u32(u32::MAX); // n_funcs
         assert_eq!(
             decode(&w.out).unwrap_err(),
@@ -2302,13 +2700,15 @@ mod tests {
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
-        w.u32(0); // n_instances (v4)
+        w.u32(0); // n_closed (v5)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
         w.u32(0); // num_registers
+        w.u8(0); // kind = plain (v5)
         w.u16(0); // v4 signature: n_generic_params = 0
         w.u8(0); // ret_ty = TypeExpr::Prim(Unit) (arity 0 ⇒ no params_ty entries)
+        w.u16(0); // n_captures = 0 (v5)
         w.u32(0); // n_type_exprs = 0
         w.u32(u32::MAX); // code length
         assert_eq!(
@@ -2329,11 +2729,12 @@ mod tests {
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
-        w.u32(0); // n_instances (v4)
+        w.u32(0); // n_closed (v5)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(u16::MAX); // arity: enormous
         w.u32(0); // num_registers
+        w.u8(0); // kind = plain (v5)
         w.u16(0); // n_generic_params = 0 — params_ty must then hold `arity` entries, but no bytes follow
         assert_eq!(decode(&w.out).unwrap_err(), DecodeError::UnexpectedEof);
     }
@@ -2347,11 +2748,12 @@ mod tests {
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
-        w.u32(0); // n_instances (v4)
+        w.u32(0); // n_closed (v5)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
         w.u32(0); // num_registers
+        w.u8(0); // kind = plain (v5)
         w.u16(4); // n_generic_params = 4
         let limits = DecodeLimits {
             max_type_params_per_decl: 2,
@@ -2410,8 +2812,8 @@ mod tests {
             ],
         });
         let bytes = enc(&m);
-        let back = decode(&bytes).expect("v4 module with type-defs decodes");
-        assert_eq!(back.format_version, 4);
+        let back = decode(&bytes).expect("v5 module with type-defs decodes");
+        assert_eq!(back.format_version, 5);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -2440,14 +2842,14 @@ mod tests {
             ],
         });
         // v4 instance table: one canonical App(base, []) per composite def; instance id == typedef idx.
-        m.instances.push(InstanceEntry {
+        m.closed.push(crate::ClosedEntry::from(InstanceEntry {
             base: 0,
             args: vec![],
-        });
-        m.instances.push(InstanceEntry {
+        }));
+        m.closed.push(crate::ClosedEntry::from(InstanceEntry {
             base: 1,
             args: vec![],
-        });
+        }));
         let mut f = FunctionChunk::new("f", 0);
         f.num_registers = 4;
         f.code = vec![
@@ -2497,9 +2899,9 @@ mod tests {
     }
 
     #[test]
-    fn v1_v2_v3_are_rejected_only_v4_accepted() {
-        // The active pipeline accepts only v4: v1, v2, AND v3 headers are UnsupportedVersion.
-        for bad in [1u16, 2u16, 3u16] {
+    fn v1_to_v4_are_rejected_only_v5_accepted() {
+        // The active pipeline accepts only v5: v1, v2, v3 AND v4 headers are UnsupportedVersion.
+        for bad in [1u16, 2u16, 3u16, 4u16] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -2510,7 +2912,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 4,
+                    expected: 5,
                 },
                 "version {bad} must be rejected"
             );
@@ -2649,6 +3051,67 @@ mod tests {
     }
 
     #[test]
+    fn count_limits_are_exact() {
+        // Each counted quantity is accepted at exactly its value and rejected one below it: the input length, the
+        // constant count, the function count, the longest function's code length, and the type-definition count.
+        let mut m = sample_module();
+        for i in 0..3 {
+            m.type_defs.push(TypeDef::Record {
+                name: format!("R{i}"),
+                params: vec![],
+                fields: vec![],
+            });
+        }
+        let n_defs = m.type_defs.len() as u64;
+        let bytes = enc(&m);
+        let n_consts = m.consts.entries().len() as u32;
+        let n_funcs = m.functions.len() as u32;
+        let code = m.functions.iter().map(|f| f.code.len()).max().unwrap() as u32;
+        assert!(n_consts > 1 && n_funcs > 0 && code > 1);
+        type Set = fn(&mut DecodeLimits, u64);
+        let cases: [(Set, u64, &str); 5] = [
+            (
+                |l, v| l.max_input_len = v as usize,
+                bytes.len() as u64,
+                "input length",
+            ),
+            (
+                |l, v| l.max_constants = v as u32,
+                u64::from(n_consts),
+                "constant count",
+            ),
+            (
+                |l, v| l.max_functions = v as u32,
+                u64::from(n_funcs),
+                "function count",
+            ),
+            (
+                |l, v| l.max_code_len = v as u32,
+                u64::from(code),
+                "code length",
+            ),
+            (
+                |l, v| l.max_type_defs = v as u32,
+                n_defs,
+                "type-definition count",
+            ),
+        ];
+        for (set, exact, what) in cases {
+            let mut at = DecodeLimits::default();
+            set(&mut at, exact);
+            assert!(decode_with_limits(&bytes, &at).is_ok(), "{what} at {exact}");
+            let mut under = DecodeLimits::default();
+            set(&mut under, exact - 1);
+            assert_eq!(
+                decode_with_limits(&bytes, &under).unwrap_err(),
+                DecodeError::LimitExceeded { what },
+                "{what} at {}",
+                exact - 1
+            );
+        }
+    }
+
+    #[test]
     fn appended_and_removed_bytes_are_controlled() {
         let valid = enc(&sample_module());
         // Extra trailing bytes → TrailingBytes (clean rejection).
@@ -2664,7 +3127,7 @@ mod tests {
     // ---- v4 generic decode-time validation: exact boundaries and malformed encodings --------------
 
     use crate::{
-        CapabilityBits, FuncIdx, InstanceArg, InstanceEntry, PrimTy, Reg, TypeDef, TypeExpr,
+        CapabilityBits, ClosedArg, FuncIdx, InstanceEntry, PrimTy, Reg, TypeDef, TypeExpr,
     };
 
     fn int_te() -> TypeExpr {
@@ -2678,11 +3141,13 @@ mod tests {
     }
 
     /// `Box<T: Equatable>{v: T}`; instance `Box<Int>`; `f(x: Box<Int>) -> Unit { g::<Int>(..); return }`;
-    /// `g<T>(y: T) -> T` with open table `[Box<T>]`. Hand count of the decode-side generic accounting:
-    /// - L5 (one per serialized `TypeExpr` node): Box slot `T` 1; f `Box<Int>` 2 + `Unit` 1; g `T` 1 + `T` 1;
-    ///   g table `Box<T>` 2; the call's type argument `Int` 1 — **9**.
-    /// - L10 (Prim 1 / Param 3 / App 7; instance entry 6 + 1 per primitive argument): Box slot 3; f 7+1 and 1;
-    ///   g 3 and 3; g table 7+3; call targ 1 → 29 for type expressions; `Box<Int>` 6+1 = 7 — **36**.
+    /// `g<T>(y: T) -> T` with open table `[Box<T>]`. Hand count of the decode-side generic accounting (v5):
+    /// - L5 (one per serialized `TypeExpr` node, plus `1 + p` per closed entry with `p` primitive arguments):
+    ///   Box slot `T` 1; f `Box<Int>` 2 + `Unit` 1; g `T` 1 + `T` 1; g table `Box<T>` 2; the call's type
+    ///   argument `Int` 1 → 9 for type expressions; the closed entry `Box<Int>` 1 + 1 = 2 — **11**.
+    /// - L10 (exact wire bytes: Prim 1 / Param 3 / App 7; closed instance 7 + 1 per primitive argument): Box
+    ///   slot 3; f 7+1 and 1; g 3 and 3; g table 7+3; call targ 1 → 29 for type expressions; `Box<Int>` 7+1 = 8
+    ///   — **37** (one byte more than in v4: the closed-entry kind byte).
     fn generic_module(instances: Vec<InstanceEntry>, bound: CapabilityBits) -> BytecodeModule {
         let mut m = BytecodeModule::new();
         m.type_defs = vec![TypeDef::Record {
@@ -2690,7 +3155,10 @@ mod tests {
             params: vec![bound],
             fields: vec![("v".into(), TypeExpr::Param(0))],
         }];
-        m.instances = instances;
+        m.closed = (instances)
+            .into_iter()
+            .map(crate::ClosedEntry::from)
+            .collect::<Vec<_>>();
         let mut f = FunctionChunk::new("f", 1);
         f.params_ty = vec![box_of(int_te())];
         f.num_registers = 2;
@@ -2718,7 +3186,7 @@ mod tests {
     fn box_int() -> InstanceEntry {
         InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::Prim(PrimTy::Int)],
+            args: vec![ClosedArg::Prim(PrimTy::Int)],
         }
     }
 
@@ -2735,16 +3203,17 @@ mod tests {
     fn decode_generic_budgets_at_exact_boundaries() {
         let bytes = encode(&generic_module(vec![box_int()], CapabilityBits::EQUATABLE)).unwrap();
         assert!(decode(&bytes).is_ok());
-        // L5 = 9 type-expression nodes.
+        // L5 = 9 type-expression nodes: the serialized instance entry `Box<Int>` charges no L5 node (the inherited
+        // rule; it is bounded by L3 and L10).
         assert!(decode_with(&bytes, |l| l.max_type_expr_nodes = 9).is_ok());
         assert_eq!(
             decode_with(&bytes, |l| l.max_type_expr_nodes = 8).unwrap_err(),
             DecodeError::TypeExprBudget
         );
-        // L10 = 36 generic metadata bytes.
-        assert!(decode_with(&bytes, |l| l.max_generic_metadata_bytes = 36).is_ok());
+        // L10 = 37 generic metadata bytes.
+        assert!(decode_with(&bytes, |l| l.max_generic_metadata_bytes = 37).is_ok());
         assert_eq!(
-            decode_with(&bytes, |l| l.max_generic_metadata_bytes = 35).unwrap_err(),
+            decode_with(&bytes, |l| l.max_generic_metadata_bytes = 36).unwrap_err(),
             DecodeError::MetadataBudget
         );
         // L3 = 1 serialized instance.
@@ -2784,13 +3253,13 @@ mod tests {
             CapabilityBits::empty(),
         ))
         .unwrap();
-        assert_eq!(decode(&dup).unwrap_err(), DecodeError::DuplicateInstance);
+        assert_eq!(decode(&dup).unwrap_err(), DecodeError::DuplicateClosedType);
         let self_ref = InstanceEntry {
             base: 0,
-            args: vec![InstanceArg::InstanceRef(0)],
+            args: vec![ClosedArg::Ref(0)],
         };
         let cyc = encode(&generic_module(vec![self_ref], CapabilityBits::empty())).unwrap();
-        assert_eq!(decode(&cyc).unwrap_err(), DecodeError::InstanceCycle);
+        assert_eq!(decode(&cyc).unwrap_err(), DecodeError::ClosedCycle);
     }
 
     /// The single byte offset at which two encodings of the same length differ.
@@ -2810,17 +3279,17 @@ mod tests {
         // Instance argument tag: locate it by encoding Box<Int> vs Box<Bool>.
         let a = encode(&generic_module(vec![box_int()], CapabilityBits::empty())).unwrap();
         let mut bool_inst = box_int();
-        bool_inst.args = vec![InstanceArg::Prim(PrimTy::Bool)];
+        bool_inst.args = vec![ClosedArg::Prim(PrimTy::Bool)];
         let b = encode(&generic_module(vec![bool_inst], CapabilityBits::empty())).unwrap();
         let at = single_diff(&a, &b);
         let mut open = a.clone();
         open[at] = 0x06; // a `Param` tag inside a closed instance
-        assert_eq!(decode(&open).unwrap_err(), DecodeError::OpenInstance);
+        assert_eq!(decode(&open).unwrap_err(), DecodeError::OpenClosedType);
         let mut bad = a.clone();
         bad[at] = 0x09;
         assert_eq!(
             decode(&bad).unwrap_err(),
-            DecodeError::MalformedInstanceArg { value: 0x09 }
+            DecodeError::MalformedClosedArg { value: 0x09 }
         );
         // Capability bound byte: locate it by encoding Equatable vs Hashable bounds.
         let e = encode(&generic_module(vec![box_int()], CapabilityBits::EQUATABLE)).unwrap();
@@ -2874,8 +3343,8 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_an_open_table_in_a_non_generic_function() {
-        // v4 function layout: a function without type parameters has `n_type_exprs = 0`. The empty table of
+    fn a_non_generic_function_type_table_holds_only_closed_entries() {
+        // A function without type parameters may carry a closed type table (used by `CellNew`). The empty table of
         // the non-generic `f` and the one-entry table of the generic `g` decode unchanged.
         let m = generic_module(vec![box_int()], CapabilityBits::empty());
         let base = encode(&m).unwrap();
@@ -2885,25 +3354,35 @@ mod tests {
             back.functions[1].type_exprs,
             vec![box_of(TypeExpr::Param(0))]
         );
-        // One entry (a closed primitive that no construction names) on `f`: rejected for that reason.
+        // A closed entry on `f` — here one no instruction names — decodes (it is validated and charged like any).
         let mut one = m.clone();
         one.functions[0].type_exprs = vec![int_te()];
         let bytes = encode(&one).unwrap();
         assert_eq!(
-            decode(&bytes).unwrap_err(),
-            DecodeError::OpenTableInNonGeneric
+            decode(&bytes).unwrap().functions[0].type_exprs,
+            vec![int_te()]
         );
-        // Rejected before any entry is read: a hostile count with no entries behind it is the same error,
-        // not a truncation or node-budget error. The first byte that differs from the empty-table encoding is
-        // the low byte of `f`'s little-endian table count.
+        // An entry mentioning a type parameter on `f` is rejected as soon as it is read.
+        for open in [TypeExpr::Param(0), box_of(TypeExpr::Param(0))] {
+            let mut bad = m.clone();
+            bad.functions[0].type_exprs = vec![int_te(), open];
+            assert_eq!(
+                decode(&encode(&bad).unwrap()).unwrap_err(),
+                DecodeError::OpenTableInNonGeneric
+            );
+        }
+        // A hostile count with no entries behind it allocates nothing up front: the table grows only with the
+        // entries actually read, each charged before it is stored, so the bytes that follow are read as entries
+        // until one is malformed — a controlled decode error. The first byte that differs from the empty-table
+        // encoding is the low byte of `f`'s little-endian table count.
         let at = (0..base.len()).find(|&i| base[i] != bytes[i]).unwrap();
         assert_eq!(&base[at..at + 4], &[0, 0, 0, 0]);
         let mut hostile = base.clone();
         hostile[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
+        assert!(matches!(
             decode(&hostile).unwrap_err(),
-            DecodeError::OpenTableInNonGeneric
-        );
+            DecodeError::UnknownTypeExprTag { .. }
+        ));
     }
 
     #[test]
@@ -2932,7 +3411,7 @@ mod tests {
         w.u16(BYTECODE_FORMAT_VERSION);
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
-        w.u32(0); // n_instances
+        w.u32(0); // n_closed (v5)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(3); // arity
@@ -2966,7 +3445,7 @@ mod tests {
                 }],
             },
         ];
-        m.instances = vec![
+        m.closed = (vec![
             InstanceEntry {
                 base: 0,
                 args: vec![],
@@ -2975,7 +3454,10 @@ mod tests {
                 base: 1,
                 args: vec![],
             },
-        ];
+        ])
+        .into_iter()
+        .map(crate::ClosedEntry::from)
+        .collect::<Vec<_>>();
         m.consts.intern(Const::Str("hello".into()));
         let mut f = FunctionChunk::new("main", 0);
         f.code = vec![Instr::Return { src: None }];
@@ -3031,7 +3513,7 @@ mod tests {
                 ],
             },
         ];
-        m.instances = vec![
+        m.closed = (vec![
             InstanceEntry {
                 base: 0,
                 args: vec![],
@@ -3040,7 +3522,10 @@ mod tests {
                 base: 1,
                 args: vec![],
             },
-        ];
+        ])
+        .into_iter()
+        .map(crate::ClosedEntry::from)
+        .collect::<Vec<_>>();
         let mut f = FunctionChunk::new("main", 0);
         f.code = vec![Instr::Return { src: None }];
         m.functions.push(f);
@@ -3078,7 +3563,10 @@ mod tests {
                 fields: vec![("v".into(), TypeExpr::Param(0))],
             },
         ];
-        m.instances = instances;
+        m.closed = (instances)
+            .into_iter()
+            .map(crate::ClosedEntry::from)
+            .collect::<Vec<_>>();
         let mut f = FunctionChunk::new("main", 0);
         f.code = vec![Instr::Return { src: None }];
         m.functions.push(f);
@@ -3097,11 +3585,11 @@ mod tests {
             trivial(0),
             InstanceEntry {
                 base: 1,
-                args: vec![InstanceArg::InstanceRef(0)],
+                args: vec![ClosedArg::Ref(0)],
             },
             InstanceEntry {
                 base: 1,
-                args: vec![InstanceArg::Prim(PrimTy::Int)],
+                args: vec![ClosedArg::Prim(PrimTy::Int)],
             },
         ];
         let bytes = encode(&l3_mixed_module(table)).unwrap();
@@ -3125,7 +3613,7 @@ mod tests {
             (
                 InstanceEntry {
                     base: 0,
-                    args: vec![InstanceArg::Prim(PrimTy::Int)],
+                    args: vec![ClosedArg::Prim(PrimTy::Int)],
                 },
                 None,
             ),
@@ -3154,9 +3642,12 @@ mod tests {
 
     #[test]
     fn instance_table_header_is_bounded_before_any_entry_is_read() {
-        // A canonical table holds at most one trivial entry per non-generic definition (here 1) plus L3
-        // counted entries. The declared count is checked before reading entries: with L3 = 2, a declared
-        // count of 3 passes the header (then the missing bytes are end of input), 4 is the budget error.
+        // v5: every closed entry's header charges at least 3 L10 bytes, so the declared closed-table count is
+        // checked against the **remaining** L10 budget / 3 before any entry is read. The definitions before the
+        // table charge 3 bytes (the `Box` slot `T`, a `Param`). With L10 = 3 + 3·2 = 9, a declared count of 2
+        // passes the header (then the missing bytes are end of input), 3 is the budget error. L5 does not bound
+        // the count (serialized instances charge no L5 node). (L3 still counts applications of generic
+        // definitions entry by entry; see the L3 tests.)
         let a = encode(&l3_mixed_module(vec![])).unwrap();
         let b = encode(&l3_mixed_module(vec![trivial(0)])).unwrap();
         let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap();
@@ -3166,20 +3657,39 @@ mod tests {
             v.extend_from_slice(&n.to_le_bytes());
             v
         };
+        // The 3 bytes charged before the table: 2 is a budget error before the table, 3 reaches it.
         assert_eq!(
-            decode_with(&header_only(3), |l| l.max_distinct_instantiations = 2).unwrap_err(),
+            decode_with(&header_only(0), |l| l.max_generic_metadata_bytes = 2).unwrap_err(),
+            DecodeError::MetadataBudget
+        );
+        assert_eq!(
+            decode_with(&header_only(0), |l| l.max_generic_metadata_bytes = 3).unwrap_err(),
             DecodeError::UnexpectedEof
         );
         assert_eq!(
-            decode_with(&header_only(4), |l| l.max_distinct_instantiations = 2).unwrap_err(),
-            DecodeError::InstantiationBudget
+            decode_with(&header_only(2), |l| l.max_generic_metadata_bytes = 9).unwrap_err(),
+            DecodeError::UnexpectedEof
         );
         assert_eq!(
-            decode_with(&header_only(u32::MAX), |l| l.max_distinct_instantiations =
-                u32::MAX)
+            decode_with(&header_only(3), |l| l.max_generic_metadata_bytes = 9).unwrap_err(),
+            DecodeError::MetadataBudget
+        );
+        assert_eq!(
+            decode_with(&header_only(3), |l| l.max_type_expr_nodes = 1).unwrap_err(),
+            DecodeError::UnexpectedEof,
+            "L5 does not bound the declared count"
+        );
+        assert_eq!(
+            decode_with(&header_only(u32::MAX), |l| l.max_generic_metadata_bytes =
+                u64::MAX)
             .unwrap_err(),
             DecodeError::UnexpectedEof,
-            "L3 + definitions does not overflow"
+            "the remaining-budget bound does not overflow"
+        );
+        assert_eq!(
+            decode(&header_only(u32::MAX)).unwrap_err(),
+            DecodeError::MetadataBudget,
+            "a huge declared count is rejected before any entry is read"
         );
     }
 
@@ -3228,16 +3738,19 @@ mod tests {
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), TypeExpr::Param(0))],
             }];
-            m.instances = (0..n)
+            m.closed = ((0..n)
                 .map(|i| InstanceEntry {
                     base: 0,
                     args: vec![if i == 0 {
-                        InstanceArg::Prim(PrimTy::Int)
+                        ClosedArg::Prim(PrimTy::Int)
                     } else {
-                        InstanceArg::InstanceRef(i - 1)
+                        ClosedArg::Ref(i - 1)
                     }],
                 })
-                .collect();
+                .collect::<Vec<InstanceEntry>>())
+            .into_iter()
+            .map(crate::ClosedEntry::from)
+            .collect::<Vec<_>>();
             let mut f = FunctionChunk::new("main", 0);
             f.code = vec![Instr::Return { src: None }];
             m.functions.push(f);

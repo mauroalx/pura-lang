@@ -1,0 +1,12 @@
+// A constant declared in a match-arm block is evaluated like any other local constant.
+enum E { A, B }
+fn main() {
+    let e = E::A
+    match e {
+        A => {
+            const K = 5
+            print(K)
+        },
+        B => print(0)
+    }
+}

@@ -2,8 +2,8 @@
 //!
 //! Deep/degenerate source must be handled with a **controlled** result (a diagnostic / bounded
 //! rejection) and must never crash the process (stack overflow / abort / unbounded allocation). This
-//! holds for both **expression** nesting (parentheses, unary chains, binary chains) and **statement
-//! block** nesting (`if true { … }`): the syntactic depth guard rejects over-deep nesting with
+//! holds for both **expression** nesting (parentheses, unary chains, parenthesized binary operands) and
+//! **statement block** nesting (`if true { … }`): the syntactic depth guard rejects over-deep nesting with
 //! `syntax:S0007`, and error-recovery is guaranteed to make progress so it cannot accumulate
 //! diagnostics without end.
 //!
@@ -17,6 +17,9 @@
 //! failed to bound recursion, a stack overflow would surface here rather than being masked by the
 //! runner's main stack. Child-process isolation under `ulimit` is the method for an abort/OOM that a
 //! thread cannot contain (`deep_nested_blocks_do_not_abort_under_memory_cap`).
+//!
+//! Left-associative chains (`a + b + …`, `r.a.b…`, `else if …`) are not nesting and are not bounded by the
+//! depth guard; their stack safety is covered by `crates/pura-cli/tests/chain_stack_safety.rs`.
 
 use pura_compile::{evaluate_consts, lower_module};
 use pura_parser::parse_source;

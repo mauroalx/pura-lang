@@ -89,6 +89,11 @@ pub enum VmError {
     },
     /// The entry point (`main`) does not have the required `() -> Unit` signature.
     BadEntryPointSignature { arity: u16, ret: ValTy },
+    /// The entry point (`main`) is not a plain function (a closure body cannot be an entry point).
+    BadEntryPointKind,
+    /// An indirect call's callee register does not hold a function value (`found` is its runtime type), or
+    /// names a function that cannot be entered through an indirect call.
+    NotCallable { func: u32, pc: u32, found: ValTy },
     /// The module asks for generic execution this executor does not support (`what` names it) — currently
     /// a **generic entry point**, which has no caller to supply its type arguments. Refused before execution
     /// starts: a controlled rejection, never a partial or unchecked execution.
@@ -117,6 +122,8 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Str => "Str",
         ValTy::Unit => "Unit",
         ValTy::Composite(_) => "composite",
+        ValTy::Func(_) => "function",
+        ValTy::Cell => "cell",
     }
 }
 
@@ -235,6 +242,12 @@ impl fmt::Display for VmError {
             E::UnsupportedGenerics { what } => write!(
                 f,
                 "unsupported generic execution ({what})"
+            ),
+            E::BadEntryPointKind => write!(f, "the entry point `main` is not a plain function"),
+            E::NotCallable { func, pc, found } => write!(
+                f,
+                "function {func} instr {pc}: indirect call of a value that is not a callable function ({})",
+                ty_name(*found)
             ),
             E::NotYetImplemented { func, pc, opcode } => write!(
                 f,

@@ -20,7 +20,7 @@ pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
 
 use std::collections::HashMap;
 
-use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, Program, Stmt, UnOp};
+use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, MatchBody, Program, Stmt, UnOp};
 use pura_bytecode::ops::ArithError;
 use pura_bytecode::{ops, CmpOp, Const, FloatBits, NumBinOp};
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
@@ -128,28 +128,55 @@ impl Evaluator<'_> {
 
     fn eval_stmt_consts(&mut self, st: &Stmt) {
         match st {
+            // A const initializer is a constant expression: it contains no closure.
             Stmt::Const(c) => self.eval_const_decl(c),
-            Stmt::If {
-                then_block,
-                else_branch,
-                ..
-            } => {
-                self.eval_block_consts(then_block);
-                if let Some(eb) = else_branch {
-                    match eb.as_ref() {
-                        ElseBranch::Block(b) => self.eval_block_consts(b),
-                        ElseBranch::If(s) => self.eval_stmt_consts(s),
+            Stmt::Binding { init: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return { value: Some(e), .. } => self.eval_nested_consts(e),
+            Stmt::SetField { target, value, .. } => {
+                self.eval_nested_consts(target);
+                self.eval_nested_consts(value);
+            }
+            Stmt::If { .. } => {
+                // An `else if` chain may be arbitrarily long: follow it with a loop, not recursion.
+                let mut cur = st;
+                while let Stmt::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } = cur
+                {
+                    self.eval_nested_consts(cond);
+                    self.eval_block_consts(then_block);
+                    match else_branch.as_deref() {
+                        None => break,
+                        Some(ElseBranch::Block(b)) => {
+                            self.eval_block_consts(b);
+                            break;
+                        }
+                        Some(ElseBranch::If(s)) => cur = s,
                     }
                 }
+                if !matches!(cur, Stmt::If { .. }) {
+                    self.eval_stmt_consts(cur);
+                }
             }
-            Stmt::While { body, .. } => self.eval_block_consts(body),
-            _ => {}
+            Stmt::While { cond, body, .. } => {
+                self.eval_nested_consts(cond);
+                self.eval_block_consts(body);
+            }
+            Stmt::Return { value: None, .. } => {}
         }
     }
 
     /// Evaluates a constant expression to a value, or `None` if a sub-evaluation failed (a
     /// diagnostic has then already been recorded, or a referenced const failed earlier).
     fn eval(&mut self, e: &Expr) -> Option<Const> {
+        if matches!(e, Expr::Binary { .. }) {
+            return self.eval_spine(e);
+        }
         match e {
             Expr::Int { value, .. } => Some(Const::Int(*value)),
             Expr::Float { value, .. } => Some(Const::Float(FloatBits::from_f64(*value))),
@@ -160,18 +187,59 @@ impl Evaluator<'_> {
                 self.values.get(&sym).cloned()
             }
             Expr::Unary { op, expr, span, .. } => self.eval_unary(*op, expr, *span),
-            Expr::Binary {
-                op, lhs, rhs, span, ..
-            } => self.eval_binary(*op, lhs, rhs, *span),
-            // A call is not a constant expression (sema rejects it, E0020); unreachable on a valid
-            // model.
-            Expr::Call { .. } => None,
+            Expr::Binary { .. } => unreachable!("binary chains are evaluated by `eval_spine`"),
+            // A call (direct or through a function value) and a function value are not constant expressions
+            // (sema rejects them, E0020); unreachable on a valid model.
+            Expr::Call { .. } | Expr::Apply { .. } | Expr::GenericName { .. } => None,
             // Records, enums, and match are not constant expressions in this batch (sema rejects composite
             // and match expressions in a const context before const-eval).
             Expr::RecordLit { .. }
             | Expr::Field { .. }
             | Expr::EnumCtor { .. }
             | Expr::Match { .. } => None,
+            // A closure is not a constant expression (sema rejects it, E0020).
+            Expr::Closure(_) => None,
+        }
+    }
+
+    /// Evaluates the local constants declared inside every closure literal (and match-arm block) nested in the
+    /// expression `e`. The expression is walked with an explicit stack, so a long operator or field chain is not
+    /// followed recursively; entering a closure body recurses once per closure, bounded by the syntax-depth guard.
+    fn eval_nested_consts(&mut self, e: &Expr) {
+        let mut stack: Vec<&Expr> = vec![e];
+        while let Some(x) = stack.pop() {
+            match x {
+                Expr::Int { .. }
+                | Expr::Float { .. }
+                | Expr::Bool { .. }
+                | Expr::Str { .. }
+                | Expr::Name(_)
+                | Expr::GenericName { .. } => {}
+                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Binary { lhs, rhs, .. } => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                Expr::Call { args, .. } | Expr::EnumCtor { args, .. } => stack.extend(args.iter()),
+                Expr::Apply { callee, args, .. } => {
+                    stack.push(callee);
+                    stack.extend(args.iter());
+                }
+                Expr::RecordLit { fields, .. } => stack.extend(fields.iter().map(|f| &f.value)),
+                Expr::Field { base, .. } => stack.push(base),
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    stack.push(scrutinee);
+                    for arm in arms {
+                        match &arm.body {
+                            MatchBody::Expr(b) => stack.push(b),
+                            MatchBody::Block(b) => self.eval_block_consts(b),
+                        }
+                    }
+                }
+                Expr::Closure(c) => self.eval_block_consts(&c.body),
+            }
         }
     }
 
@@ -187,10 +255,30 @@ impl Evaluator<'_> {
         }
     }
 
-    fn eval_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> Option<Const> {
+    /// Evaluates a left spine of binary operators (`a + b + …`, which may be arbitrarily long) **iteratively**:
+    /// the innermost operand first, then each operator bottom-up with its right operand — the order of the
+    /// recursive definition, so values, short-circuiting and diagnostics are unchanged.
+    fn eval_spine(&mut self, top: &Expr) -> Option<Const> {
+        let mut spine: Vec<&Expr> = Vec::new();
+        let mut cur = top;
+        while let Expr::Binary { lhs, .. } = cur {
+            spine.push(cur);
+            cur = lhs;
+        }
+        let mut v = self.eval(cur)?;
+        for node in spine.iter().rev() {
+            let Expr::Binary { op, rhs, span, .. } = node else {
+                unreachable!("only binary links are collected")
+            };
+            v = self.eval_binary(*op, v, rhs, *span)?;
+        }
+        Some(v)
+    }
+
+    /// `l op rhs`, given the already-evaluated left operand `l` (see [`Self::eval_spine`]).
+    fn eval_binary(&mut self, op: BinOp, l: Const, rhs: &Expr, span: Span) -> Option<Const> {
         // Short-circuit operators evaluate the right operand only when needed (left to right).
         if matches!(op, BinOp::And | BinOp::Or) {
-            let l = self.eval(lhs)?;
             let Const::Bool(lb) = l else { return None };
             // `a && b` = if a then b else false ; `a || b` = if a then true else b.
             if op == BinOp::And && !lb {
@@ -206,7 +294,6 @@ impl Evaluator<'_> {
             };
         }
 
-        let l = self.eval(lhs)?;
         let r = self.eval(rhs)?;
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
