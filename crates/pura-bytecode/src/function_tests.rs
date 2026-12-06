@@ -299,8 +299,7 @@ fn decoder_rejects_malformed_kinds_and_slots() {
 #[test]
 fn decoder_and_verifier_enforce_l14_exactly() {
     // A closure body with 3 capture slots: accepted at L14 = 3, rejected at 2 — before any slot is read by the
-    // decoder, and by the verifier's pre-pass before the slots are examined. With L14 = 3 the verifier then
-    // rejects the closure body itself as unsupported in this build (a different, later error).
+    // decoder, and by the verifier's pre-pass before the slots are examined.
     let m = module(
         vec![],
         vec![],
@@ -327,12 +326,7 @@ fn decoder_and_verifier_enforce_l14_exactly() {
         run(&m, &vl(2)).0,
         Err(VerifyError::TooManyCaptures { func: 1 })
     );
-    assert_eq!(
-        run(&m, &vl(3)).0,
-        Err(VerifyError::Unsupported {
-            what: "closure body"
-        })
-    );
+    assert_eq!(run(&m, &vl(3)).0, Ok(()));
 }
 
 /// `main` holding a value of a function type with `n` `Int` parameters in a register typed by its signature:
@@ -589,13 +583,31 @@ fn verifier_enforces_every_function_kind_target_restriction() {
 fn constructs_outside_this_build_are_rejected_before_execution() {
     let main = |code: Vec<Instr>| plain("main", vec![], unit(), 4, code);
     let unsupported = |what| VerifyError::Unsupported { what };
-    // A structurally valid closure body (no creation site needed).
+    // A non-generic closure body with a value slot is executed by this build (no creation site needed)...
     let m = module(
         vec![],
         vec![],
         vec![main(vec![ret_unit()]), closure_body(vec![value_slot()])],
     );
-    assert_eq!(err(&m), unsupported("closure body"));
+    ok(&m);
+    // ...but a generic closure body is not yet.
+    let mut gb = closure_body(vec![value_slot()]);
+    gb.generic_params = vec![CapabilityBits::empty()];
+    let m = module(vec![], vec![], vec![main(vec![ret_unit()]), gb]);
+    assert_eq!(err(&m), unsupported("generic closure body"));
+    // Nor is a cell capture slot.
+    let m = module(
+        vec![],
+        vec![],
+        vec![
+            main(vec![ret_unit()]),
+            closure_body(vec![CaptureSlot {
+                kind: CaptureKind::Cell,
+                ty: int(),
+            }]),
+        ],
+    );
+    assert_eq!(err(&m), unsupported("cell capture slot"));
     // Cell operations.
     for i in [
         Instr::CellGet {

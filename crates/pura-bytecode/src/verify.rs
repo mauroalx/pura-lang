@@ -1043,6 +1043,7 @@ fn verify_generic_and_functions(
             .iter()
             .chain(std::iter::once(&f.ret_ty))
             .chain(&f.type_exprs)
+            .chain(f.captures.iter().map(|c| &c.ty))
         {
             caps.type_expr(defs, t, gamma, true, budget)?;
         }
@@ -1078,12 +1079,14 @@ fn verify_generic_and_functions(
     // signature is never shared across scopes: each caller substitutes its type arguments per call site.
     let mut nongen: ClosedSignatures = Vec::with_capacity(module.functions.len());
     let mut sig_ids: Vec<Option<u32>> = Vec::with_capacity(module.functions.len());
-    // The non-generic functions whose signature identity execution can require: a `MakeFunc` target, or a
-    // function whose body uses `LoadSelf` (the closure interned `Sig(f, ∅)` for exactly these).
+    // The non-generic functions whose signature identity execution can require: a `MakeFunc` or `MakeClosure`
+    // target, or a function whose body uses `LoadSelf` (the closure interned `Sig(f, ∅)` for exactly these).
     let mut needs_sig = vec![false; module.functions.len()];
     for f in &module.functions {
         for instr in &f.code {
-            if let Instr::MakeFunc { func, targs, .. } = instr {
+            if let Instr::MakeFunc { func, targs, .. } | Instr::MakeClosure { func, targs, .. } =
+                instr
+            {
                 if targs.is_empty() {
                     if let Some(slot) = needs_sig.get_mut(func.0 as usize) {
                         *slot = true;
@@ -1413,8 +1416,13 @@ struct FnTypes<'m> {
     ret: VTy,
     call_sigs: HashMap<usize, (Vec<VTy>, VTy)>,
     open_tys: HashMap<u32, VTy>,
-    /// The function type of each `MakeFunc` result (by pc): the callee's signature under the type arguments.
+    /// The function type of each `MakeFunc` and `MakeClosure` result (by pc): the target's signature under the type
+    /// arguments.
     fval_tys: HashMap<usize, VTy>,
+    /// The type of each of this function's own capture slots (a closure body's; empty otherwise), for `GetCapture`.
+    cap_tys: Vec<VTy>,
+    /// The slot types each `MakeClosure` operand must have (by pc), in operand order.
+    site_caps: HashMap<usize, Vec<VTy>>,
 }
 
 impl<'m> FnTypes<'m> {
@@ -1479,8 +1487,11 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
     // function type of its substituted parameter and return types, looked up in the frozen universe (it was
     // interned for this executable instance by the closure).
     let mut fval_tys = HashMap::new();
+    let mut site_caps = HashMap::new();
     for &pc in &st.pre.fvals[st.fi as usize] {
-        if let Some(Instr::MakeFunc { func, targs, .. }) = f.code.get(pc) {
+        if let Some(Instr::MakeFunc { func, targs, .. } | Instr::MakeClosure { func, targs, .. }) =
+            f.code.get(pc)
+        {
             let callee =
                 st.module
                     .functions
@@ -1498,7 +1509,18 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
             };
             let t = gen.canon(&mut sc, &sig, &cenv)?;
             fval_tys.insert(pc, t);
+            if !callee.captures.is_empty() {
+                let mut slot_tys = Vec::with_capacity(callee.captures.len());
+                for c in &callee.captures {
+                    slot_tys.push(gen.canon(&mut sc, &c.ty, &cenv)?);
+                }
+                site_caps.insert(pc, slot_tys);
+            }
         }
+    }
+    let mut cap_tys = Vec::with_capacity(f.captures.len());
+    for c in &f.captures {
+        cap_tys.push(gen.canon(&mut sc, &c.ty, &env)?);
     }
     Ok(FnTypes {
         sc,
@@ -1507,6 +1529,8 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
         call_sigs,
         open_tys,
         fval_tys,
+        cap_tys,
+        site_caps,
     })
 }
 
@@ -1918,8 +1942,15 @@ fn transfer<'m>(
             out.insert(dst.0, ty);
         }
         Instr::SetField { .. } | Instr::MatchDispatch { .. } => {}
-        Instr::MakeFunc { dst, .. } => {
+        Instr::MakeFunc { dst, .. } | Instr::MakeClosure { dst, .. } => {
             let ty = ft.fval_tys.get(&pc).map_or(AbsTy::Unknown, |t| known(*t));
+            out.insert(dst.0, ty);
+        }
+        Instr::GetCapture { dst, idx } => {
+            let ty = ft
+                .cap_tys
+                .get(usize::from(idx))
+                .map_or(AbsTy::Unknown, |t| known(*t));
             out.insert(dst.0, ty);
         }
         Instr::CallIndirect { base, callee, .. } => {
@@ -1937,8 +1968,8 @@ fn transfer<'m>(
             out.insert(base.0, ty);
         }
         Instr::LoadSelf { dst } => {
-            // A non-generic plain function's active callee is its own plain function value, typed `Sig(f, ∅)`
-            // (other forms are rejected before this pass).
+            // A non-generic function's active callee — its own plain function value, or the closure instance that
+            // was called — is typed `Sig(f, ∅)` (generic forms are rejected before this pass).
             let ty = st
                 .sig_ids
                 .get(st.fi as usize)
@@ -1948,11 +1979,7 @@ fn transfer<'m>(
             out.insert(dst.0, ty);
         }
         // Rejected before the per-function analyses (`reject_unsupported`); never reached.
-        Instr::MakeClosure { .. }
-        | Instr::GetCapture { .. }
-        | Instr::CellNew { .. }
-        | Instr::CellGet { .. }
-        | Instr::CellSet { .. } => {}
+        Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {}
     }
     Ok(out)
 }
@@ -2188,6 +2215,8 @@ fn check_reads_and_types<'m>(
             Instr::Call { argc, .. }
             | Instr::CallNative { argc, .. }
             | Instr::CallIndirect { argc, .. } => 2 * u64::from(argc),
+            // Each capture operand is checked once for initialization and once for its slot type.
+            Instr::MakeClosure { ref caps, .. } => 2 * caps.len() as u64,
             _ => 0,
         };
         *work = work.saturating_add(instr_cost);
@@ -2525,14 +2554,37 @@ fn check_reads_and_types<'m>(
                     });
                 }
             }
+            Instr::MakeClosure { ref caps, .. } => {
+                // Every capture operand is definitely initialized and has exactly its slot's type: the closure's
+                // environment is fixed and well typed from creation on (an unknown or merged type fails closed).
+                let expected: &[VTy] = ft.site_caps.get(&pc).map_or(&[], Vec::as_slice);
+                if expected.len() != caps.len() {
+                    return Err(VerifyError::ClosureContract {
+                        func: fi,
+                        pc: pcu,
+                        what: "capture operand count != closure body capture-slot count",
+                    });
+                }
+                for (r, want) in caps.iter().zip(expected) {
+                    require_init(state, params, r.0, fi, pcu)?;
+                    match classify(state, r.0, params) {
+                        Some(AbsTy::Ty(t)) if t == *want => {}
+                        _ => {
+                            return Err(VerifyError::ClosureContract {
+                                func: fi,
+                                pc: pcu,
+                                what: "capture operand type != capture slot type",
+                            })
+                        }
+                    }
+                }
+            }
+            // The slot index was range-checked by the pre-pass; the result is the slot's type.
+            Instr::GetCapture { .. } => {}
             // Rejected before the per-function analyses (`reject_unsupported`); never reached.
-            Instr::MakeClosure { .. }
-            | Instr::GetCapture { .. }
-            | Instr::CellNew { .. }
-            | Instr::CellGet { .. }
-            | Instr::CellSet { .. } => {
+            Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
                 return Err(VerifyError::Unsupported {
-                    what: "closure or cell instruction",
+                    what: "cell instruction",
                 })
             }
             // Composite ops carry operand vectors and are checked by `check_composite_op` before this

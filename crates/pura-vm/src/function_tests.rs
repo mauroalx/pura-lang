@@ -176,7 +176,8 @@ fn generic_function_value_charges_its_type_arguments_and_resolution() {
         ],
         vec![Const::Int(42)],
     );
-    assert!(matches!(exec(&m, 0), Ok(Value::Int(42))));
+    let r = exec(&m, 0);
+    assert!(matches!(r, Ok(Value::Int(42))), "{r:?}");
     assert!(matches!(
         exec_with(&m, 0, &[], &steps(9)).0,
         Ok(Value::Int(42))
@@ -628,4 +629,326 @@ fn call_indirect_charges_its_arguments_before_allocating_the_callee_frame() {
             ..
         }
     ));
+}
+
+// ---- Closures (immutable captures) ----------------------------------------------------------------------------
+
+/// A closure body with value capture slots of the given types.
+fn closure(
+    name: &str,
+    params: Vec<TypeExpr>,
+    ret: TypeExpr,
+    regs: u32,
+    caps: Vec<TypeExpr>,
+    code: Vec<Instr>,
+) -> FunctionChunk {
+    let mut f = func(name, params, ret, regs, code);
+    f.kind = pura_bytecode::FunctionKind::ClosureBody;
+    f.captures = caps
+        .into_iter()
+        .map(|ty| pura_bytecode::CaptureSlot {
+            kind: pura_bytecode::CaptureKind::Value,
+            ty,
+        })
+        .collect();
+    f
+}
+fn make_closure(dst: u32, f: u32, caps: Vec<u32>) -> Instr {
+    Instr::MakeClosure {
+        dst: Reg(dst),
+        func: FuncIdx(f),
+        targs: vec![],
+        caps: caps.into_iter().map(Reg).collect(),
+    }
+}
+fn get_cap(dst: u32, idx: u16) -> Instr {
+    Instr::GetCapture { dst: Reg(dst), idx }
+}
+fn add(dst: u32, a: u32, b: u32) -> Instr {
+    Instr::IntArith {
+        op: pura_bytecode::NumBinOp::Add,
+        dst: Reg(dst),
+        a: Reg(a),
+        b: Reg(b),
+    }
+}
+
+#[test]
+fn a_closure_reads_its_captured_value_and_its_argument() {
+    // main { r0 := 40; r1 := closure[r0]; r2 := 2; r2 := r1(r2); return r2 }, body(y) { r1 := cap0; r1 := r1 + y }.
+    let body = closure(
+        "body",
+        vec![int()],
+        int(),
+        2,
+        vec![int()],
+        vec![get_cap(1, 0), add(1, 1, 0), ret(1)],
+    );
+    let m = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                3,
+                vec![
+                    load(0, 0),
+                    make_closure(1, 1, vec![0]),
+                    load(2, 1),
+                    call_ind(2, 1, 1),
+                    ret(2),
+                ],
+            ),
+            body,
+        ],
+        vec![Const::Int(40), Const::Int(2)],
+    );
+    let r = exec(&m, 0);
+    assert!(matches!(r, Ok(Value::Int(42))), "{r:?}");
+}
+
+#[test]
+fn every_closure_evaluation_is_a_distinct_instance_even_without_captures() {
+    // Two evaluations of the same zero-capture literal are unequal; a copy of one instance equals it; a plain
+    // function value of the same type never equals a closure.
+    let body = closure("body", vec![], int(), 1, vec![], vec![load(0, 0), ret(0)]);
+    let plain = func("plain", vec![], int(), 1, vec![load(0, 0), ret(0)]);
+    let main = |code: Vec<Instr>| func("main", vec![], boolean(), 4, code);
+    let m = |code: Vec<Instr>| {
+        module(
+            vec![main(code), body.clone(), plain.clone()],
+            vec![Const::Int(7)],
+        )
+    };
+    let two = m(vec![
+        make_closure(0, 1, vec![]),
+        make_closure(1, 1, vec![]),
+        value_eq(2, 0, 1),
+        ret(2),
+    ]);
+    assert!(matches!(exec(&two, 0), Ok(Value::Bool(false))));
+    let copy = m(vec![
+        make_closure(0, 1, vec![]),
+        Instr::Move {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        value_eq(2, 0, 1),
+        ret(2),
+    ]);
+    assert!(matches!(exec(&copy, 0), Ok(Value::Bool(true))));
+    let mixed = m(vec![
+        make_closure(0, 1, vec![]),
+        make_func(1, 2, vec![]),
+        value_eq(2, 0, 1),
+        ret(2),
+    ]);
+    assert!(matches!(exec(&mixed, 0), Ok(Value::Bool(false))));
+}
+
+#[test]
+fn make_closure_charges_its_captures_before_allocating() {
+    // MakeClosure costs 1 + n_caps (+ n_targs, 0 here). main { r0 := 1; r1 := 2; r2 := 3; r3 := closure[r0, r1, r2];
+    // return r0 }: 3 LoadConst + MakeClosure (1 + 3) + Return 1 = 8.
+    let body = closure(
+        "body",
+        vec![],
+        int(),
+        1,
+        vec![int(); 3],
+        vec![get_cap(0, 0), ret(0)],
+    );
+    let m = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                4,
+                vec![
+                    load(0, 0),
+                    load(1, 1),
+                    load(2, 2),
+                    make_closure(3, 1, vec![0, 1, 2]),
+                    ret(0),
+                ],
+            ),
+            body,
+        ],
+        vec![Const::Int(1), Const::Int(2), Const::Int(3)],
+    );
+    assert!(matches!(
+        exec_with(&m, 0, &[], &steps(8)).0,
+        Ok(Value::Int(1))
+    ));
+    assert_eq!(
+        exec_with(&m, 0, &[], &steps(7)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: 7 }
+    );
+}
+
+#[test]
+fn load_self_in_a_closure_recurses_through_the_instance_and_leaves_no_heap_edge() {
+    // countdown(n) -> Int { if n == 0 { return 0 } ; me := self ; return me(n - 1) + 1 } — `LoadSelf` yields a callable
+    // value of the body's own type that runs the same body. Then the instance, returned to the test after the
+    // calls, is held only by that returned value: neither `LoadSelf` nor the frames left a reference to it, and
+    // dropping it reclaims it.
+    let body = closure(
+        "countdown",
+        vec![int()],
+        int(),
+        4,
+        vec![],
+        vec![
+            load(1, 0), // 0: r1 := 0
+            Instr::IntCmp {
+                op: pura_bytecode::CmpOp::Eq,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            }, // 1: r2 := n == 0
+            Instr::JumpIfFalse {
+                cond: Reg(2),
+                target: CodeOffset(4),
+            }, // 2
+            ret(1),     // 3: return 0
+            Instr::LoadSelf { dst: Reg(3) }, // 4: r3 := self
+            load(2, 1), // 5: r2 := 1
+            Instr::IntArith {
+                op: pura_bytecode::NumBinOp::Sub,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(2),
+            }, // 6: r2 := n - 1
+            call_ind(2, 1, 3), // 7: r2 := self(n - 1)
+            load(1, 1), // 8
+            add(2, 2, 1), // 9: r2 := r2 + 1
+            ret(2),     // 10
+        ],
+    );
+    let fty = TypeExpr::Func {
+        params: vec![int()],
+        ret: Box::new(int()),
+    };
+    // entry() -> fn(Int) -> Int { r0 := countdown; r1 := 5; r1 := r0(r1); return r0 }
+    let entry = func(
+        "entry",
+        vec![],
+        fty,
+        2,
+        vec![
+            make_closure(0, 1, vec![]),
+            load(1, 2),
+            call_ind(1, 1, 0),
+            ret(0),
+        ],
+    );
+    let m = module(
+        vec![entry, body],
+        vec![Const::Int(0), Const::Int(1), Const::Int(5)],
+    );
+    let v = exec(&m, 0).expect("runs");
+    let Value::Func(fv) = v else {
+        panic!("a function value")
+    };
+    let env = fv.env.clone().expect("a closure instance");
+    // `fv` and `env` are the only handles: no self edge, no frame left holding it.
+    assert_eq!(env.strong_count(), 2);
+    let weak = env.downgrade();
+    drop(fv);
+    drop(env);
+    assert!(weak.upgrade().is_none(), "the instance is reclaimed");
+    // And the recursion itself ran 5 levels deep through `self`.
+    let rec = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                2,
+                vec![
+                    make_closure(0, 1, vec![]),
+                    load(1, 2),
+                    call_ind(1, 1, 0),
+                    ret(1),
+                ],
+            ),
+            m.functions[1].clone(),
+        ],
+        vec![Const::Int(0), Const::Int(1), Const::Int(5)],
+    );
+    assert!(matches!(exec(&rec, 0), Ok(Value::Int(5))));
+}
+
+/// main { r0 := leaf; r1 := n; loop: r0 := link[r0]; r1 := r1 - 1; if r1 != 0 goto loop; return () }: a chain of `n`
+/// closures, each capturing the previous one, released when the frame is popped.
+fn closure_chain(n: i64) -> BytecodeModule {
+    let fty = TypeExpr::Func {
+        params: vec![],
+        ret: Box::new(int()),
+    };
+    let leaf = func("leaf", vec![], int(), 1, vec![load(0, 1), ret(0)]);
+    let link = closure(
+        "link",
+        vec![],
+        int(),
+        1,
+        vec![fty],
+        vec![load(0, 1), ret(0)],
+    );
+    let main = func(
+        "main",
+        vec![],
+        unit(),
+        4,
+        vec![
+            make_func(0, 1, vec![]),     // 0
+            load(1, 0),                  // 1: r1 := n
+            load(2, 2),                  // 2: r2 := 1
+            make_closure(0, 2, vec![0]), // 3: loop
+            Instr::IntArith {
+                op: pura_bytecode::NumBinOp::Sub,
+                dst: Reg(1),
+                a: Reg(1),
+                b: Reg(2),
+            }, // 4
+            load(3, 1),                  // 5: r3 := 0
+            Instr::IntCmp {
+                op: pura_bytecode::CmpOp::Eq,
+                dst: Reg(3),
+                a: Reg(1),
+                b: Reg(3),
+            }, // 6
+            Instr::JumpIfFalse {
+                cond: Reg(3),
+                target: CodeOffset(3),
+            }, // 7
+            Instr::Return { src: None }, // 8
+        ],
+    );
+    module(
+        vec![main, leaf, link],
+        vec![Const::Int(n), Const::Int(0), Const::Int(1)],
+    )
+}
+
+#[test]
+fn a_deep_chain_of_closures_is_released_iteratively_on_a_small_stack() {
+    // 100,000 closures, each owning the previous one through its capture: releasing the head must not recurse on
+    // the native stack (a recursive release needs far more than the 1 MiB given here, in debug and release).
+    let m = closure_chain(100_000);
+    let limits = Limits {
+        max_steps: 10_000_000,
+        ..Limits::default()
+    };
+    let r = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let r = exec_with(&m, 0, &[], &limits).0;
+            matches!(r, Ok(Value::Unit))
+        })
+        .expect("spawn")
+        .join()
+        .expect("no stack overflow while releasing the chain");
+    assert!(r);
 }

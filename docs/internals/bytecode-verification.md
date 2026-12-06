@@ -210,10 +210,15 @@ closure-generated instances.
   capture operand per slot; a `GetCapture` is valid only in a closure body, naming one of its slots
   (`GetCaptureInvalid`). These structural rules are checked for every instruction, reachable or not, before any
   typing.
-- **Unsupported constructs.** This build rejects, right after the structural pre-pass, every closure body, closure
-  creation, capture read and cell operation, `LoadSelf` in a generic function, a function value whose type arguments
-  mention a type parameter, and any function type that mentions a type parameter (`Unsupported`). They are never
-  accepted and never executed.
+- **Closures.** A non-generic closure body runs only through a closure instance. Each `MakeClosure` operand must be
+  definitely initialized and have exactly the type of its capture slot — an unknown or merged type fails closed
+  (`ClosureContract`) — and the result has the body's signature identity. `GetCapture` yields its slot's type; in a
+  closure body, `LoadSelf` yields the called instance, typed by the body's signature identity. The parameter,
+  return and capture-slot types of every closure body are frozen-universe entries.
+- **Unsupported constructs.** This build rejects, right after the structural pre-pass, generic closure bodies, cell
+  capture slots, cell operations, `LoadSelf` in a generic function, a function value whose type arguments mention a
+  type parameter, and any function type that mentions a type parameter (`Unsupported`). They are never accepted and
+  never executed.
 - **Function types.** A closed function type is a frozen-universe entry; two function types are the same type
   exactly when their ids are equal. Function types are `Equatable` and `Printable` (never `Hashable` or
   `Comparable`), whatever their components; their components are still checked for bound entailment. The definition

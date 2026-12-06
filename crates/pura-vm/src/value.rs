@@ -27,17 +27,27 @@ pub struct Composite {
     pub obj: Obj,
 }
 
-/// A runtime **plain function value** (A2): a top-level function named by its index, with the canonical
-/// closed type-argument ids it was instantiated with, and its signature identity `Sig` (the frozen
-/// function-type id that is the value's type). It holds **no heap value**: the type-argument vector carries
-/// type ids only (reference-counted and shared, never traversed for values), so a plain function value has no
-/// strong edge to any object. Identity is (`func`, `targs`); equality never traverses an environment.
+/// A runtime **function value** (A2): a function named by its index, with the canonical closed type-argument ids
+/// it was instantiated with, and its signature identity `Sig` (the frozen function-type id that is the value's
+/// type).
+///
+/// - A **plain function value** (`env` is `None`) holds **no heap value**: the type-argument vector carries type
+///   ids only (reference-counted and shared, never traversed for values), so it has no strong edge to any object.
+///   Its identity is (`func`, `targs`).
+/// - A **closure instance** (`env` is `Some`) is a heap object created by one evaluation of a closure literal:
+///   its fields are the captured values, fixed at creation. Its identity is that allocation, so two evaluations
+///   are distinct instances even with no captures and equal captured values. Its captured values are the only
+///   strong edges it adds; they are released by the iterative destruction engine.
+///
+/// Equality never traverses an environment.
 #[derive(Clone, Debug)]
 pub struct FuncValue {
     pub func: u32,
     pub sig: u32,
     /// The canonical closed type arguments (`None` for a non-generic function).
     pub targs: Option<Rc<Vec<ClosedArg>>>,
+    /// The closure instance (`None` for a plain function value).
+    pub env: Option<Obj>,
 }
 
 impl FuncValue {
@@ -239,13 +249,19 @@ fn eq_pair(
             work.push((p.obj.clone(), q.obj.clone()));
             Ok(true)
         }
-        (Value::Func(p), Value::Func(q)) => {
-            // Value identity: the function index, then the type-argument id vectors element by element. The
+        (Value::Func(p), Value::Func(q)) => match (&p.env, &q.env) {
+            // Closure instances: allocation identity, one comparison (the pair visit charged above).
+            (Some(a), Some(b)) => Ok(a == b),
+            // A plain function value never equals a closure instance.
+            (Some(_), None) | (None, Some(_)) => Ok(false),
+            // Plain values: the function index, then the type-argument id vectors element by element. The
             // pair visit is charged above; the element comparisons are charged on top (`1 + n_targs` in
             // total), before they are made. No environment is ever traversed.
-            budget.charge(p.n_targs() as u64)?;
-            Ok(p.func == q.func && p.targs.as_deref() == q.targs.as_deref())
-        }
+            (None, None) => {
+                budget.charge(p.n_targs() as u64)?;
+                Ok(p.func == q.func && p.targs.as_deref() == q.targs.as_deref())
+            }
+        },
         // Different runtime variants are unequal (verified operands share a type; defensive otherwise).
         _ => Ok(false),
     }

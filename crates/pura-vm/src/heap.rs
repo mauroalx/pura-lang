@@ -57,14 +57,22 @@ struct ObjInner {
     children: RefCell<Vec<Obj>>,
 }
 
-/// Moves every heap object reachable from `fields` (a composite record/enum value nests its children
-/// through `fields`, not `children`) onto `stack`, replacing each with `Unit` so the subsequent field
-/// drop finds nothing to recurse into. Keeps composite destruction **iterative**.
+/// Moves every heap object reachable from `fields` onto `stack` — a composite record/enum value, and a closure
+/// instance (a function value with an environment), both nest their objects through `fields`, not `children` —
+/// replacing each value with `Unit` so the subsequent field drop finds nothing to recurse into. Keeps the
+/// destruction of composites and closures **iterative**, including chains of closures that capture closures.
 fn drain_composite_fields(fields: &mut [Value], stack: &mut Vec<Obj>) {
     for v in fields.iter_mut() {
-        if matches!(v, Value::Composite(_)) {
-            if let Value::Composite(c) = std::mem::replace(v, Value::Unit) {
-                stack.push(c.obj);
+        let owns_obj = match v {
+            Value::Composite(_) => true,
+            Value::Func(f) => f.env.is_some(),
+            _ => false,
+        };
+        if owns_obj {
+            match std::mem::replace(v, Value::Unit) {
+                Value::Composite(c) => stack.push(c.obj),
+                Value::Func(f) => stack.extend(f.env),
+                _ => {}
             }
         }
     }

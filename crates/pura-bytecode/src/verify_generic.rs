@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::verify::{ValTy, VerifyError, VerifyLimits};
 use crate::{
-    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, FuncTypeEntry, FunctionChunk,
-    FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, CaptureKind, ClosedArg, ClosedEntry, FuncTypeEntry,
+    FunctionChunk, FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
 };
 
 // ---- Aggregate budgets ----------------------------------------------------------------------------
@@ -346,7 +346,8 @@ pub(crate) struct Prepass {
     pub(crate) opens: Vec<Vec<u32>>,
     /// Per function: the pcs of `Call`s to a generic callee (non-empty `targs`).
     pub(crate) gcalls: Vec<Vec<usize>>,
-    /// Per function: the pcs of every `MakeFunc` (generic or not).
+    /// Per function: the pcs of every `MakeFunc` and `MakeClosure` (generic or not): the sites that make a function
+    /// value, whose target's signature identity execution needs.
     pub(crate) fvals: Vec<Vec<usize>>,
     /// Per function: whether its body contains `LoadSelf` (R10: its executable instances need their signature
     /// identity). Determined once per function here, so the closure never rescans a body per instance.
@@ -574,6 +575,7 @@ pub(crate) fn prepass(
                     for t in targs {
                         validate_te(t, scope, defs, budget)?;
                     }
+                    f_fvals.push(pc);
                 }
                 // Valid only inside a closure body, naming one of its capture slots.
                 Instr::GetCapture { idx, .. }
@@ -682,29 +684,25 @@ pub(crate) fn body_uses_load_self(f: &FunctionChunk, budget: &mut Budget) -> boo
 }
 
 /// Rejects, after the structural pre-pass, every construct this build recognizes in the format but does not
-/// execute: closure bodies, closure creation, capture reads, cells, `LoadSelf` in a generic function, and a
-/// function value whose type arguments are open. Each is a controlled [`VerifyError::Unsupported`], never a
+/// execute: generic closure bodies, cell capture slots, cell operations, `LoadSelf` in a generic function, and a
+/// function value whose type arguments are open. Non-generic closure bodies, closure creation and value-capture
+/// reads are executed. Each is a controlled [`VerifyError::Unsupported`], never a
 /// silently accepted or mis-executed path. Runs after the pre-pass so the specific kind and target errors are
 /// reported first.
 pub(crate) fn reject_unsupported(module: &BytecodeModule) -> Result<(), VerifyError> {
     for f in &module.functions {
-        if f.kind == FunctionKind::ClosureBody {
+        if f.kind == FunctionKind::ClosureBody && f.is_generic() {
             return Err(VerifyError::Unsupported {
-                what: "closure body",
+                what: "generic closure body",
+            });
+        }
+        if f.captures.iter().any(|c| c.kind == CaptureKind::Cell) {
+            return Err(VerifyError::Unsupported {
+                what: "cell capture slot",
             });
         }
         for instr in &f.code {
             match instr {
-                Instr::MakeClosure { .. } => {
-                    return Err(VerifyError::Unsupported {
-                        what: "closure creation (MakeClosure)",
-                    })
-                }
-                Instr::GetCapture { .. } => {
-                    return Err(VerifyError::Unsupported {
-                        what: "capture read (GetCapture)",
-                    })
-                }
                 Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
                     return Err(VerifyError::Unsupported {
                         what: "cell operation",
@@ -1468,9 +1466,14 @@ pub(crate) fn build_closure(
         // the worklist alone would not reach them). A non-generic function is an executable instance (R6): its
         // sites are processed once, when the worklist processes it, so each site is interned exactly once.
         for &pc in pre.fvals[fi].iter().filter(|_| f.is_generic()) {
-            if let Some(Instr::MakeFunc {
-                func: g, targs: tg, ..
-            }) = f.code.get(pc)
+            if let Some(
+                Instr::MakeFunc {
+                    func: g, targs: tg, ..
+                }
+                | Instr::MakeClosure {
+                    func: g, targs: tg, ..
+                },
+            ) = f.code.get(pc)
             {
                 let mut closed = true;
                 for t in tg {
@@ -1537,7 +1540,14 @@ pub(crate) fn build_closure(
                 for a in &targs {
                     cl.push_canon(*a);
                 }
-                for t in f.params_ty.iter().chain(std::iter::once(&f.ret_ty)) {
+                // R9: the parameter, return and capture-slot types of this executable instance (component types,
+                // never its signature identity).
+                for t in f
+                    .params_ty
+                    .iter()
+                    .chain(std::iter::once(&f.ret_ty))
+                    .chain(f.captures.iter().map(|c| &c.ty))
+                {
                     let c = subst_canon(&mut fz, t, &targs, budget)?;
                     cl.push_canon(c);
                 }
@@ -1570,9 +1580,14 @@ pub(crate) fn build_closure(
                     }
                 }
                 for &pc in &pre.fvals[fi as usize] {
-                    if let Some(Instr::MakeFunc {
-                        func: g, targs: tg, ..
-                    }) = f.code.get(pc)
+                    if let Some(
+                        Instr::MakeFunc {
+                            func: g, targs: tg, ..
+                        }
+                        | Instr::MakeClosure {
+                            func: g, targs: tg, ..
+                        },
+                    ) = f.code.get(pc)
                     {
                         let mut cargs = Vec::with_capacity(tg.len());
                         for t in tg {

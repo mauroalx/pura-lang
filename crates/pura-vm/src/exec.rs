@@ -992,6 +992,7 @@ pub(crate) fn execute(
                         func: func.0,
                         sig,
                         targs: env,
+                        env: None,
                     }),
                 );
                 f.pc += 1;
@@ -1018,10 +1019,16 @@ pub(crate) fn execute(
                         max: limits.max_steps,
                     });
                 }
+                // A plain function value calls a plain function; a closure instance runs its closure body.
+                let want = if fv.env.is_some() {
+                    FunctionKind::ClosureBody
+                } else {
+                    FunctionKind::Plain
+                };
                 let target = module
                     .functions
                     .get(fv.func as usize)
-                    .filter(|t| t.kind == FunctionKind::Plain)
+                    .filter(|t| t.kind == want)
                     .ok_or(VmError::NotCallable {
                         func: func_id,
                         pc: pcu,
@@ -1068,12 +1075,32 @@ pub(crate) fn execute(
                 for (i, v) in argvals.into_iter().enumerate() {
                     callee_frame.write(Reg(i as u32), v);
                 }
+                // The called value is the activation's callee (a root held by the frame, never a heap edge).
+                callee_frame.callee = Some(fv);
                 state.push(callee_frame, limits)?;
             }
             Instr::LoadSelf { dst } => {
-                // The active callee of a non-generic plain function: its own plain function value, typed by
-                // its verified signature identity. Never fabricates an instance.
+                // The active callee: the value this activation was called through (for a closure body, the
+                // closure instance itself — no copy, no heap edge); for a direct call of a non-generic plain
+                // function, its own plain function value, typed by its verified signature identity. Never
+                // fabricates an instance.
                 let f = top(&mut state);
+                if let Some(me) = f.callee.clone() {
+                    f.write(dst, Value::Func(me));
+                    f.pc += 1;
+                    continue;
+                }
+                if module
+                    .functions
+                    .get(f.func.0 as usize)
+                    .is_some_and(|c| c.kind != FunctionKind::Plain)
+                {
+                    // A closure body always runs through its instance (verified); defense in depth.
+                    return Err(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    });
+                }
                 if !f.tenv.is_empty() {
                     return Err(VmError::NotYetImplemented {
                         func: func_id,
@@ -1092,25 +1119,89 @@ pub(crate) fn execute(
                         func: me,
                         sig,
                         targs: None,
+                        env: None,
                     }),
                 );
                 f.pc += 1;
             }
             // Recognized in the format but not executed by this build; the verifier rejects them, so a
             // verified module never reaches here (controlled error as defense in depth).
-            Instr::MakeClosure { .. } => {
-                return Err(VmError::NotYetImplemented {
+            Instr::MakeClosure {
+                dst,
+                func,
+                targs,
+                caps,
+            } => {
+                // `1 + n_caps + n_targs` steps (the base step is already charged), checked before any work.
+                state.steps = state
+                    .steps
+                    .saturating_add(caps.len() as u64)
+                    .saturating_add(targs.len() as u64);
+                if state.steps > limits.max_steps {
+                    return Err(VmError::StepBudgetExceeded {
+                        max: limits.max_steps,
+                    });
+                }
+                // Generic closure bodies are rejected by verification in this build (defense in depth).
+                if !targs.is_empty() {
+                    return Err(VmError::NotYetImplemented {
+                        func: func_id,
+                        pc: pcu,
+                        opcode: "MakeClosure with type arguments",
+                    });
+                }
+                let body = module
+                    .functions
+                    .get(func.0 as usize)
+                    .expect("verified: make-closure target in range");
+                if body.kind != FunctionKind::ClosureBody {
+                    return Err(VmError::NotCallable {
+                        func: func_id,
+                        pc: pcu,
+                        found: ValTy::Unit,
+                    });
+                }
+                let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
                     func: func_id,
                     pc: pcu,
-                    opcode: "MakeClosure",
-                })
+                })?;
+                // The captured values, copied from definitely initialized registers (verified), in slot order.
+                let mut captured = Vec::with_capacity(caps.len());
+                {
+                    let f = state.stack.last().expect("current frame");
+                    for r in &caps {
+                        captured.push(f.read(*r, pcu)?.clone());
+                    }
+                }
+                // Every evaluation allocates a new instance, including the zero-capture case (the object-id space
+                // is exhausted only after 2^64 allocations, as for composites).
+                let env = Obj::new(captured);
+                let f = top(&mut state);
+                f.write(
+                    dst,
+                    Value::Func(FuncValue {
+                        func: func.0,
+                        sig,
+                        targs: None,
+                        env: Some(env),
+                    }),
+                );
+                f.pc += 1;
             }
-            Instr::GetCapture { .. } => {
-                return Err(VmError::NotYetImplemented {
-                    func: func_id,
-                    pc: pcu,
-                    opcode: "GetCapture",
-                })
+            Instr::GetCapture { dst, idx } => {
+                // A copy of the active closure's capture slot `idx` (range-checked by verification).
+                let f = top(&mut state);
+                let v = f
+                    .callee
+                    .as_ref()
+                    .and_then(|c| c.env.as_ref())
+                    .and_then(|env| env.field(usize::from(idx)))
+                    .ok_or(VmError::InstanceNotFound {
+                        func: func_id,
+                        pc: pcu,
+                    })?;
+                f.write(dst, v);
+                f.pc += 1;
             }
             Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
                 return Err(VmError::NotYetImplemented {

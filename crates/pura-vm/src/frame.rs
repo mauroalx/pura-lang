@@ -13,7 +13,7 @@ use pura_bytecode::{ClosedArg, FuncIdx, Reg, ValTy};
 
 use crate::error::VmError;
 use crate::limits::Limits;
-use crate::value::{Slot, Value};
+use crate::value::{FuncValue, Slot, Value};
 
 /// One function activation record.
 #[derive(Debug)]
@@ -27,6 +27,10 @@ pub struct Frame {
     /// function's type parameters (`Param(k)` ↦ `tenv[k]`), resolved by the caller at the call site. Empty for
     /// a non-generic function. Owned by the activation, so nested and recursive calls never share it.
     pub tenv: Vec<ClosedArg>,
+    /// The function value this activation was called through (`CallIndirect`), held by the frame — a root, never
+    /// a heap edge. For a closure body it is the closure instance whose captures `GetCapture` reads and which
+    /// `LoadSelf` yields; `None` for a direct call.
+    pub callee: Option<FuncValue>,
 }
 
 impl Frame {
@@ -55,6 +59,7 @@ impl Frame {
             pc: 0,
             return_dst,
             tenv: Vec::new(),
+            callee: None,
         })
     }
 

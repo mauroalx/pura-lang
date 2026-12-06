@@ -147,6 +147,17 @@ units, never an environment traversal. A function value prints as `<fn(P…) -> 
 print-work unit per rendered type node). Indirect recursion uses the VM's frame stack and is bounded by
 `max_call_depth`.
 
+A **closure instance** is a heap object created by `MakeClosure`: its fields are copies of the captured values,
+fixed at creation, and its identity is that allocation — two evaluations of one literal are distinct instances,
+also without captures, and a closure never equals a plain function value. Closure equality is one pointer
+comparison (one equality-work unit). `MakeClosure` costs `1 + n_caps + n_targs` steps, charged before the captures
+are read or the instance is allocated. A closure is called only through `CallIndirect`, which runs its closure body
+with the instance held by the new frame: `GetCapture` copies a slot from it (one step), and `LoadSelf` yields it.
+The frame holds the instance for the duration of the call; nothing stores it into a heap object, so calling a closure
+or naming itself never creates a reference cycle. Releasing a closure releases its captured values through the same
+iterative destruction engine as composites, so long chains of closures that capture closures are released without
+native recursion.
+
 ## Limitations
 
 - Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations
