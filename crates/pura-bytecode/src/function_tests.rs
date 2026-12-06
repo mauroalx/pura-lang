@@ -1420,3 +1420,37 @@ fn function_bodies_are_scanned_once_per_function_not_per_instance() {
     );
     assert_eq!((s1.body_scans, s24.body_scans), (2, 2));
 }
+
+// ---- Closed `MakeFunc` sites of generic functions that are never instantiated -----------------------------------
+
+#[test]
+fn the_signature_of_a_make_func_in_an_uncalled_generic_function_is_interned() {
+    // h<U>(x: U) -> U; g<T>() { r0 := h::<Int> } is never called; main does nothing. The closed table is empty, so
+    // no serialized entry supplies `fn(Int) -> Int`: only the closure root for the closed `MakeFunc` sites of
+    // generic functions (sites the instance worklist alone would never reach) interns `Sig(h, [Int])`, which the
+    // symbolic verification of g's body needs to type the value.
+    let mut h = plain(
+        "h",
+        vec![TypeExpr::Param(0)],
+        TypeExpr::Param(0),
+        1,
+        vec![ret(0)],
+    );
+    h.generic_params = vec![CapabilityBits::empty()];
+    let mut g = plain(
+        "g",
+        vec![],
+        unit(),
+        1,
+        vec![make_func(0, 1, vec![int()]), ret_unit()],
+    );
+    g.generic_params = vec![CapabilityBits::empty()];
+    let m = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit()]), h, g],
+    );
+    assert!(m.closed.is_empty());
+    let (r, _) = run(&m, &VerifyLimits::default());
+    assert_eq!(r, Ok(()));
+}
