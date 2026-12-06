@@ -2367,10 +2367,15 @@ impl Analyzer {
                 if !self.model.cell_vars.contains(&sym) {
                     let ty = self.model.symbol(sym).ty;
                     match self.function_free(ty) {
-                        Some(true) => {
+                        Some(ff::Ff::Free) => {
                             self.model.cell_vars.insert(sym);
                         }
-                        Some(false) => {
+                        // The type reaches a recursive definition, already rejected (`E0024`): no second diagnostic.
+                        Some(ff::Ff::Recursive) => {
+                            self.ff_rejected.insert(sym);
+                            return;
+                        }
+                        Some(ff::Ff::NotFree) => {
                             self.ff_rejected.insert(sym);
                             let name = presented(&self.model.symbol(sym).name).into_owned();
                             // A type that mentions a type parameter is not function-free: the parameter may be
@@ -9481,5 +9486,35 @@ mod generic_value_tests {
         let (bad_ids, bad_model, _) = run_with(inferred, lim(w_inf - 1));
         assert_eq!(bad_ids, vec!["semantic:E0031".to_string()]);
         assert!(bad_model.is_none());
+    }
+}
+
+#[cfg(test)]
+mod ff_recursion_tests {
+    use super::*;
+
+    #[test]
+    fn a_captured_var_of_a_recursive_record_reports_only_the_recursion() {
+        // `A` contains itself: E0024. Classifying the captured `var y: A` meets `A` while it is being examined and stops
+        // there (not function-free), so no capability-derivation budget is exhausted and no second diagnostic appears.
+        let src = "record A { n: Int, a: A }\n\
+            fn mk(v: A) -> fn() -> Int {\n    var y = v\n    return fn() -> Int { return y.n }\n}\nfn main() {}\n";
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors());
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        let ids = a.diags.semantic_ids();
+        assert!(ids.iter().any(|i| i == "semantic:E0024"), "{ids:?}");
+        assert!(!ids.iter().any(|i| i == "semantic:E0031"), "{ids:?}");
+        assert!(!ids.iter().any(|i| i == "semantic:E0032"), "{ids:?}");
+        // The work is proportional to the definition (a handful of units), far below the budget.
+        assert!(
+            a.caps_work < 64,
+            "capability-derivation work {}",
+            a.caps_work
+        );
     }
 }

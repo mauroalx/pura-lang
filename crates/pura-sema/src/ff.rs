@@ -8,10 +8,12 @@
 //!
 //! Definitions may nest to any depth, so the classification uses explicit frames, not recursion, and memoizes the
 //! slot-function-freedom of each definition for the compilation (definitions do not change once bodies are checked).
+//! A definition needed while it is still being examined is recursive (already an error of its own): it is classified
+//! not function-free at once, without descending into it again.
 //! Every node and child reference examined, and every memo lookup (hits included), is charged to the
 //! capability-derivation budget before the work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{Analyzer, FieldTy, GenericBase, Ty};
 
@@ -37,22 +39,39 @@ struct Frame {
     waiting: Option<DefKey>,
 }
 
-/// Memoized slot-function-freedom per definition.
-pub(crate) type FfMemo = HashMap<DefKey, bool>;
+/// Memoized slot-function-freedom per definition, and whether a `false` result came from a recursive definition.
+pub(crate) type FfMemo = HashMap<DefKey, (bool, bool)>;
+
+/// The classification of a type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Ff {
+    Free,
+    /// Not function-free: it holds a function type, a type parameter or an open application.
+    NotFree,
+    /// Not established as function-free because a definition it reaches is recursive. Recursive definitions are
+    /// rejected on their own (`E0024`), so a program with this result is already invalid.
+    Recursive,
+}
 
 impl Analyzer {
-    /// Whether `ty` is function-free; `None` when the capability-derivation budget ran out (already reported).
-    pub(crate) fn function_free(&mut self, ty: Ty) -> Option<bool> {
+    /// The classification of `ty`; `None` when the capability-derivation budget ran out (already reported).
+    pub(crate) fn function_free(&mut self, ty: Ty) -> Option<Ff> {
         let mut stack = vec![Frame {
             def: None,
             pending: vec![Item::Ty(ty)],
             free: true,
             waiting: None,
         }];
+        // The definitions whose frames are on the stack.
+        let mut active: HashSet<DefKey> = HashSet::new();
+        // Whether a recursive definition was met (directly, or through a memoized result that met one).
+        let mut recursive = false;
         loop {
             let top = stack.last_mut().expect("a frame");
             if let Some(w) = top.waiting.take() {
-                top.free &= *self.ff_memo.get(&w)?;
+                let (v, r) = *self.ff_memo.get(&w)?;
+                top.free &= v;
+                recursive |= r;
             }
             let mut descend = None;
             while top.free {
@@ -107,7 +126,15 @@ impl Analyzer {
                         return None; // the memo lookup
                     }
                     match self.ff_memo.get(&k) {
-                        Some(v) => top.free &= *v,
+                        Some(&(v, r)) => {
+                            top.free &= v;
+                            recursive |= r;
+                        }
+                        // A cycle through definitions: conservatively not function-free, no repeated descent.
+                        None if active.contains(&k) => {
+                            top.free = false;
+                            recursive = true;
+                        }
                         None => {
                             top.waiting = Some(k);
                             descend = Some(k);
@@ -117,6 +144,7 @@ impl Analyzer {
                 }
             }
             if let Some(k) = descend {
+                active.insert(k);
                 let pending = self.slot_items(k)?;
                 stack.push(Frame {
                     def: Some(k),
@@ -129,9 +157,16 @@ impl Analyzer {
             let done = stack.pop().expect("the top frame");
             match done.def {
                 Some(k) => {
-                    self.ff_memo.insert(k, done.free);
+                    active.remove(&k);
+                    self.ff_memo.insert(k, (done.free, recursive && !done.free));
                 }
-                None => return Some(done.free),
+                None => {
+                    return Some(match (done.free, recursive) {
+                        (true, _) => Ff::Free,
+                        (false, false) => Ff::NotFree,
+                        (false, true) => Ff::Recursive,
+                    })
+                }
             }
         }
     }
