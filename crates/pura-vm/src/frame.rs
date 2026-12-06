@@ -294,6 +294,32 @@ mod tests {
     }
 
     #[test]
+    fn frame_and_aggregate_register_limits_are_exact() {
+        let limits = Limits {
+            max_frame_registers: 4,
+            max_total_registers: 6,
+            ..Limits::default()
+        };
+        assert!(Frame::new(FuncIdx(0), 4, Reg(0), &limits).is_ok());
+        assert!(matches!(
+            Frame::new(FuncIdx(0), 5, Reg(0), &limits),
+            Err(VmError::FrameTooLarge { .. })
+        ));
+        // Two frames of 3 fill the aggregate exactly; one more register is refused.
+        let mut st = ExecState::new();
+        for _ in 0..2 {
+            st.push(Frame::new(FuncIdx(0), 3, Reg(0), &limits).unwrap(), &limits)
+                .unwrap();
+        }
+        assert_eq!(st.active_registers, 6);
+        assert_eq!(
+            st.push(Frame::new(FuncIdx(0), 1, Reg(0), &limits).unwrap(), &limits)
+                .unwrap_err(),
+            VmError::TotalFrameRegistersExceeded { max: 6 }
+        );
+    }
+
+    #[test]
     fn typed_reads_check_the_tag() {
         let mut f = Frame::new(FuncIdx(0), 2, Reg(0), &Limits::default()).unwrap();
         f.write(Reg(0), Value::Int(7));

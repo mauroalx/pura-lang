@@ -4113,6 +4113,47 @@ mod tests {
     }
 
     #[test]
+    fn verifier_work_and_instruction_totals_are_exact() {
+        // `r0 := 1; return`: the fixpoint charges 1 + 1 register × 1 successor = 2 at pc 0 and 1 at the return (3); the
+        // read pass charges 1 per instruction (2): 5 units in all. The module has 2 instructions.
+        let m = int_const_module(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(0),
+                },
+                Instr::Return { src: None },
+            ],
+            1,
+        );
+        let lim = |work: u64, instrs: u64| VerifyLimits {
+            max_fixpoint_work: work,
+            max_total_instructions: instrs,
+            ..VerifyLimits::default()
+        };
+        let reg = empty_registry();
+        assert!(verify_with_limits(&m, &reg, &lim(5, 2)).is_ok());
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(4, 2)).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "read/type analysis work"
+            }
+        );
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(2, 2)).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "fixpoint work"
+            }
+        );
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(5, 1)).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "total instructions"
+            }
+        );
+    }
+
+    #[test]
     fn verifier_budget_accounts_for_call_site_argument_work() {
         // BC-04: the read/type pass scans each call's argument window (initialization +
         // types), so a call with many arguments is charged against the verifier work budget. The

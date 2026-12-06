@@ -453,6 +453,37 @@ fn limit_ceilings_are_rejected_as_configuration_before_any_work() {
             Err(VerifyError::UnsupportedLimit { what: w, .. }) if w == what
         ));
     }
+    // The verifier accepts both ceilings as configuration and verifies a module under them.
+    let at_ceiling = VerifyLimits {
+        max_captures_per_closure: MAX_SUPPORTED_CAPTURES_PER_CLOSURE,
+        max_function_type_params: MAX_SUPPORTED_FUNCTION_TYPE_PARAMS,
+        ..VerifyLimits::default()
+    };
+    let main_only = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit()])],
+    );
+    assert_eq!(run(&main_only, &at_ceiling).0, Ok(()));
+    // The largest representable values are configuration errors on both layers, never clamped.
+    let max_d = DecodeLimits {
+        max_captures_per_closure: u16::MAX,
+        max_function_type_params: u16::MAX,
+        ..DecodeLimits::default()
+    };
+    assert!(matches!(
+        decode_with_limits(&[], &max_d).unwrap_err(),
+        DecodeError::UnsupportedLimit { .. }
+    ));
+    let max_v = VerifyLimits {
+        max_captures_per_closure: u16::MAX,
+        max_function_type_params: u16::MAX,
+        ..VerifyLimits::default()
+    };
+    assert!(matches!(
+        run(&main_only, &max_v).0,
+        Err(VerifyError::UnsupportedLimit { .. })
+    ));
     assert_eq!(MAX_SUPPORTED_CAPTURES_PER_CLOSURE, 4096);
     assert_eq!(MAX_SUPPORTED_FUNCTION_TYPE_PARAMS, 4096);
     assert_eq!(DecodeLimits::default().max_captures_per_closure, 256);

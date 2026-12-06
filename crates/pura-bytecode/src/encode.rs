@@ -3038,6 +3038,67 @@ mod tests {
     }
 
     #[test]
+    fn count_limits_are_exact() {
+        // Each counted quantity is accepted at exactly its value and rejected one below it: the input length, the
+        // constant count, the function count, the longest function's code length, and the type-definition count.
+        let mut m = sample_module();
+        for i in 0..3 {
+            m.type_defs.push(TypeDef::Record {
+                name: format!("R{i}"),
+                params: vec![],
+                fields: vec![],
+            });
+        }
+        let n_defs = m.type_defs.len() as u64;
+        let bytes = enc(&m);
+        let n_consts = m.consts.entries().len() as u32;
+        let n_funcs = m.functions.len() as u32;
+        let code = m.functions.iter().map(|f| f.code.len()).max().unwrap() as u32;
+        assert!(n_consts > 1 && n_funcs > 0 && code > 1);
+        type Set = fn(&mut DecodeLimits, u64);
+        let cases: [(Set, u64, &str); 5] = [
+            (
+                |l, v| l.max_input_len = v as usize,
+                bytes.len() as u64,
+                "input length",
+            ),
+            (
+                |l, v| l.max_constants = v as u32,
+                u64::from(n_consts),
+                "constant count",
+            ),
+            (
+                |l, v| l.max_functions = v as u32,
+                u64::from(n_funcs),
+                "function count",
+            ),
+            (
+                |l, v| l.max_code_len = v as u32,
+                u64::from(code),
+                "code length",
+            ),
+            (
+                |l, v| l.max_type_defs = v as u32,
+                n_defs,
+                "type-definition count",
+            ),
+        ];
+        for (set, exact, what) in cases {
+            let mut at = DecodeLimits::default();
+            set(&mut at, exact);
+            assert!(decode_with_limits(&bytes, &at).is_ok(), "{what} at {exact}");
+            let mut under = DecodeLimits::default();
+            set(&mut under, exact - 1);
+            assert_eq!(
+                decode_with_limits(&bytes, &under).unwrap_err(),
+                DecodeError::LimitExceeded { what },
+                "{what} at {}",
+                exact - 1
+            );
+        }
+    }
+
+    #[test]
     fn appended_and_removed_bytes_are_controlled() {
         let valid = enc(&sample_module());
         // Extra trailing bytes → TrailingBytes (clean rejection).
