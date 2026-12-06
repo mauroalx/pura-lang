@@ -34,7 +34,10 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
         manifest_names("fuzz/seeds/v5-corpus.sha256"),
         "manifest lists exactly the generated seeds"
     );
-    assert_eq!(names.len(), corpus::PROGRAMS.len());
+    assert_eq!(
+        names.len(),
+        corpus::PROGRAMS.len() + corpus::malformed().len()
+    );
 }
 
 #[test]
@@ -43,7 +46,13 @@ fn corpus_exercises_the_v5_paths() {
     let (mut value_eq, mut value_cmp, mut composite_eq, mut open_constructions) = (0, 0, 0, 0);
     let (mut verified, mut ran, mut rejected, mut refused) = (0, 0, 0, 0);
     let (mut make_func, mut call_indirect, mut func_types) = (0, 0, 0);
-    for (name, bytes) in corpus::generate().unwrap() {
+    let (mut make_closure, mut get_capture, mut cell_ops, mut load_self) = (0, 0, 0, 0);
+    let (mut generic_bodies, mut open_value_targs, mut cell_slots) = (0, 0, 0);
+    let programs = corpus::generate()
+        .unwrap()
+        .into_iter()
+        .filter(|(n, _)| n.starts_with("v5_"));
+    for (name, bytes) in programs {
         let m = decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode {e:?}"));
         assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
         generic_defs += m.type_defs.iter().filter(|d| d.n_params() > 0).count();
@@ -56,10 +65,31 @@ fn corpus_exercises_the_v5_paths() {
             .count();
         for f in &m.functions {
             open_tables += usize::from(!f.type_exprs.is_empty());
+            generic_bodies += usize::from(
+                f.kind == pura_bytecode::FunctionKind::ClosureBody && !f.generic_params.is_empty(),
+            );
+            cell_slots += f
+                .captures
+                .iter()
+                .filter(|c| c.kind == pura_bytecode::CaptureKind::Cell)
+                .count();
             for i in &f.code {
                 match i {
                     Instr::Call { targs: t, .. } if !t.is_empty() => targs += 1,
+                    Instr::MakeFunc { targs: t, .. }
+                        if t.iter()
+                            .any(|x| matches!(x, pura_bytecode::TypeExpr::Param(_))) =>
+                    {
+                        open_value_targs += 1;
+                        make_func += 1;
+                    }
                     Instr::MakeFunc { .. } => make_func += 1,
+                    Instr::MakeClosure { .. } => make_closure += 1,
+                    Instr::GetCapture { .. } => get_capture += 1,
+                    Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
+                        cell_ops += 1
+                    }
+                    Instr::LoadSelf { .. } => load_self += 1,
                     Instr::CallIndirect { .. } => call_indirect += 1,
                     Instr::ValueEq { .. } => value_eq += 1,
                     Instr::ValueCmp { .. } => value_cmp += 1,
@@ -108,10 +138,42 @@ fn corpus_exercises_the_v5_paths() {
         ("MakeFunc", make_func),
         ("CallIndirect", call_indirect),
         ("closed function types", func_types),
+        ("MakeClosure", make_closure),
+        ("GetCapture", get_capture),
+        ("cell operations", cell_ops),
+        ("cell capture slots", cell_slots),
+        ("LoadSelf", load_self),
+        ("generic closure bodies", generic_bodies),
+        ("function values with open type arguments", open_value_targs),
     ] {
         assert!(n > 0, "the corpus has no {what}");
     }
-    assert_eq!((verified, ran, rejected, refused), (18, 17, 1, 1));
+    assert_eq!((verified, ran, rejected, refused), (27, 26, 1, 1));
+}
+
+/// Every malformed or boundary seed reaches the boundary it targets and is decided there for the intended
+/// reason: the decoder's rejection, or — after decoding and an exact re-encoding — the verifier's verdict.
+#[test]
+fn malformed_seeds_are_rejected_for_the_intended_reason() {
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let seeds = corpus::malformed();
+    assert_eq!(seeds.len(), 16);
+    for (name, bytes, expect) in seeds {
+        match (decode(&bytes), expect) {
+            (Err(e), corpus::Expect::Decode(want)) => {
+                assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}");
+            }
+            (Ok(m), corpus::Expect::Verify(want)) => {
+                assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
+                match verify(&m, &reg) {
+                    Ok(_) => assert_eq!(want, "none", "{name}: accepted"),
+                    Err(e) => assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}"),
+                }
+            }
+            (got, want) => panic!("{name}: {:?} for {want:?}", got.map(|_| "decoded")),
+        }
+    }
 }
 
 /// The historical format-v4 corpus is retained as rejection seeds in `fuzz/seeds/v4-rejection/`, stored as

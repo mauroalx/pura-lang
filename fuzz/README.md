@@ -39,8 +39,17 @@ so no binary seed is stored: `seeds/v5-corpus.sha256` is the manifest of the exp
 `fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
 exactly the generated seeds, and that the corpus covers generic definitions, applied instances, open-type
 tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, plain function values
-(`MakeFunc`), indirect calls (`CallIndirect`), closed function-type entries, verifier rejection and
-execution.
+(`MakeFunc`), indirect calls (`CallIndirect`), closed function-type entries, closures (`MakeClosure`,
+`GetCapture`, `LoadSelf`), cells and cell capture slots, generic closure bodies, function values with open type
+arguments, verifier rejection and execution.
+
+The same example also writes hand-constructed **malformed and boundary seeds** (`v5m_<family>.bc`), each with a
+required outcome checked by `fuzz_seed_corpus`: an invalid function kind or capture-slot kind byte, a plain function
+with captures, `MakeClosure` on a plain function, a direct `Call` of a closure body, `MakeFunc` of a closure body,
+`GetCapture` outside a closure, cell misuse (a cell used as a value or placed in a value slot), a cell of function
+type, an open entry in a non-generic function's type table, function-type confusion (`CallIndirect` on an `Int`, a
+construction naming a function type), type expressions at exactly the node budget and one node over, and a shared
+closed function-type DAG at the depth limit.
 
 ```
 # from the repository root
