@@ -4070,13 +4070,11 @@ impl Analyzer {
         self.intern_instance(GenericBase::Record(gid), args, span)
     }
 
-    /// A human-readable rendering of a type for diagnostics (`Pair<Int, String>` for an instance). Depth-
-    /// capped so a (separately-rejected) cyclic instance cannot diverge here. 64 exceeds the ratified max
-    /// instantiation depth (L4=32), so a well-formed type always renders fully.
     /// The type `ty` as written in source (`Pair<Int, Bool>`, `fn(Int) -> Int`), for diagnostics. Types are shared
     /// DAGs whose tree form can be exponentially large, so at most [`TY_DISPLAY_NODES`] type nodes are rendered;
-    /// the rest of the type is elided as `…`. Rendering work, output size and recursion depth are bounded by that
-    /// budget.
+    /// the rest of the type is elided as `…`. Rendering work and recursion depth are bounded by that budget. The
+    /// output is bounded structurally, not in bytes: it holds at most that many type names, each printed in full as
+    /// declared, plus punctuation, so its length also depends on the length of the names in the program.
     fn ty_display(&self, ty: Ty) -> String {
         let mut left = TY_DISPLAY_NODES;
         let mut out = String::new();
