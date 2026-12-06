@@ -1454,3 +1454,79 @@ fn the_signature_of_a_make_func_in_an_uncalled_generic_function_is_interned() {
     let (r, _) = run(&m, &VerifyLimits::default());
     assert_eq!(r, Ok(()));
 }
+
+// ---- Supported ceilings of the verifier's aggregate work limits -----------------------------------------------------
+
+#[test]
+fn work_limit_ceilings_are_enforced_before_any_module_dependent_work() {
+    use crate::verify::{MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS};
+    assert_eq!(MAX_SUPPORTED_FIXPOINT_WORK, 67_108_864);
+    assert_eq!(MAX_SUPPORTED_TOTAL_INSTRUCTIONS, 4_194_304);
+    // The ceilings equal the defaults, so default acceptance is unchanged.
+    let d = VerifyLimits::default();
+    assert_eq!(
+        (d.max_fixpoint_work, d.max_total_instructions),
+        (
+            MAX_SUPPORTED_FIXPOINT_WORK,
+            MAX_SUPPORTED_TOTAL_INSTRUCTIONS
+        )
+    );
+    let valid = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![ret_unit()])],
+    );
+    // A module that is itself invalid (a function without code): the configuration is rejected first.
+    let invalid = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![])],
+    );
+    let fix = |n: u64| VerifyLimits {
+        max_fixpoint_work: n,
+        ..VerifyLimits::default()
+    };
+    let ins = |n: u64| VerifyLimits {
+        max_total_instructions: n,
+        ..VerifyLimits::default()
+    };
+    // Exactly the ceiling, and lower values, are supported.
+    for limits in [
+        fix(MAX_SUPPORTED_FIXPOINT_WORK),
+        fix(1_000),
+        ins(MAX_SUPPORTED_TOTAL_INSTRUCTIONS),
+        ins(10),
+    ] {
+        assert_eq!(run(&valid, &limits).0, Ok(()));
+        assert_eq!(
+            run(&invalid, &limits).0,
+            Err(VerifyError::EmptyFunctionCode { func: 0 }),
+            "a supported configuration reaches the module check"
+        );
+    }
+    // One above the ceiling, and u64::MAX, are rejected — never clamped — whether or not the module is valid.
+    for configured in [MAX_SUPPORTED_FIXPOINT_WORK + 1, u64::MAX] {
+        for m in [&valid, &invalid] {
+            assert_eq!(
+                run(m, &fix(configured)).0,
+                Err(VerifyError::UnsupportedLimit {
+                    what: "max_fixpoint_work",
+                    configured,
+                    supported_max: MAX_SUPPORTED_FIXPOINT_WORK,
+                })
+            );
+        }
+    }
+    for configured in [MAX_SUPPORTED_TOTAL_INSTRUCTIONS + 1, u64::MAX] {
+        for m in [&valid, &invalid] {
+            assert_eq!(
+                run(m, &ins(configured)).0,
+                Err(VerifyError::UnsupportedLimit {
+                    what: "max_total_instructions",
+                    configured,
+                    supported_max: MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+                })
+            );
+        }
+    }
+}

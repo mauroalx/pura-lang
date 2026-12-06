@@ -37,6 +37,7 @@ pub mod verify;
 pub use verify::{
     first_generic_construct, verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig,
     TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
+    MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
 };
 mod verify_generic;
 

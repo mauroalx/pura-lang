@@ -27,6 +27,11 @@
 
 ### Changed (A2 functions, in progress)
 
+- **Compatibility: verifier work limits have supported ceilings.** `VerifyLimits::max_fixpoint_work` and
+  `VerifyLimits::max_total_instructions` may no longer be configured above their defaults (67,108,864 and
+  4,194,304, exported as `MAX_SUPPORTED_FIXPOINT_WORK` and `MAX_SUPPORTED_TOTAL_INSTRUCTIONS`). A larger value is
+  rejected with `VerifyError::UnsupportedLimit` before the module is examined, instead of being accepted. Lower
+  values and the defaults behave as before; a caller that configured higher values must lower them.
 - **Diagnostics name types as written.** Messages that mention a type now render function types by their
   signature (`fn(Int) -> Int`) instead of the bare word `function`, and every type rendering in a diagnostic is
   limited to 64 type nodes, the rest elided as `…`: a short program whose generic types form a large shared

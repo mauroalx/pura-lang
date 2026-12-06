@@ -349,11 +349,21 @@ pub enum VerifyError {
 /// aggregate `O(I·W)` fixpoint cost (not linear); this budget bounds `I` (total instructions) and the
 /// fixpoint work. Defaults are generous (they reject no realistic M0 module); tighter homologation
 /// values are proposed for ratification, not hard-coded.
+/// The supported ceiling of [`VerifyLimits::max_fixpoint_work`] (equal to its default): a larger configured value is
+/// [`VerifyError::UnsupportedLimit`] before any verification work.
+pub const MAX_SUPPORTED_FIXPOINT_WORK: u64 = 1 << 26;
+
+/// The supported ceiling of [`VerifyLimits::max_total_instructions`] (equal to its default): a larger configured value
+/// is [`VerifyError::UnsupportedLimit`] before any verification work.
+pub const MAX_SUPPORTED_TOTAL_INSTRUCTIONS: u64 = 1 << 22;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyLimits {
-    /// Maximum total instructions across all functions.
+    /// Maximum total instructions across all functions. At most [`MAX_SUPPORTED_TOTAL_INSTRUCTIONS`] (the default);
+    /// a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_total_instructions: u64,
-    /// Maximum fixpoint work units (worklist node visits) across all functions.
+    /// Maximum fixpoint work units (worklist node visits) across all functions. At most
+    /// [`MAX_SUPPORTED_FIXPOINT_WORK`] (the default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_fixpoint_work: u64,
 
     // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
@@ -396,8 +406,8 @@ impl Default for VerifyLimits {
         // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` is in
         // **effective-work units** (1 + entries×successors per visit), not raw iterations.
         VerifyLimits {
-            max_total_instructions: 1 << 22, // 4,194,304
-            max_fixpoint_work: 1 << 26,      // 67,108,864 effective-work units
+            max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS, // 4,194,304
+            max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK, // 67,108,864 effective-work units
             // v4 generics — ratified initial Alpha defaults, matching the decoder and sema.
             max_type_params_per_decl: 16,            // L1
             max_distinct_instantiations: 4096,       // L3
@@ -922,6 +932,23 @@ pub(crate) fn verify_impl<'a>(
             what: "max_instantiation_depth",
             configured: u64::from(limits.max_instantiation_depth),
             supported_max: u64::from(crate::MAX_SUPPORTED_INSTANTIATION_DEPTH),
+        });
+    }
+    // The verifier's aggregate work limits have supported ceilings equal to their defaults: a configuration above
+    // one is rejected here, before any module-dependent work, and never clamped. (They bound configuration, not
+    // verifier memory as such.)
+    if limits.max_fixpoint_work > MAX_SUPPORTED_FIXPOINT_WORK {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_fixpoint_work",
+            configured: limits.max_fixpoint_work,
+            supported_max: MAX_SUPPORTED_FIXPOINT_WORK,
+        });
+    }
+    if limits.max_total_instructions > MAX_SUPPORTED_TOTAL_INSTRUCTIONS {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_total_instructions",
+            configured: limits.max_total_instructions,
+            supported_max: MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
         });
     }
     if limits.max_captures_per_closure > crate::MAX_SUPPORTED_CAPTURES_PER_CLOSURE {

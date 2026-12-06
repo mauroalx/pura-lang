@@ -85,7 +85,11 @@ memory). Checked `base + argc` uses 64-bit arithmetic. This is the verifier's ow
 a *separate* concern from decoder **load limits** (see *Limit layers*). An explicit **verifier budget**
 (max instructions / fixpoint work, with a controlled `VerifyError` on exceed) is **implemented** as a
 configurable admissibility budget; its default thresholds are **ratified provisionally for M0**
-(revisable per milestone), **not** hard-coded here.
+(revisable per milestone), **not** hard-coded here. Both have a **supported ceiling equal to the default**
+(`MAX_SUPPORTED_TOTAL_INSTRUCTIONS` = 4,194,304, `MAX_SUPPORTED_FIXPOINT_WORK` = 67,108,864): a configuration may lower
+them, but a value above the ceiling is `VerifyError::UnsupportedLimit` before any module is examined — never clamped.
+The ceilings bound the configuration, not the verifier's memory as such: retained analysis state grows with the work
+actually performed, up to the work budget.
 
 ## Native-contract binding and the execution boundary
 
