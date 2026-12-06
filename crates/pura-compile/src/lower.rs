@@ -16,7 +16,7 @@
 //! future optimization **[OF]**. A `Move` copies a value and is **not** an ownership transfer.
 
 use pura_diagnostics::presented;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use pura_ast::{
@@ -24,15 +24,15 @@ use pura_ast::{
     Stmt, UnOp,
 };
 use pura_bytecode::{
-    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, CmpOp, CodeOffset, Const, ConstPool,
-    FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind, InstanceEntry, Instr,
-    NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
+    CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind,
+    InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
 use pura_sema::{
-    Callable, ClosedTypeRef, FieldTy, FuncValueRef, GenericBase, GenericFuncDef, OpenAppData,
-    SemanticModel, SymbolId, Ty,
+    Callable, ClosedTypeRef, ClosureInfo, FieldTy, FuncValueRef, GenericBase, GenericFuncDef,
+    OpenAppData, SemanticModel, SymbolId, Ty,
 };
 use pura_span::Span;
 
@@ -69,6 +69,9 @@ fn caps_of(set: CapabilitySet) -> CapabilityBits {
     .fold(CapabilityBits::empty(), |acc, (_, b)| acc.union(*b))
 }
 
+/// A lowered function: its chunk and the source span of each instruction.
+type LoweredFunction = (FunctionChunk, Vec<Span>);
+
 /// The deterministic mapping from the semantic model's identities to bytecode identities. It only reads the
 /// resolved model (no inference):
 /// - **type definitions:** non-generic records `[0, R)`, non-generic enums `[R, R+E)`, generic records
@@ -77,7 +80,8 @@ fn caps_of(set: CapabilitySet) -> CapabilityBits {
 ///   of the model (concrete generic instances and function types) in creation order, which is topological
 ///   (`closed_order[k]` ↔ id `R+E+k`);
 /// - **functions:** non-generic functions in `FuncId` order, then generic functions in `GenericFuncId` order
-///   (`GenericFuncId(g)` ↔ function index `F+g`), each lowered **once** as a shared body.
+///   (`GenericFuncId(g)` ↔ function index `F+g`), each lowered **once** as a shared body, then the closure
+///   bodies in the order their literals are met.
 struct TypeMap<'a> {
     model: &'a SemanticModel,
     records: u32,
@@ -110,6 +114,11 @@ struct TypeMap<'a> {
     work_used: Cell<u64>,
     /// Set once the L7 budget was exhausted; the module is then rejected with one diagnostic.
     work_exceeded: Cell<bool>,
+    /// The function index of the first closure body: closure bodies follow every top-level function.
+    closure_base: Cell<u32>,
+    /// The lowered closure bodies, by index after `closure_base` (an index is reserved when the literal is met,
+    /// before its body — and the bodies nested in it — are lowered; `None` until then, or if lowering failed).
+    closure_chunks: RefCell<Vec<Option<LoweredFunction>>>,
 }
 
 impl<'a> TypeMap<'a> {
@@ -159,6 +168,8 @@ impl<'a> TypeMap<'a> {
             remaining_work: Cell::new(l7_remaining),
             work_used: Cell::new(0),
             work_exceeded: Cell::new(false),
+            closure_base: Cell::new(0),
+            closure_chunks: RefCell::new(Vec::new()),
         }
     }
 
@@ -783,6 +794,9 @@ pub(crate) fn lower_module_with_budgets(
             jobs.push((f, Some(def)));
         }
     }
+    // Closure bodies are numbered after every top-level function.
+    tm.closure_base
+        .set(u32::try_from(jobs.len()).unwrap_or(u32::MAX));
     for (f, generic) in jobs {
         // The instruction budget is aggregate over the whole module: once it is exhausted, no further function
         // is lowered (its code could not be accepted either).
@@ -816,6 +830,24 @@ pub(crate) fn lower_module_with_budgets(
                 ),
                 f.name.span,
             ));
+        }
+    }
+    // The closure bodies, in function-index order. A missing body (its lowering failed) leaves the module
+    // incomplete: that is diagnosed, never silently accepted.
+    for (k, c) in tm.closure_chunks.take().into_iter().enumerate() {
+        match c {
+            Some((chunk, spans)) => {
+                module.functions.push(chunk);
+                source_map.push_function(FunctionSpans::new(spans));
+            }
+            None if !diagnostics.has_errors()
+                && !tm.node_budget_exceeded()
+                && !tm.work_exceeded()
+                && !tm.instr_budget_exceeded() =>
+            {
+                diagnostics.push(internal(format!("internal: could not lower closure #{k}")));
+            }
+            None => {}
         }
     }
     if tm.node_budget_exceeded() {
@@ -1428,7 +1460,129 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => self.lower_match(scrutinee, arms, *span),
+            Expr::Closure {
+                id,
+                name,
+                params,
+                body,
+                span,
+                ..
+            } => self.lower_closure(*id, name.as_ref(), params, body, *span),
         }
+    }
+
+    /// Lowers a closure literal: its body becomes a closure-body chunk (lowered by its own lowerer, numbered after
+    /// the top-level functions), and the literal becomes a `MakeClosure` capturing, in slot order, the registers
+    /// that hold the captured bindings here. Every evaluation creates a new instance.
+    fn lower_closure(
+        &mut self,
+        id: pura_ast::NodeId,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        body: &Block,
+        span: Span,
+    ) -> Option<Reg> {
+        let info = self.model.closure(id)?.clone();
+        let mut caps = Vec::with_capacity(info.captures.len());
+        for s in &info.captures {
+            caps.push(*self.reg_of.get(s)?);
+        }
+        let slot = {
+            let mut chunks = self.tm.closure_chunks.borrow_mut();
+            chunks.push(None);
+            chunks.len() - 1
+        };
+        let func = self
+            .tm
+            .closure_base
+            .get()
+            .checked_add(u32::try_from(slot).ok()?)?;
+        let lowered = {
+            let mut lw = Lowerer::new(self.model, self.tm, self.consts, &mut *self.pool, None);
+            let r = lw.lower_closure_body(&info, name, params, body);
+            for d in lw.diags.items() {
+                self.diags.push(d.clone());
+            }
+            r
+        };
+        let (chunk, spans) = lowered?;
+        if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
+            *c = Some((chunk, spans));
+        }
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::MakeClosure {
+                dst,
+                func: FuncIdx(func),
+                targs: Vec::new(),
+                caps,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers a closure body: parameters in the first registers, then one local per captured binding, read from
+    /// its capture slot on entry, and the literal's own name (if any) bound to the called instance.
+    fn lower_closure_body(
+        &mut self,
+        info: &ClosureInfo,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        body: &Block,
+    ) -> Option<(FunctionChunk, Vec<Span>)> {
+        for (i, p) in params.iter().enumerate() {
+            let sym = self.model.decl_symbol(p.name.id)?;
+            self.reg_of.insert(sym, Reg(u32::try_from(i).ok()?));
+        }
+        self.num_locals = u32::try_from(params.len()).ok()?;
+        self.temp_top = self.num_locals;
+        self.max_reg = self.num_locals;
+        for (i, s) in info.captures.iter().enumerate() {
+            let r = self.alloc_local();
+            self.emit(
+                Instr::GetCapture {
+                    dst: r,
+                    idx: u16::try_from(i).ok()?,
+                },
+                body.span,
+            );
+            self.reg_of.insert(*s, r);
+        }
+        if let Some(s) = info.self_symbol {
+            let r = self.alloc_local();
+            self.emit(Instr::LoadSelf { dst: r }, body.span);
+            self.reg_of.insert(s, r);
+        }
+        self.lower_block(body)?;
+        if !matches!(self.code.last(), Some(Instr::Return { .. })) {
+            self.emit(Instr::Return { src: None }, body.span);
+        }
+        let mut params_ty = Vec::with_capacity(info.params.len());
+        for &t in &info.params {
+            params_ty.push(self.tm.ty_expr(t, &[])?);
+        }
+        let ret_ty = self.tm.ty_expr(info.ret, &[])?;
+        let mut captures = Vec::with_capacity(info.captures.len());
+        for s in &info.captures {
+            captures.push(CaptureSlot {
+                kind: CaptureKind::Value,
+                ty: self.tm.ty_expr(self.model.symbol(*s).ty, &[])?,
+            });
+        }
+        let chunk = FunctionChunk {
+            name: name.map_or_else(|| "closure".to_string(), |n| n.name.clone()),
+            arity: u16::try_from(params.len()).ok()?,
+            num_registers: self.max_reg,
+            kind: FunctionKind::ClosureBody,
+            generic_params: Vec::new(),
+            params_ty,
+            ret_ty,
+            type_exprs: std::mem::take(&mut self.type_exprs),
+            captures,
+            code: std::mem::take(&mut self.code),
+        };
+        Some((chunk, std::mem::take(&mut self.spans)))
     }
 
     /// Lowers an enum constructor `EnumName::Variant(args)` to `NewEnum`. The enum's type-def index comes

@@ -318,6 +318,17 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
+    /// A closure literal `fn [name](params) [-> R] { body }` (A2). Each evaluation creates a new closure instance.
+    /// Parameter types are mandatory; without `-> R` the return type is `Unit`. The optional `name` is bound only
+    /// inside `body`, to the closure instance being called (named self-access).
+    Closure {
+        id: NodeId,
+        name: Option<Ident>,
+        params: Vec<Param>,
+        ret: Option<TypeRef>,
+        body: Block,
+        span: Span,
+    },
 }
 
 /// One arm of a `match`: a pattern and the body evaluated when it matches.
@@ -414,7 +425,8 @@ impl Expr {
             | Expr::RecordLit { span, .. }
             | Expr::Field { span, .. }
             | Expr::EnumCtor { span, .. }
-            | Expr::Match { span, .. } => *span,
+            | Expr::Match { span, .. }
+            | Expr::Closure { span, .. } => *span,
             Expr::Name(id) => id.span,
         }
     }
@@ -435,7 +447,8 @@ impl Expr {
             | Expr::RecordLit { id, .. }
             | Expr::Field { id, .. }
             | Expr::EnumCtor { id, .. }
-            | Expr::Match { id, .. } => *id,
+            | Expr::Match { id, .. }
+            | Expr::Closure { id, .. } => *id,
             Expr::Name(ident) => ident.id,
         }
     }
@@ -485,7 +498,8 @@ fn detach_boxed_children(e: &mut Expr, work: &mut Vec<Expr>) {
         | Expr::Call { .. }
         | Expr::GenericName { .. }
         | Expr::RecordLit { .. }
-        | Expr::EnumCtor { .. } => {}
+        | Expr::EnumCtor { .. }
+        | Expr::Closure { .. } => {}
     }
 }
 
@@ -913,6 +927,30 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 }
                 s.push(')');
             }
+            s.push(')');
+        }
+        Expr::Closure {
+            name,
+            params,
+            ret,
+            body,
+            ..
+        } => {
+            s.push_str("(closure");
+            if let Some(n) = name {
+                s.push(' ');
+                s.push_str(&n.name);
+            }
+            s.push_str(" (params");
+            for p in params {
+                s.push_str(&format!(" ({}:{})", p.name.name, p.ty.render()));
+            }
+            s.push(')');
+            if let Some(r) = ret {
+                s.push_str(&format!(" (ret {})", r.render()));
+            }
+            s.push(' ');
+            block_sexpr(body, s);
             s.push(')');
         }
     }

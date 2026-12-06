@@ -1,0 +1,4 @@
+fn main() {
+    let f = fn me() -> Int { return 1 }
+    let g = me
+}

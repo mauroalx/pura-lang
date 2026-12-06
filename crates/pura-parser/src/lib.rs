@@ -461,6 +461,26 @@ impl<'a> Parser<'a> {
         self.bump(); // fn
         let name = self.expect_ident("S0002")?;
         let generic_params = self.parse_generic_params()?;
+        let params = self.parse_params()?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let span = start.to(body.span);
+        Some(FuncDecl {
+            name,
+            generic_params,
+            params,
+            ret,
+            body,
+            span,
+        })
+    }
+
+    /// `( name: Type, … )` with an optional trailing comma; every parameter type is mandatory.
+    fn parse_params(&mut self) -> Option<Vec<Param>> {
         if !self.expect(&TokenKind::LParen, "S0003", "(") {
             return None;
         }
@@ -490,6 +510,65 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::RParen, "S0003", ")") {
             return None;
         }
+        Some(params)
+    }
+
+    /// A statement starting with `fn`: nested function items are not supported (a local function is a binding of
+    /// a closure literal). The item is still consumed, as a literal, so recovery resumes after it without
+    /// cascading errors; the program is already rejected. Kept out of `parse_stmt` (not inlined) so the frames of
+    /// the recursive statement path stay small.
+    #[inline(never)]
+    fn parse_nested_fn_item(&mut self) -> Option<Stmt> {
+        self.error(
+            "S0013",
+            "a statement cannot start with `fn`; bind a closure instead: `let name = fn(…) { … }`",
+            self.peek_span(),
+        );
+        let e = self.parse_closure()?;
+        self.terminate_stmt();
+        Some(Stmt::Expr(e))
+    }
+
+    /// A closure literal as an atom. Directly followed by `(` on its line it is not a call: an immediately invoked
+    /// closure must be parenthesized, `(fn(x: Int) -> Int { … })(1)`. Kept out of `parse_atom` (not inlined) so the
+    /// frames of the recursive expression path stay small.
+    #[inline(never)]
+    fn parse_closure_atom(&mut self) -> Option<Expr> {
+        let c = self.parse_closure()?;
+        if matches!(self.peek(), TokenKind::LParen)
+            && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+        {
+            self.error(
+                "S0012",
+                "a closure literal cannot be called directly; parenthesize it: `(fn(…) { … })(…)`",
+                self.peek_span(),
+            );
+            return None;
+        }
+        Some(c)
+    }
+
+    /// A closure literal `fn [name](params) [-> R] { body }` in expression position (A2). Its nesting is counted by
+    /// its body's block (every recursion through a literal passes through that block), so each enclosing literal
+    /// costs the same syntax-depth levels as any other block-bodied construct in an expression. Record literals
+    /// are unrestricted inside it, as in parentheses.
+    fn parse_closure(&mut self) -> Option<Expr> {
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
+        let r = self.parse_closure_inner();
+        self.restrict_record_lit = saved;
+        r
+    }
+
+    fn parse_closure_inner(&mut self) -> Option<Expr> {
+        let start = self.peek_span();
+        self.bump(); // fn
+        let name = if matches!(self.peek(), TokenKind::Ident(_)) {
+            Some(self.expect_ident("S0002")?)
+        } else {
+            None
+        };
+        let params = self.parse_params()?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
@@ -497,9 +576,10 @@ impl<'a> Parser<'a> {
         };
         let body = self.parse_block()?;
         let span = start.to(body.span);
-        Some(FuncDecl {
+        let id = self.fresh();
+        Some(Expr::Closure {
+            id,
             name,
-            generic_params,
             params,
             ret,
             body,
@@ -706,6 +786,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwWhile => self.parse_while(),
             TokenKind::KwReturn => self.parse_return(),
+            TokenKind::KwFn => self.parse_nested_fn_item(),
             _ => self.parse_assign_or_expr(),
         }
     }
@@ -1100,6 +1181,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::KwMatch => self.parse_match(),
+            TokenKind::KwFn => self.parse_closure_atom(),
             TokenKind::LParen => {
                 self.bump();
                 // Inside parentheses, record literals are unambiguous again (NA-04).
@@ -2187,11 +2269,40 @@ mod tests {
     }
 
     #[test]
-    fn closure_literals_are_not_part_of_this_build() {
-        // `fn` in expression position is still "expression expected" until closure literals are implemented.
+    fn closure_literals_parse_in_expression_position() {
+        let s = sexpr("fn main() { let f = fn(x: Int) -> Int { return x } }");
+        assert!(
+            s.contains("(closure (params (x:Int)) (ret Int) (block (return (name x))))"),
+            "{s}"
+        );
+        // A named literal, no return type, a trailing comma, nested literals.
+        let s = sexpr("fn main() { let f = fn me(a: Int,) { let g = fn() {} } }");
+        assert!(s.contains("(closure me (params (a:Int)) (block"), "{s}");
+        assert!(s.contains("(closure (params) (block))"), "{s}");
+        // A parenthesized literal may be called; record literals are allowed inside a literal in a condition.
+        assert!(errors("fn main() { let x = (fn(a: Int) -> Int { return a })(1) }").is_empty());
+        assert!(errors("fn main() { if g(fn() -> R { return R { a: 1 } }) { } }").is_empty());
+    }
+
+    #[test]
+    fn a_closure_literal_called_directly_is_rejected() {
         assert_eq!(
-            errors("fn main() { let f = fn(x: Int) -> Int { return x } }")[0],
-            "syntax:S0004"
+            errors("fn main() { let x = fn(a: Int) -> Int { return a }(1) }"),
+            vec!["syntax:S0012".to_string()]
+        );
+        // On the next line, `(` starts a new statement instead (the line rule for calls).
+        assert!(errors("fn main() { let f = fn() {}\n(1) }").is_empty());
+    }
+
+    #[test]
+    fn a_statement_starting_with_fn_is_rejected_without_cascading_errors() {
+        assert_eq!(
+            errors("fn main() {\n    fn inner(a: Int) { }\n    let x = 1\n}"),
+            vec!["syntax:S0013".to_string()]
+        );
+        assert_eq!(
+            errors("fn main() {\n    fn() { }\n}"),
+            vec!["syntax:S0013".to_string()]
         );
     }
 }

@@ -140,6 +140,14 @@ contracts. Findings:
   fallthrough. The review validated the generated **paths** structurally; runtime confirmation is
   future work.
 
+## Closures
+
+Each closure literal becomes a closure-body function, numbered after every top-level function in the order the
+literals are met (an index is reserved before the literal's body, and the literals nested in it, are lowered). The
+body is lowered by its own lowerer: its parameters take the first registers, each captured binding is read from its
+capture slot (`GetCapture`) into a local on entry, and its own name, if any, is bound to the called instance
+(`LoadSelf`). At the literal, `MakeClosure` copies the registers holding the captured bindings, in slot order.
+
 ## References
 
 `MILESTONE_0.md` §7, [bytecode-instruction-set.md](bytecode-instruction-set.md),

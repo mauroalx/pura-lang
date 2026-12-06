@@ -20,7 +20,7 @@ pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
 
 use std::collections::HashMap;
 
-use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, Program, Stmt, UnOp};
+use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, MatchBody, Program, Stmt, UnOp};
 use pura_bytecode::ops::ArithError;
 use pura_bytecode::{ops, CmpOp, Const, FloatBits, NumBinOp};
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
@@ -128,16 +128,27 @@ impl Evaluator<'_> {
 
     fn eval_stmt_consts(&mut self, st: &Stmt) {
         match st {
+            // A const initializer is a constant expression: it contains no closure.
             Stmt::Const(c) => self.eval_const_decl(c),
+            Stmt::Binding { init: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return { value: Some(e), .. } => self.eval_nested_consts(e),
+            Stmt::SetField { target, value, .. } => {
+                self.eval_nested_consts(target);
+                self.eval_nested_consts(value);
+            }
             Stmt::If { .. } => {
                 // An `else if` chain may be arbitrarily long: follow it with a loop, not recursion.
                 let mut cur = st;
                 while let Stmt::If {
+                    cond,
                     then_block,
                     else_branch,
                     ..
                 } = cur
                 {
+                    self.eval_nested_consts(cond);
                     self.eval_block_consts(then_block);
                     match else_branch.as_deref() {
                         None => break,
@@ -152,8 +163,11 @@ impl Evaluator<'_> {
                     self.eval_stmt_consts(cur);
                 }
             }
-            Stmt::While { body, .. } => self.eval_block_consts(body),
-            _ => {}
+            Stmt::While { cond, body, .. } => {
+                self.eval_nested_consts(cond);
+                self.eval_block_consts(body);
+            }
+            Stmt::Return { value: None, .. } => {}
         }
     }
 
@@ -183,6 +197,49 @@ impl Evaluator<'_> {
             | Expr::Field { .. }
             | Expr::EnumCtor { .. }
             | Expr::Match { .. } => None,
+            // A closure is not a constant expression (sema rejects it, E0020).
+            Expr::Closure { .. } => None,
+        }
+    }
+
+    /// Evaluates the local constants declared inside every closure literal (and match-arm block) nested in the
+    /// expression `e`. The expression is walked with an explicit stack, so a long operator or field chain is not
+    /// followed recursively; entering a closure body recurses once per closure, bounded by the syntax-depth guard.
+    fn eval_nested_consts(&mut self, e: &Expr) {
+        let mut stack: Vec<&Expr> = vec![e];
+        while let Some(x) = stack.pop() {
+            match x {
+                Expr::Int { .. }
+                | Expr::Float { .. }
+                | Expr::Bool { .. }
+                | Expr::Str { .. }
+                | Expr::Name(_)
+                | Expr::GenericName { .. } => {}
+                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Binary { lhs, rhs, .. } => {
+                    stack.push(lhs);
+                    stack.push(rhs);
+                }
+                Expr::Call { args, .. } | Expr::EnumCtor { args, .. } => stack.extend(args.iter()),
+                Expr::Apply { callee, args, .. } => {
+                    stack.push(callee);
+                    stack.extend(args.iter());
+                }
+                Expr::RecordLit { fields, .. } => stack.extend(fields.iter().map(|f| &f.value)),
+                Expr::Field { base, .. } => stack.push(base),
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    stack.push(scrutinee);
+                    for arm in arms {
+                        match &arm.body {
+                            MatchBody::Expr(b) => stack.push(b),
+                            MatchBody::Block(b) => self.eval_block_consts(b),
+                        }
+                    }
+                }
+                Expr::Closure { body, .. } => self.eval_block_consts(body),
+            }
         }
     }
 

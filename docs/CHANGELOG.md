@@ -14,13 +14,21 @@
   `r.run(x)`, `(g)(1)`), with the callee evaluated before the arguments. Function values are `Equatable` (by
   value identity: the function and its type arguments) and `Printable` (`<fn(Int) -> Int>`), never `Hashable`
   or `Comparable`. See the language reference §13.
+- **Closures with immutable captures.** A closure literal `fn(params) -> R { body }` is an expression of type
+  `fn(params) -> R`. Locals and parameters of enclosing functions and closures used in the body are captured by
+  value when the closure is created (nested closures capture through their parents); captured bindings cannot be
+  assigned. Every evaluation creates a new closure, compared by identity, also without captures. A literal may name
+  itself, `fn name(…) { … }`, to call itself from its body. A literal followed directly by `(` is `S0012`; a
+  statement starting with `fn` is `S0013`. At most 256 captures per closure and 64 nested literals (`E0033`).
+  Capturing a `var` and closures in generic functions are not supported yet (`E0031`). See the language
+  reference §13.5.
 - **Bytecode format v5.** The instance table becomes a closed type table holding instances and closed function
   types; a `Func` type expression (tag `0x09`); every function carries a kind (plain function or closure body)
   and a capture-slot list; opcodes 26–33 are appended (`MakeFunc`, `MakeClosure`, `CallIndirect`, `GetCapture`,
   `CellNew`, `CellGet`, `CellSet`, `LoadSelf`). The pipeline accepts only v5 and rejects v1–v4
-  (`UnsupportedVersion`). At this stage the verifier executes `MakeFunc`, `CallIndirect` and `LoadSelf` (in
-  a non-generic plain function) and rejects closure bodies, closure creation, capture reads and cell operations
-  as unsupported constructs.
+  (`UnsupportedVersion`). The verifier executes `MakeFunc`, `MakeClosure`, `GetCapture`, `CallIndirect` and
+  `LoadSelf` for non-generic functions and closure bodies with value captures, and rejects cell capture slots, cell
+  operations and generic closure bodies as unsupported constructs.
 - **Limits.** `max_function_type_params` (default 255, ceiling 4096) and `max_captures_per_closure` (default
   256, ceiling 4096) in `DecodeLimits` and `VerifyLimits`; a value above the ceiling is `UnsupportedLimit`
   before any input is read.

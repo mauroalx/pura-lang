@@ -73,7 +73,11 @@ diagnostic once (the parse is then in error) instead of panicking or wrapping. S
 
 `S0001` non-item at top level · `S0002` identifier expected · `S0003` expected token · `S0004`
 expression expected · `S0005` missing statement terminator · `S0006` type expected · `S0007`
-maximum syntax depth exceeded · `S0008` program too large (AST node-id space exhausted).
+maximum syntax depth exceeded · `S0008` program too large (AST node-id space exhausted) · `S0012` closure literal
+called directly (parenthesize it) · `S0013` statement starting with `fn` (nested function items are not supported).
+
+A closure literal is parsed in expression position. Its nesting counts against the syntax-depth guard through its
+body's block, like any other block-bodied construct inside an expression.
 
 ## Data structures
 

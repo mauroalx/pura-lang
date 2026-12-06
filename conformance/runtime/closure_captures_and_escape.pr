@@ -1,0 +1,23 @@
+record Box { f: fn(Int) -> Int }
+enum Op { Run(fn() -> Int), Stop }
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    return fn(x: Int) -> Int { return x + n }
+}
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { return f(x) }
+fn main() {
+    let add5 = make_adder(5)
+    print(add5(10))
+    let k = 3
+    let curried = fn(a: Int) -> fn(Int) -> Int {
+        return fn(b: Int) -> Int { return a + b + k }
+    }
+    print(curried(1)(2))
+    let b = Box { f: make_adder(100) }
+    print(b.f(1))
+    let o = Op::Run(fn() -> Int { return k * 2 })
+    match o { Run(g) => print(g()), Stop => print(0) }
+    print(apply(fn(v: Int) -> Int { return v * v }, 7))
+    const C = 40
+    let shadow = fn(k: Int) -> Int { return k + C }
+    print(shadow(2))
+}

@@ -123,6 +123,66 @@ pub mod codes {
 /// [`codes::FUNCTION_LIMIT`] before its components are resolved.
 pub const MAX_FUNCTION_TYPE_PARAMS: usize = 255;
 
+/// Resource limits of closure analysis: the captures of one closure (L14), the lexical nesting of closure literals
+/// (L17) and the aggregate capture-analysis work of one compilation (L18). Each is checked before the guarded work;
+/// exceeding one is [`codes::FUNCTION_LIMIT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureLimits {
+    /// The most bindings one closure may capture (L14).
+    pub max_captures_per_closure: usize,
+    /// The most closure literals that may enclose one another lexically (L17).
+    pub max_closure_nesting: usize,
+    /// The most capture-analysis work units one compilation may spend (L18): `1 + b` per name resolved inside a
+    /// closure body, where `b` is the number of closure boundaries between the use and its binding, plus 1 per
+    /// capture recorded.
+    pub max_capture_analysis_work: u64,
+}
+
+impl ClosureLimits {
+    /// The default limits: 256 captures, 64 nesting levels, 2^20 work units.
+    pub const DEFAULT: ClosureLimits = ClosureLimits {
+        max_captures_per_closure: 256,
+        max_closure_nesting: 64,
+        max_capture_analysis_work: 1 << 20,
+    };
+}
+
+/// How a closure value leaves the place where it was created (escape metadata, recorded for later analyses).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeKind {
+    /// Returned from the enclosing function or closure.
+    Returned,
+    /// Stored into a record or enum value.
+    StoredInComposite,
+    /// Passed as an argument of a call.
+    PassedAsArgument,
+}
+
+/// One place where a closure value escapes: the closure literal itself, or an immutable binding initialized with
+/// it, used as a return value, a composite field or payload, or a call argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscapeSite {
+    pub kind: EscapeKind,
+    pub span: Span,
+}
+
+/// What semantic analysis records for one closure literal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosureInfo {
+    /// The captured bindings, in capture-slot order. A binding of an enclosing function or closure used in the
+    /// body (or in a nested closure) is captured by every closure between the use and the binding.
+    pub captures: Vec<SymbolId>,
+    /// The binding of the literal's own name (`fn name(…) { … }`), bound inside the body to the called instance.
+    pub self_symbol: Option<SymbolId>,
+    /// The parameter types and the return type.
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    /// The literal's function type.
+    pub ty: Ty,
+    /// Where the closure value escapes (see [`EscapeSite`]).
+    pub escapes: Vec<EscapeSite>,
+}
+
 /// A resolved M0 type. `Error` is a poison type produced after a diagnostic, used to suppress
 /// cascading errors (it is compatible with everything).
 ///
@@ -718,6 +778,8 @@ pub struct GenericCallResolution {
 /// mutability, scopes and spans — without any re-resolution.
 #[derive(Clone, Debug, Default)]
 pub struct SemanticModel {
+    /// Closure literals (by literal node): captures, self binding, signature and escape sites.
+    closures: HashMap<NodeId, ClosureInfo>,
     expr_types: HashMap<NodeId, Ty>,
     uses: HashMap<NodeId, SymbolId>,
     calls: HashMap<NodeId, Callable>,
@@ -879,6 +941,11 @@ impl SemanticModel {
     }
 
     // ---- Resolved function model (A2) --------------------------------------------------------------
+    /// What analysis recorded for the closure literal `id`.
+    #[must_use]
+    pub fn closure(&self, id: NodeId) -> Option<&ClosureInfo> {
+        self.closures.get(&id)
+    }
     /// The interned function types; `Ty::Func(i)` refers to index `i`.
     #[must_use]
     pub fn func_types(&self) -> &[FuncTypeData] {
@@ -932,8 +999,28 @@ struct Resolved {
     symbol: SymbolId,
 }
 
+/// The analysis state of one closure literal whose body is being checked.
+struct ClosureFrame {
+    /// Index in `Analyzer::scopes` of the closure's first own scope: a binding in a scope below it is outside
+    /// the closure, so using it captures it.
+    floor: usize,
+    span: Span,
+    captures: Vec<SymbolId>,
+    index: HashMap<SymbolId, u16>,
+    /// Whether the capture limit was already reported for this closure.
+    over_limit: bool,
+}
+
 /// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
 struct Analyzer {
+    closure_limits: ClosureLimits,
+    /// The closure literals enclosing the code being checked, outermost first.
+    closure_frames: Vec<ClosureFrame>,
+    /// Capture-analysis work spent so far (L18) and whether its limit was reported.
+    capture_work: u64,
+    capture_work_reported: bool,
+    /// Immutable bindings initialized directly with a closure literal (for escape metadata).
+    closure_bound: HashMap<SymbolId, NodeId>,
     diags: Diagnostics,
     functions: HashMap<String, FuncSig>,
     func_ids: HashMap<String, FuncId>,
@@ -1167,6 +1254,11 @@ impl Analyzer {
     /// (production always uses [`crate::generics::GenericsLimits::DEFAULT`]).
     fn new(budget: usize, generics_limits: crate::generics::GenericsLimits) -> Self {
         let mut a = Analyzer {
+            closure_limits: ClosureLimits::DEFAULT,
+            closure_frames: Vec::new(),
+            capture_work: 0,
+            capture_work_reported: false,
+            closure_bound: HashMap::new(),
             diags: Diagnostics::with_budget(budget),
             functions: HashMap::new(),
             func_ids: HashMap::new(),
@@ -2091,32 +2183,29 @@ impl Analyzer {
         );
     }
 
-    /// Resolves a name among the **local** bindings only (parameters and `let`/`var`/`const` in the
-    /// enclosing scopes, innermost first) — never a top-level item.
-    fn resolve_local(&self, name: &str) -> Option<Resolved> {
-        for scope in self.scopes.iter().rev() {
+    /// The innermost **local** binding of `name` (parameters and `let`/`var`/`const` in the enclosing scopes) and
+    /// the index of its scope. A pure lookup: it records no reference and no capture.
+    fn lookup_local(&self, name: &str) -> Option<(usize, Resolved)> {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(b) = scope.bindings.get(name) {
-                return Some(Resolved {
-                    ty: b.ty,
-                    mutable: b.kind.is_mutable(),
-                    is_global_const: false,
-                    symbol: b.symbol,
-                });
+                return Some((
+                    i,
+                    Resolved {
+                        ty: b.ty,
+                        mutable: b.kind.is_mutable(),
+                        is_global_const: false,
+                        symbol: b.symbol,
+                    },
+                ));
             }
         }
         None
     }
 
-    fn resolve(&self, name: &str) -> Option<Resolved> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(b) = scope.bindings.get(name) {
-                return Some(Resolved {
-                    ty: b.ty,
-                    mutable: b.kind.is_mutable(),
-                    is_global_const: false,
-                    symbol: b.symbol,
-                });
-            }
+    /// The binding `name` denotes as a value (a local, else a top-level `const`), without recording anything.
+    fn lookup(&self, name: &str) -> Option<Resolved> {
+        if let Some((_, r)) = self.lookup_local(name) {
+            return Some(r);
         }
         self.global_const_ids.get(name).map(|&symbol| Resolved {
             ty: self.global_consts[name],
@@ -2124,6 +2213,135 @@ impl Analyzer {
             is_global_const: true,
             symbol,
         })
+    }
+
+    /// Resolves a reference to a **local** binding only — never a top-level item — recording the capture it makes
+    /// when it crosses closure boundaries.
+    fn resolve_local(&mut self, name: &str, span: Span) -> Option<Resolved> {
+        let Some((i, r)) = self.lookup_local(name) else {
+            self.charge_closure_lookup(span);
+            return None;
+        };
+        self.note_reference(i, &r, span);
+        Some(r)
+    }
+
+    /// Charges one unit of capture-analysis work for a name lookup inside a closure body that finds no local
+    /// binding (a top-level item, a native, or nothing): every lookup there is charged, found or not.
+    fn charge_closure_lookup(&mut self, span: Span) {
+        if !self.closure_frames.is_empty() {
+            self.charge_capture_work(1, span);
+        }
+    }
+
+    /// A pure lookup of the constant a pattern name may denote, charged like any other name lookup inside a
+    /// closure body (`1 + b`), but never recorded as a capture: a pattern references only constants.
+    fn lookup_pattern_const(&mut self, name: &str, span: Span) -> Option<Resolved> {
+        if !self.closure_frames.is_empty() {
+            let units = match self.lookup_local(name) {
+                Some((i, _)) => {
+                    1 + self.closure_frames.iter().filter(|f| f.floor > i).count() as u64
+                }
+                None => 1,
+            };
+            self.charge_capture_work(units, span);
+        }
+        self.lookup(name)
+    }
+
+    /// Resolves a reference to a value binding (a local, else a top-level `const`), recording the capture it makes
+    /// when it crosses closure boundaries.
+    fn resolve(&mut self, name: &str, span: Span) -> Option<Resolved> {
+        if let Some((i, r)) = self.lookup_local(name) {
+            self.note_reference(i, &r, span);
+            return Some(r);
+        }
+        self.charge_closure_lookup(span);
+        self.lookup(name)
+    }
+
+    /// Charges `units` of capture-analysis work (L18) before the work; the first excess is reported once.
+    fn charge_capture_work(&mut self, units: u64, span: Span) -> bool {
+        match self.capture_work.checked_add(units) {
+            Some(w) if w <= self.closure_limits.max_capture_analysis_work => {
+                self.capture_work = w;
+                true
+            }
+            _ => {
+                if !self.capture_work_reported {
+                    self.capture_work_reported = true;
+                    self.error(
+                        codes::FUNCTION_LIMIT,
+                        format!(
+                            "capture analysis exceeded its work limit ({})",
+                            self.closure_limits.max_capture_analysis_work
+                        ),
+                        span,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// A reference, inside the closures being checked, to the local binding `r` declared in scope `scope_idx`:
+    /// charges the lookup (`1 + b` units, `b` closure boundaries crossed) and records the capture in every closure
+    /// it crosses, outermost first, so a nested closure captures through its parent. A local `const` is a constant,
+    /// never captured; a `var` cannot be captured yet.
+    fn note_reference(&mut self, scope_idx: usize, r: &Resolved, span: Span) {
+        if self.closure_frames.is_empty() {
+            return;
+        }
+        let crossed = self
+            .closure_frames
+            .iter()
+            .filter(|f| f.floor > scope_idx)
+            .count();
+        if !self.charge_capture_work(1 + crossed as u64, span) || crossed == 0 {
+            return;
+        }
+        let sym = r.symbol;
+        match self.model.symbol(sym).kind {
+            SymbolKind::Const => return,
+            SymbolKind::Var => {
+                let name = self.model.symbol(sym).name.clone();
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "capturing the mutable binding `{name}` in a closure is not supported yet"
+                    ),
+                    span,
+                );
+                return;
+            }
+            SymbolKind::Let | SymbolKind::Param => {}
+        }
+        let n = self.closure_frames.len();
+        let limit = self.closure_limits.max_captures_per_closure;
+        for k in (n - crossed)..n {
+            if self.closure_frames[k].index.contains_key(&sym) {
+                continue;
+            }
+            if self.closure_frames[k].captures.len() >= limit {
+                if !self.closure_frames[k].over_limit {
+                    self.closure_frames[k].over_limit = true;
+                    let at = self.closure_frames[k].span;
+                    self.error(
+                        codes::FUNCTION_LIMIT,
+                        format!("a closure captures more than {limit} bindings"),
+                        at,
+                    );
+                }
+                continue;
+            }
+            if !self.charge_capture_work(1, span) {
+                return;
+            }
+            let frame = &mut self.closure_frames[k];
+            let slot = u16::try_from(frame.captures.len()).unwrap_or(u16::MAX);
+            frame.index.insert(sym, slot);
+            frame.captures.push(sym);
+        }
     }
 
     // ---- types -------------------------------------------------------------------------
@@ -3473,6 +3691,11 @@ impl Analyzer {
                     BindKind::Let
                 };
                 self.declare(name, decl_ty, kind);
+                if let (false, Expr::Closure { id, .. }) = (*mutable, init) {
+                    if let Some(&sym) = self.model.decls.get(&name.id) {
+                        self.closure_bound.insert(sym, *id);
+                    }
+                }
                 false
             }
             Stmt::Const(c) => {
@@ -3525,6 +3748,9 @@ impl Analyzer {
             }
             Stmt::Return { value, .. } => {
                 self.check_return(value.as_ref());
+                if let Some(v) = value {
+                    self.note_escape(v, EscapeKind::Returned);
+                }
                 true
             }
             Stmt::Expr(e) => {
@@ -3555,7 +3781,7 @@ impl Analyzer {
         let target_ty = self.infer_expr(target);
         // The root of the lvalue must be a mutable binding.
         if let Some(root) = lvalue_root(target) {
-            if let Some(res) = self.resolve(&root.name) {
+            if let Some(res) = self.resolve(&root.name, root.span) {
                 if !res.mutable {
                     self.error(
                         codes::ASSIGN_IMMUTABLE,
@@ -3583,7 +3809,7 @@ impl Analyzer {
 
     fn check_assign(&mut self, target: &Ident, value: &Expr) {
         let value_ty = self.infer_expr(value);
-        let Some(res) = self.resolve(&target.name) else {
+        let Some(res) = self.resolve(&target.name, target.span) else {
             self.error(
                 codes::ASSIGN_UNKNOWN,
                 format!("cannot assign to unknown variable `{}`", target.name),
@@ -3695,10 +3921,18 @@ impl Analyzer {
                 type_args,
                 args,
                 ..
-            } => self.infer_call(*id, callee, type_args, args),
+            } => {
+                let t = self.infer_call(*id, callee, type_args, args);
+                self.note_escapes(args, EscapeKind::PassedAsArgument);
+                t
+            }
             Expr::Apply {
                 callee, args, span, ..
-            } => self.infer_apply(callee, args, *span),
+            } => {
+                let t = self.infer_apply(callee, args, *span);
+                self.note_escapes(args, EscapeKind::PassedAsArgument);
+                t
+            }
             Expr::GenericName {
                 id,
                 name,
@@ -3711,20 +3945,169 @@ impl Analyzer {
                 fields,
                 span,
                 ..
-            } => self.infer_record_lit(type_name, type_args, fields, *span),
+            } => {
+                let t = self.infer_record_lit(type_name, type_args, fields, *span);
+                for f in fields {
+                    self.note_escape(&f.value, EscapeKind::StoredInComposite);
+                }
+                t
+            }
             Expr::EnumCtor {
                 enum_name,
                 type_args,
                 variant,
                 args,
                 ..
-            } => self.infer_enum_ctor(enum_name, type_args, variant, args),
+            } => {
+                let t = self.infer_enum_ctor(enum_name, type_args, variant, args);
+                self.note_escapes(args, EscapeKind::StoredInComposite);
+                t
+            }
             Expr::Match {
                 scrutinee,
                 arms,
                 span,
                 ..
             } => self.infer_match(scrutinee, arms, *span),
+            Expr::Closure {
+                id,
+                name,
+                params,
+                ret,
+                body,
+                span,
+            } => self.infer_closure(*id, name.as_ref(), params, ret.as_ref(), body, *span),
+        }
+    }
+
+    /// Types a closure literal (A2): its parameters and return type are written, so its type is
+    /// `fn(params) -> ret` (`Unit` when `-> R` is omitted). Its body is checked once, with `return` returning from
+    /// the closure; the bindings of enclosing functions and closures it uses are its captures (see
+    /// [`Analyzer::note_reference`]). The literal's own name, if any, is an immutable binding visible only inside
+    /// the body. The nesting limit (L17) is checked before the body is entered.
+    fn infer_closure(
+        &mut self,
+        id: NodeId,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        ret: Option<&pura_ast::TypeRef>,
+        body: &Block,
+        span: Span,
+    ) -> Ty {
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "a closure is not a constant expression",
+                span,
+            );
+            return Ty::Error;
+        }
+        if !self.current_generic_names.is_empty() {
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                "closures inside generic functions are not supported yet",
+                span,
+            );
+            return Ty::Error;
+        }
+        let nesting = self.closure_limits.max_closure_nesting;
+        if self.closure_frames.len() >= nesting {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!("closures are nested more than {nesting} deep"),
+                span,
+            );
+            return Ty::Error;
+        }
+        if params.len() > MAX_FUNCTION_TYPE_PARAMS {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!(
+                    "a closure has {} parameters (limit {MAX_FUNCTION_TYPE_PARAMS})",
+                    params.len()
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let ptys: Vec<Ty> = params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+        let rty = ret.map_or(Ty::Unit, |t| self.resolve_type(t));
+        let ty = if ptys.contains(&Ty::Error) || rty == Ty::Error {
+            Ty::Error
+        } else {
+            self.intern_func_type(ptys.clone(), rty, span)
+        };
+        let saved_ret = std::mem::replace(&mut self.current_ret, rty);
+        let floor = self.scopes.len();
+        self.closure_frames.push(ClosureFrame {
+            floor,
+            span,
+            captures: Vec::new(),
+            index: HashMap::new(),
+            over_limit: false,
+        });
+        self.push_scope(); // the literal's own name
+        let self_symbol = name.and_then(|n| {
+            self.declare(n, ty, BindKind::Let);
+            self.model.decls.get(&n.id).copied()
+        });
+        self.push_scope(); // parameters
+        for (p, t) in params.iter().zip(&ptys) {
+            self.declare(&p.name, *t, BindKind::Param);
+        }
+        let terminates = self.check_block(body);
+        if rty != Ty::Unit && rty != Ty::Error && !terminates {
+            self.error(
+                codes::MISSING_RETURN,
+                format!(
+                    "closure must return a value of type `{}` on all paths",
+                    self.ty_display(rty)
+                ),
+                span,
+            );
+        }
+        self.pop_scope();
+        self.pop_scope();
+        let frame = self.closure_frames.pop().expect("pushed above");
+        self.current_ret = saved_ret;
+        self.model.closures.insert(
+            id,
+            ClosureInfo {
+                captures: frame.captures,
+                self_symbol,
+                params: ptys,
+                ret: rty,
+                ty,
+                escapes: Vec::new(),
+            },
+        );
+        ty
+    }
+
+    /// Records an escape of the closure value `e` denotes, when it is a closure literal or an immutable binding
+    /// initialized with one (escape metadata; no effect on typing).
+    fn note_escape(&mut self, e: &Expr, kind: EscapeKind) {
+        let lit = match e {
+            Expr::Closure { id, .. } => Some(*id),
+            Expr::Name(ident) => self
+                .model
+                .uses
+                .get(&ident.id)
+                .and_then(|s| self.closure_bound.get(s))
+                .copied(),
+            _ => None,
+        };
+        if let Some(info) = lit.and_then(|l| self.model.closures.get_mut(&l)) {
+            info.escapes.push(EscapeSite {
+                kind,
+                span: e.span(),
+            });
+        }
+    }
+
+    fn note_escapes(&mut self, es: &[Expr], kind: EscapeKind) {
+        for e in es {
+            self.note_escape(e, kind);
         }
     }
 
@@ -4431,7 +4814,7 @@ impl Analyzer {
 
     fn infer_name(&mut self, ident: &Ident) -> Ty {
         // Lexical resolution: local → parameter → top-level `const` → top-level function → native.
-        match self.resolve(&ident.name) {
+        match self.resolve(&ident.name, ident.span) {
             Some(res) => {
                 if self.const_depth > 0 && !res.is_global_const {
                     self.error(
@@ -4517,7 +4900,7 @@ impl Analyzer {
         // A name with explicit type arguments resolves in the call-position order: the innermost lexical binding
         // (which takes no type arguments), then a top-level function, then a top-level const — so a generic
         // function wins over a same-named const, as `name::<T>(…)` does.
-        if let Some(res) = self.resolve_local(&name.name) {
+        if let Some(res) = self.resolve_local(&name.name, name.span) {
             // A binding shadows a same-named function; a value takes no type arguments.
             self.model.uses.insert(name.id, res.symbol);
             self.error(
@@ -4537,7 +4920,7 @@ impl Analyzer {
                     ),
                     name.span,
                 );
-            } else if let Some(res) = self.resolve(&name.name) {
+            } else if let Some(res) = self.resolve(&name.name, name.span) {
                 // A top-level const: a value, which takes no type arguments.
                 self.model.uses.insert(name.id, res.symbol);
                 self.error(
@@ -4905,8 +5288,9 @@ impl Analyzer {
                 return NPat::Variant(tag as u16, Vec::new());
             }
         }
-        // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param.
-        if let Some(res) = self.resolve(&ident.name) {
+        // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param. A pure
+        // lookup: a binding pattern that shadows an outer `let` references nothing.
+        if let Some(res) = self.lookup_pattern_const(&ident.name, ident.span) {
             if self.model.symbol(res.symbol).kind == SymbolKind::Const {
                 if ety != Ty::Error && res.ty != Ty::Error && res.ty != ety {
                     self.error(
@@ -5080,7 +5464,7 @@ impl Analyzer {
         // parameter named like the callee shadows every top-level function of that name: a binding of a
         // function type is called through its value; any other binding is not callable (`E0007`) — there is
         // never a fallback to a same-named top-level function.
-        if let Some(res) = self.resolve_local(&callee.name) {
+        if let Some(res) = self.resolve_local(&callee.name, callee.span) {
             self.model.uses.insert(callee.id, res.symbol);
             if !type_args.is_empty() {
                 self.error(
@@ -5167,7 +5551,7 @@ impl Analyzer {
         }
         // A top-level `const` (never of a function type: a function value is not a constant expression) is
         // not callable — report it loudly rather than silently falling through to a native builtin.
-        if let Some(res) = self.resolve(&callee.name) {
+        if let Some(res) = self.resolve(&callee.name, callee.span) {
             self.model.uses.insert(callee.id, res.symbol);
             self.error(
                 codes::NOT_CALLABLE,
@@ -7968,6 +8352,22 @@ mod tests {
                         }
                     }
                 }
+                Expr::Closure {
+                    id,
+                    name,
+                    params,
+                    body,
+                    ..
+                } => {
+                    out.push(*id);
+                    if let Some(n) = name {
+                        out.push(n.id);
+                    }
+                    for p in params {
+                        out.push(p.name.id);
+                    }
+                    walk_block(body, out);
+                }
             }
         }
         fn walk_pattern(p: &Pattern, out: &mut Vec<NodeId>) {
@@ -8258,6 +8658,174 @@ mod tests {
         assert!(
             analysis.model.is_some(),
             "a warning must not suppress the model"
+        );
+    }
+}
+
+#[cfg(test)]
+mod closure_tests {
+    use super::*;
+
+    fn analyze_with(src: &str, limits: ClosureLimits) -> Analysis {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.closure_limits = limits;
+        a.run(&p.program);
+        let model = if a.diags.has_errors() {
+            None
+        } else {
+            Some(a.model)
+        };
+        Analysis {
+            diagnostics: a.diags,
+            model,
+        }
+    }
+
+    fn ids(src: &str, limits: ClosureLimits) -> Vec<String> {
+        analyze_with(src, limits).diagnostics.semantic_ids()
+    }
+
+    fn model(src: &str) -> SemanticModel {
+        analyze_with(src, ClosureLimits::DEFAULT)
+            .model
+            .expect("a valid program")
+    }
+
+    fn the_closures(m: &SemanticModel) -> Vec<&ClosureInfo> {
+        let mut v: Vec<(&NodeId, &ClosureInfo)> = m.closures.iter().collect();
+        v.sort_by_key(|(id, _)| id.0);
+        v.into_iter().map(|(_, c)| c).collect()
+    }
+
+    #[test]
+    fn the_closure_limits_have_their_specified_defaults() {
+        assert_eq!(ClosureLimits::DEFAULT.max_captures_per_closure, 256);
+        assert_eq!(ClosureLimits::DEFAULT.max_closure_nesting, 64);
+        assert_eq!(ClosureLimits::DEFAULT.max_capture_analysis_work, 1 << 20);
+    }
+
+    /// A closure capturing `n` distinct `let` bindings.
+    fn capturing(n: usize) -> String {
+        let mut s = String::from("fn main() {\n");
+        for i in 0..n {
+            s.push_str(&format!("    let v{i} = {i}\n"));
+        }
+        s.push_str("    let f = fn() -> Int {\n        let t = 0");
+        for i in 0..n {
+            s.push_str(&format!(" + v{i}"));
+        }
+        s.push_str("\n        return t\n    }\n}\n");
+        s
+    }
+
+    #[test]
+    fn captures_per_closure_are_limited_exactly_at_the_default() {
+        assert!(ids(&capturing(256), ClosureLimits::DEFAULT).is_empty());
+        assert_eq!(
+            ids(&capturing(257), ClosureLimits::DEFAULT),
+            vec!["semantic:E0033".to_string()]
+        );
+        let m = model(&capturing(256));
+        assert_eq!(the_closures(&m)[0].captures.len(), 256);
+    }
+
+    /// `depth` closure literals nested in one another.
+    fn nested(depth: usize) -> String {
+        format!(
+            "fn main() {{\n    let f = {}1\n{}}}\n",
+            "fn() -> Int {\n let g = ".repeat(depth),
+            " return 1\n }\n".repeat(depth)
+        )
+    }
+
+    #[test]
+    fn closure_nesting_is_limited_exactly_at_the_default() {
+        assert!(ids(&nested(64), ClosureLimits::DEFAULT).is_empty());
+        assert_eq!(
+            ids(&nested(65), ClosureLimits::DEFAULT),
+            vec!["semantic:E0033".to_string()]
+        );
+    }
+
+    #[test]
+    fn capture_analysis_work_is_charged_exactly() {
+        // fn main() { let a = 1; let f = fn() -> Int { return a } }: inside the body, `a` crosses one boundary
+        // (2 units) and is captured (1 unit): 3 units in total.
+        let src = "fn main() {\n    let a = 1\n    let f = fn() -> Int { return a }\n}\n";
+        let lim = |w: u64| ClosureLimits {
+            max_capture_analysis_work: w,
+            ..ClosureLimits::DEFAULT
+        };
+        assert!(ids(src, lim(3)).is_empty());
+        assert_eq!(ids(src, lim(2)), vec!["semantic:E0033".to_string()]);
+        // Two levels: the inner use crosses two boundaries (3 units) and is captured by both closures (2 units),
+        // the outer closure's own name lookup of `g` is local (1 unit): 6 units.
+        let src2 = "fn main() {\n    let a = 1\n    let f = fn() -> Int {\n        let g = fn() -> Int { return a }\n        return g()\n    }\n}\n";
+        assert!(ids(src2, lim(6)).is_empty());
+        assert_eq!(ids(src2, lim(5)), vec!["semantic:E0033".to_string()]);
+        // A lookup that finds no local binding (a top-level function here) is charged too: 1 unit.
+        let src3 = "fn top() -> Int { return 1 }\nfn main() {\n    let f = fn() -> Int { return top() }\n}\n";
+        assert!(ids(src3, lim(1)).is_empty());
+        assert_eq!(ids(src3, lim(0)), vec!["semantic:E0033".to_string()]);
+        // Outside closures nothing is charged.
+        assert!(ids("fn main() { let a = 1; let b = a }", lim(0)).is_empty());
+    }
+
+    #[test]
+    fn a_nested_closure_captures_through_every_enclosing_closure() {
+        let m = model(
+            "fn main() {\n    let a = 1\n    let b = 2\n    let f = fn() -> Int {\n        let g = fn() -> Int { return a + b }\n        return g()\n    }\n}\n",
+        );
+        let cs = the_closures(&m);
+        let names = |c: &ClosureInfo| -> Vec<String> {
+            c.captures
+                .iter()
+                .map(|s| m.symbol(*s).name.clone())
+                .collect()
+        };
+        // The outer literal (smaller node id is the inner one, created first) — find by capture count.
+        assert!(cs.iter().all(|c| names(c) == vec!["a", "b"]), "{cs:?}");
+    }
+
+    #[test]
+    fn local_constants_and_top_level_items_are_not_captured() {
+        let m = model(
+            "const K = 1\nfn top() -> Int { return 2 }\nfn main() {\n    const L = 3\n    let f = fn() -> Int { return K + L + top() }\n}\n",
+        );
+        assert!(the_closures(&m)[0].captures.is_empty());
+    }
+
+    #[test]
+    fn the_own_name_is_bound_inside_the_body_only() {
+        let m = model("fn main() {\n    let f = fn me() -> Int { return 1 }\n}\n");
+        assert!(the_closures(&m)[0].self_symbol.is_some());
+        assert_eq!(
+            ids(
+                "fn main() {\n    let f = fn me() -> Int { return 1 }\n    let g = me\n}\n",
+                ClosureLimits::DEFAULT
+            ),
+            vec!["semantic:E0006".to_string()]
+        );
+    }
+
+    #[test]
+    fn escape_sites_are_recorded() {
+        let m = model(
+            "record Box { f: fn() -> Int }\nfn take(f: fn() -> Int) -> Int { return f() }\nfn mk() -> fn() -> Int {\n    let f = fn() -> Int { return 1 }\n    let b = Box { f: f }\n    let x = take(f)\n    return f\n}\nfn main() {}\n",
+        );
+        let kinds: Vec<EscapeKind> = the_closures(&m)[0].escapes.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EscapeKind::StoredInComposite,
+                EscapeKind::PassedAsArgument,
+                EscapeKind::Returned
+            ]
         );
     }
 }

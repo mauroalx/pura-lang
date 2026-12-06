@@ -1,0 +1,5 @@
+fn g<T>(x: T) -> T {
+    let f = fn() -> Int { return 1 }
+    return x
+}
+fn main() {}

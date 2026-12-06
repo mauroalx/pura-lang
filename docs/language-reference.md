@@ -319,10 +319,11 @@ indirect calls are described in §13. A runnable example is
 [`examples/generics.pr`](../examples/generics.pr). See [`known-limitations.md`](known-limitations.md)
 (KL-A1-06).
 
-## 13. Function types, function values and indirect calls (Alpha A2, in progress — EXPERIMENTAL)
+## 13. Function types, function values, closures and indirect calls (Alpha A2, in progress — EXPERIMENTAL)
 
 This section describes the part of functions-as-values that is implemented: function types, the values of
-top-level functions, and calls through a function value. Closure literals are **not** implemented yet (§13.6).
+top-level functions, closure literals that capture immutable bindings, and calls through a function value.
+Capturing a `var` and closures inside generic functions are **not** implemented yet (§13.7).
 
 ### 13.1 Function types
 
@@ -387,16 +388,49 @@ A function value prints as its static type, inside angle brackets: `print(inc)` 
 name or address is shown. Records and enums holding function values print and compare structurally, with the
 function leaves treated as above.
 
-### 13.5 Compatibility note
+### 13.5 Closures
+
+A **closure literal** is `fn(params) -> R { body }` in expression position; without `-> R` it returns `Unit`, and
+every parameter type is written. Its type is `fn(param types) -> R`, and it is called like any function value:
+
+```
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    return fn(x: Int) -> Int { return x + n }
+}
+fn main() {
+    let add5 = make_adder(5)
+    print(add5(10))          // 15
+}
+```
+
+A name used in the body that is a local or parameter of an enclosing function or closure is **captured**: the
+closure keeps a copy of its value, taken when the closure is created. A captured binding cannot be assigned in the
+body (`E0012`). A closure nested in another captures through it, so a name may come from any enclosing level.
+Top-level functions and constants, and local constants, are not captured; they are used directly. `return` in
+the body returns from the closure. Each evaluation of a literal creates a **new closure**: two evaluations are
+unequal under `==` even when nothing is captured, a copy of a closure equals it, and a closure never equals a
+top-level function value. A closure prints like any function value (`<fn(Int) -> Int>`).
+
+A literal may name itself, `fn name(params) -> R { body }`: inside the body only, `name` is an immutable binding
+whose value is the closure being called, so the closure can call itself (`let fact = fn f(n: Int) -> Int { … f(n -
+1) … }`). Outside the body the name is not bound (`E0006`).
+
+A literal directly followed by `(` on its line is a syntax error (`S0012`): parenthesize it to call it,
+`(fn(x: Int) -> Int { return x * 2 })(21)`. A statement cannot start with `fn` (`S0013`); a local function is a
+binding of a literal, `let helper = fn(…) { … }`. A literal is not a constant expression (`E0020`).
+
+Limits: a closure captures at most 256 bindings, and at most 64 literals may enclose one another (`E0033`).
+
+### 13.6 Compatibility note
 
 Before this change, a call `f(…)` reached the top-level function `f` even when a local or parameter named `f`
 was in scope. It now resolves to the binding: a non-function binding is `E0007`; a binding of a function type is
 called. This is the only behavior change for previously accepted programs.
 
-### 13.6 Limitations
+### 13.7 Limitations
 
-Closure literals (`fn(x: Int) -> Int { … }` in expression position) are not implemented yet and are rejected
-as before (`S0004`); `|x|` remains a lexical error (`L0005`). Function types that mention a type parameter
+A closure cannot capture a `var` binding yet, and a closure literal inside a generic function is not supported yet
+(`E0031`); `|x|` remains a lexical error (`L0005`). Function types that mention a type parameter
 (`fn(T) -> T` inside a generic declaration) and generic function values whose type arguments mention a type
 parameter are not supported yet (`E0031`). Very long expressions and assignment paths are bounded by the
 register, instruction and verifier budgets. See [`known-limitations.md`](known-limitations.md) (KL-A2-01 to
