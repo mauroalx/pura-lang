@@ -1,0 +1,3 @@
+// Ordering values of an open function type is rejected (function types are not Comparable).
+fn order<T>(f: fn(T) -> T, g: fn(T) -> T) -> Bool { return f < g }
+fn main() {}

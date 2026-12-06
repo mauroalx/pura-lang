@@ -9517,4 +9517,26 @@ mod ff_recursion_tests {
             a.caps_work
         );
     }
+
+    #[test]
+    fn a_second_captured_var_of_the_same_recursive_record_reports_nothing_more() {
+        // The second binding finds `A` already classified; the memoized result keeps its "recursive" mark, so neither
+        // binding adds a diagnostic to the program's E0024.
+        let src = "record A { n: Int, a: A }\n\
+            fn mk(v: A, w: A) -> fn() -> Int {\n    var y = v\n    var z = w\n    return fn() -> Int { return y.n + z.n }\n}\nfn main() {}\n";
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors());
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        let ids = a.diags.semantic_ids();
+        assert!(ids.iter().any(|i| i == "semantic:E0024"), "{ids:?}");
+        assert!(
+            !ids.iter()
+                .any(|i| i == "semantic:E0032" || i == "semantic:E0031"),
+            "{ids:?}"
+        );
+    }
 }

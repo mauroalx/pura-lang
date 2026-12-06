@@ -2529,3 +2529,32 @@ fn the_type_parameter_limit_has_a_supported_ceiling() {
         Err(VerifyError::TooManyTypeParams { .. })
     ));
 }
+
+#[test]
+fn the_type_parameter_ceiling_is_checked_before_module_work() {
+    // A module whose only function has no code fails the first module-dependent check (`EmptyFunctionCode`). An L1
+    // configuration above its ceiling is reported instead — the configuration is validated before any module work.
+    let bad = module(
+        vec![],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, vec![])],
+    );
+    assert!(matches!(
+        run(&bad, &VerifyLimits::default()).0,
+        Err(VerifyError::EmptyFunctionCode { func: 0 })
+    ));
+    for n in [17, u32::MAX] {
+        let lim = VerifyLimits {
+            max_type_params_per_decl: n,
+            ..VerifyLimits::default()
+        };
+        assert_eq!(
+            run(&bad, &lim).0,
+            Err(VerifyError::UnsupportedLimit {
+                what: "max_type_params_per_decl",
+                configured: u64::from(n),
+                supported_max: 16
+            })
+        );
+    }
+}
