@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn inserts_and_lookups_match_a_hash_map_across_checkpoints() {
+    fn inserts_and_lookups_match_a_hash_map_across_flattenings() {
         let regs: Vec<u32> = (0..40).chain([1_000, u32::MAX - 1, u32::MAX]).collect();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         for _ in 0..50 {
