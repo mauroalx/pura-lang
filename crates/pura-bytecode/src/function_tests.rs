@@ -2412,3 +2412,6 @@ fn function_freedom_is_charged_to_l9_exactly() {
 
 #[path = "function_tests/generic_values.rs"]
 mod generic_values;
+
+#[path = "function_tests/cell_negatives.rs"]
+mod cell_negatives;

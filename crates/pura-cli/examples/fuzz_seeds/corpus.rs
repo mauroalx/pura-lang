@@ -406,6 +406,57 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         enc(&cell_in_value_slot),
         Expect::Verify("CellMisuse"),
     ));
+    // A cell whose element is a closed instance with a function argument (`Box<fn() -> Int>`), named by the closed table.
+    let mut closed_fn_cell = module(vec![
+        main_with(
+            vec![
+                Instr::MakeFunc {
+                    dst: Reg(0),
+                    func: FuncIdx(1),
+                    targs: vec![],
+                },
+                Instr::NewRecord {
+                    dst: Reg(1),
+                    ty: TypeRef::Instance(1),
+                    field_regs: vec![Reg(0)],
+                },
+                Instr::CellNew {
+                    dst: Reg(2),
+                    src: Reg(1),
+                    ty: TypeRef::Instance(1),
+                },
+                ret.clone(),
+            ],
+            3,
+        ),
+        func(
+            "k",
+            vec![],
+            int(),
+            1,
+            vec![load.clone(), Instr::Return { src: Some(Reg(0)) }],
+        ),
+    ]);
+    closed_fn_cell.type_defs = vec![TypeDef::Record {
+        name: "Box".into(),
+        params: vec![pura_bytecode::CapabilityBits::empty()],
+        fields: vec![("v".into(), TypeExpr::Param(0))],
+    }];
+    closed_fn_cell.closed = vec![
+        ClosedEntry::Func(FuncTypeEntry {
+            params: vec![],
+            ret: ClosedArg::Prim(PrimTy::Int),
+        }),
+        ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![ClosedArg::Ref(0)],
+        }),
+    ];
+    out.push((
+        "cell_of_closed_instance_with_function",
+        enc(&closed_fn_cell),
+        Expect::Verify("CellNotFunctionFree"),
+    ));
     let mut open_entry = module(vec![main_with(vec![ret.clone()], 1)]);
     open_entry.functions[0].type_exprs = vec![TypeExpr::Param(0)];
     out.push((

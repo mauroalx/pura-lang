@@ -47,7 +47,7 @@ The same example also writes hand-constructed **malformed and boundary seeds** (
 required outcome checked by `fuzz_seed_corpus`: an invalid function kind or capture-slot kind byte, a plain function
 with captures, `MakeClosure` on a plain function, a direct `Call` of a closure body, `MakeFunc` of a closure body,
 `GetCapture` outside a closure, cell misuse (a cell used as a value or placed in a value slot), a cell of function
-type, an open entry in a non-generic function's type table, function-type confusion (`CallIndirect` on an `Int`, a
+type or of a closed instance with a function argument, an open entry in a non-generic function's type table, function-type confusion (`CallIndirect` on an `Int`, a
 construction naming a function type), type expressions at exactly the node budget and one node over, and a shared
 closed function-type DAG at the depth limit.
 

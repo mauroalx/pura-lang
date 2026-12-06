@@ -158,7 +158,7 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
     let host = NativeHost::with_print();
     let reg = host.registry();
     let seeds = corpus::malformed();
-    assert_eq!(seeds.len(), 16);
+    assert_eq!(seeds.len(), 17);
     for (name, bytes, expect) in seeds {
         match (decode(&bytes), expect) {
             (Err(e), corpus::Expect::Decode(want)) => {
