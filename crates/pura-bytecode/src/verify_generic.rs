@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::verify::{ValTy, VerifyError, VerifyLimits};
 use crate::{
-    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, FuncTypeEntry, FunctionKind,
-    InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, FuncTypeEntry, FunctionChunk,
+    FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
 };
 
 // ---- Aggregate budgets ----------------------------------------------------------------------------
@@ -44,6 +44,8 @@ pub(crate) struct Budget<'l> {
     pub(crate) l7: u64,
     pub(crate) l9: u64,
     pub(crate) l10: u64,
+    /// Whole-body scans performed by [`body_uses_load_self`] (a statistic, not a limit).
+    pub(crate) body_scans: u64,
 }
 
 /// Add `n` to `counter` if the result stays within `max`; otherwise fail with `err` (no wrap, no partial
@@ -66,6 +68,7 @@ impl<'l> Budget<'l> {
             l7: 0,
             l9: 0,
             l10: 0,
+            body_scans: 0,
         }
     }
 
@@ -345,6 +348,9 @@ pub(crate) struct Prepass {
     pub(crate) gcalls: Vec<Vec<usize>>,
     /// Per function: the pcs of every `MakeFunc` (generic or not).
     pub(crate) fvals: Vec<Vec<usize>>,
+    /// Per function: whether its body contains `LoadSelf` (R10: its executable instances need their signature
+    /// identity). Determined once per function here, so the closure never rescans a body per instance.
+    pub(crate) load_self: Vec<bool>,
     /// The distinct serialized instance ids named by `TypeRef::Instance` constructions (closure root R4).
     pub(crate) inst_roots: Vec<u32>,
 }
@@ -494,6 +500,7 @@ pub(crate) fn prepass(
     let mut opens = Vec::with_capacity(module.functions.len());
     let mut gcalls = Vec::with_capacity(module.functions.len());
     let mut fvals = Vec::with_capacity(module.functions.len());
+    let mut load_self = Vec::with_capacity(module.functions.len());
     for (fi, f) in module.functions.iter().enumerate() {
         let fi32 = fi as u32;
         let scope = f.generic_params.len();
@@ -656,13 +663,22 @@ pub(crate) fn prepass(
         opens.push(f_opens);
         gcalls.push(f_gcalls);
         fvals.push(f_fvals);
+        load_self.push(body_uses_load_self(f, budget));
     }
     Ok(Prepass {
         opens,
         gcalls,
         fvals,
+        load_self,
         inst_roots,
     })
+}
+
+/// Whether `f`'s body contains `LoadSelf`: one linear scan of the body (bounded by the total-instruction limit
+/// checked before verification), counted in [`Budget::body_scans`]. Called once per function, by the pre-pass.
+pub(crate) fn body_uses_load_self(f: &FunctionChunk, budget: &mut Budget) -> bool {
+    budget.body_scans = budget.body_scans.saturating_add(1);
+    f.code.iter().any(|i| matches!(i, Instr::LoadSelf { .. }))
 }
 
 /// Rejects, after the structural pre-pass, every construct this build recognizes in the format but does not
@@ -1525,8 +1541,9 @@ pub(crate) fn build_closure(
                     let c = subst_canon(&mut fz, t, &targs, budget)?;
                     cl.push_canon(c);
                 }
-                // `LoadSelf` in this executable instance yields its plain function value, typed `Sig(f, τ)`.
-                if f.code.iter().any(|i| matches!(i, Instr::LoadSelf { .. })) {
+                // `LoadSelf` in this executable instance yields its plain function value, typed `Sig(f, τ)`. Whether
+                // the body uses it was recorded once per function by the pre-pass (no per-instance rescan).
+                if pre.load_self[fi as usize] {
                     let sig = intern_sig(&mut fz, f, &targs, budget)?;
                     cl.push_inst(sig);
                 }

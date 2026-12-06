@@ -1354,3 +1354,69 @@ fn signature_identities_are_interned_only_on_demand_at_the_exact_depth_limit() {
         Err(VerifyError::InstantiationTooDeep)
     );
 }
+
+// ---- The closure never rescans a function body per executable instance --------------------------------------
+
+/// `Box<T> { v: T }`; `g<T>()` with a body of `body_len` instructions (no `LoadSelf`); `main` calls `g` with `m`
+/// distinct closed type arguments `Box^i<Int>` (i = 0 … m − 1): `m` executable instances of one body.
+fn many_instances_module(m: usize, body_len: usize) -> BytecodeModule {
+    let mut main_code = Vec::new();
+    for i in 0..m {
+        let mut t = int();
+        for _ in 0..i {
+            t = app(0, vec![t]);
+        }
+        main_code.push(Instr::Call {
+            func: FuncIdx(1),
+            base: Reg(0),
+            argc: 0,
+            dst: Reg(0),
+            targs: vec![t],
+        });
+    }
+    main_code.push(ret_unit());
+    let mut g_code: Vec<Instr> = (0..body_len)
+        .map(|_| Instr::Move {
+            dst: Reg(0),
+            src: Reg(0),
+        })
+        .collect();
+    g_code.insert(
+        0,
+        Instr::LoadConst {
+            dst: Reg(0),
+            k: ConstIdx(0),
+        },
+    );
+    g_code.push(ret_unit());
+    let mut g = plain("g", vec![], unit(), 1, g_code);
+    g.generic_params = vec![CapabilityBits::empty()];
+    let mut module = module(
+        vec![TypeDef::Record {
+            name: "Box".into(),
+            params: vec![CapabilityBits::empty()],
+            fields: vec![("v".into(), TypeExpr::Param(0))],
+        }],
+        vec![],
+        vec![plain("main", vec![], unit(), 1, main_code), g],
+    );
+    module.consts.intern(Const::Int(1));
+    module
+}
+
+#[test]
+fn function_bodies_are_scanned_once_per_function_not_per_instance() {
+    // The closure processes every executable instance (its per-instance, charged work grows with their number),
+    // but whether a body uses `LoadSelf` is determined once per function by the pre-pass: the number of whole-body
+    // scans equals the number of functions (2) whatever the number of instances.
+    let (r1, s1) = run(&many_instances_module(1, 2000), &VerifyLimits::default());
+    let (r24, s24) = run(&many_instances_module(24, 2000), &VerifyLimits::default());
+    assert_eq!((r1, r24), (Ok(()), Ok(())));
+    assert!(
+        s24.l7_after_closure > s1.l7_after_closure,
+        "the closure processed more instances: {} vs {}",
+        s24.l7_after_closure,
+        s1.l7_after_closure
+    );
+    assert_eq!((s1.body_scans, s24.body_scans), (2, 2));
+}

@@ -883,6 +883,9 @@ pub(crate) struct PhaseStats {
     pub(crate) l7: u64,
     pub(crate) l9: u64,
     pub(crate) l10: u64,
+    /// Whole-body scans of function code performed outside the per-instruction analyses (evidence that no scan
+    /// is repeated per executable instance: one per function).
+    pub(crate) body_scans: u64,
 }
 
 pub(crate) fn verify_impl<'a>(
@@ -938,6 +941,7 @@ pub(crate) fn verify_impl<'a>(
     stats.l7 = budget.l7;
     stats.l9 = budget.l9;
     stats.l10 = budget.l10;
+    stats.body_scans = budget.body_scans;
     let (frozen, signatures, sig_ids, func_types) = result?;
     Ok(Verified {
         module,
@@ -1038,8 +1042,8 @@ fn verify_generic_and_functions(
             }
         }
     }
-    for (fi, f) in module.functions.iter().enumerate() {
-        if f.code.iter().any(|i| matches!(i, Instr::LoadSelf { .. })) {
+    for (fi, uses) in pre.load_self.iter().enumerate() {
+        if *uses {
             needs_sig[fi] = true;
         }
     }
