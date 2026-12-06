@@ -1,0 +1,7 @@
+// Making a value of a function whose parameter type is at the depth limit needs a signature one level deeper
+// (33): rejected where the value is made.
+record B<T> { v: T }
+fn f(x: B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int { return 7 }
+fn main() {
+    let g = f
+}

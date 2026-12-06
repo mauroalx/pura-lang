@@ -1,0 +1,10 @@
+// A field suffix may start on the next line: the chain continues.
+record P { q: Q }
+record Q { v: Int }
+fn main() {
+    let p = P { q: Q { v: 3 } }
+    let z = p
+        .q
+        .v
+    print(z)
+}

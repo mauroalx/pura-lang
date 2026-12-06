@@ -360,15 +360,19 @@ of `f(a)`), and a postfix chain binds tighter than unary operators (`-f(x)` is `
 evaluated first, then the arguments from left to right. Calling a value whose type is not a function type is
 `E0007`; the argument count and types must match the function type (`E0008`, `E0009`).
 
-A bare name in call position is resolved **lexically**, exactly like the same name in value position: the
-innermost binding wins — a local or parameter, then a top-level constant or function, then a native. A local or
+A bare name in call position is resolved **lexically** first: the innermost local or parameter wins. A local or
 parameter of a function type is called through its value, and it shadows a top-level function of the same name;
 a local or parameter of any other type is **not callable** (`E0007`) even when a top-level function has the same
-name.
+name. Without such a binding, a call resolves to a top-level function, then a top-level constant (never callable:
+`E0007`), then a native. In value position, a top-level constant comes before a top-level function. The only
+top-level names that can coincide are a constant and a generic function; then `id(1)` calls the function and `id`
+is the constant. A name with explicit type arguments, `id::<Int>`, called or not, resolves like a call: a local or
+parameter named `id` takes no type arguments (`E0031`); otherwise the function comes before the constant.
 
-A `(` on the line after a bare function name still calls it (`f` + newline + `(41)` is the call `f(41)`, as
-before). After any other postfix expression, a `(` on the next line starts a new statement: a call suffix on a
-call result, a field or a parenthesized expression must begin on the same line.
+A `(` on the line after a bare function name — with or without type arguments — still calls it (`f` + newline +
+`(41)` is the call `f(41)`, as before). After any other postfix expression, a `(` on the next line starts a new
+statement: a call suffix on a call result, a field or a parenthesized expression must begin on the same line. A
+`.field` suffix may continue on the next line.
 
 ### 13.4 Equality and printing
 

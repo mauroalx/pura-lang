@@ -1295,3 +1295,62 @@ fn a_generated_instance_charges_l5_and_the_same_serialized_instance_does_not() {
     // The decoder sees only the serialized type expressions (the generated entry does not exist on the wire).
     assert_eq!(decoded_l5, ss.l5);
 }
+
+// ---- Demand-driven signature identities: exact L4 boundaries ----------------------------------------------
+
+/// `Box<T> { v: T }`; `main` (optionally making a value of `f`); `f(x: Box^k<Int>)`, optionally using `LoadSelf`.
+fn depth_module(k: usize, make_value: bool, load_self: bool) -> BytecodeModule {
+    let mut ty = int();
+    for _ in 0..k {
+        ty = app(0, vec![ty]);
+    }
+    let mut main_code = Vec::new();
+    if make_value {
+        main_code.push(make_func(0, 1, vec![]));
+    }
+    main_code.push(ret_unit());
+    let mut f_code = Vec::new();
+    if load_self {
+        f_code.push(Instr::LoadSelf { dst: Reg(1) });
+    }
+    f_code.push(ret_unit());
+    module(
+        vec![TypeDef::Record {
+            name: "Box".into(),
+            params: vec![CapabilityBits::empty()],
+            fields: vec![("v".into(), TypeExpr::Param(0))],
+        }],
+        vec![],
+        vec![
+            plain("main", vec![], unit(), 1, main_code),
+            plain("f", vec![ty], unit(), 2, f_code),
+        ],
+    )
+}
+
+#[test]
+fn signature_identities_are_interned_only_on_demand_at_the_exact_depth_limit() {
+    let l4 = |d: u32| VerifyLimits {
+        max_instantiation_depth: d,
+        ..VerifyLimits::default()
+    };
+    // A parameter type at the limit (3) is accepted when `f` is only a function: no signature identity exists.
+    assert_eq!(run(&depth_module(3, false, false), &l4(3)).0, Ok(()));
+    // Making a value of `f` needs `Sig(f)` = `fn(Box^3<Int>) -> Unit`, one level deeper (4): rejected at 3,
+    // accepted at 4. The same through `LoadSelf` alone (no `MakeFunc` anywhere).
+    for (value, this) in [(true, false), (false, true)] {
+        assert_eq!(
+            run(&depth_module(3, value, this), &l4(3)).0,
+            Err(VerifyError::InstantiationTooDeep),
+            "make_value={value} load_self={this}"
+        );
+        assert_eq!(run(&depth_module(3, value, this), &l4(4)).0, Ok(()));
+        // A parameter one level shallower puts the signature exactly at the limit: accepted.
+        assert_eq!(run(&depth_module(2, value, this), &l4(3)).0, Ok(()));
+    }
+    // The parameter type itself one past the limit is rejected whether or not a value is made.
+    assert_eq!(
+        run(&depth_module(4, false, false), &l4(3)).0,
+        Err(VerifyError::InstantiationTooDeep)
+    );
+}

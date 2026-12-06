@@ -4313,7 +4313,10 @@ impl Analyzer {
                 name.span,
             );
         }
-        if let Some(res) = self.resolve(&name.name) {
+        // A name with explicit type arguments resolves in the call-position order: the innermost lexical binding
+        // (which takes no type arguments), then a top-level function, then a top-level const — so a generic
+        // function wins over a same-named const, as `name::<T>(…)` does.
+        if let Some(res) = self.resolve_local(&name.name) {
             // A binding shadows a same-named function; a value takes no type arguments.
             self.model.uses.insert(name.id, res.symbol);
             self.error(
@@ -4331,6 +4334,14 @@ impl Analyzer {
                         "function `{}` is not generic and takes no type arguments",
                         name.name
                     ),
+                    name.span,
+                );
+            } else if let Some(res) = self.resolve(&name.name) {
+                // A top-level const: a value, which takes no type arguments.
+                self.model.uses.insert(name.id, res.symbol);
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!("`{}` is a value and takes no type arguments", name.name),
                     name.span,
                 );
             } else {

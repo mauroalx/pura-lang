@@ -1,0 +1,8 @@
+// A name with explicit type arguments followed by `(` on the next line is still the named call (the M0 rule for
+// bare-name callees).
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let y = id::<Int>
+    (5)
+    print(y)
+}

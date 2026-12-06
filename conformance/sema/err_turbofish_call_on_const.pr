@@ -1,0 +1,5 @@
+// A top-level constant with no same-named function is not callable, with or without type arguments.
+const k: Int = 1
+fn main() {
+    print(k::<Int>(1))
+}

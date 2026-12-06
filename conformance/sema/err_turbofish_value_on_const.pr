@@ -1,0 +1,5 @@
+// A top-level constant with no same-named function: a value takes no type arguments.
+const k: Int = 1
+fn main() {
+    let v = k::<Int>
+}

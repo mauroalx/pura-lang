@@ -1,0 +1,8 @@
+// A parameter shadows a same-named generic function for a name with explicit type arguments.
+fn id<T>(x: T) -> T { return x }
+fn g(id: Int) {
+    let v = id::<Int>
+}
+fn main() {
+    g(1)
+}

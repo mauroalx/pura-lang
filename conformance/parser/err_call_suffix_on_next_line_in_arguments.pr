@@ -1,0 +1,6 @@
+// Inside an argument list, a `(` on the line after a field access does not continue the callee: the argument
+// list expects `)`.
+fn main() {
+    print(r.f
+    (41))
+}

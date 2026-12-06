@@ -1,0 +1,7 @@
+// A function whose parameter type is nested at the depth limit (32) is accepted when it is only called: no
+// signature identity is created for it.
+record B<T> { v: T }
+fn f(x: B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int { return 7 }
+fn main() {
+    print(f(B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }))
+}
