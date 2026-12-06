@@ -71,6 +71,9 @@
 
 ### Fixed (A2 functions, in progress)
 
+- **Constants in match-arm blocks.** A `const` declared inside a block arm of a `match` was never evaluated, so a
+  program using it failed with an internal lowering error (`E0026`). Constant evaluation now visits every block nested
+  in an expression — match-arm blocks and closure bodies — like the statement blocks it already visited.
 - **Stack safety of long chains.** Binary-operator chains (`a + b + …`), field-access chains (`r.a.b.…`) and
   `else if` chains are built by loops and bounded by no syntax-depth level, yet their syntax trees are as deep as
   they are long; parsing (`else if`), semantic analysis, constant evaluation, lowering, AST rendering and AST
