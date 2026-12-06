@@ -372,13 +372,14 @@ fn te_wire(t: &TypeExpr) -> u64 {
 /// and `App`/`Func` nesting stays within L4 (a node at depth `d` is rejected when `d ≥ max_instantiation_depth`,
 /// the decode convention). Each node charges L5 + L10 before its children are examined. A function type may
 /// mention the enclosing declaration's type parameters (an **open** function type); it is substituted like an
-/// application.
+/// application. Returns whether the expression mentions a type parameter, found by this same charged walk.
 fn validate_te(
     te: &TypeExpr,
     scope: usize,
     defs: &[TypeDef],
     budget: &mut Budget,
-) -> Result<(), VerifyError> {
+) -> Result<bool, VerifyError> {
+    let mut open = false;
     let max_depth = budget.limits().max_instantiation_depth;
     let max_fparams = budget.limits().max_function_type_params as usize;
     let mut stack: Vec<(&TypeExpr, u32)> = vec![(te, 0)];
@@ -393,6 +394,7 @@ fn validate_te(
                         what: "type parameter index out of its enclosing scope",
                     });
                 }
+                open = true;
             }
             TypeExpr::App { base, args } => {
                 if depth >= max_depth {
@@ -420,7 +422,7 @@ fn validate_te(
             }
         }
     }
-    Ok(())
+    Ok(open)
 }
 
 /// The structural pre-pass, before any typing: L1 per declaration, the serialized
@@ -471,10 +473,15 @@ pub(crate) fn prepass(
             return Err(VerifyError::TooManyTypeParams { what: "function" });
         }
         // A non-generic function has no type environment to resolve open types against, so its type table may hold
-        // only closed types (used by `CellNew`). Checked before the table is otherwise traversed; every entry is then
-        // validated and charged below like any other, used or not.
-        if f.generic_params.is_empty() && f.type_exprs.iter().any(mentions_param) {
-            return Err(VerifyError::OpenTableInNonGeneric { func: fi as u32 });
+        // only closed types (used by `CellNew`). Every entry, used or not, is validated and charged here, at this stage,
+        // by the walk that also reports whether it mentions a type parameter (each entry is validated first, then its
+        // parameters are refused, as at decode); the table is not walked again below.
+        if f.generic_params.is_empty() {
+            for t in &f.type_exprs {
+                if validate_te(t, usize::MAX, defs, budget)? {
+                    return Err(VerifyError::OpenTableInNonGeneric { func: fi as u32 });
+                }
+            }
         }
         if f.params_ty.len() != f.arity as usize {
             return Err(VerifyError::SignatureArityMismatch {
@@ -500,11 +507,13 @@ pub(crate) fn prepass(
     for (fi, f) in module.functions.iter().enumerate() {
         let fi32 = fi as u32;
         let scope = f.generic_params.len();
+        // A generic function's table is validated here; a non-generic function's was validated above.
+        let table: &[TypeExpr] = if scope == 0 { &[] } else { &f.type_exprs };
         for t in f
             .params_ty
             .iter()
             .chain(std::iter::once(&f.ret_ty))
-            .chain(&f.type_exprs)
+            .chain(table)
             .chain(f.captures.iter().map(|c| &c.ty))
         {
             validate_te(t, scope, defs, budget)?;
@@ -702,23 +711,6 @@ pub(crate) fn prepass(
 pub(crate) fn body_uses_load_self(f: &FunctionChunk, budget: &mut Budget) -> bool {
     budget.body_scans = budget.body_scans.saturating_add(1);
     f.code.iter().any(|i| matches!(i, Instr::LoadSelf { .. }))
-}
-
-/// Whether a (pre-pass validated, depth-bounded) type expression mentions a type parameter. Iterative.
-fn mentions_param(te: &TypeExpr) -> bool {
-    let mut stack: Vec<&TypeExpr> = vec![te];
-    while let Some(t) = stack.pop() {
-        match t {
-            TypeExpr::Prim(_) => {}
-            TypeExpr::Param(_) => return true,
-            TypeExpr::App { args, .. } => stack.extend(args.iter()),
-            TypeExpr::Func { params, ret } => {
-                stack.extend(params.iter());
-                stack.push(ret);
-            }
-        }
-    }
-    false
 }
 
 // ---- Definition graph -----------------------------------------------------------------------------

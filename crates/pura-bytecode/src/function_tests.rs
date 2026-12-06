@@ -2415,3 +2415,59 @@ mod generic_values;
 
 #[path = "function_tests/cell_negatives.rs"]
 mod cell_negatives;
+
+#[test]
+fn a_non_generic_table_is_checked_for_parameters_by_its_charged_walk() {
+    // main's table holds `Box<T>` (2 nodes). The walk that charges the table also finds the parameter: with a node
+    // budget that admits only the application node, the module is refused for the budget before the parameter is
+    // examined; with exactly 2 nodes it is refused for the open entry. A depth violation in the same entry is found
+    // first (the entry is validated, then its parameters refused). The decoder agrees on all three; it reads the `Box`
+    // field type (1 node) and `main`'s return type (1 node) before the table, so its two budgets are 3 and 4.
+    let boxdef = TypeDef::Record {
+        name: "Box".into(),
+        params: vec![CapabilityBits::empty()],
+        fields: vec![("v".into(), TypeExpr::Param(0))],
+    };
+    let with_table = |te: TypeExpr| {
+        let mut main = plain("main", vec![], unit(), 1, vec![ret_unit()]);
+        main.type_exprs = vec![te];
+        module(vec![boxdef.clone()], vec![], vec![main])
+    };
+    let open = with_table(app(0, vec![TypeExpr::Param(0)]));
+    let vl = |n: u64| VerifyLimits {
+        max_type_expr_nodes: n,
+        ..VerifyLimits::default()
+    };
+    let dl = |n: u64| DecodeLimits {
+        max_type_expr_nodes: n,
+        ..DecodeLimits::default()
+    };
+    let bytes = encode(&open).unwrap();
+    assert_eq!(run(&open, &vl(1)).0, Err(VerifyError::TypeExprBudget));
+    assert_eq!(
+        decode_with_limits(&bytes, &dl(3)).unwrap_err(),
+        DecodeError::TypeExprBudget
+    );
+    assert_eq!(
+        run(&open, &vl(2)).0,
+        Err(VerifyError::OpenTableInNonGeneric { func: 0 })
+    );
+    assert_eq!(
+        decode_with_limits(&bytes, &dl(4)).unwrap_err(),
+        DecodeError::OpenTableInNonGeneric
+    );
+    // `Box<Box<…<T>…>>` one level deeper than the depth limit, with the parameter at the bottom.
+    let mut deep = TypeExpr::Param(0);
+    for _ in 0..=VerifyLimits::default().max_instantiation_depth {
+        deep = app(0, vec![deep]);
+    }
+    let deep_m = with_table(deep);
+    assert_eq!(
+        run(&deep_m, &VerifyLimits::default()).0,
+        Err(VerifyError::InstantiationTooDeep)
+    );
+    assert_eq!(
+        decode(&encode(&deep_m).unwrap()).unwrap_err(),
+        DecodeError::InstantiationTooDeep
+    );
+}

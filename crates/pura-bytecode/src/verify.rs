@@ -956,10 +956,6 @@ fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
     }
 }
 
-/// Meets `incoming` into `slot` (intersection semantics over body-written registers), returning
-/// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
-/// A register present on only one side is dropped (uninitialized on the other path); the parameter
-/// baseline is identical on all paths, so it never needs storing.
 /// Every cell element type is function-free: each cell capture slot (in use position, where a type parameter is not
 /// function-free) and each `CellNew` operand (a closed-table entry, or an entry of the function's table).
 fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<(), VerifyError> {
@@ -1003,6 +999,10 @@ fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<
     Ok(())
 }
 
+/// Meets `incoming` into `slot` (intersection semantics over body-written registers), returning
+/// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
+/// A register present on only one side is dropped (uninitialized on the other path); the parameter
+/// baseline is identical on all paths, so it never needs storing.
 fn meet_into(slot: &mut Option<FrameMap>, incoming: &FrameMap) -> bool {
     FrameMap::meet_into(slot, incoming, absty_meet)
 }
