@@ -4,7 +4,7 @@
 //! straight-line code, each state is its predecessor's plus one register, so storing every state as an independent
 //! map retains memory quadratic in the function's length. A [`RegMap`] shares structure instead: a state is a chain
 //! of single-register changes (`Delta` nodes) over a sorted base vector, and a clone is a reference-count bump. A
-//! chain is flattened into a new base after [`CHECKPOINT`] changes, which bounds both the length of a lookup and the
+//! chain is flattened into a new base after [`FLATTEN_AFTER`] changes, which bounds both the length of a lookup and the
 //! depth of a chain (so dropping one never recurses deeply). Joins materialize both sides and intersect them with the
 //! same semantics as before. The map is keyed by the register numbers actually written, never by a register count or
 //! magnitude, so its size stays proportional to the code.
@@ -12,7 +12,7 @@
 use std::rc::Rc;
 
 /// The most changes a chain holds before it is flattened into a new base vector.
-pub(crate) const CHECKPOINT: u32 = 32;
+pub(crate) const FLATTEN_AFTER: u32 = 32;
 
 enum Node<V> {
     /// A complete state: entries sorted by register, each register once.
@@ -83,7 +83,7 @@ impl<V: Copy + PartialEq> RegMap<V> {
         };
         let next = match self.node.take() {
             None => Node::Base(vec![(r, v)]),
-            Some(parent) if depth + 1 < CHECKPOINT => Node::Delta {
+            Some(parent) if depth + 1 < FLATTEN_AFTER => Node::Delta {
                 reg: r,
                 val: v,
                 parent,
@@ -177,7 +177,7 @@ fn materialize<V: Copy>(node: &Node<V>) -> Vec<(u32, V)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RegMap, CHECKPOINT};
+    use super::{RegMap, FLATTEN_AFTER};
     use std::collections::HashMap;
 
     /// A deterministic xorshift generator (no dependency, reproducible).
@@ -248,7 +248,7 @@ mod tests {
             let mut m = RegMap::new();
             let mut h = HashMap::new();
             let mut versions = Vec::new();
-            for step in 0..(3 * CHECKPOINT as usize + 5) {
+            for step in 0..(3 * FLATTEN_AFTER as usize + 5) {
                 let r = regs[rng.below(regs.len() as u64) as usize];
                 let v = (rng.below(4) + 1) as u8;
                 m.insert(r, v);
@@ -296,21 +296,21 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_is_flattened_exactly_at_the_checkpoint() {
+    fn a_chain_is_flattened_exactly_at_the_limit() {
         let mut m: RegMap<u8> = RegMap::new();
         m.insert(0, 1); // a base
-        for i in 1..CHECKPOINT {
+        for i in 1..FLATTEN_AFTER {
             m.insert(i, 1);
             assert!(
                 matches!(m.node.as_deref(), Some(super::Node::Delta { depth, .. }) if *depth == i),
                 "{i}"
             );
         }
-        m.insert(CHECKPOINT, 1); // the change that would make the chain CHECKPOINT long flattens it
+        m.insert(FLATTEN_AFTER, 1); // the change that would make the chain FLATTEN_AFTER long flattens it
         assert!(
-            matches!(m.node.as_deref(), Some(super::Node::Base(e)) if e.len() == CHECKPOINT as usize + 1)
+            matches!(m.node.as_deref(), Some(super::Node::Base(e)) if e.len() == FLATTEN_AFTER as usize + 1)
         );
-        assert_eq!(m.len(), CHECKPOINT as usize + 1);
+        assert_eq!(m.len(), FLATTEN_AFTER as usize + 1);
     }
 
     #[test]
