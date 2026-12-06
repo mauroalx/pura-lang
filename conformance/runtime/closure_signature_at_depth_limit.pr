@@ -1,0 +1,7 @@
+// A closure whose signature is nested exactly at the depth limit (32 = parameter depth 31 + 1) is accepted: its
+// signature identity is established where the closure is made.
+record B<T> { v: T }
+fn main() {
+    let c = fn(x: B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<B<Int>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>) -> Int { return 7 }
+    print(c(B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: B { v: 1 } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }))
+}

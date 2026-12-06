@@ -1611,3 +1611,168 @@ fn work_limit_ceilings_are_enforced_before_any_module_dependent_work() {
         }
     }
 }
+
+// ---- Closures: creation and capture typing ----------------------------------------------------------------------
+
+/// A closure body `() -> Int` with one value slot of type `slot`, returning its capture (read as `slot`).
+fn reading_body(slot: TypeExpr) -> FunctionChunk {
+    let mut f = plain(
+        "body",
+        vec![],
+        slot.clone(),
+        1,
+        vec![
+            Instr::GetCapture {
+                dst: Reg(0),
+                idx: 0,
+            },
+            ret(0),
+        ],
+    );
+    f.kind = FunctionKind::ClosureBody;
+    f.captures = vec![CaptureSlot {
+        kind: CaptureKind::Value,
+        ty: slot,
+    }];
+    f
+}
+fn make_closure(dst: u32, func: u32, caps: Vec<u32>) -> Instr {
+    Instr::MakeClosure {
+        dst: Reg(dst),
+        func: FuncIdx(func),
+        targs: vec![],
+        caps: caps.into_iter().map(Reg).collect(),
+    }
+}
+
+#[test]
+fn a_closure_is_verified_with_its_capture_typed_by_its_slot() {
+    // main { r0 := 7; r1 := closure[r0]; r0 := r1(); return }: the operand has the slot's type; the instance has the
+    // body's signature; `GetCapture` yields the slot's type, which the body returns.
+    let m = module(
+        vec![],
+        vec![],
+        vec![
+            plain(
+                "main",
+                vec![],
+                unit(),
+                2,
+                vec![
+                    Instr::LoadConst {
+                        dst: Reg(0),
+                        k: ConstIdx(0),
+                    },
+                    make_closure(1, 1, vec![0]),
+                    call_ind(0, 0, 1),
+                    ret_unit(),
+                ],
+            ),
+            reading_body(int()),
+        ],
+    );
+    let mut m = m;
+    m.consts.intern(Const::Int(7));
+    ok(&m);
+}
+
+#[test]
+fn a_capture_operand_must_be_initialized_and_have_exactly_its_slot_type() {
+    let with_main = |code: Vec<Instr>, slot: TypeExpr| {
+        let mut m = module(
+            vec![],
+            vec![],
+            vec![plain("main", vec![], unit(), 2, code), reading_body(slot)],
+        );
+        m.consts.intern(Const::Bool(true));
+        m
+    };
+    // A `Bool` operand for an `Int` slot.
+    let m = with_main(
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(0),
+            },
+            make_closure(1, 1, vec![0]),
+            ret_unit(),
+        ],
+        int(),
+    );
+    assert_eq!(
+        err(&m),
+        VerifyError::ClosureContract {
+            func: 0,
+            pc: 1,
+            what: "capture operand type != capture slot type"
+        }
+    );
+    // An uninitialized operand.
+    let m = with_main(vec![make_closure(1, 1, vec![0]), ret_unit()], int());
+    assert_eq!(
+        err(&m),
+        VerifyError::UseOfUninitializedRegister {
+            func: 0,
+            pc: 0,
+            reg: 0
+        }
+    );
+    // A capture read used at the wrong type: the body's slot is `Bool` but it returns `Int`.
+    let mut wrong = reading_body(boolean());
+    wrong.ret_ty = int();
+    let mut m = module(
+        vec![],
+        vec![],
+        vec![
+            plain(
+                "main",
+                vec![],
+                unit(),
+                2,
+                vec![
+                    Instr::LoadConst {
+                        dst: Reg(0),
+                        k: ConstIdx(0),
+                    },
+                    make_closure(1, 1, vec![0]),
+                    ret_unit(),
+                ],
+            ),
+            wrong,
+        ],
+    );
+    m.consts.intern(Const::Bool(true));
+    assert!(
+        matches!(err(&m), VerifyError::ReturnTypeMismatch { func: 1, .. }),
+        "{:?}",
+        err(&m)
+    );
+}
+
+#[test]
+fn load_self_in_a_closure_body_has_the_body_signature() {
+    // body() -> Int { r0 := self; r0 := r0() (an indirect self-call typed by the body's signature); return r0 }.
+    let mut body = plain(
+        "body",
+        vec![],
+        int(),
+        1,
+        vec![Instr::LoadSelf { dst: Reg(0) }, call_ind(0, 0, 0), ret(0)],
+    );
+    body.kind = FunctionKind::ClosureBody;
+    let m = module(
+        vec![],
+        vec![],
+        vec![
+            plain(
+                "main",
+                vec![],
+                unit(),
+                1,
+                vec![make_closure(0, 1, vec![]), ret_unit()],
+            ),
+            body,
+        ],
+    );
+    ok(&m);
+}
