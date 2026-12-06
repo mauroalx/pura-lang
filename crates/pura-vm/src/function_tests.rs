@@ -504,3 +504,83 @@ fn make_func_charges_exactly_its_type_arguments_whatever_the_signature_size() {
     assert_eq!((ps.len(), r), (200, ValTy::Int));
     assert!(ps.iter().all(|t| *t == ValTy::Int));
 }
+
+#[test]
+fn call_indirect_charges_its_argument_window_and_environment_copy_exactly() {
+    // CallIndirect costs 1 + argc + n_targs: the argument window as Call, plus the closed type environment copied
+    // into the new frame; no type resolution is charged (none is performed).
+    //
+    // Non-generic value, argc 2: main { r0 := add2; r1 := 5; r2 := 6; r1 := r0(r1, r2); return r1 }.
+    // MakeFunc 1 (+0 type arguments) + LoadConst 1 + LoadConst 1 + CallIndirect (1 + 2 + 0) + add2's Return 1 +
+    // main's Return 1 = 8.
+    let add2 = func("add2", vec![int(), int()], int(), 2, vec![ret(0)]);
+    let m = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                3,
+                vec![
+                    make_func(0, 1, vec![]),
+                    load(1, 0),
+                    load(2, 1),
+                    call_ind(1, 2, 0),
+                    ret(1),
+                ],
+            ),
+            add2,
+        ],
+        vec![Const::Int(5), Const::Int(6)],
+    );
+    assert!(matches!(
+        exec_with(&m, 0, &[], &steps(8)).0,
+        Ok(Value::Int(5))
+    ));
+    assert_eq!(
+        exec_with(&m, 0, &[], &steps(7)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: 7 }
+    );
+    // Generic value with two closed type arguments, argc 2: main { r0 := pair::<Int, Bool>; r1 := 5; r2 := true;
+    // r1 := r0(r1, r2); return r1 }, pair<A, B>(x: A, y: B) -> A { return x }.
+    // MakeFunc (1 + 2 type arguments + L13 resolution of `Int` 1 and `Bool` 1) = 5; LoadConst 1 + LoadConst 1;
+    // CallIndirect (1 + argc 2 + n_targs 2) = 5; pair's Return 1 + its generic return-type resolution 1 = 2;
+    // main's Return 1 — 15.
+    let pair = generic(
+        func(
+            "pair",
+            vec![TypeExpr::Param(0), TypeExpr::Param(1)],
+            TypeExpr::Param(0),
+            2,
+            vec![ret(0)],
+        ),
+        2,
+    );
+    let g = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                3,
+                vec![
+                    make_func(0, 1, vec![int(), boolean()]),
+                    load(1, 0),
+                    load(2, 1),
+                    call_ind(1, 2, 0),
+                    ret(1),
+                ],
+            ),
+            pair,
+        ],
+        vec![Const::Int(5), Const::Bool(true)],
+    );
+    assert!(matches!(
+        exec_with(&g, 0, &[], &steps(15)).0,
+        Ok(Value::Int(5))
+    ));
+    assert_eq!(
+        exec_with(&g, 0, &[], &steps(14)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: 14 }
+    );
+}
