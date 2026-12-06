@@ -827,8 +827,10 @@ fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
 /// (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
-/// the verifier allocate a huge frame.
-type FrameMap = std::collections::HashMap<u32, AbsTy>;
+/// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): the state of a
+/// straight-line instruction shares its predecessor's instead of copying it, so retained states grow with the
+/// changes made, not with their accumulated size; its contents and joins are exactly those of a plain map.
+type FrameMap = crate::regmap::RegMap<AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
 /// A body-written register takes the type recorded in the map; otherwise the **parameter baseline**
@@ -836,8 +838,8 @@ type FrameMap = std::collections::HashMap<u32, AbsTy>;
 /// `params.len()` equals the function's arity (checked up front), so the length is the authoritative
 /// parameter-count bound.
 fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
-    if let Some(t) = map.get(&r) {
-        Some(*t)
+    if let Some(t) = map.get(r) {
+        Some(t)
     } else if (r as usize) < params.len() {
         Some(AbsTy::Ty(params[r as usize]))
     } else {
@@ -850,30 +852,7 @@ fn classify(map: &FrameMap, r: u32, params: &[VTy]) -> Option<AbsTy> {
 /// A register present on only one side is dropped (uninitialized on the other path); the parameter
 /// baseline is identical on all paths, so it never needs storing.
 fn meet_into(slot: &mut Option<FrameMap>, incoming: &FrameMap) -> bool {
-    match slot {
-        None => {
-            *slot = Some(incoming.clone());
-            true
-        }
-        Some(cur) => {
-            let mut changed = false;
-            cur.retain(|k, cur_ty| match incoming.get(k) {
-                None => {
-                    changed = true;
-                    false // present on only one path → uninitialized at the join
-                }
-                Some(&in_ty) => {
-                    let m = absty_meet(*cur_ty, in_ty);
-                    if m != *cur_ty {
-                        *cur_ty = m;
-                        changed = true;
-                    }
-                    true
-                }
-            });
-            changed
-        }
-    }
+    FrameMap::meet_into(slot, incoming, absty_meet)
 }
 
 // ---- Public entry point -----------------------------------------------------------------

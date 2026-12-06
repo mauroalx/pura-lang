@@ -39,6 +39,7 @@ pub use verify::{
     TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
     MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
 };
+mod regmap;
 mod verify_generic;
 
 #[cfg(test)]

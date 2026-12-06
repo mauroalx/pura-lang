@@ -91,6 +91,14 @@ them, but a value above the ceiling is `VerifyError::UnsupportedLimit` before an
 The ceilings bound the configuration, not the verifier's memory as such: retained analysis state grows with the work
 actually performed, up to the work budget.
 
+The per-instruction dataflow states are **persistent**: a state is a short chain of single-register changes over a
+sorted base, flattened into a new base every 32 changes, and cloning one is a reference-count bump. A straight-line
+instruction's state therefore shares its predecessor's instead of copying it, and a join materializes both sides and
+intersects them exactly as a plain map would. The contents of every state, the order of the analysis, the work charged
+and therefore every verdict are unchanged; only the memory retained for the states shrinks — on straight-line code from
+quadratic in the function's length to roughly linear. The states remain keyed by the registers actually written,
+never by `num_registers`.
+
 ## Native-contract binding and the execution boundary
 
 `verify(module, natives)` returns a **`Verified<'a>`** witness that borrows **both the module and the

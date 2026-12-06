@@ -35,6 +35,11 @@
 
 ### Changed (A2 functions, in progress)
 
+- **Verifier memory.** The dataflow state kept for each instruction now shares structure with its predecessor's
+  instead of copying it. Verdicts and the work charged are unchanged (the same modules are accepted at the same
+  budgets); the memory retained shrinks sharply on long straight-line code — for example from about 1.4 GB to
+  27 MB for a function writing 12,000 registers, and from 1.38 GB to 24 MB for a 5,700-operand sum. Retained memory
+  still grows with the work performed; it is not a fixed bound.
 - **Compatibility: verifier work limits have supported ceilings.** `VerifyLimits::max_fixpoint_work` and
   `VerifyLimits::max_total_instructions` may no longer be configured above their defaults (67,108,864 and
   4,194,304, exported as `MAX_SUPPORTED_FIXPOINT_WORK` and `MAX_SUPPORTED_TOTAL_INSTRUCTIONS`). A larger value is
