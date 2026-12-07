@@ -1,0 +1,29 @@
+// `using` and `defer` inside a closure literal run when the closure returns; a fallible disposal inside a closure
+// returning `Result<T, Error>` reports through it; `using` in a generic function.
+fn done() {}
+
+fn with_lock<T: Printable>(x: T) -> T {
+    using l = test_lock("generic") {
+        print("holding", x)
+    }
+    return x
+}
+
+fn main() {
+    let save = fn(name: String) -> Result<Unit, Error> {
+        using f = test_open(name)? {
+            defer print("closure body cleanup")
+            test_write(f, "from closure")?
+        }
+        return Ok(done())
+    }
+    match save("c") {
+        Ok(u) => print("saved"),
+        Err(e) => print("err:", e),
+    }
+    match save("fail-close") {
+        Ok(u) => print("saved"),
+        Err(e) => print("err:", e),
+    }
+    print(with_lock(3))
+}

@@ -1041,7 +1041,27 @@ struct Lowerer<'a> {
     /// to `code` so every `code[i]` has a `spans[i]`; it feeds the source map, never the bytecode.
     spans: Vec<Span>,
     diags: Diagnostics,
+    /// The code offset a forward jump was last patched to, when that offset was the end of the code at the time: the
+    /// code emitted so far then falls through there even if its last instruction is a `Return`.
+    end_label: Option<usize>,
+    /// The cleanup entries registered in the scopes being lowered (outermost scope first), each entry's fallibility —
+    /// the static mirror of the verifier's cleanup shape.
+    cleanup: Vec<Vec<bool>>,
+    /// The declared return type of the function or closure being lowered, once a cleanup entry recorded it (needed to
+    /// build the `Err` of an exit that a fallible cleanup turned into an error).
+    fn_ret: Option<Ty>,
 }
+
+/// The body of a closure-body function: a closure literal's block, or a `defer` body.
+#[derive(Clone, Copy)]
+enum ClosureBody<'b> {
+    Block(&'b Block),
+    Defer(&'b pura_ast::DeferBody),
+}
+
+/// The intrinsic `Result` variant tags (the verifier checks the exact shape `Ok(T)`, `Err(E)`).
+const RESULT_OK: u16 = 0;
+const RESULT_ERR: u16 = 1;
 
 impl<'a> Lowerer<'a> {
     fn new(
@@ -1067,7 +1087,17 @@ impl<'a> Lowerer<'a> {
             code: Vec::new(),
             spans: Vec::new(),
             diags: Diagnostics::new(),
+            end_label: None,
+            cleanup: Vec::new(),
+            fn_ret: None,
         }
+    }
+
+    /// Whether the code emitted so far can fall through to the next instruction: its last instruction is not a
+    /// `Return`, or a forward jump targets the current end.
+    fn falls_through(&self) -> bool {
+        !matches!(self.code.last(), Some(Instr::Return { .. }))
+            || self.end_label == Some(self.code.len())
     }
 
     fn bump_max(&mut self) {
@@ -1139,6 +1169,9 @@ impl<'a> Lowerer<'a> {
             Instr::Jump { target: t } | Instr::JumpIfFalse { target: t, .. } => *t = target,
             _ => unreachable!("patch target is not a jump"),
         }
+        if target.0 as usize == self.code.len() {
+            self.end_label = Some(self.code.len());
+        }
     }
 
     fn alloc_local(&mut self) -> Reg {
@@ -1172,7 +1205,7 @@ impl<'a> Lowerer<'a> {
         self.lower_block(&f.body)?;
         // A Unit function may fall off the end; ensure a trailing return. This is a synthetic
         // instruction with no direct source text, so it takes the function body's span.
-        if !matches!(self.code.last(), Some(Instr::Return { .. })) {
+        if self.falls_through() {
             self.emit(Instr::Return { src: None }, f.body.span);
         }
         // Signature (v4): the authoritative parameter/return types come from the semantic model, never
@@ -1392,13 +1425,211 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let saved_locals = self.num_locals;
+        self.cleanup.push(Vec::new());
         for st in &b.stmts {
             self.reset_temps();
             self.lower_stmt(st)?;
         }
+        // A block that ends normally runs the cleanups registered in it (a block left by `return` or `?` ran them on
+        // that exit).
+        self.reset_temps();
+        self.emit_fall_exit(b.span)?;
+        self.cleanup.pop();
         self.num_locals = saved_locals;
         self.temp_top = self.num_locals;
         Some(())
+    }
+
+    /// The `Fall` exit of the innermost cleanup scope, when the code can reach the end of the scope: its entries run
+    /// LIFO with no in-flight error; an entry that fails turns the outcome into an error, and the remaining entries of
+    /// every enclosing scope then run with that error in flight before the function returns `Err` of it.
+    fn emit_fall_exit(&mut self, span: Span) -> Option<()> {
+        let n_inner = self.cleanup.last().map_or(0, Vec::len);
+        if n_inner == 0 || !self.falls_through() {
+            return Some(());
+        }
+        let all: Vec<bool> = self.cleanup.iter().flatten().copied().collect();
+        let floor = all.len() - n_inner;
+        self.emit_cleanup_exit(&all, floor, None, None, span)?;
+        Some(())
+    }
+
+    /// Emits the cleanup runs of an exit that leaves the entries `all[floor..]` (outermost first; they run last-first)
+    /// with the ordinary outcome, and — once an error is in flight — every entry `all[..]` below the failure point.
+    ///
+    /// - `start_err`: the exit starts as an error outcome whose primary is this `Error` register (a returned or
+    ///   propagated `Err`): every entry runs with it in flight.
+    /// - `ok_return`: when the ordinary outcome completes, return this register (a `return`); otherwise fall through
+    ///   (a scope's end).
+    ///
+    /// A fallible entry's `Err(c)` makes `c` the primary of an error outcome, or is appended to the primary
+    /// (`ErrAppend`). An error outcome ends by returning `Err(primary)` built with the function's return type. Each
+    /// entry's code is emitted once on the ordinary path and at most once on the error path.
+    fn emit_cleanup_exit(
+        &mut self,
+        all: &[bool],
+        floor: usize,
+        start_err: Option<Reg>,
+        ok_return: Option<Reg>,
+        span: Span,
+    ) -> Option<()> {
+        let n = all.len();
+        let err = start_err.unwrap_or_else(|| self.alloc_temp());
+        // The error path starts at entry `top` (the highest entry that can run with an error in flight), if any.
+        let mut err_top: Option<usize> = start_err.map(|_| n);
+        // The ordinary path: entries n-1 .. floor, each removed and run with no error in flight.
+        let mut fails: Vec<(usize, Reg, usize)> = Vec::new(); // (entry, result register, jump to patch)
+        if start_err.is_none() {
+            for i in (floor..n).rev() {
+                let r = self.alloc_temp();
+                self.emit(Instr::CleanupRun { dst: r, ctx: None }, span);
+                if all[i] {
+                    let j = self.emit_tag_test(r, RESULT_OK, span)?;
+                    fails.push((i, r, j));
+                    err_top = Some(err_top.map_or(i, |t: usize| t.max(i)));
+                }
+            }
+            match ok_return {
+                Some(v) => {
+                    self.emit(Instr::Return { src: Some(v) }, span);
+                }
+                None if err_top.is_none() => return Some(()),
+                None => {}
+            }
+        }
+        let Some(top) = err_top else {
+            return Some(());
+        };
+        let over = if ok_return.is_none() && start_err.is_none() {
+            Some(self.emit_jump(span))
+        } else {
+            None
+        };
+        // A failure of ordinary entry `i`: its error becomes the primary, then entries i-1 .. 0 run with it in flight.
+        let mut to_entry: Vec<(usize, usize)> = Vec::new(); // (jump to patch, entry it enters)
+        for (i, r, j) in fails {
+            let here = self.here();
+            self.patch(j, here);
+            self.emit(
+                Instr::GetPayload {
+                    dst: err,
+                    src: r,
+                    variant: RESULT_ERR,
+                    slot: 0,
+                },
+                span,
+            );
+            to_entry.push((self.emit_jump(span), i));
+        }
+        // The error path: entry k (k = top-1 .. 0) runs with the primary in flight; a failure is appended.
+        for k in (0..top).rev() {
+            let here = self.here();
+            for (j, _) in to_entry.iter().filter(|(_, e)| *e == k + 1) {
+                self.patch(*j, here);
+            }
+            let r = self.alloc_temp();
+            self.emit(
+                Instr::CleanupRun {
+                    dst: r,
+                    ctx: Some(err),
+                },
+                span,
+            );
+            if all[k] {
+                let ok = self.emit_tag_test(r, RESULT_ERR, span)?;
+                let c = self.alloc_temp();
+                self.emit(
+                    Instr::GetPayload {
+                        dst: c,
+                        src: r,
+                        variant: RESULT_ERR,
+                        slot: 0,
+                    },
+                    span,
+                );
+                self.emit(
+                    Instr::ErrAppend {
+                        dst: err,
+                        primary: err,
+                        secondary: c,
+                    },
+                    span,
+                );
+                let next = self.here();
+                self.patch(ok, next);
+            }
+        }
+        let here = self.here();
+        for (j, _) in to_entry.iter().filter(|(_, e)| *e == 0) {
+            self.patch(*j, here);
+        }
+        // The function returns `Err(primary)`.
+        let ret = self.fn_ret?;
+        let ty = self.construct_ref(ret)?;
+        let out = self.alloc_temp();
+        self.emit(
+            Instr::NewEnum {
+                dst: out,
+                ty,
+                variant: RESULT_ERR,
+                arg_regs: vec![err],
+            },
+            span,
+        );
+        self.emit(Instr::Return { src: Some(out) }, span);
+        if let Some(j) = over {
+            let end = self.here();
+            self.patch(j, end);
+        }
+        Some(())
+    }
+
+    /// Whether `ty` is a prelude `Result<T, Error>` (closed or open): the outcomes whose error a cleanup sees in flight.
+    fn is_result_with_error(&self, ty: Ty) -> bool {
+        let args = match ty {
+            Ty::Instance(i) => self.model.instances().get(i as usize).map(|d| &d.args),
+            Ty::OpenApp(j) => self.open_apps().apps.get(j as usize).map(|d| &d.args),
+            _ => None,
+        };
+        let is_result = matches!(
+            self.generic_base(ty),
+            Some(GenericBase::Enum(g)) if self.model.prelude_enum_name(g) == Some("Result")
+        );
+        is_result && args.is_some_and(|a| a.get(1) == Some(&Ty::ErrorValue))
+    }
+
+    /// The exit of a `return` with value register `v` of type `ty` from inside cleanup scopes: every registered entry
+    /// runs. A returned `Err(e)` of a `Result<T, Error>` function is an error outcome (`e` in flight); otherwise the
+    /// value is returned unless a cleanup fails.
+    fn emit_return_exit(&mut self, v: Option<Reg>, ty: Ty, span: Span) -> Option<()> {
+        let all: Vec<bool> = self.cleanup.iter().flatten().copied().collect();
+        if all.is_empty() {
+            self.emit(Instr::Return { src: v }, span);
+            return Some(());
+        }
+        let v = match v {
+            Some(v) => v,
+            None => self.load_const(Const::Unit, span)?,
+        };
+        if self.is_result_with_error(ty) {
+            self.fn_ret = Some(ty);
+            // Err → the error path with the returned error in flight; Ok → the ordinary path.
+            let to_ok = self.emit_tag_test(v, RESULT_ERR, span)?;
+            let e = self.alloc_temp();
+            self.emit(
+                Instr::GetPayload {
+                    dst: e,
+                    src: v,
+                    variant: RESULT_ERR,
+                    slot: 0,
+                },
+                span,
+            );
+            self.emit_cleanup_exit(&all, 0, Some(e), None, span)?;
+            let ok = self.here();
+            self.patch(to_ok, ok);
+        }
+        self.emit_cleanup_exit(&all, 0, None, Some(v), span)
     }
 
     fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
@@ -1454,11 +1685,53 @@ impl<'a> Lowerer<'a> {
                 span,
             } => self.lower_set_field(target, value, *span),
             Stmt::Return { value, span } => {
-                let src = match value {
-                    Some(e) => Some(self.lower_expr(e)?),
-                    None => None,
+                let (src, ty) = match value {
+                    Some(e) => (Some(self.lower_expr(e)?), self.model.expr_type(e.id())?),
+                    None => (None, Ty::Unit),
                 };
-                self.emit(Instr::Return { src }, *span);
+                self.emit_return_exit(src, ty, *span)
+            }
+            Stmt::Defer(d) => {
+                let info = self.model.defer_info(d.id)?;
+                if info.fallible && self.is_result_with_error(info.ret) {
+                    self.fn_ret = Some(info.ret);
+                }
+                self.lower_closure_value(
+                    d.id,
+                    None,
+                    &[],
+                    ClosureBody::Defer(&d.body),
+                    d.span,
+                    true,
+                )?;
+                self.cleanup.last_mut()?.push(info.fallible);
+                Some(())
+            }
+            Stmt::Using(u) => {
+                let info = self.model.using_info(u.name.id)?;
+                if info.fallible && self.is_result_with_error(info.ret) {
+                    self.fn_ret = Some(info.ret);
+                }
+                let r = self.lower_expr(&u.init)?;
+                let sym = self.model.decl_symbol(u.name.id)?;
+                let h = self.alloc_local();
+                self.emit(Instr::Move { dst: h, src: r }, u.span);
+                self.reg_of.insert(sym, h);
+                // The disposal entry belongs to a scope of its own around the body: it is registered only once the
+                // acquisition succeeded and runs after the body's own cleanups.
+                self.cleanup.push(Vec::new());
+                self.emit(
+                    Instr::CleanupPushDispose {
+                        handle: h,
+                        ty: info.handle,
+                    },
+                    u.span,
+                );
+                self.cleanup.last_mut()?.push(info.fallible);
+                self.lower_block(&u.body)?;
+                self.reset_temps();
+                self.emit_fall_exit(u.span)?;
+                self.cleanup.pop();
                 Some(())
             }
             Stmt::Expr(e) => {
@@ -1495,7 +1768,7 @@ impl<'a> Lowerer<'a> {
                     // `return`, that jump would be dead code and, if the else is the last code, its backpatched
                     // target would be one-past-the-end (an invalid target). So emit it only when the
                     // then-branch does not terminate.
-                    let then_terminates = matches!(self.code.last(), Some(Instr::Return { .. }));
+                    let then_terminates = !self.falls_through();
                     if !then_terminates {
                         jends.push(self.emit_jump(*span));
                     }
@@ -1651,6 +1924,21 @@ impl<'a> Lowerer<'a> {
         body: &Block,
         span: Span,
     ) -> Option<Reg> {
+        self.lower_closure_value(id, name, params, ClosureBody::Block(body), span, false)
+    }
+
+    /// Lowers a closure literal (`MakeClosure` into a new register) or a `defer` body (`CleanupPushClosure`: the
+    /// instance is built inside a new cleanup entry of the current frame and never exists in a register). The body is
+    /// lowered once as a closure-body function.
+    fn lower_closure_value(
+        &mut self,
+        id: pura_ast::NodeId,
+        name: Option<&Ident>,
+        params: &[pura_ast::Param],
+        body: ClosureBody<'_>,
+        span: Span,
+        cleanup: bool,
+    ) -> Option<Reg> {
         let info = self.model.closure(id)?.clone();
         let mut caps = Vec::with_capacity(info.captures.len());
         for s in &info.captures {
@@ -1677,7 +1965,7 @@ impl<'a> Lowerer<'a> {
                 &mut *self.pool,
                 self.generic,
             );
-            let r = lw.lower_closure_body(&info, name, params, body);
+            let r = lw.lower_closure_body(&info, name, params, body, span);
             for d in lw.diags.items() {
                 self.diags.push(d.clone());
             }
@@ -1693,15 +1981,26 @@ impl<'a> Lowerer<'a> {
             targs.push(TypeExpr::Param(u16::try_from(k).ok()?));
         }
         let dst = self.alloc_temp();
-        self.emit(
-            Instr::MakeClosure {
-                dst,
-                func: FuncIdx(func),
-                targs,
-                caps,
-            },
-            span,
-        );
+        if cleanup {
+            self.emit(
+                Instr::CleanupPushClosure {
+                    func: FuncIdx(func),
+                    targs,
+                    caps,
+                },
+                span,
+            );
+        } else {
+            self.emit(
+                Instr::MakeClosure {
+                    dst,
+                    func: FuncIdx(func),
+                    targs,
+                    caps,
+                },
+                span,
+            );
+        }
         Some(dst)
     }
 
@@ -1712,8 +2011,13 @@ impl<'a> Lowerer<'a> {
         info: &ClosureInfo,
         name: Option<&Ident>,
         params: &[pura_ast::Param],
-        body: &Block,
+        body: ClosureBody<'_>,
+        span: Span,
     ) -> Option<(FunctionChunk, Vec<Span>)> {
+        let body_span = match body {
+            ClosureBody::Block(b) | ClosureBody::Defer(pura_ast::DeferBody::Block(b)) => b.span,
+            ClosureBody::Defer(pura_ast::DeferBody::Expr(e)) => e.span(),
+        };
         for (i, p) in params.iter().enumerate() {
             let sym = self.model.decl_symbol(p.name.id)?;
             self.reg_of.insert(sym, Reg(u32::try_from(i).ok()?));
@@ -1728,18 +2032,27 @@ impl<'a> Lowerer<'a> {
                     dst: r,
                     idx: u16::try_from(i).ok()?,
                 },
-                body.span,
+                body_span,
             );
             self.reg_of.insert(*s, r);
         }
         if let Some(s) = info.self_symbol {
             let r = self.alloc_local();
-            self.emit(Instr::LoadSelf { dst: r }, body.span);
+            self.emit(Instr::LoadSelf { dst: r }, body_span);
             self.reg_of.insert(s, r);
         }
-        self.lower_block(body)?;
-        if !matches!(self.code.last(), Some(Instr::Return { .. })) {
-            self.emit(Instr::Return { src: None }, body.span);
+        match body {
+            ClosureBody::Block(b) | ClosureBody::Defer(pura_ast::DeferBody::Block(b)) => {
+                self.lower_block(b)?;
+                if self.falls_through() {
+                    self.emit(Instr::Return { src: None }, body_span);
+                }
+            }
+            // `defer expr`: the cleanup's result is the expression's value (`Unit` or `Result<Unit, Error>`).
+            ClosureBody::Defer(pura_ast::DeferBody::Expr(e)) => {
+                let r = self.lower_expr(e)?;
+                self.emit(Instr::Return { src: Some(r) }, span);
+            }
         }
         let open = self.open_apps();
         let mut params_ty = Vec::with_capacity(info.params.len());
@@ -1853,17 +2166,29 @@ impl<'a> Lowerer<'a> {
             );
             arg_regs.push(e);
         }
-        let r = self.alloc_temp();
-        self.emit(
-            Instr::NewEnum {
-                dst: r,
-                ty: ret_ref,
-                variant: ret_fail_tag,
-                arg_regs,
-            },
-            span,
-        );
-        self.emit(Instr::Return { src: Some(r) }, span);
+        let all: Vec<bool> = self.cleanup.iter().flatten().copied().collect();
+        if !all.is_empty() && fail_name == "Err" && self.is_result_with_error(ret_ty) {
+            // The propagated `Error` is in flight while every registered cleanup runs; the function returns `Err` of
+            // it (with any cleanup failure appended).
+            self.fn_ret = Some(ret_ty);
+            self.emit_cleanup_exit(&all, 0, Some(arg_regs[0]), None, span)?;
+        } else {
+            let r = self.alloc_temp();
+            self.emit(
+                Instr::NewEnum {
+                    dst: r,
+                    ty: ret_ref,
+                    variant: ret_fail_tag,
+                    arg_regs,
+                },
+                span,
+            );
+            if all.is_empty() {
+                self.emit(Instr::Return { src: Some(r) }, span);
+            } else {
+                self.emit_cleanup_exit(&all, 0, None, Some(r), span)?;
+            }
+        }
         let success = self.here();
         self.patch(to_success, success);
         let out = self.alloc_temp();

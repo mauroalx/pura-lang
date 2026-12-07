@@ -235,6 +235,11 @@ impl NativeHost {
             fixed(1, NativeRet::Val(ValTy::Unit)),
             test_unlock,
         );
+        host.push(
+            "test_lock_opt",
+            fixed(1, NativeRet::Option(lock)),
+            test_lock_opt,
+        );
         host.handles.push(HandleTypeSig {
             disposer: close as u32,
             fallible: true,
@@ -521,6 +526,15 @@ fn test_lock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFai
         Ok(h) => Ok(Value::Handle(h)),
         Err(None) => Err(NativeFailure::ResourceTableExhausted),
         Err(Some(_)) => Err(NativeFailure::AcquisitionFailed),
+    }
+}
+
+/// `test_lock_opt(name: String) -> Option<TestLock>`: `None` when the table is full or the acquisition fails.
+fn test_lock_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let name = arg_str(args, 0)?;
+    match acquire(ctx, TEST_LOCK, &name, "lock")? {
+        Ok(h) => ctx.wrap(1, Some(Value::Handle(h))),
+        Err(_) => ctx.wrap(0, None),
     }
 }
 

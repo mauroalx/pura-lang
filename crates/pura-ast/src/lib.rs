@@ -210,6 +210,37 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
+    /// `defer { stmts }` or `defer expr` (A3): registers a cleanup of the innermost enclosing scope.
+    Defer(Box<DeferStmt>),
+    /// `using name = init { body }` (A3): acquires a native resource owned by `body`'s scope.
+    Using(Box<UsingStmt>),
+}
+
+/// A `defer` statement. Its body runs when the enclosing scope exits (by any exit), after the cleanups registered
+/// later in that scope. It is analyzed as a zero-parameter closure (`id` identifies it like a closure literal).
+#[derive(Clone, Debug)]
+pub struct DeferStmt {
+    pub id: NodeId,
+    pub body: DeferBody,
+    pub span: Span,
+}
+
+/// The body of a `defer`: a block (an infallible cleanup) or an expression (`Unit`, or `Result<Unit, Error>` for a
+/// fallible cleanup).
+#[derive(Clone, Debug)]
+pub enum DeferBody {
+    Block(Block),
+    Expr(Expr),
+}
+
+/// A `using` statement: `init` acquires a resource bound immutably to `name` for `body`; the resource is disposed
+/// when `body`'s scope exits.
+#[derive(Clone, Debug)]
+pub struct UsingStmt {
+    pub name: Ident,
+    pub init: Expr,
+    pub body: Block,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -813,6 +844,21 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
         Stmt::Expr(e) => {
             s.push_str("(expr ");
             expr_sexpr(e, s);
+            s.push(')');
+        }
+        Stmt::Defer(d) => {
+            s.push_str("(defer ");
+            match &d.body {
+                DeferBody::Block(b) => block_sexpr(b, s),
+                DeferBody::Expr(e) => expr_sexpr(e, s),
+            }
+            s.push(')');
+        }
+        Stmt::Using(u) => {
+            s.push_str(&format!("(using {} ", u.name.name));
+            expr_sexpr(&u.init, s);
+            s.push(' ');
+            block_sexpr(&u.body, s);
             s.push(')');
         }
     }

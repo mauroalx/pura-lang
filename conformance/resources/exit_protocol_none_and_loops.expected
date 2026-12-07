@@ -1,0 +1,18 @@
+exit=0
+lock outer
+unlock outer
+Option::None
+lock ok
+deferred in body
+unlock ok
+Option::Some(7)
+lock loop
+iteration 1
+unlock loop
+lock loop
+iteration 2
+unlock loop
+lock loop
+iteration 3
+unlock loop
+3

@@ -219,6 +219,14 @@ impl Evaluator<'_> {
                 self.eval_block_consts(body);
             }
             Stmt::Return { value: None, .. } => {}
+            Stmt::Defer(d) => match &d.body {
+                pura_ast::DeferBody::Block(b) => self.eval_block_consts(b),
+                pura_ast::DeferBody::Expr(e) => self.eval_nested_consts(e),
+            },
+            Stmt::Using(u) => {
+                self.eval_nested_consts(&u.init);
+                self.eval_block_consts(&u.body);
+            }
         }
     }
 

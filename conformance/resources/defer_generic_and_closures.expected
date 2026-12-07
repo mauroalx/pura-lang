@@ -1,0 +1,11 @@
+exit=0
+in show
+leaving show with 42
+42
+in show
+leaving show with s
+s
+closure cleanup 21
+42
+err: cleanup failed
+nested closure in defer

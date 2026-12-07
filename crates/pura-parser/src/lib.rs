@@ -220,7 +220,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwConst
                 | TokenKind::KwIf
                 | TokenKind::KwWhile
-                | TokenKind::KwReturn => return,
+                | TokenKind::KwReturn
+                | TokenKind::KwUsing
+                | TokenKind::KwDefer => return,
                 _ => {
                     self.bump();
                 }
@@ -786,6 +788,8 @@ impl<'a> Parser<'a> {
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwWhile => self.parse_while(),
             TokenKind::KwReturn => self.parse_return(),
+            TokenKind::KwDefer => self.parse_defer(),
+            TokenKind::KwUsing => self.parse_using(),
             TokenKind::KwFn => self.parse_nested_fn_item(),
             _ => self.parse_assign_or_expr(),
         }
@@ -896,6 +900,68 @@ impl<'a> Parser<'a> {
         let span = value.as_ref().map_or(start, |v| start.to(v.span()));
         self.terminate_stmt();
         Some(Stmt::Return { value, span })
+    }
+
+    /// `defer { stmts }` or `defer expr` (S0015 when neither follows on the same line).
+    fn parse_defer(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.bump(); // defer
+        if matches!(
+            self.peek(),
+            TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+        ) || self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+        {
+            self.error(
+                "S0015",
+                "expected a block or an expression after `defer`",
+                self.peek_span(),
+            );
+            return None;
+        }
+        let id = self.fresh();
+        let (body, end) = if matches!(self.peek(), TokenKind::LBrace) {
+            let b = self.parse_block()?;
+            let end = b.span;
+            (pura_ast::DeferBody::Block(b), end)
+        } else {
+            let e = self.parse_expr()?;
+            let end = e.span();
+            (pura_ast::DeferBody::Expr(e), end)
+        };
+        self.terminate_stmt();
+        Some(Stmt::Defer(Box::new(pura_ast::DeferStmt {
+            id,
+            body,
+            span: start.to(end),
+        })))
+    }
+
+    /// `using name = init { body }` (S0014 when malformed). The initializer is parsed with record literals restricted,
+    /// like an `if` head, because the body's `{` follows it.
+    fn parse_using(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.bump(); // using
+        let name = self.expect_ident("S0014")?;
+        if !self.expect(&TokenKind::Eq, "S0014", "=") {
+            return None;
+        }
+        let init = self.parse_cond()?;
+        if !matches!(self.peek(), TokenKind::LBrace) {
+            self.error(
+                "S0014",
+                "expected `{` to open the body of the `using` statement",
+                self.peek_span(),
+            );
+            return None;
+        }
+        let body = self.parse_block()?;
+        let span = start.to(body.span);
+        Some(Stmt::Using(Box::new(pura_ast::UsingStmt {
+            name,
+            init,
+            body,
+            span,
+        })))
     }
 
     fn parse_assign_or_expr(&mut self) -> Option<Stmt> {
@@ -1559,6 +1625,8 @@ fn stmt_span(s: &Stmt) -> Span {
         | Stmt::Return { span, .. } => *span,
         Stmt::Const(c) => c.span,
         Stmt::Expr(e) => e.span(),
+        Stmt::Defer(d) => d.span,
+        Stmt::Using(u) => u.span,
     }
 }
 

@@ -1,0 +1,9 @@
+// The disposer may be called directly through a borrow: the resource is then closed once, a later use reports a
+// closed resource, and the disposal at the end of the scope does nothing.
+fn main() {
+    using l = test_lock("early") {
+        test_unlock(l)
+        print("after early unlock")
+    }
+    print("after scope")
+}

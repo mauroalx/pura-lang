@@ -1,0 +1,35 @@
+// `?` on an `Option` acquisition propagates `None` after the registered cleanups; cleanups registered in a loop body
+// run at the end of every iteration; a `return` from inside nested scopes runs every registered cleanup, innermost
+// first, after the returned value was evaluated.
+fn lock_twice(name: String) -> Option<Int> {
+    using a = test_lock(name) {
+        using b = test_lock_opt("fail-open")? {
+            print("not reached")
+        }
+    }
+    return Some(1)
+}
+
+fn lock_opt(name: String) -> Option<Int> {
+    using l = test_lock_opt(name)? {
+        defer print("deferred in body")
+        return Some(7)
+    }
+}
+
+fn counter() -> Int {
+    var i = 0
+    while i < 3 {
+        using l = test_lock("loop") {
+            defer print("iteration", i)
+            i = i + 1
+        }
+    }
+    return i
+}
+
+fn main() {
+    print(lock_twice("outer"))
+    print(lock_opt("ok"))
+    print(counter())
+}

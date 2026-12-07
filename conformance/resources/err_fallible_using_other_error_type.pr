@@ -1,0 +1,6 @@
+fn f() -> Result<Int, String> {
+    using h = test_open_raw("x") {
+        return Ok(1)
+    }
+}
+fn main() { let _ = f() }

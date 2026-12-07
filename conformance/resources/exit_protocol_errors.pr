@@ -1,0 +1,61 @@
+// The exit protocol of fallible cleanups: a cleanup failure never lets `Ok` through, an error in flight keeps its
+// primary and gains cleanup failures as secondaries, a failed acquisition registers nothing, and every registered
+// entry runs on every exit.
+fn done() {}
+
+fn report(what: String, r: Result<Unit, Error>) {
+    match r {
+        Ok(u) => print(what, "ok"),
+        Err(e) => print(what, "err:", e),
+    }
+}
+
+// Falls off the end of the `using` body: the close failure turns the outcome into `Err`.
+fn close_fails_on_fall(name: String) -> Result<Unit, Error> {
+    using f = test_open(name)? {
+        test_write(f, "x")?
+    }
+    return Ok(done())
+}
+
+// `?` propagates the write error; the close failure is appended to it.
+fn write_and_close_fail(name: String) -> Result<Unit, Error> {
+    using f = test_open(name)? {
+        test_write(f, "x")?
+        print("not reached")
+    }
+    return Ok(done())
+}
+
+// A returned `Err` is an error outcome: the close failure is appended.
+fn return_err(name: String) -> Result<Unit, Error> {
+    using f = test_open(name)? {
+        return Err(error("explicit"))
+    }
+}
+
+// A returned `Ok` from nested scopes: both close failures surface, the first one to run is the primary.
+fn nested(outer: String, inner: String) -> Result<Unit, Error> {
+    using a = test_open(outer)? {
+        using b = test_open(inner)? {
+            return Ok(done())
+        }
+    }
+}
+
+// The acquisition fails: nothing was registered, nothing is closed.
+fn open_fails() -> Result<Unit, Error> {
+    using f = test_open("fail-open")? {
+        print("not reached")
+    }
+    return Ok(done())
+}
+
+fn main() {
+    report("fall", close_fails_on_fall("fail-close"))
+    report("fall-clean", close_fails_on_fall("clean"))
+    report("propagate", write_and_close_fail("fail-write-fail-close"))
+    report("return-err", return_err("fail-close"))
+    report("nested", nested("fail-close-outer", "fail-close-inner"))
+    report("open", open_fails())
+}

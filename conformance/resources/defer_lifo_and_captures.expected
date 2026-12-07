@@ -1,0 +1,6 @@
+exit=0
+in block
+inner
+end of main body
+b at exit 2
+deferred first

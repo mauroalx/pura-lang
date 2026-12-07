@@ -1,0 +1,7 @@
+fn main() {
+    let f = fn() {
+        using h = test_open_raw("x") {
+            print("body")
+        }
+    }
+}

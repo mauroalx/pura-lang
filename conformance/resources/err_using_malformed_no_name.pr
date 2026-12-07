@@ -1,0 +1,4 @@
+fn main() {
+    using = test_lock("x") {
+    }
+}

@@ -1,0 +1,4 @@
+fn fail() -> Result<Unit, Error> { return Err(error("x")) }
+fn main() {
+    defer fail()
+}

@@ -132,6 +132,17 @@ pub mod codes {
     /// Warning: a top-level declaration has the name of a prelude item (`Option`, `Result`, `Some`, `None`, `Ok`,
     /// `Err`) and shadows it in this program.
     pub const PRELUDE_SHADOWED: &str = "E0041";
+    /// A `return` or `?` would leave a `defer` body (A3).
+    pub const DEFER_CONTROL: &str = "E0037";
+    /// A fallible cleanup (a fallible `defer`, or a `using` whose disposer can fail) outside a function or closure
+    /// returning `Result<T, Error>` (A3).
+    pub const FALLIBLE_CLEANUP_CONTEXT: &str = "E0038";
+    /// The initializer of a `using` is not a call of an acquisition native (A3).
+    pub const USING_NOT_ACQUISITION: &str = "E0039";
+    /// A resource value used outside the positions that keep it in its owning `using` scope (A3).
+    pub const RESOURCE_ESCAPE: &str = "E0040";
+    /// A native handle type in a forbidden type position (A3).
+    pub const RESOURCE_TYPE_POSITION: &str = "E0042";
 }
 
 /// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
@@ -180,6 +191,27 @@ pub enum EscapeKind {
 pub struct EscapeSite {
     pub kind: EscapeKind,
     pub span: Span,
+}
+
+/// What semantic analysis records for one `defer` statement (its closure facts are in the closure table under the
+/// same node).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferInfo {
+    /// The cleanup returns `Result<Unit, Error>` (a fallible cleanup) rather than `Unit`.
+    pub fallible: bool,
+    /// The declared return type of the function or closure the `defer` belongs to.
+    pub ret: Ty,
+}
+
+/// What semantic analysis records for one `using` statement (keyed by the binding's node).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsingInfo {
+    /// The catalog handle type of the resource.
+    pub handle: u16,
+    /// Its disposer can fail.
+    pub fallible: bool,
+    /// The declared return type of the function or closure the `using` belongs to.
+    pub ret: Ty,
 }
 
 /// What semantic analysis records for one closure literal.
@@ -774,6 +806,7 @@ const NATIVES: &[NativeDef] = {
         ),
         native("test_lock", &[L::Str], R::Leaf(L::Handle(1)), true),
         native("test_unlock", &[L::Handle(1)], R::Leaf(L::Unit), true),
+        native("test_lock_opt", &[L::Str], R::Option(L::Handle(1)), true),
     ]
 };
 
@@ -976,6 +1009,10 @@ pub struct SemanticModel {
     instances: Vec<InstanceData>,
     /// Generic call node id → its resolved `(generic function, concrete type arguments)`.
     generic_calls: HashMap<NodeId, GenericCallResolution>,
+    /// `defer` statements (by node).
+    defers: HashMap<NodeId, DeferInfo>,
+    /// `using` statements (by the binding's node).
+    usings: HashMap<NodeId, UsingInfo>,
     // ---- Resolved function model (A2) --------------------------------------------------------------
     /// The structurally-interned function types (`Ty::Func(i)` ↔ `func_types[i]`).
     func_types: Vec<FuncTypeData>,
@@ -1158,6 +1195,16 @@ impl SemanticModel {
     pub fn closure(&self, id: NodeId) -> Option<&ClosureInfo> {
         self.closures.get(&id)
     }
+    /// The facts of the `defer` statement `id` (its closure facts: [`SemanticModel::closure`]).
+    #[must_use]
+    pub fn defer_info(&self, id: NodeId) -> Option<DeferInfo> {
+        self.defers.get(&id).copied()
+    }
+    /// The facts of the `using` statement whose binding is node `id`.
+    #[must_use]
+    pub fn using_info(&self, id: NodeId) -> Option<UsingInfo> {
+        self.usings.get(&id).copied()
+    }
     /// The interned function types; `Ty::Func(i)` refers to index `i`.
     #[must_use]
     pub fn func_types(&self) -> &[FuncTypeData] {
@@ -1221,6 +1268,8 @@ struct ClosureFrame {
     index: HashMap<SymbolId, u16>,
     /// Whether the capture limit was already reported for this closure.
     over_limit: bool,
+    /// The frame is a `defer` body (no `return` or `?` may leave it).
+    is_defer: bool,
 }
 
 /// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
@@ -1262,6 +1311,20 @@ struct Analyzer {
     catalog: Vec<NativeDef>,
     /// The active handle-type catalog, in id order.
     handle_types: Vec<HandleTypeDef>,
+    /// Expressions in a position where a resource value is allowed (a `using` initializer, or a borrow argument
+    /// reading a resource binding for a parameter of exactly its handle type). A static property of each node.
+    resource_ok: std::collections::HashSet<NodeId>,
+    /// Whether each concrete instance / function type / open application / open function type is resource-bearing
+    /// (mentions a handle type), computed once when the type is created (parallel to the tables).
+    inst_res: Vec<bool>,
+    func_res: Vec<bool>,
+    open_app_res: Vec<bool>,
+    open_func_res: Vec<bool>,
+    /// Set only while a native's own `Option`/`Result` return is interned (the one place a handle may be a type
+    /// argument).
+    allow_resource_instance: bool,
+    /// Sites already reported for a handle type argument (one diagnostic per site).
+    resource_position_reported: std::collections::HashSet<Span>,
     /// Top-level `const` types, visible to every function body (forward reference) and to later
     /// top-level `const` initializers (in source order).
     global_consts: HashMap<String, Ty>,
@@ -1528,6 +1591,13 @@ impl Analyzer {
             options: AnalysisOptions::default(),
             catalog: Vec::new(),
             handle_types: Vec::new(),
+            resource_ok: std::collections::HashSet::new(),
+            inst_res: Vec::new(),
+            func_res: Vec::new(),
+            open_app_res: Vec::new(),
+            open_func_res: Vec::new(),
+            allow_resource_instance: false,
+            resource_position_reported: std::collections::HashSet::new(),
             global_consts: HashMap::new(),
             global_const_ids: HashMap::new(),
             scopes: Vec::new(),
@@ -1671,7 +1741,74 @@ impl Analyzer {
             );
             return Ty::Error;
         };
-        self.intern_instance(GenericBase::Enum(g), args, span)
+        self.allow_resource_instance = true;
+        let t = self.intern_instance(GenericBase::Enum(g), args, span);
+        self.allow_resource_instance = false;
+        t
+    }
+
+    /// Whether `ty` is resource-bearing: a handle type, or a type mentioning one (instance arguments, function
+    /// parameters and returns). O(1): the flag of a composite type was computed when it was created. An unknown index
+    /// (never produced by a valid analysis) counts as resource-bearing (fail closed).
+    fn resource_bearing(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Handle(_) => true,
+            Ty::Instance(i) => self.inst_res.get(i as usize).copied().unwrap_or(true),
+            Ty::Func(f) => self.func_res.get(f as usize).copied().unwrap_or(true),
+            Ty::OpenApp(i) => self.open_app_res.get(i as usize).copied().unwrap_or(true),
+            Ty::OpenFunc(f) => self.open_func_res.get(f as usize).copied().unwrap_or(true),
+            Ty::Int
+            | Ty::Float
+            | Ty::Bool
+            | Ty::Str
+            | Ty::Unit
+            | Ty::Record(_)
+            | Ty::Enum(_)
+            | Ty::Param(_)
+            | Ty::ErrorValue
+            | Ty::Error => false,
+        }
+    }
+
+    /// Reports a resource-bearing type in a position that would let a resource outlive its `using` scope
+    /// (`E0042`): a record field, an enum payload, a function or closure return type, a binding annotation, or a type
+    /// argument. Reported once per site.
+    fn check_resource_position(&mut self, ty: Ty, what: &str, span: Span) {
+        if self.resource_bearing(ty) && self.resource_position_reported.insert(span) {
+            self.error(
+                codes::RESOURCE_TYPE_POSITION,
+                format!(
+                    "the native resource type `{}` cannot be used as {what}",
+                    self.ty_display(ty)
+                ),
+                span,
+            );
+        }
+    }
+
+    /// [`Analyzer::check_resource_position`] for a declared (possibly open) slot type: its closed components are checked.
+    fn check_field_resource_position(&mut self, f: &FieldTy, what: &str, span: Span) {
+        match f {
+            FieldTy::Closed(t) => self.check_resource_position(*t, what, span),
+            FieldTy::Func(params, ret) => {
+                for p in params {
+                    self.check_field_resource_position(p, what, span);
+                }
+                self.check_field_resource_position(ret, what, span);
+            }
+            FieldTy::App(_, args) => {
+                for a in args {
+                    self.check_field_resource_position(a, what, span);
+                }
+            }
+            FieldTy::Param(_) => {}
+        }
+    }
+
+    /// Whether `ty` is a prelude `Result<T, Error>` (the return types in which a fallible cleanup can report its
+    /// failure).
+    fn is_result_with_error(&self, ty: Ty) -> bool {
+        matches!(self.prelude_kind(ty), Some(("Result", args)) if args.get(1) == Some(&Ty::ErrorValue))
     }
 
     fn fresh_symbol(&mut self) -> SymbolId {
@@ -1869,6 +2006,14 @@ impl Analyzer {
     /// There is no implicit conversion of any kind.
     fn infer_try(&mut self, id: NodeId, inner: &Expr, span: Span) -> Ty {
         let ty = self.infer_expr(inner);
+        if self.closure_frames.last().is_some_and(|f| f.is_defer) {
+            self.error(
+                codes::DEFER_CONTROL,
+                "the `?` operator cannot leave a `defer` body; handle the value inside it (e.g. with `match`)",
+                span,
+            );
+            return Ty::Error;
+        }
         if self.const_depth > 0 {
             self.error(
                 codes::NON_CONST,
@@ -2179,6 +2324,7 @@ impl Analyzer {
                             continue;
                         }
                         let fty = self.resolve_type(&fd.ty);
+                        self.check_resource_position(fty, "a record field type", fd.ty.span);
                         fields.push((fd.name.name.clone(), fty));
                     }
                     self.records[idx as usize].fields = fields;
@@ -2212,6 +2358,7 @@ impl Analyzer {
                         }
                         let fty =
                             self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
+                        self.check_field_resource_position(&fty, "a record field type", fd.ty.span);
                         fields.push((fd.name.name.clone(), fty));
                     }
                     self.generic_records[gid as usize].fields = fields;
@@ -2236,6 +2383,9 @@ impl Analyzer {
                         }
                         let payloads: Vec<Ty> =
                             v.payloads.iter().map(|p| self.resolve_type(p)).collect();
+                        for (t, p) in payloads.iter().zip(&v.payloads) {
+                            self.check_resource_position(*t, "an enum payload type", p.span);
+                        }
                         variants.push(EnumVariantDef {
                             name: v.name.name.clone(),
                             payloads,
@@ -2274,6 +2424,9 @@ impl Analyzer {
                             .iter()
                             .map(|p| self.resolve_generic_field(p, &param_map, &encl_bounds, true))
                             .collect();
+                        for (t, p) in payloads.iter().zip(&v.payloads) {
+                            self.check_field_resource_position(t, "an enum payload type", p.span);
+                        }
                         variants.push((v.name.name.clone(), payloads));
                     }
                     self.generic_enums[geid as usize].variants = variants;
@@ -2507,6 +2660,9 @@ impl Analyzer {
                 let ret = f.ret.as_ref().map_or(FieldTy::Closed(Ty::Unit), |t| {
                     self.resolve_generic_field(t, &param_map, &params, true)
                 });
+                if let Some(t) = &f.ret {
+                    self.check_field_resource_position(&ret, "a function return type", t.span);
+                }
                 let geid = self.generic_funcs.len() as u32;
                 self.generic_func_index.insert(f.name.name.clone(), geid);
                 self.generic_funcs.push(GenericFuncDef {
@@ -2521,6 +2677,9 @@ impl Analyzer {
             }
             let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
             let ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
+            if let Some(t) = &f.ret {
+                self.check_resource_position(ret, "a function return type", t.span);
+            }
             if self.native_def(&f.name.name).is_some() {
                 self.error(
                     codes::RESERVED_NATIVE,
@@ -2665,6 +2824,8 @@ impl Analyzer {
         self.open_funcs.clear();
         self.open_func_index.clear();
         self.open_func_depths.clear();
+        self.open_app_res.clear();
+        self.open_func_res.clear();
         // Capabilities of `Ty::Param`/`Ty::OpenApp` depend on THIS body's bounds and arena, so purge any
         // memoized body-scoped capability entries from a previous body (concrete-type caps are stable and
         // kept). Without this, e.g. an unbounded `T` would inherit a prior body's `T: Equatable` caps.
@@ -2896,6 +3057,20 @@ impl Analyzer {
             return;
         }
         let sym = r.symbol;
+        if self.resource_bearing(self.model.symbol(sym).ty) {
+            let name = presented(&self.model.symbol(sym).name).into_owned();
+            let what = if self.closure_frames.last().is_some_and(|f| f.is_defer) {
+                "a `defer` body"
+            } else {
+                "a closure"
+            };
+            self.error(
+                codes::RESOURCE_ESCAPE,
+                format!("{what} cannot capture the resource `{name}`"),
+                span,
+            );
+            return;
+        }
         match self.model.symbol(sym).kind {
             SymbolKind::Const => return,
             SymbolKind::Var => {
@@ -3115,6 +3290,8 @@ impl Analyzer {
             ret,
         });
         self.func_type_depths.push(depth);
+        let res = params.iter().any(|&p| self.resource_bearing(p)) || self.resource_bearing(ret);
+        self.func_res.push(res);
         self.func_type_index.insert((params, ret), id);
         self.closed_order.push(ClosedTypeRef::Func(id));
         Ty::Func(id)
@@ -3185,6 +3362,8 @@ impl Analyzer {
             ret,
         });
         self.open_func_depths.push(depth);
+        let res = params.iter().any(|&p| self.resource_bearing(p)) || self.resource_bearing(ret);
+        self.open_func_res.push(res);
         self.open_func_index.insert((params, ret), i);
         Ty::OpenFunc(i)
     }
@@ -4237,6 +4416,8 @@ impl Analyzer {
             args: args.clone(),
         });
         self.open_app_depths.push(depth);
+        let res = args.iter().any(|&a| self.resource_bearing(a));
+        self.open_app_res.push(res);
         self.open_app_index.insert((base, args), i);
         Ty::OpenApp(i)
     }
@@ -4357,6 +4538,11 @@ impl Analyzer {
     /// - **Depth limit (L4):** the semantic instantiation depth is checked **before** the instance is
     ///   created, so inference-/substitution-produced nesting (not only explicit syntax) is bounded.
     fn intern_instance(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
+        if !self.allow_resource_instance {
+            for &a in &args {
+                self.check_resource_position(a, "a type argument", span);
+            }
+        }
         self.mark_emitted(base);
         // Closed-universe invariant, centralized: a symbolic argument routes to the open-application table.
         if args.iter().any(|a| a.is_symbolic()) {
@@ -4403,6 +4589,8 @@ impl Analyzer {
             args: args.clone(),
         });
         self.instance_depths.push(depth);
+        let res = args.iter().any(|&a| self.resource_bearing(a));
+        self.inst_res.push(res);
         self.instance_index.insert((base, args), id);
         self.closed_order.push(ClosedTypeRef::Instance(id));
         Ty::Instance(id)
@@ -4487,6 +4675,9 @@ impl Analyzer {
                         self.apply_annotation(ty.as_ref(), init_ty)
                     }
                 };
+                if let Some(t) = ty.as_ref() {
+                    self.check_resource_position(decl_ty, "the type of a binding", t.span);
+                }
                 let kind = if *mutable {
                     BindKind::Var
                 } else {
@@ -4555,7 +4746,14 @@ impl Analyzer {
                 self.check_block(body);
                 false
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
+                if self.closure_frames.last().is_some_and(|f| f.is_defer) {
+                    self.error(
+                        codes::DEFER_CONTROL,
+                        "`return` cannot leave a `defer` body",
+                        *span,
+                    );
+                }
                 self.check_return(value.as_ref());
                 if let Some(v) = value {
                     self.note_escape(v, EscapeKind::Returned);
@@ -4575,7 +4773,193 @@ impl Analyzer {
                 }
                 false
             }
+            Stmt::Defer(d) => {
+                self.check_defer(d);
+                false
+            }
+            Stmt::Using(u) => self.check_using(u),
         }
+    }
+
+    /// Checks a `defer` statement (A3). Its body is analyzed as a zero-parameter closure created when the statement
+    /// executes (captures follow the closure rules: a `let`/parameter is copied, a `var` is shared through a cell and
+    /// must be function-free). A block body is an infallible cleanup; an expression body has type `Unit` (infallible)
+    /// or `Result<Unit, Error>` (fallible). No `return` or `?` may leave the body (`E0037`); a fallible cleanup needs an
+    /// enclosing function or closure returning `Result<T, Error>` (`E0038`); a resource cannot be captured (`E0040`).
+    fn check_defer(&mut self, d: &pura_ast::DeferStmt) {
+        let nesting = self.closure_limits.max_closure_nesting;
+        if self.closure_frames.len() >= nesting {
+            self.error(
+                codes::FUNCTION_LIMIT,
+                format!("closures are nested more than {nesting} deep"),
+                d.span,
+            );
+            return;
+        }
+        let outer_ret = std::mem::replace(&mut self.current_ret, Ty::Unit);
+        let floor = self.scopes.len();
+        self.closure_frames.push(ClosureFrame {
+            floor,
+            span: d.span,
+            captures: Vec::new(),
+            index: HashMap::new(),
+            over_limit: false,
+            is_defer: true,
+        });
+        self.push_scope();
+        let body_ty = match &d.body {
+            pura_ast::DeferBody::Block(b) => {
+                self.check_block(b);
+                Ty::Unit
+            }
+            pura_ast::DeferBody::Expr(e) => self.infer_expr(e),
+        };
+        self.pop_scope();
+        let frame = self.closure_frames.pop().expect("pushed above");
+        self.current_ret = outer_ret;
+        let fallible = self.is_result_unit_error(body_ty);
+        if body_ty != Ty::Unit && body_ty != Ty::Error && !fallible {
+            self.error(
+                codes::RETURN_TYPE,
+                format!(
+                    "a `defer` expression must have type `Unit` or `Result<Unit, Error>`, found `{}`",
+                    self.ty_display(body_ty)
+                ),
+                d.span,
+            );
+        }
+        if fallible && outer_ret != Ty::Error && !self.is_result_with_error(outer_ret) {
+            self.error(
+                codes::FALLIBLE_CLEANUP_CONTEXT,
+                format!(
+                    "a fallible `defer` needs an enclosing function or closure returning `Result<T, Error>`, found \
+                     `{}`; handle the failure inside the cleanup instead",
+                    self.ty_display(outer_ret)
+                ),
+                d.span,
+            );
+        }
+        let ret = if fallible { body_ty } else { Ty::Unit };
+        let ty = self.intern_func_type(Vec::new(), ret, d.span);
+        self.model.closures.insert(
+            d.id,
+            ClosureInfo {
+                captures: frame.captures,
+                self_symbol: None,
+                params: Vec::new(),
+                ret,
+                ty,
+                escapes: Vec::new(),
+            },
+        );
+        self.model.defers.insert(
+            d.id,
+            DeferInfo {
+                fallible,
+                ret: outer_ret,
+            },
+        );
+    }
+
+    /// Whether `ty` is exactly the prelude `Result<Unit, Error>`.
+    fn is_result_unit_error(&self, ty: Ty) -> bool {
+        matches!(self.prelude_kind(ty), Some(("Result", args)) if args == [Ty::Unit, Ty::ErrorValue])
+    }
+
+    /// The handle type a `using` initializer acquires, when it has the required shape: a direct call of an acquisition
+    /// native returning a handle type, or a call returning `Result<H, Error>`/`Option<H>` immediately followed by `?`.
+    fn acquisition_of(&self, init: &Expr) -> Option<u16> {
+        let (call, tried) = match init {
+            Expr::Try { expr, .. } => (expr.as_ref(), true),
+            other => (other, false),
+        };
+        let Expr::Call { id, .. } = call else {
+            return None;
+        };
+        let Some(Callable::Native(nid)) = self.model.calls.get(id) else {
+            return None;
+        };
+        match (self.catalog.get(nid.0 as usize)?.ret, tried) {
+            (NativeReturn::Leaf(NativeLeaf::Handle(h)), false)
+            | (NativeReturn::Result(NativeLeaf::Handle(h), NativeLeaf::Error), true)
+            | (NativeReturn::Option(NativeLeaf::Handle(h)), true) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Checks a `using` statement (A3). The initializer must acquire a resource ([`Analyzer::acquisition_of`];
+    /// `E0039` otherwise). The binding is an immutable handle visible in the body; the resource is disposed when the
+    /// body's scope exits. A disposer that can fail needs an enclosing function or closure returning
+    /// `Result<T, Error>` (`E0038`). Returns whether the body definitely returns.
+    fn check_using(&mut self, u: &pura_ast::UsingStmt) -> bool {
+        // The initializer (and the call under its `?`) is the one position where an acquisition is expected.
+        if let Expr::Try { expr, .. } = &u.init {
+            self.resource_ok.insert(expr.id());
+        }
+        self.resource_ok.insert(u.init.id());
+        let init_ty = self.infer_expr(&u.init);
+        let handle = self
+            .acquisition_of(&u.init)
+            .filter(|&h| init_ty == Ty::Handle(h));
+        match handle {
+            Some(h) => {
+                let fallible = self
+                    .handle_types
+                    .get(h as usize)
+                    .is_some_and(|d| d.fallible);
+                if fallible
+                    && self.current_ret != Ty::Error
+                    && !self.is_result_with_error(self.current_ret)
+                {
+                    self.error(
+                        codes::FALLIBLE_CLEANUP_CONTEXT,
+                        format!(
+                            "the disposal of `{}` can fail, so this `using` needs an enclosing function or closure \
+                             returning `Result<T, Error>`, found `{}`",
+                            self.ty_display(Ty::Handle(h)),
+                            self.ty_display(self.current_ret)
+                        ),
+                        u.span,
+                    );
+                }
+                if fallible {
+                    // The disposal's result type: emitted so the run of the entry has a closed type.
+                    if let Some(g) = self.prelude_geid("Result") {
+                        self.intern_instance(
+                            GenericBase::Enum(g),
+                            vec![Ty::Unit, Ty::ErrorValue],
+                            u.span,
+                        );
+                    }
+                }
+                self.model.usings.insert(
+                    u.name.id,
+                    UsingInfo {
+                        handle: h,
+                        fallible,
+                        ret: self.current_ret,
+                    },
+                );
+            }
+            None if init_ty != Ty::Error => {
+                self.error(
+                    codes::USING_NOT_ACQUISITION,
+                    format!(
+                        "the initializer of `using` must acquire a resource: a call of an acquisition native returning \
+                         a resource, or returning a `Result`/`Option` of one followed by `?`; found an expression of \
+                         type `{}`",
+                        self.ty_display(init_ty)
+                    ),
+                    u.init.span(),
+                );
+            }
+            None => {}
+        }
+        self.push_scope();
+        self.declare(&u.name, handle.map_or(Ty::Error, Ty::Handle), BindKind::Let);
+        let terminates = self.check_block(&u.body);
+        self.pop_scope();
+        terminates
     }
 
     fn check_condition(&mut self, cond: &Expr) {
@@ -4697,6 +5081,17 @@ impl Analyzer {
         }
         let ty = self.infer_expr_inner(e);
         self.model.expr_types.insert(e.id(), ty);
+        if self.resource_bearing(ty) && !self.resource_ok.contains(&e.id()) {
+            self.error(
+                codes::RESOURCE_ESCAPE,
+                format!(
+                    "a value of the native resource type `{}` cannot be used here: a resource is only acquired by \
+                     `using` and passed, by its binding, to a parameter of exactly its type",
+                    self.ty_display(ty)
+                ),
+                e.span(),
+            );
+        }
         ty
     }
 
@@ -4870,6 +5265,9 @@ impl Analyzer {
         }
         let ptys: Vec<Ty> = params.iter().map(|p| self.resolve_type(&p.ty)).collect();
         let rty = ret.map_or(Ty::Unit, |t| self.resolve_type(t));
+        if let Some(t) = ret {
+            self.check_resource_position(rty, "a closure return type", t.span);
+        }
         let ty = if ptys.contains(&Ty::Error) || rty == Ty::Error {
             Ty::Error
         } else {
@@ -4883,6 +5281,7 @@ impl Analyzer {
             captures: Vec::new(),
             index: HashMap::new(),
             over_limit: false,
+            is_defer: false,
         });
         self.push_scope(); // the literal's own name
         let self_symbol = name.and_then(|n| {
@@ -6696,6 +7095,31 @@ impl Analyzer {
         if expected.is_none() && args.iter().any(|a| self.takes_expected(a)) {
             expected = self.known_param_types(callee, type_args);
         }
+        // A3 borrows: a binding read passed to a parameter of exactly a handle type of a directly called non-generic
+        // function or native keeps the resource in its owning scope.
+        if type_args.is_empty() && self.lookup_local(&callee.name).is_none() {
+            let borrow: Vec<bool> = if let Some(fid) = self.func_ids.get(&callee.name) {
+                self.model.functions[fid.0 as usize]
+                    .params
+                    .iter()
+                    .map(|t| matches!(t, Ty::Handle(_)))
+                    .collect()
+            } else if !self.generic_func_index.contains_key(&callee.name) {
+                self.native_def(&callee.name).map_or_else(Vec::new, |d| {
+                    d.params
+                        .iter()
+                        .map(|l| matches!(l, NativeLeaf::Handle(_)))
+                        .collect()
+                })
+            } else {
+                Vec::new()
+            };
+            for (a, b) in args.iter().zip(borrow) {
+                if b && matches!(a, Expr::Name(_)) {
+                    self.resource_ok.insert(a.id());
+                }
+            }
+        }
         let arg_tys: Vec<Ty> = args
             .iter()
             .enumerate()
@@ -6936,6 +7360,9 @@ impl Analyzer {
                 type_args: targs.clone(),
             },
         );
+        for &t in &targs {
+            self.check_resource_position(t, "a type argument", callee.span);
+        }
 
         // Bound entailment: each type argument must provide its parameter's declared bounds. A concrete
         // argument provides its derived capabilities; an open argument (a `Ty::Param` from the enclosing
@@ -7094,6 +7521,8 @@ fn stmt_span(st: &Stmt) -> Span {
         | Stmt::Return { span, .. } => *span,
         Stmt::Const(c) => c.span,
         Stmt::Expr(e) => e.span(),
+        Stmt::Defer(d) => d.span,
+        Stmt::Using(u) => u.span,
     }
 }
 
@@ -9702,6 +10131,18 @@ mod tests {
                     }
                 }
                 Stmt::Expr(e) => walk_expr(e, out),
+                Stmt::Defer(d) => {
+                    out.push(d.id);
+                    match &d.body {
+                        pura_ast::DeferBody::Block(b) => walk_block(b, out),
+                        pura_ast::DeferBody::Expr(e) => walk_expr(e, out),
+                    }
+                }
+                Stmt::Using(u) => {
+                    out.push(u.name.id);
+                    walk_expr(&u.init, out);
+                    walk_block(&u.body, out);
+                }
             }
         }
         let mut out = Vec::new();

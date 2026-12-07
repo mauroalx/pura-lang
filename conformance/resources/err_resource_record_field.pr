@@ -1,0 +1,2 @@
+record Holder { l: TestLock }
+fn main() {}
