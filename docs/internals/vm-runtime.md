@@ -210,10 +210,16 @@ released), then its cleanup segment is detached and its entries run last first �
 frame of its own that runs like any code. The unwinding state (the report and its levels) is owned by the VM outside every
 frame. A cleanup that returns `Err` while unwinding is recorded as a secondary failure; a cleanup that panics is recorded
 too, and a nested level first unwinds that cleanup's own frames (from its frame, inclusive) before the enclosing level
-continues. Detaching a segment costs one step per entry, charged before the move; invoking an entry costs like a call.
-Detached and running entries stay counted in `max_cleanup_entries`. A panic raised by a cleanup run on an exit path
-records the error that was in flight (`CleanupRun`'s context) in the report. A resource-limit or integrity failure ends
-the run immediately, also while unwinding: the remaining entries do not run. The run ends with exit status 1; the report
+continues — unless the current level has nothing pending, in which case it simply continues itself (its next steps are
+the same), so every level below the top holds a pending entry and there are at most `live entries + 1` levels. The
+detached entries of all levels share one stack (each level owns a contiguous run of it). Detaching a segment costs one
+step per entry, charged before the move; invoking an entry costs like a call. Detached and running entries stay counted
+in `max_cleanup_entries`. Memory: the cleanup stack and the detached-entry stack each hold at most
+`max_cleanup_entries` entries; like any vector their capacity keeps its historical peak and grows geometrically (with
+the current toolchain at most `max(4, 2 × peak)` entries), so the retained capacity follows the peak of live entries,
+not their current number. This describes the counted structures, not an absolute heap bound. A panic raised by a
+cleanup run on an exit path records the error that was in flight (`CleanupRun`'s context) in the report. A
+resource-limit or integrity failure ends the run immediately, also while unwinding: the remaining entries do not run. The run ends with exit status 1; the report
 lists the primary failure (with its source location when known), the context, the recorded secondaries (at most
 `max_report_secondaries`; the rest are counted) and the failure that stopped the unwinding, if any. `Error` values in the
 report are rendered with the print accounting, each one separately; an error too large for it (or nested too deeply) is

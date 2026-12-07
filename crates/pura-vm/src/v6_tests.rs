@@ -888,6 +888,116 @@ fn entries_detached_or_running_while_unwinding_stay_live() {
     assert_eq!(out, "lock l\n", "C1 never runs once the unwinding stopped");
 }
 
+/// Runs `m` with the unwinding peaks reset first; returns the result, the output and the peaks (levels, pending
+/// entries, pending capacity, excess of levels over pending entries at the same moment).
+fn exec_peaks(
+    m: &BytecodeModule,
+    limits: &Limits,
+) -> (Result<Value, VmError>, String, (usize, usize, usize, usize)) {
+    crate::exec::UNWIND_PEAKS.with(|c| c.set((0, 0, 0, 0)));
+    let (res, out) = exec_with(m, 0, limits);
+    (
+        res,
+        out,
+        crate::exec::UNWIND_PEAKS.with(std::cell::Cell::get),
+    )
+}
+
+/// `main` registers cleanup 1 and divides by zero; cleanup `i` prints `i`, registers cleanup `i + 1` (up to `k`) and
+/// divides by zero: every cleanup panics while unwinding, each after registering the next one in its own frame.
+fn panic_chain(k: u32) -> BytecodeModule {
+    let ints_base = k + 1; // constants: the strings "1".."k", then the ints 1 and 0
+    let strs: Vec<String> = (1..=k).map(|i| i.to_string()).collect();
+    let strs: Vec<&str> = strs.iter().map(String::as_str).collect();
+    let mut main = vec![push_closure(1, vec![])];
+    main.extend(div(0, ints_base - 1, ints_base));
+    main.extend([run(2), ret_unit()]);
+    let mut funcs = vec![func("main", unit(), 3, main)];
+    for i in 1..=k {
+        let mut code = vec![load(0, i - 1), native(PRINT, 0, 1, 1)];
+        if i < k {
+            code.push(push_closure(i + 1, vec![]));
+        }
+        code.extend(div(2, ints_base - 1, ints_base));
+        if i < k {
+            code.push(run(1));
+        }
+        code.push(ret_unit());
+        funcs.push(closure(4, code));
+    }
+    module_with_ints(funcs, &strs, &[1, 0])
+}
+
+#[test]
+fn a_panic_chain_in_cleanups_adds_no_unwinding_level() {
+    // Cleanup i panics after registering cleanup i + 1, with nothing else pending: running cleanup i + 1 next — after
+    // popping cleanup i's frame — is exactly what the current level does anyway, so no level is nested: one level,
+    // however long the chain. (Nesting one level per panic would keep k + 1 levels, with one live entry at a time.)
+    let k = 200;
+    let (res, out, (levels, pending, cap, excess)) = exec_peaks(&panic_chain(k), &entries(2));
+    let expected: String = (1..=k).map(|i| format!("{i}\n")).collect();
+    assert_eq!(out, expected, "every cleanup ran, in chain order");
+    let VmError::Panicked(r) = res.unwrap_err() else {
+        panic!("a report");
+    };
+    assert_eq!(r.primary, VmError::DivByZero { func: 0, pc: 3 });
+    assert_eq!(r.secondaries.len(), 64);
+    assert_eq!(r.omitted, u64::from(k) - 64);
+    assert_eq!(r.terminated_by, None);
+    assert_eq!(levels, 1);
+    assert_eq!(pending, 1);
+    assert_eq!(excess, 1);
+    assert!(cap <= 4, "pending capacity {cap}");
+}
+
+#[test]
+fn nested_levels_are_bounded_by_pending_entries() {
+    // main registers A, B (B is run first); B registers C and D (D first), then panics; D panics. A level is nested
+    // only above a level that still has a pending entry, and the inner entries run before the outer ones.
+    //   main: push A(1), push B(2), 1/0
+    //   B(2): print "B", push C(3), push D(4), 1/0
+    //   D(4): print "D", 1/0
+    //   A(1), C(3): print their name
+    let print_closure = |k: u32| closure(2, vec![load(0, k), native(PRINT, 0, 1, 1), ret_unit()]);
+    let mut b = vec![
+        load(0, 1),
+        native(PRINT, 0, 1, 1),
+        push_closure(3, vec![]),
+        push_closure(4, vec![]),
+    ];
+    b.extend(div(2, 4, 5));
+    b.extend([run(1), run(1), ret_unit()]);
+    let mut d = vec![load(0, 3), native(PRINT, 0, 1, 1)];
+    d.extend(div(2, 4, 5));
+    d.push(ret_unit());
+    let mut main = vec![push_closure(1, vec![]), push_closure(2, vec![])];
+    main.extend(div(0, 4, 5));
+    main.extend([run(2), run(2), ret_unit()]);
+    let m = module_with_ints(
+        vec![
+            func("main", unit(), 3, main),
+            print_closure(0),
+            closure(4, b),
+            print_closure(2),
+            closure(4, d),
+        ],
+        &["A", "B", "C", "D"],
+        &[1, 0],
+    );
+    let (res, out, (levels, pending, cap, excess)) = exec_peaks(&m, &Limits::default());
+    assert_eq!(out, "B\nD\nC\nA\n");
+    let VmError::Panicked(r) = res.unwrap_err() else {
+        panic!("a report");
+    };
+    assert_eq!(r.secondaries.len(), 2, "B and D panicked");
+    // B's panic nests a level (A is pending in the outer one); D's nests another (C is pending in B's level): every
+    // level below the top holds a pending entry, so levels <= pending entries + 1.
+    assert_eq!(levels, 3);
+    assert_eq!(pending, 3, "A, then C and D detached from B's frame");
+    assert_eq!(excess, 1, "never more levels than pending entries + 1");
+    assert!(cap <= 4, "pending capacity {cap}");
+}
+
 /// A writer that accepts `n` bytes, then fails.
 struct FailAfter(usize, Vec<u8>);
 impl std::io::Write for FailAfter {

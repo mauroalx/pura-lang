@@ -1433,10 +1433,7 @@ pub(crate) fn execute(
                             what: "a panic while unwinding outside an unwinding cleanup",
                         })));
                     };
-                    u.levels.push(Level {
-                        pending: Vec::new(),
-                        floor,
-                    });
+                    u.nest(floor);
                 }
             },
             Err(e) => {
@@ -1475,19 +1472,30 @@ enum Flow {
     UnwindReturned(Value),
 }
 
-/// One level of unwinding: the entries detached from the frames it popped (run last first), and the lowest frame
-/// index it may pop (inclusive). The outermost level has floor 0; a panic inside a cleanup run while unwinding pushes a
-/// level whose floor is that cleanup's own frame.
+/// One level of unwinding: where its detached entries start in the unwinding's pending store (they are run last
+/// first), and the lowest frame index it may pop (inclusive). The outermost level has floor 0; a panic inside a cleanup
+/// run while unwinding nests a level whose floor is that cleanup's own frame (see [`Unwind::nest`]).
 struct Level {
-    /// Detached entries, each with the function and position of the frame that registered it (for attribution).
-    pending: Vec<(CleanupEntry, u32, u32)>,
+    /// Index in [`Unwind::pending`] of this level's first detached entry; the entries from there up to the next
+    /// level's `base` (or the end) are this level's.
+    base: usize,
     floor: usize,
 }
 
-/// The state of an unwinding: its report and its levels.
+/// The state of an unwinding: its report, its levels and their detached entries.
+///
+/// Only the top level ever detaches, runs or discards entries, and an enclosing level resumes only when every level
+/// above it is done, so the levels' pending entries form one stack: each level owns a contiguous run of `pending`,
+/// starting at its `base`. Every pending entry is live (counted in `max_cleanup_entries`), so `pending` never holds
+/// more than `max_cleanup_entries` entries, and its capacity — which, like any vector's, keeps its historical peak and
+/// grows geometrically — is at most twice the peak of live entries. A level is nested only above a level that still has
+/// pending entries, so there are at most `live entries + 1` levels.
 struct Unwind {
     report: PanicReport,
     levels: Vec<Level>,
+    /// Detached entries of every level, each with the function and position of the frame that registered it (for
+    /// attribution).
+    pending: Vec<(CleanupEntry, u32, u32)>,
 }
 
 impl Unwind {
@@ -1500,11 +1508,36 @@ impl Unwind {
                 omitted: 0,
                 terminated_by: None,
             },
-            levels: vec![Level {
-                pending: Vec::new(),
-                floor: 0,
-            }],
+            levels: vec![Level { base: 0, floor: 0 }],
+            pending: Vec::new(),
         }
+    }
+
+    /// The top level (the outermost is never removed).
+    fn top(&self) -> &Level {
+        self.levels
+            .last()
+            .expect("the outermost level is never removed")
+    }
+
+    /// Whether the top level has a pending entry.
+    fn top_has_pending(&self) -> bool {
+        self.pending.len() > self.top().base
+    }
+
+    /// A panic inside a cleanup run while unwinding, in the cleanup frame at index `floor`: that cleanup's own frames
+    /// (from `floor`, inclusive) must be unwound before the current level continues. When the current level still has
+    /// pending entries, a nested level with that floor does it. When it has none, its next steps are exactly the
+    /// nested level's — pop the frames from the top down to `floor`, running each one's entries — followed by its own
+    /// remaining frames below `floor` (its floor is at most `floor`, since the cleanup it ran sits at or above it), so
+    /// it continues itself and no level is added.
+    fn nest(&mut self, floor: usize) {
+        if self.top_has_pending() {
+            let base = self.pending.len();
+            self.levels.push(Level { base, floor });
+        }
+        #[cfg(test)]
+        note_unwind_peaks(self);
     }
 
     /// Records a secondary failure, or counts it once `max_report_secondaries` are stored (checked before storing).
@@ -1530,6 +1563,27 @@ impl Unwind {
             VmError::Panicked(Box::new(r))
         }
     }
+}
+
+// Test instrumentation: the peaks, over the thread's unwindings since the last reset, of the number of levels, the
+// pending store's length, its capacity, and the excess of levels over pending entries at the same moment.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static UNWIND_PEAKS: std::cell::Cell<(usize, usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+#[cfg(test)]
+fn note_unwind_peaks(u: &Unwind) {
+    UNWIND_PEAKS.with(|c| {
+        let (l, n, cap, excess) = c.get();
+        c.set((
+            l.max(u.levels.len()),
+            n.max(u.pending.len()),
+            cap.max(u.pending.capacity()),
+            excess.max(u.levels.len().saturating_sub(u.pending.len())),
+        ));
+    });
 }
 
 /// The outcome of advancing an unwinding.
@@ -1568,11 +1622,12 @@ fn drive_unwind(
     limits: &Limits,
 ) -> Result<Drive, VmError> {
     loop {
-        let level = u
-            .levels
-            .last_mut()
-            .expect("the outermost level is never removed");
-        if let Some((entry, func, pc)) = level.pending.pop() {
+        let next = if u.top_has_pending() {
+            u.pending.pop()
+        } else {
+            None
+        };
+        if let Some((entry, func, pc)) = next {
             charge_steps(state, 1, limits)?;
             match entry {
                 CleanupEntry::Closure(fv) => {
@@ -1615,12 +1670,11 @@ fn drive_unwind(
             }
             continue;
         }
-        let floor = level.floor;
+        let floor = u.top().floor;
         if let Some(top) = state.stack.len().checked_sub(1).filter(|&t| t >= floor) {
             let base = state.stack[top].cleanup_base;
             let n = state.cleanups.len().saturating_sub(base);
             charge_steps(state, n as u64, limits)?;
-            let segment = state.cleanups.split_off(base);
             let popped = state.pop().expect("the top frame exists");
             if !matches!(popped.kind, FrameKind::Ordinary) {
                 // The cleanup whose body was running when the panic happened has completed (failed).
@@ -1628,13 +1682,11 @@ fn drive_unwind(
             }
             let (func, pc) = (popped.func.0, popped.pc as u32);
             drop(popped); // its registers are released before its cleanups run
-            let level = u
-                .levels
-                .last_mut()
-                .expect("the outermost level is never removed");
-            level
-                .pending
-                .extend(segment.into_iter().map(|e| (e, func, pc)));
+                          // The frame's segment moves (in order, without an intermediate vector) to the top level's pending entries.
+            u.pending
+                .extend(state.cleanups.drain(base..).map(|e| (e, func, pc)));
+            #[cfg(test)]
+            note_unwind_peaks(u);
             continue;
         }
         if u.levels.len() > 1 {
