@@ -2163,6 +2163,117 @@ fn parameter_baseline_joins_keep_legitimate_programs() {
 }
 
 #[test]
+fn parameter_baseline_joins_in_generic_functions_closure_bodies_and_loops() {
+    // Positive controls beyond plain functions, each in both predecessor orders, built and decoded: a same-type write
+    // into a generic parameter, into a closure body's parameter (from its capture), and inside a loop. Each has a
+    // handle-writing counterpart that must still be rejected, so the controls are not vacuous.
+    let generic = |write: Vec<Instr>, use_: Vec<Instr>, then: bool| {
+        let mut m = param_join(
+            vec![TypeExpr::Param(0), TypeExpr::Param(0)],
+            unit(),
+            write,
+            use_,
+            then,
+        );
+        m.functions[1].generic_params = vec![CapabilityBits::empty()];
+        m
+    };
+    let closure = |write: Vec<Instr>, use_: Vec<Instr>, then: bool| {
+        let mut m = param_join(vec![int()], unit(), write, use_, then);
+        let f = &mut m.functions[1];
+        f.kind = FunctionKind::ClosureBody;
+        f.captures = vec![CaptureSlot {
+            kind: CaptureKind::Value,
+            ty: int(),
+        }];
+        m
+    };
+    let add_and_return = vec![
+        Instr::IntArith {
+            op: NumBinOp::Add,
+            dst: r(7),
+            a: r(0),
+            b: r(0),
+        },
+        ret_unit(),
+    ];
+    for then in [true, false] {
+        let move_b_into_a = vec![Instr::Move {
+            dst: r(0),
+            src: r(1),
+        }];
+        let use_a = vec![
+            Instr::Move {
+                dst: r(7),
+                src: r(0),
+            },
+            ret_unit(),
+        ];
+        assert_eq!(
+            typed_both(&generic(move_b_into_a, use_a.clone(), then)),
+            Ok(()),
+            "generic, then = {then}"
+        );
+        assert_eq!(
+            typed_both(&generic(vec![native(LOCK, 7, 0, 0)], use_a, then)),
+            Err(confinement(MERGED)),
+            "generic with a handle, then = {then}"
+        );
+        let from_capture = vec![Instr::GetCapture { dst: r(0), idx: 0 }];
+        assert_eq!(
+            typed_both(&closure(from_capture, add_and_return.clone(), then)),
+            Ok(()),
+            "closure body, then = {then}"
+        );
+        assert_eq!(
+            typed_both(&closure(
+                vec![native(LOCK, 7, 0, 0)],
+                add_and_return.clone(),
+                then
+            )),
+            Err(confinement(MERGED)),
+            "closure body with a handle, then = {then}"
+        );
+    }
+    // A loop whose body prints the Int parameter and then overwrites it with an Int: the back edge meets the explicit
+    // Int with the baseline Int at the loop head.
+    let looped = |write: Instr| {
+        let mut m = module(vec![
+            func("main", vec![], unit(), 1, vec![ret_unit()]),
+            func(
+                "f",
+                vec![int()],
+                unit(),
+                9,
+                vec![
+                    native(PRINT, 0, 1, 7),
+                    write,
+                    load(6, 1),
+                    Instr::JumpIfFalse {
+                        cond: r(6),
+                        target: CodeOffset(5),
+                    },
+                    Instr::Jump {
+                        target: CodeOffset(0),
+                    },
+                    ret_unit(),
+                ],
+            ),
+        ]);
+        m.consts.intern(Const::Str("f".into()));
+        m.consts.intern(Const::Bool(true));
+        m.consts.intern(Const::Int(7));
+        m
+    };
+    assert_eq!(typed_both(&looped(load(0, 2))), Ok(()), "loop");
+    assert_eq!(
+        typed_both(&looped(native(LOCK, 7, 0, 0))),
+        Err(confinement(MERGED)),
+        "loop with a handle"
+    );
+}
+
+#[test]
 fn a_non_handle_parameter_join_keeps_the_inherited_unknown_meaning() {
     // An Int parameter overwritten by a String on one path: the join is `Unknown` (inherited meaning: accepted, checked
     // at run time), no longer the declared `Int` — and still not a confinement error.
