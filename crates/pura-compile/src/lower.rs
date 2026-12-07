@@ -1431,7 +1431,16 @@ impl<'a> Lowerer<'a> {
         self.cleanup.push(Vec::new());
         for st in &b.stmts {
             self.reset_temps();
+            let start = self.num_locals;
             self.lower_stmt(st)?;
+            // Registers reserved inside the statement's expressions — by `?`, by a `match`'s scrutinee and result, by
+            // pattern payloads, by a `using` handle once its body has run — are dead when the statement ends: their
+            // values were consumed or moved, closures copied what they captured, and cleanup entries hold their own
+            // values. Only a `let`/`var` binding's register (allocated first, at `start`) lives on until the block
+            // ends. Releasing the rest keeps register use from growing with the number of statements.
+            let keep = start + u32::from(matches!(st, Stmt::Binding { .. }));
+            self.num_locals = self.num_locals.min(keep);
+            self.temp_top = self.num_locals;
         }
         // A block that ends normally runs the cleanups registered in it (a block left by `return` or `?` ran them on
         // that exit).
