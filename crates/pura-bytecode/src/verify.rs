@@ -1164,16 +1164,25 @@ fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<
     Ok(())
 }
 
-/// Meets `incoming` into `slot` (intersection semantics over body-written registers), returning
-/// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
-/// A register present on only one side is dropped (uninitialized on the other path); the parameter
-/// baseline is identical on all paths, so it never needs storing.
+/// Meets `incoming` into `slot` over **effective** frame states, returning whether `slot` changed and how many
+/// parameter registers were met with their baseline on one side (extra join work). `None` is the top (unreached)
+/// element: the first meet adopts `incoming`. A register absent from a map is read by [`classify`] as its parameter
+/// baseline if it is a parameter, else as uninitialized; the meet uses exactly that reading. So a register present on
+/// only one side is dropped if it is not a parameter (uninitialized on the other path), but a parameter register
+/// written on one path only is met with its declared type on the other — a body write to a parameter is never lost at
+/// a join, and never silently replaced by the declared type.
 fn meet_into(
     slot: &mut Option<FrameMap>,
     incoming: &FrameMap,
+    params: &[VTy],
     bearing: &dyn Fn(VTy) -> bool,
-) -> bool {
-    FrameMap::meet_into(slot, incoming, |a, b| absty_meet(a, b, bearing))
+) -> (bool, usize) {
+    FrameMap::meet_into(
+        slot,
+        incoming,
+        |a, b| absty_meet(a, b, bearing),
+        |r| params.get(r as usize).map(|t| AbsTy::Ty(*t)),
+    )
 }
 
 /// Whether a known value type is handle-bearing (v6): a handle, or a closed instance with a handle argument (an
@@ -2761,7 +2770,16 @@ fn init_fixpoint<'m>(
                 continue;
             }
             let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
-            let changed = meet_into(&mut in_states[s], &out, &|t| vty_handle_bearing(entries, t));
+            let (changed, one_sided) = meet_into(&mut in_states[s], &out, &ft.params, &|t| {
+                vty_handle_bearing(entries, t)
+            });
+            // Each parameter register met with its baseline on one side is one more unit of join work.
+            *work = work.saturating_add(one_sided as u64);
+            if *work > limits.max_fixpoint_work {
+                return Err(VerifyError::ResourceLimitExceeded {
+                    what: "fixpoint work",
+                });
+            }
             if changed && !in_queue[s] {
                 in_queue[s] = true;
                 queue.push_back(s);

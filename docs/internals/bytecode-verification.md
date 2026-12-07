@@ -322,10 +322,12 @@ closure-generated instances.
   handle type, statically known (a merged `Unknown` register is rejected there); `print` (which has no handle
   parameter) therefore rejects both. Handle provenance survives control-flow joins: a register that holds a
   handle-bearing value on one path and a value of another type (or another handle type) on another is poisoned, and any
-  read of it is rejected (`HandleConfinement`), so a merged register can never carry a handle past these checks. Joins
-  of non-handle types keep their inherited meaning (an `Unknown` value checked at run time). With a catalog that declares no parameter
-  types, every handle-bearing native argument is rejected (fail closed). The confinement check reads the serialized
-  closed table, so it runs after that table is structurally validated.
+  read of it is rejected (`HandleConfinement`), so a merged register can never carry a handle past these checks. A
+  parameter register that is written on only one path is met with its declared type on the other (it is not reset to
+  that type), so the same holds for parameters, and a cell written into a parameter on one path cannot be read as a
+  value either. Joins of non-handle types keep their inherited meaning (an `Unknown` value checked at run time).
+  With a catalog that declares no parameter types, every handle-bearing native argument is rejected (fail closed). The
+  confinement check reads the serialized closed table, so it runs after that table is structurally validated.
 - **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the
   instance can never be obtained, copied or called except by running its entry.
 

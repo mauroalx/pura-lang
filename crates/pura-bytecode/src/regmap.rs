@@ -109,36 +109,78 @@ impl<V: Copy + PartialEq> RegMap<V> {
         self.node.as_deref().map_or_else(Vec::new, materialize)
     }
 
-    /// Meets `incoming` into `slot`: `None` (not yet reached) adopts `incoming`; otherwise a register stays only if
-    /// present in both, with `meet` of the two values. Returns whether `slot` changed.
+    /// Meets `incoming` into `slot` over **effective** states. A register absent from a map stands for its implicit
+    /// baseline value `base(r)` when it has one (a parameter register: its declared type), and for "absent" otherwise.
+    /// So, for every register: present on both sides → `meet` of the two values; present on one side only → `meet`
+    /// with the other side's baseline value if it has one, else dropped (absent on one path); absent on both → stays
+    /// absent (its baseline, unchanged). A state built by a join stores no entry equal to its baseline, and `slot` is
+    /// replaced only if its effective state changes (comparing canonical forms; an unchanged slot keeps its
+    /// representation, which may hold baseline-equal entries written by the code). `None` (not yet reached) adopts
+    /// `incoming`. Returns whether `slot` changed and how many one-sided baseline registers were met (extra work, which
+    /// the caller charges); the result never holds more entries than both sides together.
     pub(crate) fn meet_into(
         slot: &mut Option<Self>,
         incoming: &Self,
         meet: impl Fn(V, V) -> V,
-    ) -> bool {
+        base: impl Fn(u32) -> Option<V>,
+    ) -> (bool, usize) {
         let Some(cur) = slot else {
             *slot = Some(incoming.clone());
-            return true;
+            return (true, 0);
         };
         if let (Some(a), Some(b)) = (&cur.node, &incoming.node) {
             if Rc::ptr_eq(a, b) {
-                return false; // the same state
+                return (false, 0); // the same state
             }
         }
         let mine = cur.entries();
         let theirs = incoming.entries();
-        let mut out = Vec::with_capacity(mine.len().min(theirs.len()));
-        let mut j = 0;
-        for &(r, a) in &mine {
-            while j < theirs.len() && theirs[j].0 < r {
-                j += 1;
-            }
-            if j < theirs.len() && theirs[j].0 == r {
-                out.push((r, meet(a, theirs[j].1)));
+        let mut out = Vec::with_capacity(mine.len().max(theirs.len()));
+        let mut one_sided = 0usize;
+        let (mut i, mut j) = (0, 0);
+        while i < mine.len() || j < theirs.len() {
+            let (r, a, b) = match (mine.get(i), theirs.get(j)) {
+                (Some(&(ra, va)), Some(&(rb, vb))) if ra == rb => {
+                    i += 1;
+                    j += 1;
+                    (ra, Some(va), Some(vb))
+                }
+                (Some(&(ra, va)), Some(&(rb, _))) if ra < rb => {
+                    i += 1;
+                    (ra, Some(va), None)
+                }
+                (Some(&(ra, va)), None) => {
+                    i += 1;
+                    (ra, Some(va), None)
+                }
+                (_, Some(&(rb, vb))) => {
+                    j += 1;
+                    (rb, None, Some(vb))
+                }
+                (None, None) => break,
+            };
+            let baseline = base(r);
+            let met = match (a, b) {
+                (Some(x), Some(y)) => Some(meet(x, y)),
+                (Some(x), None) | (None, Some(x)) => baseline.map(|bv| {
+                    one_sided += 1;
+                    meet(x, bv)
+                }),
+                (None, None) => None,
+            };
+            if let Some(v) = met {
+                if baseline != Some(v) {
+                    out.push((r, v));
+                }
             }
         }
-        if out == mine {
-            return false;
+        let canonical_mine: Vec<(u32, V)> = mine
+            .iter()
+            .copied()
+            .filter(|&(r, v)| base(r) != Some(v))
+            .collect();
+        if out == canonical_mine {
+            return (false, one_sided);
         }
         cur.len = out.len();
         cur.node = if out.is_empty() {
@@ -146,7 +188,7 @@ impl<V: Copy + PartialEq> RegMap<V> {
         } else {
             Some(Rc::new(Node::Base(out)))
         };
-        true
+        (true, one_sided)
     }
 }
 
@@ -285,14 +327,126 @@ mod tests {
             let (b, hb) = build(&mut rng);
             let mut slot = if rng.below(5) == 0 { None } else { Some(a) };
             let mut hslot = if slot.is_none() { None } else { Some(ha) };
-            let changed = RegMap::meet_into(&mut slot, &b, meet);
+            let (changed, _) = RegMap::meet_into(&mut slot, &b, meet, |_| None);
             let hchanged = model_meet(&mut hslot, &hb);
             assert_eq!(changed, hchanged);
             same(slot.as_ref().unwrap(), hslot.as_ref().unwrap(), &regs);
             // Meeting the same state again changes nothing.
             let again = slot.clone().unwrap();
-            assert!(!RegMap::meet_into(&mut slot, &again, meet));
+            assert!(!RegMap::meet_into(&mut slot, &again, meet, |_| None).0);
         }
+    }
+
+    /// The dense reference model of an effective state: one slot per register `0..n`, `None` = uninitialized. It does
+    /// not use the sparse representation at all: absence is resolved against the baseline when the model is built.
+    fn effective(m: &RegMap<u8>, n: u32, base: &dyn Fn(u32) -> Option<u8>) -> Vec<Option<u8>> {
+        (0..n).map(|r| m.get(r).or_else(|| base(r))).collect()
+    }
+
+    fn dense_meet(a: &[Option<u8>], b: &[Option<u8>]) -> Vec<Option<u8>> {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| match (x, y) {
+                (Some(x), Some(y)) => Some(meet(*x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn baseline_joins_match_a_dense_reference_model() {
+        // Registers 0..12; registers 0..p have a baseline (parameters), drawn per case. Random sparse states (inserts
+        // that may equal the baseline), random first-or-later meets. The result must equal the dense model's meet of
+        // the effective states; it must store no entry equal to its baseline; `changed` must report exactly an
+        // effective change; and the meet must be commutative, idempotent and associative on effective states.
+        const N: u32 = 12;
+        let mut rng = Rng(0xA076_1D64_78BD_642F);
+        for case in 0..3000 {
+            let p = (case % 6) as u32;
+            let bases: Vec<u8> = (0..p).map(|_| (rng.below(3) + 1) as u8).collect();
+            let base = move |r: u32| bases.get(r as usize).copied();
+            let build = |rng: &mut Rng| {
+                let mut m = RegMap::new();
+                for _ in 0..rng.below(10) {
+                    m.insert(rng.below(u64::from(N)) as u32, rng.below(4) as u8);
+                }
+                m
+            };
+            let (a, b, c) = (build(&mut rng), build(&mut rng), build(&mut rng));
+            let (ea, eb, ec) = (
+                effective(&a, N, &base),
+                effective(&b, N, &base),
+                effective(&c, N, &base),
+            );
+            // a ⊓ b
+            let mut ab = Some(a.clone());
+            let (changed, _) = RegMap::meet_into(&mut ab, &b, meet, &base);
+            let ab = ab.unwrap();
+            assert_eq!(
+                effective(&ab, N, &base),
+                dense_meet(&ea, &eb),
+                "case {case}"
+            );
+            assert_eq!(changed, dense_meet(&ea, &eb) != ea, "changed, case {case}");
+            if changed {
+                assert!(
+                    ab.entries().iter().all(|&(r, v)| base(r) != Some(v)),
+                    "a joined state is canonical, case {case}"
+                );
+            }
+            assert!(ab.len() <= a.len() + b.len());
+            // Commutative.
+            let mut ba = Some(b.clone());
+            let _ = RegMap::meet_into(&mut ba, &a, meet, &base);
+            assert_eq!(effective(&ba.unwrap(), N, &base), effective(&ab, N, &base));
+            // Idempotent: meeting the result (or its effective equal) again changes nothing.
+            let mut again = Some(ab.clone());
+            assert!(!RegMap::meet_into(&mut again, &ab, meet, &base).0);
+            // Associative: (a ⊓ b) ⊓ c = a ⊓ (b ⊓ c).
+            let mut left = Some(ab.clone());
+            let _ = RegMap::meet_into(&mut left, &c, meet, &base);
+            let mut bc = Some(b.clone());
+            let _ = RegMap::meet_into(&mut bc, &c, meet, &base);
+            let mut right = Some(a.clone());
+            let _ = RegMap::meet_into(&mut right, &bc.unwrap(), meet, &base);
+            assert_eq!(
+                effective(&left.unwrap(), N, &base),
+                effective(&right.unwrap(), N, &base)
+            );
+            assert_eq!(effective(&ab, N, &base).len(), ec.len());
+            // The first meet into an unreached slot adopts the incoming state.
+            let mut fresh = None;
+            assert!(RegMap::meet_into(&mut fresh, &c, meet, &base).0);
+            assert_eq!(effective(&fresh.unwrap(), N, &base), ec);
+        }
+    }
+
+    #[test]
+    fn a_one_sided_parameter_write_is_met_with_its_baseline_not_dropped() {
+        // A one-sided parameter write in isolation: register 0 has baseline 1; one side writes 2, the other leaves the
+        // baseline.
+        // The old rule dropped the register (so it read as 1 again); the effective meet gives meet(2, 1) = 0.
+        let base = |r: u32| (r == 0).then_some(1u8);
+        let mut written = RegMap::new();
+        written.insert(0, 2);
+        for (first, second) in [
+            (written.clone(), RegMap::new()),
+            (RegMap::new(), written.clone()),
+        ] {
+            let mut slot = Some(first);
+            let (changed, one_sided) = RegMap::meet_into(&mut slot, &second, meet, base);
+            let slot = slot.unwrap();
+            assert_eq!(slot.get(0), Some(0), "the join is not the baseline");
+            assert_eq!(one_sided, 1);
+            let _ = changed;
+        }
+        // A non-parameter register written on one side only is dropped (uninitialized on the other path).
+        let mut w5 = RegMap::new();
+        w5.insert(5, 2);
+        let mut slot = Some(w5);
+        let (_, one_sided) = RegMap::meet_into(&mut slot, &RegMap::new(), meet, base);
+        assert_eq!(slot.unwrap().get(5), None);
+        assert_eq!(one_sided, 0);
     }
 
     #[test]
