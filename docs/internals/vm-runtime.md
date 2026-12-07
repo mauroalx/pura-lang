@@ -228,9 +228,12 @@ expanded, in report order: the context, then the stored cleanup errors). An erro
 weight and byte total; this fallback is bounded on its own and does not use the budget. So the expanded errors of a whole
 report take less than 2 MiB, each other entry is one bounded line, and the report holds at most
 `max_report_secondaries + 1` errors. Each line is written as it is rendered, and writing stops at the first failed write.
-This budget is separate from the execution step budget; rendering a report runs no program code. A panic entry (the
-primary, or a cleanup that panicked) is shown with its source line and a caret under the span, which are as long as the
-program's source line.
+This budget is separate from the execution step budget; rendering a report runs no program code. Each located entry
+(the primary, each cleanup that panicked, and the failure that stopped the unwinding — at most
+`max_report_secondaries + 2`) shows its exact `file:line:col`, at most 256 bytes of its source line in a window around
+the location (cut on character boundaries, `…` marking cut text), and a caret line bounded by that window; a line that
+fits is shown whole, as before. So a report is at most about `(max_report_secondaries + 2) × 2 KiB` of located entries
+(plus the file name), the expanded errors (under 2 MiB) and one bounded line per other entry.
 
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
 failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,

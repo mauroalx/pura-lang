@@ -251,11 +251,12 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
 /// never assembled in memory), and the rendering stops at the first failed write. Rendering a report never runs program
 /// code.
 fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, err: &mut dyn Write) {
+    let mut locs = LocationCache::default();
     let VmError::Panicked(r) = e else {
-        let _ = render_located("error", e, source_map, sf, err);
+        let _ = render_located("error", e, source_map, sf, &mut locs, err);
         return;
     };
-    let _ = render_report(r, source_map, sf, err);
+    let _ = render_report(r, source_map, sf, &mut locs, err);
 }
 
 /// The lines of a panic report after the primary, in order; the first failed write ends it.
@@ -263,10 +264,11 @@ fn render_report(
     r: &PanicReport,
     source_map: &SourceMap,
     sf: &SourceFile,
+    locs: &mut LocationCache,
     err: &mut dyn Write,
 ) -> std::io::Result<()> {
     let mut budget = ReportBudget::new();
-    render_located("error", &r.primary, source_map, sf, err)?;
+    render_located("error", &r.primary, source_map, sf, locs, err)?;
     if let Some(c) = &r.context {
         writeln!(
             err,
@@ -289,6 +291,7 @@ fn render_report(
                     p,
                     source_map,
                     sf,
+                    locs,
                     err,
                 )?;
             }
@@ -302,32 +305,89 @@ fn render_report(
         )?;
     }
     if let Some(t) = &r.terminated_by {
-        render_located("error: unwinding stopped", t, source_map, sf, err)?;
+        render_located("error: unwinding stopped", t, source_map, sf, locs, err)?;
     }
     Ok(())
 }
 
+/// The location (line and column) of each source offset already rendered in one report: computing a column counts the
+/// characters from the line start, so each distinct offset is computed once per report (at most `S + 2` entries).
+#[derive(Default)]
+struct LocationCache {
+    seen: std::collections::HashMap<u32, pura_span::LineCol>,
+}
+
+impl LocationCache {
+    fn line_col(&mut self, sf: &SourceFile, offset: u32) -> pura_span::LineCol {
+        *self
+            .seen
+            .entry(offset)
+            .or_insert_with(|| sf.line_col(offset))
+    }
+}
+
+/// The most source bytes a located entry shows.
+const EXCERPT_BYTES: usize = 256;
+
+/// The source excerpt and caret line of a located entry: at most [`EXCERPT_BYTES`] of the line, in a window that starts
+/// up to 128 bytes before the location (moved left when the line ends sooner), both ends cut back to character
+/// boundaries; `…` marks text cut at either end. The caret line indents to the location within the window and draws
+/// the span's bytes up to the window's end (at least one caret; `…` when the span continues). A line that fits shows
+/// whole, with the caret line it always had. The line is found through the line table; only the window is read.
+fn source_excerpt(sf: &SourceFile, span: pura_span::Span) -> (String, String) {
+    let src = sf.src.as_str();
+    let mut lo = (span.lo as usize).min(src.len());
+    while !src.is_char_boundary(lo) {
+        lo -= 1;
+    }
+    let (ls, le) = sf.line_bounds(lo as u32);
+    let lo = lo.clamp(ls, le);
+    let mut start = lo.saturating_sub(EXCERPT_BYTES / 2).max(ls);
+    let mut end = (start + EXCERPT_BYTES).min(le);
+    start = end.saturating_sub(EXCERPT_BYTES).max(ls);
+    while !src.is_char_boundary(start) {
+        start += 1;
+    }
+    while !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (lead, trail) = (start > ls, end < le);
+    let excerpt = format!(
+        "{}{}{}",
+        if lead { "…" } else { "" },
+        &src[start..end],
+        if trail { "…" } else { "" }
+    );
+    let hi = (span.hi as usize).min(src.len());
+    let indent = src[start..lo].chars().count() + usize::from(lead);
+    let carets = hi.min(end).saturating_sub(lo).max(1);
+    let caret = format!(
+        "{}{}{}",
+        " ".repeat(indent),
+        "^".repeat(carets),
+        if hi > end { "…" } else { "" }
+    );
+    (excerpt, caret)
+}
+
 /// Renders one failure as `<prefix>: <failure>`, adding the source location **only** when the source map provides one
-/// — never fabricating a location.
+/// — never fabricating a location. The location (`file:line:col`) is exact; the source line is shown as a bounded
+/// excerpt ([`source_excerpt`]).
 fn render_located(
     prefix: &str,
     e: &VmError,
     source_map: &SourceMap,
     sf: &SourceFile,
+    locs: &mut LocationCache,
     err: &mut dyn Write,
 ) -> std::io::Result<()> {
     if let Some((func, pc)) = error_location(e) {
         if let Some(span) = source_map.span(FuncIdx(func), pc as usize) {
-            let lc = sf.line_col(span.lo);
-            let line_text = sf.line_text(span.lo);
-            let caret = format!(
-                "{}{}",
-                " ".repeat(lc.col.saturating_sub(1) as usize),
-                "^".repeat(span.len().max(1) as usize)
-            );
+            let lc = locs.line_col(sf, span.lo);
+            let (excerpt, caret) = source_excerpt(sf, span);
             return writeln!(
                 err,
-                "{prefix}: {e}\n  --> {}:{}:{}\n   | {line_text}\n   | {caret}",
+                "{prefix}: {e}\n  --> {}:{}:{}\n   | {excerpt}\n   | {caret}",
                 sf.name, lc.line, lc.col
             );
         }
@@ -363,7 +423,13 @@ mod report_tests {
     }
 
     fn render(r: &PanicReport, w: &mut dyn Write) -> std::io::Result<()> {
-        render_report(r, &SourceMap::default(), &SourceFile::new("t.pr", ""), w)
+        render_report(
+            r,
+            &SourceMap::default(),
+            &SourceFile::new("t.pr", ""),
+            &mut LocationCache::default(),
+            w,
+        )
     }
 
     #[test]
@@ -450,6 +516,168 @@ mod report_tests {
         assert!(lines[2].contains("error too large to render: weight 1, 600000 bytes"));
         assert!(lines[3].contains("error too large to render: weight 1, 600000 bytes"));
         assert!(lines[2].contains(&"b".repeat(256)) && lines[3].contains(&"c".repeat(256)));
+    }
+
+    use pura_compile::FunctionSpans;
+    use pura_span::Span;
+
+    /// The source bytes an excerpt shows (its markers removed).
+    fn content(excerpt: &str) -> &str {
+        excerpt.trim_start_matches('…').trim_end_matches('…')
+    }
+
+    #[test]
+    fn a_short_line_is_shown_whole_with_its_original_caret_line() {
+        let sf = SourceFile::new("t.pr", "fn main() {\n    print(10 / zero)\n}\n");
+        let lo = sf.src.find("10 / zero").unwrap() as u32;
+        let span = Span::new(lo, lo + 9);
+        let (excerpt, caret) = source_excerpt(&sf, span);
+        assert_eq!(excerpt, "    print(10 / zero)");
+        // The original rendering: col − 1 spaces, then one caret per span byte.
+        let col = sf.line_col(lo).col as usize;
+        assert_eq!(caret, format!("{}{}", " ".repeat(col - 1), "^".repeat(9)));
+    }
+
+    #[test]
+    fn a_long_line_is_shown_as_a_bounded_window_around_the_location() {
+        let line = "a".repeat(100_000);
+        let sf = SourceFile::new("t.pr", format!("x\n{line}\ny\n"));
+        let base = 2u32;
+        for (at, lead, trail) in [
+            (3u32, false, true),
+            (50_000, true, true),
+            (99_998, true, false),
+        ] {
+            let lo = base + at;
+            let (excerpt, caret) = source_excerpt(&sf, Span::new(lo, lo + 1));
+            assert_eq!(excerpt.starts_with('…'), lead, "at {at}");
+            assert_eq!(excerpt.ends_with('…'), trail, "at {at}");
+            assert_eq!(content(&excerpt).len(), 256, "at {at}");
+            assert!(
+                caret.len() <= 256 + 3 + 3 && caret.ends_with('^'),
+                "at {at}: {}",
+                caret.len()
+            );
+            // The caret sits under the location: the window starts 128 bytes before it unless the line is shorter.
+            let indent = caret.chars().take_while(|c| *c == ' ').count();
+            let window_start = if at < 128 {
+                0
+            } else if at > 100_000 - 128 {
+                100_000 - 256
+            } else {
+                at - 128
+            };
+            assert_eq!(
+                indent,
+                (at - window_start) as usize + usize::from(lead),
+                "at {at}"
+            );
+            // The location metadata stays exact.
+            let mut locs = LocationCache::default();
+            assert_eq!(locs.line_col(&sf, lo).col, at + 1);
+        }
+    }
+
+    #[test]
+    fn excerpts_cut_on_character_boundaries() {
+        for (ch, width) in [("é", 2usize), ("€", 3), ("😀", 4)] {
+            let line = ch.repeat(60_000);
+            let sf = SourceFile::new("t.pr", line.clone());
+            for k in [0usize, 1, 63, 64, 1_000, 59_999] {
+                let lo = (k * width) as u32;
+                let (excerpt, caret) = source_excerpt(&sf, Span::new(lo, lo + width as u32));
+                let c = content(&excerpt);
+                // Each end is cut back to a boundary, losing at most `width - 1` bytes.
+                assert!(
+                    c.len() <= 256 && c.len() >= 256 - 2 * (width - 1),
+                    "{ch} at {k}: {}",
+                    c.len()
+                );
+                assert!(c.chars().all(|x| x.to_string() == ch), "{ch} at {k}");
+                assert!(caret.ends_with('^'));
+            }
+            // An offset inside a character (a malformed span) is floored, never a panic.
+            let (excerpt, _) = source_excerpt(&sf, Span::new(1, 2));
+            assert!(content(&excerpt).len() <= 256);
+        }
+    }
+
+    #[test]
+    fn a_very_long_span_draws_at_most_the_window() {
+        let sf = SourceFile::new("t.pr", "b".repeat(200_000));
+        let (excerpt, caret) = source_excerpt(&sf, Span::new(10, 190_000));
+        assert_eq!(content(&excerpt).len(), 256);
+        assert_eq!(caret, format!("{}{}…", " ".repeat(10), "^".repeat(246)));
+    }
+
+    #[test]
+    fn located_entries_sharing_one_long_line_stay_bounded() {
+        // 4,096 panic secondaries, the primary and `terminated_by`, all at the end of one 1 MiB line: every entry shows
+        // a bounded excerpt, the column is computed once, and the order is kept.
+        let line = "z".repeat(1 << 20);
+        let sf = SourceFile::new("t.pr", line);
+        let lo = (1u32 << 20) - 2;
+        let mut map = SourceMap::new("t.pr");
+        map.push_function(FunctionSpans::new(vec![Span::new(lo, lo + 1); 8]));
+        let secondaries = (0..4096)
+            .map(|_| Secondary::Panic(VmError::IntOverflow { func: 0, pc: 2 }))
+            .collect();
+        let r = PanicReport {
+            primary: VmError::DivByZero { func: 0, pc: 1 },
+            context: None,
+            secondaries,
+            omitted: 3,
+            terminated_by: Some(VmError::DivByZero { func: 0, pc: 4 }),
+        };
+        let mut locs = LocationCache::default();
+        let mut out = Vec::new();
+        render_report(&r, &map, &sf, &mut locs, &mut out).unwrap();
+        assert_eq!(locs.seen.len(), 1, "one distinct location, computed once");
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4 * (1 + 4096 + 1) + 1);
+        assert!(lines[0].starts_with("error: ") && lines[0].contains("division by zero"));
+        assert_eq!(lines[1], format!("  --> t.pr:1:{}", lo + 1));
+        assert!(lines[4].starts_with("note: a cleanup run while unwinding panicked: "));
+        assert_eq!(
+            lines[4 * 4097],
+            "note: 3 further cleanup failure(s) not shown"
+        );
+        assert!(lines[4 * 4097 + 1].starts_with("error: unwinding stopped: "));
+        for l in &lines {
+            assert!(l.len() <= 600, "{}", l.len());
+        }
+        // The documented bound: (S + 2) located entries of at most 2 KiB plus the file name, and the fixed lines.
+        assert!(
+            text.len() <= (4096 + 2) * (2048 + 4) + 1024,
+            "{}",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn a_located_report_stops_at_the_first_failed_write_at_every_position() {
+        let sf = SourceFile::new("t.pr", "q".repeat(5_000));
+        let mut map = SourceMap::new("t.pr");
+        map.push_function(FunctionSpans::new(vec![Span::new(4_000, 4_010); 4]));
+        let r = PanicReport {
+            primary: VmError::DivByZero { func: 0, pc: 1 },
+            context: Some(std::rc::Rc::new(ErrorObj::new(std::rc::Rc::from("ctx")))),
+            secondaries: vec![Secondary::Panic(VmError::IntOverflow { func: 0, pc: 2 }); 3],
+            omitted: 1,
+            terminated_by: Some(VmError::DivByZero { func: 0, pc: 3 }),
+        };
+        let mut full = Vec::new();
+        render_report(&r, &map, &sf, &mut LocationCache::default(), &mut full).unwrap();
+        for n in 0..full.len() {
+            let mut w = FailAfter {
+                left: n,
+                calls: 0,
+                failed_calls: 0,
+            };
+            assert!(render_report(&r, &map, &sf, &mut LocationCache::default(), &mut w).is_err());
+            assert_eq!(w.failed_calls, 1, "at byte {n}");
+        }
     }
 
     /// A writer that accepts `n` bytes, then fails every write; it counts the write calls.
