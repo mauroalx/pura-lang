@@ -1,0 +1,91 @@
+// Values already computed for earlier operands stay intact when a `?` or a `match` (with bindings) is evaluated in a
+// later operand: native, direct, indirect and generic calls, a six-argument window, record and enum constructions,
+// a closure built before the operand or chosen by it, comparisons, two matches in one call, and a `?` inside a match
+// arm. A failing `?` leaves through its own exit.
+record P { a: Int, b: Int, c: Int }
+enum Pair { Two(Int, Int) }
+
+fn six(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
+    return a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f
+}
+fn add(x: Int, y: Int) -> Int { return x + y }
+fn gpick<T>(x: T, y: T) -> T { return x }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { return f(x) }
+
+fn native_args(y: Option<Int>) -> Option<Int> {
+    print(1, 2, y?)
+    return Some(0)
+}
+
+fn wide(y: Option<Int>) -> Option<Int> {
+    return Some(six(1, 2, 3, 4, 5, y?))
+}
+
+fn indirect(y: Option<Int>) -> Option<Int> {
+    let g = add
+    return Some(g(40, y?))
+}
+
+fn generic(y: Option<Int>) -> Option<Int> {
+    return Some(gpick::<Int>(7, y?) + gpick(8, y?))
+}
+
+fn construct(y: Option<Int>) -> Option<P> {
+    return Some(P { a: 1, b: 2, c: y? })
+}
+
+fn construct_enum(y: Option<Int>) -> Option<Pair> {
+    return Some(Pair::Two(5, y?))
+}
+
+fn nested(o: Option<Int>, y: Option<Int>) -> Option<Int> {
+    return Some(add(1000, match o {
+        Some(v) => add(v, y?),
+        None => 0,
+    }))
+}
+
+fn captured(o: Option<Int>) -> Int {
+    return add(100, apply(match o {
+        Some(v) => fn(x: Int) -> Int { return x + v },
+        None => fn(x: Int) -> Int { return x },
+    }, 5))
+}
+
+fn main() {
+    print(native_args(Some(3)))
+    print(native_args(None))
+    print(wide(Some(6)))
+    print(wide(None))
+    print(indirect(Some(2)))
+    print(generic(Some(1)))
+    print(generic(None))
+    print(construct(Some(3)))
+    print(construct_enum(Some(9)))
+    print(nested(Some(20), Some(3)))
+    print(nested(Some(20), None))
+    print(nested(None, None))
+    print(captured(Some(10)))
+    print(captured(None))
+    let k = 30
+    let o = Some(4)
+    print(apply(fn(x: Int) -> Int { return x + k }, match o {
+        Some(v) => v,
+        None => 0,
+    }))
+    print(4 == match o {
+        Some(v) => v,
+        None => 0,
+    })
+    print(six(9, 8, 7, 6, 5, match o {
+        Some(v) => v * 2,
+        None => 0,
+    }))
+    print(add(match o {
+        Some(v) => v,
+        None => 0,
+    }, match o {
+        Some(w) => w * 10,
+        None => 0,
+    }))
+}
