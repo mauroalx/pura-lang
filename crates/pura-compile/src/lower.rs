@@ -1174,9 +1174,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A register that stays reserved until the enclosing block ends. Allocated above every live temporary: inside an
+    /// expression (a `?`, a `match`, a pattern binding) temporaries such as a call's argument window may be live above
+    /// `num_locals`, and the new local must not overlap them.
     fn alloc_local(&mut self) -> Reg {
-        let r = Reg(self.num_locals);
-        self.num_locals += 1;
+        let r = Reg(self.num_locals.max(self.temp_top));
+        self.num_locals = r.0 + 1;
         self.temp_top = self.num_locals;
         self.max_reg = self.max_reg.max(self.num_locals);
         r

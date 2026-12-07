@@ -1,0 +1,28 @@
+// `?` in a later argument of a borrowing call inside a `using` body: the borrowed resource and the propagated error are
+// both kept, and the resource is still disposed.
+fn done() {}
+
+fn message(ok: Bool) -> Result<String, Error> {
+    if ok {
+        return Ok("text")
+    }
+    return Err(error("no message"))
+}
+
+fn save(ok: Bool) -> Result<Unit, Error> {
+    using f = test_open("a")? {
+        test_write(f, message(ok)?)?
+    }
+    return Ok(done())
+}
+
+fn main() {
+    match save(true) {
+        Ok(u) => print("saved"),
+        Err(e) => print("err:", e),
+    }
+    match save(false) {
+        Ok(u) => print("saved"),
+        Err(e) => print("err:", e),
+    }
+}

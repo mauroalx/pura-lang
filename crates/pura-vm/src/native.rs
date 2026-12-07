@@ -71,19 +71,12 @@ pub struct NativeCtx<'a> {
     pub handles: &'a mut HandleTable,
     pub limits: &'a Limits,
     pub steps: &'a mut u64,
+    /// For a disposer call: the resource state the VM released from the handle table before the call (`None` when the
+    /// handle was already stale). A disposer reaches its resource only through this, so it is released at most once.
+    pub disposing: Option<Box<dyn std::any::Any>>,
 }
 
 impl NativeCtx<'_> {
-    /// Charges `n` steps before the work they cover.
-    fn charge(&mut self, n: u64) -> Result<(), NativeFailure> {
-        *self.steps = self.steps.saturating_add(n);
-        if *self.steps > self.limits.max_steps {
-            Err(NativeFailure::StepBudget)
-        } else {
-            Ok(())
-        }
-    }
-
     /// A value of the resolved intrinsic `Option`/`Result` return type: `variant` with `payload` (if any).
     fn wrap(&self, variant: u32, payload: Option<Value>) -> Result<Value, NativeFailure> {
         let ValTy::Composite(type_idx) = self.ret else {
@@ -107,6 +100,8 @@ type NativeFn = dyn Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFail
 struct NativeEntry {
     name: &'static str,
     sig: NativeSig,
+    /// The fixed parameter types (the leading ones of a variadic native).
+    params: Vec<ValTy>,
     func: Box<NativeFn>,
 }
 
@@ -116,7 +111,7 @@ struct NativeEntry {
 pub struct NativeHost {
     entries: Vec<NativeEntry>,
     /// The catalog's handle types (v6), indexed by handle-type id.
-    handles: Vec<HandleTypeSig>,
+    pub(crate) handles: Vec<HandleTypeSig>,
 }
 
 impl std::fmt::Debug for NativeHost {
@@ -186,6 +181,13 @@ impl NativeHost {
             fixed(1, NativeRet::Val(ValTy::Int)),
             error_omitted_count,
         );
+        host.declare_params(&[
+            ("error", &[ValTy::Str]),
+            ("error_message", &[ValTy::Error]),
+            ("error_secondary_count", &[ValTy::Error]),
+            ("error_secondary", &[ValTy::Error, ValTy::Int]),
+            ("error_omitted_count", &[ValTy::Error]),
+        ]);
         host
     }
 
@@ -240,6 +242,11 @@ impl NativeHost {
             fixed(1, NativeRet::Option(lock)),
             test_lock_opt,
         );
+        host.push(
+            "test_touch",
+            fixed(1, NativeRet::Val(ValTy::Unit)),
+            test_touch,
+        );
         host.handles.push(HandleTypeSig {
             disposer: close as u32,
             fallible: true,
@@ -248,6 +255,17 @@ impl NativeHost {
             disposer: unlock as u32,
             fallible: false,
         });
+        host.declare_params(&[
+            ("test_open", &[ValTy::Str]),
+            ("test_open_opt", &[ValTy::Str]),
+            ("test_open_raw", &[ValTy::Str]),
+            ("test_write", &[file, ValTy::Str]),
+            ("test_close", &[file]),
+            ("test_lock", &[ValTy::Str]),
+            ("test_unlock", &[lock]),
+            ("test_lock_opt", &[ValTy::Str]),
+            ("test_touch", &[lock]),
+        ]);
         host
     }
 
@@ -262,15 +280,33 @@ impl NativeHost {
         self.entries.push(NativeEntry {
             name,
             sig,
+            params: Vec::new(),
             func: Box::new(func),
         });
         self.entries.len() - 1
+    }
+
+    /// Declares the fixed parameter types of the natives named in `table` (the registry states them, so the verifier
+    /// checks handle arguments statically).
+    pub(crate) fn declare_params(&mut self, table: &[(&str, &[ValTy])]) {
+        for (name, ps) in table {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.name == *name) {
+                e.params = ps.to_vec();
+            }
+        }
     }
 
     /// The catalog's handle-type contract `id` (its disposer native and fallibility), if declared.
     #[must_use]
     pub fn handle_type(&self, id: u16) -> Option<HandleTypeSig> {
         self.handles.get(usize::from(id)).copied()
+    }
+
+    /// Whether native `idx` is the disposer of some handle type (the VM then releases the handle's slot itself before
+    /// calling it).
+    #[must_use]
+    pub fn is_disposer(&self, idx: u32) -> bool {
+        self.handles.iter().any(|h| h.disposer == idx)
     }
 
     /// The name of native `idx` (diagnostics only).
@@ -287,6 +323,7 @@ impl NativeHost {
             self.entries.iter().map(|e| e.sig).collect(),
             self.handles.clone(),
         )
+        .with_param_types(self.entries.iter().map(|e| e.params.clone()).collect())
     }
 
     #[must_use]
@@ -332,15 +369,23 @@ const TEST_LOCK: u16 = 1;
 /// `print` with the v6 precharge: an `Error` argument charges its weight in execution steps before anything is
 /// formatted, so repeated printing of a large error is bounded by the step budget.
 fn print_native(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let errors: u64 = args
-        .iter()
-        .map(|a| match a {
-            Value::Error(e) => e.weight(),
-            _ => 0,
-        })
-        .fold(0, u64::saturating_add);
-    ctx.charge(errors)?;
-    print_impl(args, ctx.type_defs, ctx.instances, ctx.out)
+    // The weight of every `Error` met, top-level or nested, is charged as steps before its argument is written.
+    let NativeCtx {
+        type_defs,
+        instances,
+        out,
+        steps,
+        limits,
+        ..
+    } = ctx;
+    print_args(args, type_defs, instances, &mut **out, |w| {
+        **steps = steps.saturating_add(w);
+        if **steps > limits.max_steps {
+            Err(NativeFailure::StepBudget)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 fn arg_str(args: &[Value], i: usize) -> Result<Rc<str>, NativeFailure> {
@@ -504,8 +549,8 @@ fn test_write(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFa
 /// `test_close(f: TestFile) -> Result<Unit, Error>` — the fallible disposer. The slot is invalidated before the host
 /// release; a stale handle is `Ok(())` and does nothing (at-most-once effective disposal).
 fn test_close(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let h = arg_handle(args, 0, TEST_FILE)?;
-    let Ok(state) = ctx.handles.release(h) else {
+    arg_handle(args, 0, TEST_FILE)?;
+    let Some(state) = ctx.disposing.take() else {
         return ctx.wrap(0, Some(Value::Unit));
     };
     let name = state
@@ -538,10 +583,25 @@ fn test_lock_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, Nativ
     }
 }
 
+/// `test_touch(l: TestLock) -> Unit`: an infallible use of a resource; a stale handle is a controlled panic
+/// (`ResourceStale`).
+fn test_touch(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let h = arg_handle(args, 0, TEST_LOCK)?;
+    let name = match ctx.handles.get_mut(h) {
+        Ok(state) => state
+            .downcast_ref::<TestResource>()
+            .map(|r| Rc::clone(&r.name))
+            .ok_or(NativeFailure::ArgumentContract)?,
+        Err(_) => return Err(NativeFailure::ResourceStale),
+    };
+    write_line(ctx, &format!("touch {name}"))?;
+    Ok(Value::Unit)
+}
+
 /// `test_unlock(l: TestLock) -> Unit` — the infallible disposer; a stale handle does nothing.
 fn test_unlock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let h = arg_handle(args, 0, TEST_LOCK)?;
-    if let Ok(state) = ctx.handles.release(h) {
+    arg_handle(args, 0, TEST_LOCK)?;
+    if let Some(state) = ctx.disposing.take() {
         if let Some(r) = state.downcast_ref::<TestResource>() {
             let name = Rc::clone(&r.name);
             write_line(ctx, &format!("unlock {name}"))?;
@@ -555,24 +615,14 @@ fn test_unlock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeF
 /// Deterministic, locale-independent formatting; returns `Unit`. A write failure is a controlled
 /// `NativeFailure::OutputWrite` (no uncontrolled Rust panic); bytes already written are not rolled
 /// back.
+#[cfg(test)]
 fn print_impl(
     args: &[Value],
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     out: &mut dyn Write,
 ) -> Result<Value, NativeFailure> {
-    for (i, a) in args.iter().enumerate() {
-        if i > 0 {
-            out.write_all(b" ")
-                .map_err(|_| NativeFailure::OutputWrite)?;
-        }
-        let s = format_printable(a, type_defs, instances)?;
-        out.write_all(s.as_bytes())
-            .map_err(|_| NativeFailure::OutputWrite)?;
-    }
-    out.write_all(b"\n")
-        .map_err(|_| NativeFailure::OutputWrite)?;
-    Ok(Value::Unit)
+    print_args(args, type_defs, instances, out, |_| Ok(()))
 }
 
 /// Canonical, locale-independent textual form of a **top-level** printable value (§9.1 / RFC-0003
@@ -580,29 +630,67 @@ fn print_impl(
 /// exactly as required). A top-level `String` is rendered **unquoted** (M0 behavior); `String`s
 /// **nested inside** a composite are quoted and escaped. A composite renders structurally via its
 /// module-local type definition. Bare `Unit` is not printable at top level (M0).
+#[cfg(test)]
 fn format_printable(
     v: &Value,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
 ) -> Result<String, NativeFailure> {
+    format_printable_weighted(v, type_defs, instances).map(|(s, _)| s)
+}
+
+/// [`format_printable`], also returning the total weight of the `Error` values it rendered (top-level or nested), which
+/// the caller charges as execution steps.
+fn format_printable_weighted(
+    v: &Value,
+    type_defs: &[TypeDef],
+    instances: &[ClosedEntry],
+) -> Result<(String, u64), NativeFailure> {
+    let mut work = PrintWork::default();
+    let mut buf = String::new();
     match v {
-        Value::Str(s) => Ok(s.to_string()), // top-level string: unquoted (M0)
-        Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
+        Value::Str(s) => buf.push_str(s), // top-level string: unquoted (M0)
+        Value::Unit => return Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
         // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget.
         Value::Error(e) => {
-            let mut buf = String::new();
-            let mut work: u64 = 0;
             precharge_error(e, &mut work)?;
             render_error(e, 0, &mut buf)?;
-            Ok(buf)
         }
-        _ => {
-            let mut buf = String::new();
-            let mut work: u64 = 0;
-            format_nested(v, type_defs, instances, 0, &mut work, &mut buf)?;
-            Ok(buf)
-        }
+        _ => format_nested(v, type_defs, instances, 0, &mut work, &mut buf)?,
     }
+    Ok((buf, work.error_weight))
+}
+
+/// The per-argument print work: rendered units (bounded by `MAX_PRINT_WORK`) and the weight of the `Error` values met.
+#[derive(Default)]
+struct PrintWork {
+    units: u64,
+    error_weight: u64,
+}
+
+/// Writes the arguments separated by one space and a final newline, one argument at a time: each is formatted (its
+/// work bounded by `MAX_PRINT_WORK`), then `charge` receives the weight of the `Error` values it contains (top-level or
+/// nested) before it is written. Only one argument's text is held at a time.
+fn print_args(
+    args: &[Value],
+    type_defs: &[TypeDef],
+    instances: &[ClosedEntry],
+    out: &mut dyn Write,
+    mut charge: impl FnMut(u64) -> Result<(), NativeFailure>,
+) -> Result<Value, NativeFailure> {
+    for (i, a) in args.iter().enumerate() {
+        let (s, weight) = format_printable_weighted(a, type_defs, instances)?;
+        charge(weight)?;
+        if i > 0 {
+            out.write_all(b" ")
+                .map_err(|_| NativeFailure::OutputWrite)?;
+        }
+        out.write_all(s.as_bytes())
+            .map_err(|_| NativeFailure::OutputWrite)?;
+    }
+    out.write_all(b"\n")
+        .map_err(|_| NativeFailure::OutputWrite)?;
+    Ok(Value::Unit)
 }
 
 /// Append the **nested** textual form of a value (recursive). Strings are quoted+escaped; composites
@@ -613,14 +701,14 @@ fn format_nested(
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     depth: u32,
-    work: &mut u64,
+    work: &mut PrintWork,
     buf: &mut String,
 ) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
     }
-    *work += 1;
-    if *work > MAX_PRINT_WORK {
+    work.units += 1;
+    if work.units > MAX_PRINT_WORK {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     match v {
@@ -726,7 +814,7 @@ fn render_func_type(
     type_defs: &[TypeDef],
     entries: &[ClosedEntry],
     depth: u32,
-    work: &mut u64,
+    work: &mut PrintWork,
     buf: &mut String,
 ) -> Result<(), NativeFailure> {
     let f = entries
@@ -753,14 +841,14 @@ fn render_closed_arg(
     type_defs: &[TypeDef],
     entries: &[ClosedEntry],
     depth: u32,
-    work: &mut u64,
+    work: &mut PrintWork,
     buf: &mut String,
 ) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
     }
-    *work += 1;
-    if *work > MAX_PRINT_WORK {
+    work.units += 1;
+    if work.units > MAX_PRINT_WORK {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     match a {
@@ -801,13 +889,14 @@ fn render_closed_arg(
 /// its weight (nodes with multiplicity), its message bytes with multiplicity, and sixteen units per node for the
 /// separators and the omitted marker. Exceeding `MAX_PRINT_WORK` is the controlled `FormatLimitExceeded` with no partial
 /// rendering of that value.
-fn precharge_error(e: &ErrorObj, work: &mut u64) -> Result<(), NativeFailure> {
+fn precharge_error(e: &ErrorObj, work: &mut PrintWork) -> Result<(), NativeFailure> {
     let cost = e
         .weight()
         .saturating_add(e.text_bytes())
         .saturating_add(e.weight().saturating_mul(16));
-    *work = work.saturating_add(cost);
-    if *work > MAX_PRINT_WORK {
+    work.units = work.units.saturating_add(cost);
+    work.error_weight = work.error_weight.saturating_add(e.weight());
+    if work.units > MAX_PRINT_WORK {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     Ok(())
@@ -841,7 +930,7 @@ fn render_error(e: &ErrorObj, depth: u32, buf: &mut String) -> Result<(), Native
 /// rendering has no recoverable failure path.
 #[must_use]
 pub fn render_error_for_report(e: &ErrorObj) -> String {
-    let mut work = 0;
+    let mut work = PrintWork::default();
     let mut buf = String::new();
     if precharge_error(e, &mut work).is_ok() && render_error(e, 0, &mut buf).is_ok() {
         return buf;
@@ -1321,6 +1410,7 @@ mod tests {
             handles: &mut handles,
             limits: &limits,
             steps: &mut steps,
+            disposing: None,
         };
         assert!(host.call(0, &[], &mut ctx).is_some()); // print exists
         assert!(host.call(5, &[], &mut ctx).is_none()); // out of range → no silent success

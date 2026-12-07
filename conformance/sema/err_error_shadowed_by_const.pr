@@ -1,0 +1,11 @@
+// A constant named `Error` hides the prelude type: the name no longer denotes a type, and natives using it are
+// unavailable.
+const Error = 1
+
+fn f() -> Result<Int, Error> {
+    return Ok(1)
+}
+
+fn main() {
+    print(Error)
+}

@@ -185,17 +185,18 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     ] {
         assert!(n > 0, "the corpus has no {what}");
     }
-    assert_eq!((verified, ran, rejected, refused), (35, 34, 1, 1));
+    assert_eq!((verified, ran, rejected, refused), (42, 41, 1, 1));
 }
 
 /// Every malformed or boundary seed reaches the boundary it targets and is decided there for the intended
 /// reason: the decoder's rejection, or — after decoding and an exact re-encoding — the verifier's verdict.
 #[test]
 fn malformed_seeds_are_rejected_for_the_intended_reason() {
-    let host = NativeHost::standard();
+    // The conformance catalog: the v6 families use its resource natives and handle types.
+    let host = NativeHost::conformance();
     let reg = host.registry();
     let seeds = corpus::malformed();
-    assert_eq!(seeds.len(), 17);
+    assert_eq!(seeds.len(), 25);
     for (name, bytes, expect) in seeds {
         match (decode(&bytes), expect) {
             (Err(e), corpus::Expect::Decode(want)) => {

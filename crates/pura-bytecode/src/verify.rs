@@ -175,6 +175,9 @@ pub struct NativeRegistry {
     sigs: Vec<NativeSig>,
     /// The catalog's handle types (v6), indexed by handle-type id.
     handles: Vec<HandleTypeSig>,
+    /// The fixed parameter types of every native (v6), when the catalog declares them. Without them the verifier cannot
+    /// check a handle argument against its parameter, so it rejects every handle-bearing native argument (fail closed).
+    params: Option<Vec<Vec<ValTy>>>,
 }
 
 impl NativeRegistry {
@@ -189,13 +192,32 @@ impl NativeRegistry {
         NativeRegistry {
             sigs,
             handles: Vec::new(),
+            params: None,
         }
     }
 
     /// Builds a registry from ordered native signatures and handle types (v6).
     #[must_use]
     pub fn from_parts(sigs: Vec<NativeSig>, handles: Vec<HandleTypeSig>) -> Self {
-        NativeRegistry { sigs, handles }
+        NativeRegistry {
+            sigs,
+            handles,
+            params: None,
+        }
+    }
+
+    /// Declares the fixed parameter types of every native (index = `NativeIdx`; a variadic native lists its required
+    /// leading parameters only). Checked with the rest of the catalog before any module-dependent work.
+    #[must_use]
+    pub fn with_param_types(mut self, params: Vec<Vec<ValTy>>) -> Self {
+        self.params = Some(params);
+        self
+    }
+
+    /// The declared fixed parameter types of native `idx`, if the catalog declares parameter types.
+    #[must_use]
+    pub fn param_types(&self, idx: usize) -> Option<&[ValTy]> {
+        self.params.as_ref()?.get(idx).map(Vec::as_slice)
     }
 
     /// The contract of handle type `id`, if the catalog declares it.
@@ -1998,6 +2020,20 @@ fn push_kind(st: &FnStatic<'_>, instr: &Instr, pc: u32) -> Result<Option<bool>, 
                 .functions
                 .get(func.0 as usize)
                 .ok_or(VerifyError::FuncIndexOutOfRange { func: fi, pc })?;
+            // The instance lives only inside its entry: a body that could obtain it (`LoadSelf`) could call it again.
+            if st
+                .pre
+                .load_self
+                .get(func.0 as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                return Err(VerifyError::CleanupEntryType {
+                    func: fi,
+                    pc,
+                    what: "a cleanup closure body must not use LoadSelf",
+                });
+            }
             let result = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Result);
             let fallible = match &body.ret_ty {
                 TypeExpr::Prim(crate::PrimTy::Unit) => false,
@@ -2186,6 +2222,25 @@ fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
             });
         }
     }
+    if let Some(params) = &natives.params {
+        if params.len() != natives.len() {
+            return Err(VerifyError::NativeCatalogMalformed {
+                what: "the parameter types do not list every native",
+            });
+        }
+        for (i, ps) in params.iter().enumerate() {
+            let n = match natives.get(i).map(|s| s.arity) {
+                Some(NativeArity::Fixed(n) | NativeArity::AtLeast(n)) => usize::from(n),
+                None => 0,
+            };
+            if ps.len() != n || !ps.iter().all(|v| leaf_ok(*v)) {
+                return Err(VerifyError::NativeCatalogMalformed {
+                    what:
+                        "a native's parameter types do not match its arity or are module-relative",
+                });
+            }
+        }
+    }
     for id in 0..n_handles {
         let Some(h) = natives.handle_type(id as u16) else {
             continue;
@@ -2200,7 +2255,10 @@ fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
         } else {
             NativeRet::Val(ValTy::Unit)
         };
-        if sig.arity != NativeArity::Fixed(1) || sig.ret != expected {
+        let param_ok = natives
+            .param_types(h.disposer as usize)
+            .is_none_or(|ps| ps == [ValTy::Handle(id as u16)]);
+        if sig.arity != NativeArity::Fixed(1) || sig.ret != expected || !param_ok {
             return Err(VerifyError::NativeCatalogMalformed {
                 what: "a handle type's disposer does not take one argument and return Unit or Result<Unit, Error> \
                        as its fallibility declares",
@@ -3321,14 +3379,45 @@ fn check_reads_and_types<'m>(
                     .natives
                     .get(native.0 as usize)
                     .map_or(CapabilityBits::empty(), |s| s.arg_caps);
+                let declared = st.natives.param_types(native.0 as usize);
                 for i in 0..u32::from(argc) {
-                    if let Some(AbsTy::Ty(t)) = classify(state, base.0 + i, &ft.params) {
-                        if gen.is_abstract(&ft.sc, t) && !gen.caps_of(&mut ft.sc, t)?.contains(need)
-                        {
-                            return Err(VerifyError::CapabilityNotAvailable {
-                                what: "native argument of an abstract type lacks a required capability",
+                    let Some(AbsTy::Ty(t)) = classify(state, base.0 + i, &ft.params) else {
+                        continue;
+                    };
+                    // A handle-bearing value (a handle, or an acquisition wrapper) reaches a native only as an argument for
+                    // a parameter of exactly its handle type; a handle parameter accepts only that handle type.
+                    let param = declared.and_then(|ps| ps.get(i as usize)).copied();
+                    let bearing = match t {
+                        VTy::C(ValTy::Handle(_)) => true,
+                        VTy::C(ValTy::Composite(id)) => {
+                            gen.uni.frozen.entries.get(id as usize).is_some_and(|e| {
+                                e.args()
+                                    .any(|a| matches!(a, ClosedArg::Prim(p) if p.is_handle()))
+                            })
+                        }
+                        _ => false,
+                    };
+                    match param {
+                        Some(ValTy::Handle(h)) if t != VTy::C(ValTy::Handle(h)) => {
+                            return Err(VerifyError::HandleConfinement {
+                                what: "a native handle parameter receives a value of another type",
                             });
                         }
+                        Some(ValTy::Handle(_)) => {}
+                        _ if bearing => {
+                            return Err(VerifyError::HandleConfinement {
+                                what: "a handle-bearing value is passed to a native parameter that is not its handle type",
+                            });
+                        }
+                        _ => {}
+                    }
+                    // An argument with an abstract static type must provide the native's required capabilities (e.g.
+                    // `print` needs `Printable`): its concrete type is only known per instantiation. A concrete argument's
+                    // type is checked by the native at run time, except that a handle-bearing one is rejected above.
+                    if gen.is_abstract(&ft.sc, t) && !gen.caps_of(&mut ft.sc, t)?.contains(need) {
+                        return Err(VerifyError::CapabilityNotAvailable {
+                            what: "native argument of an abstract type lacks a required capability",
+                        });
                     }
                 }
                 // Native parameter types are not in the signature (e.g. variadic `print` accepts any

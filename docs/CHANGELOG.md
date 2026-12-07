@@ -30,8 +30,9 @@
   reference §15.1.
 - **`defer` and `using`.** `defer` registers a cleanup of the enclosing block; `using` acquires a native resource for its
   body and releases it when the body is left. Cleanups run last first on every exit; a failing cleanup turns a successful
-  result into `Err` or is attached to the error in flight. Resources cannot escape their `using` scope (`E0037`–`E0040`,
-  `E0042`; syntax `S0014`/`S0015`). The language catalog declares no resource type yet. See the language reference
+  result into `Err` or is attached to the error in flight. A `defer` body cannot leave by `return` or `?` (`E0037`); a
+  fallible cleanup needs a `Result<T, Error>` context (`E0038`); a `using` initializer must acquire a resource (`E0039`);
+  resources cannot escape their `using` scope (`E0040`, `E0042`); syntax `S0014`/`S0015`. The language catalog declares no resource type yet. See the language reference
   §15.2–§15.6.
 - **Unwinding.** A controlled panic now runs the registered cleanups of every frame, last first, before the run ends
   with exit status 1; cleanup failures while unwinding are reported (bounded), and a resource-limit failure still ends the
@@ -68,6 +69,13 @@
   `generic_open_match_supported` and runs the function.
 
 ### Fixed (A3, in progress)
+
+- A `?` or a `match` used as a later call argument or as a right operand (for example `pick(x, y?)`,
+  `f(7, match o { … })` or `1 + y?`) could overwrite the values already computed for earlier arguments or operands,
+  giving a wrong result or bytecode that verification rejected; both now keep every earlier value.
+- A generic definition whose field or payload applies the prelude `Option`/`Result` (for example
+  `enum Wrap<T> { W(Option<T>) }`) in a program that mentions that type nowhere else compiled to bytecode that
+  verification rejected.
 
 - A function whose body ends with an `if` without `else` whose branch returns (for example
   `fn g(x: Int) { if x > 0 { return } }`) compiled to bytecode that verification rejected; it now compiles and runs.

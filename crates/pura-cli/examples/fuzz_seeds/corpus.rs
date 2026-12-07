@@ -41,6 +41,12 @@ pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/fn_value_expected_type.pr",
     "conformance/runtime/generic_closures.pr",
     "conformance/runtime/generic_fn_types_and_values.pr",
+    "conformance/runtime/prelude_option_result.pr",
+    "conformance/runtime/prelude_in_generic_body.pr",
+    "conformance/runtime/try_operator.pr",
+    "conformance/runtime/try_in_generic_closure.pr",
+    "conformance/runtime/try_and_match_in_later_operands.pr",
+    "conformance/runtime/prelude_in_unused_generic_slot.pr",
     "conformance/runtime/error_values.pr",
     "conformance/runtime/if_return_without_else.pr",
     "conformance/resources/defer_lifo_and_captures.pr",
@@ -49,6 +55,7 @@ pub const PROGRAMS: &[&str] = &[
     "conformance/resources/exit_protocol_errors.pr",
     "conformance/resources/exit_protocol_none_and_loops.pr",
     "conformance/resources/using_in_closures_and_generics.pr",
+    "conformance/resources/try_in_borrow_argument.pr",
 ];
 
 /// The repository root (two levels above this crate).
@@ -547,7 +554,159 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         enc(&shared_closed_dag()),
         Expect::Verify("none"),
     ));
+    out.extend(v6_families());
     out.into_iter()
         .map(|(n, b, e)| (format!("v6m_{n}.bc"), b, e))
         .collect()
+}
+
+/// The intrinsic `Option`/`Result` definitions (format v6).
+fn intrinsic_defs() -> Vec<TypeDef> {
+    let v = |name: &str, payloads: Vec<TypeExpr>| pura_bytecode::EnumVariant {
+        name: name.into(),
+        payloads,
+    };
+    vec![
+        TypeDef::Enum {
+            name: "Option".into(),
+            params: vec![pura_bytecode::CapabilityBits::empty()],
+            variants: vec![v("None", vec![]), v("Some", vec![TypeExpr::Param(0)])],
+            intrinsic: Some(pura_bytecode::Intrinsic::Option),
+        },
+        TypeDef::Enum {
+            name: "Result".into(),
+            params: vec![pura_bytecode::CapabilityBits::empty(); 2],
+            variants: vec![
+                v("Ok", vec![TypeExpr::Param(0)]),
+                v("Err", vec![TypeExpr::Param(1)]),
+            ],
+            intrinsic: Some(pura_bytecode::Intrinsic::Result),
+        },
+    ]
+}
+
+/// The format-v6 families, verified against the conformance catalog (natives: `test_open` 6, `test_lock` 11; handle
+/// types: 0 `TestFile`, 1 `TestLock`): one per module-level v6 verifier rejection.
+fn v6_families() -> Vec<(&'static str, Vec<u8>, Expect)> {
+    let ret = Instr::Return { src: None };
+    let lock = |dst: u32| {
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(1),
+            },
+            Instr::CallNative {
+                native: NativeIdx(11),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(dst),
+            },
+        ]
+    };
+    let with_consts = |funcs: Vec<FunctionChunk>| {
+        let mut m = module(funcs);
+        m.consts.intern(Const::Str("l".into()));
+        m.consts.intern(Const::Bool(true));
+        m
+    };
+    let push = |h: u32, ty: u16| Instr::CleanupPushDispose { handle: Reg(h), ty };
+    let run = Instr::CleanupRun {
+        dst: Reg(2),
+        ctx: None,
+    };
+    let mut out: Vec<(&'static str, Vec<u8>, Expect)> = Vec::new();
+    out.push((
+        "cleanup_underflow",
+        enc(&with_consts(vec![main_with(
+            vec![run.clone(), ret.clone()],
+            3,
+        )])),
+        Expect::Verify("CleanupUnderflow"),
+    ));
+    let mut pending = lock(1);
+    pending.extend([push(1, 1), ret.clone()]);
+    out.push((
+        "cleanup_pending_at_return",
+        enc(&with_consts(vec![main_with(pending, 3)])),
+        Expect::Verify("CleanupPendingAtReturn"),
+    ));
+    let mut mismatch = lock(1);
+    mismatch.extend([
+        Instr::LoadConst {
+            dst: Reg(2),
+            k: ConstIdx(2),
+        },
+        Instr::JumpIfFalse {
+            cond: Reg(2),
+            target: pura_bytecode::CodeOffset(5),
+        },
+        push(1, 1),
+        ret.clone(),
+    ]);
+    out.push((
+        "cleanup_shape_mismatch",
+        enc(&with_consts(vec![main_with(mismatch, 3)])),
+        Expect::Verify("CleanupShapeMismatch"),
+    ));
+    let mut deep = lock(1);
+    deep.extend((0..257).map(|_| push(1, 1)));
+    deep.extend((0..257).map(|_| run.clone()));
+    deep.push(ret.clone());
+    out.push((
+        "cleanup_depth_over_default",
+        enc(&with_consts(vec![main_with(deep, 3)])),
+        Expect::Verify("CleanupDepthExceeded"),
+    ));
+    let mut undeclared = lock(1);
+    undeclared.extend([push(1, 9), run.clone(), ret.clone()]);
+    out.push((
+        "cleanup_undeclared_handle_type",
+        enc(&with_consts(vec![main_with(undeclared, 3)])),
+        Expect::Verify("CleanupEntryType"),
+    ));
+    let mut field = with_consts(vec![main_with(vec![ret.clone()], 1)]);
+    field.type_defs.push(TypeDef::Record {
+        name: "Holder".into(),
+        params: vec![],
+        fields: vec![("h".into(), TypeExpr::Prim(PrimTy::Handle(1)))],
+    });
+    out.push((
+        "handle_in_record_field",
+        enc(&field),
+        Expect::Verify("HandleConfinement"),
+    ));
+    let mut swapped = with_consts(vec![main_with(vec![ret.clone()], 1)]);
+    swapped.type_defs = intrinsic_defs();
+    if let TypeDef::Enum { variants, .. } = &mut swapped.type_defs[0] {
+        variants.swap(0, 1);
+    }
+    out.push((
+        "intrinsic_wrong_shape",
+        enc(&swapped),
+        Expect::Verify("IntrinsicMalformed"),
+    ));
+    // `test_open` returns `Result<TestFile, Error>`; the module has the intrinsic definitions but not that instance.
+    let mut unresolved = with_consts(vec![main_with(
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(1),
+            },
+            Instr::CallNative {
+                native: NativeIdx(6),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(1),
+            },
+            ret,
+        ],
+        2,
+    )]);
+    unresolved.type_defs = intrinsic_defs();
+    out.push((
+        "native_return_unresolved",
+        enc(&unresolved),
+        Expect::Verify("NativeReturnUnresolved"),
+    ));
+    out
 }

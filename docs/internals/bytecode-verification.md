@@ -278,7 +278,9 @@ closure-generated instances.
   otherwise): every native return leaf is module-independent (`Unit`, `Bool`, `Int`, `Float`, `String`, `Error`, or a
   `Handle` of a declared handle type — never a composite, function or cell identity), and every handle type's disposer
   is a declared native with exactly one argument returning `Unit` (infallible) or `Result<Unit, Error>` (fallible),
-  as the handle type declares.
+  as the handle type declares. A catalog may also declare every native's fixed parameter types (the language and
+  conformance catalogs do); they must match the arities and be module-independent, and a disposer's parameter must be
+  exactly its handle type.
 - **Intrinsic definitions.** A definition marked `Option` must be exactly `enum Option<T> { None, Some(T) }` and one
   marked `Result` exactly `enum Result<T, E> { Ok(T), Err(E) }` (unbounded parameters; these names, payloads and
   order); each marker occurs at most once (`IntrinsicMalformed`).
@@ -307,8 +309,13 @@ closure-generated instances.
   a function's return type, a function-type return or a non-handle function-type parameter; every other
   handle-bearing closed entry (e.g. `Box<Handle>`, `Option<Option<Handle>>`, `Result<Int, Handle>`); and every
   construction or cell of a handle-bearing type (only an acquisition native creates a wrapper). Handles and wrappers
-  have no capabilities, so equality, ordering and `print` reject them. The check reads the serialized closed table,
-  so it runs after that table is structurally validated.
+  have no capabilities, so equality and ordering reject them. A native argument whose static type is a handle or a
+  wrapper is accepted only for a declared parameter of exactly that handle type, and a handle parameter accepts only that
+  handle type; `print` (which has no handle parameter) therefore rejects both. With a catalog that declares no parameter
+  types, every handle-bearing native argument is rejected (fail closed). The confinement check reads the serialized
+  closed table, so it runs after that table is structurally validated.
+- **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the
+  instance can never be obtained, copied or called except by running its entry.
 
 ## Known gaps (documented, not silent)
 

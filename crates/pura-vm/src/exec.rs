@@ -677,10 +677,17 @@ pub(crate) fn execute(
                     }
                     // Dispatch generically via the host (no per-native dispatcher change, no print
                     // opcode). A missing implementation is a controlled error, never a silent success.
-                    let result = call_native(
-                        host, verified, module, instances, &mut state, out, limits, native.0,
-                        &argvals, func_id, pcu,
-                    )?;
+                    // A disposer call releases the handle's slot first, centrally (at most one effective disposal).
+                    let result = match argvals.first() {
+                        Some(Value::Handle(h)) if host.is_disposer(native.0) => dispose_handle(
+                            host, verified, module, instances, &mut state, out, limits, *h,
+                            native.0, func_id, pcu,
+                        )?,
+                        _ => call_native(
+                            host, verified, module, instances, &mut state, out, limits, native.0,
+                            &argvals, func_id, pcu, None,
+                        )?,
+                    };
                     let f = top(&mut state);
                     f.write(dst, result);
                     f.pc += 1;
@@ -1258,18 +1265,9 @@ pub(crate) fn execute(
                         CleanupEntry::Dispose {
                             handle, disposer, ..
                         } => {
-                            let result = call_native(
-                                host,
-                                verified,
-                                module,
-                                instances,
-                                &mut state,
-                                out,
-                                limits,
-                                disposer,
-                                &[Value::Handle(handle)],
-                                func_id,
-                                pcu,
+                            let result = dispose_handle(
+                                host, verified, module, instances, &mut state, out, limits, handle,
+                                disposer, func_id, pcu,
                             );
                             // The entry completed (successfully or not); a failure propagates as the runtime error it is,
                             // with the error in flight on this exit as its context.
@@ -1595,18 +1593,9 @@ fn drive_unwind(
                     disposer,
                     fallible,
                 } => {
-                    let r = call_native(
-                        host,
-                        verified,
-                        module,
-                        instances,
-                        state,
-                        out,
-                        limits,
-                        disposer,
-                        &[Value::Handle(handle)],
-                        func,
-                        pc,
+                    let r = dispose_handle(
+                        host, verified, module, instances, state, out, limits, handle, disposer,
+                        func, pc,
                     );
                     state.live_entries = state.live_entries.saturating_sub(1);
                     match r {
@@ -1756,6 +1745,7 @@ fn call_native(
     args: &[Value],
     func_id: u32,
     pcu: u32,
+    disposing: Option<Box<dyn std::any::Any>>,
 ) -> Result<Value, VmError> {
     let ret = verified
         .native_ret(idx as usize)
@@ -1773,6 +1763,7 @@ fn call_native(
         handles,
         limits,
         steps,
+        disposing,
     };
     match host.call(idx as usize, args, &mut ctx) {
         None => Err(VmError::NativeNotFound {
@@ -1783,6 +1774,40 @@ fn call_native(
         Some(Err(fail)) => Err(native_fail_to_vm(fail, func_id, pcu, limits.max_steps)),
         Some(Ok(v)) => Ok(v),
     }
+}
+
+/// Disposes `handle` through `disposer`: the VM first releases the handle's slot (so the handle is stale for every
+/// later use or disposal), then calls the disposer with the released state. A stale handle releases nothing: the
+/// disposer is called without a state and reports success without reaching any resource.
+#[allow(clippy::too_many_arguments)]
+fn dispose_handle(
+    host: &NativeHost,
+    verified: &Verified,
+    module: &BytecodeModule,
+    instances: &[ClosedEntry],
+    state: &mut ExecState,
+    out: &mut dyn Write,
+    limits: &Limits,
+    handle: crate::resources::Handle,
+    disposer: u32,
+    func_id: u32,
+    pcu: u32,
+) -> Result<Value, VmError> {
+    let released = state.handles.release(handle).ok();
+    call_native(
+        host,
+        verified,
+        module,
+        instances,
+        state,
+        out,
+        limits,
+        disposer,
+        &[Value::Handle(handle)],
+        func_id,
+        pcu,
+        released,
+    )
 }
 
 /// Builds a new closure instance of the closure body `func` (shared by `MakeClosure` and `CleanupPushClosure`):

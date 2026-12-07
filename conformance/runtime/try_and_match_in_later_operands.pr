@@ -1,0 +1,40 @@
+// `?` and `match` as a later call argument or as a right operand: the values already computed for earlier arguments
+// and operands are kept.
+enum E { A(Int), B }
+
+fn pick(a: Option<Int>, b: Int) -> Option<Int> {
+    return a
+}
+
+fn pick_int(a: Int, b: Int) -> Int {
+    return a
+}
+
+fn first(x: Option<Int>, y: Option<Int>) -> Option<Int> {
+    return pick(x, y?)
+}
+
+fn sum(y: Option<Int>) -> Option<Int> {
+    let s = 1 + y?
+    return Some(s)
+}
+
+fn main() {
+    print(first(Some(1), Some(2)))
+    print(first(Some(1), None))
+    print(sum(Some(41)))
+    let o = Some(5)
+    print(pick_int(7, match o {
+        Some(v) => v,
+        None => 0,
+    }))
+    let e = E::A(5)
+    print(pick_int(7, match e {
+        A(v) => v,
+        B => 0,
+    }))
+    print(10 + match o {
+        Some(v) => v,
+        None => 0,
+    })
+}

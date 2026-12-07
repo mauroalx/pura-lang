@@ -318,8 +318,8 @@ exactly its declared bound.
 
 No generic methods or classes, no default type arguments, no variance annotations, no hashing surface, no
 higher-kinded types, and no inference of a generic function's type arguments from structured parameter types
-(§12.2). `using`, `defer` and user-facing `List`, `Map` and `Set` are not part of the language at this stage and
-are rejected; function values, closures and indirect calls are described in §13, optional and fallible values and
+(§12.2). User-facing `List`, `Map` and `Set` are not part of the language at this stage and are rejected; `using`
+and `defer` are described in §15; function values, closures and indirect calls are described in §13, optional and fallible values and
 the `?` operator in §14. A runnable example is
 [`examples/generics.pr`](../examples/generics.pr). See [`known-limitations.md`](known-limitations.md)
 (KL-A1-06).

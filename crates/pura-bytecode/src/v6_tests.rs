@@ -10,6 +10,7 @@ use crate::*;
 // ---- Catalog and module scaffolding ---------------------------------------------------------------------------------
 
 // Native 0 is a variadic `print`-like native.
+const PRINT: u32 = 0;
 const RAW_OPEN: u32 = 1; // fn() -> Handle(0)
 const OPEN: u32 = 2; // fn(Str) -> Result<Handle(0), Error>
 const OPEN_OPT: u32 = 3; // fn(Str) -> Option<Handle(0)>
@@ -1420,5 +1421,170 @@ fn v6_opcodes_round_trip_and_reject_malformed_operands() {
     assert_eq!(
         crate::decode(&x).unwrap_err(),
         crate::DecodeError::BadOpcode(38)
+    );
+}
+
+// ---- Native parameter types and cleanup-closure self access ------------------------------------------------------------
+
+fn catalog_typed() -> NativeRegistry {
+    let h0 = ValTy::Handle(0);
+    let h1 = ValTy::Handle(1);
+    catalog().with_param_types(vec![
+        vec![],
+        vec![],
+        vec![ValTy::Str],
+        vec![ValTy::Str],
+        vec![h0],
+        vec![],
+        vec![h1],
+        vec![],
+    ])
+}
+
+fn typed(m: &BytecodeModule) -> Result<(), VerifyError> {
+    verify_with(m, &catalog_typed(), &VerifyLimits::default())
+}
+
+#[test]
+fn handles_reach_natives_only_through_their_exact_parameter_type() {
+    let other = confinement(
+        "a handle-bearing value is passed to a native parameter that is not its handle type",
+    );
+    let wrong = confinement("a native handle parameter receives a value of another type");
+    let call = |producer: Instr, n: u32| {
+        let mut m = module(vec![func(
+            "main",
+            vec![],
+            unit(),
+            3,
+            vec![
+                Instr::LoadConst {
+                    dst: r(0),
+                    k: ConstIdx(0),
+                },
+                producer,
+                native(n, 1, 1, 2),
+                ret_unit(),
+            ],
+        )]);
+        m.consts.intern(Const::Str("f".into()));
+        m
+    };
+    // The exact handle: a direct call of the disposer is accepted.
+    assert_eq!(typed(&call(native(LOCK, 0, 0, 1), UNLOCK)), Ok(()));
+    // Another handle type, or a non-handle, for a handle parameter.
+    assert_eq!(
+        typed(&call(native(RAW_OPEN, 0, 0, 1), UNLOCK)),
+        Err(wrong.clone())
+    );
+    assert_eq!(typed(&call(native(MK_ERROR, 0, 0, 1), UNLOCK)), Err(wrong));
+    // `print` of a handle and of a wrapper (its parameters are not handle types).
+    assert_eq!(
+        typed(&call(native(LOCK, 0, 0, 1), PRINT)),
+        Err(other.clone())
+    );
+    assert_eq!(
+        typed(&call(native(OPEN_OPT, 0, 1, 1), PRINT)),
+        Err(other.clone())
+    );
+    // A registry that declares no parameter types cannot check a handle argument: rejected (fail closed).
+    assert_eq!(
+        verify_with(
+            &call(native(LOCK, 0, 0, 1), UNLOCK),
+            &catalog(),
+            &VerifyLimits::default()
+        ),
+        Err(other)
+    );
+}
+
+#[test]
+fn handles_are_not_comparable() {
+    let m = module(vec![func(
+        "main",
+        vec![],
+        unit(),
+        2,
+        vec![
+            native(LOCK, 0, 0, 0),
+            Instr::ValueCmp {
+                op: CmpOp::Lt,
+                dst: r(1),
+                a: r(0),
+                b: r(0),
+            },
+            ret_unit(),
+        ],
+    )]);
+    assert_eq!(
+        err(&m),
+        VerifyError::CapabilityNotAvailable { what: "ValueCmp" }
+    );
+}
+
+#[test]
+fn declared_parameter_types_are_part_of_the_catalog_check() {
+    let malformed = |what: &'static str| Err(VerifyError::NativeCatalogMalformed { what });
+    let (s, h) = catalog_parts();
+    let base = || NativeRegistry::from_parts(s.clone(), h.clone());
+    let mut ps = vec![vec![]; 8];
+    ps[2] = vec![ValTy::Str];
+    ps[3] = vec![ValTy::Str];
+    ps[4] = vec![ValTy::Handle(0)];
+    ps[6] = vec![ValTy::Handle(1)];
+    assert_eq!(
+        verify_with(
+            &trivial(),
+            &base().with_param_types(ps.clone()),
+            &VerifyLimits::default()
+        ),
+        Ok(())
+    );
+    let mut short = ps.clone();
+    short.pop();
+    assert_eq!(
+        verify_with(
+            &trivial(),
+            &base().with_param_types(short),
+            &VerifyLimits::default()
+        ),
+        malformed("the parameter types do not list every native")
+    );
+    let mut arity = ps.clone();
+    arity[2] = vec![];
+    assert_eq!(
+        verify_with(
+            &trivial(),
+            &base().with_param_types(arity),
+            &VerifyLimits::default()
+        ),
+        malformed("a native's parameter types do not match its arity or are module-relative")
+    );
+    let mut disposer = ps;
+    disposer[6] = vec![ValTy::Handle(0)];
+    assert_eq!(
+        verify_with(&trivial(), &base().with_param_types(disposer), &VerifyLimits::default()),
+        malformed(
+            "a handle type's disposer does not take one argument and return Unit or Result<Unit, Error> as its \
+             fallibility declares"
+        )
+    );
+}
+
+#[test]
+fn a_cleanup_closure_body_cannot_obtain_its_instance() {
+    let m = module(vec![
+        func(
+            "main",
+            vec![],
+            unit(),
+            1,
+            vec![push_closure(1), run(0), ret_unit()],
+        ),
+        closure_body(unit(), vec![Instr::LoadSelf { dst: r(0) }, ret_unit()]),
+    ]);
+    assert_eq!(
+        err(&m),
+        entry_type(0, "a cleanup closure body must not use LoadSelf")
     );
 }

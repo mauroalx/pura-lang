@@ -1042,3 +1042,95 @@ fn error_aggregation_steps_are_charged_exactly() {
         VmError::StepBudgetExceeded { max: 2151 }
     );
 }
+
+#[test]
+fn the_vm_releases_the_slot_before_any_disposer_runs() {
+    // A disposer that ignores its resource still leaves the handle stale: the VM released the slot before calling it,
+    // so a later infallible use is the controlled panic `ResourceStale`, and the disposer received the state exactly
+    // once (a second disposal receives none).
+    let mut host = NativeHost::conformance();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = std::rc::Rc::clone(&seen);
+    let careless = host.push(
+        "careless_unlock",
+        pura_bytecode::NativeSig {
+            arity: pura_bytecode::NativeArity::Fixed(1),
+            ret: pura_bytecode::NativeRet::Val(pura_bytecode::ValTy::Unit),
+            arg_caps: CapabilityBits::empty(),
+        },
+        move |_args, ctx| {
+            log.borrow_mut().push(ctx.disposing.is_some());
+            Ok(Value::Unit)
+        },
+    );
+    host.declare_params(&[("careless_unlock", &[pura_bytecode::ValTy::Handle(1)])]);
+    host.handles[1].disposer = careless as u32;
+    const TOUCH: u32 = 14;
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            3,
+            vec![
+                load(0, 0),
+                native(LOCK, 0, 1, 1),
+                push_dispose(1, LOCK_TY),
+                run(2),
+                native(careless as u32, 1, 1, 2),
+                native(TOUCH, 1, 1, 2),
+                ret_unit(),
+            ],
+        )],
+        &["l"],
+    );
+    let reg = host.registry();
+    let v = verify(&m, &reg).unwrap();
+    let mut out = Vec::new();
+    let e = execute(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default()).unwrap_err();
+    assert_eq!(e, VmError::ResourceStale { func: 0, pc: 5 });
+    assert_eq!(*seen.borrow(), vec![true, false]);
+    assert_eq!(String::from_utf8(out).unwrap(), "lock l\n");
+}
+
+#[test]
+fn printing_charges_the_weight_of_nested_errors() {
+    // a = s ⊕ s (weight 2); b = p ⊕ a; o = error_secondary(b, 0) = Some(a); print(o). Steps: load 1, error 2, load 1,
+    // error 2, append 1, append 1, load 1, error_secondary 3, print 2 + the nested error's weight 2, return 1 = 17.
+    let mut code = vec![
+        load(0, 0),
+        native(ERROR, 0, 1, 1),
+        load(2, 1),
+        native(ERROR, 2, 1, 3),
+        Instr::ErrAppend {
+            dst: r(4),
+            primary: r(3),
+            secondary: r(3),
+        },
+        Instr::ErrAppend {
+            dst: r(5),
+            primary: r(1),
+            secondary: r(4),
+        },
+        load(6, 2),
+        native(4, 5, 2, 7),
+        native(PRINT, 7, 1, 8),
+        ret_unit(),
+    ];
+    code.shrink_to_fit();
+    let m = module_with_ints(vec![func("main", unit(), 9, code)], &["p", "s"], &[0]);
+    let steps = |n: u64| Limits {
+        max_steps: n,
+        ..Limits::default()
+    };
+    let (res, out) = exec_with(&m, 0, &steps(17));
+    assert!(matches!(res, Ok(Value::Unit)), "{res:?}");
+    assert_eq!(out, "Option::Some(Error(s (also: s)))\n");
+    // 16: the print fits exactly (16 steps used), the return does not.
+    let (res, out) = exec_with(&m, 0, &steps(16));
+    assert_eq!(res.unwrap_err(), VmError::StepBudgetExceeded { max: 16 });
+    assert_eq!(out, "Option::Some(Error(s (also: s)))\n");
+    // 15: the nested error's weight does not fit, and it is charged before the write (without it, 14 steps would do).
+    let (res, out) = exec_with(&m, 0, &steps(15));
+    assert_eq!(res.unwrap_err(), VmError::StepBudgetExceeded { max: 15 });
+    assert_eq!(out, "", "the charge precedes the write");
+}

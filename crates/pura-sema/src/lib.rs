@@ -807,6 +807,7 @@ const NATIVES: &[NativeDef] = {
         native("test_lock", &[L::Str], R::Leaf(L::Handle(1)), true),
         native("test_unlock", &[L::Handle(1)], R::Leaf(L::Unit), true),
         native("test_lock_opt", &[L::Str], R::Option(L::Handle(1)), true),
+        native("test_touch", &[L::Handle(1)], R::Leaf(L::Unit), true),
     ]
 };
 
@@ -1325,6 +1326,8 @@ struct Analyzer {
     allow_resource_instance: bool,
     /// Sites already reported for a handle type argument (one diagnostic per site).
     resource_position_reported: std::collections::HashSet<Span>,
+    /// A top-level item named `Error` hides the prelude `Error` type (and the natives that use it).
+    error_shadowed: bool,
     /// Top-level `const` types, visible to every function body (forward reference) and to later
     /// top-level `const` initializers (in source order).
     global_consts: HashMap<String, Ty>,
@@ -1598,6 +1601,7 @@ impl Analyzer {
             open_func_res: Vec::new(),
             allow_resource_instance: false,
             resource_position_reported: std::collections::HashSet::new(),
+            error_shadowed: false,
             global_consts: HashMap::new(),
             global_const_ids: HashMap::new(),
             scopes: Vec::new(),
@@ -1905,6 +1909,7 @@ impl Analyzer {
                 );
             }
         }
+        self.error_shadowed = top.contains("Error");
         type Variants = [(&'static str, Vec<FieldTy>); 2];
         let defs: [(&str, usize, Variants); 2] = [
             (
@@ -3180,7 +3185,7 @@ impl Analyzer {
                         t.span,
                     );
                     Ty::Error
-                } else if other == "Error" {
+                } else if other == "Error" && !self.error_shadowed {
                     // The prelude error type (A3); a user type of that name shadows it (above).
                     Ty::ErrorValue
                 } else if let Some(h) = self.handle_types.iter().position(|h| h.name == other) {
@@ -3673,6 +3678,9 @@ impl Analyzer {
             self.error(codes::GENERICS_SEMA_PENDING, msg, t.span);
             return FieldTy::Closed(Ty::Error);
         };
+        // A declared slot that applies a generic base needs that base in the module (a prelude enum is emitted only
+        // when some type mentions it; an open application in a slot is such a mention).
+        self.mark_emitted(base);
         if t.args.len() != base_bounds.len() {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
@@ -4686,8 +4694,16 @@ impl Analyzer {
                 // `let _ = e` is the explicit discard: it may repeat in one scope, each time a fresh binding `_` that
                 // shadows the previous one (a repeated `let _` was previously a redeclaration error).
                 if !*mutable && name.name == "_" {
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.bindings.remove("_");
+                    // Only a previous `let _` is replaced; a `var _` or `const _` keeps the redeclaration rule.
+                    let prev_is_let = self
+                        .scopes
+                        .last()
+                        .and_then(|s| s.bindings.get("_"))
+                        .is_some_and(|r| self.model.symbol(r.symbol).kind == SymbolKind::Let);
+                    if prev_is_let {
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.bindings.remove("_");
+                        }
                     }
                 }
                 self.declare(name, decl_ty, kind);
@@ -5085,8 +5101,8 @@ impl Analyzer {
             self.error(
                 codes::RESOURCE_ESCAPE,
                 format!(
-                    "a value of the native resource type `{}` cannot be used here: a resource is only acquired by \
-                     `using` and passed, by its binding, to a parameter of exactly its type",
+                    "a value of type `{}` holds a native resource and cannot be used here: a resource is only \
+                     acquired by `using` and passed, by its binding, to a parameter of exactly its type",
                     self.ty_display(ty)
                 ),
                 e.span(),
@@ -7244,6 +7260,22 @@ impl Analyzer {
             return Ty::Error;
         }
         if let Some(sig) = self.native_def(&callee.name) {
+            let uses_error = |l: &NativeLeaf| *l == NativeLeaf::Error;
+            let ret_uses_error = match sig.ret {
+                NativeReturn::Leaf(a) | NativeReturn::Option(a) => uses_error(&a),
+                NativeReturn::Result(a, b) => uses_error(&a) || uses_error(&b),
+            };
+            if self.error_shadowed && (sig.params.iter().any(uses_error) || ret_uses_error) {
+                self.error(
+                    codes::NOT_CALLABLE,
+                    format!(
+                        "native `{}` uses the prelude `Error`, which a declaration in this program shadows",
+                        callee.name
+                    ),
+                    callee.span,
+                );
+                return Ty::Error;
+            }
             self.check_native_call(&callee.name, &sig, args, &arg_tys);
             let nid = self.native_ids[&callee.name];
             self.model.calls.insert(call_id, Callable::Native(nid));

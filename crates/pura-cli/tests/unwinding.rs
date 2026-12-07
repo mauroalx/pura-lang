@@ -179,7 +179,9 @@ fn the_report_keeps_at_most_the_configured_number_of_secondaries() {
 
 #[test]
 fn a_resource_limit_termination_runs_no_cleanup() {
-    // Live cleanup entries exceed the limit through recursion: the run ends at once, nothing unwinds.
+    // Recursion registering one cleanup per frame exhausts the call depth (1024) — a resource-limit termination: the
+    // run ends at once and none of the registered cleanups runs. (The live-entry limit itself is covered by the VM
+    // tests `live_entries_are_bounded_before_registration` and `a_running_cleanup_closure_is_still_live`.)
     let (code, out, err) = run(r#"
 fn deep(n: Int) -> Int {
     defer print("cleanup", n)
@@ -193,4 +195,39 @@ fn main() {
     assert_eq!(code, exit::RUNTIME_ERROR);
     assert_eq!(out, "");
     assert!(!err.contains("note:"), "{err}");
+}
+
+#[test]
+fn panics_nested_three_levels_deep_unwind_innermost_first() {
+    // main panics; its cleanup D1 panics while unwinding (level 1); D1's own cleanup D2 panics too (level 2). Each level
+    // first runs the entries of the cleanup that panicked, so the order is L2, L1, L0, and both cleanup panics are
+    // recorded after the primary.
+    let (code, out, err) = run(r#"
+fn main() {
+    defer print("L0-last")
+    defer {
+        defer print("L1-after")
+        defer {
+            defer print("L2-after")
+            print(2 / 0)
+        }
+        print(1 % 0)
+    }
+    print(1 / 0)
+}
+"#);
+    assert_eq!(code, exit::RUNTIME_ERROR);
+    assert_eq!(out, "L2-after\nL1-after\nL0-last\n");
+    assert_eq!(
+        err.matches("note: a cleanup run while unwinding panicked: ")
+            .count(),
+        2,
+        "{err}"
+    );
+    let primary = err
+        .find("u.pr:12:")
+        .expect("the primary is located at main's division");
+    let first = err.find("u.pr:10:").expect("D1's remainder");
+    let second = err.find("u.pr:8:").expect("D2's division");
+    assert!(primary < first && first < second, "{err}");
 }

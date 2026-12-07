@@ -1,0 +1,7 @@
+exit=0
+Option::Some(1)
+Option::None
+Option::Some(42)
+7
+7
+15

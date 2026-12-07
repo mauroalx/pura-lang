@@ -66,7 +66,11 @@ pub fn native_registry(conformance: bool) -> pura_bytecode::NativeRegistry {
             fallible: h.fallible,
         })
         .collect();
-    pura_bytecode::NativeRegistry::from_parts(sigs, handles)
+    let params = catalog
+        .iter()
+        .map(|d| d.params.iter().map(|l| leaf(*l)).collect())
+        .collect();
+    pura_bytecode::NativeRegistry::from_parts(sigs, handles).with_param_types(params)
 }
 
 use std::collections::HashMap;

@@ -176,7 +176,8 @@ the counted structures; they do not promise an absolute heap bound.
 arithmetic) and is at most `max_error_weight`; `ErrAppend` stores the secondary only if both limits allow it, and
 otherwise counts it as omitted. Releasing an error is iterative. Printing an error first charges `weight + text bytes + 16 × weight` work units
 against the print work budget, then renders the message, the stored secondaries as ` (also: s1; s2)` (nesting bounded
-by the print depth limit) and ` (and N more)` for omitted ones.
+by the print depth limit) and ` (and N more)` for omitted ones. `print` also charges the weight of every `Error` an
+argument contains (top-level or nested in a composite) as execution steps, before that argument is written.
 
 **Handle table.** Each run owns a table of `max_handle_slots` slots. A handle is a (slot, generation) pair of a
 handle type; generations start at 1 and a slot whose generation would overflow is retired. Acquisition reserves a
@@ -185,7 +186,11 @@ the reservation back, so a failed or exhausted acquisition leaves no slot in use
 `None` of a `Result`/`Option`-returning native and a resource-limit termination for a native returning a bare handle;
 a failed acquisition of a bare handle is a controlled panic. Disposal invalidates the slot before the host release;
 disposing a stale handle succeeds and does nothing (at most one effective disposal); using a stale handle is a
-controlled failure of the operation. Remaining resources are released when the run ends.
+controlled failure of the operation (`Err` from a `Result`-returning native, the controlled panic `ResourceStale` from
+an infallible one). The VM itself releases a handle's slot **before** calling any disposer — when a disposal entry runs,
+while unwinding, and when the program calls a disposer directly — and hands the released state to the disposer, which
+is the only way it reaches the resource; a stale handle hands over nothing. Remaining resources are released when the
+run ends.
 
 **Cleanup entries.** Each frame has a segment of the run's cleanup stack. `max_cleanup_entries` bounds the **live**
 entries of the run — registered, or being run — and is checked before an entry, or the closure instance it holds, is

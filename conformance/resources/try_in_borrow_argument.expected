@@ -1,0 +1,8 @@
+exit=0
+open a
+write a: text
+close a
+saved
+open a
+close a
+err: no message
