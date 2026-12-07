@@ -10212,6 +10212,23 @@ mod prelude_tests {
             ids("fn main() {\n    let x: Option<Int> = Some(true)\n    print(1)\n}\n"),
             vec!["semantic:E0010".to_string()]
         );
+        // Here completion does run (`T` is unfixed) while the payload fixes `E = Bool`: the expected `E = Int` must not
+        // replace it, so the value is `Result<Int, Bool>` and the annotation mismatches.
+        assert_eq!(
+            ids("fn main() {\n    let x: Result<Int, Int> = Err(true)\n    print(1)\n}\n"),
+            vec!["semantic:E0010".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_constructor_fixed_by_its_payloads_keeps_the_inherited_path() {
+        // With and without an expected type, a payload-fixed constructor costs the same inference work: it never takes
+        // the completion path (which charges extra work and resolves the expected type first), so programs written
+        // before completion existed are typed — and interned — exactly as before.
+        let with_expected = run("enum Opt<T> { None, Some(T) }\nfn f() -> Opt<Int> { return Opt::Some(1) }\nfn main() {}\n");
+        let without = run("enum Opt<T> { None, Some(T) }\nfn f() -> Opt<Int> {\n    let x = Opt::Some(1)\n    return x\n}\nfn main() {}\n");
+        assert!(!with_expected.diagnostics.has_errors() && !without.diagnostics.has_errors());
+        assert_eq!(with_expected.infer_work, without.infer_work);
     }
 
     #[test]
