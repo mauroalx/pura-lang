@@ -319,7 +319,11 @@ closure-generated instances.
   handle-bearing type is rejected (`HandleConfinement`; only an acquisition native creates a wrapper). Handles and wrappers
   have no capabilities, so equality and ordering reject them. A native argument whose static type is a handle or a
   wrapper is accepted only for a declared parameter of exactly that handle type, and a handle parameter accepts only that
-  handle type; `print` (which has no handle parameter) therefore rejects both. With a catalog that declares no parameter
+  handle type, statically known (a merged `Unknown` register is rejected there); `print` (which has no handle
+  parameter) therefore rejects both. Handle provenance survives control-flow joins: a register that holds a
+  handle-bearing value on one path and a value of another type (or another handle type) on another is poisoned, and any
+  read of it is rejected (`HandleConfinement`), so a merged register can never carry a handle past these checks. Joins
+  of non-handle types keep their inherited meaning (an `Unknown` value checked at run time). With a catalog that declares no parameter
   types, every handle-bearing native argument is rejected (fail closed). The confinement check reads the serialized
   closed table, so it runs after that table is structurally validated.
 - **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the

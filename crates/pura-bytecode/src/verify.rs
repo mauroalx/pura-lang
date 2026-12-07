@@ -1003,15 +1003,26 @@ enum AbsTy {
     /// A register that merges a cell with anything else (another cell type, a value, an unknown value): poisoned —
     /// every read of it is rejected (`CellMisuse`).
     CellConflict,
+    /// A register that merges a handle-bearing value (a handle or an acquisition wrapper) with a value of another type
+    /// (v6): poisoned — every read of it is rejected (`HandleConfinement`). It keeps the handle's provenance through
+    /// joins, so `Unknown` never stands for a value that may be handle-bearing.
+    HandleConflict,
 }
 
-fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
+/// The meet of two abstract register types. `bearing` tells whether a known type is handle-bearing. Equal types meet
+/// to themselves; a cell involved gives `CellConflict` (it takes precedence); a `HandleConflict` involved, or two
+/// different types (or `Unknown` and a type) of which one is handle-bearing, give `HandleConflict`; any other mix of
+/// different types gives `Unknown`. The operation is commutative, associative and idempotent.
+fn absty_meet(a: AbsTy, b: AbsTy, bearing: &dyn Fn(VTy) -> bool) -> AbsTy {
+    let hb = |t: AbsTy| matches!(t, AbsTy::Ty(v) if bearing(v));
     match (a, b) {
         (AbsTy::Ty(p), AbsTy::Ty(q)) if p == q => AbsTy::Ty(p),
         (AbsTy::Cell(p), AbsTy::Cell(q)) if p == q => AbsTy::Cell(p),
         (AbsTy::Cell(_) | AbsTy::CellConflict, _) | (_, AbsTy::Cell(_) | AbsTy::CellConflict) => {
             AbsTy::CellConflict
         }
+        (AbsTy::HandleConflict, _) | (_, AbsTy::HandleConflict) => AbsTy::HandleConflict,
+        _ if hb(a) || hb(b) => AbsTy::HandleConflict,
         _ => AbsTy::Unknown,
     }
 }
@@ -1023,6 +1034,7 @@ fn absty_name(t: AbsTy) -> &'static str {
         AbsTy::Unknown => "unknown (merged control-flow join)",
         AbsTy::Cell(_) => "cell",
         AbsTy::CellConflict => "cell merged with a non-cell",
+        AbsTy::HandleConflict => "handle-bearing value merged with another type",
     }
 }
 
@@ -1156,8 +1168,44 @@ fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<
 /// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
 /// A register present on only one side is dropped (uninitialized on the other path); the parameter
 /// baseline is identical on all paths, so it never needs storing.
-fn meet_into(slot: &mut Option<FrameMap>, incoming: &FrameMap) -> bool {
-    FrameMap::meet_into(slot, incoming, absty_meet)
+fn meet_into(
+    slot: &mut Option<FrameMap>,
+    incoming: &FrameMap,
+    bearing: &dyn Fn(VTy) -> bool,
+) -> bool {
+    FrameMap::meet_into(slot, incoming, |a, b| absty_meet(a, b, bearing))
+}
+
+/// Whether a known value type is handle-bearing (v6): a handle, or a closed instance with a handle argument (an
+/// acquisition wrapper — every other handle-bearing closed entry is rejected by confinement). Abstract types never are
+/// (no type argument is handle-bearing). An unresolvable instance id counts as handle-bearing (fail closed).
+fn vty_handle_bearing(entries: &[ClosedEntry], t: VTy) -> bool {
+    match t {
+        VTy::C(ValTy::Handle(_)) => true,
+        VTy::C(ValTy::Composite(id)) => entries.get(id as usize).is_none_or(|e| {
+            e.args()
+                .any(|a| matches!(a, ClosedArg::Prim(p) if p.is_handle()))
+        }),
+        _ => false,
+    }
+}
+
+/// Every register an instruction reads, in any position (values, cells, `Move` sources, capture operands). A
+/// `HandleConflict` register may not be read in any of them.
+fn all_reads(instr: &Instr) -> Vec<u32> {
+    let mut v = value_reads(instr);
+    match instr {
+        Instr::Move { src, .. } | Instr::CellSet { src, .. } => v.push(src.0),
+        Instr::CellGet { cell, .. } => v.push(cell.0),
+        Instr::MakeClosure { caps, .. } | Instr::CleanupPushClosure { caps, .. } => {
+            v.extend(caps.iter().map(|r| r.0));
+        }
+        _ => {}
+    }
+    if let Instr::CellSet { cell, .. } = instr {
+        v.push(cell.0);
+    }
+    v
 }
 
 // ---- Public entry point -----------------------------------------------------------------
@@ -2712,7 +2760,8 @@ fn init_fixpoint<'m>(
             if s >= n || !reachable[s] {
                 continue;
             }
-            let changed = meet_into(&mut in_states[s], &out);
+            let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
+            let changed = meet_into(&mut in_states[s], &out, &|t| vty_handle_bearing(entries, t));
             if changed && !in_queue[s] {
                 in_queue[s] = true;
                 queue.push_back(s);
@@ -3160,6 +3209,15 @@ fn check_reads_and_types<'m>(
                 return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
             }
         }
+        // v6: a register that merges a handle-bearing value with another type may not be read in any position (one
+        // central check, so a later check never sees a value whose handle provenance was lost in a join).
+        for r in all_reads(instr) {
+            if matches!(classify(state, r, &ft.params), Some(AbsTy::HandleConflict)) {
+                return Err(VerifyError::HandleConfinement {
+                    what: "a register that merges a handle-bearing value with another type is read",
+                });
+            }
+        }
         // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
         if matches!(
             instr,
@@ -3385,35 +3443,30 @@ fn check_reads_and_types<'m>(
                     .map_or(CapabilityBits::empty(), |s| s.arg_caps);
                 let declared = st.natives.param_types(native.0 as usize);
                 for i in 0..u32::from(argc) {
-                    let Some(AbsTy::Ty(t)) = classify(state, base.0 + i, &ft.params) else {
-                        continue;
-                    };
-                    // A handle-bearing value (a handle, or an acquisition wrapper) reaches a native only as an argument for
-                    // a parameter of exactly its handle type; a handle parameter accepts only that handle type.
+                    let arg = classify(state, base.0 + i, &ft.params);
                     let param = declared.and_then(|ps| ps.get(i as usize)).copied();
-                    let bearing = match t {
-                        VTy::C(ValTy::Handle(_)) => true,
-                        VTy::C(ValTy::Composite(id)) => {
-                            gen.uni.frozen.entries.get(id as usize).is_some_and(|e| {
-                                e.args()
-                                    .any(|a| matches!(a, ClosedArg::Prim(p) if p.is_handle()))
-                            })
-                        }
-                        _ => false,
-                    };
-                    match param {
-                        Some(ValTy::Handle(h)) if t != VTy::C(ValTy::Handle(h)) => {
+                    // A handle parameter accepts exactly its handle type — a statically known `Handle(h)` — and nothing
+                    // else, including a merged `Unknown` (which is never a handle: a join with a handle-bearing value is a
+                    // `HandleConflict`, rejected by the central read check).
+                    if let Some(ValTy::Handle(h)) = param {
+                        if arg != Some(AbsTy::Ty(VTy::C(ValTy::Handle(h)))) {
                             return Err(VerifyError::HandleConfinement {
                                 what: "a native handle parameter receives a value of another type",
                             });
                         }
-                        Some(ValTy::Handle(_)) => {}
-                        _ if bearing => {
-                            return Err(VerifyError::HandleConfinement {
-                                what: "a handle-bearing value is passed to a native parameter that is not its handle type",
-                            });
-                        }
-                        _ => {}
+                    }
+                    // A merged non-handle `Unknown` argument keeps its inherited run-time check (the native's contract).
+                    let Some(AbsTy::Ty(t)) = arg else {
+                        continue;
+                    };
+                    // A handle-bearing value (a handle, or an acquisition wrapper) reaches a native only as an argument
+                    // for a parameter of exactly its handle type.
+                    if !matches!(param, Some(ValTy::Handle(_)))
+                        && vty_handle_bearing(&gen.uni.frozen.entries, t)
+                    {
+                        return Err(VerifyError::HandleConfinement {
+                            what: "a handle-bearing value is passed to a native parameter that is not its handle type",
+                        });
                     }
                     // An argument with an abstract static type must provide the native's required capabilities (e.g.
                     // `print` needs `Printable`): its concrete type is only known per instantiation. A concrete argument's
@@ -3721,6 +3774,10 @@ fn check_return(
             Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
                 Err(VerifyError::CellMisuse { func: fi, pc })
             }
+            // Rejected earlier by the central read check; kept explicit (defense in depth).
+            Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
+                what: "a register that merges a handle-bearing value with another type is read",
+            }),
             Some(AbsTy::Ty(t)) => {
                 if t == ret {
                     Ok(())
@@ -3788,6 +3845,11 @@ fn check_call_arg_types(
         match classify(state, base + i, params) {
             Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
                 return Err(VerifyError::CellMisuse { func: fi, pc })
+            }
+            Some(AbsTy::HandleConflict) => {
+                return Err(VerifyError::HandleConfinement {
+                    what: "a register that merges a handle-bearing value with another type is read",
+                })
             }
             Some(AbsTy::Ty(t)) => {
                 if t != expected {
@@ -3874,6 +3936,9 @@ fn require_ty(
 ) -> Result<(), VerifyError> {
     match classify(state, r, params) {
         Some(AbsTy::Cell(_) | AbsTy::CellConflict) => Err(VerifyError::CellMisuse { func: fi, pc }),
+        Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
+            what: "a register that merges a handle-bearing value with another type is read",
+        }),
         Some(AbsTy::Ty(t)) => {
             if t == VTy::C(want) {
                 Ok(())

@@ -1708,6 +1708,184 @@ fn handles_reach_natives_only_through_their_exact_parameter_type() {
     );
 }
 
+/// Verifies `m` against the typed catalog directly **and** after an encode/decode round trip; both must agree.
+fn typed_both(m: &BytecodeModule) -> Result<(), VerifyError> {
+    let reg = catalog_typed();
+    let direct = verify_with(m, &reg, &VerifyLimits::default());
+    let back = crate::decode(&crate::encode(m).expect("encodable")).expect("decodes");
+    assert_eq!(
+        direct,
+        verify_with(&back, &reg, &VerifyLimits::default()),
+        "direct and decoded verification agree"
+    );
+    direct
+}
+
+/// `main`: r0 = "f"; r3 = cond; if r3 { r2 = <then> } else { r2 = <else> }; then `use_r2`; return.
+/// `then`/`else` write r2 (they may read r0/r1); r1 = `pre` (if any) is computed before the branch.
+fn joined(
+    pre: Option<Instr>,
+    then: Vec<Instr>,
+    els: Vec<Instr>,
+    use_r2: Vec<Instr>,
+) -> BytecodeModule {
+    let mut code = vec![Instr::LoadConst {
+        dst: r(0),
+        k: ConstIdx(0),
+    }];
+    code.extend(pre);
+    code.push(Instr::LoadConst {
+        dst: r(3),
+        k: ConstIdx(1),
+    });
+    let jf = code.len();
+    code.push(Instr::JumpIfFalse {
+        cond: r(3),
+        target: CodeOffset(0),
+    });
+    code.extend(then);
+    let j = code.len();
+    code.push(Instr::Jump {
+        target: CodeOffset(0),
+    });
+    let else_at = code.len() as u32;
+    code.extend(els);
+    let join_at = code.len() as u32;
+    code[jf] = Instr::JumpIfFalse {
+        cond: r(3),
+        target: CodeOffset(else_at),
+    };
+    code[j] = Instr::Jump {
+        target: CodeOffset(join_at),
+    };
+    code.extend(use_r2);
+    code.push(ret_unit());
+    let mut m = module(vec![func("main", vec![], unit(), 6, code)]);
+    m.consts.intern(Const::Str("f".into()));
+    m.consts.intern(Const::Bool(true));
+    m.consts.intern(Const::Int(7));
+    m
+}
+
+fn load(dst: u32, k: u32) -> Instr {
+    Instr::LoadConst {
+        dst: r(dst),
+        k: ConstIdx(k),
+    }
+}
+
+#[test]
+fn a_join_of_a_handle_and_another_type_poisons_the_register() {
+    let merged =
+        confinement("a register that merges a handle-bearing value with another type is read");
+    let wrong = confinement("a native handle parameter receives a value of another type");
+    let lock = || vec![native(LOCK, 0, 0, 2)];
+    let open = || vec![native(RAW_OPEN, 0, 0, 2)];
+    let string = || vec![load(2, 0)];
+    let int = || vec![load(2, 2)];
+    let print = || vec![native(PRINT, 2, 1, 4)];
+    let unlock = || vec![native(UNLOCK, 2, 1, 4)];
+    // The original reproducer (Handle ⊔ String, printed), in both predecessor orders.
+    assert_eq!(
+        typed_both(&joined(None, lock(), string(), print())),
+        Err(merged.clone())
+    );
+    assert_eq!(
+        typed_both(&joined(None, string(), lock(), print())),
+        Err(merged.clone())
+    );
+    // Two different handle types joined, passed to either handle's own disposer.
+    assert_eq!(
+        typed_both(&joined(None, open(), lock(), unlock())),
+        Err(merged.clone())
+    );
+    assert_eq!(
+        typed_both(&joined(None, lock(), open(), unlock())),
+        Err(merged.clone())
+    );
+    // An acquisition wrapper joined with an Int; the join read by a Move or a GetTag is rejected too.
+    let opt = || vec![native(OPEN_OPT, 0, 1, 2)];
+    assert_eq!(
+        typed_both(&joined(None, opt(), int(), print())),
+        Err(merged.clone())
+    );
+    assert_eq!(
+        typed_both(&joined(
+            None,
+            opt(),
+            int(),
+            vec![Instr::Move {
+                dst: r(5),
+                src: r(2)
+            }]
+        )),
+        Err(merged.clone())
+    );
+    assert_eq!(
+        typed_both(&joined(
+            None,
+            int(),
+            opt(),
+            vec![Instr::GetTag {
+                dst: r(5),
+                src: r(2)
+            }]
+        )),
+        Err(merged)
+    );
+    // The same handle type on both paths stays an exact handle: the borrowed disposer parameter accepts it.
+    assert_eq!(typed_both(&joined(None, lock(), lock(), unlock())), Ok(()));
+    // A poisoned register that is never read is harmless (the rule is on reads), as for cells.
+    assert_eq!(typed_both(&joined(None, lock(), string(), vec![])), Ok(()));
+    // Inherited `Unknown` (a join of two non-handle types) keeps its behavior: `print` accepts it (checked at run
+    // time); a handle parameter rejects it, since it is certainly not a handle.
+    assert_eq!(typed_both(&joined(None, int(), string(), print())), Ok(()));
+    assert_eq!(
+        typed_both(&joined(None, int(), string(), unlock())),
+        Err(wrong)
+    );
+}
+
+#[test]
+fn a_loop_join_with_a_handle_is_poisoned_at_the_fixpoint() {
+    // r2 = "f"; loop: print(r2); r2 = lock(); if cond goto loop. The header joins String (entry) and Handle(1)
+    // (back edge): only the second fixpoint iteration sees the conflict, and the read at the header is rejected.
+    let mut m = module(vec![func(
+        "main",
+        vec![],
+        unit(),
+        6,
+        vec![
+            load(0, 0),
+            load(2, 0),
+            load(3, 1),
+            native(PRINT, 2, 1, 4),
+            native(LOCK, 0, 0, 2),
+            Instr::JumpIfFalse {
+                cond: r(3),
+                target: CodeOffset(7),
+            },
+            Instr::Jump {
+                target: CodeOffset(3),
+            },
+            ret_unit(),
+        ],
+    )]);
+    m.consts.intern(Const::Str("f".into()));
+    m.consts.intern(Const::Bool(true));
+    assert_eq!(
+        typed_both(&m),
+        Err(confinement(
+            "a register that merges a handle-bearing value with another type is read"
+        ))
+    );
+    // Without the back-edge write of a handle (the body writes another String), the loop is accepted.
+    if let Instr::CallNative { .. } = m.functions[0].code[4] {
+        m.functions[0].code[4] = load(2, 0);
+    }
+    assert_eq!(typed_both(&m), Ok(()));
+}
+
 #[test]
 fn handles_are_not_comparable() {
     let m = module(vec![func(
