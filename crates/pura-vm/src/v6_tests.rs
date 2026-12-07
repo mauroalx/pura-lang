@@ -888,6 +888,67 @@ fn entries_detached_or_running_while_unwinding_stay_live() {
     assert_eq!(out, "lock l\n", "C1 never runs once the unwinding stopped");
 }
 
+#[test]
+fn a_function_value_taking_a_handle_borrows_it_through_an_indirect_call() {
+    // A function value of type `fn(TestLock) -> Unit`, stored in a composite (`Option<fn(TestLock) -> Unit>`) and read
+    // back, is called indirectly with the lock as a borrow: the callee uses it, and the lock is still live and disposed
+    // exactly once afterwards. The composite holds the function, never the handle.
+    const TOUCH: u32 = 14;
+    let mut touch_it = FunctionChunk::new("touch_it", 1);
+    touch_it.params_ty = vec![TypeExpr::Prim(PrimTy::Handle(LOCK_TY))];
+    touch_it.ret_ty = unit();
+    touch_it.num_registers = 2;
+    touch_it.code = vec![native(TOUCH, 0, 1, 1), ret_unit()];
+    let mut m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                7,
+                vec![
+                    load(0, 0),
+                    native(LOCK, 0, 1, 1),
+                    Instr::MakeFunc {
+                        dst: r(2),
+                        func: FuncIdx(1),
+                        targs: vec![],
+                    },
+                    Instr::NewEnum {
+                        dst: r(3),
+                        ty: pura_bytecode::TypeRef::Instance(5),
+                        variant: 1,
+                        arg_regs: vec![r(2)],
+                    },
+                    payload(4, 3, 1),
+                    mv(5, 1),
+                    Instr::CallIndirect {
+                        base: r(5),
+                        argc: 1,
+                        callee: r(4),
+                    },
+                    push_dispose(1, LOCK_TY),
+                    run(6),
+                    ret_unit(),
+                ],
+            ),
+            touch_it,
+        ],
+        &["l"],
+    );
+    m.closed
+        .push(ClosedEntry::Func(pura_bytecode::FuncTypeEntry {
+            params: vec![ClosedArg::Prim(PrimTy::Handle(LOCK_TY))],
+            ret: ClosedArg::Prim(PrimTy::Unit),
+        }));
+    m.closed.push(inst(0, vec![]));
+    if let Some(ClosedEntry::Instance(i)) = m.closed.last_mut() {
+        i.args = vec![ClosedArg::Ref(4)];
+    }
+    let (res, out) = exec(&m);
+    assert_eq!(res, Ok(Value::Unit));
+    assert_eq!(out, "lock l\ntouch l\nunlock l\n");
+}
+
 /// Runs `m` with the unwinding peaks reset first; returns the result, the output and the peaks (levels, pending
 /// entries, pending capacity, excess of levels over pending entries at the same moment).
 fn exec_peaks(

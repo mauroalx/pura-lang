@@ -301,14 +301,22 @@ closure-generated instances.
   `MakeClosure`'s. A `CleanupPushDispose` names a declared handle type whose disposer's return resolves in the module,
   and its operand is exactly a `Handle` of that type. A run context and both `ErrAppend` operands are `Error`s
   (`CleanupEntryType` otherwise).
-- **Handle confinement.** A type is handle-bearing when its complete closed structure contains a handle. Allowed:
-  the handle itself — in registers, as a parameter of a non-native function (a borrow), as a parameter of a function
-  type, at native boundaries and in disposal entries — and exactly `Option<Handle>` / `Result<Handle, Error>` of the
-  intrinsic definitions (the acquisition wrappers, in registers only). Rejected (`HandleConfinement`): any mention in
-  a type definition, a capture slot, a cell element, an open type table, a type argument of a call or function value,
-  a function's return type, a function-type return or a non-handle function-type parameter; every other
-  handle-bearing closed entry (e.g. `Box<Handle>`, `Option<Option<Handle>>`, `Result<Int, Handle>`); and every
-  construction or cell of a handle-bearing type (only an acquisition native creates a wrapper). Handles and wrappers
+- **Handle confinement.** A value is handle-bearing when a handle can be reached from it: a handle, or a closed
+  instance with a handle-bearing argument. A function value is not: a function type whose only handles are exact
+  handle parameters takes a handle as a borrow and holds none, so `fn(Handle) -> Unit` is not handle-bearing, while a
+  function type with a handle-bearing result or a handle-bearing non-handle parameter (e.g. a wrapper) is rejected.
+  Two rules follow. **Closed entries** (the module's type table, which types registers and composite arguments) are
+  judged by that structure: allowed are the handle itself, exactly `Option<Handle>` / `Result<Handle, Error>` of the
+  intrinsic definitions (the acquisition wrappers, in registers only), and every entry that is not handle-bearing —
+  including function types that take a handle and composites of them (`Box<fn(Handle) -> Unit>`); every other
+  handle-bearing entry is rejected (e.g. `Box<Handle>`, `Option<Option<Handle>>`, `Result<Int, Handle>`).
+  **Declarative positions** are stricter and reject any type that mentions a handle at all, `fn(Handle) -> Unit`
+  included: a type definition slot, a capture slot, a cell element, an open type table, a type argument of a call,
+  function value, closure or cleanup closure, a function's return type, and a function parameter other than exactly a
+  handle (the borrow). So a function value taking a handle can be held in a register or a composite and called
+  (directly or indirectly) with a handle as a borrow, but it cannot be captured, put in a cell, passed to or returned
+  from a non-native function, or used to instantiate a generic definition, and nothing in it stores a handle. Every construction or cell of a
+  handle-bearing type is rejected (`HandleConfinement`; only an acquisition native creates a wrapper). Handles and wrappers
   have no capabilities, so equality and ordering reject them. A native argument whose static type is a handle or a
   wrapper is accepted only for a declared parameter of exactly that handle type, and a handle parameter accepts only that
   handle type; `print` (which has no handle parameter) therefore rejects both. With a catalog that declares no parameter

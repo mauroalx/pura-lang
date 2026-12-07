@@ -2326,13 +2326,17 @@ fn mentions_handle(t: &TypeExpr) -> bool {
     }
 }
 
-/// Transitive handle confinement (v6). A type is handle-bearing if its complete closed structure contains a handle.
-/// Allowed: the handle itself (registers, non-native parameters as borrows, native boundaries, disposal entries)
-/// and exactly the acquisition wrappers `Option<Handle>` / `Result<Handle, Error>` of the intrinsic definitions
-/// (registers only). Rejected everywhere else: user definition slots, closed entries other than the wrappers, function
-/// return types, open tables, capture slots, cell element types, type arguments of calls and function values, and
-/// constructions of handle-bearing types. Precondition: the serialized closed table and every construction index are
-/// structurally valid; an index that is nevertheless unresolvable is treated as handle-bearing (fail closed).
+/// Transitive handle confinement (v6). A value type is handle-bearing if a handle can be reached from a value of it:
+/// a handle, or a closed instance with a handle-bearing argument. A function type is not handle-bearing — its exact
+/// handle parameters are borrows — but one with a handle-bearing result or a handle-bearing non-handle parameter is
+/// rejected. Closed entries are judged by that flag: allowed are the handle, exactly the acquisition wrappers
+/// `Option<Handle>` / `Result<Handle, Error>` of the intrinsic definitions (registers only) and every entry that is
+/// not handle-bearing (including `fn(Handle) -> Unit` and composites of it). Declarative positions reject any type
+/// that mentions a handle at all (`fn(Handle)` included): user definition slots, function return types, function
+/// parameters other than exactly a handle, open tables, capture slots, and type arguments of calls, function values,
+/// closures and cleanup closures. Constructions and cells of handle-bearing types are rejected (cells also need
+/// function-free elements, checked separately). Precondition: the serialized closed table and every construction index
+/// are structurally valid; an index that is nevertheless unresolvable is treated as handle-bearing (fail closed).
 fn check_confinement(module: &BytecodeModule) -> Result<(), VerifyError> {
     let defs = &module.type_defs;
     let option = intrinsic_def(defs, crate::Intrinsic::Option);

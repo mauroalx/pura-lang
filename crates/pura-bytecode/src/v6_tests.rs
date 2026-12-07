@@ -1266,6 +1266,216 @@ fn confinement_constructions_and_cells() {
     assert_eq!(err(&m), bad);
 }
 
+/// `fn(Handle(1)) -> Unit`: a function type whose only handle is a borrowed parameter.
+fn fn_taking_lock() -> TypeExpr {
+    TypeExpr::Func {
+        params: vec![handle(1)],
+        ret: Box::new(unit()),
+    }
+}
+
+#[test]
+fn function_types_taking_a_handle_are_no_route_for_storing_one() {
+    // A closed function type whose only handle is an exact handle parameter is not handle-bearing: a value of it is a
+    // function, and holding it holds no handle. Such a value may sit in a register, in a composite (`Box<fn(H)>`, and
+    // nested: `Option<Box<fn(H)>>`), be a parameter type of another closed function type, and be called indirectly
+    // with a handle as a borrow. Every declarative position that could make it a route for storing or returning a
+    // handle stays closed: definition slots, capture slots, cells, function parameters and results, type arguments
+    // and open tables reject any type that mentions a handle, `fn(H)` included.
+    const C_FN_H1: u32 = 3; // fn(Handle(1)) -> Unit
+    const C_BOX_FN: u32 = 4; // Box<fn(Handle(1)) -> Unit>
+    const C_OPT_BOX_FN: u32 = 5; // Option<Box<fn(Handle(1)) -> Unit>>
+    let with_fn_entries = |funcs: Vec<FunctionChunk>| {
+        let mut m = module(funcs);
+        m.closed.push(ClosedEntry::Func(FuncTypeEntry {
+            params: vec![p(PrimTy::Handle(1))],
+            ret: p(PrimTy::Unit),
+        }));
+        m.closed.push(inst(BOX_DEF, vec![ClosedArg::Ref(C_FN_H1)]));
+        m.closed
+            .push(inst(OPTION_DEF, vec![ClosedArg::Ref(C_BOX_FN)]));
+        // A higher-order entry taking such a function: no handle in its values either.
+        m.closed.push(ClosedEntry::Func(FuncTypeEntry {
+            params: vec![ClosedArg::Ref(C_FN_H1)],
+            ret: p(PrimTy::Unit),
+        }));
+        m
+    };
+    let use_lock = || func("use_lock", vec![handle(1)], unit(), 1, vec![ret_unit()]);
+    // Accepted: lock; f := use_lock; b := Box { v: f }; o := Some(b); g := b.v; g(lock) (a borrow); dispose the lock.
+    let accepted = with_fn_entries(vec![
+        func(
+            "main",
+            vec![],
+            unit(),
+            7,
+            vec![
+                native(LOCK, 0, 0, 0),
+                Instr::MakeFunc {
+                    dst: r(1),
+                    func: FuncIdx(1),
+                    targs: vec![],
+                },
+                Instr::NewRecord {
+                    dst: r(2),
+                    ty: TypeRef::Instance(C_BOX_FN),
+                    field_regs: vec![r(1)],
+                },
+                Instr::NewEnum {
+                    dst: r(3),
+                    ty: TypeRef::Instance(C_OPT_BOX_FN),
+                    variant: 1,
+                    arg_regs: vec![r(2)],
+                },
+                Instr::GetField {
+                    dst: r(4),
+                    src: r(2),
+                    field_idx: 0,
+                },
+                Instr::Move {
+                    dst: r(5),
+                    src: r(0),
+                },
+                Instr::CallIndirect {
+                    base: r(5),
+                    argc: 1,
+                    callee: r(4),
+                },
+                push_dispose(0, 1),
+                run(6),
+                ret_unit(),
+            ],
+        ),
+        use_lock(),
+    ]);
+    ok(&accepted);
+
+    let mentions = confinement("a type definition mentions a handle");
+    // A user definition slot of type `fn(H)`.
+    let mut m = with_fn_entries(vec![use_lock()]);
+    m.type_defs.push(TypeDef::Record {
+        name: "Holder".into(),
+        params: vec![],
+        fields: vec![("f".into(), fn_taking_lock())],
+    });
+    assert_eq!(err(&m), mentions);
+    // A closure environment: a capture slot of type `fn(H)`, or of `Box<fn(H)>`.
+    for ty in [fn_taking_lock(), app(BOX_DEF, vec![fn_taking_lock()])] {
+        let mut body = closure_body(unit(), vec![ret_unit()]);
+        body.captures = vec![CaptureSlot {
+            kind: CaptureKind::Value,
+            ty,
+        }];
+        assert_eq!(
+            err(&with_fn_entries(vec![use_lock(), body])),
+            confinement("a capture slot holds a handle-bearing type")
+        );
+    }
+    // A cell of `fn(H)` or of `Box<fn(H)>`: a cell holds only function-free values.
+    for (ty, regs) in [(C_FN_H1, 1u32), (C_BOX_FN, 2)] {
+        let mut code = vec![Instr::MakeFunc {
+            dst: r(0),
+            func: FuncIdx(1),
+            targs: vec![],
+        }];
+        if regs == 2 {
+            code.push(Instr::NewRecord {
+                dst: r(1),
+                ty: TypeRef::Instance(C_BOX_FN),
+                field_regs: vec![r(0)],
+            });
+        }
+        let pc = code.len() as u32;
+        code.push(Instr::CellNew {
+            dst: r(regs),
+            src: r(regs - 1),
+            ty: TypeRef::Instance(ty),
+        });
+        code.push(ret_unit());
+        let m = with_fn_entries(vec![
+            func("main", vec![], unit(), regs + 1, code),
+            use_lock(),
+        ]);
+        assert_eq!(err(&m), VerifyError::CellNotFunctionFree { func: 0, pc });
+    }
+    // A function parameter or result of type `fn(H)` (a function that receives or returns one).
+    assert_eq!(
+        err(&with_fn_entries(vec![
+            use_lock(),
+            func("takes", vec![fn_taking_lock()], unit(), 1, vec![ret_unit()]),
+        ])),
+        confinement("a function parameter type contains a handle inside another type")
+    );
+    assert_eq!(
+        err(&with_fn_entries(vec![
+            use_lock(),
+            func("gives", vec![], fn_taking_lock(), 1, vec![ret_unit()]),
+        ])),
+        confinement("a function returns a handle-bearing type")
+    );
+    // Generic instantiation: `fn(H)` as a type argument of a call, a function value, a closure or a cleanup closure.
+    let mut id = func("id", vec![TypeExpr::Param(0)], unit(), 1, vec![ret_unit()]);
+    id.generic_params = vec![CapabilityBits::empty()];
+    let mut gc = closure_body(unit(), vec![ret_unit()]);
+    gc.generic_params = vec![CapabilityBits::empty()];
+    let targs = vec![fn_taking_lock()];
+    for i in [
+        Instr::Call {
+            func: FuncIdx(2),
+            targs: targs.clone(),
+            base: r(0),
+            argc: 1,
+            dst: r(1),
+        },
+        Instr::MakeFunc {
+            dst: r(1),
+            func: FuncIdx(2),
+            targs: targs.clone(),
+        },
+        Instr::MakeClosure {
+            dst: r(1),
+            func: FuncIdx(3),
+            targs: targs.clone(),
+            caps: vec![],
+        },
+        Instr::CleanupPushClosure {
+            func: FuncIdx(3),
+            targs: targs.clone(),
+            caps: vec![],
+        },
+    ] {
+        let m = with_fn_entries(vec![
+            func(
+                "main",
+                vec![],
+                unit(),
+                2,
+                vec![
+                    Instr::MakeFunc {
+                        dst: r(0),
+                        func: FuncIdx(1),
+                        targs: vec![],
+                    },
+                    i,
+                    ret_unit(),
+                ],
+            ),
+            use_lock(),
+            id.clone(),
+            gc.clone(),
+        ]);
+        assert_eq!(err(&m), confinement("a type argument mentions a handle"));
+    }
+    // An open table entry mentioning `fn(H)`.
+    let mut g = func("g", vec![TypeExpr::Param(0)], unit(), 1, vec![ret_unit()]);
+    g.generic_params = vec![CapabilityBits::empty()];
+    g.type_exprs = vec![app(BOX_DEF, vec![fn_taking_lock()])];
+    assert_eq!(
+        err(&with_fn_entries(vec![use_lock(), g])),
+        confinement("an open type table mentions a handle")
+    );
+}
+
 #[test]
 fn handles_and_wrappers_have_no_equality() {
     // `ValueEq` on handles and `CompositeEq` on wrappers are rejected (neither is `Equatable`).
