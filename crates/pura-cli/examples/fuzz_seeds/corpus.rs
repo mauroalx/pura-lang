@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 /// Conformance programs (relative to the repository root) compiled into the corpus, in output order. The
 /// generic runtime programs that compile — the positive ones, the prohibited-growth module (rejected by
 /// the verifier) and the generic entry point (refused at run time) — three non-generic programs, and the
-/// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`), and the closure
-/// programs (captures, cells, named self-reference, closures and function values in generic code).
+/// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`), the closure
+/// programs (captures, cells, named self-reference, closures and function values in generic code), and the error and
+/// cleanup programs (`Error` values, `defer`, `using` and the exit protocol; those under `conformance/resources/` are
+/// compiled against the conformance native catalog).
 pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/eq_record.pr",
     "conformance/runtime/factorial.pr",
@@ -39,6 +41,14 @@ pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/fn_value_expected_type.pr",
     "conformance/runtime/generic_closures.pr",
     "conformance/runtime/generic_fn_types_and_values.pr",
+    "conformance/runtime/error_values.pr",
+    "conformance/runtime/if_return_without_else.pr",
+    "conformance/resources/defer_lifo_and_captures.pr",
+    "conformance/resources/defer_generic_and_closures.pr",
+    "conformance/resources/using_disposes_at_scope_end.pr",
+    "conformance/resources/exit_protocol_errors.pr",
+    "conformance/resources/exit_protocol_none_and_loops.pr",
+    "conformance/resources/using_in_closures_and_generics.pr",
 ];
 
 /// The repository root (two levels above this crate).
@@ -72,9 +82,16 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
     if parsed.diagnostics.has_errors() {
         return Err(format!("{program}: parse errors"));
     }
-    let model = pura_sema::analyze(&parsed.program)
-        .model
-        .ok_or_else(|| format!("{program}: semantic errors"))?;
+    let options = pura_sema::AnalysisOptions {
+        conformance_catalog: program.starts_with("conformance/resources/"),
+    };
+    let model = pura_sema::analyze_with_options(
+        &parsed.program,
+        pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+        options,
+    )
+    .model
+    .ok_or_else(|| format!("{program}: semantic errors"))?;
     let consts = pura_compile::evaluate_consts(&parsed.program, &model);
     let low = pura_compile::lower_module(&parsed.program, &model, &consts, name);
     if low.diagnostics.has_errors() {

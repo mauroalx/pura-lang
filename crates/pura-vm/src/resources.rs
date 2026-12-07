@@ -335,6 +335,26 @@ mod tests {
     }
 
     #[test]
+    fn a_maximal_chain_is_built_and_destroyed_on_a_1_mib_stack() {
+        // The longest chain the weight limit admits (2^20 nodes), built and dropped on a thread with a 1 MiB stack.
+        let t = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let mut c = e("leaf");
+                for _ in 1..(1u64 << 20) {
+                    c = Rc::new(ErrorObj::append(&e("n"), &c, 1, 1 << 20));
+                }
+                assert_eq!(c.weight(), 1 << 20);
+                // One more node would exceed the weight limit: counted as omitted, nothing stored.
+                let over = ErrorObj::append(&e("n"), &c, 1, 1 << 20);
+                assert_eq!((over.weight(), over.omitted()), (1, 1));
+                drop(c);
+            })
+            .expect("spawn");
+        t.join().expect("no stack overflow");
+    }
+
+    #[test]
     fn a_deep_chain_is_destroyed_iteratively() {
         let mut c = e("leaf");
         for _ in 0..200_000 {

@@ -41,7 +41,9 @@ exactly the generated seeds, and that the corpus covers generic definitions, app
 tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, plain function values
 (`MakeFunc`), indirect calls (`CallIndirect`), closed function-type entries, closures (`MakeClosure`,
 `GetCapture`, `LoadSelf`), cells and cell capture slots, generic closure bodies, function values with open type
-arguments, verifier rejection and execution.
+arguments, verifier rejection and execution, and the v6 error and cleanup paths (`CleanupPushClosure`,
+`CleanupPushDispose`, `CleanupRun` with and without context, `ErrAppend`, intrinsic definitions and handle leaves; the
+programs under `conformance/resources/` are compiled against the conformance native catalog).
 
 The same example also writes hand-constructed **malformed and boundary seeds** (`v6m_<family>.bc`), each with a
 required outcome checked by `fuzz_seed_corpus`: an invalid function kind or capture-slot kind byte, a plain function

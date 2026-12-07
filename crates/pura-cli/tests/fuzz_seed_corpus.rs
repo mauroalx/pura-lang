@@ -48,6 +48,8 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     let (mut make_func, mut call_indirect, mut func_types) = (0, 0, 0);
     let (mut make_closure, mut get_capture, mut cell_ops, mut load_self) = (0, 0, 0, 0);
     let (mut generic_bodies, mut open_value_targs, mut cell_slots) = (0, 0, 0);
+    let (mut push_closure, mut push_dispose, mut cleanup_run, mut err_append) = (0, 0, 0, 0);
+    let (mut run_ctx, mut intrinsic_defs, mut handle_leaves) = (0, 0, 0);
     let programs = corpus::generate()
         .unwrap()
         .into_iter()
@@ -56,6 +58,25 @@ fn corpus_exercises_the_v5_and_v6_paths() {
         let m = decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode {e:?}"));
         assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
         generic_defs += m.type_defs.iter().filter(|d| d.n_params() > 0).count();
+        intrinsic_defs += m
+            .type_defs
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d,
+                    pura_bytecode::TypeDef::Enum {
+                        intrinsic: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        handle_leaves += m
+            .closed
+            .iter()
+            .flat_map(|e| e.args())
+            .filter(|a| matches!(a, pura_bytecode::ClosedArg::Prim(p) if p.is_handle()))
+            .count();
         func_types += m.closed.iter().filter(|e| e.as_func().is_some()).count();
         applied += m
             .closed
@@ -90,6 +111,13 @@ fn corpus_exercises_the_v5_and_v6_paths() {
                         cell_ops += 1
                     }
                     Instr::LoadSelf { .. } => load_self += 1,
+                    Instr::CleanupPushClosure { .. } => push_closure += 1,
+                    Instr::CleanupPushDispose { .. } => push_dispose += 1,
+                    Instr::CleanupRun { ctx, .. } => {
+                        cleanup_run += 1;
+                        run_ctx += usize::from(ctx.is_some());
+                    }
+                    Instr::ErrAppend { .. } => err_append += 1,
                     Instr::CallIndirect { .. } => call_indirect += 1,
                     Instr::ValueEq { .. } => value_eq += 1,
                     Instr::ValueCmp { .. } => value_cmp += 1,
@@ -106,7 +134,9 @@ fn corpus_exercises_the_v5_and_v6_paths() {
                 }
             }
         }
-        let host = NativeHost::standard();
+        // The conformance catalog extends the language catalog (same identities for the shared natives), so every
+        // seed verifies and runs on the conformance host.
+        let host = NativeHost::conformance();
         let reg = host.registry();
         match verify(&m, &reg) {
             Err(e) => {
@@ -138,6 +168,13 @@ fn corpus_exercises_the_v5_and_v6_paths() {
         ("MakeFunc", make_func),
         ("CallIndirect", call_indirect),
         ("closed function types", func_types),
+        ("CleanupPushClosure", push_closure),
+        ("CleanupPushDispose", push_dispose),
+        ("CleanupRun", cleanup_run),
+        ("CleanupRun with a context", run_ctx),
+        ("ErrAppend", err_append),
+        ("intrinsic definitions", intrinsic_defs),
+        ("handle leaves", handle_leaves),
         ("MakeClosure", make_closure),
         ("GetCapture", get_capture),
         ("cell operations", cell_ops),
@@ -148,7 +185,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     ] {
         assert!(n > 0, "the corpus has no {what}");
     }
-    assert_eq!((verified, ran, rejected, refused), (27, 26, 1, 1));
+    assert_eq!((verified, ran, rejected, refused), (35, 34, 1, 1));
 }
 
 /// Every malformed or boundary seed reaches the boundary it targets and is decided there for the intended

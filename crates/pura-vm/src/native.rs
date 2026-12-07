@@ -888,6 +888,130 @@ mod tests {
         Ok(String::from_utf8(buf).unwrap())
     }
 
+    /// An error whose message has `len` bytes.
+    fn error_of_len(len: usize) -> Value {
+        Value::Error(Rc::new(ErrorObj::new(Rc::from("m".repeat(len).as_str()))))
+    }
+
+    #[test]
+    fn error_print_precharge_is_exact_at_the_work_limit() {
+        // A single error costs `weight + text_bytes + 16 × weight` = 17 + len work units, charged before anything is
+        // written: exactly `MAX_PRINT_WORK` prints; one more unit fails with no output at all.
+        let at = (MAX_PRINT_WORK - 17) as usize;
+        let mut buf = Vec::new();
+        print_impl(&[error_of_len(at - 1)], &[], &[], &mut buf).unwrap();
+        assert_eq!(buf.len(), at); // the message and the newline
+        buf.clear();
+        print_impl(&[error_of_len(at)], &[], &[], &mut buf).unwrap();
+        assert_eq!(buf.len(), at + 1);
+        buf.clear();
+        assert_eq!(
+            print_impl(&[error_of_len(at + 1)], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty(), "no partial output for the value");
+    }
+
+    /// Measurements of the `Error` representation (run explicitly: `cargo test -p pura-vm --release -- --ignored
+    /// error_measurements --nocapture`). Prints sizes and timings; asserts nothing about time.
+    #[test]
+    #[ignore = "measurement, run on demand"]
+    fn error_measurements() {
+        use std::time::Instant;
+        println!(
+            "size_of::<ErrorObj>() = {}",
+            std::mem::size_of::<ErrorObj>()
+        );
+        println!(
+            "per node (Rc header + ErrorObj, excluding message bytes and secondary vectors) = {}",
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<ErrorObj>()
+        );
+        let leaf = Rc::new(ErrorObj::new(Rc::from("s")));
+        for (s, limit) in [
+            (0usize, 64u32),
+            (63, 64),
+            (64, 64),
+            (4095, 4096),
+            (4096, 4096),
+        ] {
+            let mut p = Rc::new(ErrorObj::new(Rc::from("p")));
+            for _ in 0..s {
+                p = Rc::new(ErrorObj::append(&p, &leaf, 4096, 1 << 20));
+            }
+            let n = 1000;
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(ErrorObj::append(&p, &leaf, limit, 1 << 20));
+            }
+            println!(
+                "append at s = {s} (limit {limit}): {:.3} us",
+                t.elapsed().as_secs_f64() * 1e6 / f64::from(n)
+            );
+        }
+        let mut dag = Rc::new(ErrorObj::new(Rc::from("x".repeat(1 << 20).as_str())));
+        for _ in 0..20 {
+            dag = Rc::new(ErrorObj::append(&dag, &dag, 64, 1 << 20));
+        }
+        let mut chain = Rc::new(ErrorObj::new(Rc::from("leaf")));
+        for _ in 1..(1u64 << 20) {
+            chain = Rc::new(ErrorObj::append(
+                &Rc::new(ErrorObj::new(Rc::from("n"))),
+                &chain,
+                1,
+                1 << 20,
+            ));
+        }
+        for (what, e) in [
+            ("maximal-weight DAG (1 MiB message)", &dag),
+            ("maximal chain", &chain),
+        ] {
+            let v = Value::Error(Rc::clone(e));
+            let t = Instant::now();
+            for _ in 0..1000 {
+                let mut buf = Vec::new();
+                let _ =
+                    std::hint::black_box(print_impl(std::slice::from_ref(&v), &[], &[], &mut buf));
+            }
+            println!(
+                "print of {what}, 1000 attempts: {:.3} ms total",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        let t = Instant::now();
+        drop(chain);
+        println!(
+            "drop of the maximal chain: {:.3} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
+    #[test]
+    fn a_maximal_dag_sharing_a_long_message_is_rejected_before_rendering() {
+        // 2^20-weight DAG built by repeated self-appends of one error with a 1 MiB message: its precharge exceeds the
+        // work limit at once, so every print attempt (here 1000) fails in constant time, writing nothing.
+        let big = Rc::new(ErrorObj::new(Rc::from("x".repeat(1 << 20).as_str())));
+        let mut d = Rc::clone(&big);
+        for _ in 0..20 {
+            d = Rc::new(ErrorObj::append(&d, &d, 64, 1 << 20));
+        }
+        assert_eq!(d.weight(), 1 << 20);
+        assert_eq!(d.text_bytes(), 1u64 << 40);
+        let v = Value::Error(d);
+        for _ in 0..1000 {
+            let mut buf = Vec::new();
+            assert_eq!(
+                print_impl(std::slice::from_ref(&v), &[], &[], &mut buf),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+            assert!(buf.is_empty());
+        }
+        // The report rendering of the same value is bounded: the first 256 bytes of the message and the sizes.
+        let Value::Error(e) = &v else { unreachable!() };
+        let r = render_error_for_report(e);
+        assert!(r.len() < 400, "{}", r.len());
+        assert!(r.contains("1048576"), "{r}");
+    }
+
     #[test]
     fn composite_printable_structural_form() {
         use crate::heap::Obj;

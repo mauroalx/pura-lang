@@ -1002,3 +1002,43 @@ fn report_secondaries_are_bounded_and_the_rest_counted() {
         .iter()
         .all(|s| matches!(s, crate::error::Secondary::CleanupError(e) if &**e.message() == "c")));
 }
+
+#[test]
+fn error_aggregation_steps_are_charged_exactly() {
+    // load, error(...) [1 + 1 argument], load, error(...) [2], then 65 appends of one secondary to a growing primary:
+    // the i-th append (i = 0..64) costs 1 + i steps (the secondaries it copies; the 65th copies 64 and is counted as
+    // omitted under the default limit of 64), then the return: 7 + 65 + (0 + 1 + … + 64) = 2152 steps.
+    let mut code = vec![
+        load(0, 0),
+        native(ERROR, 0, 1, 1),
+        load(2, 1),
+        native(ERROR, 2, 1, 3),
+    ];
+    for _ in 0..65 {
+        code.push(Instr::ErrAppend {
+            dst: r(1),
+            primary: r(1),
+            secondary: r(3),
+        });
+    }
+    code.push(ret(1));
+    let m = module(
+        vec![func("f", TypeExpr::Prim(PrimTy::Error), 4, code)],
+        &["p", "s"],
+    );
+    let steps = |n: u64| Limits {
+        max_steps: n,
+        ..Limits::default()
+    };
+    match exec_with(&m, 0, &steps(2152)).0 {
+        Ok(Value::Error(e)) => {
+            assert_eq!((e.secondaries().len(), e.omitted()), (64, 1));
+            assert_eq!(e.weight(), 65);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        exec_with(&m, 0, &steps(2151)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: 2151 }
+    );
+}
