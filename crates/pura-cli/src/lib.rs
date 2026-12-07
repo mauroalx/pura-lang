@@ -136,6 +136,10 @@ pub fn run_source_with(
         return exit::COMPILE_ERROR;
     }
 
+    // The compilation succeeded: whatever it reported are warnings. They go to stderr before verification and
+    // execution, so they are visible whatever the run's outcome; they change neither the exit status nor stdout.
+    render_compile_diagnostics(&diags, &sf, err);
+
     // Verification + execution. The host is the single source of native contracts.
     let host = if options.conformance_catalog {
         NativeHost::conformance()

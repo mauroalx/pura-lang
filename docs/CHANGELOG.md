@@ -35,6 +35,9 @@
 
 ### Changed (A3, in progress)
 
+- `pura run` reports the warnings of a successful compilation on stderr (previously they were not shown); the exit
+  status and stdout are unchanged.
+
 - The bytecode format version is 6; format-v5 modules are rejected with `UnsupportedVersion`. The generated fuzz seed
   corpus is now format v6 and the previous v5 corpus is kept as rejection seeds.
 

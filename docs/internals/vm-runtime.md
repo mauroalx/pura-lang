@@ -129,7 +129,8 @@ cover. The budget bounds instructions and comparison work, not wall-clock time.
 Reads the source, runs the pipeline + VM, writes program output to **stdout** and diagnostics to
 **stderr**, and exits `0` on success or non-zero on failure (`RUNTIME_ERROR=1`, `COMPILE_ERROR=2`,
 `USAGE=64`, `INPUT_ERROR=66`). Compile diagnostics reuse `Diagnostic::render` (`file:line:col` + source
-line + caret). Runtime errors render with a source location **only** when the source map provides one —
+line + caret). Warnings of a successful compilation are rendered on stderr the same way, before verification
+and execution; they change neither the exit status nor stdout. Runtime errors render with a source location **only** when the source map provides one —
 never fabricated; errors without a single-instruction span render without a location. Handles a missing
 file and invalid UTF-8. `.pr` is the official extension. `main`'s normative signature is unchanged.
 
