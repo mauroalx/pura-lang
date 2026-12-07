@@ -886,9 +886,13 @@ fn render_closed_arg(
 }
 
 /// Precharges the rendering of an `Error` against the per-call print work **before** anything is formatted (v6):
-/// its weight (nodes with multiplicity), its message bytes with multiplicity, and sixteen units per node for the
-/// separators and the omitted marker. Exceeding `MAX_PRINT_WORK` is the controlled `FormatLimitExceeded` with no partial
-/// rendering of that value.
+/// `weight + text_bytes + 16 × weight` — its nodes with multiplicity, its message bytes with multiplicity, and sixteen
+/// units per node for the separators and the omitted marker. Exceeding `MAX_PRINT_WORK` is the controlled
+/// `FormatLimitExceeded` with no partial rendering of that value. The sum saturates instead of wrapping: a saturated
+/// operand (a `text_bytes` that reached `u64::MAX`) makes the sum `u64::MAX`, which exceeds the limit, so saturation
+/// always fails closed. The formula is a **work** budget, not an exact bound on the bytes written: a node's separators
+/// and omitted marker can take more than sixteen bytes (at most `9 + 2 + 22 = 33`), so the rendered text of an accepted
+/// `Error` is at most `text_bytes + 33 × weight` bytes, not `MAX_PRINT_WORK`.
 fn precharge_error(e: &ErrorObj, work: &mut PrintWork) -> Result<(), NativeFailure> {
     let cost = e
         .weight()
@@ -902,32 +906,57 @@ fn precharge_error(e: &ErrorObj, work: &mut PrintWork) -> Result<(), NativeFailu
     Ok(())
 }
 
-/// Renders an `Error`: its message, then ` (also: s1; s2)` for its stored secondaries (recursively) and ` (and N more)`
-/// for omitted ones. Nesting beyond `MAX_PRINT_DEPTH` is `FormatLimitExceeded`; the work was precharged.
+/// Renders an `Error` at nesting depth `depth`: its message, then ` (also: s1; s2)` for its stored secondaries and
+/// ` (and N more)` for omitted ones. The secondaries are rendered in order, each the same way, by an explicit walk
+/// instead of recursion: `path` holds one frame per open `Error` (the node and the index of its next secondary).
+/// A secondary deeper than `MAX_PRINT_DEPTH` is `FormatLimitExceeded` before it is entered, so `path` never holds
+/// more than `MAX_PRINT_DEPTH + 1 - depth` frames; it is allocated once with at most that capacity (129 frames of
+/// two words), a fixed temporary independent of the value's size. The rendering work was precharged (one frame per
+/// node met, at most `weight`). On failure `buf` holds a partial rendering that the callers discard.
 fn render_error(e: &ErrorObj, depth: u32, buf: &mut String) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
     }
+    let max_frames = (MAX_PRINT_DEPTH - depth) as usize + 1;
+    let cap = usize::try_from(e.weight()).map_or(max_frames, |w| w.min(max_frames));
+    let mut path: Vec<(&ErrorObj, usize)> = Vec::with_capacity(cap);
     buf.push_str(e.message());
-    if !e.secondaries().is_empty() {
-        buf.push_str(" (also: ");
-        for (i, s) in e.secondaries().iter().enumerate() {
-            if i > 0 {
-                buf.push_str("; ");
+    path.push((e, 0));
+    while let Some(top) = path.last_mut() {
+        let (node, next) = *top;
+        if let Some(child) = node.secondaries().get(next) {
+            top.1 = next + 1;
+            // The open frames are the child's ancestors: it is at depth `depth + path.len()`.
+            if path.len() >= max_frames {
+                return Err(NativeFailure::FormatLimitExceeded);
             }
-            render_error(s, depth + 1, buf)?;
+            buf.push_str(if next == 0 { " (also: " } else { "; " });
+            buf.push_str(child.message());
+            path.push((child, 0));
+        } else {
+            if !node.secondaries().is_empty() {
+                buf.push(')');
+            }
+            if node.omitted() > 0 {
+                buf.push_str(" (and ");
+                buf.push_str(&node.omitted().to_string());
+                buf.push_str(" more)");
+            }
+            path.pop();
         }
-        buf.push(')');
-    }
-    if e.omitted() > 0 {
-        buf.push_str(&format!(" (and {} more)", e.omitted()));
     }
     Ok(())
 }
 
+/// Length in bytes of the fallback's message prefix: the first `REPORT_MESSAGE_PREFIX` bytes of the message, cut back
+/// to a character boundary so the prefix stays valid UTF-8.
+const REPORT_MESSAGE_PREFIX: usize = 256;
+
 /// Renders an `Error` for a panic report (v6): deterministic and bounded. When the full rendering would exceed the
-/// print work budget, the first 256 bytes of its message are shown with its weight and byte total instead; this
-/// rendering has no recoverable failure path.
+/// print work budget or the depth limit, the first 256 bytes of its message (cut back to a character boundary) are
+/// shown with its weight and message byte total instead; a total that saturated is shown as a lower bound ("at
+/// least"). This rendering has no recoverable failure path. Each call is bounded on its own (at most
+/// `MAX_PRINT_WORK` units of precharged work); a report renders each of its `Error` values separately.
 #[must_use]
 pub fn render_error_for_report(e: &ErrorObj) -> String {
     let mut work = PrintWork::default();
@@ -936,15 +965,16 @@ pub fn render_error_for_report(e: &ErrorObj) -> String {
         return buf;
     }
     let msg: &str = e.message();
-    let mut cut = msg.len().min(256);
+    let mut cut = msg.len().min(REPORT_MESSAGE_PREFIX);
     while !msg.is_char_boundary(cut) {
         cut -= 1;
     }
+    let bytes = e.text_bytes();
+    let qualifier = if bytes == u64::MAX { "at least " } else { "" };
     format!(
-        "{}… (error too large to render: weight {}, {} bytes)",
+        "{}… (error too large to render: weight {}, {qualifier}{bytes} bytes)",
         &msg[..cut],
         e.weight(),
-        e.text_bytes()
     )
 }
 
@@ -1113,6 +1143,399 @@ mod tests {
         let r = render_error_for_report(e);
         assert!(r.len() < 400, "{}", r.len());
         assert!(r.contains("1048576"), "{r}");
+    }
+
+    /// The recursive definition of the `Error` rendering (test oracle for the iterative renderer): `None` past the
+    /// depth limit.
+    fn reference_render(e: &ErrorObj, depth: u32) -> Option<String> {
+        if depth > MAX_PRINT_DEPTH {
+            return None;
+        }
+        let mut s = e.message().to_string();
+        if !e.secondaries().is_empty() {
+            s.push_str(" (also: ");
+            for (i, c) in e.secondaries().iter().enumerate() {
+                if i > 0 {
+                    s.push_str("; ");
+                }
+                s.push_str(&reference_render(c, depth + 1)?);
+            }
+            s.push(')');
+        }
+        if e.omitted() > 0 {
+            s.push_str(&format!(" (and {} more)", e.omitted()));
+        }
+        Some(s)
+    }
+
+    fn err(msg: &str) -> Rc<ErrorObj> {
+        Rc::new(ErrorObj::new(Rc::from(msg)))
+    }
+
+    fn append(p: &Rc<ErrorObj>, s: &Rc<ErrorObj>, max_secondaries: u32) -> Rc<ErrorObj> {
+        Rc::new(ErrorObj::append(p, s, max_secondaries, 1 << 20))
+    }
+
+    /// A chain of `levels` errors (`levels - 1` nesting steps): `e0 (also: e1 (also: …))`.
+    fn chain(levels: u32) -> Rc<ErrorObj> {
+        let mut c = err(&format!("e{}", levels - 1));
+        for i in (0..levels - 1).rev() {
+            c = append(&err(&format!("e{i}")), &c, 64);
+        }
+        c
+    }
+
+    fn render(e: &ErrorObj, depth: u32) -> Result<String, NativeFailure> {
+        let mut buf = String::new();
+        render_error(e, depth, &mut buf).map(|()| buf)
+    }
+
+    #[test]
+    fn the_iterative_rendering_matches_the_recursive_definition() {
+        // Order of secondaries, separators, omitted markers (with and without stored secondaries), shared subterms
+        // rendered at each occurrence, empty messages and non-ASCII text.
+        let a = err("a");
+        let b = append(&err("b"), &err("b1"), 64);
+        let b = append(&b, &err("b2"), 64);
+        let full = append(&err("q"), &err("x"), 1);
+        let full = append(&full, &err("y"), 1); // omitted: stores nothing new
+        let full = append(&full, &err("z"), 1);
+        let only_omitted = append(&err("o"), &a, 0);
+        let mut p = append(&err("p€"), &a, 64);
+        for s in [&b, &full, &only_omitted, &a, &err("")] {
+            p = append(&p, s, 64);
+        }
+        let shared = append(&p, &p, 64);
+        for (e, expected) in [
+            (&a, "a"),
+            (&full, "q (also: x) (and 2 more)"),
+            (&only_omitted, "o (and 1 more)"),
+            (
+                &p,
+                "p€ (also: a; b (also: b1; b2); q (also: x) (and 2 more); o (and 1 more); a; )",
+            ),
+        ] {
+            assert_eq!(render(e, 0).unwrap(), expected);
+        }
+        for e in [&a, &b, &full, &only_omitted, &p, &shared, &chain(129)] {
+            for depth in [0, 1, 64, 127, 128, 129] {
+                assert_eq!(
+                    render(e, depth).ok(),
+                    reference_render(e, depth),
+                    "depth {depth}"
+                );
+            }
+        }
+        // A large omitted count is written in full.
+        let many = Rc::new(ErrorObj::from_parts_for_test(
+            Rc::from("m"),
+            vec![],
+            u32::MAX,
+            1,
+            1,
+        ));
+        assert_eq!(render(&many, 0).unwrap(), "m (and 4294967295 more)");
+    }
+
+    #[test]
+    fn error_nesting_depth_boundaries_are_exact() {
+        // A top-level error is at depth 0 and each secondary one deeper: 129 levels (depths 0..=128) render, 130 do
+        // not — for `print` (no output) and for the report (which falls back to the bounded form).
+        let at = chain(MAX_PRINT_DEPTH + 1);
+        let over = chain(MAX_PRINT_DEPTH + 2);
+        let printed = print_to_string(&[Value::Error(Rc::clone(&at))]).unwrap();
+        assert!(printed.starts_with("e0 (also: e1 (also: "), "{printed}");
+        assert!(printed.ends_with(&format!("e128{})\n", ")".repeat(127))));
+        let mut buf = Vec::new();
+        assert_eq!(
+            print_impl(&[Value::Error(Rc::clone(&over))], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty(), "no partial output");
+        assert_eq!(render_error_for_report(&at), printed.trim_end());
+        assert_eq!(
+            render_error_for_report(&over),
+            format!(
+                "e0… (error too large to render: weight 130, {} bytes)",
+                over.text_bytes()
+            )
+        );
+        // A rendering that starts deeper (an `Error` nested in a composite starts one below the composite) has
+        // correspondingly fewer levels.
+        assert!(render(&chain(2), MAX_PRINT_DEPTH - 1).is_ok());
+        assert_eq!(
+            render(&chain(2), MAX_PRINT_DEPTH),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(render(&chain(1), MAX_PRINT_DEPTH).is_ok());
+        assert_eq!(
+            render(&chain(1), MAX_PRINT_DEPTH + 1),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+    }
+
+    /// `Status::On(Status::On(… Error …))`: an `Error` under `levels` composite layers.
+    fn nested_in_composites(
+        levels: u32,
+        e: &Rc<ErrorObj>,
+    ) -> (Value, Vec<TypeDef>, Vec<ClosedEntry>) {
+        use crate::heap::Obj;
+        use crate::value::Composite;
+        use pura_bytecode::EnumVariant;
+        let defs = vec![TypeDef::Enum {
+            name: "W".to_string(),
+            params: vec![],
+            variants: vec![EnumVariant {
+                name: "On".to_string(),
+                payloads: vec![TypeExpr::Prim(PrimTy::Error)],
+            }],
+            intrinsic: None,
+        }];
+        let instances = vec![ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![],
+        })];
+        let mut v = Value::Error(Rc::clone(e));
+        for _ in 0..levels {
+            v = Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: Obj::new(vec![v]),
+            });
+        }
+        (v, defs, instances)
+    }
+
+    #[test]
+    fn errors_nested_in_composites_share_the_depth_limit() {
+        // Under `k` composite layers an `Error` starts at depth `k + 1`: with `k = 126` a two-level chain reaches
+        // depth 128 (accepted); one more layer, or one more level, is rejected with no output.
+        for (layers, levels, accepted) in [
+            (126, 2, true),
+            (127, 2, false),
+            (126, 3, false),
+            (127, 1, true),
+        ] {
+            let (v, defs, inst) = nested_in_composites(layers, &chain(levels));
+            let mut buf = Vec::new();
+            let r = print_impl(std::slice::from_ref(&v), &defs, &inst, &mut buf);
+            if accepted {
+                assert_eq!(r, Ok(Value::Unit), "{layers}/{levels}");
+                let s = String::from_utf8(buf).unwrap();
+                assert!(s.starts_with("W::On(W::On("), "{s}");
+                assert!(s.contains("Error(e0"), "{s}");
+            } else {
+                assert_eq!(
+                    r,
+                    Err(NativeFailure::FormatLimitExceeded),
+                    "{layers}/{levels}"
+                );
+                assert!(buf.is_empty());
+            }
+        }
+    }
+
+    /// The number of bytes the rendering of `e` produces, computed from its structure.
+    fn rendered_len(e: &ErrorObj) -> u64 {
+        let mut n = e.message().len() as u64;
+        if !e.secondaries().is_empty() {
+            n += 9 + 2 * (e.secondaries().len() as u64 - 1);
+            n += e.secondaries().iter().map(|c| rendered_len(c)).sum::<u64>();
+        }
+        if e.omitted() > 0 {
+            n += 12 + e.omitted().to_string().len() as u64;
+        }
+        n
+    }
+
+    #[test]
+    fn the_largest_accepted_shared_dag_renders_in_full() {
+        // A DAG of weight 2^k built from one shared leaf: cost = 17 × 2^k + 2^k × len. With k = 12 (weight 4096) and a
+        // leaf message of len bytes, the cost is exactly MAX_PRINT_WORK when 4096 × (17 + len) = 2^20, i.e. len = 239.
+        let build = |len: usize| {
+            let mut d = err(&"m".repeat(len));
+            for _ in 0..12 {
+                d = append(&d, &d, 64);
+            }
+            d
+        };
+        let at = build(239);
+        assert_eq!(at.weight(), 4096);
+        assert_eq!(17 * at.weight() + at.text_bytes(), MAX_PRINT_WORK);
+        let mut buf = Vec::new();
+        print_impl(&[Value::Error(Rc::clone(&at))], &[], &[], &mut buf).unwrap();
+        // The expanded rendering is written in full: text bytes plus at most 33 bytes of separators and markers per
+        // node.
+        assert_eq!(buf.len() as u64, rendered_len(&at) + 1);
+        assert!(rendered_len(&at) <= at.text_bytes() + 33 * at.weight());
+        assert_eq!(render_error_for_report(&at).len() as u64, rendered_len(&at));
+        // One more message byte per node exceeds the budget: no output, and the report falls back.
+        let over = build(240);
+        buf.clear();
+        assert_eq!(
+            print_impl(&[Value::Error(Rc::clone(&over))], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty());
+        assert!(render_error_for_report(&over)
+            .contains("error too large to render: weight 4096, 983040 bytes"));
+    }
+
+    #[test]
+    fn separators_and_omitted_markers_can_exceed_sixteen_bytes_per_node() {
+        // Each node of a chain stores one secondary and has omitted ones: 9 + 22 bytes of markup per node with a
+        // ten-digit omitted count, all charged as 17 units. Rendered bytes stay within text + 33 × weight.
+        let mut c = Rc::new(ErrorObj::from_parts_for_test(
+            Rc::from(""),
+            vec![],
+            u32::MAX,
+            1,
+            0,
+        ));
+        for _ in 0..100 {
+            let w = c.weight() + 1;
+            c = Rc::new(ErrorObj::from_parts_for_test(
+                Rc::from(""),
+                vec![c],
+                u32::MAX,
+                w,
+                0,
+            ));
+        }
+        let s = render(&c, 0).unwrap();
+        assert_eq!(s.len() as u64, rendered_len(&c));
+        assert!(
+            s.len() as u64 > 17 * c.weight(),
+            "{} bytes for weight {}",
+            s.len(),
+            c.weight()
+        );
+        assert!(s.len() as u64 <= c.text_bytes() + 33 * c.weight());
+    }
+
+    #[test]
+    fn oversized_errors_are_rejected_repeatedly_without_expansion() {
+        // A shared DAG whose expansion is 2^40 message bytes: every print attempt and every report rendering is
+        // rejected by the precharge (constant time), and every report rendering is the bounded fallback.
+        let mut d = err(&"x".repeat(1 << 20));
+        for _ in 0..20 {
+            d = append(&d, &d, 64);
+        }
+        let v = Value::Error(Rc::clone(&d));
+        for _ in 0..1000 {
+            let mut buf = Vec::new();
+            assert_eq!(
+                print_impl(std::slice::from_ref(&v), &[], &[], &mut buf),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+            assert!(buf.is_empty());
+            let r = render_error_for_report(&d);
+            assert_eq!(
+                r,
+                format!(
+                    "{}… (error too large to render: weight 1048576, 1099511627776 bytes)",
+                    "x".repeat(256)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_report_fallback_cuts_the_message_on_a_character_boundary() {
+        // The fallback shows at most 256 bytes of the message, cut back to a character boundary: the result is valid
+        // UTF-8 (a `String`) and the prefix is the longest one that fits.
+        let big = err(&"x".repeat(1 << 20)); // makes any error it is appended to too large
+        let cases: [(String, usize); 7] = [
+            ("a".repeat(10), 10),
+            ("a".repeat(256), 256),
+            ("a".repeat(257), 256),
+            (format!("{}é", "a".repeat(255)), 255), // 2-byte char across the cut
+            (format!("{}é", "a".repeat(254)), 256), // ends exactly at the cut
+            (format!("{}€", "a".repeat(254)), 254), // 3-byte char across the cut
+            (format!("{}😀", "a".repeat(253)), 253), // 4-byte char across the cut
+        ];
+        for (msg, prefix) in cases {
+            let e = append(&err(&msg), &big, 64);
+            let r = render_error_for_report(&e);
+            let expected = format!(
+                "{}… (error too large to render: weight 2, {} bytes)",
+                &msg[..prefix],
+                msg.len() + (1 << 20)
+            );
+            assert_eq!(r, expected, "message of {} bytes", msg.len());
+        }
+    }
+
+    #[test]
+    fn a_saturated_byte_total_fails_closed_and_is_reported_as_a_lower_bound() {
+        let sat = Rc::new(ErrorObj::from_parts_for_test(
+            Rc::from("s"),
+            vec![],
+            0,
+            1,
+            u64::MAX,
+        ));
+        // Appending saturates (never wraps).
+        let more = append(&err("p"), &sat, 64);
+        assert_eq!(more.text_bytes(), u64::MAX);
+        assert_eq!(more.weight(), 2);
+        // The precharge fails closed, with or without other work already charged.
+        for e in [&sat, &more] {
+            let mut work = PrintWork::default();
+            assert_eq!(
+                precharge_error(e, &mut work),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+            assert_eq!(work.units, u64::MAX);
+            let mut work = PrintWork {
+                units: MAX_PRINT_WORK,
+                error_weight: 0,
+            };
+            assert_eq!(
+                precharge_error(e, &mut work),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+        }
+        // A saturated weight term fails closed too.
+        let heavy = ErrorObj::from_parts_for_test(Rc::from("h"), vec![], 0, u64::MAX, 0);
+        assert_eq!(
+            precharge_error(&heavy, &mut PrintWork::default()),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        // print rejects with no output; the report shows the saturated total as a lower bound, never as exact.
+        let mut buf = Vec::new();
+        assert_eq!(
+            print_impl(&[Value::Error(Rc::clone(&more))], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty());
+        assert_eq!(
+            render_error_for_report(&more),
+            "p… (error too large to render: weight 2, at least 18446744073709551615 bytes)"
+        );
+        // One below saturation is shown as exact.
+        let near = ErrorObj::from_parts_for_test(Rc::from("n"), vec![], 0, 1, u64::MAX - 1);
+        assert!(render_error_for_report(&near).ends_with("weight 1, 18446744073709551614 bytes)"));
+    }
+
+    #[test]
+    fn deepest_error_renderings_run_on_the_minimum_supported_stack() {
+        // The supported minimum thread stack is 1 MiB (release) / 2 MiB (debug); run the deepest accepted shapes —
+        // a 129-level chain, and a chain under 126 composite layers — on 1 MiB, for print and for the report.
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let at = chain(MAX_PRINT_DEPTH + 1);
+                assert!(print_to_string(&[Value::Error(Rc::clone(&at))]).is_ok());
+                assert!(!render_error_for_report(&at).contains("too large"));
+                let (v, defs, inst) = nested_in_composites(126, &chain(2));
+                let mut buf = Vec::new();
+                print_impl(std::slice::from_ref(&v), &defs, &inst, &mut buf).unwrap();
+                assert!(render_error_for_report(&chain(MAX_PRINT_DEPTH + 2)).contains("too large"));
+            })
+            .expect("spawn")
+            .join()
+            .expect("rendering completed on a 1 MiB stack");
     }
 
     #[test]

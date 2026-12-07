@@ -2,11 +2,14 @@
 //!
 //! **`Error`.** An immutable value: a message, an ordered list of stored secondary errors, a count of secondaries that
 //! were not stored because of a limit, its **weight** (nodes reachable with multiplicity, itself included) and its
-//! **text bytes** (message bytes with multiplicity). Weight and bytes are computed once, at construction, with checked
-//! 64-bit arithmetic; the configured limits keep every sum far below `u64::MAX`, so no comparison is ever made against
-//! a saturated value. Appending a secondary checks the secondaries limit and the exact weight sum **before** anything is
-//! allocated; an append that would exceed either stores nothing and counts the secondary as omitted (never silently
-//! dropped). Destruction is iterative, so a deep chain does not use the host stack.
+//! **text bytes** (message bytes with multiplicity). Both are computed once, at construction. The weight is exact: it
+//! is computed with checked 64-bit arithmetic and an append never exceeds the configured `max_error_weight`. The text
+//! bytes are **not** bounded by any limit (a message's length is not limited, and a shared message counts once per
+//! occurrence), so their sum saturates at `u64::MAX` instead of wrapping: a saturated value is a lower bound, not an
+//! exact count, and every budget comparison it enters fails closed (it exceeds every limit). The omitted count also
+//! saturates (at `u32::MAX`). Appending a secondary checks the secondaries limit and the exact weight sum **before**
+//! anything is allocated; an append that would exceed either stores nothing and counts the secondary as omitted (never
+//! silently dropped). Destruction is iterative, so a deep chain does not use the host stack.
 //!
 //! **Handles.** A handle is an immediate `(type, slot, generation)`; the table maps slots to native resource state.
 //! Generations start at 1 and advance with checked arithmetic when a slot is released; a slot whose generation cannot
@@ -62,10 +65,29 @@ impl ErrorObj {
         self.weight
     }
 
-    /// Message bytes reachable with multiplicity, this one included.
+    /// Message bytes reachable with multiplicity, this one included, saturated at `u64::MAX` (a saturated value is a
+    /// lower bound).
     #[must_use]
     pub fn text_bytes(&self) -> u64 {
         self.text_bytes
+    }
+
+    /// An error with the given parts, for tests of values no run can afford to build (e.g. a saturated byte total).
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        message: Rc<str>,
+        secondaries: Vec<Rc<ErrorObj>>,
+        omitted: u32,
+        weight: u64,
+        text_bytes: u64,
+    ) -> Self {
+        ErrorObj {
+            message,
+            secondaries,
+            omitted,
+            weight,
+            text_bytes,
+        }
     }
 
     /// The number of secondaries `append` would copy (its step charge is `1 + copy_cost`).

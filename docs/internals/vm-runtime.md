@@ -174,10 +174,16 @@ the counted structures; they do not promise an absolute heap bound.
 **Error values.** An `Error` is immutable and reference-counted: a message, the stored secondary errors (at most
 `max_error_secondaries`), and a count of omitted ones. Its **weight** is its node count with multiplicity (checked
 arithmetic) and is at most `max_error_weight`; `ErrAppend` stores the secondary only if both limits allow it, and
-otherwise counts it as omitted. Releasing an error is iterative. Printing an error first charges `weight + text bytes + 16 × weight` work units
-against the print work budget, then renders the message, the stored secondaries as ` (also: s1; s2)` (nesting bounded
-by the print depth limit) and ` (and N more)` for omitted ones. `print` also charges the weight of every `Error` an
-argument contains (top-level or nested in a composite) as execution steps, before that argument is written.
+otherwise counts it as omitted. Its **text bytes** (message bytes with multiplicity) are not limited — a message's
+length is not, and a shared message counts once per occurrence — so they saturate at `u64::MAX` (a lower bound, shown as
+"at least") and every budget comparison they enter fails closed. Releasing an error is iterative. Printing an error first
+charges `weight + text bytes + 16 × weight` work units against the print work budget, then renders the message, the
+stored secondaries as ` (also: s1; s2)` and ` (and N more)` for omitted ones, by an explicit walk (no recursion) whose path
+is bounded by the print depth limit; a secondary nested deeper than that limit fails the print with no output for that
+argument. The charge is a work budget, not a byte count: separators and markers can take up to 33 bytes per node, so the
+text of an accepted error is at most `text bytes + 33 × weight` bytes (less than twice the budget). `print` also charges
+the weight of every `Error` an argument contains (top-level or nested in a composite) as execution steps, before that
+argument is written.
 
 **Handle table.** Each run owns a table of `max_handle_slots` slots. A handle is a (slot, generation) pair of a
 handle type; generations start at 1 and a slot whose generation would overflow is retired. Acquisition reserves a
@@ -210,8 +216,10 @@ records the error that was in flight (`CleanupRun`'s context) in the report. A r
 the run immediately, also while unwinding: the remaining entries do not run. The run ends with exit status 1; the report
 lists the primary failure (with its source location when known), the context, the recorded secondaries (at most
 `max_report_secondaries`; the rest are counted) and the failure that stopped the unwinding, if any. `Error` values in the
-report are rendered with the print accounting; an error too large for it is shown as the first 256 bytes of its message with
-its size.
+report are rendered with the print accounting, each one separately; an error too large for it (or nested too deeply) is
+shown as the first 256 bytes of its message, cut back to a character boundary, with its weight and byte total. The report
+renders at most `max_report_secondaries + 1` errors (the context and the stored cleanup errors), so its size is at most
+that many times the bound of one rendering; it is not charged as execution steps, and has no budget of its own.
 
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
 failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,
