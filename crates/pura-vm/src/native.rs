@@ -1066,6 +1066,20 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1e3
             );
         }
+        // The largest single error the print work limit accepts (17 + len = MAX_PRINT_WORK), rendered 100 times.
+        let near = Value::Error(Rc::new(ErrorObj::new(Rc::from(
+            "m".repeat((MAX_PRINT_WORK - 17) as usize).as_str(),
+        ))));
+        let t = Instant::now();
+        for _ in 0..100 {
+            let mut buf = Vec::new();
+            print_impl(std::slice::from_ref(&near), &[], &[], &mut buf).expect("accepted");
+            std::hint::black_box(buf);
+        }
+        println!(
+            "print of the largest accepted error (1 MiB - 17 bytes), 100 renderings: {:.3} ms total",
+            t.elapsed().as_secs_f64() * 1e3
+        );
         let t = Instant::now();
         drop(chain);
         println!(
