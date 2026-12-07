@@ -124,8 +124,9 @@ distinguishes a **controlled Pura panic** (a controlled VM failure — not neces
 from compilation diagnostics, bytecode-validation errors, and execution errors. Arithmetic errors (overflow,
 division by zero) are controlled panics. Recoverable failures are ordinary values: a function that can fail
 returns the prelude `Result<T, E>` (or `Option<T>` for an absent value) and the caller handles it with `match` or
-propagates it with `?` (§14). A `Result` or `Option` left unused in an expression statement is reported
-(warning `E0036`). Errors are never silently discarded. (MILESTONE_0 §10; RFC-0013.)
+propagates it with `?` (§14); the prelude `Error` type describes a failure (§15.1). A `Result` or `Option` left
+unused in an expression statement is reported (warning `E0036`). A controlled panic runs the registered cleanups
+before the run ends (§15.5). Errors are never silently discarded. (MILESTONE_0 §10; RFC-0013.)
 
 ## 10. Execution model (summary)
 
@@ -570,8 +571,127 @@ and `let _` may be repeated in one scope (each declares a fresh `_`).
 
 No declared error conversion at `?`; no `T?` type syntax, no `?.` or `?:` operators and no helper functions
 (`unwrap_or`, `map`, …) — use `match`; `match` arms and generic calls without explicit type arguments do not pass
-an expected type to constructors; `using`, `defer` and cleanup are not available yet. See
-[`known-limitations.md`](known-limitations.md) (KL-A3-01 to KL-A3-04).
+an expected type to constructors. See [`known-limitations.md`](known-limitations.md) (KL-A3-01 to KL-A3-03); cleanup is
+§15.
+
+## 15. Errors and cleanup (Alpha A3, in progress — EXPERIMENTAL)
+
+### 15.1 The `Error` type
+
+`Error` is a prelude type for failures: an immutable value holding a message, the secondary errors attached to it,
+and a count of secondary errors that were not stored. It is `Printable` and nothing else (no `==`, no ordering). It
+is built and inspected with natives:
+
+| Native | Signature | Meaning |
+|---|---|---|
+| `error` | `fn(String) -> Error` | a new error with this message |
+| `error_message` | `fn(Error) -> String` | its message |
+| `error_secondary_count` | `fn(Error) -> Int` | the number of stored secondary errors |
+| `error_secondary` | `fn(Error, Int) -> Option<Error>` | the `i`-th stored secondary error, `None` out of range |
+| `error_omitted_count` | `fn(Error) -> Int` | secondary errors counted but not stored (limits) |
+
+Secondary errors are attached by cleanups that fail while an error is in flight (§15.4). `print` renders an error as
+its message, then ` (also: s1; s2)` for its stored secondaries and ` (and N more)` for omitted ones. A top-level
+declaration named `Error` shadows the prelude type (warning `semantic:E0041`); the native names above are reserved
+like `print` (`semantic:E0022`).
+
+### 15.2 `defer`
+
+`defer { statements }` or `defer expression` registers a **cleanup** of the innermost enclosing block. It runs when
+that block is left — by reaching its end, by `return`, by `?`, or by a panic (§15.5) — after the cleanups registered
+later in the same block (last registered, first run).
+
+```
+fn main() {
+    let name = "report"
+    defer print("closed", name)
+    defer { print("flushing") }
+    print("working")
+}
+```
+
+prints `working`, `flushing`, `closed report`. The body is a closure created when the `defer` statement executes:
+a `let` or parameter it uses is copied at that moment; a `var` is shared, so the cleanup sees its value at exit (and,
+as for closures, must be function-free, `semantic:E0032`).
+
+- A block body is an infallible cleanup. An expression body has type `Unit` (infallible) or `Result<Unit, Error>` (a
+  **fallible** cleanup); any other type is `semantic:E0017`.
+- No `return` and no `?` may leave a `defer` body (`semantic:E0037`); closures inside it are unrestricted.
+- A fallible cleanup is allowed only in a function or closure returning `Result<T, Error>`, so its failure can be
+  reported (`semantic:E0038`); otherwise handle the failure inside the cleanup (for example with `match`).
+
+### 15.3 `using` and resources
+
+A **resource** is a value of a native handle type: an opaque reference to something the runtime must release (a file,
+a lock). Resource types and the natives that acquire and release them come from the native catalog; **the language
+catalog of this build declares none yet** (the conformance suite uses a test-only catalog).
+
+`using name = initializer { body }` acquires a resource for `body` and releases it when `body`'s scope is left, by
+any exit, after the cleanups registered in `body`. Illustratively (`open_file` and `write` stand for natives of a
+catalog that provides a `File` resource; this build's language catalog has none):
+
+```
+fn save(name: String) -> Result<Unit, Error> {
+    using f = open_file(name)? {     // an acquisition native returning Result<File, Error>
+        write(f, "hello")?           // `f` is borrowed by a parameter of type `File`
+    }
+    ...
+}
+```
+
+- The initializer must be a call of an acquisition native: one returning the resource directly, or returning
+  `Result<R, Error>`/`Option<R>` immediately followed by `?` (`semantic:E0039`). If the acquisition fails, nothing is
+  registered.
+- The binding is immutable. A resource value may only be passed, by its binding, as an argument whose parameter type is
+  exactly its resource type (a **borrow**). It cannot be bound by `let`/`var`, assigned, returned, stored in a
+  record, enum or cell, captured by a closure or a `defer`, compared, printed, or passed where a type parameter is
+  expected (`semantic:E0040`). A resource type cannot be the type of a field, a payload, a binding annotation, a
+  function or closure return, or a type argument (`semantic:E0042`).
+- A resource whose release can fail needs an enclosing function or closure returning `Result<T, Error>`
+  (`semantic:E0038`).
+- Releasing a resource twice is harmless: the runtime invalidates it before the release runs, so a second release (for
+  example, an explicit release through a borrow, then the end of the scope) does nothing, and a later use reports a
+  closed resource.
+
+### 15.4 Leaving a scope
+
+When a block is left, its cleanups run last first; leaving several blocks at once (a `return` or `?` from nested
+blocks) runs them innermost block first. A `return` value is evaluated **before** any cleanup runs. Every registered
+cleanup runs, even when an earlier one failed:
+
+- a fallible cleanup that returns `Err(c)` while the function was completing normally (or returning `Ok`) makes the
+  function return `Err(c)` instead — `Ok` is never returned when one of its cleanups failed;
+- while an error is in flight (a returned `Err(e)`, a `?` propagating `e`, or a cleanup that already failed), each
+  further failure is attached to it as a secondary error, so the caller receives the first error with the others
+  attached (§15.1).
+
+### 15.5 Panics and unwinding
+
+A controlled panic (§9) **unwinds**: functions are left from the innermost outward, and the cleanups registered in
+each run as on any other exit. A cleanup that fails or panics while unwinding is recorded and the remaining cleanups
+still run. The run then ends with exit status 1 and a report on stderr: the panic (with its source location), the
+error that was being handled if a cleanup on an exit path panicked, and the cleanup failures recorded while unwinding
+(at most `max_report_secondaries`; the rest are counted).
+
+**Not guaranteed:** no cleanup runs after a **resource-limit** termination (step budget, call depth, memory limits, the
+cleanup-entry limit, an exhausted resource table) or an internal integrity failure, and nothing runs if the process
+is killed or crashes; unwinding stops if a limit is exhausted while a cleanup runs. Output already written is not
+rolled back. Resources still held when a run ends are released by the runtime without running Pura code.
+
+### 15.6 Limits
+
+| Limit | Default | Maximum | Exceeding it |
+|---|---|---|---|
+| cleanups registered in one function's frame at once | 256 | 4096 | the program is rejected before it runs (bytecode verification) |
+| live cleanups in the whole run | 65,536 | 1,048,576 | resource-limit termination |
+| secondary errors stored in one `Error` | 64 | 4,096 | counted as omitted |
+| weight of one `Error` (errors it contains, with repetitions) | 4,096 | 1,048,576 | counted as omitted |
+| secondary failures in a panic report | 64 | 4,096 | counted |
+| simultaneously held resources | 65,536 | 1,048,576 | an `Err`/`None` acquisition, or a resource-limit termination for a native returning the resource directly |
+
+### 15.7 Limitations
+
+See [`known-limitations.md`](known-limitations.md) (KL-A3-04 to KL-A3-11).
 
 ## References
 

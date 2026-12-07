@@ -25,6 +25,14 @@
 - **Unused-value warning.** An expression statement producing a `Result` or `Option` is reported (`E0036`);
   `let _ = expr` discards it explicitly.
 
+- **The `Error` type.** A prelude type for failures (message, secondary errors, omitted count; printable only) with the
+  natives `error`, `error_message`, `error_secondary_count`, `error_secondary` and `error_omitted_count`. See the language
+  reference §15.1.
+- **`defer` and `using`.** `defer` registers a cleanup of the enclosing block; `using` acquires a native resource for its
+  body and releases it when the body is left. Cleanups run last first on every exit; a failing cleanup turns a successful
+  result into `Err` or is attached to the error in flight. Resources cannot escape their `using` scope (`E0037`–`E0040`,
+  `E0042`; syntax `S0014`/`S0015`). The language catalog declares no resource type yet. See the language reference
+  §15.2–§15.6.
 - **Unwinding.** A controlled panic now runs the registered cleanups of every frame, last first, before the run ends
   with exit status 1; cleanup failures while unwinding are reported (bounded), and a resource-limit failure still ends the
   run at once.
@@ -33,10 +41,16 @@
   `CleanupPushDispose`, `CleanupRun`, `ErrAppend`). The verifier checks the native catalog, the intrinsic shapes,
   module-relative native returns, per-frame cleanup shapes (limit `max_cleanup_depth`, default 256, maximum 4096) and
   transitive handle confinement; the VM adds immutable error values, a generation-checked handle table and per-frame
-  cleanup stacks, with five new execution limits validated before execution. The language-level features that use
-  them are not available yet. See `docs/internals/bytecode-encoding.md` and `docs/internals/vm-runtime.md`.
+  cleanup stacks, with five new execution limits validated before execution. The language features built on them are
+  listed above. See `docs/internals/bytecode-encoding.md` and `docs/internals/vm-runtime.md`.
 
 ### Changed (A3, in progress)
+
+- `using` and `defer` are reserved words. `error`, `error_message`, `error_secondary_count`, `error_secondary` and
+  `error_omitted_count` are reserved native names (`E0022` for a function or constant of that name). A top-level item
+  named `Error` shadows the prelude type (`E0041`).
+- The conformance fixture `no_feature_bleed_using` (a `using` without a body) now expects the syntax error `S0014`
+  instead of `S0005`; the new fixture `using_not_acquisition` expects `E0039`.
 
 - `pura run` reports the warnings of a successful compilation on stderr (previously they were not shown); the exit
   status and stdout are unchanged.
@@ -54,6 +68,9 @@
   `generic_open_match_supported` and runs the function.
 
 ### Fixed (A3, in progress)
+
+- A function whose body ends with an `if` without `else` whose branch returns (for example
+  `fn g(x: Int) { if x > 0 { return } }`) compiled to bytecode that verification rejected; it now compiles and runs.
 
 - A top-level `const` whose initializer named a generic enum constructor, a generic record literal or a generic
   function call made the compiler panic (an internal table was read before it was built). It is now reported as a

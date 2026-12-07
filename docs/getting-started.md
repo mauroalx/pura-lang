@@ -64,8 +64,9 @@ before publication.
 
 ## What is not available yet
 
-Strings beyond literals, collections, modules, generics, a standard library, error handling with
-`Result`, the Desktop SDK, concurrency, and persistence are **specified but not implemented**. If a
+Strings beyond literals, collections, modules, a standard library (including resources such as files), the Desktop
+SDK, concurrency, and persistence are **specified but not implemented**; see the
+[feature matrix](feature-matrix.md) for what is available. If a
 program uses an unsupported construct, you get an explicit diagnostic — never silently wrong behavior.
 
 ## Diagnostics

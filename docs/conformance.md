@@ -14,6 +14,8 @@ any future implementation of the language, not just the current one.
 - `conformance/sema/` — semantic analysis fixtures (OK / WARN / ERR) over the M0 subset.
 - `conformance/parser/` — parser golden and negative fixtures.
 - `conformance/pipeline/` and `conformance/runtime/` — end-to-end compilation and execution fixtures.
+- `conformance/resources/` — cleanup (`defer`), resources (`using`) and the exit protocol, compiled and run against the
+  conformance native catalog (test-only resource natives that print one line per effective operation).
 
 Each fixture pairs a `.pr` program with an `.expected` result; diagnostics are checked by their stable
 `category:code`, independent of message wording.

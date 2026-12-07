@@ -1,0 +1,22 @@
+// Errors and cleanup: `Error` values, `?` propagation, and `defer` (cleanups run last first on every exit).
+fn parse_digit(s: String) -> Result<Int, Error> {
+    if s == "7" {
+        return Ok(7)
+    }
+    return Err(error("not a digit"))
+}
+
+fn doubled(s: String) -> Result<Int, Error> {
+    defer print("doubled is done with", s)
+    let d = parse_digit(s)?
+    return Ok(d * 2)
+}
+
+fn main() {
+    defer print("goodbye")
+    print(doubled("7"))
+    match doubled("x") {
+        Ok(v) => print("value", v),
+        Err(e) => print("failed:", e),
+    }
+}
