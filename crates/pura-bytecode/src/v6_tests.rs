@@ -2231,6 +2231,65 @@ fn a_parameter_written_in_a_loop_or_through_an_entry_back_edge_is_met_with_its_b
 }
 
 #[test]
+fn one_sided_parameter_joins_are_charged_to_the_fixpoint_budget() {
+    // f(p0..p63: Int) with 500 diamonds; each writes an Int on one branch, into a parameter (`i % 64`) or into a
+    // non-parameter register. Same types, so the abstract states are the same size either way — but each parameter
+    // diamond's join meets one one-sided parameter register with its baseline, one unit of work each: the smallest
+    // fixpoint budget that verifies the parameter module is exactly 500 units more than for the other.
+    let stress = |param: bool| {
+        let mut code = vec![load(66, 1)];
+        for i in 0..500u32 {
+            let base = code.len() as u32;
+            code.push(Instr::JumpIfFalse {
+                cond: r(66),
+                target: CodeOffset(base + 2),
+            });
+            code.push(load(if param { i % 64 } else { 64 + i % 2 }, 2));
+        }
+        code.push(ret_unit());
+        let mut m = module(vec![
+            func("main", vec![], unit(), 1, vec![ret_unit()]),
+            func("f", vec![int(); 64], unit(), 68, code),
+        ]);
+        m.consts.intern(Const::Str("f".into()));
+        m.consts.intern(Const::Bool(true));
+        m.consts.intern(Const::Int(7));
+        m
+    };
+    let minimal = |m: &BytecodeModule| {
+        let ok = |w: u64| {
+            let limits = VerifyLimits {
+                max_fixpoint_work: w,
+                ..VerifyLimits::default()
+            };
+            verify_with(m, &catalog_typed(), &limits).is_ok()
+        };
+        let (mut lo, mut hi) = (0u64, 1u64 << 20);
+        assert!(ok(hi));
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if ok(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    };
+    let (with_params, without) = (minimal(&stress(true)), minimal(&stress(false)));
+    assert_eq!(with_params - without, 500, "{with_params} vs {without}");
+    // Below the minimum, the parameter module fails closed on the budget.
+    let limits = VerifyLimits {
+        max_fixpoint_work: with_params - 1,
+        ..VerifyLimits::default()
+    };
+    assert!(matches!(
+        verify_with(&stress(true), &catalog_typed(), &limits),
+        Err(VerifyError::ResourceLimitExceeded { .. })
+    ));
+}
+
+#[test]
 fn a_loop_join_with_a_handle_is_poisoned_at_the_fixpoint() {
     // r2 = "f"; loop: print(r2); r2 = lock(); if cond goto loop. The header joins String (entry) and Handle(1)
     // (back edge): only the second fixpoint iteration sees the conflict, and the read at the header is rejected.
