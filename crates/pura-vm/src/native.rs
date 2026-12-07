@@ -1658,6 +1658,15 @@ mod tests {
         assert_eq!(budget.remaining(), MAX_PRINT_WORK);
         assert_eq!(render_error_for_report(&err("small"), &mut budget), "small");
         assert_eq!(budget.remaining(), MAX_PRINT_WORK - 22);
+        // Weight 1 with a saturated byte total: a wrapping sum would make the charge 16 and admit it; saturation keeps
+        // the charge at `u64::MAX`, so it falls back and the budget is untouched.
+        let one = ErrorObj::from_parts_for_test(Rc::from("w"), vec![], 0, 1, u64::MAX);
+        let before = budget.remaining();
+        assert_eq!(
+            render_error_for_report(&one, &mut budget),
+            "w… (error too large to render: weight 1, at least 18446744073709551615 bytes)"
+        );
+        assert_eq!(budget.remaining(), before);
     }
 
     #[test]
