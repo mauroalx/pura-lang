@@ -747,6 +747,7 @@ pub(crate) fn lower_module_with_budgets(
             name: ed.name.clone(),
             params: Vec::new(),
             variants,
+            intrinsic: None,
         });
     }
     for gr in model.generic_records() {
@@ -791,10 +792,17 @@ pub(crate) fn lower_module_with_budgets(
                 payloads,
             });
         }
+        // An intrinsic prelude enum is marked (v6), so natives returning `Option`/`Result` resolve against it.
+        let intrinsic = match model.prelude_enum_name(g as u32) {
+            Some("Option") => Some(pura_bytecode::Intrinsic::Option),
+            Some("Result") => Some(pura_bytecode::Intrinsic::Result),
+            _ => None,
+        };
         module.type_defs.push(pura_bytecode::TypeDef::Enum {
             name: ge.name.clone(),
             params: ge.params.iter().map(|c| caps_of(*c)).collect(),
             variants,
+            intrinsic,
         });
     }
 

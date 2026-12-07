@@ -25,7 +25,18 @@
 - **Unused-value warning.** An expression statement producing a `Result` or `Option` is reported (`E0036`);
   `let _ = expr` discards it explicitly.
 
+- **Bytecode format v6 (foundations).** The primitive `Error` and native handle leaves, intrinsic `Option`/`Result`
+  definitions, and four instructions for cleanup entries and error aggregation (`CleanupPushClosure`,
+  `CleanupPushDispose`, `CleanupRun`, `ErrAppend`). The verifier checks the native catalog, the intrinsic shapes,
+  module-relative native returns, per-frame cleanup shapes (limit `max_cleanup_depth`, default 256, maximum 4096) and
+  transitive handle confinement; the VM adds immutable error values, a generation-checked handle table and per-frame
+  cleanup stacks, with five new execution limits validated before execution. The language-level features that use
+  them are not available yet. See `docs/internals/bytecode-encoding.md` and `docs/internals/vm-runtime.md`.
+
 ### Changed (A3, in progress)
+
+- The bytecode format version is 6; format-v5 modules are rejected with `UnsupportedVersion`. The generated fuzz seed
+  corpus is now format v6 and the previous v5 corpus is kept as rejection seeds.
 
 - `let _` may be repeated in one scope; each declares a fresh `_` (previously a redeclaration error, `E0021`).
   `_` remains an ordinary, readable binding.

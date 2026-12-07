@@ -112,6 +112,66 @@ pub enum VmError {
         pc: u32,
         opcode: &'static str,
     },
+    /// A configured VM limit is outside its supported range (v6); refused before execution, never clamped.
+    UnsupportedLimit {
+        what: &'static str,
+        configured: u64,
+        supported_max: u64,
+    },
+    /// Registering a cleanup entry would exceed `max_cleanup_entries` (v6; resource-limit termination).
+    CleanupEntriesExceeded { max: u32 },
+    /// An acquisition native returning a bare handle found the handle table full (v6; resource-limit termination).
+    ResourceTableExhausted { func: u32, pc: u32 },
+    /// An acquisition native returning a bare handle could not acquire its resource (v6; controlled panic).
+    AcquisitionFailed { func: u32, pc: u32 },
+    /// An infallible native was given a handle whose resource is closed (v6; controlled panic).
+    ResourceStale { func: u32, pc: u32 },
+    /// A native received an argument of the wrong type (v6; integrity fault, impossible for a verified program).
+    NativeArgumentContract { func: u32, pc: u32 },
+    /// The cleanup structure of a frame was violated at run time (v6; integrity fault, impossible for a verified
+    /// module): `what` names the violation.
+    CleanupStructure {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
+}
+
+/// The termination class of a runtime failure (v6): whether registered cleanups run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TerminationClass {
+    /// A controlled panic: the stack is unwound and registered cleanups run.
+    ControlledPanic,
+    /// A resource limit was exhausted: execution ends immediately; no further cleanup runs.
+    ResourceLimit,
+    /// A verified contract was violated (defense in depth) or execution could not start: no cleanup runs.
+    Integrity,
+}
+
+impl VmError {
+    /// The termination class of this failure.
+    #[must_use]
+    pub fn class(&self) -> TerminationClass {
+        use VmError as E;
+        match self {
+            E::IntOverflow { .. }
+            | E::DivByZero { .. }
+            | E::RemByZero { .. }
+            | E::OutputWriteFailed { .. }
+            | E::EqLimitExceeded { .. }
+            | E::FormatLimitExceeded { .. }
+            | E::AcquisitionFailed { .. }
+            | E::ResourceStale { .. } => TerminationClass::ControlledPanic,
+            E::StepBudgetExceeded { .. }
+            | E::CallDepthExceeded { .. }
+            | E::TotalFrameRegistersExceeded { .. }
+            | E::FrameTooLarge { .. }
+            | E::ResolveLimitExceeded { .. }
+            | E::CleanupEntriesExceeded { .. }
+            | E::ResourceTableExhausted { .. } => TerminationClass::ResourceLimit,
+            _ => TerminationClass::Integrity,
+        }
+    }
 }
 
 fn ty_name(t: ValTy) -> &'static str {
@@ -124,6 +184,8 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Composite(_) => "composite",
         ValTy::Func(_) => "function",
         ValTy::Cell => "cell",
+        ValTy::Error => "Error",
+        ValTy::Handle(_) => "handle",
     }
 }
 
@@ -252,6 +314,37 @@ impl fmt::Display for VmError {
             E::NotYetImplemented { func, pc, opcode } => write!(
                 f,
                 "function {func} instr {pc}: opcode `{opcode}` not yet implemented (later batch)"
+            ),
+            E::UnsupportedLimit {
+                what,
+                configured,
+                supported_max,
+            } => write!(
+                f,
+                "unsupported limit configuration: {what} = {configured} (supported range ends at {supported_max})"
+            ),
+            E::CleanupEntriesExceeded { max } => {
+                write!(f, "cleanup entry limit exceeded ({max})")
+            }
+            E::ResourceTableExhausted { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: resource table exhausted"
+            ),
+            E::AcquisitionFailed { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: resource acquisition failed"
+            ),
+            E::ResourceStale { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: the resource is closed"
+            ),
+            E::NativeArgumentContract { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: native argument of the wrong type"
+            ),
+            E::CleanupStructure { func, pc, what } => write!(
+                f,
+                "function {func} instr {pc}: cleanup structure violated ({what})"
             ),
         }
     }

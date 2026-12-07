@@ -540,6 +540,7 @@ fn generic_enum_construction_and_match() {
                 payloads: vec![p(0)],
             },
         ],
+        intrinsic: None,
     };
     let opt_t = app(1, vec![p(0)]);
     let mut some = func(

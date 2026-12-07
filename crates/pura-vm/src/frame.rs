@@ -32,6 +32,38 @@ pub struct Frame {
     /// a heap edge. For a closure body it is the closure instance whose captures `GetCapture` reads and which
     /// `LoadSelf` yields; `None` for a direct call.
     pub callee: Option<FuncValue>,
+    /// The index in the run's cleanup stack where this frame's cleanup entries begin (v6): the frame's entries are
+    /// `cleanups[cleanup_base..]` while it is the top frame. Set when the frame is pushed.
+    pub cleanup_base: usize,
+    /// What kind of activation this is (v6): an ordinary call, or a cleanup closure being run.
+    pub kind: FrameKind,
+}
+
+/// The kind of an activation (v6).
+#[derive(Clone, Debug)]
+pub enum FrameKind {
+    /// An ordinary call.
+    Ordinary,
+    /// A cleanup closure run by `CleanupRun` on the normal path: its result goes to the caller's `return_dst`; `ctx`
+    /// is the in-flight `Error` recorded as context if this cleanup raises a controlled panic.
+    CleanupNormal {
+        ctx: Option<Rc<crate::resources::ErrorObj>>,
+    },
+    /// A cleanup closure run while unwinding after a controlled panic: its result is recorded in the report.
+    CleanupUnwind,
+}
+
+/// One registered cleanup entry of a frame (v6).
+#[derive(Clone, Debug)]
+pub enum CleanupEntry {
+    /// A cleanup closure (built inside the entry; never in a register).
+    Closure(FuncValue),
+    /// The disposal of a native handle through its catalog disposer.
+    Dispose {
+        handle: crate::resources::Handle,
+        disposer: u32,
+        fallible: bool,
+    },
 }
 
 impl Frame {
@@ -67,6 +99,8 @@ impl Frame {
             return_dst,
             tenv: None,
             callee: None,
+            cleanup_base: 0,
+            kind: FrameKind::Ordinary,
         })
     }
 
@@ -135,22 +169,44 @@ impl Frame {
 /// The VM execution state: the call stack, the **aggregate** active-register count, and the
 /// global instruction-step counter. Batch 1 held only the entry frame; Batch 2 pushes/pops
 /// callee frames, keeping `active_registers` consistent across every push and pop.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ExecState {
     pub stack: Vec<Frame>,
     /// Sum of `registers.len()` across all active frames (kept in sync by `push`/`pop`).
     pub active_registers: u64,
     /// Global instruction counter — never reset per frame.
     pub steps: u64,
+    /// The run's cleanup stack (v6): every frame's registered entries, contiguous per frame in frame order.
+    pub cleanups: Vec<CleanupEntry>,
+    /// Live cleanup entries (v6): registered, detached while unwinding, or being run. Incremented at registration
+    /// (checked first) and decremented only at completion; detachment never resets it.
+    pub live_entries: u64,
+    /// The run's native handle table (v6).
+    pub handles: crate::resources::HandleTable,
+}
+
+impl Default for ExecState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ExecState {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_handle_slots(Limits::default().max_handle_slots)
+    }
+
+    /// A fresh state whose handle table holds at most `max_handle_slots` slots.
+    #[must_use]
+    pub fn with_handle_slots(max_handle_slots: u32) -> Self {
         ExecState {
             stack: Vec::new(),
             active_registers: 0,
             steps: 0,
+            cleanups: Vec::new(),
+            live_entries: 0,
+            handles: crate::resources::HandleTable::new(max_handle_slots),
         }
     }
 
@@ -159,7 +215,7 @@ impl ExecState {
     ///
     /// # Errors
     /// [`VmError::CallDepthExceeded`] or [`VmError::TotalFrameRegistersExceeded`].
-    pub fn push(&mut self, frame: Frame, limits: &Limits) -> Result<(), VmError> {
+    pub fn push(&mut self, mut frame: Frame, limits: &Limits) -> Result<(), VmError> {
         if self.stack.len() as u64 >= u64::from(limits.max_call_depth) {
             return Err(VmError::CallDepthExceeded {
                 max: limits.max_call_depth,
@@ -174,6 +230,7 @@ impl ExecState {
                 max: limits.max_total_registers,
             })?;
         self.active_registers = new_total;
+        frame.cleanup_base = self.cleanups.len();
         self.stack.push(frame);
         Ok(())
     }

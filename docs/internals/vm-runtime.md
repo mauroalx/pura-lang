@@ -162,6 +162,42 @@ A **cell** is a heap object with one field, created by `CellNew` and shared by t
 binding. `CellGet` copies its content and `CellSet` replaces it (one step each); the previous content is released by
 the iterative engine. Cells are never compared or printed; they are released like composites.
 
+## Errors, cleanup and native resources (format v6)
+
+**Limits.** Five limits are added, each validated before execution against its supported range (a value outside it
+is `UnsupportedLimit`, never clamped): `max_cleanup_entries` (default 65,536; `0..=1,048,576`),
+`max_error_secondaries` (64; `0..=4096`), `max_error_weight` (4096; `1..=1,048,576` — a single error weighs 1, so `0`
+is refused), `max_report_secondaries` (64; `0..=4096`) and `max_handle_slots` (65,536; `0..=1,048,576`). They bound
+the counted structures; they do not promise an absolute heap bound.
+
+**Error values.** An `Error` is immutable and reference-counted: a message, the stored secondary errors (at most
+`max_error_secondaries`), and a count of omitted ones. Its **weight** is its node count with multiplicity (checked
+arithmetic) and is at most `max_error_weight`; `ErrAppend` stores the secondary only if both limits allow it, and
+otherwise counts it as omitted. Releasing an error is iterative. Printing an error first charges `weight + text bytes + 16 × weight` work units
+against the print work budget, then renders the message, the stored secondaries as ` (also: s1; s2)` (nesting bounded
+by the print depth limit) and ` (and N more)` for omitted ones.
+
+**Handle table.** Each run owns a table of `max_handle_slots` slots. A handle is a (slot, generation) pair of a
+handle type; generations start at 1 and a slot whose generation would overflow is retired. Acquisition reserves a
+slot before any host effect, performs the acquisition, then either occupies the slot (issuing the handle) or rolls
+the reservation back, so a failed or exhausted acquisition leaves no slot in use. An exhausted table is the `Err` or
+`None` of a `Result`/`Option`-returning native and a resource-limit termination for a native returning a bare handle;
+a failed acquisition of a bare handle is a controlled panic. Disposal invalidates the slot before the host release;
+disposing a stale handle succeeds and does nothing (at most one effective disposal); using a stale handle is a
+controlled failure of the operation. Remaining resources are released when the run ends.
+
+**Cleanup entries.** Each frame has a segment of the run's cleanup stack. `max_cleanup_entries` bounds the **live**
+entries of the run — registered, or being run — and is checked before an entry, or the closure instance it holds, is
+allocated; exceeding it is a resource-limit termination. `CleanupRun` removes the most recent entry of the current
+frame before running it, so an entry never runs twice: a closure entry runs as a zero-argument call of its instance
+(the entry stays live until that call returns), a disposal entry calls its disposer with the handle. Returning with
+registered entries is impossible in a verified module and refused defensively.
+
+**Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
+failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,
+resolution work, live cleanup entries, an exhausted handle table) or an **integrity** failure (a verified contract
+found violated, or execution could not start).
+
 ## Limitations
 
 - Tampered/directly-constructed modules: the VM guarantees memory and operational safety (typed operations
@@ -170,6 +206,8 @@ the iterative engine. Cells are never compared or printed; they are released lik
 - Resource thresholds are provisional; aggregate default is redundant by construction.
 - `Rc` cannot reclaim reference cycles; the implemented subset cannot build one (no recursive composite
   types; values are copied on write), so this is acceptable and documented.
+- Controlled panics do not yet unwind: in this build a panic ends execution without running the registered cleanup
+  entries of the unwound frames.
 - Runtime **conformance homologation** for M0 (full suite, differential const-eval × runtime) was delivered in M0.4 Batch 4.
 
 ## References

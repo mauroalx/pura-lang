@@ -130,6 +130,9 @@ pub(crate) fn prim_caps(p: PrimTy) -> CapabilityBits {
         PrimTy::Bool => CapabilityBits(C::EQUATABLE.0 | C::HASHABLE.0 | C::PRINTABLE.0),
         PrimTy::Float => CapabilityBits(C::EQUATABLE.0 | C::COMPARABLE.0 | C::PRINTABLE.0),
         PrimTy::Unit => C::EQUATABLE,
+        // `Error` is printable only; a handle provides no capability (no equality, ordering, hashing or printing).
+        PrimTy::Error => C::PRINTABLE,
+        PrimTy::Handle(_) => CapabilityBits(0),
     }
 }
 
@@ -551,7 +554,8 @@ pub(crate) fn prepass(
                 }
                 Instr::MakeClosure {
                     func, targs, caps, ..
-                } => {
+                }
+                | Instr::CleanupPushClosure { func, targs, caps } => {
                     let callee = module.functions.get(func.0 as usize).ok_or(
                         VerifyError::FuncIndexOutOfRange {
                             func: fi32,
@@ -574,6 +578,16 @@ pub(crate) fn prepass(
                             func: fi32,
                             pc: pcu,
                             what: "capture operand count != closure body capture-slot count",
+                        });
+                    }
+                    // A cleanup closure takes no arguments (its return type is checked by the cleanup-shape analysis).
+                    if matches!(instr, Instr::CleanupPushClosure { .. })
+                        && !callee.params_ty.is_empty()
+                    {
+                        return Err(VerifyError::CleanupEntryType {
+                            func: fi32,
+                            pc: pcu,
+                            what: "a cleanup closure body must take no parameters",
                         });
                     }
                     for t in targs {
@@ -938,7 +952,8 @@ pub(crate) fn growth_check(
         for instr in &f.code {
             if let Instr::Call { func, targs, .. }
             | Instr::MakeFunc { func, targs, .. }
-            | Instr::MakeClosure { func, targs, .. } = instr
+            | Instr::MakeClosure { func, targs, .. }
+            | Instr::CleanupPushClosure { func, targs, .. } = instr
             {
                 if targs.is_empty() {
                     continue;
@@ -1477,6 +1492,9 @@ pub(crate) fn build_closure(
                 }
                 | Instr::MakeClosure {
                     func: g, targs: tg, ..
+                }
+                | Instr::CleanupPushClosure {
+                    func: g, targs: tg, ..
                 },
             ) = f.code.get(pc)
             {
@@ -1593,6 +1611,9 @@ pub(crate) fn build_closure(
                         }
                         | Instr::MakeClosure {
                             func: g, targs: tg, ..
+                        }
+                        | Instr::CleanupPushClosure {
+                            func: g, targs: tg, ..
                         },
                     ) = f.code.get(pc)
                     {
@@ -1690,6 +1711,8 @@ pub(crate) fn val_ty_of_prim(p: PrimTy) -> ValTy {
         PrimTy::Int => ValTy::Int,
         PrimTy::Float => ValTy::Float,
         PrimTy::Str => ValTy::Str,
+        PrimTy::Error => ValTy::Error,
+        PrimTy::Handle(id) => ValTy::Handle(id),
     }
 }
 
@@ -1700,6 +1723,8 @@ fn prim_of(v: ValTy) -> Option<PrimTy> {
         ValTy::Int => Some(PrimTy::Int),
         ValTy::Float => Some(PrimTy::Float),
         ValTy::Str => Some(PrimTy::Str),
+        ValTy::Error => Some(PrimTy::Error),
+        ValTy::Handle(id) => Some(PrimTy::Handle(id)),
         ValTy::Composite(_) | ValTy::Func(_) | ValTy::Cell => None,
     }
 }

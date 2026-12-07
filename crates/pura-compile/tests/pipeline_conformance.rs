@@ -57,7 +57,7 @@ fn registry_for(m: &BytecodeModule) -> NativeRegistry {
         (0..=max_native)
             .map(|_| NativeSig {
                 arity: NativeArity::AtLeast(0),
-                ret: ValTy::Unit,
+                ret: pura_bytecode::NativeRet::Val(ValTy::Unit),
                 arg_caps: pura_bytecode::CapabilityBits::PRINTABLE,
             })
             .collect(),

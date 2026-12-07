@@ -127,7 +127,7 @@ fn golden_native_print_call() {
     // A registry providing the single native (print: variadic, Unit).
     let natives = NativeRegistry::from_sigs(vec![NativeSig {
         arity: NativeArity::AtLeast(0),
-        ret: ValTy::Unit,
+        ret: pura_bytecode::NativeRet::Val(ValTy::Unit),
         arg_caps: pura_bytecode::CapabilityBits::PRINTABLE,
     }]);
     roundtrip_and_verify(&r.module, &natives);

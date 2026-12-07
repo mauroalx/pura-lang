@@ -31,7 +31,27 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format version 5 (current)
+## Format version 6 (current)
+
+Version 6 extends version 5 (described below, whose rules carry over unless stated here) for errors and native
+resources:
+
+1. **Header:** `format_version: u16 = 6`. Versions 1–5 are `UnsupportedVersion`.
+2. **Leaves:** tag `0x0A` is the primitive `Error`; tag `0x0B` followed by a `u16` handle-type id is a native
+   **handle** leaf. Both are valid wherever a primitive is (a `TypeExpr` and a closed-table argument). A handle leaf
+   costs 3 metadata bytes (L10) and, where a primitive counts a node, one L5 node. Tags `0x05`, `0x08` and `≥ 0x0C`
+   are `UnknownTypeExprTag`; a closed-table argument with another unknown tag is `MalformedClosedArg`.
+3. **Type definitions:** kind `2` is an **intrinsic** enum: a marker byte (`1` `Option`, `2` `Result`; any other value
+   is `BadTag { what: "intrinsic marker" }`) followed by the layout of kind `1`. Kinds `≥ 3` are `BadTypeDefKind`.
+   The decoder checks only the encoding; the exact shape of an intrinsic definition is the verifier's.
+4. **Instructions:** opcodes 34–37 — `CleanupPushClosure` (`func: u32`, `n_targs: u16` + `TypeExpr`s, `n_caps: u16`
+   + registers), `CleanupPushDispose` (`handle`, `ty: u16`), `CleanupRun` (`dst`, a context flag byte `0`/`1`, then
+   the context register when the flag is `1`; any other flag value is `BadTag`), `ErrAppend` (`dst`, `primary`,
+   `secondary`). Opcodes `≥ 38` are unknown.
+
+The format-v5 seed corpus is kept as rejection seeds: every v5 module is `UnsupportedVersion { found: 5 }`.
+
+## Format version 5 (previous)
 
 Version 5 extends version 4 (described below, whose rules carry over unless stated here) for function types and
 function values:
@@ -56,7 +76,7 @@ function values:
 5. **Instructions:** opcodes 26–33 — `MakeFunc` (`dst`, `func: u32`, `n_targs: u16` + `TypeExpr`s), `MakeClosure`
    (`dst`, `func`, type arguments, `n_caps: u16` + registers), `CallIndirect` (`base`, `argc: u16`, `callee`; the
    result lands in `base`), `GetCapture` (`dst`, `idx: u16`), `CellNew` (`dst`, `src`, `TypeRef`), `CellGet`
-   (`dst`, `cell`), `CellSet` (`cell`, `src`), `LoadSelf` (`dst`). Opcodes `≥ 34` are unknown.
+   (`dst`, `cell`), `CellSet` (`cell`, `src`), `LoadSelf` (`dst`). Opcodes `≥ 34` were unknown in version 5.
 
 **Accounting (exact, aggregate per module, checked before the structure is stored).** L5: one node per serialized
 `TypeExpr` node, plus `1 + p` per closed **function type** (`p` = primitive parameters and return; a reference names

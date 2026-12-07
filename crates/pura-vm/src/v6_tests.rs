@@ -1,0 +1,823 @@
+//! Format v6 execution tests on the conformance host: cleanup entries (disposal and closures, LIFO order, captures),
+//! fallible and infallible disposers, the handle table (acquisition protocol, exhaustion, failure rollback, generations,
+//! stale use and stale disposal), the live-entry limit (checked before registration, counting running entries), error
+//! aggregation and its limits, the v6 limit configuration ranges, and the termination class of each new failure.
+
+use std::io::Write;
+
+use pura_bytecode::{
+    verify, BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, Const, ConstIdx, EnumVariant,
+    FuncIdx, FunctionChunk, FunctionKind, InstanceEntry, Instr, Intrinsic, NativeIdx, PrimTy, Reg,
+    TypeDef, TypeExpr,
+};
+
+use crate::error::{TerminationClass, VmError};
+use crate::exec::execute;
+use crate::limits::{self, Limits};
+use crate::native::NativeHost;
+use crate::value::Value;
+
+// Native identities of the conformance host.
+const PRINT: u32 = 0;
+const ERROR: u32 = 1;
+const ERROR_MESSAGE: u32 = 2;
+const SECONDARY_COUNT: u32 = 3;
+const OMITTED_COUNT: u32 = 5;
+const OPEN: u32 = 6;
+const OPEN_OPT: u32 = 7;
+const OPEN_RAW: u32 = 8;
+const WRITE: u32 = 9;
+const CLOSE: u32 = 10;
+const LOCK: u32 = 11;
+// Handle types.
+const FILE: u16 = 0;
+const LOCK_TY: u16 = 1;
+
+fn unit() -> TypeExpr {
+    TypeExpr::Prim(PrimTy::Unit)
+}
+fn int() -> TypeExpr {
+    TypeExpr::Prim(PrimTy::Int)
+}
+fn string() -> TypeExpr {
+    TypeExpr::Prim(PrimTy::Str)
+}
+
+fn intrinsic_defs() -> Vec<TypeDef> {
+    let variant = |name: &str, payloads: Vec<TypeExpr>| EnumVariant {
+        name: name.into(),
+        payloads,
+    };
+    vec![
+        TypeDef::Enum {
+            name: "Option".into(),
+            params: vec![CapabilityBits::empty()],
+            variants: vec![
+                variant("None", vec![]),
+                variant("Some", vec![TypeExpr::Param(0)]),
+            ],
+            intrinsic: Some(Intrinsic::Option),
+        },
+        TypeDef::Enum {
+            name: "Result".into(),
+            params: vec![CapabilityBits::empty(); 2],
+            variants: vec![
+                variant("Ok", vec![TypeExpr::Param(0)]),
+                variant("Err", vec![TypeExpr::Param(1)]),
+            ],
+            intrinsic: Some(Intrinsic::Result),
+        },
+    ]
+}
+
+fn inst(base: u32, args: Vec<PrimTy>) -> ClosedEntry {
+    ClosedEntry::Instance(InstanceEntry {
+        base,
+        args: args.into_iter().map(ClosedArg::Prim).collect(),
+    })
+}
+
+/// The intrinsic definitions; closed `Result<Unit, Error>`, `Result<File, Error>`, `Option<File>`, `Option<Error>`.
+fn module(funcs: Vec<FunctionChunk>, consts: &[&str]) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    m.type_defs = intrinsic_defs();
+    m.closed = vec![
+        inst(1, vec![PrimTy::Unit, PrimTy::Error]),
+        inst(1, vec![PrimTy::Handle(FILE), PrimTy::Error]),
+        inst(0, vec![PrimTy::Handle(FILE)]),
+        inst(0, vec![PrimTy::Error]),
+    ];
+    m.functions = funcs;
+    for c in consts {
+        m.consts.intern(Const::Str((*c).into()));
+    }
+    m
+}
+
+fn func(name: &str, ret: TypeExpr, regs: u32, code: Vec<Instr>) -> FunctionChunk {
+    let mut f = FunctionChunk::new(name, 0);
+    f.ret_ty = ret;
+    f.num_registers = regs;
+    f.code = code;
+    f
+}
+
+fn closure(regs: u32, code: Vec<Instr>) -> FunctionChunk {
+    let mut f = func("cleanup", unit(), regs, code);
+    f.kind = FunctionKind::ClosureBody;
+    f
+}
+
+fn r(i: u32) -> Reg {
+    Reg(i)
+}
+fn load(dst: u32, k: u32) -> Instr {
+    Instr::LoadConst {
+        dst: r(dst),
+        k: ConstIdx(k),
+    }
+}
+fn native(n: u32, base: u32, argc: u16, dst: u32) -> Instr {
+    Instr::CallNative {
+        native: NativeIdx(n),
+        base: r(base),
+        argc,
+        dst: r(dst),
+    }
+}
+fn push_dispose(h: u32, ty: u16) -> Instr {
+    Instr::CleanupPushDispose { handle: r(h), ty }
+}
+fn push_closure(func: u32, caps: Vec<Reg>) -> Instr {
+    Instr::CleanupPushClosure {
+        func: FuncIdx(func),
+        targs: vec![],
+        caps,
+    }
+}
+fn run(dst: u32) -> Instr {
+    Instr::CleanupRun {
+        dst: r(dst),
+        ctx: None,
+    }
+}
+fn tag(dst: u32, src: u32) -> Instr {
+    Instr::GetTag {
+        dst: r(dst),
+        src: r(src),
+    }
+}
+fn payload(dst: u32, src: u32, variant: u16) -> Instr {
+    Instr::GetPayload {
+        dst: r(dst),
+        src: r(src),
+        variant,
+        slot: 0,
+    }
+}
+fn mv(dst: u32, src: u32) -> Instr {
+    Instr::Move {
+        dst: r(dst),
+        src: r(src),
+    }
+}
+fn ret(src: u32) -> Instr {
+    Instr::Return { src: Some(r(src)) }
+}
+fn ret_unit() -> Instr {
+    Instr::Return { src: None }
+}
+
+/// Verifies `m` against the conformance catalog and executes function `entry`.
+fn exec_with(m: &BytecodeModule, entry: u32, limits: &Limits) -> (Result<Value, VmError>, String) {
+    let host = NativeHost::conformance();
+    let reg = host.registry();
+    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let mut out: Vec<u8> = Vec::new();
+    let res = execute(&v, &host, FuncIdx(entry), &[], &mut out, limits);
+    out.flush().ok();
+    (res, String::from_utf8(out).expect("utf-8 output"))
+}
+
+fn exec(m: &BytecodeModule) -> (Result<Value, VmError>, String) {
+    exec_with(m, 0, &Limits::default())
+}
+
+fn int_of(v: &Result<Value, VmError>) -> i64 {
+    match v {
+        Ok(Value::Int(i)) => *i,
+        other => panic!("expected an Int result, got {other:?}"),
+    }
+}
+
+fn str_of(v: &Result<Value, VmError>) -> String {
+    match v {
+        Ok(Value::Str(s)) => s.to_string(),
+        other => panic!("expected a String result, got {other:?}"),
+    }
+}
+
+fn slots(n: u32) -> Limits {
+    Limits {
+        max_handle_slots: n,
+        ..Limits::default()
+    }
+}
+
+// ---- Disposal entries -------------------------------------------------------------------------------------------------
+
+#[test]
+fn infallible_disposal_runs_its_disposer_once() {
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            3,
+            vec![
+                load(0, 0),
+                native(LOCK, 0, 1, 1),
+                push_dispose(1, LOCK_TY),
+                run(2),
+                ret_unit(),
+            ],
+        )],
+        &["a"],
+    );
+    let (res, out) = exec(&m);
+    assert!(matches!(res, Ok(Value::Unit)));
+    assert_eq!(out, "lock a\nunlock a\n");
+}
+
+/// open_raw(name) → push dispose → run → the run result's tag (0 = Ok, 1 = Err).
+fn close_tag(name: &str) -> (Result<Value, VmError>, String) {
+    let m = module(
+        vec![func(
+            "f",
+            int(),
+            4,
+            vec![
+                load(0, 0),
+                native(OPEN_RAW, 0, 1, 1),
+                push_dispose(1, FILE),
+                run(2),
+                tag(3, 2),
+                ret(3),
+            ],
+        )],
+        &[name],
+    );
+    exec(&m)
+}
+
+#[test]
+fn fallible_disposal_yields_ok_or_err() {
+    let (res, out) = close_tag("f");
+    assert_eq!(int_of(&res), 0);
+    assert_eq!(out, "open f\nclose f\n");
+    let (res, out) = close_tag("fail-close");
+    assert_eq!(int_of(&res), 1);
+    assert_eq!(out, "open fail-close\nclose fail-close\n");
+    // The `Err` payload is the disposer's error.
+    let m = module(
+        vec![func(
+            "f",
+            string(),
+            5,
+            vec![
+                load(0, 0),
+                native(OPEN_RAW, 0, 1, 1),
+                push_dispose(1, FILE),
+                run(2),
+                payload(3, 2, 1),
+                native(ERROR_MESSAGE, 3, 1, 4),
+                ret(4),
+            ],
+        )],
+        &["fail-close"],
+    );
+    assert_eq!(str_of(&exec(&m).0), "close failed: fail-close");
+}
+
+#[test]
+fn disposed_handles_are_stale() {
+    // After disposal, a use is `Err("resource is closed")` (no host effect) and a direct second disposal is `Ok` and
+    // does nothing (at-most-once effective disposal).
+    let m = module(
+        vec![
+            func(
+                "write_after_close",
+                string(),
+                8,
+                vec![
+                    load(0, 0),
+                    native(OPEN_RAW, 0, 1, 1),
+                    push_dispose(1, FILE),
+                    run(2),
+                    mv(4, 1),
+                    load(5, 1),
+                    native(WRITE, 4, 2, 6),
+                    payload(7, 6, 1),
+                    native(ERROR_MESSAGE, 7, 1, 7),
+                    ret(7),
+                ],
+            ),
+            func(
+                "close_twice",
+                int(),
+                5,
+                vec![
+                    load(0, 0),
+                    native(OPEN_RAW, 0, 1, 1),
+                    native(CLOSE, 1, 1, 2),
+                    native(CLOSE, 1, 1, 3),
+                    tag(4, 3),
+                    ret(4),
+                ],
+            ),
+        ],
+        &["f", "x"],
+    );
+    let (res, out) = exec_with(&m, 0, &Limits::default());
+    assert_eq!(str_of(&res), "resource is closed");
+    assert_eq!(out, "open f\nclose f\n");
+    let (res, out) = exec_with(&m, 1, &Limits::default());
+    assert_eq!(int_of(&res), 0);
+    assert_eq!(out, "open f\nclose f\n");
+}
+
+// ---- Handle table -----------------------------------------------------------------------------------------------------
+
+/// Calls acquisition native `n` on `"f"` and returns the result's tag.
+fn acquire_tag(n: u32, name: &str, limits: &Limits) -> (Result<Value, VmError>, String) {
+    let m = module(
+        vec![func(
+            "f",
+            int(),
+            3,
+            vec![load(0, 0), native(n, 0, 1, 1), tag(2, 1), ret(2)],
+        )],
+        &[name],
+    );
+    exec_with(&m, 0, limits)
+}
+
+#[test]
+fn exhaustion_is_err_none_or_resource_termination_without_host_effect() {
+    // Zero slots: every acquisition exhausts before any host effect (no output line).
+    let (res, out) = acquire_tag(OPEN, "f", &slots(0));
+    assert_eq!((int_of(&res), out.as_str()), (1, ""));
+    let (res, out) = acquire_tag(OPEN_OPT, "f", &slots(0));
+    assert_eq!((int_of(&res), out.as_str()), (0, ""));
+    let m = module(
+        vec![func(
+            "f",
+            unit(),
+            2,
+            vec![load(0, 0), native(OPEN_RAW, 0, 1, 1), ret_unit()],
+        )],
+        &["f"],
+    );
+    let (res, out) = exec_with(&m, 0, &slots(0));
+    let e = res.unwrap_err();
+    assert_eq!(e, VmError::ResourceTableExhausted { func: 0, pc: 1 });
+    assert_eq!(e.class(), TerminationClass::ResourceLimit);
+    assert_eq!(out, "");
+    // The `Err` message of the `Result` form.
+    let m = module(
+        vec![func(
+            "f",
+            string(),
+            4,
+            vec![
+                load(0, 0),
+                native(OPEN, 0, 1, 1),
+                payload(2, 1, 1),
+                native(ERROR_MESSAGE, 2, 1, 3),
+                ret(3),
+            ],
+        )],
+        &["f"],
+    );
+    assert_eq!(
+        str_of(&exec_with(&m, 0, &slots(0)).0),
+        "resource table is full"
+    );
+}
+
+#[test]
+fn one_slot_is_reused_with_a_new_generation() {
+    // open f (raw); open g → full; close f; open h (raw) → reuses the slot; writing through the old f handle is
+    // `Err` (stale generation) and has no effect.
+    let m = module(
+        vec![func(
+            "f",
+            int(),
+            12,
+            vec![
+                load(0, 0),
+                native(OPEN_RAW, 0, 1, 1),
+                load(2, 1),
+                native(OPEN, 2, 1, 3),
+                tag(4, 3), // 1 (full)
+                native(CLOSE, 1, 1, 5),
+                load(6, 2),
+                native(OPEN_RAW, 6, 1, 7),
+                mv(8, 1),
+                load(9, 3),
+                native(WRITE, 8, 2, 10),
+                tag(11, 10), // 1 (stale)
+                Instr::IntArith {
+                    op: pura_bytecode::NumBinOp::Add,
+                    dst: r(11),
+                    a: r(11),
+                    b: r(4),
+                },
+                ret(11),
+            ],
+        )],
+        &["f", "g", "h", "x"],
+    );
+    let (res, out) = exec_with(&m, 0, &slots(1));
+    assert_eq!(int_of(&res), 2);
+    assert_eq!(out, "open f\nclose f\nopen h\n");
+}
+
+#[test]
+fn failed_acquisition_rolls_the_reservation_back() {
+    // With one slot, a failed `Result` acquisition does not leak it: the next acquisition succeeds.
+    let m = module(
+        vec![func(
+            "f",
+            string(),
+            6,
+            vec![
+                load(0, 0),
+                native(OPEN, 0, 1, 1),
+                load(2, 1),
+                native(OPEN_RAW, 2, 1, 3),
+                payload(4, 1, 1),
+                native(ERROR_MESSAGE, 4, 1, 5),
+                ret(5),
+            ],
+        )],
+        &["fail-open", "g"],
+    );
+    let (res, out) = exec_with(&m, 0, &slots(1));
+    assert_eq!(str_of(&res), "cannot open fail-open");
+    assert_eq!(out, "open g\n");
+    // The `Option` form is `None`; the raw form is a controlled panic.
+    let (res, out) = acquire_tag(OPEN_OPT, "fail-open", &slots(1));
+    assert_eq!((int_of(&res), out.as_str()), (0, ""));
+    let m = module(
+        vec![func(
+            "f",
+            unit(),
+            2,
+            vec![load(0, 0), native(OPEN_RAW, 0, 1, 1), ret_unit()],
+        )],
+        &["fail-open"],
+    );
+    let e = exec_with(&m, 0, &slots(1)).0.unwrap_err();
+    assert_eq!(e, VmError::AcquisitionFailed { func: 0, pc: 1 });
+    assert_eq!(e.class(), TerminationClass::ControlledPanic);
+}
+
+// ---- Closure entries --------------------------------------------------------------------------------------------------
+
+#[test]
+fn closure_entries_run_last_in_first_out_with_their_captures() {
+    // Entry 1 prints its capture (taken at registration); entry 2 prints a constant. Registration order 1, 2; runs
+    // 2, then 1. The register captured by entry 1 is overwritten before the runs.
+    let printer_capture = {
+        let mut f = closure(
+            2,
+            vec![
+                Instr::GetCapture { dst: r(0), idx: 0 },
+                native(PRINT, 0, 1, 1),
+                ret_unit(),
+            ],
+        );
+        f.captures = vec![pura_bytecode::CaptureSlot {
+            kind: pura_bytecode::CaptureKind::Value,
+            ty: string(),
+        }];
+        f
+    };
+    let printer_const = closure(2, vec![load(0, 1), native(PRINT, 0, 1, 1), ret_unit()]);
+    let m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                2,
+                vec![
+                    load(0, 0),
+                    push_closure(1, vec![r(0)]),
+                    push_closure(2, vec![]),
+                    load(0, 2),
+                    run(1),
+                    run(1),
+                    ret_unit(),
+                ],
+            ),
+            printer_capture,
+            printer_const,
+        ],
+        &["captured", "second", "overwritten"],
+    );
+    let (res, out) = exec(&m);
+    assert!(matches!(res, Ok(Value::Unit)));
+    assert_eq!(out, "second\ncaptured\n");
+}
+
+// ---- Live-entry limit -------------------------------------------------------------------------------------------------
+
+fn entries(n: u32) -> Limits {
+    Limits {
+        max_cleanup_entries: n,
+        ..Limits::default()
+    }
+}
+
+#[test]
+fn live_entries_are_bounded_before_registration() {
+    // Two nested disposal entries.
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            3,
+            vec![
+                load(0, 0),
+                native(LOCK, 0, 1, 1),
+                push_dispose(1, LOCK_TY),
+                push_dispose(1, LOCK_TY),
+                run(2),
+                run(2),
+                ret_unit(),
+            ],
+        )],
+        &["a"],
+    );
+    // Limit 2 (exact): both run (the second disposal of the same handle is stale and silent).
+    let (res, out) = exec_with(&m, 0, &entries(2));
+    assert!(matches!(res, Ok(Value::Unit)));
+    assert_eq!(out, "lock a\nunlock a\n");
+    // Limit 1: the second registration is refused; a resource-limit termination runs no cleanup.
+    let (res, out) = exec_with(&m, 0, &entries(1));
+    let e = res.unwrap_err();
+    assert_eq!(e, VmError::CleanupEntriesExceeded { max: 1 });
+    assert_eq!(e.class(), TerminationClass::ResourceLimit);
+    assert_eq!(out, "lock a\n");
+    // Limit 0: the first registration is refused.
+    let (res, out) = exec_with(&m, 0, &entries(0));
+    assert_eq!(res.unwrap_err(), VmError::CleanupEntriesExceeded { max: 0 });
+    assert_eq!(out, "lock a\n");
+    // A closure registration is refused the same way (before its instance is built).
+    let m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                1,
+                vec![push_closure(1, vec![]), run(0), ret_unit()],
+            ),
+            closure(1, vec![ret_unit()]),
+        ],
+        &[],
+    );
+    assert_eq!(
+        exec_with(&m, 0, &entries(0)).0.unwrap_err(),
+        VmError::CleanupEntriesExceeded { max: 0 }
+    );
+    assert!(matches!(exec_with(&m, 0, &entries(1)).0, Ok(Value::Unit)));
+}
+
+#[test]
+fn a_running_cleanup_closure_is_still_live() {
+    // main registers closure C and runs it; C registers and runs its own disposal entry. While C runs, its own entry
+    // is live: with limit 1 the inner registration is refused; with limit 2 it succeeds.
+    let inner = closure(
+        3,
+        vec![
+            load(0, 0),
+            native(LOCK, 0, 1, 1),
+            push_dispose(1, LOCK_TY),
+            run(2),
+            ret_unit(),
+        ],
+    );
+    let m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                1,
+                vec![push_closure(1, vec![]), run(0), ret_unit()],
+            ),
+            inner,
+        ],
+        &["a"],
+    );
+    let (res, out) = exec_with(&m, 0, &entries(1));
+    assert_eq!(res.unwrap_err(), VmError::CleanupEntriesExceeded { max: 1 });
+    assert_eq!(out, "lock a\n");
+    let (res, out) = exec_with(&m, 0, &entries(2));
+    assert!(matches!(res, Ok(Value::Unit)));
+    assert_eq!(out, "lock a\nunlock a\n");
+    // After the run completes, the count is back to zero: the same sequence twice in a row fits limit 2.
+    let mut twice = m.clone();
+    twice.functions[0].code = vec![
+        push_closure(1, vec![]),
+        run(0),
+        push_closure(1, vec![]),
+        run(0),
+        ret_unit(),
+    ];
+    let (res, out) = exec_with(&twice, 0, &entries(2));
+    assert!(matches!(res, Ok(Value::Unit)));
+    assert_eq!(out, "lock a\nunlock a\nlock a\nunlock a\n");
+}
+
+// ---- Error aggregation ------------------------------------------------------------------------------------------------
+
+/// error("p") ⊕ error("s"), then native `n` (a count) of the result.
+fn appended_count(n: u32, limits: &Limits) -> i64 {
+    let m = module(
+        vec![func(
+            "f",
+            int(),
+            6,
+            vec![
+                load(0, 0),
+                native(ERROR, 0, 1, 1),
+                load(2, 1),
+                native(ERROR, 2, 1, 3),
+                Instr::ErrAppend {
+                    dst: r(4),
+                    primary: r(1),
+                    secondary: r(3),
+                },
+                native(n, 4, 1, 5),
+                ret(5),
+            ],
+        )],
+        &["p", "s"],
+    );
+    int_of(&exec_with(&m, 0, limits).0)
+}
+
+#[test]
+fn error_aggregation_respects_the_secondary_and_weight_limits() {
+    let d = Limits::default();
+    assert_eq!(appended_count(SECONDARY_COUNT, &d), 1);
+    assert_eq!(appended_count(OMITTED_COUNT, &d), 0);
+    // No secondary may be stored: it is counted as omitted, never silently dropped.
+    let zero = Limits {
+        max_error_secondaries: 0,
+        ..Limits::default()
+    };
+    assert_eq!(appended_count(SECONDARY_COUNT, &zero), 0);
+    assert_eq!(appended_count(OMITTED_COUNT, &zero), 1);
+    // Weight: the appended value would weigh 2; limit 1 omits it, limit 2 (exact) stores it.
+    let w = |n: u64| Limits {
+        max_error_weight: n,
+        ..Limits::default()
+    };
+    assert_eq!(appended_count(SECONDARY_COUNT, &w(1)), 0);
+    assert_eq!(appended_count(OMITTED_COUNT, &w(1)), 1);
+    assert_eq!(appended_count(SECONDARY_COUNT, &w(2)), 1);
+    assert_eq!(appended_count(OMITTED_COUNT, &w(2)), 0);
+}
+
+// ---- Limit configuration ----------------------------------------------------------------------------------------------
+
+#[test]
+fn v6_limits_have_validated_ranges() {
+    type Set = fn(&mut Limits, u64);
+    let cases: [(&str, Set, u64, u64); 5] = [
+        (
+            "max_cleanup_entries",
+            |l, v| l.max_cleanup_entries = v as u32,
+            0,
+            u64::from(limits::MAX_SUPPORTED_CLEANUP_ENTRIES),
+        ),
+        (
+            "max_error_secondaries",
+            |l, v| l.max_error_secondaries = v as u32,
+            0,
+            u64::from(limits::MAX_SUPPORTED_ERROR_SECONDARIES),
+        ),
+        (
+            "max_error_weight",
+            |l, v| l.max_error_weight = v,
+            1,
+            limits::MAX_SUPPORTED_ERROR_WEIGHT,
+        ),
+        (
+            "max_report_secondaries",
+            |l, v| l.max_report_secondaries = v as u32,
+            0,
+            u64::from(limits::MAX_SUPPORTED_REPORT_SECONDARIES),
+        ),
+        (
+            "max_handle_slots",
+            |l, v| l.max_handle_slots = v as u32,
+            0,
+            u64::from(limits::MAX_SUPPORTED_HANDLE_SLOTS),
+        ),
+    ];
+    for (what, set, min, max) in cases {
+        for ok in [min, max] {
+            let mut l = Limits::default();
+            set(&mut l, ok);
+            assert_eq!(l.validate(), Ok(()), "{what} = {ok}");
+        }
+        let mut l = Limits::default();
+        set(&mut l, max + 1);
+        assert_eq!(
+            l.validate(),
+            Err(VmError::UnsupportedLimit {
+                what,
+                configured: max + 1,
+                supported_max: max,
+            })
+        );
+    }
+    let l = Limits {
+        max_error_weight: 0,
+        ..Limits::default()
+    };
+    assert_eq!(
+        l.validate(),
+        Err(VmError::UnsupportedLimit {
+            what: "max_error_weight",
+            configured: 0,
+            supported_max: limits::MAX_SUPPORTED_ERROR_WEIGHT,
+        })
+    );
+    // The defaults.
+    let d = Limits::default();
+    assert_eq!(
+        (
+            d.max_cleanup_entries,
+            d.max_error_secondaries,
+            d.max_error_weight,
+            d.max_report_secondaries,
+            d.max_handle_slots
+        ),
+        (65_536, 64, 4096, 64, 65_536)
+    );
+}
+
+#[test]
+fn unsupported_limits_are_rejected_before_execution() {
+    // The module's first instruction would print; nothing is written.
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            2,
+            vec![load(0, 0), native(PRINT, 0, 1, 1), ret_unit()],
+        )],
+        &["effect"],
+    );
+    let bad = Limits {
+        max_handle_slots: limits::MAX_SUPPORTED_HANDLE_SLOTS + 1,
+        ..Limits::default()
+    };
+    let (res, out) = exec_with(&m, 0, &bad);
+    assert!(matches!(
+        res,
+        Err(VmError::UnsupportedLimit {
+            what: "max_handle_slots",
+            ..
+        })
+    ));
+    assert_eq!(out, "");
+    // The public entry point validates too.
+    let host = NativeHost::conformance();
+    let reg = host.registry();
+    let v = verify(&m, &reg).unwrap();
+    let mut out = Vec::new();
+    assert!(matches!(
+        crate::run(&v, &host, &mut out, &bad),
+        Err(VmError::UnsupportedLimit { .. })
+    ));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_module_verified_against_the_conformance_catalog_cannot_run_on_the_standard_host() {
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            3,
+            vec![
+                load(0, 0),
+                native(LOCK, 0, 1, 1),
+                push_dispose(1, LOCK_TY),
+                run(2),
+                ret_unit(),
+            ],
+        )],
+        &["a"],
+    );
+    let reg = NativeHost::conformance().registry();
+    let v = verify(&m, &reg).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(
+        execute(
+            &v,
+            &NativeHost::standard(),
+            FuncIdx(0),
+            &[],
+            &mut out,
+            &Limits::default()
+        )
+        .unwrap_err(),
+        VmError::NativeRegistryMismatch
+    );
+    assert!(out.is_empty());
+}

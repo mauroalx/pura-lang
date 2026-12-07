@@ -21,15 +21,16 @@ use std::io::Write;
 use std::rc::Rc;
 
 use pura_bytecode::{
-    ops, ops::ArithError, ClosedArg, ClosedEntry, CmpOp, FuncIdx, FuncTypeEntry, FunctionKind,
-    InstanceEntry, Instr, PrimTy, Reg, TypeExpr, TypeRef, TypeResolver, ValTy, Verified,
+    ops, ops::ArithError, BytecodeModule, ClosedArg, ClosedEntry, CmpOp, FuncIdx, FuncTypeEntry,
+    FunctionKind, InstanceEntry, Instr, PrimTy, Reg, TypeExpr, TypeRef, TypeResolver, ValTy,
+    Verified,
 };
 
 use crate::error::VmError;
-use crate::frame::{ExecState, Frame};
+use crate::frame::{CleanupEntry, ExecState, Frame, FrameKind};
 use crate::heap::Obj;
 use crate::limits::Limits;
-use crate::native::{NativeFailure, NativeHost};
+use crate::native::{NativeCtx, NativeFailure, NativeHost};
 use crate::value::{
     extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite,
     FuncValue, Value,
@@ -213,7 +214,7 @@ fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
     }
 }
 
-fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32) -> VmError {
+fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32, max_steps: u64) -> VmError {
     match e {
         NativeFailure::OutputWrite => VmError::OutputWriteFailed { func, pc },
         NativeFailure::NotPrintable { found } => VmError::NotPrintable { func, pc, found },
@@ -224,6 +225,11 @@ fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32) -> VmError {
             found,
         },
         NativeFailure::FormatLimitExceeded => VmError::FormatLimitExceeded { func, pc },
+        NativeFailure::StepBudget => VmError::StepBudgetExceeded { max: max_steps },
+        NativeFailure::ArgumentContract => VmError::NativeArgumentContract { func, pc },
+        NativeFailure::ResourceTableExhausted => VmError::ResourceTableExhausted { func, pc },
+        NativeFailure::AcquisitionFailed => VmError::AcquisitionFailed { func, pc },
+        NativeFailure::ResourceStale => VmError::ResourceStale { func, pc },
     }
 }
 
@@ -349,7 +355,9 @@ pub(crate) fn execute(
         }
     }
 
-    let mut state = ExecState::new();
+    // The v6 limits are validated before anything executes (never clamped).
+    limits.validate()?;
+    let mut state = ExecState::with_handle_slots(limits.max_handle_slots);
     let mut frame0 = Frame::new(entry, entry_fn.num_registers, Reg(0), limits)?;
     for (i, v) in args.iter().enumerate() {
         frame0.write(Reg(i as u32), v.clone());
@@ -653,23 +661,10 @@ pub(crate) fn execute(
                 }
                 // Dispatch generically via the host (no per-native dispatcher change, no print
                 // opcode). A missing implementation is a controlled error, never a silent success.
-                let result = match host.call(
-                    native.0 as usize,
-                    &argvals,
-                    &module.type_defs,
-                    instances,
-                    out,
-                ) {
-                    None => {
-                        return Err(VmError::NativeNotFound {
-                            func: func_id,
-                            pc: pcu,
-                            native: native.0,
-                        })
-                    }
-                    Some(Err(fail)) => return Err(native_fail_to_vm(fail, func_id, pcu)),
-                    Some(Ok(v)) => v,
-                };
+                let result = call_native(
+                    host, verified, module, instances, &mut state, out, limits, native.0, &argvals,
+                    func_id, pcu,
+                )?;
                 let f = top(&mut state);
                 f.write(dst, result);
                 f.pc += 1;
@@ -731,7 +726,20 @@ pub(crate) fn execute(
                         });
                     }
                 }
+                // A frame never returns with registered cleanup entries (verified; checked defensively).
+                let base = state.stack.last().map_or(0, |f| f.cleanup_base);
+                if state.cleanups.len() > base {
+                    return Err(VmError::CleanupStructure {
+                        func: func_id,
+                        pc: pcu,
+                        what: "return with registered cleanup entries",
+                    });
+                }
                 let finished = state.pop().expect("returning frame"); // releases its references
+                if !matches!(finished.kind, FrameKind::Ordinary) {
+                    // A cleanup closure completed: its entry is no longer live.
+                    state.live_entries = state.live_entries.saturating_sub(1);
+                }
                 if state.stack.is_empty() {
                     // The entry frame returned → execution ends with its result.
                     return Ok(result);
@@ -1132,82 +1140,163 @@ pub(crate) fn execute(
                 targs,
                 caps,
             } => {
-                // `1 + n_caps + n_targs` steps (the base step is already charged), checked before any work.
-                state.steps = state
-                    .steps
-                    .saturating_add(caps.len() as u64)
-                    .saturating_add(targs.len() as u64);
+                let fv = build_closure(
+                    verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
+                    limits,
+                )?;
+                let f = top(&mut state);
+                f.write(dst, Value::Func(fv));
+                f.pc += 1;
+            }
+            // ---- Cleanup and errors (v6) -------------------------------------------------------------
+            Instr::CleanupPushClosure { func, targs, caps } => {
+                // `max_cleanup_entries` is checked before the closure instance is allocated. The instance is then built
+                // exactly as by `MakeClosure` (same charges, environment and signature identity) and stored in the
+                // frame's new cleanup entry — never in a register.
+                check_cleanup_capacity(&state, limits)?;
+                let fv = build_closure(
+                    verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
+                    limits,
+                )?;
+                register_cleanup(&mut state, CleanupEntry::Closure(fv), limits)?;
+                top(&mut state).pc += 1;
+            }
+            Instr::CleanupPushDispose { handle, ty } => {
+                let h = match top(&mut state).read(handle, pcu)? {
+                    Value::Handle(h) if h.ty == ty => *h,
+                    _ => {
+                        return Err(VmError::CleanupStructure {
+                            func: func_id,
+                            pc: pcu,
+                            what: "disposal operand is not a handle of the entry's type",
+                        })
+                    }
+                };
+                let sig = host.handle_type(ty).ok_or(VmError::CleanupStructure {
+                    func: func_id,
+                    pc: pcu,
+                    what: "disposal of an undeclared handle type",
+                })?;
+                register_cleanup(
+                    &mut state,
+                    CleanupEntry::Dispose {
+                        handle: h,
+                        disposer: sig.disposer,
+                        fallible: sig.fallible,
+                    },
+                    limits,
+                )?;
+                top(&mut state).pc += 1;
+            }
+            Instr::CleanupRun { dst, ctx } => {
+                // The frame's most recent entry is removed **before** it runs (it can never run again).
+                let base = state.stack.last().map_or(0, |f| f.cleanup_base);
+                if state.cleanups.len() <= base {
+                    return Err(VmError::CleanupStructure {
+                        func: func_id,
+                        pc: pcu,
+                        what: "cleanup run with no registered entry",
+                    });
+                }
+                let entry = state.cleanups.pop().expect("non-empty frame segment");
+                let ctx_err = match ctx {
+                    None => None,
+                    Some(r) => match top(&mut state).read(r, pcu)? {
+                        Value::Error(e) => Some(Rc::clone(e)),
+                        _ => {
+                            return Err(VmError::CleanupStructure {
+                                func: func_id,
+                                pc: pcu,
+                                what: "cleanup-run context is not an Error",
+                            })
+                        }
+                    },
+                };
+                match entry {
+                    CleanupEntry::Closure(fv) => {
+                        // A zero-argument call of the closure; the result goes to `dst` when it returns.
+                        state.steps = state.steps.saturating_add(fv.n_targs() as u64);
+                        if state.steps > limits.max_steps {
+                            return Err(VmError::StepBudgetExceeded {
+                                max: limits.max_steps,
+                            });
+                        }
+                        let target = module
+                            .functions
+                            .get(fv.func as usize)
+                            .filter(|t| {
+                                t.kind == FunctionKind::ClosureBody && t.params_ty.is_empty()
+                            })
+                            .ok_or(VmError::CleanupStructure {
+                                func: func_id,
+                                pc: pcu,
+                                what: "cleanup entry is not a zero-parameter closure body",
+                            })?;
+                        top(&mut state).pc = pc + 1;
+                        let mut frame =
+                            Frame::new(FuncIdx(fv.func), target.num_registers, dst, limits)?;
+                        frame.tenv = fv.targs.clone();
+                        frame.callee = Some(fv);
+                        frame.kind = FrameKind::CleanupNormal { ctx: ctx_err };
+                        state.push(frame, limits)?;
+                    }
+                    CleanupEntry::Dispose {
+                        handle, disposer, ..
+                    } => {
+                        let result = call_native(
+                            host,
+                            verified,
+                            module,
+                            instances,
+                            &mut state,
+                            out,
+                            limits,
+                            disposer,
+                            &[Value::Handle(handle)],
+                            func_id,
+                            pcu,
+                        );
+                        // The entry completed (successfully or not); a failure propagates as the runtime error it is.
+                        state.live_entries = state.live_entries.saturating_sub(1);
+                        let v = result?;
+                        let _ = ctx_err;
+                        let f = top(&mut state);
+                        f.write(dst, v);
+                        f.pc += 1;
+                    }
+                }
+            }
+            Instr::ErrAppend {
+                dst,
+                primary,
+                secondary,
+            } => {
+                let f = state.stack.last().expect("current frame");
+                let (Value::Error(p), Value::Error(c)) =
+                    (f.read(primary, pcu)?, f.read(secondary, pcu)?)
+                else {
+                    return Err(VmError::CleanupStructure {
+                        func: func_id,
+                        pc: pcu,
+                        what: "error aggregation operand is not an Error",
+                    });
+                };
+                let (p, c) = (Rc::clone(p), Rc::clone(c));
+                // `1 + s` steps (the secondaries copied), charged before the allocation.
+                state.steps = state.steps.saturating_add(p.copy_cost());
                 if state.steps > limits.max_steps {
                     return Err(VmError::StepBudgetExceeded {
                         max: limits.max_steps,
                     });
                 }
-                let body = module
-                    .functions
-                    .get(func.0 as usize)
-                    .expect("verified: make-closure target in range");
-                if body.kind != FunctionKind::ClosureBody {
-                    return Err(VmError::NotCallable {
-                        func: func_id,
-                        pc: pcu,
-                        found: ValTy::Unit,
-                    });
-                }
-                // A generic closure body's type arguments are resolved once, at creation, in the current environment
-                // (L13, charged to the global step budget); they become the closure's stored environment, shared by
-                // every activation of the instance. Its signature identity `Sig(b, σ)` was interned by verification
-                // and is only looked up (an absent identity fails closed).
-                let (sig, tenv) = if targs.is_empty() {
-                    let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
-                        func: func_id,
-                        pc: pcu,
-                    })?;
-                    (sig, None)
-                } else {
-                    let mut meter = ResolveMeter::new(func_id, pcu);
-                    let ExecState { stack, steps, .. } = &mut state;
-                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                    let mut env = Vec::with_capacity(targs.len());
-                    for t in &targs {
-                        env.push(resolve_arg(
-                            t,
-                            caller_tenv,
-                            &resolver,
-                            &mut meter,
-                            steps,
-                            limits,
-                        )?);
-                    }
-                    let sig =
-                        verified
-                            .instance_sig(func, &env)
-                            .ok_or(VmError::InstanceNotFound {
-                                func: func_id,
-                                pc: pcu,
-                            })?;
-                    (sig, Some(Rc::new(env)))
-                };
-                // The captured values, copied from definitely initialized registers (verified), in slot order.
-                let mut captured = Vec::with_capacity(caps.len());
-                {
-                    let f = state.stack.last().expect("current frame");
-                    for r in &caps {
-                        captured.push(f.read(*r, pcu)?.clone());
-                    }
-                }
-                // Every evaluation allocates a new instance, including the zero-capture case (the object-id space
-                // is exhausted only after 2^64 allocations, as for composites).
-                let env = Obj::new(captured);
-                let f = top(&mut state);
-                f.write(
-                    dst,
-                    Value::Func(FuncValue {
-                        func: func.0,
-                        sig,
-                        targs: tenv,
-                        env: Some(env),
-                    }),
+                let v = crate::resources::ErrorObj::append(
+                    &p,
+                    &c,
+                    limits.max_error_secondaries,
+                    limits.max_error_weight,
                 );
+                let f = top(&mut state);
+                f.write(dst, Value::Error(Rc::new(v)));
                 f.pc += 1;
             }
             Instr::GetCapture { dst, idx } => {
@@ -1313,6 +1402,164 @@ fn construction_type(
 }
 
 /// The running frame and the global step counter, borrowed together (same invariant as [`top`]).
+/// Calls native `idx` with `args` through the host, in a context carrying the native's return type resolved for this
+/// module, the run's handle table, the limits and the step counter (v6). A missing implementation or an unresolved
+/// return type is a controlled error, never a silent success.
+#[allow(clippy::too_many_arguments)]
+fn call_native(
+    host: &NativeHost,
+    verified: &Verified,
+    module: &BytecodeModule,
+    instances: &[ClosedEntry],
+    state: &mut ExecState,
+    out: &mut dyn Write,
+    limits: &Limits,
+    idx: u32,
+    args: &[Value],
+    func_id: u32,
+    pcu: u32,
+) -> Result<Value, VmError> {
+    let ret = verified
+        .native_ret(idx as usize)
+        .ok_or(VmError::NativeNotFound {
+            func: func_id,
+            pc: pcu,
+            native: idx,
+        })?;
+    let ExecState { handles, steps, .. } = state;
+    let mut ctx = NativeCtx {
+        type_defs: &module.type_defs,
+        instances,
+        out,
+        ret,
+        handles,
+        limits,
+        steps,
+    };
+    match host.call(idx as usize, args, &mut ctx) {
+        None => Err(VmError::NativeNotFound {
+            func: func_id,
+            pc: pcu,
+            native: idx,
+        }),
+        Some(Err(fail)) => Err(native_fail_to_vm(fail, func_id, pcu, limits.max_steps)),
+        Some(Ok(v)) => Ok(v),
+    }
+}
+
+/// Builds a new closure instance of the closure body `func` (shared by `MakeClosure` and `CleanupPushClosure`):
+/// charges `n_caps + n_targs` steps first, resolves a generic body's type arguments in the current environment (L13)
+/// and looks its signature identity up (never created), then copies the capture operands.
+#[allow(clippy::too_many_arguments)]
+fn build_closure(
+    verified: &Verified,
+    module: &BytecodeModule,
+    resolver: &TypeResolver,
+    state: &mut ExecState,
+    func: FuncIdx,
+    targs: &[TypeExpr],
+    caps: &[Reg],
+    func_id: u32,
+    pcu: u32,
+    limits: &Limits,
+) -> Result<FuncValue, VmError> {
+    // `1 + n_caps + n_targs` steps (the base step is already charged), checked before any work.
+    state.steps = state
+        .steps
+        .saturating_add(caps.len() as u64)
+        .saturating_add(targs.len() as u64);
+    if state.steps > limits.max_steps {
+        return Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        });
+    }
+    let body = module
+        .functions
+        .get(func.0 as usize)
+        .expect("verified: make-closure target in range");
+    if body.kind != FunctionKind::ClosureBody {
+        return Err(VmError::NotCallable {
+            func: func_id,
+            pc: pcu,
+            found: ValTy::Unit,
+        });
+    }
+    // A generic closure body's type arguments are resolved once, at creation, in the current environment
+    // (L13, charged to the global step budget); they become the closure's stored environment, shared by
+    // every activation of the instance. Its signature identity `Sig(b, σ)` was interned by verification
+    // and is only looked up (an absent identity fails closed).
+    let (sig, tenv) = if targs.is_empty() {
+        let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
+            func: func_id,
+            pc: pcu,
+        })?;
+        (sig, None)
+    } else {
+        let mut meter = ResolveMeter::new(func_id, pcu);
+        let ExecState { stack, steps, .. } = state;
+        let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+        let mut env = Vec::with_capacity(targs.len());
+        for t in targs {
+            env.push(resolve_arg(
+                t,
+                caller_tenv,
+                resolver,
+                &mut meter,
+                steps,
+                limits,
+            )?);
+        }
+        let sig = verified
+            .instance_sig(func, &env)
+            .ok_or(VmError::InstanceNotFound {
+                func: func_id,
+                pc: pcu,
+            })?;
+        (sig, Some(Rc::new(env)))
+    };
+    // The captured values, copied from definitely initialized registers (verified), in slot order.
+    let mut captured = Vec::with_capacity(caps.len());
+    {
+        let f = state.stack.last().expect("current frame");
+        for r in caps {
+            captured.push(f.read(*r, pcu)?.clone());
+        }
+    }
+    // Every evaluation allocates a new instance, including the zero-capture case (the object-id space
+    // is exhausted only after 2^64 allocations, as for composites).
+    let env = Obj::new(captured);
+    Ok(FuncValue {
+        func: func.0,
+        sig,
+        targs: tenv,
+        env: Some(env),
+    })
+}
+
+/// Registers a cleanup entry for the current frame (v6), after checking `max_cleanup_entries` — before anything is
+/// allocated.
+fn register_cleanup(
+    state: &mut ExecState,
+    entry: CleanupEntry,
+    limits: &Limits,
+) -> Result<(), VmError> {
+    check_cleanup_capacity(state, limits)?;
+    state.live_entries += 1;
+    state.cleanups.push(entry);
+    Ok(())
+}
+
+/// `max_cleanup_entries` bounds the live entries of the whole execution (registered or running), checked before an
+/// entry — or anything it holds — is allocated.
+fn check_cleanup_capacity(state: &ExecState, limits: &Limits) -> Result<(), VmError> {
+    if state.live_entries >= u64::from(limits.max_cleanup_entries) {
+        return Err(VmError::CleanupEntriesExceeded {
+            max: limits.max_cleanup_entries,
+        });
+    }
+    Ok(())
+}
+
 fn top_and_steps(state: &mut ExecState) -> (&mut Frame, &mut u64) {
     let ExecState { stack, steps, .. } = state;
     (
@@ -1842,6 +2089,7 @@ mod tests {
                     payloads: vec![TypeExpr::Prim(PrimTy::Int)],
                 },
             ],
+            intrinsic: None,
         });
         let k7 = m.consts.intern(Const::Int(7));
         let k0 = m.consts.intern(Const::Int(0));
@@ -1958,10 +2206,10 @@ mod tests {
             "bad",
             pura_bytecode::NativeSig {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
-                ret: pura_bytecode::ValTy::Unit,
+                ret: pura_bytecode::NativeRet::Val(pura_bytecode::ValTy::Unit),
                 arg_caps: pura_bytecode::CapabilityBits::empty(),
             },
-            |_args, _type_defs, _instances, _out| Ok(Value::Int(1)), // returns Int, contract says Unit
+            |_args, _ctx: &mut crate::native::NativeCtx<'_>| Ok(Value::Int(1)), // returns Int, contract says Unit
         );
         let mut m = BytecodeModule::new();
         let mut f = FunctionChunk::new("main", 0);
@@ -2173,15 +2421,13 @@ mod tests {
             "track",
             pura_bytecode::NativeSig {
                 arity: pura_bytecode::NativeArity::AtLeast(0),
-                ret: pura_bytecode::ValTy::Unit,
+                ret: pura_bytecode::NativeRet::Val(pura_bytecode::ValTy::Unit),
                 arg_caps: pura_bytecode::CapabilityBits::empty(),
             },
-            move |_args,
-                  _type_defs: &[pura_bytecode::TypeDef],
-                  _instances: &[pura_bytecode::ClosedEntry],
-                  out: &mut dyn std::io::Write| {
+            move |_args, ctx: &mut crate::native::NativeCtx<'_>| {
                 calls_c.set(calls_c.get() + 1);
-                out.write_all(b"SIDE_EFFECT")
+                ctx.out
+                    .write_all(b"SIDE_EFFECT")
                     .map_err(|_| crate::native::NativeFailure::OutputWrite)?;
                 Ok(Value::Unit)
             },

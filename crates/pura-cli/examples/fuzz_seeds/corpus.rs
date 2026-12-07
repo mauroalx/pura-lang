@@ -1,4 +1,4 @@
-//! The format-v5 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
+//! The format-v6 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
 //! public conformance programs, compiled with the production pipeline and encoded. Generation is
 //! deterministic (the compiler is), so the corpus is reproduced from source instead of being stored as
 //! binary files. Shared by the `fuzz_seeds` example (which writes the files) and its integration test.
@@ -50,13 +50,13 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Seed file name for a program path: `v5_<file stem>.bc`.
+/// Seed file name for a program path: `v6_<file stem>.bc`.
 pub fn seed_name(program: &str) -> String {
     let stem = Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .expect("program path has a UTF-8 file stem");
-    format!("v5_{stem}.bc")
+    format!("v6_{stem}.bc")
 }
 
 /// Compiles one program to encoded bytecode. The module is named by its file name only, so the bytes do
@@ -213,7 +213,7 @@ fn shared_closed_dag() -> BytecodeModule {
     m
 }
 
-/// The malformed and boundary families of the v5 corpus, with their required outcome.
+/// The malformed and boundary families of the v6 corpus, with their required outcome.
 pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
     let ret = Instr::Return { src: None };
     let load = Instr::LoadConst {
@@ -531,6 +531,6 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         Expect::Verify("none"),
     ));
     out.into_iter()
-        .map(|(n, b, e)| (format!("v5m_{n}.bc"), b, e))
+        .map(|(n, b, e)| (format!("v6m_{n}.bc"), b, e))
         .collect()
 }

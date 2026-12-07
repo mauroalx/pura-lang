@@ -1,5 +1,5 @@
-//! The format-v5 fuzz seed corpus (`examples/fuzz_seeds`) is generated deterministically from public
-//! conformance programs, matches the tracked manifest, and exercises the v5 paths the bytecode fuzz
+//! The format-v6 fuzz seed corpus (`examples/fuzz_seeds`) is generated deterministically from public
+//! conformance programs, matches the tracked manifest, and exercises the v5 and v6 paths the bytecode fuzz
 //! targets need: generic definitions, applied instances, open-type tables, call type arguments, the
 //! value-polymorphic opcodes, verifier acceptance and rejection, and execution.
 
@@ -31,7 +31,7 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
     sorted.sort();
     assert_eq!(
         sorted,
-        manifest_names("fuzz/seeds/v5-corpus.sha256"),
+        manifest_names("fuzz/seeds/v6-corpus.sha256"),
         "manifest lists exactly the generated seeds"
     );
     assert_eq!(
@@ -41,7 +41,7 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
 }
 
 #[test]
-fn corpus_exercises_the_v5_paths() {
+fn corpus_exercises_the_v5_and_v6_paths() {
     let (mut generic_defs, mut applied, mut open_tables, mut targs) = (0, 0, 0, 0);
     let (mut value_eq, mut value_cmp, mut composite_eq, mut open_constructions) = (0, 0, 0, 0);
     let (mut verified, mut ran, mut rejected, mut refused) = (0, 0, 0, 0);
@@ -51,7 +51,7 @@ fn corpus_exercises_the_v5_paths() {
     let programs = corpus::generate()
         .unwrap()
         .into_iter()
-        .filter(|(n, _)| n.starts_with("v5_"));
+        .filter(|(n, _)| n.starts_with("v6_"));
     for (name, bytes) in programs {
         let m = decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode {e:?}"));
         assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
@@ -110,7 +110,7 @@ fn corpus_exercises_the_v5_paths() {
         let reg = host.registry();
         match verify(&m, &reg) {
             Err(e) => {
-                assert_eq!(name, "v5_generic_prohibited_growth.bc", "{name}: {e}");
+                assert_eq!(name, "v6_generic_prohibited_growth.bc", "{name}: {e}");
                 rejected += 1;
             }
             Ok(v) => {
@@ -118,7 +118,7 @@ fn corpus_exercises_the_v5_paths() {
                 match run(&v, &host, &mut std::io::sink(), &Limits::default()) {
                     Ok(_) => ran += 1,
                     Err(VmError::UnsupportedGenerics { .. }) => {
-                        assert_eq!(name, "v5_generic_entry_point_unsupported.bc");
+                        assert_eq!(name, "v6_generic_entry_point_unsupported.bc");
                         refused += 1;
                     }
                     Err(e) => panic!("{name}: run {e}"),
@@ -176,24 +176,22 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
     }
 }
 
-/// The historical format-v4 corpus is retained as rejection seeds in `fuzz/seeds/v4-rejection/`, stored as
-/// hex text (`<seed>.bc.hex`, materialized with `xxd -r -p`; the original manifest lists the binary files). The
-/// active pipeline accepts only v5, so every one of them stops at the version check.
-#[test]
-fn retained_v4_seeds_are_rejected_by_version() {
-    let dir = corpus::repo_root().join("fuzz/seeds/v4-rejection");
+/// The historical generated corpora are retained as rejection seeds, stored as hex text (`<seed>.bc.hex`,
+/// materialized with `xxd -r -p`; each original manifest lists the binary files): format v4 in
+/// `fuzz/seeds/v4-rejection/` and format v5 (the program seeds) in `fuzz/seeds/v5-rejection/`. The active
+/// pipeline accepts only v6, so every one of them stops at the version check with the exact found version.
+fn assert_retained_seeds_rejected(dir: &str, manifest: &str, version: u16, count: usize) {
+    let dir = corpus::repo_root().join(dir);
     let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .expect("v4 rejection seeds")
+        .expect("retained rejection seeds")
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter_map(|n| n.strip_suffix(".hex").map(str::to_string))
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        manifest_names("fuzz/seeds/v4-rejection/v4-corpus.sha256")
-    );
-    assert_eq!(names.len(), 14);
+    assert_eq!(names, manifest_names(manifest));
+    assert_eq!(names.len(), count);
+    let header = [b'P', b'U', b'R', b'b', version as u8, (version >> 8) as u8];
     for n in &names {
         let text = std::fs::read_to_string(dir.join(format!("{n}.hex"))).unwrap();
         let hex: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -202,14 +200,34 @@ fn retained_v4_seeds_are_rejected_by_version() {
             .chunks(2)
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).expect("hex digit"))
             .collect();
-        assert_eq!(&bytes[..6], b"PURb\x04\x00", "{n}: a format-v4 header");
+        assert_eq!(&bytes[..6], &header, "{n}: a format-v{version} header");
         assert_eq!(
             decode(&bytes).unwrap_err(),
             pura_bytecode::DecodeError::UnsupportedVersion {
-                found: 4,
-                expected: 5
+                found: version,
+                expected: 6
             },
             "{n}"
         );
     }
+}
+
+#[test]
+fn retained_v4_seeds_are_rejected_by_version() {
+    assert_retained_seeds_rejected(
+        "fuzz/seeds/v4-rejection",
+        "fuzz/seeds/v4-rejection/v4-corpus.sha256",
+        4,
+        14,
+    );
+}
+
+#[test]
+fn retained_v5_seeds_are_rejected_by_version() {
+    assert_retained_seeds_rejected(
+        "fuzz/seeds/v5-rejection",
+        "fuzz/seeds/v5-rejection/v5-corpus.sha256",
+        5,
+        28,
+    );
 }

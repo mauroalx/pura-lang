@@ -272,6 +272,44 @@ closure-generated instances.
   allows (at least 3 bytes per entry) is rejected before any per-entry storage is reserved; every interning attempt of a generated entry charges L7 `1 + n` before hashing (a hit is never free);
   function-type parameter counts are checked against L15 at every insertion point.
 
+## Errors, cleanup and native resources (format v6)
+
+- **Native catalog.** Before any module-dependent work the injected catalog is checked (`NativeCatalogMalformed`
+  otherwise): every native return leaf is module-independent (`Unit`, `Bool`, `Int`, `Float`, `String`, `Error`, or a
+  `Handle` of a declared handle type — never a composite, function or cell identity), and every handle type's disposer
+  is a declared native with exactly one argument returning `Unit` (infallible) or `Result<Unit, Error>` (fallible),
+  as the handle type declares.
+- **Intrinsic definitions.** A definition marked `Option` must be exactly `enum Option<T> { None, Some(T) }` and one
+  marked `Result` exactly `enum Result<T, E> { Ok(T), Err(E) }` (unbounded parameters; these names, payloads and
+  order); each marker occurs at most once (`IntrinsicMalformed`).
+- **Native returns.** A native returning `Option<…>`/`Result<…>` is resolved, per module, to the closed instance of the
+  marked definition applied to its leaves; when the module has no such instance, a call of that native is rejected
+  (`NativeReturnUnresolved`). Each lookup is charged to L7 before it is made.
+- **Cleanup shapes.** A forward analysis over the reachable instructions of every function computes the sequence of
+  registered entry kinds (infallible/fallible). The lattice is flat: every path reaching an instruction must carry the
+  identical sequence (`CleanupShapeMismatch`), so each instruction has exactly one shape and each push interns at most
+  one shape node. A `CleanupRun` on the empty shape is `CleanupUnderflow`; a `Return` with registered entries is
+  `CleanupPendingAtReturn`; a push beyond `max_cleanup_depth` entries in one frame is `CleanupDepthExceeded`
+  (default 256, supported maximum 4096 — a larger configuration is `UnsupportedLimit` before any module work, never
+  clamped; `0` forbids every push). Every transfer and every edge is charged one unit of fixpoint work before it is
+  performed. A `CleanupRun` result is `Unit` for an infallible entry and the intrinsic `Result<Unit, Error>` for a
+  fallible one.
+- **Entry typing.** A `CleanupPushClosure` target is a closure body (`MakeClosureOnPlain`) with no parameters,
+  returning `Unit` or exactly the intrinsic `Result<Unit, Error>`; its captures are checked exactly like
+  `MakeClosure`'s. A `CleanupPushDispose` names a declared handle type whose disposer's return resolves in the module,
+  and its operand is exactly a `Handle` of that type. A run context and both `ErrAppend` operands are `Error`s
+  (`CleanupEntryType` otherwise).
+- **Handle confinement.** A type is handle-bearing when its complete closed structure contains a handle. Allowed:
+  the handle itself — in registers, as a parameter of a non-native function (a borrow), as a parameter of a function
+  type, at native boundaries and in disposal entries — and exactly `Option<Handle>` / `Result<Handle, Error>` of the
+  intrinsic definitions (the acquisition wrappers, in registers only). Rejected (`HandleConfinement`): any mention in
+  a type definition, a capture slot, a cell element, an open type table, a type argument of a call or function value,
+  a function's return type, a function-type return or a non-handle function-type parameter; every other
+  handle-bearing closed entry (e.g. `Box<Handle>`, `Option<Option<Handle>>`, `Result<Int, Handle>`); and every
+  construction or cell of a handle-bearing type (only an acquisition native creates a wrapper). Handles and wrappers
+  have no capabilities, so equality, ordering and `print` reject them. The check reads the serialized closed table,
+  so it runs after that table is structurally validated.
+
 ## Known gaps (documented, not silent)
 
 - **Joins of different concrete types** remain statically `Unknown` and become `DynamicTypeCheck`

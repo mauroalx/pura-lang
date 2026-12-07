@@ -76,6 +76,10 @@ pub enum Value {
     /// shared by the closures that capture a mutable binding. Verification guarantees it is only ever read by the cell
     /// instructions, moved, or captured — never used as a value.
     Cell(Obj),
+    /// An immutable `Error` value (v6).
+    Error(Rc<crate::resources::ErrorObj>),
+    /// An opaque native handle (v6), confined by verification to registers, native boundaries and disposal entries.
+    Handle(crate::resources::Handle),
 }
 
 /// Maximum work (comparisons + worklist pushes + per-char string cost) one structural-equality call may
@@ -298,6 +302,8 @@ impl Value {
             Value::Composite(c) => ValTy::Composite(c.type_idx),
             Value::Func(f) => ValTy::Func(f.sig),
             Value::Cell(_) => ValTy::Cell,
+            Value::Error(_) => ValTy::Error,
+            Value::Handle(h) => ValTy::Handle(h.ty),
         }
     }
 

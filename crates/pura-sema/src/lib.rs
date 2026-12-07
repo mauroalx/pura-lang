@@ -875,6 +875,8 @@ pub struct SemanticModel {
     open_pattern_payloads: HashMap<NodeId, Vec<Ty>>,
     /// `?` expression node → the return type of the function or closure it exits (a prelude `Result` or `Option`).
     try_returns: HashMap<NodeId, Ty>,
+    /// The generic-enum indices of the intrinsic prelude enums registered in this program.
+    prelude_enum_ids: Vec<u32>,
 }
 
 impl SemanticModel {
@@ -891,6 +893,15 @@ impl SemanticModel {
     #[must_use]
     pub fn is_prelude_ctor(&self, id: NodeId) -> bool {
         self.prelude_ctors.contains(&id)
+    }
+    /// If generic enum `g` is an intrinsic prelude enum, its name (`"Option"` or `"Result"`).
+    #[must_use]
+    pub fn prelude_enum_name(&self, g: u32) -> Option<&str> {
+        if self.prelude_enum_ids.contains(&g) {
+            self.generic_enums.get(g as usize).map(|d| d.name.as_str())
+        } else {
+            None
+        }
     }
     /// For a `?` expression node, the return type of the enclosing function or closure that it exits on failure.
     #[must_use]
@@ -1520,6 +1531,7 @@ impl Analyzer {
         self.model.generic_records = self.generic_records.clone();
         self.model.generic_enums = self.generic_enums.clone();
         self.model.generic_enum_emitted = self.generic_enum_emitted.clone();
+        self.model.prelude_enum_ids = self.prelude_enums.clone();
         self.model.generic_funcs = self.generic_funcs.clone();
         self.model.instances = self.instances.clone();
         self.model.func_types = self.func_types.clone();
