@@ -1477,6 +1477,66 @@ fn function_types_taking_a_handle_are_no_route_for_storing_one() {
 }
 
 #[test]
+fn closed_function_type_results_are_judged_by_handle_bearing() {
+    // A closed function-type entry is invalid when its result is handle-bearing (a handle or a wrapper). A result
+    // that only mentions a handle through a function type taking one is not handle-bearing, so `fn() -> fn(H) -> Unit`
+    // and `fn() -> Box<fn(H) -> Unit>` are accepted closed entries — inert, since no function may return such a type:
+    // a function's declared return type uses the stricter mention rule.
+    let fn_h = ClosedEntry::Func(FuncTypeEntry {
+        params: vec![p(PrimTy::Handle(1))],
+        ret: p(PrimTy::Unit),
+    });
+    let with = |extra: Vec<ClosedEntry>| {
+        let mut m = trivial();
+        m.closed.push(fn_h.clone()); // index 3
+        m.closed.extend(extra);
+        m
+    };
+    let returns = |r: ClosedArg| {
+        ClosedEntry::Func(FuncTypeEntry {
+            params: vec![],
+            ret: r,
+        })
+    };
+    ok(&with(vec![returns(ClosedArg::Ref(3))]));
+    ok(&with(vec![
+        inst(BOX_DEF, vec![ClosedArg::Ref(3)]),
+        returns(ClosedArg::Ref(4)),
+    ]));
+    let bad =
+        confinement("a function type carries a handle-bearing value other than a handle parameter");
+    // Negative controls: a handle-bearing result (a handle, a wrapper) and a wrapper parameter stay rejected.
+    assert_eq!(err(&with(vec![returns(p(PrimTy::Handle(1)))])), bad);
+    assert_eq!(err(&with(vec![returns(ClosedArg::Ref(C_OPT_H0))])), bad);
+    assert_eq!(
+        err(&with(vec![ClosedEntry::Func(FuncTypeEntry {
+            params: vec![ClosedArg::Ref(C_OPT_H0)],
+            ret: p(PrimTy::Unit),
+        })])),
+        bad
+    );
+    // And no function may declare such a result: the declarative position rejects any mention.
+    let mut m = with(vec![returns(ClosedArg::Ref(3))]);
+    m.functions.push(func(
+        "gives",
+        vec![],
+        TypeExpr::Func {
+            params: vec![],
+            ret: Box::new(TypeExpr::Func {
+                params: vec![handle(1)],
+                ret: Box::new(unit()),
+            }),
+        },
+        1,
+        vec![ret_unit()],
+    ));
+    assert_eq!(
+        err(&m),
+        confinement("a function returns a handle-bearing type")
+    );
+}
+
+#[test]
 fn handles_and_wrappers_have_no_equality() {
     // `ValueEq` on handles and `CompositeEq` on wrappers are rejected (neither is `Equatable`).
     let m = module(vec![func(
