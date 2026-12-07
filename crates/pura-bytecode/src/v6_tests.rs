@@ -1907,6 +1907,64 @@ fn a_join_of_a_handle_and_another_type_poisons_the_register() {
 }
 
 #[test]
+fn a_poisoned_register_stays_poisoned_through_later_joins() {
+    // r2 = lock() or "f" (first join: poisoned, not read); then r2 is left as is or set to an Int (second join: the
+    // poisoned state met with Int). The second join must stay poisoned — were it `Unknown`, `print(r2)` would pass a
+    // handle to `print` — in both predecessor orders.
+    for int_first in [false, true] {
+        let mut code = vec![
+            load(0, 0),
+            load(3, 1),
+            Instr::JumpIfFalse {
+                cond: r(3),
+                target: CodeOffset(5),
+            },
+            native(LOCK, 0, 0, 2),
+            Instr::Jump {
+                target: CodeOffset(6),
+            },
+            load(2, 0),
+        ];
+        // pc 6: second branch.
+        if int_first {
+            code.extend([
+                Instr::JumpIfFalse {
+                    cond: r(3),
+                    target: CodeOffset(9),
+                },
+                load(2, 2),
+                Instr::Jump {
+                    target: CodeOffset(9),
+                },
+            ]);
+        } else {
+            code.extend([
+                Instr::JumpIfFalse {
+                    cond: r(3),
+                    target: CodeOffset(8),
+                },
+                Instr::Jump {
+                    target: CodeOffset(9),
+                },
+                load(2, 2),
+            ]);
+        }
+        code.extend([native(PRINT, 2, 1, 4), ret_unit()]);
+        let mut m = module(vec![func("main", vec![], unit(), 6, code)]);
+        m.consts.intern(Const::Str("f".into()));
+        m.consts.intern(Const::Bool(true));
+        m.consts.intern(Const::Int(7));
+        assert_eq!(
+            typed_both(&m),
+            Err(confinement(
+                "a register that merges a handle-bearing value with another type is read"
+            )),
+            "int_first = {int_first}"
+        );
+    }
+}
+
+#[test]
 fn a_loop_join_with_a_handle_is_poisoned_at_the_fixpoint() {
     // r2 = "f"; loop: print(r2); r2 = lock(); if cond goto loop. The header joins String (entry) and Handle(1)
     // (back edge): only the second fixpoint iteration sees the conflict, and the read at the header is rejected.
