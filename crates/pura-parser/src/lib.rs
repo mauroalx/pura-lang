@@ -1077,6 +1077,32 @@ impl<'a> Parser<'a> {
                     args,
                     span,
                 };
+            } else if matches!(self.peek(), TokenKind::Question)
+                && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+            {
+                // `expr?` — error propagation; on the same line as its operand, like a call suffix, and one
+                // syntax-depth level per operator (released by the caller with the call suffixes).
+                if !self.enter() {
+                    return None;
+                }
+                *held += 1;
+                let q = self.peek_span();
+                self.bump(); // ?
+                let span = e.span().to(q);
+                let id = self.fresh();
+                let inner = std::mem::replace(
+                    e,
+                    Expr::Name(Ident {
+                        id,
+                        name: String::new(),
+                        span,
+                    }),
+                );
+                *e = Expr::Try {
+                    id,
+                    expr: Box::new(inner),
+                    span,
+                };
             } else {
                 return Some(());
             }

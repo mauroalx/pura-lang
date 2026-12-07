@@ -1,0 +1,5 @@
+fn f(a: Option<Int>) -> Option<Int> {
+    let v = a
+    ?
+    return v
+}

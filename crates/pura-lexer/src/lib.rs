@@ -67,6 +67,7 @@ pub enum TokenKind {
     AmpAmp,   // &&
     PipePipe, // ||
     Bang,     // !
+    Question, // ? (error propagation)
     Eof,
 }
 
@@ -409,6 +410,7 @@ impl<'a> Lexer<'a> {
                     '/' => TokenKind::Slash,
                     '%' => TokenKind::Percent,
                     '!' => TokenKind::Bang,
+                    '?' => TokenKind::Question,
                     '&' => {
                         self.error(
                             "L0005",

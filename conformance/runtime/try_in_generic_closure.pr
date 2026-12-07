@@ -1,0 +1,25 @@
+// `?` inside closures inside generic bodies: the closure returns an open application and propagates from its own body.
+fn apply<T, E>(r: Result<T, E>, keep: Bool) -> Result<Option<T>, E> {
+    let g = fn(x: Result<T, E>) -> Result<Option<T>, E> {
+        let v = x?
+        if keep {
+            return Ok(Some(v))
+        }
+        return Ok(Option::<T>::None)
+    }
+    return g(r)
+}
+fn first<T>(o: Option<Option<T>>) -> Option<T> {
+    let h = fn() -> Option<T> {
+        let inner = o?
+        return inner
+    }
+    return h()
+}
+fn main() {
+    print(apply::<Int, String>(Ok(3), true))
+    print(apply::<Int, String>(Ok(3), false))
+    print(apply::<Int, String>(Err("e"), true))
+    print(first::<Bool>(Some(Some(true))))
+    print(first::<Bool>(None))
+}

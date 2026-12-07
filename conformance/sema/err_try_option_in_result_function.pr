@@ -1,0 +1,5 @@
+fn get() -> Option<Int> { return None }
+fn f() -> Result<Int, Int> {
+    return Ok(get()?)
+}
+fn main() {}

@@ -873,6 +873,8 @@ pub struct SemanticModel {
     /// Variant-pattern node → the variant's substituted payload types, recorded for patterns whose scrutinee is an
     /// open application (inside a generic body), where lowering cannot substitute closed arguments.
     open_pattern_payloads: HashMap<NodeId, Vec<Ty>>,
+    /// `?` expression node → the return type of the function or closure it exits (a prelude `Result` or `Option`).
+    try_returns: HashMap<NodeId, Ty>,
 }
 
 impl SemanticModel {
@@ -889,6 +891,11 @@ impl SemanticModel {
     #[must_use]
     pub fn is_prelude_ctor(&self, id: NodeId) -> bool {
         self.prelude_ctors.contains(&id)
+    }
+    /// For a `?` expression node, the return type of the enclosing function or closure that it exits on failure.
+    #[must_use]
+    pub fn try_return(&self, id: NodeId) -> Option<Ty> {
+        self.try_returns.get(&id).copied()
     }
     /// For a variant pattern over an open application, the variant's substituted payload types.
     #[must_use]
@@ -1613,6 +1620,93 @@ impl Analyzer {
             return None;
         }
         Some(geid)
+    }
+
+    /// If `ty` is a prelude `Option` or `Result` (a concrete instance or an open application), its name and type
+    /// arguments. Identity is the prelude declaration, never a user type with the same name.
+    fn prelude_kind(&self, ty: Ty) -> Option<(&'static str, Vec<Ty>)> {
+        let (base, args) = match ty {
+            Ty::Instance(i) => {
+                let d = self.instances.get(i as usize)?;
+                (d.base, d.args.clone())
+            }
+            Ty::OpenApp(j) => {
+                let d = self.open_apps.get(j as usize)?;
+                (d.base, d.args.clone())
+            }
+            _ => return None,
+        };
+        let GenericBase::Enum(g) = base else {
+            return None;
+        };
+        if !self.prelude_enums.contains(&g) {
+            return None;
+        }
+        match self.generic_enums.get(g as usize)?.name.as_str() {
+            "Option" => Some(("Option", args)),
+            "Result" => Some(("Result", args)),
+            _ => None,
+        }
+    }
+
+    /// Types `expr?`: the operand must be a prelude `Result<T, E>` or `Option<T>`; the enclosing function or closure
+    /// must return a prelude `Result` with the identical error type `E` (for a `Result` operand) or a prelude `Option`
+    /// (for an `Option` operand). The expression has type `T`; on failure it exits the enclosing function or closure.
+    /// There is no implicit conversion of any kind.
+    fn infer_try(&mut self, id: NodeId, inner: &Expr, span: Span) -> Ty {
+        let ty = self.infer_expr(inner);
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "the `?` operator is not a constant expression",
+                span,
+            );
+            return Ty::Error;
+        }
+        if ty == Ty::Error {
+            return Ty::Error;
+        }
+        let Some((kind, args)) = self.prelude_kind(ty) else {
+            self.error(
+                codes::TRY_OPERAND,
+                format!(
+                    "the `?` operator needs a `Result` or `Option` operand, found `{}`",
+                    self.ty_display(ty)
+                ),
+                span,
+            );
+            return Ty::Error;
+        };
+        let ret = self.current_ret;
+        if ret == Ty::Error {
+            return Ty::Error;
+        }
+        let compatible = match (kind, self.prelude_kind(ret)) {
+            ("Result", Some(("Result", rargs))) => rargs.get(1) == args.get(1),
+            ("Option", Some(("Option", _))) => true,
+            _ => false,
+        };
+        if !compatible {
+            let why = match kind {
+                "Result" => format!(
+                    "a `Result` operand can only propagate from a function or closure returning `Result<…, {}>`",
+                    args.get(1).map_or_else(String::new, |e| self.ty_display(*e))
+                ),
+                _ => "an `Option` operand can only propagate from a function or closure returning `Option<…>`"
+                    .to_string(),
+            };
+            self.error(
+                codes::TRY_CONTEXT,
+                format!(
+                    "the `?` operator cannot be used here: {why}, but the return type is `{}`",
+                    self.ty_display(ret)
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        self.model.try_returns.insert(id, ret);
+        args.first().copied().unwrap_or(Ty::Error)
     }
 
     /// Types a prelude constructor shorthand (`Some(x)`, `None`, `Ok(x)`, `Err(e)`) exactly as the qualified
@@ -4178,6 +4272,13 @@ impl Analyzer {
                 } else {
                     BindKind::Let
                 };
+                // `let _ = e` is the explicit discard: it may repeat in one scope, each time a fresh binding `_` that
+                // shadows the previous one (a repeated `let _` was previously a redeclaration error).
+                if !*mutable && name.name == "_" {
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.bindings.remove("_");
+                    }
+                }
                 self.declare(name, decl_ty, kind);
                 if let (false, Expr::Closure(c)) = (*mutable, init) {
                     if let Some(&sym) = self.model.decls.get(&name.id) {
@@ -4242,7 +4343,16 @@ impl Analyzer {
                 true
             }
             Stmt::Expr(e) => {
-                self.infer_expr(e);
+                let ty = self.infer_expr(e);
+                if let Some((kind, _)) = self.prelude_kind(ty) {
+                    self.warn(
+                        codes::UNUSED_FALLIBLE,
+                        format!(
+                            "this `{kind}` value is not used; handle it, or discard it explicitly with `let _ = …`"
+                        ),
+                        e.span(),
+                    );
+                }
                 false
             }
         }
@@ -4484,6 +4594,7 @@ impl Analyzer {
                 span,
                 ..
             } => self.infer_match(scrutinee, arms, *span),
+            Expr::Try { id, expr, span } => self.infer_try(*id, expr, *span),
             Expr::Closure(c) => self.infer_closure(
                 c.id,
                 c.name.as_ref(),
@@ -9202,7 +9313,7 @@ mod tests {
                 | Expr::Float { id, .. }
                 | Expr::Bool { id, .. }
                 | Expr::Str { id, .. } => out.push(*id),
-                Expr::Unary { id, expr, .. } => {
+                Expr::Unary { id, expr, .. } | Expr::Try { id, expr, .. } => {
                     out.push(*id);
                     walk_expr(expr, out);
                 }
@@ -10251,6 +10362,102 @@ mod open_match_tests {
             ids(src).contains(&"semantic:E0031".to_string()),
             "{:?}",
             ids(src)
+        );
+    }
+}
+
+#[cfg(test)]
+mod try_tests {
+    //! The `?` operator, the unused-`Result`/`Option` warning and the `let _` discard.
+    use super::*;
+
+    fn ids(src: &str) -> Vec<String> {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(
+            !p.diagnostics.has_errors(),
+            "{:?}",
+            p.diagnostics.semantic_ids()
+        );
+        analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .semantic_ids()
+    }
+
+    const GET: &str = "fn get() -> Result<Int, Int> { return Ok(1) }\n";
+
+    #[test]
+    fn try_has_the_success_payload_type() {
+        let src = format!("{GET}fn f() -> Result<Bool, Int> {{\n    let v: Int = get()?\n    return Ok(v == 1)\n}}\nfn main() {{}}\n");
+        assert!(ids(&src).is_empty(), "{:?}", ids(&src));
+        let src = format!("{GET}fn f() -> Result<Bool, Int> {{\n    let v: Bool = get()?\n    return Ok(v)\n}}\nfn main() {{}}\n");
+        assert_eq!(ids(&src), vec!["semantic:E0010".to_string()]);
+    }
+
+    #[test]
+    fn each_incompatible_context_is_reported_once_with_its_code() {
+        for (src, code) in [
+            (format!("{GET}fn main() {{\n    let v = get()?\n}}\n"), "semantic:E0035"),
+            (format!("{GET}fn f() -> Option<Int> {{\n    return Some(get()?)\n}}\nfn main() {{}}\n"), "semantic:E0035"),
+            (format!("{GET}fn f() -> Result<Int, Bool> {{\n    return Ok(get()?)\n}}\nfn main() {{}}\n"), "semantic:E0035"),
+            ("fn f() -> Result<Int, Int> {\n    return Ok(1?)\n}\nfn main() {}\n".to_string(), "semantic:E0034"),
+        ] {
+            assert_eq!(ids(&src), vec![code.to_string()], "{src}");
+        }
+    }
+
+    #[test]
+    fn try_inside_a_closure_checks_the_closure_return_type() {
+        let ok = format!("{GET}fn main() {{\n    let g = fn() -> Result<Int, Int> {{ return Ok(get()? + 1) }}\n    print(g())\n}}\n");
+        assert!(ids(&ok).is_empty(), "{:?}", ids(&ok));
+        // The enclosing function returns `Result<…, Int>`, but the closure returns `Unit`: rejected.
+        let bad = format!("{GET}fn f() -> Result<Int, Int> {{\n    let g = fn() {{ let v = get()? }}\n    return Ok(1)\n}}\nfn main() {{}}\n");
+        assert_eq!(ids(&bad), vec!["semantic:E0035".to_string()]);
+    }
+
+    #[test]
+    fn the_error_type_must_be_identical_in_generic_bodies() {
+        let ok = "fn f<E>(r: Result<Int, E>) -> Result<Bool, E> {\n    return Ok(r? == 1)\n}\nfn main() {}\n";
+        assert!(ids(ok).is_empty(), "{:?}", ids(ok));
+        let bad = "fn f<E, F>(r: Result<Int, E>) -> Result<Int, F> {\n    return Ok(r?)\n}\nfn main() {}\n";
+        assert_eq!(ids(bad), vec!["semantic:E0035".to_string()]);
+    }
+
+    #[test]
+    fn the_propagation_target_is_recorded_for_lowering() {
+        let (_, p) = pura_parser::parse_source(
+            "t.pr",
+            "fn get() -> Option<Int> { return None }\nfn f() -> Option<Bool> {\n    return Some(get()? == 1)\n}\nfn main() {}\n",
+        );
+        let m = analyze(&p.program).model.expect("model");
+        assert_eq!(m.try_returns.len(), 1);
+        let ret = *m.try_returns.values().next().expect("one");
+        assert!(matches!(ret, Ty::Instance(_)), "{ret:?}");
+    }
+
+    #[test]
+    fn an_unused_fallible_value_warns_and_a_discard_does_not() {
+        let src = format!("{GET}fn main() {{\n    get()\n}}\n");
+        assert_eq!(ids(&src), vec!["semantic:E0036".to_string()]);
+        let src = format!("{GET}fn main() {{\n    let _ = get()\n    let _ = get()\n}}\n");
+        assert!(ids(&src).is_empty(), "{:?}", ids(&src));
+        // A user type named `Result` is not the prelude type: no warning.
+        let src = "enum Result { A }\nfn get() -> Result { return Result::A }\nfn main() {\n    get()\n}\n";
+        assert_eq!(ids(src), vec!["semantic:E0041".to_string()]);
+        // Other expression statements are unaffected.
+        assert!(ids("fn one() -> Int { return 1 }\nfn main() {\n    one()\n}\n").is_empty());
+    }
+
+    #[test]
+    fn a_discard_keeps_the_inherited_binding_meaning() {
+        // `_` stays readable; `var _` and parameters keep the redeclaration rule.
+        assert!(ids("fn main() {\n    let _ = 1\n    let _ = 2\n    print(_)\n}\n").is_empty());
+        assert_eq!(
+            ids("fn main() {\n    var _ = 1\n    var _ = 2\n}\n"),
+            vec!["semantic:E0021".to_string()]
+        );
+        assert_eq!(
+            ids("fn f(_: Int, _: Int) {}\nfn main() {}\n"),
+            vec!["semantic:E0021".to_string()]
         );
     }
 }

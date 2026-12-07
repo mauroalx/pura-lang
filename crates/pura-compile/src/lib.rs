@@ -199,6 +199,8 @@ impl Evaluator<'_> {
             | Expr::Match { .. } => None,
             // A closure is not a constant expression (sema rejects it, E0020).
             Expr::Closure(_) => None,
+            // The `?` operator is not a constant expression (sema rejects it, E0020).
+            Expr::Try { .. } => None,
         }
     }
 
@@ -215,7 +217,7 @@ impl Evaluator<'_> {
                 | Expr::Str { .. }
                 | Expr::Name(_)
                 | Expr::GenericName { .. } => {}
-                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(expr),
                 Expr::Binary { lhs, rhs, .. } => {
                     stack.push(lhs);
                     stack.push(rhs);

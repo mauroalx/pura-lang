@@ -1,0 +1,6 @@
+fn get() -> Result<Int, Int> { return Ok(1) }
+fn main() {
+    get()
+    let _ = get()
+    print(1)
+}

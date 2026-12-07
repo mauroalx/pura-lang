@@ -1,0 +1,7 @@
+enum Result { Ok(Int), Err(Int) }
+fn get() -> Result { return Result::Ok(1) }
+fn f() -> Result {
+    let v = get()?
+    return Result::Ok(v)
+}
+fn main() {}

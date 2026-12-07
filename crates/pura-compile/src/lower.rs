@@ -1616,6 +1616,7 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => self.lower_match(scrutinee, arms, *span),
+            Expr::Try { id, expr, span } => self.lower_try(*id, expr, *span),
             Expr::Closure(c) => {
                 self.lower_closure(c.id, c.name.as_ref(), &c.params, &c.body, c.span)
             }
@@ -1793,6 +1794,72 @@ impl<'a> Lowerer<'a> {
             span,
         );
         Some(dst)
+    }
+
+    /// Lowers `expr?`. The operand (a prelude `Result` or `Option`) is evaluated once into a stable local. If its tag
+    /// is the failure variant (`Err` / `None`), the enclosing function or closure returns its own return type's
+    /// failure variant — `Err` with the operand's error payload, or `None` — built with `NewEnum` (the return type may
+    /// differ from the operand's in the success type). Otherwise the expression is the success payload. Only existing
+    /// instructions are used: `GetTag`, `IntCmp`, `JumpIfFalse`, `GetPayload`, `NewEnum`, `Return`.
+    fn lower_try(&mut self, id: pura_ast::NodeId, inner: &Expr, span: Span) -> Option<Reg> {
+        let op_ty = self.model.expr_type(inner.id())?;
+        let ret_ty = self.model.try_return(id)?;
+        let op_variants = self.enum_variants(op_ty)?;
+        let (ok_name, fail_name) = if op_variants.iter().any(|v| v == "Ok") {
+            ("Ok", "Err")
+        } else {
+            ("Some", "None")
+        };
+        let ok_tag = op_variants.iter().position(|v| v == ok_name)? as u16;
+        let fail_tag = op_variants.iter().position(|v| v == fail_name)? as u16;
+        let ret_fail_tag = self
+            .enum_variants(ret_ty)?
+            .iter()
+            .position(|v| v == fail_name)? as u16;
+        let ret_ref = self.construct_ref(ret_ty)?;
+        let v0 = self.lower_expr(inner)?;
+        let v = self.alloc_local();
+        self.emit(Instr::Move { dst: v, src: v0 }, span);
+        // Not the failure variant → continue with the success payload.
+        let to_success = self.emit_tag_test(v, fail_tag, span)?;
+        let mut arg_regs = Vec::new();
+        if fail_name == "Err" {
+            let e = self.alloc_temp();
+            self.emit(
+                Instr::GetPayload {
+                    dst: e,
+                    src: v,
+                    variant: fail_tag,
+                    slot: 0,
+                },
+                span,
+            );
+            arg_regs.push(e);
+        }
+        let r = self.alloc_temp();
+        self.emit(
+            Instr::NewEnum {
+                dst: r,
+                ty: ret_ref,
+                variant: ret_fail_tag,
+                arg_regs,
+            },
+            span,
+        );
+        self.emit(Instr::Return { src: Some(r) }, span);
+        let success = self.here();
+        self.patch(to_success, success);
+        let out = self.alloc_temp();
+        self.emit(
+            Instr::GetPayload {
+                dst: out,
+                src: v,
+                variant: ok_tag,
+                slot: 0,
+            },
+            span,
+        );
+        Some(out)
     }
 
     /// Lowers a `match` expression. The scrutinee is evaluated **once** into a stable local. Arms are

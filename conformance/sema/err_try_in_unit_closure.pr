@@ -1,0 +1,6 @@
+fn get() -> Option<Int> { return None }
+fn f() -> Option<Int> {
+    let g = fn() { let v = get()? }
+    return None
+}
+fn main() {}
