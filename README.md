@@ -115,9 +115,11 @@ Pura-Lang is in **active Alpha**. The exact, versioned status of each feature �
   compilation, and source-mapped diagnostics. Composite types (records, enums, and pattern matching) and a
   minimal generics subset (generic records, enums, and functions with capability bounds) are part of the Alpha
   line — see the feature matrix for their current published status.
-- **Specified but not implemented:** modules, collections, the standard library, the error model,
-  reactivity, concurrency, persistence, and the Desktop SDK are **specified in the RFCs** and tracked in the
-  feature matrix. *Specified does not mean implemented.*
+- **Partially implemented (EXPERIMENTAL):** the error model — the prelude `Option` and `Result` types and the
+  `?` operator are available; deterministic cleanup (`using`/`defer`) is not yet.
+- **Specified but not implemented:** modules, collections, the standard library, reactivity, concurrency,
+  persistence, and the Desktop SDK are **specified in the RFCs** and tracked in the feature matrix. *Specified
+  does not mean implemented.*
 
 **Maturity note.** Error handling is a controlled-failure model inside the VM: for the covered input
 contracts and the classes exercised by the tests and fuzzing, invalid input yields controlled diagnostics

@@ -119,11 +119,13 @@ never silently falls back to the native. (MILESTONE_0 §9, §9.1.)
 
 ## 9. Errors
 
-M0 errors are **structured** (category, code, message, location, minimal context). The runtime
+Diagnostics are **structured** (category, code, message, location, minimal context). The runtime
 distinguishes a **controlled Pura panic** (a controlled VM failure — not necessarily a Rust `panic!`)
-from compilation diagnostics, bytecode-validation errors, and execution errors. A public `Result` type
-is **not an M0 requirement** (arithmetic errors are controlled panics in M0) and is deferred to a later
-milestone. Errors are never silently discarded. (MILESTONE_0 §10; RFC-0013.)
+from compilation diagnostics, bytecode-validation errors, and execution errors. Arithmetic errors (overflow,
+division by zero) are controlled panics. Recoverable failures are ordinary values: a function that can fail
+returns the prelude `Result<T, E>` (or `Option<T>` for an absent value) and the caller handles it with `match` or
+propagates it with `?` (§14). A `Result` or `Option` left unused in an expression statement is reported
+(warning `E0036`). Errors are never silently discarded. (MILESTONE_0 §10; RFC-0013.)
 
 ## 10. Execution model (summary)
 
@@ -281,16 +283,18 @@ exactly its declared bound.
   function, from the arguments passed for parameters whose declared type is a type parameter itself (`max(1, 2)`
   with `fn max<T: Comparable>(a: T, b: T)`), or written explicitly with the turbofish: `max::<Int>(1, 2)`,
   `Box::<Int> { v: 1 }`, `Opt::<Int>::None`. A parameter such as `p: Pair<A, B>` does not determine `A` and `B`:
-  such a call needs the turbofish (`semantic:E0031` otherwise). A nullary variant needs the turbofish when nothing
-  else determines its arguments.
+  such a call needs the turbofish (`semantic:E0031` otherwise). A nullary variant (or any constructor whose
+  payloads do not fix every type argument) takes the missing arguments from its expected type (§14.2) or needs the
+  turbofish when nothing else determines them.
 - Every type argument must satisfy the parameter's bound (`semantic:E0031` otherwise); the number of type
   arguments must match.
 - Equal applications are one type (`Pair<Int, String>` built twice); `Pair<Int, String>` and
   `Pair<String, Int>` are distinct.
 - Generic values keep the value semantics of §11.4: copy-on-write field mutation, structural equality, and
   printing.
-- `match` works on **concrete** generic enum instances (`Opt<Int>`); matching an open application such as
-  `Opt<T>` inside a generic function is rejected (`semantic:E0030`).
+- `match` works on concrete generic enum instances (`Opt<Int>`) and, inside a generic function, on open
+  applications such as `Opt<T>` or `Result<A, B>`: payload bindings take the symbolic payload types (`v: T`) and
+  exhaustiveness is checked the same way.
 
 ### 12.3 Limits and staged checks
 
@@ -311,11 +315,11 @@ exactly its declared bound.
 
 ### 12.4 Limitations
 
-No generic methods or classes, no default type arguments, no variance annotations, no `match` on open
-applications, no hashing surface, no higher-kinded types, and no inference of a generic function's type arguments
-from structured parameter types (§12.2). Closure literals, the postfix `?` operator, `using` and user-facing
-`List`, `Map` and `Set` are not part of the language at this stage and are rejected; function values and
-indirect calls are described in §13. A runnable example is
+No generic methods or classes, no default type arguments, no variance annotations, no hashing surface, no
+higher-kinded types, and no inference of a generic function's type arguments from structured parameter types
+(§12.2). `using`, `defer` and user-facing `List`, `Map` and `Set` are not part of the language at this stage and
+are rejected; function values, closures and indirect calls are described in §13, optional and fallible values and
+the `?` operator in §14. A runnable example is
 [`examples/generics.pr`](../examples/generics.pr). See [`known-limitations.md`](known-limitations.md)
 (KL-A1-06).
 
@@ -486,10 +490,88 @@ called. This is the only behavior change for previously accepted programs.
 ### 13.7 Limitations
 
 `|x|` remains a lexical error (`L0005`). Type arguments of a generic function value are inferred only from an
-expected type as listed in §13.2, never from later uses of the value. `match` on a generic enum inside a generic
-function (an open application such as `Step<T>`) is not supported (`E0030`), whatever its payloads. Very long
+expected type as listed in §13.2, never from later uses of the value. Very long
 expressions and assignment paths are bounded by the register, instruction and verifier budgets. See
 [`known-limitations.md`](known-limitations.md) (KL-A2-01 to KL-A2-07).
+
+## 14. Optional and fallible values (Alpha A3, in progress — EXPERIMENTAL)
+
+### 14.1 The prelude types
+
+Every program can use two generic enums without declaring them:
+
+```
+enum Option<T> { None, Some(T) }
+enum Result<T, E> { Ok(T), Err(E) }
+```
+
+They are ordinary generic enums (equality, printing and `match` as in §11–§12; the usual generic limits apply).
+`Option` represents an absent value, `Result` an operation that can fail; they do not convert into each other
+implicitly. The prelude is the outermost scope: a top-level declaration (record, enum, function or `const`) named
+`Option`, `Result`, `Some`, `None`, `Ok` or `Err` shadows the prelude item in that program and is reported with a
+warning (`semantic:E0041`); a user type named `Result` also hides `Ok` and `Err`. A local binding shadows a
+constructor name lexically. A program that does not use the prelude compiles exactly as if it did not exist.
+
+### 14.2 Constructors and expected types
+
+`Some(x)`, `None`, `Ok(x)` and `Err(e)` construct the prelude variants without qualification; the qualified form
+`Option::<Int>::Some(1)` remains valid. A constructor whose type arguments are not all fixed by its payloads takes
+the missing ones from the **expected type** of its position: an annotated `let`/`var`, an assignment, a `return`
+value, a call argument whose parameter type is known (a non-generic function, a binding of function type, or a
+generic function called with explicit type arguments), a record field or enum payload of known type, and the
+payload of an enclosing constructor that itself has an expected type. This applies to every generic enum, not only
+the prelude:
+
+```
+fn half(x: Int) -> Option<Int> {
+    if x % 2 == 0 { return Some(x / 2) }
+    return None
+}
+let r: Result<Option<Int>, String> = Ok(None)
+```
+
+An argument fixed by the payloads is never overridden by the expected type (`let x: Option<Int> = Some(true)` is a
+type mismatch). Without an expected type, `None` and `Err(e)` need the turbofish (`semantic:E0031`).
+
+### 14.3 The `?` operator
+
+`expr?` takes a prelude `Result<T, E>` or `Option<T>` and yields `T`. On `Err(e)` (or `None`) it returns from the
+enclosing function or closure with `Err(e)` (or `None`) of that function's own return type:
+
+```
+fn parse(x: Int) -> Result<Int, String> {
+    if x < 0 { return Err("negative") }
+    return Ok(x)
+}
+fn double(x: Int) -> Result<Int, String> {
+    let v = parse(x)?
+    return Ok(v * 2)
+}
+```
+
+- A `Result` operand requires the enclosing function or closure to return `Result<U, E>` with the **identical**
+  error type `E`; an `Option` operand requires it to return `Option<U>`. `U` may differ from `T`. There is no
+  implicit conversion of error types and no conversion between `Result` and `Option` (`semantic:E0035`); convert
+  explicitly with `match`. An operand that is not a prelude `Result` or `Option` is `semantic:E0034`.
+- Inside a closure, `?` exits the closure, as `return` does. Inside a generic function the error type may be a type
+  parameter.
+- `?` is a postfix operator, written on the same line as its operand, binding tighter than prefix and binary
+  operators: `-x?` is `-(x?)`, `a + b?` is `a + (b?)`, `f()?.field` reads the field of the success value, and on
+  `Option<Option<T>>` `x?` yields `Option<T>` while `x??` yields `T`. Each `?` counts one level of syntax depth.
+- `?` is not a constant expression (`semantic:E0020`).
+
+### 14.4 Unused values and explicit discard
+
+An expression statement whose value is a prelude `Result` or `Option` is reported (warning `semantic:E0036`).
+Discard it explicitly with `let _ = expr`. `_` is an ordinary name in a `let`: the value is bound and may be read,
+and `let _` may be repeated in one scope (each declares a fresh `_`).
+
+### 14.5 Limitations
+
+No declared error conversion at `?`; no `T?` type syntax, no `?.` or `?:` operators and no helper functions
+(`unwrap_or`, `map`, …) — use `match`; `match` arms and generic calls without explicit type arguments do not pass
+an expected type to constructors; `using`, `defer` and cleanup are not available yet. See
+[`known-limitations.md`](known-limitations.md) (KL-A3-01 to KL-A3-04).
 
 ## References
 

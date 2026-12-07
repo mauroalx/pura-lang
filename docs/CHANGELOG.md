@@ -6,6 +6,42 @@
 
 ## [Unreleased]
 
+### Added (A3 optional and fallible values, in progress — EXPERIMENTAL Alpha)
+
+- **Prelude `Option` and `Result`.** `Option<T> { None, Some(T) }` and `Result<T, E> { Ok(T), Err(E) }` are available
+  in every program. `Some(x)`, `None`, `Ok(x)` and `Err(e)` construct them without qualification. A top-level
+  declaration with one of these names shadows the prelude item (warning `E0041`); a program that does not use the
+  prelude compiles to the same bytecode as before. See the language reference §14.
+- **Expected-type completion for enum constructors.** A constructor whose payloads leave a type argument unfixed
+  takes it from the expected type of its position (annotated binding, assignment, return value, call argument of
+  known parameter type, record field or enum payload of known type, enclosing constructor payload), for every
+  generic enum. Arguments fixed by the payloads are never overridden. The work is charged to the inference budget.
+- **`match` on open generic enum applications.** Inside a generic function, `match` accepts values such as
+  `Option<T>` or `Result<A, B>`; payload bindings have the symbolic payload types and exhaustiveness is checked as
+  for concrete instances.
+- **The `?` operator.** `expr?` yields the success payload of a `Result`/`Option` or returns `Err(e)`/`None` from the
+  enclosing function or closure. It requires the identical error type (no implicit conversion, `E0035`) and a
+  `Result`/`Option` operand (`E0034`); inside a closure it exits the closure. Postfix, same line as its operand.
+- **Unused-value warning.** An expression statement producing a `Result` or `Option` is reported (`E0036`);
+  `let _ = expr` discards it explicitly.
+
+### Changed (A3, in progress)
+
+- `let _` may be repeated in one scope; each declares a fresh `_` (previously a redeclaration error, `E0021`).
+  `_` remains an ordinary, readable binding.
+- Enum constructors and record literals in a `const` initializer are reported as non-constant expressions
+  (`E0020`). Such constants could not be evaluated: an enum constant was accepted while unused and failed with an
+  internal lowering error when used.
+- The conformance fixture `no_feature_bleed_question_mark` now expects `E0034` (its operand is an `Int`) instead of
+  an unknown-character error; the former rejection fixture for `match` on open applications is renamed
+  `generic_open_match_supported` and runs the function.
+
+### Fixed (A3, in progress)
+
+- A top-level `const` whose initializer named a generic enum constructor, a generic record literal or a generic
+  function call made the compiler panic (an internal table was read before it was built). It is now reported as a
+  non-constant expression (`E0020`).
+
 ### Added (A2 functions, in progress — EXPERIMENTAL Alpha)
 
 - **Function types and function values.** `fn(P…) -> R` is a structural, invariant type (at most 255 parameters,
