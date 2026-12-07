@@ -894,16 +894,20 @@ fn render_closed_arg(
 /// and omitted marker can take more than sixteen bytes (at most `9 + 2 + 22 = 33`), so the rendered text of an accepted
 /// `Error` is at most `text_bytes + 33 × weight` bytes, not `MAX_PRINT_WORK`.
 fn precharge_error(e: &ErrorObj, work: &mut PrintWork) -> Result<(), NativeFailure> {
-    let cost = e
-        .weight()
-        .saturating_add(e.text_bytes())
-        .saturating_add(e.weight().saturating_mul(16));
-    work.units = work.units.saturating_add(cost);
+    work.units = work.units.saturating_add(error_charge(e));
     work.error_weight = work.error_weight.saturating_add(e.weight());
     if work.units > MAX_PRINT_WORK {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     Ok(())
+}
+
+/// The presentation work charge of an `Error` — `weight + text bytes + 16 × weight`, saturating (a saturated charge
+/// exceeds every budget) — the single definition used by the `print` precharge and by panic-report admission.
+fn error_charge(e: &ErrorObj) -> u64 {
+    e.weight()
+        .saturating_add(e.text_bytes())
+        .saturating_add(e.weight().saturating_mul(16))
 }
 
 /// Renders an `Error` at nesting depth `depth`: its message, then ` (also: s1; s2)` for its stored secondaries and
@@ -992,10 +996,7 @@ impl Default for ReportBudget {
 /// This rendering has no recoverable failure path; an admitted rendering is at most `charge + 16 × weight` bytes.
 #[must_use]
 pub fn render_error_for_report(e: &ErrorObj, budget: &mut ReportBudget) -> String {
-    let charge = e
-        .weight()
-        .saturating_add(e.text_bytes())
-        .saturating_add(e.weight().saturating_mul(16));
+    let charge = error_charge(e);
     if charge <= budget.remaining {
         budget.remaining -= charge;
         let mut buf = String::new();
@@ -1678,6 +1679,54 @@ mod tests {
         assert!(render_error_for_report(&deep, &mut budget)
             .starts_with("e0… (error too large to render: weight 130"));
         assert_eq!(budget.remaining(), MAX_PRINT_WORK - charge);
+    }
+
+    #[test]
+    fn print_and_report_use_the_same_error_charge() {
+        // For errors across the range — small, at the print limit, over it, saturated — the print precharge adds exactly
+        // the charge, and a report admits an error exactly when that charge fits and deducts exactly it.
+        let errors = vec![
+            err(""),
+            err("abc"),
+            chain(5),
+            err(&"m".repeat((MAX_PRINT_WORK - 17) as usize)),
+            err(&"m".repeat((MAX_PRINT_WORK - 16) as usize)),
+            Rc::new(ErrorObj::from_parts_for_test(
+                Rc::from("s"),
+                vec![],
+                0,
+                1,
+                u64::MAX,
+            )),
+            Rc::new(ErrorObj::from_parts_for_test(
+                Rc::from("w"),
+                vec![],
+                0,
+                u64::MAX,
+                0,
+            )),
+        ];
+        for e in &errors {
+            let c = error_charge(e);
+            assert_eq!(
+                c,
+                e.weight()
+                    .saturating_add(e.text_bytes())
+                    .saturating_add(e.weight().saturating_mul(16))
+            );
+            let mut work = PrintWork::default();
+            let _ = precharge_error(e, &mut work);
+            assert_eq!(work.units, c);
+            let mut budget = ReportBudget::new();
+            let r = render_error_for_report(e, &mut budget);
+            if c <= MAX_PRINT_WORK {
+                assert_eq!(budget.remaining(), MAX_PRINT_WORK - c);
+                assert!(!r.contains("too large"));
+            } else {
+                assert_eq!(budget.remaining(), MAX_PRINT_WORK);
+                assert!(r.contains("too large"));
+            }
+        }
     }
 
     #[test]
