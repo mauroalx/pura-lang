@@ -821,3 +821,184 @@ fn a_module_verified_against_the_conformance_catalog_cannot_run_on_the_standard_
     );
     assert!(out.is_empty());
 }
+
+// ---- Unwinding --------------------------------------------------------------------------------------------------------
+
+/// `module` with an extra `Int` constant pool: `consts[k]` for each given string, then the integers.
+fn module_with_ints(funcs: Vec<FunctionChunk>, strs: &[&str], ints: &[i64]) -> BytecodeModule {
+    let mut m = module(funcs, strs);
+    for i in ints {
+        m.consts.intern(Const::Int(*i));
+    }
+    m
+}
+
+/// `dst := consts[a] / consts[b]` (a division by zero when `b` is 0).
+fn div(dst: u32, a: u32, b: u32) -> Vec<Instr> {
+    vec![
+        load(dst, a),
+        load(dst + 1, b),
+        Instr::IntArith {
+            op: pura_bytecode::NumBinOp::Div,
+            dst: r(dst),
+            a: r(dst),
+            b: r(dst + 1),
+        },
+    ]
+}
+
+#[test]
+fn entries_detached_or_running_while_unwinding_stay_live() {
+    // main registers C1 (prints "a") and C2 (acquires a lock, registers and runs its disposal), then divides by zero.
+    // While unwinding, C2 runs with C1 still pending: C1 (pending) + C2 (running) + C2's own entry = 3 live entries.
+    let c1 = closure(2, vec![load(0, 0), native(PRINT, 0, 1, 1), ret_unit()]);
+    let c2 = closure(
+        3,
+        vec![
+            load(0, 1),
+            native(LOCK, 0, 1, 1),
+            push_dispose(1, LOCK_TY),
+            run(2),
+            ret_unit(),
+        ],
+    );
+    let mut code = vec![push_closure(1, vec![]), push_closure(2, vec![])];
+    code.extend(div(0, 2, 3));
+    // Never reached (the division panics); the verifier requires every entry run before the return.
+    code.extend([run(1), run(1), ret_unit()]);
+    let m = module_with_ints(
+        vec![func("main", unit(), 2, code), c1, c2],
+        &["a", "l"],
+        &[1, 0],
+    );
+    let (res, out) = exec_with(&m, 0, &entries(3));
+    assert_eq!(res.unwrap_err(), VmError::DivByZero { func: 0, pc: 4 });
+    assert_eq!(out, "lock l\nunlock l\na\n");
+    let (res, out) = exec_with(&m, 0, &entries(2));
+    let e = res.unwrap_err();
+    assert_eq!(e.class(), TerminationClass::ResourceLimit);
+    let VmError::Panicked(r) = e else {
+        panic!("a report");
+    };
+    assert_eq!(r.primary, VmError::DivByZero { func: 0, pc: 4 });
+    assert_eq!(
+        r.terminated_by,
+        Some(VmError::CleanupEntriesExceeded { max: 2 })
+    );
+    assert_eq!(out, "lock l\n", "C1 never runs once the unwinding stopped");
+}
+
+/// A writer that accepts `n` bytes, then fails.
+struct FailAfter(usize, Vec<u8>);
+impl std::io::Write for FailAfter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.1.len() + buf.len() > self.0 {
+            return Err(std::io::Error::other("full"));
+        }
+        self.1.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_disposal_panic_on_an_exit_path_carries_the_error_in_flight() {
+    // e := error("in flight"); lock "l" (7 bytes written); push its disposal; run it with ctx = e: the disposer's output
+    // write fails (a controlled panic), whose report names `e` as the context.
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            4,
+            vec![
+                load(0, 0),
+                native(ERROR, 0, 1, 1),
+                load(2, 1),
+                native(LOCK, 2, 1, 2),
+                push_dispose(2, LOCK_TY),
+                Instr::CleanupRun {
+                    dst: r(3),
+                    ctx: Some(r(1)),
+                },
+                ret_unit(),
+            ],
+        )],
+        &["in flight", "l"],
+    );
+    let host = NativeHost::conformance();
+    let reg = host.registry();
+    let v = verify(&m, &reg).unwrap();
+    let mut out = FailAfter(7, Vec::new());
+    let e = execute(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default()).unwrap_err();
+    let VmError::Panicked(r) = e else {
+        panic!("a report: {e:?}");
+    };
+    assert_eq!(r.primary, VmError::OutputWriteFailed { func: 0, pc: 5 });
+    assert_eq!(
+        r.context.as_ref().map(|c| c.message().to_string()),
+        Some("in flight".into())
+    );
+    assert!(r.secondaries.is_empty() && r.terminated_by.is_none());
+    assert_eq!(out.1, b"lock l\n");
+}
+
+#[test]
+fn report_secondaries_are_bounded_and_the_rest_counted() {
+    // Three fallible cleanups each return `Err(error("c"))` while unwinding.
+    let failing = || {
+        let mut c = closure(
+            3,
+            vec![
+                load(0, 0),
+                native(ERROR, 0, 1, 1),
+                Instr::NewEnum {
+                    dst: r(2),
+                    ty: pura_bytecode::TypeRef::Instance(0),
+                    variant: 1,
+                    arg_regs: vec![r(1)],
+                },
+                ret(2),
+            ],
+        );
+        c.ret_ty = TypeExpr::App {
+            base: 1,
+            args: vec![unit(), TypeExpr::Prim(PrimTy::Error)],
+        };
+        c
+    };
+    let mut code = vec![
+        push_closure(1, vec![]),
+        push_closure(1, vec![]),
+        push_closure(1, vec![]),
+    ];
+    code.extend(div(0, 1, 2));
+    code.extend([run(1), run(1), run(1), ret_unit()]);
+    let m = module_with_ints(
+        vec![func("main", unit(), 2, code), failing()],
+        &["c"],
+        &[1, 0],
+    );
+    let report = |n: u32| {
+        let l = Limits {
+            max_report_secondaries: n,
+            ..Limits::default()
+        };
+        match exec_with(&m, 0, &l).0.unwrap_err() {
+            VmError::Panicked(r) => *r,
+            other => panic!("a report: {other:?}"),
+        }
+    };
+    let r0 = report(0);
+    assert_eq!((r0.secondaries.len(), r0.omitted), (0, 3));
+    assert_eq!(r0.class(), TerminationClass::ControlledPanic);
+    let r2 = report(2);
+    assert_eq!((r2.secondaries.len(), r2.omitted), (2, 1));
+    let r3 = report(3);
+    assert_eq!((r3.secondaries.len(), r3.omitted), (3, 0));
+    assert!(r3
+        .secondaries
+        .iter()
+        .all(|s| matches!(s, crate::error::Secondary::CleanupError(e) if &**e.message() == "c")));
+}

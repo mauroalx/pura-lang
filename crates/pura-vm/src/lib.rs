@@ -29,7 +29,7 @@ mod generic_tests;
 #[cfg(test)]
 mod v6_tests;
 
-pub use error::{TerminationClass, VmError};
+pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;
 pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
 pub use heap::{Obj, ObjId, WeakObj};

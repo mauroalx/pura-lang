@@ -183,6 +183,9 @@ pub struct ExecState {
     pub live_entries: u64,
     /// The run's native handle table (v6).
     pub handles: crate::resources::HandleTable,
+    /// The error in flight on the exit whose disposal just failed with a controlled panic (v6): the context of that
+    /// panic. Set only between that failure and the start of the unwinding.
+    pub panic_context: Option<Rc<crate::resources::ErrorObj>>,
 }
 
 impl Default for ExecState {
@@ -207,6 +210,7 @@ impl ExecState {
             cleanups: Vec::new(),
             live_entries: 0,
             handles: crate::resources::HandleTable::new(max_handle_slots),
+            panic_context: None,
         }
     }
 

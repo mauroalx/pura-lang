@@ -194,6 +194,20 @@ frame before running it, so an entry never runs twice: a closure entry runs as a
 (the entry stays live until that call returns), a disposal entry calls its disposer with the handle. Returning with
 registered entries is impossible in a verified module and refused defensively.
 
+**Unwinding.** A controlled panic unwinds: frames are removed from the top, each one **popped first** (its registers
+released), then its cleanup segment is detached and its entries run last first — a disposal synchronously, a closure in a
+frame of its own that runs like any code. The unwinding state (the report and its levels) is owned by the VM outside every
+frame. A cleanup that returns `Err` while unwinding is recorded as a secondary failure; a cleanup that panics is recorded
+too, and a nested level first unwinds that cleanup's own frames (from its frame, inclusive) before the enclosing level
+continues. Detaching a segment costs one step per entry, charged before the move; invoking an entry costs like a call.
+Detached and running entries stay counted in `max_cleanup_entries`. A panic raised by a cleanup run on an exit path
+records the error that was in flight (`CleanupRun`'s context) in the report. A resource-limit or integrity failure ends
+the run immediately, also while unwinding: the remaining entries do not run. The run ends with exit status 1; the report
+lists the primary failure (with its source location when known), the context, the recorded secondaries (at most
+`max_report_secondaries`; the rest are counted) and the failure that stopped the unwinding, if any. `Error` values in the
+report are rendered with the print accounting; an error too large for it is shown as the first 256 bytes of its message with
+its size.
+
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
 failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,
 resolution work, live cleanup entries, an exhausted handle table) or an **integrity** failure (a verified contract
@@ -207,8 +221,6 @@ found violated, or execution could not start).
 - Resource thresholds are provisional; aggregate default is redundant by construction.
 - `Rc` cannot reclaim reference cycles; the implemented subset cannot build one (no recursive composite
   types; values are copied on write), so this is acceptable and documented.
-- Controlled panics do not yet unwind: in this build a panic ends execution without running the registered cleanup
-  entries of the unwound frames.
 - Runtime **conformance homologation** for M0 (full suite, differential const-eval × runtime) was delivered in M0.4 Batch 4.
 
 ## References

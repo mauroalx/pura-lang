@@ -25,6 +25,9 @@
 - **Unused-value warning.** An expression statement producing a `Result` or `Option` is reported (`E0036`);
   `let _ = expr` discards it explicitly.
 
+- **Unwinding.** A controlled panic now runs the registered cleanups of every frame, last first, before the run ends
+  with exit status 1; cleanup failures while unwinding are reported (bounded), and a resource-limit failure still ends the
+  run at once.
 - **Bytecode format v6 (foundations).** The primitive `Error` and native handle leaves, intrinsic `Option`/`Result`
   definitions, and four instructions for cleanup entries and error aggregation (`CleanupPushClosure`,
   `CleanupPushDispose`, `CleanupRun`, `ErrAppend`). The verifier checks the native catalog, the intrinsic shapes,

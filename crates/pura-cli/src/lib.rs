@@ -19,7 +19,8 @@ use pura_diagnostics::{Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_parser::parse_source_with_budget;
 use pura_sema::{analyze_with_budget, analyze_with_options, AnalysisOptions};
 use pura_span::SourceFile;
-use pura_vm::{run, Limits, NativeHost, VmError};
+use pura_vm::native::render_error_for_report;
+use pura_vm::{run, Limits, NativeHost, Secondary, VmError};
 
 /// Exit codes (stable within M0). `0` = success; every failure is non-zero.
 pub mod exit {
@@ -231,15 +232,75 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
         | E::OutputWriteFailed { func, pc }
         | E::NativeNotFound { func, pc, .. }
         | E::NotPrintable { func, pc, .. }
+        | E::FormatLimitExceeded { func, pc }
+        | E::EqLimitExceeded { func, pc }
+        | E::AcquisitionFailed { func, pc }
+        | E::ResourceStale { func, pc }
+        | E::ResourceTableExhausted { func, pc }
         | E::NotYetImplemented { func, pc, .. } => Some((func, pc)),
         // Frame/aggregate/depth/budget/entry/registry errors are not tied to one instruction span.
         _ => None,
     }
 }
 
-/// Renders a runtime error, adding the source location **only** when the source map provides one —
-/// never fabricating a location.
+/// Renders a runtime error. A controlled panic whose unwinding recorded more than its primary failure also lists, in
+/// order: the error that was in flight when the panicking cleanup ran, every failure of a cleanup run while unwinding
+/// (bounded; the rest are counted), and the resource-limit or integrity failure that stopped the unwinding. `Error`
+/// values are rendered with a bounded rendering that cannot fail.
 fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, err: &mut dyn Write) {
+    let VmError::Panicked(r) = e else {
+        render_located("error", e, source_map, sf, err);
+        return;
+    };
+    render_located("error", &r.primary, source_map, sf, err);
+    if let Some(c) = &r.context {
+        let _ = writeln!(
+            err,
+            "note: the error being handled when the cleanup panicked: {}",
+            render_error_for_report(c)
+        );
+    }
+    for s in &r.secondaries {
+        match s {
+            Secondary::CleanupError(c) => {
+                let _ = writeln!(
+                    err,
+                    "note: a cleanup run while unwinding failed: {}",
+                    render_error_for_report(c)
+                );
+            }
+            Secondary::Panic(p) => {
+                render_located(
+                    "note: a cleanup run while unwinding panicked",
+                    p,
+                    source_map,
+                    sf,
+                    err,
+                );
+            }
+        }
+    }
+    if r.omitted > 0 {
+        let _ = writeln!(
+            err,
+            "note: {} further cleanup failure(s) not shown",
+            r.omitted
+        );
+    }
+    if let Some(t) = &r.terminated_by {
+        render_located("error: unwinding stopped", t, source_map, sf, err);
+    }
+}
+
+/// Renders one failure as `<prefix>: <failure>`, adding the source location **only** when the source map provides one
+/// — never fabricating a location.
+fn render_located(
+    prefix: &str,
+    e: &VmError,
+    source_map: &SourceMap,
+    sf: &SourceFile,
+    err: &mut dyn Write,
+) {
     if let Some((func, pc)) = error_location(e) {
         if let Some(span) = source_map.span(FuncIdx(func), pc as usize) {
             let lc = sf.line_col(span.lo);
@@ -251,12 +312,12 @@ fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, er
             );
             let _ = writeln!(
                 err,
-                "error: {e}\n  --> {}:{}:{}\n   | {line_text}\n   | {caret}",
+                "{prefix}: {e}\n  --> {}:{}:{}\n   | {line_text}\n   | {caret}",
                 sf.name, lc.line, lc.col
             );
             return;
         }
     }
     // No source location available (e.g. a resource limit, or no mapping) — do not fabricate one.
-    let _ = writeln!(err, "error: {e}");
+    let _ = writeln!(err, "{prefix}: {e}");
 }

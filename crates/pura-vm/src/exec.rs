@@ -26,11 +26,12 @@ use pura_bytecode::{
     Verified,
 };
 
-use crate::error::VmError;
+use crate::error::{PanicReport, Secondary, TerminationClass, VmError};
 use crate::frame::{CleanupEntry, ExecState, Frame, FrameKind};
 use crate::heap::Obj;
 use crate::limits::Limits;
 use crate::native::{NativeCtx, NativeFailure, NativeHost};
+use crate::resources::ErrorObj;
 use crate::value::{
     extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite,
     FuncValue, Value,
@@ -364,1000 +365,1337 @@ pub(crate) fn execute(
     }
     state.push(frame0, limits)?;
 
+    // The unwinding state of a controlled panic (owned here, outside every frame, so popping frames and running
+    // cleanups cannot drop it). `None` while executing normally.
+    let mut unwind: Option<Unwind> = None;
     loop {
-        state.steps += 1;
-        if state.steps > limits.max_steps {
-            return Err(VmError::StepBudgetExceeded {
-                max: limits.max_steps,
-            });
-        }
-        let (func_id, pc) = {
-            let f = state.stack.last().expect("non-empty stack while running");
-            (f.func.0, f.pc)
-        };
-        let pcu = pc as u32;
-        let instr = module.functions[func_id as usize].code[pc].clone(); // `Instr` is no longer Copy (v3)
+        // One instruction. Its failure is classified below: a controlled panic unwinds (running the registered
+        // cleanups); a resource-limit or integrity failure ends the run at once.
+        let flow = (|| -> Result<Flow, VmError> {
+            state.steps += 1;
+            if state.steps > limits.max_steps {
+                return Err(VmError::StepBudgetExceeded {
+                    max: limits.max_steps,
+                });
+            }
+            let (func_id, pc) = {
+                let f = state.stack.last().expect("non-empty stack while running");
+                (f.func.0, f.pc)
+            };
+            let pcu = pc as u32;
+            let instr = module.functions[func_id as usize].code[pc].clone(); // `Instr` is no longer Copy (v3)
 
-        match instr {
-            Instr::LoadConst { dst, k } => {
-                // Verified: `k` is in range. Clone the pre-materialized value (Rc bump / Copy).
-                let v = consts[k.0 as usize].clone();
-                let f = top(&mut state);
-                f.write(dst, v);
-                f.pc += 1;
-            }
-            Instr::Move { dst, src } => {
-                let f = top(&mut state);
-                let v = f.read(src, pcu)?.clone();
-                f.write(dst, v);
-                f.pc += 1;
-            }
-            Instr::IntArith { op, dst, a, b } => {
-                let f = top(&mut state);
-                let (av, bv) = (f.read_int(a, pcu)?, f.read_int(b, pcu)?);
-                let r = ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, func_id, pcu))?;
-                f.write(dst, Value::Int(r));
-                f.pc += 1;
-            }
-            Instr::FloatArith { op, dst, a, b } => {
-                let f = top(&mut state);
-                let (av, bv) = (f.read_float(a, pcu)?, f.read_float(b, pcu)?);
-                f.write(dst, Value::Float(ops::float_arith(op, av, bv)));
-                f.pc += 1;
-            }
-            Instr::NegInt { dst, a } => {
-                let f = top(&mut state);
-                let av = f.read_int(a, pcu)?;
-                let r = ops::int_neg(av).map_err(|e| arith_to_vm(e, func_id, pcu))?;
-                f.write(dst, Value::Int(r));
-                f.pc += 1;
-            }
-            Instr::NegFloat { dst, a } => {
-                let f = top(&mut state);
-                let av = f.read_float(a, pcu)?;
-                f.write(dst, Value::Float(ops::float_neg(av)));
-                f.pc += 1;
-            }
-            Instr::Not { dst, a } => {
-                let f = top(&mut state);
-                let av = f.read_bool(a, pcu)?;
-                f.write(dst, Value::Bool(!av));
-                f.pc += 1;
-            }
-            Instr::IntCmp { op, dst, a, b } => {
-                let f = top(&mut state);
-                let (av, bv) = (f.read_int(a, pcu)?, f.read_int(b, pcu)?);
-                f.write(dst, Value::Bool(ops::int_cmp(op, av, bv)));
-                f.pc += 1;
-            }
-            Instr::FloatCmp { op, dst, a, b } => {
-                let f = top(&mut state);
-                let (av, bv) = (f.read_float(a, pcu)?, f.read_float(b, pcu)?);
-                f.write(dst, Value::Bool(ops::float_cmp(op, av, bv)));
-                f.pc += 1;
-            }
-            Instr::BoolEq { ne, dst, a, b } => {
-                let f = top(&mut state);
-                let (av, bv) = (f.read_bool(a, pcu)?, f.read_bool(b, pcu)?);
-                f.write(dst, Value::Bool(eq_ne(av == bv, ne)));
-                f.pc += 1;
-            }
-            Instr::StrEq { ne, dst, a, b } => {
-                let f = top(&mut state);
-                let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
-                charge_comparison(&mut state.steps, limits, string_pair_units(&av, &bv))?;
-                let f = top(&mut state);
-                f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
-                f.pc += 1;
-            }
-            Instr::CompositeEq { ne, dst, a, b } => {
-                // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
-                // well-defined). The single fallible engine computes structural equality; a budget exhaust
-                // is a controlled error for BOTH `==` and `!=`, never a silent result.
-                let (f, steps) = top_and_steps(&mut state);
-                let av = f.read(a, pcu)?;
-                let bv = f.read(b, pcu)?;
-                let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
-                f.write(dst, Value::Bool(eq_ne(equal, ne)));
-                f.pc += 1;
-            }
-            Instr::ValueEq { ne, dst, a, b } => {
-                // Value-polymorphic structural equality through the single resource-bounded engine (IEEE
-                // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
-                // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
-                // types are a controlled error (defense in depth). Both operands are read before `dst`.
-                let (f, steps) = top_and_steps(&mut state);
-                let av = f.read(a, pcu)?;
-                let bv = f.read(b, pcu)?;
-                if av.ty() != bv.ty() {
-                    return Err(VmError::TypeError {
-                        func: func_id,
-                        pc: pcu,
-                        expected: av.ty(),
-                        found: bv.ty(),
-                    });
+            match instr {
+                Instr::LoadConst { dst, k } => {
+                    // Verified: `k` is in range. Clone the pre-materialized value (Rc bump / Copy).
+                    let v = consts[k.0 as usize].clone();
+                    let f = top(&mut state);
+                    f.write(dst, v);
+                    f.pc += 1;
                 }
-                let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
-                f.write(dst, Value::Bool(eq_ne(equal, ne)));
-                f.pc += 1;
-            }
-            Instr::ValueCmp { op, dst, a, b } => {
-                // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
-                // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
-                // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
-                let (f, steps) = top_and_steps(&mut state);
-                let r = match (f.read(a, pcu)?, f.read(b, pcu)?) {
-                    (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
-                    (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
-                    (Value::Str(x), Value::Str(y)) => {
-                        charge_comparison(steps, limits, string_pair_units(x, y))?;
-                        str_cmp(op, x, y)
-                    }
-                    (x, y) => {
+                Instr::Move { dst, src } => {
+                    let f = top(&mut state);
+                    let v = f.read(src, pcu)?.clone();
+                    f.write(dst, v);
+                    f.pc += 1;
+                }
+                Instr::IntArith { op, dst, a, b } => {
+                    let f = top(&mut state);
+                    let (av, bv) = (f.read_int(a, pcu)?, f.read_int(b, pcu)?);
+                    let r = ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, func_id, pcu))?;
+                    f.write(dst, Value::Int(r));
+                    f.pc += 1;
+                }
+                Instr::FloatArith { op, dst, a, b } => {
+                    let f = top(&mut state);
+                    let (av, bv) = (f.read_float(a, pcu)?, f.read_float(b, pcu)?);
+                    f.write(dst, Value::Float(ops::float_arith(op, av, bv)));
+                    f.pc += 1;
+                }
+                Instr::NegInt { dst, a } => {
+                    let f = top(&mut state);
+                    let av = f.read_int(a, pcu)?;
+                    let r = ops::int_neg(av).map_err(|e| arith_to_vm(e, func_id, pcu))?;
+                    f.write(dst, Value::Int(r));
+                    f.pc += 1;
+                }
+                Instr::NegFloat { dst, a } => {
+                    let f = top(&mut state);
+                    let av = f.read_float(a, pcu)?;
+                    f.write(dst, Value::Float(ops::float_neg(av)));
+                    f.pc += 1;
+                }
+                Instr::Not { dst, a } => {
+                    let f = top(&mut state);
+                    let av = f.read_bool(a, pcu)?;
+                    f.write(dst, Value::Bool(!av));
+                    f.pc += 1;
+                }
+                Instr::IntCmp { op, dst, a, b } => {
+                    let f = top(&mut state);
+                    let (av, bv) = (f.read_int(a, pcu)?, f.read_int(b, pcu)?);
+                    f.write(dst, Value::Bool(ops::int_cmp(op, av, bv)));
+                    f.pc += 1;
+                }
+                Instr::FloatCmp { op, dst, a, b } => {
+                    let f = top(&mut state);
+                    let (av, bv) = (f.read_float(a, pcu)?, f.read_float(b, pcu)?);
+                    f.write(dst, Value::Bool(ops::float_cmp(op, av, bv)));
+                    f.pc += 1;
+                }
+                Instr::BoolEq { ne, dst, a, b } => {
+                    let f = top(&mut state);
+                    let (av, bv) = (f.read_bool(a, pcu)?, f.read_bool(b, pcu)?);
+                    f.write(dst, Value::Bool(eq_ne(av == bv, ne)));
+                    f.pc += 1;
+                }
+                Instr::StrEq { ne, dst, a, b } => {
+                    let f = top(&mut state);
+                    let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
+                    charge_comparison(&mut state.steps, limits, string_pair_units(&av, &bv))?;
+                    let f = top(&mut state);
+                    f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
+                    f.pc += 1;
+                }
+                Instr::CompositeEq { ne, dst, a, b } => {
+                    // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
+                    // well-defined). The single fallible engine computes structural equality; a budget exhaust
+                    // is a controlled error for BOTH `==` and `!=`, never a silent result.
+                    let (f, steps) = top_and_steps(&mut state);
+                    let av = f.read(a, pcu)?;
+                    let bv = f.read(b, pcu)?;
+                    let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
+                    f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                    f.pc += 1;
+                }
+                Instr::ValueEq { ne, dst, a, b } => {
+                    // Value-polymorphic structural equality through the single resource-bounded engine (IEEE
+                    // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
+                    // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
+                    // types are a controlled error (defense in depth). Both operands are read before `dst`.
+                    let (f, steps) = top_and_steps(&mut state);
+                    let av = f.read(a, pcu)?;
+                    let bv = f.read(b, pcu)?;
+                    if av.ty() != bv.ty() {
                         return Err(VmError::TypeError {
                             func: func_id,
                             pc: pcu,
-                            expected: if x.ty() == y.ty() { ValTy::Int } else { x.ty() },
-                            found: y.ty(),
-                        })
+                            expected: av.ty(),
+                            found: bv.ty(),
+                        });
                     }
-                };
-                f.write(dst, Value::Bool(r));
-                f.pc += 1;
-            }
-            Instr::Jump { target } => {
-                top(&mut state).pc = target.0 as usize;
-            }
-            Instr::JumpIfFalse { cond, target } => {
-                let f = top(&mut state);
-                let c = f.read_bool(cond, pcu)?;
-                f.pc = if c { pc + 1 } else { target.0 as usize };
-            }
-            Instr::Call {
-                func,
-                base,
-                argc,
-                dst,
-                targs,
-            } => {
-                let callee = module
-                    .functions
-                    .get(func.0 as usize)
-                    .expect("verified: callee index in range");
-                // BC-04: account for the argument-window work of this call, and CHECK the
-                // budget **before** processing the arguments — an over-budget call is rejected before
-                // doing the work, not on the next dispatch iteration.
-                state.steps = state.steps.saturating_add(u64::from(argc));
-                if state.steps > limits.max_steps {
-                    return Err(VmError::StepBudgetExceeded {
-                        max: limits.max_steps,
-                    });
+                    let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
+                    f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                    f.pc += 1;
                 }
-                // Evaluate arguments left to right from the caller's window [base, base+argc).
-                let mut argvals = Vec::with_capacity(argc as usize);
-                {
-                    let caller = state.stack.last().expect("caller frame");
-                    for i in 0..u32::from(argc) {
-                        argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
-                    }
+                Instr::ValueCmp { op, dst, a, b } => {
+                    // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
+                    // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
+                    // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
+                    let (f, steps) = top_and_steps(&mut state);
+                    let r = match (f.read(a, pcu)?, f.read(b, pcu)?) {
+                        (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
+                        (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
+                        (Value::Str(x), Value::Str(y)) => {
+                            charge_comparison(steps, limits, string_pair_units(x, y))?;
+                            str_cmp(op, x, y)
+                        }
+                        (x, y) => {
+                            return Err(VmError::TypeError {
+                                func: func_id,
+                                pc: pcu,
+                                expected: if x.ty() == y.ty() { ValTy::Int } else { x.ty() },
+                                found: y.ty(),
+                            })
+                        }
+                    };
+                    f.write(dst, Value::Bool(r));
+                    f.pc += 1;
                 }
-                // A generic callee: resolve the call's type arguments in the caller's activation
-                // environment — the callee's environment — and its declared parameter types under it. One
-                // resolution site (L13), every unit also charged to the global step budget, all before the
-                // callee frame exists.
-                let mut callee_tenv: Vec<ClosedArg> = Vec::new();
-                let mut generic_params: Option<Vec<ValTy>> = None;
-                if callee.is_generic() || !targs.is_empty() {
-                    let mut meter = ResolveMeter::new(func_id, pcu);
-                    if targs.len() != callee.generic_params.len() {
-                        return Err(meter.not_found());
+                Instr::Jump { target } => {
+                    top(&mut state).pc = target.0 as usize;
+                }
+                Instr::JumpIfFalse { cond, target } => {
+                    let f = top(&mut state);
+                    let c = f.read_bool(cond, pcu)?;
+                    f.pc = if c { pc + 1 } else { target.0 as usize };
+                }
+                Instr::Call {
+                    func,
+                    base,
+                    argc,
+                    dst,
+                    targs,
+                } => {
+                    let callee = module
+                        .functions
+                        .get(func.0 as usize)
+                        .expect("verified: callee index in range");
+                    // BC-04: account for the argument-window work of this call, and CHECK the
+                    // budget **before** processing the arguments — an over-budget call is rejected before
+                    // doing the work, not on the next dispatch iteration.
+                    state.steps = state.steps.saturating_add(u64::from(argc));
+                    if state.steps > limits.max_steps {
+                        return Err(VmError::StepBudgetExceeded {
+                            max: limits.max_steps,
+                        });
                     }
-                    // Borrow the caller's environment (no copy: copying it would be uncharged work
-                    // proportional to its type-parameter count) alongside the step counter.
-                    let ExecState { stack, steps, .. } = &mut state;
-                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                    for t in &targs {
-                        callee_tenv.push(resolve_arg(
-                            t,
-                            caller_tenv,
-                            &resolver,
-                            &mut meter,
-                            steps,
-                            limits,
-                        )?);
+                    // Evaluate arguments left to right from the caller's window [base, base+argc).
+                    let mut argvals = Vec::with_capacity(argc as usize);
+                    {
+                        let caller = state.stack.last().expect("caller frame");
+                        for i in 0..u32::from(argc) {
+                            argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
+                        }
                     }
-                    let mut ps = Vec::with_capacity(callee.params_ty.len());
-                    for t in &callee.params_ty {
-                        ps.push(arg_ty(
-                            &resolve_arg(t, &callee_tenv, &resolver, &mut meter, steps, limits)?,
+                    // A generic callee: resolve the call's type arguments in the caller's activation
+                    // environment — the callee's environment — and its declared parameter types under it. One
+                    // resolution site (L13), every unit also charged to the global step budget, all before the
+                    // callee frame exists.
+                    let mut callee_tenv: Vec<ClosedArg> = Vec::new();
+                    let mut generic_params: Option<Vec<ValTy>> = None;
+                    if callee.is_generic() || !targs.is_empty() {
+                        let mut meter = ResolveMeter::new(func_id, pcu);
+                        if targs.len() != callee.generic_params.len() {
+                            return Err(meter.not_found());
+                        }
+                        // Borrow the caller's environment (no copy: copying it would be uncharged work
+                        // proportional to its type-parameter count) alongside the step counter.
+                        let ExecState { stack, steps, .. } = &mut state;
+                        let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+                        for t in &targs {
+                            callee_tenv.push(resolve_arg(
+                                t,
+                                caller_tenv,
+                                &resolver,
+                                &mut meter,
+                                steps,
+                                limits,
+                            )?);
+                        }
+                        let mut ps = Vec::with_capacity(callee.params_ty.len());
+                        for t in &callee.params_ty {
+                            ps.push(arg_ty(
+                                &resolve_arg(
+                                    t,
+                                    &callee_tenv,
+                                    &resolver,
+                                    &mut meter,
+                                    steps,
+                                    limits,
+                                )?,
+                                &resolver,
+                                func_id,
+                                pcu,
+                            )?);
+                        }
+                        generic_params = Some(ps);
+                    }
+                    // Call boundary: each argument's runtime type must match the callee's declared
+                    // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
+                    // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
+                    // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
+                    // equals `argc` (arity verified; signature/arity consistency verified).
+                    // A non-generic callee's concrete parameter types were resolved once by verification in the
+                    // frozen universe: each argument check is a constant-time comparison, with no per-call
+                    // resolution work (the argument window itself is charged to the step budget above).
+                    let closed_params = match &generic_params {
+                        Some(_) => None,
+                        None => Some(
+                            verified
+                                .closed_signature(func)
+                                .ok_or(VmError::InstanceNotFound {
+                                    func: func_id,
+                                    pc: pcu,
+                                })?
+                                .0,
+                        ),
+                    };
+                    for (i, v) in argvals.iter().enumerate() {
+                        // A generic callee's parameter types were substituted above; a non-generic callee's come
+                        // from its verified signature. Both are always checked.
+                        let expected = match (&generic_params, closed_params) {
+                            (Some(ps), _) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                                func: func_id,
+                                pc: pcu,
+                            })?),
+                            (None, Some(ps)) => {
+                                Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                                    func: func_id,
+                                    pc: pcu,
+                                })?)
+                            }
+                            (None, None) => None,
+                        };
+                        if let Some(expected) = expected {
+                            if v.ty() != expected {
+                                return Err(VmError::ArgTypeMismatch {
+                                    func: func_id,
+                                    pc: pcu,
+                                    arg: i as u16,
+                                    expected,
+                                    found: v.ty(),
+                                });
+                            }
+                        }
+                    }
+                    // The caller resumes after the call; advance its pc before entering the callee.
+                    top(&mut state).pc = pc + 1;
+                    // Validate the callee frame size before allocation; `dst` is where its result lands.
+                    let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
+                    if !callee_tenv.is_empty() {
+                        callee_frame.tenv = Some(Rc::new(callee_tenv));
+                    }
+                    for (i, v) in argvals.into_iter().enumerate() {
+                        callee_frame.write(Reg(i as u32), v);
+                    }
+                    // Aggregate-register and call-depth limits are enforced here, before execution.
+                    state.push(callee_frame, limits)?;
+                }
+                Instr::CallNative {
+                    native,
+                    base,
+                    argc,
+                    dst,
+                } => {
+                    // BC-04: account for the native call's argument-window work and CHECK the
+                    // budget **before** evaluating arguments and **before invoking the host**, so an
+                    // over-budget native call produces no external effects (no host call, no output).
+                    state.steps = state.steps.saturating_add(u64::from(argc));
+                    if state.steps > limits.max_steps {
+                        return Err(VmError::StepBudgetExceeded {
+                            max: limits.max_steps,
+                        });
+                    }
+                    // Evaluate arguments left to right from the caller's window [base, base+argc).
+                    let mut argvals = Vec::with_capacity(argc as usize);
+                    {
+                        let f = state.stack.last().expect("calling frame");
+                        for i in 0..u32::from(argc) {
+                            argvals.push(f.read(Reg(base.0 + i), pcu)?.clone());
+                        }
+                    }
+                    // Dispatch generically via the host (no per-native dispatcher change, no print
+                    // opcode). A missing implementation is a controlled error, never a silent success.
+                    let result = call_native(
+                        host, verified, module, instances, &mut state, out, limits, native.0,
+                        &argvals, func_id, pcu,
+                    )?;
+                    let f = top(&mut state);
+                    f.write(dst, result);
+                    f.pc += 1;
+                }
+                Instr::Return { src } => {
+                    let result = {
+                        let f = state.stack.last().expect("returning frame");
+                        match src {
+                            Some(r) => f.read(r, pcu)?.clone(),
+                            None => Value::Unit,
+                        }
+                    };
+                    // Return boundary: the result must match this function's declared return type
+                    // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
+                    // so a wrong-typed value cannot leave a function undetected.
+                    // Resolve this function's declared return type (v4, closed) and re-check. A verified
+                    // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
+                    // guarantee in force rather than creating an acceptance path.
+                    let this_fn = module
+                        .functions
+                        .get(func_id as usize)
+                        .ok_or(VmError::NoEntryPoint)?;
+                    // A generic function's declared return type is resolved under this activation's
+                    // environment (its own L13 site, charged to the global step budget too) and always checked.
+                    let generic_ret = if this_fn.is_generic() {
+                        let ExecState { stack, steps, .. } = &mut state;
+                        let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+                        let mut meter = ResolveMeter::new(func_id, pcu);
+                        Some(arg_ty(
+                            &resolve_arg(
+                                &this_fn.ret_ty,
+                                tenv,
+                                &resolver,
+                                &mut meter,
+                                steps,
+                                limits,
+                            )?,
                             &resolver,
                             func_id,
                             pcu,
-                        )?);
+                        )?)
+                    } else {
+                        None
+                    };
+                    // A generic function's return type was resolved (metered) above; a non-generic function's is
+                    // its verified signature's, read without re-resolving it.
+                    let ret_ty = match generic_ret {
+                        Some(t) => Some(t),
+                        None => Some(
+                            verified
+                                .closed_signature(FuncIdx(func_id))
+                                .ok_or(VmError::InstanceNotFound {
+                                    func: func_id,
+                                    pc: pcu,
+                                })?
+                                .1,
+                        ),
+                    };
+                    if let Some(ret_ty) = ret_ty {
+                        if result.ty() != ret_ty {
+                            return Err(VmError::ReturnTypeMismatch {
+                                func: func_id,
+                                pc: pcu,
+                                expected: ret_ty,
+                                found: result.ty(),
+                            });
+                        }
                     }
-                    generic_params = Some(ps);
+                    // A frame never returns with registered cleanup entries (verified; checked defensively).
+                    let base = state.stack.last().map_or(0, |f| f.cleanup_base);
+                    if state.cleanups.len() > base {
+                        return Err(VmError::CleanupStructure {
+                            func: func_id,
+                            pc: pcu,
+                            what: "return with registered cleanup entries",
+                        });
+                    }
+                    let finished = state.pop().expect("returning frame"); // releases its references
+                    if !matches!(finished.kind, FrameKind::Ordinary) {
+                        // A cleanup closure completed: its entry is no longer live.
+                        state.live_entries = state.live_entries.saturating_sub(1);
+                    }
+                    if matches!(finished.kind, FrameKind::CleanupUnwind) {
+                        // A cleanup run while unwinding: its result goes to the report, not to a caller.
+                        return Ok(Flow::UnwindReturned(result));
+                    }
+                    if state.stack.is_empty() {
+                        // The entry frame returned → execution ends with its result.
+                        return Ok(Flow::Done(result));
+                    }
+                    // Write the result into the caller's return destination (its pc was already advanced).
+                    state
+                        .stack
+                        .last_mut()
+                        .expect("caller frame")
+                        .write(finished.return_dst, result);
                 }
-                // Call boundary: each argument's runtime type must match the callee's declared
-                // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
-                // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
-                // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
-                // equals `argc` (arity verified; signature/arity consistency verified).
-                // A non-generic callee's concrete parameter types were resolved once by verification in the
-                // frozen universe: each argument check is a constant-time comparison, with no per-call
-                // resolution work (the argument window itself is charged to the step budget above).
-                let closed_params = match &generic_params {
-                    Some(_) => None,
-                    None => Some(
+                // ---- Composite types (v4) ------------------------------------------------------------
+                Instr::NewRecord {
+                    dst,
+                    ty,
+                    field_regs,
+                } => {
+                    // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
+                    // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
+                    let type_idx =
+                        construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
+                    let f = top(&mut state);
+                    let mut fields = Vec::with_capacity(field_regs.len());
+                    for r in &field_regs {
+                        fields.push(f.read(*r, pcu)?.clone());
+                    }
+                    let obj = Obj::new(fields);
+                    f.write(
+                        dst,
+                        Value::Composite(Composite {
+                            type_idx,
+                            variant: 0,
+                            obj,
+                        }),
+                    );
+                    f.pc += 1;
+                }
+                Instr::GetField {
+                    dst,
+                    src,
+                    field_idx,
+                } => {
+                    let f = top(&mut state);
+                    let v = {
+                        let sv = f.read(src, pcu)?;
+                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "GetField on a non-composite",
+                        })?;
+                        c.obj
+                            .field(field_idx as usize)
+                            .ok_or(VmError::CompositeRuntime {
+                                func: func_id,
+                                pc: pcu,
+                                what: "field index out of range",
+                            })?
+                    };
+                    f.write(dst, v);
+                    f.pc += 1;
+                }
+                Instr::SetField {
+                    target,
+                    field_idx,
+                    value,
+                } => {
+                    let f = top(&mut state);
+                    let newval = f.read(value, pcu)?.clone();
+                    let idx = field_idx as usize;
+                    // Decide copy-on-write vs in-place while borrowing the target; capture rebuild data.
+                    let cow = {
+                        let tv = f.read(target, pcu)?;
+                        let c = tv.as_composite().ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "SetField on a non-composite",
+                        })?;
+                        if idx >= c.obj.field_count() {
+                            return Err(VmError::CompositeRuntime {
+                                func: func_id,
+                                pc: pcu,
+                                what: "field index out of range",
+                            });
+                        }
+                        if c.obj.strong_count() > 1 {
+                            // Aliased: clone the value portion into a fresh allocation (new ObjId) and
+                            // write it back below, leaving every other binding's value unchanged.
+                            Some((c.type_idx, c.variant, c.obj.fields_ref().clone()))
+                        } else {
+                            // Uniquely owned: mutate in place via interior mutability (no new allocation).
+                            c.obj.set_field(idx, newval.clone());
+                            None
+                        }
+                    };
+                    if let Some((type_idx, variant, mut fields)) = cow {
+                        fields[idx] = newval;
+                        f.write(
+                            target,
+                            Value::Composite(Composite {
+                                type_idx,
+                                variant,
+                                obj: Obj::new(fields),
+                            }),
+                        );
+                    }
+                    f.pc += 1;
+                }
+                Instr::NewEnum {
+                    dst,
+                    ty,
+                    variant,
+                    arg_regs,
+                } => {
+                    let type_idx =
+                        construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
+                    let f = top(&mut state);
+                    let mut payload = Vec::with_capacity(arg_regs.len());
+                    for r in &arg_regs {
+                        payload.push(f.read(*r, pcu)?.clone());
+                    }
+                    let obj = Obj::new(payload);
+                    f.write(
+                        dst,
+                        Value::Composite(Composite {
+                            type_idx,
+                            variant: u32::from(variant),
+                            obj,
+                        }),
+                    );
+                    f.pc += 1;
+                }
+                Instr::GetTag { dst, src } => {
+                    let f = top(&mut state);
+                    let tag = {
+                        let sv = f.read(src, pcu)?;
+                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "GetTag on a non-composite",
+                        })?;
+                        i64::from(c.variant)
+                    };
+                    f.write(dst, Value::Int(tag));
+                    f.pc += 1;
+                }
+                Instr::GetPayload {
+                    dst,
+                    src,
+                    variant,
+                    slot,
+                } => {
+                    let f = top(&mut state);
+                    let v = {
+                        let sv = f.read(src, pcu)?;
+                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "GetPayload on a non-composite",
+                        })?;
+                        // Runtime guard: the value must actually hold the named variant.
+                        if c.variant != u32::from(variant) {
+                            return Err(VmError::CompositeRuntime {
+                                func: func_id,
+                                pc: pcu,
+                                what: "GetPayload variant tag mismatch",
+                            });
+                        }
+                        c.obj
+                            .field(slot as usize)
+                            .ok_or(VmError::CompositeRuntime {
+                                func: func_id,
+                                pc: pcu,
+                                what: "payload slot out of range",
+                            })?
+                    };
+                    f.write(dst, v);
+                    f.pc += 1;
+                }
+                Instr::MatchDispatch {
+                    scrutinee,
+                    arms,
+                    default,
+                } => {
+                    let f = top(&mut state);
+                    let tag = {
+                        let sv = f.read(scrutinee, pcu)?;
+                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
+                            func: func_id,
+                            pc: pcu,
+                            what: "match on a non-composite",
+                        })?;
+                        c.variant
+                    };
+                    // First arm whose tag matches, else the default. Targets were range-checked by decode.
+                    let target = arms
+                        .iter()
+                        .find(|(t, _)| u32::from(*t) == tag)
+                        .map_or(default.0, |(_, off)| off.0);
+                    f.pc = target as usize;
+                }
+                // ---- Functions (v5) ------------------------------------------------------------------
+                Instr::MakeFunc { dst, func, targs } => {
+                    // `1 + n_targs` steps (the base step is already charged), checked before any work.
+                    state.steps = state.steps.saturating_add(targs.len() as u64);
+                    if state.steps > limits.max_steps {
+                        return Err(VmError::StepBudgetExceeded {
+                            max: limits.max_steps,
+                        });
+                    }
+                    let callee = module
+                        .functions
+                        .get(func.0 as usize)
+                        .expect("verified: make-func target in range");
+                    if callee.kind != FunctionKind::Plain {
+                        return Err(VmError::NotCallable {
+                            func: func_id,
+                            pc: pcu,
+                            found: ValTy::Unit,
+                        });
+                    }
+                    let (sig, env) = if targs.is_empty() {
+                        // A non-generic function's signature identity was resolved once by verification.
+                        let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
+                            func: func_id,
+                            pc: pcu,
+                        })?;
+                        (sig, None)
+                    } else {
+                        // One resolution site (L13, also charged to the global step budget): the type arguments in
+                        // the current environment — the value's identity carries them, and they may mention the
+                        // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
+                        // executable instance was interned by verification and is only looked up here (hashing at
+                        // most L1 arguments): no signature is rebuilt or resolved per execution, and an absent
+                        // identity fails closed.
+                        let mut meter = ResolveMeter::new(func_id, pcu);
+                        let ExecState { stack, steps, .. } = &mut state;
+                        let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+                        let mut env = Vec::with_capacity(targs.len());
+                        for t in &targs {
+                            env.push(resolve_arg(
+                                t,
+                                caller_tenv,
+                                &resolver,
+                                &mut meter,
+                                steps,
+                                limits,
+                            )?);
+                        }
+                        let sig =
+                            verified
+                                .instance_sig(func, &env)
+                                .ok_or(VmError::InstanceNotFound {
+                                    func: func_id,
+                                    pc: pcu,
+                                })?;
+                        (sig, Some(Rc::new(env)))
+                    };
+                    let f = top(&mut state);
+                    f.write(
+                        dst,
+                        Value::Func(FuncValue {
+                            func: func.0,
+                            sig,
+                            targs: env,
+                            env: None,
+                        }),
+                    );
+                    f.pc += 1;
+                }
+                Instr::CallIndirect { base, argc, callee } => {
+                    let fv = match top(&mut state).read(callee, pcu)? {
+                        Value::Func(fv) => fv.clone(),
+                        other => {
+                            return Err(VmError::NotCallable {
+                                func: func_id,
+                                pc: pcu,
+                                found: other.ty(),
+                            })
+                        }
+                    };
+                    // As `Call`: the argument window, plus the callee environment copied into the new frame, are
+                    // charged before any argument is read.
+                    state.steps = state
+                        .steps
+                        .saturating_add(u64::from(argc))
+                        .saturating_add(fv.n_targs() as u64);
+                    if state.steps > limits.max_steps {
+                        return Err(VmError::StepBudgetExceeded {
+                            max: limits.max_steps,
+                        });
+                    }
+                    // A plain function value calls a plain function; a closure instance runs its closure body.
+                    let want = if fv.env.is_some() {
+                        FunctionKind::ClosureBody
+                    } else {
+                        FunctionKind::Plain
+                    };
+                    let target = module
+                        .functions
+                        .get(fv.func as usize)
+                        .filter(|t| t.kind == want)
+                        .ok_or(VmError::NotCallable {
+                            func: func_id,
+                            pc: pcu,
+                            found: ValTy::Func(fv.sig),
+                        })?;
+                    let mut argvals = Vec::with_capacity(argc as usize);
+                    {
+                        let caller = state.stack.last().expect("caller frame");
+                        for i in 0..u32::from(argc) {
+                            argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
+                        }
+                    }
+                    // Call boundary against the callee's signature identity: constant-time id comparisons.
+                    let (eparams, _) =
                         verified
-                            .closed_signature(func)
+                            .func_type(fv.sig)
                             .ok_or(VmError::InstanceNotFound {
                                 func: func_id,
                                 pc: pcu,
-                            })?
-                            .0,
-                    ),
-                };
-                for (i, v) in argvals.iter().enumerate() {
-                    // A generic callee's parameter types were substituted above; a non-generic callee's come
-                    // from its verified signature. Both are always checked.
-                    let expected = match (&generic_params, closed_params) {
-                        (Some(ps), _) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
+                            })?;
+                    if eparams.len() != argvals.len() {
+                        return Err(VmError::NotCallable {
                             func: func_id,
                             pc: pcu,
-                        })?),
-                        (None, Some(ps)) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
-                            func: func_id,
-                            pc: pcu,
-                        })?),
-                        (None, None) => None,
-                    };
-                    if let Some(expected) = expected {
-                        if v.ty() != expected {
+                            found: ValTy::Func(fv.sig),
+                        });
+                    }
+                    for (i, (v, expected)) in argvals.iter().zip(eparams).enumerate() {
+                        if v.ty() != *expected {
                             return Err(VmError::ArgTypeMismatch {
                                 func: func_id,
                                 pc: pcu,
                                 arg: i as u16,
-                                expected,
+                                expected: *expected,
                                 found: v.ty(),
                             });
                         }
                     }
-                }
-                // The caller resumes after the call; advance its pc before entering the callee.
-                top(&mut state).pc = pc + 1;
-                // Validate the callee frame size before allocation; `dst` is where its result lands.
-                let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
-                if !callee_tenv.is_empty() {
-                    callee_frame.tenv = Some(Rc::new(callee_tenv));
-                }
-                for (i, v) in argvals.into_iter().enumerate() {
-                    callee_frame.write(Reg(i as u32), v);
-                }
-                // Aggregate-register and call-depth limits are enforced here, before execution.
-                state.push(callee_frame, limits)?;
-            }
-            Instr::CallNative {
-                native,
-                base,
-                argc,
-                dst,
-            } => {
-                // BC-04: account for the native call's argument-window work and CHECK the
-                // budget **before** evaluating arguments and **before invoking the host**, so an
-                // over-budget native call produces no external effects (no host call, no output).
-                state.steps = state.steps.saturating_add(u64::from(argc));
-                if state.steps > limits.max_steps {
-                    return Err(VmError::StepBudgetExceeded {
-                        max: limits.max_steps,
-                    });
-                }
-                // Evaluate arguments left to right from the caller's window [base, base+argc).
-                let mut argvals = Vec::with_capacity(argc as usize);
-                {
-                    let f = state.stack.last().expect("calling frame");
-                    for i in 0..u32::from(argc) {
-                        argvals.push(f.read(Reg(base.0 + i), pcu)?.clone());
+                    top(&mut state).pc = pc + 1;
+                    let mut callee_frame =
+                        Frame::new(FuncIdx(fv.func), target.num_registers, base, limits)?;
+                    // The value's closed type environment becomes the activation's, shared (charged above as `n_targs`).
+                    callee_frame.tenv = fv.targs.clone();
+                    for (i, v) in argvals.into_iter().enumerate() {
+                        callee_frame.write(Reg(i as u32), v);
                     }
+                    // The called value is the activation's callee (a root held by the frame, never a heap edge).
+                    callee_frame.callee = Some(fv);
+                    state.push(callee_frame, limits)?;
                 }
-                // Dispatch generically via the host (no per-native dispatcher change, no print
-                // opcode). A missing implementation is a controlled error, never a silent success.
-                let result = call_native(
-                    host, verified, module, instances, &mut state, out, limits, native.0, &argvals,
-                    func_id, pcu,
-                )?;
-                let f = top(&mut state);
-                f.write(dst, result);
-                f.pc += 1;
-            }
-            Instr::Return { src } => {
-                let result = {
-                    let f = state.stack.last().expect("returning frame");
-                    match src {
-                        Some(r) => f.read(r, pcu)?.clone(),
-                        None => Value::Unit,
+                Instr::LoadSelf { dst } => {
+                    // The active callee: the value this activation was called through (for a closure body, the
+                    // closure instance itself — no copy, no heap edge); for a direct call of a plain function `f`
+                    // under `τ`, the plain function value (`f`, `τ`), typed by the signature identity verification
+                    // interned for that executable instance and sharing the frame's environment (no copy). Never
+                    // fabricates an identity.
+                    let f = top(&mut state);
+                    if let Some(me) = f.callee.clone() {
+                        f.write(dst, Value::Func(me));
+                        f.pc += 1;
+                        return Ok(Flow::Continue);
                     }
-                };
-                // Return boundary: the result must match this function's declared return type
-                // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
-                // so a wrong-typed value cannot leave a function undetected.
-                // Resolve this function's declared return type (v4, closed) and re-check. A verified
-                // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
-                // guarantee in force rather than creating an acceptance path.
-                let this_fn = module
-                    .functions
-                    .get(func_id as usize)
-                    .ok_or(VmError::NoEntryPoint)?;
-                // A generic function's declared return type is resolved under this activation's
-                // environment (its own L13 site, charged to the global step budget too) and always checked.
-                let generic_ret = if this_fn.is_generic() {
-                    let ExecState { stack, steps, .. } = &mut state;
-                    let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                    let mut meter = ResolveMeter::new(func_id, pcu);
-                    Some(arg_ty(
-                        &resolve_arg(&this_fn.ret_ty, tenv, &resolver, &mut meter, steps, limits)?,
-                        &resolver,
-                        func_id,
-                        pcu,
-                    )?)
-                } else {
-                    None
-                };
-                // A generic function's return type was resolved (metered) above; a non-generic function's is
-                // its verified signature's, read without re-resolving it.
-                let ret_ty = match generic_ret {
-                    Some(t) => Some(t),
-                    None => Some(
-                        verified
-                            .closed_signature(FuncIdx(func_id))
-                            .ok_or(VmError::InstanceNotFound {
-                                func: func_id,
-                                pc: pcu,
-                            })?
-                            .1,
-                    ),
-                };
-                if let Some(ret_ty) = ret_ty {
-                    if result.ty() != ret_ty {
-                        return Err(VmError::ReturnTypeMismatch {
+                    if module
+                        .functions
+                        .get(f.func.0 as usize)
+                        .is_some_and(|c| c.kind != FunctionKind::Plain)
+                    {
+                        // A closure body always runs through its instance (verified); defense in depth.
+                        return Err(VmError::InstanceNotFound {
                             func: func_id,
                             pc: pcu,
-                            expected: ret_ty,
-                            found: result.ty(),
                         });
                     }
-                }
-                // A frame never returns with registered cleanup entries (verified; checked defensively).
-                let base = state.stack.last().map_or(0, |f| f.cleanup_base);
-                if state.cleanups.len() > base {
-                    return Err(VmError::CleanupStructure {
-                        func: func_id,
-                        pc: pcu,
-                        what: "return with registered cleanup entries",
-                    });
-                }
-                let finished = state.pop().expect("returning frame"); // releases its references
-                if !matches!(finished.kind, FrameKind::Ordinary) {
-                    // A cleanup closure completed: its entry is no longer live.
-                    state.live_entries = state.live_entries.saturating_sub(1);
-                }
-                if state.stack.is_empty() {
-                    // The entry frame returned → execution ends with its result.
-                    return Ok(result);
-                }
-                // Write the result into the caller's return destination (its pc was already advanced).
-                state
-                    .stack
-                    .last_mut()
-                    .expect("caller frame")
-                    .write(finished.return_dst, result);
-            }
-            // ---- Composite types (v4) ------------------------------------------------------------
-            Instr::NewRecord {
-                dst,
-                ty,
-                field_regs,
-            } => {
-                // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
-                // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
-                let type_idx =
-                    construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
-                let f = top(&mut state);
-                let mut fields = Vec::with_capacity(field_regs.len());
-                for r in &field_regs {
-                    fields.push(f.read(*r, pcu)?.clone());
-                }
-                let obj = Obj::new(fields);
-                f.write(
-                    dst,
-                    Value::Composite(Composite {
-                        type_idx,
-                        variant: 0,
-                        obj,
-                    }),
-                );
-                f.pc += 1;
-            }
-            Instr::GetField {
-                dst,
-                src,
-                field_idx,
-            } => {
-                let f = top(&mut state);
-                let v = {
-                    let sv = f.read(src, pcu)?;
-                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                        func: func_id,
-                        pc: pcu,
-                        what: "GetField on a non-composite",
-                    })?;
-                    c.obj
-                        .field(field_idx as usize)
-                        .ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "field index out of range",
-                        })?
-                };
-                f.write(dst, v);
-                f.pc += 1;
-            }
-            Instr::SetField {
-                target,
-                field_idx,
-                value,
-            } => {
-                let f = top(&mut state);
-                let newval = f.read(value, pcu)?.clone();
-                let idx = field_idx as usize;
-                // Decide copy-on-write vs in-place while borrowing the target; capture rebuild data.
-                let cow = {
-                    let tv = f.read(target, pcu)?;
-                    let c = tv.as_composite().ok_or(VmError::CompositeRuntime {
-                        func: func_id,
-                        pc: pcu,
-                        what: "SetField on a non-composite",
-                    })?;
-                    if idx >= c.obj.field_count() {
-                        return Err(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "field index out of range",
-                        });
+                    let sig = match &f.tenv {
+                        None => verified.sig_id(f.func),
+                        Some(env) => verified.instance_sig(f.func, env),
                     }
-                    if c.obj.strong_count() > 1 {
-                        // Aliased: clone the value portion into a fresh allocation (new ObjId) and
-                        // write it back below, leaving every other binding's value unchanged.
-                        Some((c.type_idx, c.variant, c.obj.fields_ref().clone()))
-                    } else {
-                        // Uniquely owned: mutate in place via interior mutability (no new allocation).
-                        c.obj.set_field(idx, newval.clone());
-                        None
-                    }
-                };
-                if let Some((type_idx, variant, mut fields)) = cow {
-                    fields[idx] = newval;
-                    f.write(
-                        target,
-                        Value::Composite(Composite {
-                            type_idx,
-                            variant,
-                            obj: Obj::new(fields),
-                        }),
-                    );
-                }
-                f.pc += 1;
-            }
-            Instr::NewEnum {
-                dst,
-                ty,
-                variant,
-                arg_regs,
-            } => {
-                let type_idx =
-                    construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
-                let f = top(&mut state);
-                let mut payload = Vec::with_capacity(arg_regs.len());
-                for r in &arg_regs {
-                    payload.push(f.read(*r, pcu)?.clone());
-                }
-                let obj = Obj::new(payload);
-                f.write(
-                    dst,
-                    Value::Composite(Composite {
-                        type_idx,
-                        variant: u32::from(variant),
-                        obj,
-                    }),
-                );
-                f.pc += 1;
-            }
-            Instr::GetTag { dst, src } => {
-                let f = top(&mut state);
-                let tag = {
-                    let sv = f.read(src, pcu)?;
-                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                        func: func_id,
-                        pc: pcu,
-                        what: "GetTag on a non-composite",
-                    })?;
-                    i64::from(c.variant)
-                };
-                f.write(dst, Value::Int(tag));
-                f.pc += 1;
-            }
-            Instr::GetPayload {
-                dst,
-                src,
-                variant,
-                slot,
-            } => {
-                let f = top(&mut state);
-                let v = {
-                    let sv = f.read(src, pcu)?;
-                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                        func: func_id,
-                        pc: pcu,
-                        what: "GetPayload on a non-composite",
-                    })?;
-                    // Runtime guard: the value must actually hold the named variant.
-                    if c.variant != u32::from(variant) {
-                        return Err(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "GetPayload variant tag mismatch",
-                        });
-                    }
-                    c.obj
-                        .field(slot as usize)
-                        .ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "payload slot out of range",
-                        })?
-                };
-                f.write(dst, v);
-                f.pc += 1;
-            }
-            Instr::MatchDispatch {
-                scrutinee,
-                arms,
-                default,
-            } => {
-                let f = top(&mut state);
-                let tag = {
-                    let sv = f.read(scrutinee, pcu)?;
-                    let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                        func: func_id,
-                        pc: pcu,
-                        what: "match on a non-composite",
-                    })?;
-                    c.variant
-                };
-                // First arm whose tag matches, else the default. Targets were range-checked by decode.
-                let target = arms
-                    .iter()
-                    .find(|(t, _)| u32::from(*t) == tag)
-                    .map_or(default.0, |(_, off)| off.0);
-                f.pc = target as usize;
-            }
-            // ---- Functions (v5) ------------------------------------------------------------------
-            Instr::MakeFunc { dst, func, targs } => {
-                // `1 + n_targs` steps (the base step is already charged), checked before any work.
-                state.steps = state.steps.saturating_add(targs.len() as u64);
-                if state.steps > limits.max_steps {
-                    return Err(VmError::StepBudgetExceeded {
-                        max: limits.max_steps,
-                    });
-                }
-                let callee = module
-                    .functions
-                    .get(func.0 as usize)
-                    .expect("verified: make-func target in range");
-                if callee.kind != FunctionKind::Plain {
-                    return Err(VmError::NotCallable {
-                        func: func_id,
-                        pc: pcu,
-                        found: ValTy::Unit,
-                    });
-                }
-                let (sig, env) = if targs.is_empty() {
-                    // A non-generic function's signature identity was resolved once by verification.
-                    let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
-                        func: func_id,
-                        pc: pcu,
-                    })?;
-                    (sig, None)
-                } else {
-                    // One resolution site (L13, also charged to the global step budget): the type arguments in
-                    // the current environment — the value's identity carries them, and they may mention the
-                    // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
-                    // executable instance was interned by verification and is only looked up here (hashing at
-                    // most L1 arguments): no signature is rebuilt or resolved per execution, and an absent
-                    // identity fails closed.
-                    let mut meter = ResolveMeter::new(func_id, pcu);
-                    let ExecState { stack, steps, .. } = &mut state;
-                    let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                    let mut env = Vec::with_capacity(targs.len());
-                    for t in &targs {
-                        env.push(resolve_arg(
-                            t,
-                            caller_tenv,
-                            &resolver,
-                            &mut meter,
-                            steps,
-                            limits,
-                        )?);
-                    }
-                    let sig =
-                        verified
-                            .instance_sig(func, &env)
-                            .ok_or(VmError::InstanceNotFound {
-                                func: func_id,
-                                pc: pcu,
-                            })?;
-                    (sig, Some(Rc::new(env)))
-                };
-                let f = top(&mut state);
-                f.write(
-                    dst,
-                    Value::Func(FuncValue {
-                        func: func.0,
-                        sig,
-                        targs: env,
-                        env: None,
-                    }),
-                );
-                f.pc += 1;
-            }
-            Instr::CallIndirect { base, argc, callee } => {
-                let fv = match top(&mut state).read(callee, pcu)? {
-                    Value::Func(fv) => fv.clone(),
-                    other => {
-                        return Err(VmError::NotCallable {
-                            func: func_id,
-                            pc: pcu,
-                            found: other.ty(),
-                        })
-                    }
-                };
-                // As `Call`: the argument window, plus the callee environment copied into the new frame, are
-                // charged before any argument is read.
-                state.steps = state
-                    .steps
-                    .saturating_add(u64::from(argc))
-                    .saturating_add(fv.n_targs() as u64);
-                if state.steps > limits.max_steps {
-                    return Err(VmError::StepBudgetExceeded {
-                        max: limits.max_steps,
-                    });
-                }
-                // A plain function value calls a plain function; a closure instance runs its closure body.
-                let want = if fv.env.is_some() {
-                    FunctionKind::ClosureBody
-                } else {
-                    FunctionKind::Plain
-                };
-                let target = module
-                    .functions
-                    .get(fv.func as usize)
-                    .filter(|t| t.kind == want)
-                    .ok_or(VmError::NotCallable {
-                        func: func_id,
-                        pc: pcu,
-                        found: ValTy::Func(fv.sig),
-                    })?;
-                let mut argvals = Vec::with_capacity(argc as usize);
-                {
-                    let caller = state.stack.last().expect("caller frame");
-                    for i in 0..u32::from(argc) {
-                        argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
-                    }
-                }
-                // Call boundary against the callee's signature identity: constant-time id comparisons.
-                let (eparams, _) = verified
-                    .func_type(fv.sig)
                     .ok_or(VmError::InstanceNotFound {
                         func: func_id,
                         pc: pcu,
                     })?;
-                if eparams.len() != argvals.len() {
-                    return Err(VmError::NotCallable {
-                        func: func_id,
-                        pc: pcu,
-                        found: ValTy::Func(fv.sig),
-                    });
-                }
-                for (i, (v, expected)) in argvals.iter().zip(eparams).enumerate() {
-                    if v.ty() != *expected {
-                        return Err(VmError::ArgTypeMismatch {
-                            func: func_id,
-                            pc: pcu,
-                            arg: i as u16,
-                            expected: *expected,
-                            found: v.ty(),
-                        });
-                    }
-                }
-                top(&mut state).pc = pc + 1;
-                let mut callee_frame =
-                    Frame::new(FuncIdx(fv.func), target.num_registers, base, limits)?;
-                // The value's closed type environment becomes the activation's, shared (charged above as `n_targs`).
-                callee_frame.tenv = fv.targs.clone();
-                for (i, v) in argvals.into_iter().enumerate() {
-                    callee_frame.write(Reg(i as u32), v);
-                }
-                // The called value is the activation's callee (a root held by the frame, never a heap edge).
-                callee_frame.callee = Some(fv);
-                state.push(callee_frame, limits)?;
-            }
-            Instr::LoadSelf { dst } => {
-                // The active callee: the value this activation was called through (for a closure body, the
-                // closure instance itself — no copy, no heap edge); for a direct call of a plain function `f`
-                // under `τ`, the plain function value (`f`, `τ`), typed by the signature identity verification
-                // interned for that executable instance and sharing the frame's environment (no copy). Never
-                // fabricates an identity.
-                let f = top(&mut state);
-                if let Some(me) = f.callee.clone() {
-                    f.write(dst, Value::Func(me));
+                    let me = f.func.0;
+                    let targs = f.tenv.clone();
+                    f.write(
+                        dst,
+                        Value::Func(FuncValue {
+                            func: me,
+                            sig,
+                            targs,
+                            env: None,
+                        }),
+                    );
                     f.pc += 1;
-                    continue;
                 }
-                if module
-                    .functions
-                    .get(f.func.0 as usize)
-                    .is_some_and(|c| c.kind != FunctionKind::Plain)
-                {
-                    // A closure body always runs through its instance (verified); defense in depth.
-                    return Err(VmError::InstanceNotFound {
-                        func: func_id,
-                        pc: pcu,
-                    });
-                }
-                let sig = match &f.tenv {
-                    None => verified.sig_id(f.func),
-                    Some(env) => verified.instance_sig(f.func, env),
-                }
-                .ok_or(VmError::InstanceNotFound {
-                    func: func_id,
-                    pc: pcu,
-                })?;
-                let me = f.func.0;
-                let targs = f.tenv.clone();
-                f.write(
+                Instr::MakeClosure {
                     dst,
-                    Value::Func(FuncValue {
-                        func: me,
-                        sig,
-                        targs,
-                        env: None,
-                    }),
-                );
-                f.pc += 1;
-            }
-            Instr::MakeClosure {
-                dst,
-                func,
-                targs,
-                caps,
-            } => {
-                let fv = build_closure(
-                    verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
-                    limits,
-                )?;
-                let f = top(&mut state);
-                f.write(dst, Value::Func(fv));
-                f.pc += 1;
-            }
-            // ---- Cleanup and errors (v6) -------------------------------------------------------------
-            Instr::CleanupPushClosure { func, targs, caps } => {
-                // `max_cleanup_entries` is checked before the closure instance is allocated. The instance is then built
-                // exactly as by `MakeClosure` (same charges, environment and signature identity) and stored in the
-                // frame's new cleanup entry — never in a register.
-                check_cleanup_capacity(&state, limits)?;
-                let fv = build_closure(
-                    verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
-                    limits,
-                )?;
-                register_cleanup(&mut state, CleanupEntry::Closure(fv), limits)?;
-                top(&mut state).pc += 1;
-            }
-            Instr::CleanupPushDispose { handle, ty } => {
-                let h = match top(&mut state).read(handle, pcu)? {
-                    Value::Handle(h) if h.ty == ty => *h,
-                    _ => {
-                        return Err(VmError::CleanupStructure {
-                            func: func_id,
-                            pc: pcu,
-                            what: "disposal operand is not a handle of the entry's type",
-                        })
-                    }
-                };
-                let sig = host.handle_type(ty).ok_or(VmError::CleanupStructure {
-                    func: func_id,
-                    pc: pcu,
-                    what: "disposal of an undeclared handle type",
-                })?;
-                register_cleanup(
-                    &mut state,
-                    CleanupEntry::Dispose {
-                        handle: h,
-                        disposer: sig.disposer,
-                        fallible: sig.fallible,
-                    },
-                    limits,
-                )?;
-                top(&mut state).pc += 1;
-            }
-            Instr::CleanupRun { dst, ctx } => {
-                // The frame's most recent entry is removed **before** it runs (it can never run again).
-                let base = state.stack.last().map_or(0, |f| f.cleanup_base);
-                if state.cleanups.len() <= base {
-                    return Err(VmError::CleanupStructure {
-                        func: func_id,
-                        pc: pcu,
-                        what: "cleanup run with no registered entry",
-                    });
+                    func,
+                    targs,
+                    caps,
+                } => {
+                    let fv = build_closure(
+                        verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
+                        limits,
+                    )?;
+                    let f = top(&mut state);
+                    f.write(dst, Value::Func(fv));
+                    f.pc += 1;
                 }
-                let entry = state.cleanups.pop().expect("non-empty frame segment");
-                let ctx_err = match ctx {
-                    None => None,
-                    Some(r) => match top(&mut state).read(r, pcu)? {
-                        Value::Error(e) => Some(Rc::clone(e)),
+                // ---- Cleanup and errors (v6) -------------------------------------------------------------
+                Instr::CleanupPushClosure { func, targs, caps } => {
+                    // `max_cleanup_entries` is checked before the closure instance is allocated. The instance is then built
+                    // exactly as by `MakeClosure` (same charges, environment and signature identity) and stored in the
+                    // frame's new cleanup entry — never in a register.
+                    check_cleanup_capacity(&state, limits)?;
+                    let fv = build_closure(
+                        verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
+                        limits,
+                    )?;
+                    register_cleanup(&mut state, CleanupEntry::Closure(fv), limits)?;
+                    top(&mut state).pc += 1;
+                }
+                Instr::CleanupPushDispose { handle, ty } => {
+                    let h = match top(&mut state).read(handle, pcu)? {
+                        Value::Handle(h) if h.ty == ty => *h,
                         _ => {
                             return Err(VmError::CleanupStructure {
                                 func: func_id,
                                 pc: pcu,
-                                what: "cleanup-run context is not an Error",
+                                what: "disposal operand is not a handle of the entry's type",
                             })
                         }
-                    },
-                };
-                match entry {
-                    CleanupEntry::Closure(fv) => {
-                        // A zero-argument call of the closure; the result goes to `dst` when it returns.
-                        state.steps = state.steps.saturating_add(fv.n_targs() as u64);
-                        if state.steps > limits.max_steps {
-                            return Err(VmError::StepBudgetExceeded {
-                                max: limits.max_steps,
-                            });
-                        }
-                        let target = module
-                            .functions
-                            .get(fv.func as usize)
-                            .filter(|t| {
-                                t.kind == FunctionKind::ClosureBody && t.params_ty.is_empty()
-                            })
-                            .ok_or(VmError::CleanupStructure {
-                                func: func_id,
-                                pc: pcu,
-                                what: "cleanup entry is not a zero-parameter closure body",
-                            })?;
-                        top(&mut state).pc = pc + 1;
-                        let mut frame =
-                            Frame::new(FuncIdx(fv.func), target.num_registers, dst, limits)?;
-                        frame.tenv = fv.targs.clone();
-                        frame.callee = Some(fv);
-                        frame.kind = FrameKind::CleanupNormal { ctx: ctx_err };
-                        state.push(frame, limits)?;
-                    }
-                    CleanupEntry::Dispose {
-                        handle, disposer, ..
-                    } => {
-                        let result = call_native(
-                            host,
-                            verified,
-                            module,
-                            instances,
-                            &mut state,
-                            out,
-                            limits,
-                            disposer,
-                            &[Value::Handle(handle)],
-                            func_id,
-                            pcu,
-                        );
-                        // The entry completed (successfully or not); a failure propagates as the runtime error it is.
-                        state.live_entries = state.live_entries.saturating_sub(1);
-                        let v = result?;
-                        let _ = ctx_err;
-                        let f = top(&mut state);
-                        f.write(dst, v);
-                        f.pc += 1;
-                    }
-                }
-            }
-            Instr::ErrAppend {
-                dst,
-                primary,
-                secondary,
-            } => {
-                let f = state.stack.last().expect("current frame");
-                let (Value::Error(p), Value::Error(c)) =
-                    (f.read(primary, pcu)?, f.read(secondary, pcu)?)
-                else {
-                    return Err(VmError::CleanupStructure {
+                    };
+                    let sig = host.handle_type(ty).ok_or(VmError::CleanupStructure {
                         func: func_id,
                         pc: pcu,
-                        what: "error aggregation operand is not an Error",
-                    });
-                };
-                let (p, c) = (Rc::clone(p), Rc::clone(c));
-                // `1 + s` steps (the secondaries copied), charged before the allocation.
-                state.steps = state.steps.saturating_add(p.copy_cost());
-                if state.steps > limits.max_steps {
-                    return Err(VmError::StepBudgetExceeded {
-                        max: limits.max_steps,
-                    });
+                        what: "disposal of an undeclared handle type",
+                    })?;
+                    register_cleanup(
+                        &mut state,
+                        CleanupEntry::Dispose {
+                            handle: h,
+                            disposer: sig.disposer,
+                            fallible: sig.fallible,
+                        },
+                        limits,
+                    )?;
+                    top(&mut state).pc += 1;
                 }
-                let v = crate::resources::ErrorObj::append(
-                    &p,
-                    &c,
-                    limits.max_error_secondaries,
-                    limits.max_error_weight,
-                );
-                let f = top(&mut state);
-                f.write(dst, Value::Error(Rc::new(v)));
-                f.pc += 1;
-            }
-            Instr::GetCapture { dst, idx } => {
-                // A copy of the active closure's capture slot `idx` (range-checked by verification).
-                let f = top(&mut state);
-                let v = f
-                    .callee
-                    .as_ref()
-                    .and_then(|c| c.env.as_ref())
-                    .and_then(|env| env.field(usize::from(idx)))
-                    .ok_or(VmError::InstanceNotFound {
+                Instr::CleanupRun { dst, ctx } => {
+                    // The frame's most recent entry is removed **before** it runs (it can never run again).
+                    let base = state.stack.last().map_or(0, |f| f.cleanup_base);
+                    if state.cleanups.len() <= base {
+                        return Err(VmError::CleanupStructure {
+                            func: func_id,
+                            pc: pcu,
+                            what: "cleanup run with no registered entry",
+                        });
+                    }
+                    let entry = state.cleanups.pop().expect("non-empty frame segment");
+                    let ctx_err = match ctx {
+                        None => None,
+                        Some(r) => match top(&mut state).read(r, pcu)? {
+                            Value::Error(e) => Some(Rc::clone(e)),
+                            _ => {
+                                return Err(VmError::CleanupStructure {
+                                    func: func_id,
+                                    pc: pcu,
+                                    what: "cleanup-run context is not an Error",
+                                })
+                            }
+                        },
+                    };
+                    match entry {
+                        CleanupEntry::Closure(fv) => {
+                            // A zero-argument call of the closure; the result goes to `dst` when it returns.
+                            top(&mut state).pc = pc + 1;
+                            invoke_cleanup_closure(
+                                module,
+                                &mut state,
+                                fv,
+                                FrameKind::CleanupNormal { ctx: ctx_err },
+                                dst,
+                                func_id,
+                                pcu,
+                                limits,
+                            )?;
+                        }
+                        CleanupEntry::Dispose {
+                            handle, disposer, ..
+                        } => {
+                            let result = call_native(
+                                host,
+                                verified,
+                                module,
+                                instances,
+                                &mut state,
+                                out,
+                                limits,
+                                disposer,
+                                &[Value::Handle(handle)],
+                                func_id,
+                                pcu,
+                            );
+                            // The entry completed (successfully or not); a failure propagates as the runtime error it is,
+                            // with the error in flight on this exit as its context.
+                            state.live_entries = state.live_entries.saturating_sub(1);
+                            let v = match result {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    state.panic_context = ctx_err;
+                                    return Err(e);
+                                }
+                            };
+                            let f = top(&mut state);
+                            f.write(dst, v);
+                            f.pc += 1;
+                        }
+                    }
+                }
+                Instr::ErrAppend {
+                    dst,
+                    primary,
+                    secondary,
+                } => {
+                    let f = state.stack.last().expect("current frame");
+                    let (Value::Error(p), Value::Error(c)) =
+                        (f.read(primary, pcu)?, f.read(secondary, pcu)?)
+                    else {
+                        return Err(VmError::CleanupStructure {
+                            func: func_id,
+                            pc: pcu,
+                            what: "error aggregation operand is not an Error",
+                        });
+                    };
+                    let (p, c) = (Rc::clone(p), Rc::clone(c));
+                    // `1 + s` steps (the secondaries copied), charged before the allocation.
+                    state.steps = state.steps.saturating_add(p.copy_cost());
+                    if state.steps > limits.max_steps {
+                        return Err(VmError::StepBudgetExceeded {
+                            max: limits.max_steps,
+                        });
+                    }
+                    let v = crate::resources::ErrorObj::append(
+                        &p,
+                        &c,
+                        limits.max_error_secondaries,
+                        limits.max_error_weight,
+                    );
+                    let f = top(&mut state);
+                    f.write(dst, Value::Error(Rc::new(v)));
+                    f.pc += 1;
+                }
+                Instr::GetCapture { dst, idx } => {
+                    // A copy of the active closure's capture slot `idx` (range-checked by verification).
+                    let f = top(&mut state);
+                    let v = f
+                        .callee
+                        .as_ref()
+                        .and_then(|c| c.env.as_ref())
+                        .and_then(|env| env.field(usize::from(idx)))
+                        .ok_or(VmError::InstanceNotFound {
+                            func: func_id,
+                            pc: pcu,
+                        })?;
+                    f.write(dst, v);
+                    f.pc += 1;
+                }
+                // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
+                Instr::CellNew { dst, src, .. } => {
+                    let f = top(&mut state);
+                    let v = f.read(src, pcu)?.clone();
+                    f.write(dst, Value::Cell(Obj::new(vec![v])));
+                    f.pc += 1;
+                }
+                // A copy of the cell's content.
+                Instr::CellGet { dst, cell } => {
+                    let f = top(&mut state);
+                    let Value::Cell(c) = f.read(cell, pcu)? else {
+                        return Err(VmError::TypeError {
+                            func: func_id,
+                            pc: pcu,
+                            expected: ValTy::Cell,
+                            found: f.read(cell, pcu)?.ty(),
+                        });
+                    };
+                    let v = c.field(0).ok_or(VmError::InstanceNotFound {
                         func: func_id,
                         pc: pcu,
                     })?;
-                f.write(dst, v);
-                f.pc += 1;
+                    f.write(dst, v);
+                    f.pc += 1;
+                }
+                // Replaces the cell's content with a copy of `src`. The previous content is released after the write (its
+                // release is iterative, like every other).
+                Instr::CellSet { cell, src } => {
+                    let f = top(&mut state);
+                    let v = f.read(src, pcu)?.clone();
+                    let Value::Cell(c) = f.read(cell, pcu)?.clone() else {
+                        return Err(VmError::TypeError {
+                            func: func_id,
+                            pc: pcu,
+                            expected: ValTy::Cell,
+                            found: f.read(cell, pcu)?.ty(),
+                        });
+                    };
+                    let old = c.set_field(0, v);
+                    f.pc += 1;
+                    drop(old);
+                }
             }
-            // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
-            Instr::CellNew { dst, src, .. } => {
-                let f = top(&mut state);
-                let v = f.read(src, pcu)?.clone();
-                f.write(dst, Value::Cell(Obj::new(vec![v])));
-                f.pc += 1;
+            Ok(Flow::Continue)
+        })();
+        // The unwinding advances only when it starts or continues (a panic) or when a cleanup it invoked returns; a
+        // cleanup it invoked otherwise runs like any code.
+        match flow {
+            Ok(Flow::Continue) => continue,
+            Ok(Flow::Done(v)) => {
+                if unwind.is_some() {
+                    // The entry frame cannot return while unwinding (it was popped first); defense in depth.
+                    return Err(VmError::CleanupStructure {
+                        func: entry.0,
+                        pc: 0,
+                        what: "the entry function returned while unwinding",
+                    });
+                }
+                return Ok(v);
             }
-            // A copy of the cell's content.
-            Instr::CellGet { dst, cell } => {
-                let f = top(&mut state);
-                let Value::Cell(c) = f.read(cell, pcu)? else {
-                    return Err(VmError::TypeError {
-                        func: func_id,
-                        pc: pcu,
-                        expected: ValTy::Cell,
-                        found: f.read(cell, pcu)?.ty(),
+            Ok(Flow::UnwindReturned(v)) => {
+                let Some(u) = unwind.as_mut() else {
+                    return Err(VmError::CleanupStructure {
+                        func: entry.0,
+                        pc: 0,
+                        what: "an unwinding cleanup frame returned outside unwinding",
                     });
                 };
-                let v = c.field(0).ok_or(VmError::InstanceNotFound {
-                    func: func_id,
-                    pc: pcu,
-                })?;
-                f.write(dst, v);
-                f.pc += 1;
+                if let Some(e) = cleanup_error(&v) {
+                    u.record(Secondary::CleanupError(e), limits);
+                }
             }
-            // Replaces the cell's content with a copy of `src`. The previous content is released after the write (its
-            // release is iterative, like every other).
-            Instr::CellSet { cell, src } => {
-                let f = top(&mut state);
-                let v = f.read(src, pcu)?.clone();
-                let Value::Cell(c) = f.read(cell, pcu)?.clone() else {
-                    return Err(VmError::TypeError {
-                        func: func_id,
-                        pc: pcu,
-                        expected: ValTy::Cell,
-                        found: f.read(cell, pcu)?.ty(),
+            Err(e) if e.class() == TerminationClass::ControlledPanic => match unwind.as_mut() {
+                None => {
+                    // The cleanup on an exit path whose body (or disposer) panicked tells what error was in flight.
+                    let context = state.panic_context.take().or_else(|| {
+                        state.stack.iter().rev().find_map(|f| match &f.kind {
+                            FrameKind::CleanupNormal { ctx } => Some(ctx.clone()),
+                            _ => None,
+                        })?
                     });
-                };
-                let old = c.set_field(0, v);
-                f.pc += 1;
-                drop(old);
+                    unwind = Some(Unwind::new(e, context));
+                }
+                Some(u) => {
+                    // A panic inside a cleanup run while unwinding: recorded, and a nested level unwinds that cleanup's
+                    // own frames (from its frame, inclusive) before the enclosing level continues.
+                    state.panic_context = None;
+                    u.record(Secondary::Panic(e), limits);
+                    let Some(floor) = state
+                        .stack
+                        .iter()
+                        .rposition(|f| matches!(f.kind, FrameKind::CleanupUnwind))
+                    else {
+                        let u = unwind.take().expect("unwinding");
+                        return Err(u.finish(Some(VmError::CleanupStructure {
+                            func: entry.0,
+                            pc: 0,
+                            what: "a panic while unwinding outside an unwinding cleanup",
+                        })));
+                    };
+                    u.levels.push(Level {
+                        pending: Vec::new(),
+                        floor,
+                    });
+                }
+            },
+            Err(e) => {
+                // Resource-limit or integrity failure: the run ends now; no further cleanup runs.
+                return Err(match unwind.take() {
+                    Some(u) => u.finish(Some(e)),
+                    None => e,
+                });
+            }
+        }
+        if let Some(u) = unwind.as_mut() {
+            match drive_unwind(
+                u, &mut state, host, verified, module, instances, out, limits,
+            ) {
+                Ok(Drive::Invoked) => {}
+                Ok(Drive::Finished) => {
+                    let u = unwind.take().expect("unwinding");
+                    return Err(u.finish(None));
+                }
+                Err(e) => {
+                    let u = unwind.take().expect("unwinding");
+                    return Err(u.finish(Some(e)));
+                }
             }
         }
     }
+}
+
+/// What one interpreted instruction leads to.
+enum Flow {
+    /// Execution continues with the next instruction.
+    Continue,
+    /// The entry function returned this value.
+    Done(Value),
+    /// A cleanup run while unwinding returned this value.
+    UnwindReturned(Value),
+}
+
+/// One level of unwinding: the entries detached from the frames it popped (run last first), and the lowest frame
+/// index it may pop (inclusive). The outermost level has floor 0; a panic inside a cleanup run while unwinding pushes a
+/// level whose floor is that cleanup's own frame.
+struct Level {
+    /// Detached entries, each with the function and position of the frame that registered it (for attribution).
+    pending: Vec<(CleanupEntry, u32, u32)>,
+    floor: usize,
+}
+
+/// The state of an unwinding: its report and its levels.
+struct Unwind {
+    report: PanicReport,
+    levels: Vec<Level>,
+}
+
+impl Unwind {
+    fn new(primary: VmError, context: Option<Rc<ErrorObj>>) -> Self {
+        Unwind {
+            report: PanicReport {
+                primary,
+                context,
+                secondaries: Vec::new(),
+                omitted: 0,
+                terminated_by: None,
+            },
+            levels: vec![Level {
+                pending: Vec::new(),
+                floor: 0,
+            }],
+        }
+    }
+
+    /// Records a secondary failure, or counts it once `max_report_secondaries` are stored (checked before storing).
+    fn record(&mut self, s: Secondary, limits: &Limits) {
+        if (self.report.secondaries.len() as u64) < u64::from(limits.max_report_secondaries) {
+            self.report.secondaries.push(s);
+        } else {
+            self.report.omitted = self.report.omitted.saturating_add(1);
+        }
+    }
+
+    /// The run's failure: the primary alone when nothing else was recorded, otherwise the whole report.
+    fn finish(self, terminated_by: Option<VmError>) -> VmError {
+        let mut r = self.report;
+        r.terminated_by = terminated_by;
+        if r.context.is_none()
+            && r.secondaries.is_empty()
+            && r.omitted == 0
+            && r.terminated_by.is_none()
+        {
+            r.primary
+        } else {
+            VmError::Panicked(Box::new(r))
+        }
+    }
+}
+
+/// The outcome of advancing an unwinding.
+enum Drive {
+    /// A cleanup closure was invoked: execution continues in its frame.
+    Invoked,
+    /// Every frame was popped and every entry ran: the run ends with the report.
+    Finished,
+}
+
+/// The error of a fallible cleanup's result (`Err(e)` of the intrinsic `Result`), if it failed.
+fn cleanup_error(v: &Value) -> Option<Rc<ErrorObj>> {
+    match v {
+        Value::Composite(c) if c.variant == 1 => match c.obj.field(0) {
+            Some(Value::Error(e)) => Some(e),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Advances an unwinding: runs the top level's pending entries last first (a disposal synchronously; a closure by
+/// pushing its frame and returning [`Drive::Invoked`]); when none is pending, pops the top frame if the level owns it
+/// — popping it first, then detaching its cleanup segment into the level (one step per entry, charged before the
+/// move); when the level owns no frame, closes a nested level, or reports [`Drive::Finished`]. A disposal's failure is
+/// recorded; a resource-limit or integrity failure is returned (it ends the run).
+#[allow(clippy::too_many_arguments)]
+fn drive_unwind(
+    u: &mut Unwind,
+    state: &mut ExecState,
+    host: &NativeHost,
+    verified: &Verified,
+    module: &BytecodeModule,
+    instances: &[ClosedEntry],
+    out: &mut dyn Write,
+    limits: &Limits,
+) -> Result<Drive, VmError> {
+    loop {
+        let level = u
+            .levels
+            .last_mut()
+            .expect("the outermost level is never removed");
+        if let Some((entry, func, pc)) = level.pending.pop() {
+            charge_steps(state, 1, limits)?;
+            match entry {
+                CleanupEntry::Closure(fv) => {
+                    invoke_cleanup_closure(
+                        module,
+                        state,
+                        fv,
+                        FrameKind::CleanupUnwind,
+                        Reg(0),
+                        func,
+                        pc,
+                        limits,
+                    )?;
+                    return Ok(Drive::Invoked);
+                }
+                CleanupEntry::Dispose {
+                    handle,
+                    disposer,
+                    fallible,
+                } => {
+                    let r = call_native(
+                        host,
+                        verified,
+                        module,
+                        instances,
+                        state,
+                        out,
+                        limits,
+                        disposer,
+                        &[Value::Handle(handle)],
+                        func,
+                        pc,
+                    );
+                    state.live_entries = state.live_entries.saturating_sub(1);
+                    match r {
+                        Ok(v) => {
+                            if fallible {
+                                if let Some(e) = cleanup_error(&v) {
+                                    u.record(Secondary::CleanupError(e), limits);
+                                }
+                            }
+                        }
+                        Err(e) if e.class() == TerminationClass::ControlledPanic => {
+                            u.record(Secondary::Panic(e), limits);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            continue;
+        }
+        let floor = level.floor;
+        if let Some(top) = state.stack.len().checked_sub(1).filter(|&t| t >= floor) {
+            let base = state.stack[top].cleanup_base;
+            let n = state.cleanups.len().saturating_sub(base);
+            charge_steps(state, n as u64, limits)?;
+            let segment = state.cleanups.split_off(base);
+            let popped = state.pop().expect("the top frame exists");
+            if !matches!(popped.kind, FrameKind::Ordinary) {
+                // The cleanup whose body was running when the panic happened has completed (failed).
+                state.live_entries = state.live_entries.saturating_sub(1);
+            }
+            let (func, pc) = (popped.func.0, popped.pc as u32);
+            drop(popped); // its registers are released before its cleanups run
+            let level = u
+                .levels
+                .last_mut()
+                .expect("the outermost level is never removed");
+            level
+                .pending
+                .extend(segment.into_iter().map(|e| (e, func, pc)));
+            continue;
+        }
+        if u.levels.len() > 1 {
+            u.levels.pop();
+            continue;
+        }
+        return Ok(Drive::Finished);
+    }
+}
+
+/// Charges `n` execution steps, failing before any further work when the budget is exhausted.
+fn charge_steps(state: &mut ExecState, n: u64, limits: &Limits) -> Result<(), VmError> {
+    state.steps = state.steps.saturating_add(n);
+    if state.steps > limits.max_steps {
+        return Err(VmError::StepBudgetExceeded {
+            max: limits.max_steps,
+        });
+    }
+    Ok(())
+}
+
+/// Invokes a removed cleanup closure entry: a zero-argument call of its instance (the type arguments it was created
+/// with charged first), in a frame of the given kind whose result goes to `dst` (normal path) or to the report
+/// (unwinding).
+#[allow(clippy::too_many_arguments)]
+fn invoke_cleanup_closure(
+    module: &BytecodeModule,
+    state: &mut ExecState,
+    fv: FuncValue,
+    kind: FrameKind,
+    dst: Reg,
+    func_id: u32,
+    pcu: u32,
+    limits: &Limits,
+) -> Result<(), VmError> {
+    charge_steps(state, fv.n_targs() as u64, limits)?;
+    let target = module
+        .functions
+        .get(fv.func as usize)
+        .filter(|t| t.kind == FunctionKind::ClosureBody && t.params_ty.is_empty())
+        .ok_or(VmError::CleanupStructure {
+            func: func_id,
+            pc: pcu,
+            what: "cleanup entry is not a zero-parameter closure body",
+        })?;
+    let mut frame = Frame::new(FuncIdx(fv.func), target.num_registers, dst, limits)?;
+    frame.tenv = fv.targs.clone();
+    frame.callee = Some(fv);
+    frame.kind = kind;
+    state.push(frame, limits)
 }
 
 /// The `TypeInstanceId` a construction operand names: a frozen instance directly, or the lookup of the

@@ -135,6 +135,97 @@ pub enum VmError {
         pc: u32,
         what: &'static str,
     },
+    /// A controlled panic whose unwinding recorded more than the primary failure (v6): the in-flight error of the
+    /// cleanup that panicked, failures of cleanups run while unwinding, or the resource-limit or integrity failure
+    /// that ended the unwinding early. A panic with nothing else to report is returned as its primary failure.
+    Panicked(Box<PanicReport>),
+}
+
+/// A failure recorded while unwinding (v6).
+#[derive(Clone)]
+pub enum Secondary {
+    /// A fallible cleanup returned `Err` with this error.
+    CleanupError(std::rc::Rc<crate::resources::ErrorObj>),
+    /// A cleanup raised this controlled panic.
+    Panic(VmError),
+}
+
+/// The report of a run ended by a controlled panic (v6). The errors it holds are shared with the program's values (no
+/// copy); the number of secondaries is bounded by `max_report_secondaries` (the rest are counted in `omitted`).
+#[derive(Clone)]
+pub struct PanicReport {
+    /// The panic that started the unwinding.
+    pub primary: VmError,
+    /// The error in flight when a cleanup run on an exit path panicked (the outcome it was completing), if any.
+    pub context: Option<std::rc::Rc<crate::resources::ErrorObj>>,
+    /// Failures of the cleanups run while unwinding, in the order they happened.
+    pub secondaries: Vec<Secondary>,
+    /// Secondary failures not stored because of `max_report_secondaries`.
+    pub omitted: u64,
+    /// The resource-limit or integrity failure that ended the unwinding before every cleanup ran, if any.
+    pub terminated_by: Option<VmError>,
+}
+
+impl PanicReport {
+    /// The termination class of the run: a controlled panic, unless a resource-limit or integrity failure ended the
+    /// unwinding.
+    #[must_use]
+    pub fn class(&self) -> TerminationClass {
+        self.terminated_by
+            .as_ref()
+            .map_or(TerminationClass::ControlledPanic, VmError::class)
+    }
+}
+
+impl PartialEq for Secondary {
+    /// Errors compare by identity (no structural traversal of possibly deep error values).
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Secondary::CleanupError(a), Secondary::CleanupError(b)) => std::rc::Rc::ptr_eq(a, b),
+            (Secondary::Panic(a), Secondary::Panic(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+impl Eq for Secondary {}
+
+impl PartialEq for PanicReport {
+    fn eq(&self, other: &Self) -> bool {
+        self.primary == other.primary
+            && match (&self.context, &other.context) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.secondaries == other.secondaries
+            && self.omitted == other.omitted
+            && self.terminated_by == other.terminated_by
+    }
+}
+impl Eq for PanicReport {}
+
+impl fmt::Debug for Secondary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Secondary::CleanupError(e) => write!(f, "CleanupError({:?})", e.message()),
+            Secondary::Panic(e) => write!(f, "Panic({e:?})"),
+        }
+    }
+}
+
+impl fmt::Debug for PanicReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PanicReport")
+            .field("primary", &self.primary)
+            .field(
+                "context",
+                &self.context.as_ref().map(|e| e.message().to_string()),
+            )
+            .field("secondaries", &self.secondaries)
+            .field("omitted", &self.omitted)
+            .field("terminated_by", &self.terminated_by)
+            .finish()
+    }
 }
 
 /// The termination class of a runtime failure (v6): whether registered cleanups run.
@@ -169,7 +260,26 @@ impl VmError {
             | E::ResolveLimitExceeded { .. }
             | E::CleanupEntriesExceeded { .. }
             | E::ResourceTableExhausted { .. } => TerminationClass::ResourceLimit,
-            _ => TerminationClass::Integrity,
+            E::Panicked(r) => r.class(),
+            E::NoEntryPoint
+            | E::UninitializedRegister { .. }
+            | E::TypeError { .. }
+            | E::NativeNotFound { .. }
+            | E::NativeRegistryMismatch
+            | E::NotPrintable { .. }
+            | E::CompositeRuntime { .. }
+            | E::NativeReturnContract { .. }
+            | E::ArgTypeMismatch { .. }
+            | E::ReturnTypeMismatch { .. }
+            | E::BadEntryPointSignature { .. }
+            | E::BadEntryPointKind
+            | E::NotCallable { .. }
+            | E::UnsupportedGenerics { .. }
+            | E::InstanceNotFound { .. }
+            | E::NotYetImplemented { .. }
+            | E::UnsupportedLimit { .. }
+            | E::NativeArgumentContract { .. }
+            | E::CleanupStructure { .. } => TerminationClass::Integrity,
         }
     }
 }
@@ -346,6 +456,17 @@ impl fmt::Display for VmError {
                 f,
                 "function {func} instr {pc}: cleanup structure violated ({what})"
             ),
+            E::Panicked(r) => {
+                write!(f, "{}", r.primary)?;
+                let n = r.secondaries.len() as u64 + r.omitted;
+                if n > 0 {
+                    write!(f, " ({n} further failure(s) while unwinding)")?;
+                }
+                if let Some(t) = &r.terminated_by {
+                    write!(f, "; unwinding ended by: {t}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
