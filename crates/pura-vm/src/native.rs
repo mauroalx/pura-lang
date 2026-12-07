@@ -952,17 +952,56 @@ fn render_error(e: &ErrorObj, depth: u32, buf: &mut String) -> Result<(), Native
 /// to a character boundary so the prefix stays valid UTF-8.
 const REPORT_MESSAGE_PREFIX: usize = 256;
 
-/// Renders an `Error` for a panic report (v6): deterministic and bounded. When the full rendering would exceed the
-/// print work budget or the depth limit, the first 256 bytes of its message (cut back to a character boundary) are
-/// shown with its weight and message byte total instead; a total that saturated is shown as a lower bound ("at
-/// least"). This rendering has no recoverable failure path. Each call is bounded on its own (at most
-/// `MAX_PRINT_WORK` units of precharged work); a report renders each of its `Error` values separately.
+/// The aggregate presentation budget of one panic report (v6): `MAX_PRINT_WORK` work units shared by every `Error` the
+/// report expands in full, in report order. It is a host-side diagnostic budget, separate from the execution step
+/// budget, and it is never reset during a report. An `Error` whose charge does not fit the remaining budget is shown in
+/// the bounded fallback form, which does not draw on it.
+#[derive(Debug)]
+pub struct ReportBudget {
+    remaining: u64,
+}
+
+impl ReportBudget {
+    /// A fresh budget for one report: `MAX_PRINT_WORK` units.
+    #[must_use]
+    pub fn new() -> Self {
+        ReportBudget {
+            remaining: MAX_PRINT_WORK,
+        }
+    }
+
+    /// The units left.
+    #[must_use]
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+}
+
+impl Default for ReportBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Renders an `Error` for a panic report (v6), deterministically and within `budget`. The full rendering is admitted
+/// only if its charge — the print charge `weight + text bytes + 16 × weight`, with saturating arithmetic, so a saturated
+/// charge never fits — is at most what `budget` has left; the charge is deducted before the rendering. Otherwise, or
+/// when the `Error` is nested deeper than the print depth limit, the fallback is shown: the first 256 bytes of its
+/// message, cut back to a character boundary, with its weight and its byte total (a saturated total as "at least").
+/// The fallback is bounded on its own (at most 256 message bytes and two decimal numbers) and does not use the budget.
+/// This rendering has no recoverable failure path; an admitted rendering is at most `charge + 16 × weight` bytes.
 #[must_use]
-pub fn render_error_for_report(e: &ErrorObj) -> String {
-    let mut work = PrintWork::default();
-    let mut buf = String::new();
-    if precharge_error(e, &mut work).is_ok() && render_error(e, 0, &mut buf).is_ok() {
-        return buf;
+pub fn render_error_for_report(e: &ErrorObj, budget: &mut ReportBudget) -> String {
+    let charge = e
+        .weight()
+        .saturating_add(e.text_bytes())
+        .saturating_add(e.weight().saturating_mul(16));
+    if charge <= budget.remaining {
+        budget.remaining -= charge;
+        let mut buf = String::new();
+        if render_error(e, 0, &mut buf).is_ok() {
+            return buf;
+        }
     }
     let msg: &str = e.message();
     let mut cut = msg.len().min(REPORT_MESSAGE_PREFIX);
@@ -1140,7 +1179,7 @@ mod tests {
         }
         // The report rendering of the same value is bounded: the first 256 bytes of the message and the sizes.
         let Value::Error(e) = &v else { unreachable!() };
-        let r = render_error_for_report(e);
+        let r = render_error_for_report(e, &mut ReportBudget::new());
         assert!(r.len() < 400, "{}", r.len());
         assert!(r.contains("1048576"), "{r}");
     }
@@ -1252,9 +1291,12 @@ mod tests {
             Err(NativeFailure::FormatLimitExceeded)
         );
         assert!(buf.is_empty(), "no partial output");
-        assert_eq!(render_error_for_report(&at), printed.trim_end());
         assert_eq!(
-            render_error_for_report(&over),
+            render_error_for_report(&at, &mut ReportBudget::new()),
+            printed.trim_end()
+        );
+        assert_eq!(
+            render_error_for_report(&over, &mut ReportBudget::new()),
             format!(
                 "e0… (error too large to render: weight 130, {} bytes)",
                 over.text_bytes()
@@ -1368,7 +1410,10 @@ mod tests {
         // node.
         assert_eq!(buf.len() as u64, rendered_len(&at) + 1);
         assert!(rendered_len(&at) <= at.text_bytes() + 33 * at.weight());
-        assert_eq!(render_error_for_report(&at).len() as u64, rendered_len(&at));
+        assert_eq!(
+            render_error_for_report(&at, &mut ReportBudget::new()).len() as u64,
+            rendered_len(&at)
+        );
         // One more message byte per node exceeds the budget: no output, and the report falls back.
         let over = build(240);
         buf.clear();
@@ -1377,7 +1422,7 @@ mod tests {
             Err(NativeFailure::FormatLimitExceeded)
         );
         assert!(buf.is_empty());
-        assert!(render_error_for_report(&over)
+        assert!(render_error_for_report(&over, &mut ReportBudget::new())
             .contains("error too large to render: weight 4096, 983040 bytes"));
     }
 
@@ -1429,7 +1474,7 @@ mod tests {
                 Err(NativeFailure::FormatLimitExceeded)
             );
             assert!(buf.is_empty());
-            let r = render_error_for_report(&d);
+            let r = render_error_for_report(&d, &mut ReportBudget::new());
             assert_eq!(
                 r,
                 format!(
@@ -1456,7 +1501,7 @@ mod tests {
         ];
         for (msg, prefix) in cases {
             let e = append(&err(&msg), &big, 64);
-            let r = render_error_for_report(&e);
+            let r = render_error_for_report(&e, &mut ReportBudget::new());
             let expected = format!(
                 "{}… (error too large to render: weight 2, {} bytes)",
                 &msg[..prefix],
@@ -1510,12 +1555,13 @@ mod tests {
         );
         assert!(buf.is_empty());
         assert_eq!(
-            render_error_for_report(&more),
+            render_error_for_report(&more, &mut ReportBudget::new()),
             "p… (error too large to render: weight 2, at least 18446744073709551615 bytes)"
         );
         // One below saturation is shown as exact.
         let near = ErrorObj::from_parts_for_test(Rc::from("n"), vec![], 0, 1, u64::MAX - 1);
-        assert!(render_error_for_report(&near).ends_with("weight 1, 18446744073709551614 bytes)"));
+        assert!(render_error_for_report(&near, &mut ReportBudget::new())
+            .ends_with("weight 1, 18446744073709551614 bytes)"));
     }
 
     #[test]
@@ -1527,15 +1573,102 @@ mod tests {
             .spawn(|| {
                 let at = chain(MAX_PRINT_DEPTH + 1);
                 assert!(print_to_string(&[Value::Error(Rc::clone(&at))]).is_ok());
-                assert!(!render_error_for_report(&at).contains("too large"));
+                assert!(
+                    !render_error_for_report(&at, &mut ReportBudget::new()).contains("too large")
+                );
                 let (v, defs, inst) = nested_in_composites(126, &chain(2));
                 let mut buf = Vec::new();
                 print_impl(std::slice::from_ref(&v), &defs, &inst, &mut buf).unwrap();
-                assert!(render_error_for_report(&chain(MAX_PRINT_DEPTH + 2)).contains("too large"));
+                assert!(render_error_for_report(
+                    &chain(MAX_PRINT_DEPTH + 2),
+                    &mut ReportBudget::new()
+                )
+                .contains("too large"));
             })
             .expect("spawn")
             .join()
             .expect("rendering completed on a 1 MiB stack");
+    }
+
+    /// The bound on one fallback rendering: 256 message bytes, the ellipsis and the metadata with two 20-digit numbers.
+    const FALLBACK_MAX: usize = 256
+        + "… (error too large to render: weight 18446744073709551615, at least 18446744073709551615 bytes)".len();
+
+    #[test]
+    fn a_report_shares_one_presentation_budget_across_its_errors() {
+        // One error that fits alone (600,017 units) is expanded once; the same error again no longer fits what is
+        // left, so it falls back — the budget is aggregate, never reset per error.
+        let big = err(&"b".repeat(600_000));
+        let mut budget = ReportBudget::new();
+        let first = render_error_for_report(&big, &mut budget);
+        assert_eq!(first.len(), 600_000);
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK - 600_017);
+        for _ in 0..1000 {
+            let again = render_error_for_report(&big, &mut budget);
+            assert!(
+                again.contains("error too large to render: weight 1, 600000 bytes"),
+                "{again}"
+            );
+            assert!(again.len() <= FALLBACK_MAX);
+        }
+        assert_eq!(
+            budget.remaining(),
+            MAX_PRINT_WORK - 600_017,
+            "fallbacks draw nothing"
+        );
+    }
+
+    #[test]
+    fn report_admission_is_exact_at_the_remaining_budget() {
+        // e1 costs MAX_PRINT_WORK − 1000 units, e2 exactly the 1000 left: both are expanded, leaving 0; e3, the cheapest
+        // possible error (an empty message: 17 units), then falls back.
+        let e1 = err(&"x".repeat((MAX_PRINT_WORK - 1000 - 17) as usize));
+        let e2 = err(&"y".repeat(1000 - 17));
+        let e3 = err("");
+        let mut budget = ReportBudget::new();
+        assert!(!render_error_for_report(&e1, &mut budget).contains("too large"));
+        assert_eq!(budget.remaining(), 1000);
+        assert_eq!(render_error_for_report(&e2, &mut budget), "y".repeat(983));
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(
+            render_error_for_report(&e3, &mut budget),
+            "… (error too large to render: weight 1, 0 bytes)"
+        );
+        // One unit short: e2 then falls back.
+        let mut budget = ReportBudget::new();
+        let _ = render_error_for_report(
+            &err(&"x".repeat((MAX_PRINT_WORK - 999 - 17) as usize)),
+            &mut budget,
+        );
+        assert_eq!(budget.remaining(), 999);
+        assert!(render_error_for_report(&e2, &mut budget).contains("too large"));
+        assert_eq!(budget.remaining(), 999);
+    }
+
+    #[test]
+    fn a_saturated_charge_is_never_admitted_and_costs_nothing() {
+        let sat = ErrorObj::from_parts_for_test(Rc::from("s"), vec![], 0, u64::MAX, u64::MAX);
+        let mut budget = ReportBudget::new();
+        let r = render_error_for_report(&sat, &mut budget);
+        assert_eq!(
+            r,
+            "s… (error too large to render: weight 18446744073709551615, at least 18446744073709551615 bytes)"
+        );
+        assert!(r.len() <= FALLBACK_MAX);
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK);
+        assert_eq!(render_error_for_report(&err("small"), &mut budget), "small");
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK - 22);
+    }
+
+    #[test]
+    fn a_too_deep_error_falls_back_after_its_charge_is_deducted() {
+        // The charge is deducted before the rendering, which then finds the error deeper than the print limit.
+        let deep = chain(MAX_PRINT_DEPTH + 2);
+        let charge = 17 * deep.weight() + deep.text_bytes();
+        let mut budget = ReportBudget::new();
+        assert!(render_error_for_report(&deep, &mut budget)
+            .starts_with("e0… (error too large to render: weight 130"));
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK - charge);
     }
 
     #[test]

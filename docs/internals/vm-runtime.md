@@ -222,10 +222,15 @@ cleanup run on an exit path records the error that was in flight (`CleanupRun`'s
 resource-limit or integrity failure ends the run immediately, also while unwinding: the remaining entries do not run. The run ends with exit status 1; the report
 lists the primary failure (with its source location when known), the context, the recorded secondaries (at most
 `max_report_secondaries`; the rest are counted) and the failure that stopped the unwinding, if any. `Error` values in the
-report are rendered with the print accounting, each one separately; an error too large for it (or nested too deeply) is
-shown as the first 256 bytes of its message, cut back to a character boundary, with its weight and byte total. The report
-renders at most `max_report_secondaries + 1` errors (the context and the stored cleanup errors), so its size is at most
-that many times the bound of one rendering; it is not charged as execution steps, and has no budget of its own.
+report share one presentation budget per report: 2^20 work units (the print charge of each error, deducted before it is
+expanded, in report order: the context, then the stored cleanup errors). An error whose charge does not fit what is left
+(or that is nested too deeply) is shown as the first 256 bytes of its message, cut back to a character boundary, with its
+weight and byte total; this fallback is bounded on its own and does not use the budget. So the expanded errors of a whole
+report take less than 2 MiB, each other entry is one bounded line, and the report holds at most
+`max_report_secondaries + 1` errors. Each line is written as it is rendered, and writing stops at the first failed write.
+This budget is separate from the execution step budget; rendering a report runs no program code. A panic entry (the
+primary, or a cleanup that panicked) is shown with its source line and a caret under the span, which are as long as the
+program's source line.
 
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
 failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,

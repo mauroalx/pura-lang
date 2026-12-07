@@ -19,8 +19,8 @@ use pura_diagnostics::{Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_parser::parse_source_with_budget;
 use pura_sema::{analyze_with_budget, analyze_with_options, AnalysisOptions};
 use pura_span::SourceFile;
-use pura_vm::native::render_error_for_report;
-use pura_vm::{run, Limits, NativeHost, Secondary, VmError};
+use pura_vm::native::{render_error_for_report, ReportBudget};
+use pura_vm::{run, Limits, NativeHost, PanicReport, Secondary, VmError};
 
 /// Exit codes (stable within M0). `0` = success; every failure is non-zero.
 pub mod exit {
@@ -246,28 +246,42 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
 /// Renders a runtime error. A controlled panic whose unwinding recorded more than its primary failure also lists, in
 /// order: the error that was in flight when the panicking cleanup ran, every failure of a cleanup run while unwinding
 /// (bounded; the rest are counted), and the resource-limit or integrity failure that stopped the unwinding. `Error`
-/// values are rendered with a bounded rendering that cannot fail.
+/// values share one presentation budget per report ([`ReportBudget`]): each is expanded in full only while the budget
+/// allows, and otherwise shown in a bounded fallback form. Each line is written as soon as it is rendered (the report is
+/// never assembled in memory), and the rendering stops at the first failed write. Rendering a report never runs program
+/// code.
 fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, err: &mut dyn Write) {
     let VmError::Panicked(r) = e else {
-        render_located("error", e, source_map, sf, err);
+        let _ = render_located("error", e, source_map, sf, err);
         return;
     };
-    render_located("error", &r.primary, source_map, sf, err);
+    let _ = render_report(r, source_map, sf, err);
+}
+
+/// The lines of a panic report after the primary, in order; the first failed write ends it.
+fn render_report(
+    r: &PanicReport,
+    source_map: &SourceMap,
+    sf: &SourceFile,
+    err: &mut dyn Write,
+) -> std::io::Result<()> {
+    let mut budget = ReportBudget::new();
+    render_located("error", &r.primary, source_map, sf, err)?;
     if let Some(c) = &r.context {
-        let _ = writeln!(
+        writeln!(
             err,
             "note: the error being handled when the cleanup panicked: {}",
-            render_error_for_report(c)
-        );
+            render_error_for_report(c, &mut budget)
+        )?;
     }
     for s in &r.secondaries {
         match s {
             Secondary::CleanupError(c) => {
-                let _ = writeln!(
+                writeln!(
                     err,
                     "note: a cleanup run while unwinding failed: {}",
-                    render_error_for_report(c)
-                );
+                    render_error_for_report(c, &mut budget)
+                )?;
             }
             Secondary::Panic(p) => {
                 render_located(
@@ -276,20 +290,21 @@ fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, er
                     source_map,
                     sf,
                     err,
-                );
+                )?;
             }
         }
     }
     if r.omitted > 0 {
-        let _ = writeln!(
+        writeln!(
             err,
             "note: {} further cleanup failure(s) not shown",
             r.omitted
-        );
+        )?;
     }
     if let Some(t) = &r.terminated_by {
-        render_located("error: unwinding stopped", t, source_map, sf, err);
+        render_located("error: unwinding stopped", t, source_map, sf, err)?;
     }
+    Ok(())
 }
 
 /// Renders one failure as `<prefix>: <failure>`, adding the source location **only** when the source map provides one
@@ -300,7 +315,7 @@ fn render_located(
     source_map: &SourceMap,
     sf: &SourceFile,
     err: &mut dyn Write,
-) {
+) -> std::io::Result<()> {
     if let Some((func, pc)) = error_location(e) {
         if let Some(span) = source_map.span(FuncIdx(func), pc as usize) {
             let lc = sf.line_col(span.lo);
@@ -310,14 +325,171 @@ fn render_located(
                 " ".repeat(lc.col.saturating_sub(1) as usize),
                 "^".repeat(span.len().max(1) as usize)
             );
-            let _ = writeln!(
+            return writeln!(
                 err,
                 "{prefix}: {e}\n  --> {}:{}:{}\n   | {line_text}\n   | {caret}",
                 sf.name, lc.line, lc.col
             );
-            return;
         }
     }
     // No source location available (e.g. a resource limit, or no mapping) — do not fabricate one.
-    let _ = writeln!(err, "{prefix}: {e}");
+    writeln!(err, "{prefix}: {e}")
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use pura_vm::resources::ErrorObj;
+    use std::rc::Rc;
+
+    const MAX_PRINT_WORK: usize = 1 << 20;
+    /// One fallback rendering: 256 message bytes, the ellipsis and metadata with two 20-digit numbers.
+    const FALLBACK_MAX: usize = 256
+        + "… (error too large to render: weight 18446744073709551615, at least 18446744073709551615 bytes)"
+            .len();
+
+    fn report(
+        secondaries: Vec<Secondary>,
+        context: Option<Rc<ErrorObj>>,
+        omitted: u64,
+    ) -> PanicReport {
+        PanicReport {
+            primary: VmError::DivByZero { func: 0, pc: 3 },
+            context,
+            secondaries,
+            omitted,
+            terminated_by: Some(VmError::StepBudgetExceeded { max: 9 }),
+        }
+    }
+
+    fn render(r: &PanicReport, w: &mut dyn Write) -> std::io::Result<()> {
+        render_report(r, &SourceMap::default(), &SourceFile::new("t.pr", ""), w)
+    }
+
+    #[test]
+    fn a_report_at_the_maximum_secondary_count_stays_bounded() {
+        // The context and all 4,096 stored secondaries share one error whose charge alone is exactly the aggregate
+        // budget: only the context is expanded; every secondary is a bounded fallback, in order, then the omitted count
+        // and the failure that stopped the unwinding.
+        let big = Rc::new(ErrorObj::new(Rc::from(
+            "m".repeat(MAX_PRINT_WORK - 17).as_str(),
+        )));
+        let secondaries = (0..4096)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Secondary::CleanupError(Rc::clone(&big))
+                } else {
+                    Secondary::Panic(VmError::IntOverflow { func: 0, pc: i })
+                }
+            })
+            .collect();
+        let r = report(secondaries, Some(Rc::clone(&big)), 7);
+        let mut out = Vec::new();
+        render(&r, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1 + 1 + 4096 + 1 + 1);
+        assert!(
+            lines[0].starts_with("error: ") && lines[0].contains("division by zero"),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1].len(),
+            "note: the error being handled when the cleanup panicked: ".len() + MAX_PRINT_WORK - 17
+        );
+        for (i, l) in lines[2..2 + 4096].iter().enumerate() {
+            if i % 2 == 0 {
+                assert!(
+                    l.starts_with("note: a cleanup run while unwinding failed: mmm"),
+                    "{i}"
+                );
+                assert!(
+                    l.ends_with("… (error too large to render: weight 1, 1048559 bytes)"),
+                    "{i}: {l}"
+                );
+            } else {
+                assert!(
+                    l.starts_with("note: a cleanup run while unwinding panicked: "),
+                    "{i}"
+                );
+            }
+        }
+        assert_eq!(lines[4098], "note: 7 further cleanup failure(s) not shown");
+        assert!(lines[4099].starts_with("error: unwinding stopped: "));
+        // The documented bound: one budget of expansion, plus a bounded line per entry.
+        let per_entry = "note: a cleanup run while unwinding failed: ".len() + FALLBACK_MAX + 1;
+        assert!(
+            text.len() <= MAX_PRINT_WORK + 4097 * per_entry + 1024,
+            "{}",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn the_budget_is_spent_in_report_order() {
+        // Three errors that each fit alone (600,017 units): only the first in report order — the context — expands.
+        let e = |c: char| {
+            Rc::new(ErrorObj::new(Rc::from(
+                c.to_string().repeat(600_000).as_str(),
+            )))
+        };
+        let r = report(
+            vec![
+                Secondary::CleanupError(e('b')),
+                Secondary::CleanupError(e('c')),
+            ],
+            Some(e('a')),
+            0,
+        );
+        let mut out = Vec::new();
+        render(&r, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].ends_with(&"a".repeat(600_000)));
+        assert!(lines[2].contains("error too large to render: weight 1, 600000 bytes"));
+        assert!(lines[3].contains("error too large to render: weight 1, 600000 bytes"));
+        assert!(lines[2].contains(&"b".repeat(256)) && lines[3].contains(&"c".repeat(256)));
+    }
+
+    /// A writer that accepts `n` bytes, then fails every write; it counts the write calls.
+    struct FailAfter {
+        left: usize,
+        calls: usize,
+        failed_calls: usize,
+    }
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.left == 0 {
+                self.failed_calls += 1;
+                return Err(std::io::Error::other("closed"));
+            }
+            let n = buf.len().min(self.left);
+            self.left -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rendering_stops_at_the_first_failed_write() {
+        let small = Rc::new(ErrorObj::new(Rc::from("s")));
+        let r = report(vec![Secondary::CleanupError(small); 4096], None, 0);
+        let mut w = FailAfter {
+            left: 100,
+            calls: 0,
+            failed_calls: 0,
+        };
+        assert!(render(&r, &mut w).is_err());
+        // A line is written in several pieces; the first failing piece ends the report: exactly one failed call, after
+        // the 100 accepted bytes (which hold only the first lines of the 4,098).
+        assert_eq!(
+            w.failed_calls, 1,
+            "no write is attempted after the first failure"
+        );
+        assert_eq!(w.left, 0);
+    }
 }
