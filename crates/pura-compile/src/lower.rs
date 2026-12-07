@@ -103,6 +103,10 @@ struct TypeMap<'a> {
     records: u32,
     enums: u32,
     grecords: u32,
+    /// Type-definition offset (after the generic records) of each generic enum, or `None` for a prelude enum the
+    /// program does not use: such a definition is not emitted (A3 demand materialization), and since prelude enums
+    /// follow every user definition, user indices are unaffected.
+    genum_offsets: Vec<Option<u32>>,
     funcs: u32,
     /// Structural index of the model's concrete instances, for resolving a substituted payload type.
     instances: HashMap<(GenericBase, Vec<Ty>), u32>,
@@ -181,6 +185,17 @@ impl<'a> TypeMap<'a> {
             records: model.record_defs().len() as u32,
             enums: model.enum_defs().len() as u32,
             grecords: model.generic_records().len() as u32,
+            genum_offsets: {
+                let mut next = 0u32;
+                (0..model.generic_enums().len() as u32)
+                    .map(|g| {
+                        model.generic_enum_emitted(g).then(|| {
+                            next += 1;
+                            next - 1
+                        })
+                    })
+                    .collect()
+            },
             funcs: model.functions().len() as u32,
             instances,
             func_shapes,
@@ -379,7 +394,12 @@ impl<'a> TypeMap<'a> {
     fn base_idx(&self, b: GenericBase) -> u32 {
         match b {
             GenericBase::Record(g) => self.records + self.enums + g,
-            GenericBase::Enum(g) => self.records + self.enums + self.grecords + g,
+            // A definition that is not emitted is never the base of an emitted type (every such type marks its base
+            // as emitted); an index past the table makes any violation fail verification instead of aliasing.
+            GenericBase::Enum(g) => match self.genum_offsets.get(g as usize).copied().flatten() {
+                Some(o) => self.records + self.enums + self.grecords + o,
+                None => u32::MAX,
+            },
         }
     }
 
@@ -748,7 +768,10 @@ pub(crate) fn lower_module_with_budgets(
             fields,
         });
     }
-    for ge in model.generic_enums() {
+    for (g, ge) in model.generic_enums().iter().enumerate() {
+        if !model.generic_enum_emitted(g as u32) {
+            continue; // an unused prelude enum (A3 demand materialization)
+        }
         let mut variants = Vec::with_capacity(ge.variants.len());
         for (vname, pts) in &ge.variants {
             let mut payloads = Vec::with_capacity(pts.len());
@@ -1505,6 +1528,10 @@ impl<'a> Lowerer<'a> {
             Expr::Bool { value, span, .. } => self.load_const(Const::Bool(*value), *span),
             Expr::Str { value, span, .. } => self.load_const(Const::Str(value.clone()), *span),
             Expr::Name(ident) => {
+                // A3: the prelude constructor shorthand `None`.
+                if self.model.is_prelude_ctor(ident.id) {
+                    return self.lower_enum_ctor(ident.id, ident, &[], ident.span);
+                }
                 // A top-level function name in value position: its plain function value.
                 if let Some(fv) = self.model.func_value(ident.id) {
                     return self.lower_func_value(fv.clone(), ident.span);
@@ -1548,6 +1575,10 @@ impl<'a> Lowerer<'a> {
                 span,
                 ..
             } => {
+                // A3: a prelude constructor shorthand (`Some(x)`, `Ok(x)`, `Err(e)`).
+                if self.model.is_prelude_ctor(*id) {
+                    return self.lower_enum_ctor(*id, callee, args, *span);
+                }
                 if matches!(self.model.call_target(*id), Some(Callable::Indirect)) {
                     // A named call through a local binding of a function type (lexical resolution): the
                     // callee is that binding's register.

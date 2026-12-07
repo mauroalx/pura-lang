@@ -1,0 +1,39 @@
+// The prelude `Option` and `Result`: shorthand constructors, completion from the expected type, matching.
+record Slot { value: Option<Int> }
+
+fn half(x: Int) -> Option<Int> {
+    if x % 2 == 0 {
+        return Some(x / 2)
+    }
+    return None
+}
+
+fn checked(x: Int) -> Result<Int, String> {
+    if x < 0 {
+        return Err("negative")
+    }
+    return Ok(x * 10)
+}
+
+fn describe(o: Option<Int>) -> Int {
+    return match o {
+        Some(v) => v,
+        None => -1,
+    }
+}
+
+fn main() {
+    print(half(8))
+    print(half(7))
+    print(checked(4))
+    print(checked(-4))
+    let nested: Result<Option<Int>, String> = Ok(None)
+    print(nested)
+    var slot = Slot { value: None }
+    print(slot.value)
+    slot.value = Some(5)
+    print(describe(slot.value))
+    print(describe(None))
+    let qualified = Option::<Int>::Some(3)
+    print(qualified == Some(3))
+}

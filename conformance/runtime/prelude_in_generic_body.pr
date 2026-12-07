@@ -1,0 +1,17 @@
+// Prelude constructors inside generic bodies: completion from an open expected type.
+fn keep<T>(x: T, ok: Bool) -> Option<T> {
+    if ok {
+        return Some(x)
+    }
+    return None
+}
+
+fn tag<T>(x: T) -> Result<T, Int> {
+    return Ok(x)
+}
+
+fn main() {
+    print(keep(1, true))
+    print(keep("a", false))
+    print(tag(true))
+}

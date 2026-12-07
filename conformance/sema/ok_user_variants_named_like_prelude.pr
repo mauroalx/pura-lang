@@ -1,0 +1,11 @@
+enum Opt<T> { None, Some(T) }
+fn pick(o: Opt<Int>) -> Int {
+    return match o {
+        Some(v) => v,
+        None => 0,
+    }
+}
+fn main() {
+    print(pick(Opt::Some(2)))
+    print(Some(2))
+}

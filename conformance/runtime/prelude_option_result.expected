@@ -1,0 +1,10 @@
+exit=0
+Option::Some(4)
+Option::None
+Result::Ok(40)
+Result::Err("negative")
+Result::Ok(Option::None)
+Option::None
+5
+-1
+true

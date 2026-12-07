@@ -120,6 +120,18 @@ pub mod codes {
     /// A closure captures a mutable (`var`) binding whose type is not function-free: it contains a function type
     /// (directly, through a field or payload of a composite, or through a type argument), or a type parameter.
     pub const CAPTURED_VAR_NOT_FUNCTION_FREE: &str = "E0032";
+    /// The operand of the `?` operator is not a prelude `Result` or `Option`.
+    pub const TRY_OPERAND: &str = "E0034";
+    /// A `?` operator whose enclosing function or closure cannot return the propagated value: its return type is
+    /// not a prelude `Result` with the identical error type (for a `Result` operand) or a prelude `Option` (for an
+    /// `Option` operand), or there is no enclosing function at all.
+    pub const TRY_CONTEXT: &str = "E0035";
+    /// Warning: an expression statement produces a prelude `Result` or `Option` that is never used. Discard it
+    /// explicitly with `let _ = …`.
+    pub const UNUSED_FALLIBLE: &str = "E0036";
+    /// Warning: a top-level declaration has the name of a prelude item (`Option`, `Result`, `Some`, `None`, `Ok`,
+    /// `Err`) and shadows it in this program.
+    pub const PRELUDE_SHADOWED: &str = "E0041";
 }
 
 /// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
@@ -850,9 +862,39 @@ pub struct SemanticModel {
     /// The substitution/traversal work (L7) the analysis consumed; later phases of the same layer charge the
     /// remaining budget.
     subst_work_used: u64,
+    // ---- Prelude and fallible values (A3) ----------------------------------------------------------
+    /// Parallel to `generic_enums`: whether the definition is emitted into the module. A user definition is
+    /// always emitted; a prelude enum only once some type with that base was interned (demand materialization),
+    /// so a program that never uses the prelude compiles exactly as before.
+    generic_enum_emitted: Vec<bool>,
+    /// Expression nodes that are prelude constructor shorthands (`Some(x)`, `None`, `Ok(x)`, `Err(e)`): a call or
+    /// name node that constructs the prelude variant named by its identifier.
+    prelude_ctors: std::collections::HashSet<NodeId>,
+    /// Variant-pattern node → the variant's substituted payload types, recorded for patterns whose scrutinee is an
+    /// open application (inside a generic body), where lowering cannot substitute closed arguments.
+    open_pattern_payloads: HashMap<NodeId, Vec<Ty>>,
 }
 
 impl SemanticModel {
+    /// Whether generic enum `g` is emitted into the module (A3 prelude demand materialization): always for a user
+    /// declaration; for a prelude enum, only if the program uses it.
+    #[must_use]
+    pub fn generic_enum_emitted(&self, g: u32) -> bool {
+        self.generic_enum_emitted
+            .get(g as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+    /// Whether expression node `id` is a prelude constructor shorthand (`Some(x)`, `None`, `Ok(x)`, `Err(e)`).
+    #[must_use]
+    pub fn is_prelude_ctor(&self, id: NodeId) -> bool {
+        self.prelude_ctors.contains(&id)
+    }
+    /// For a variant pattern over an open application, the variant's substituted payload types.
+    #[must_use]
+    pub fn open_pattern_payloads(&self, id: NodeId) -> Option<&[Ty]> {
+        self.open_pattern_payloads.get(&id).map(Vec::as_slice)
+    }
     /// The record type definitions, in declaration order; `Ty::Record(i)` refers to `record_defs()[i]`.
     #[must_use]
     pub fn record_defs(&self) -> &[RecordDef] {
@@ -1057,6 +1099,17 @@ struct Analyzer {
     /// value without type arguments (set by [`Analyzer::infer_expr_expecting`] around that one leaf, never
     /// visible to any other expression).
     expected_fn: Option<Ty>,
+    /// The expected type of the enum constructor being inferred (A3 expected-type completion), set by
+    /// [`Analyzer::infer_expr_expecting`] around that one constructor and taken at its entry.
+    expected_ctor: Option<Ty>,
+    /// Memo of [`Analyzer::ctor_needs_expected`] by constructor node, so nested constructor chains are examined once.
+    ctor_need_memo: std::cell::RefCell<HashMap<NodeId, bool>>,
+    /// A3 prelude: the available constructor shorthands (`Some`, `None`, `Ok`, `Err`) → their prelude enum.
+    prelude_shorthands: HashMap<&'static str, u32>,
+    /// A3 prelude: the generic-enum indices of the intrinsic prelude enums registered in this program.
+    prelude_enums: Vec<u32>,
+    /// Parallel to `generic_enums`: whether the definition is emitted (user: always; prelude: once used).
+    generic_enum_emitted: Vec<bool>,
     diags: Diagnostics,
     functions: HashMap<String, FuncSig>,
     func_ids: HashMap<String, FuncId>,
@@ -1303,6 +1356,11 @@ impl Analyzer {
             ff_memo: HashMap::new(),
             ff_rejected: std::collections::HashSet::new(),
             expected_fn: None,
+            expected_ctor: None,
+            ctor_need_memo: std::cell::RefCell::new(HashMap::new()),
+            prelude_shorthands: HashMap::new(),
+            prelude_enums: Vec::new(),
+            generic_enum_emitted: Vec::new(),
             diags: Diagnostics::with_budget(budget),
             functions: HashMap::new(),
             func_ids: HashMap::new(),
@@ -1420,6 +1478,7 @@ impl Analyzer {
     fn run(&mut self, program: &Program) {
         // Composite types first: their names must be known to resolve signatures and each other's members.
         self.collect_composite_names(program); // (1) register all record + enum names (+ generic records)
+        self.register_prelude(program); // (1b) A3: the intrinsic prelude enums, after every user definition
         self.in_member_resolution = true; // (2) defer capability gating until all members are resolved
         self.resolve_composite_members(program); // resolve record fields, enum payloads, generic fields
         self.in_member_resolution = false;
@@ -1431,10 +1490,13 @@ impl Analyzer {
         self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
         self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
         self.collect_functions(program);
-        self.collect_consts(program);
         // Generic declarations are now fully built; precompute their structural costs once so later
-        // per-construction/per-call resource charges read an O(1) value instead of re-traversing metadata.
+        // per-construction/per-call resource charges read an O(1) value instead of re-traversing metadata. This
+        // runs before the top-level `const` declarations are checked, because a `const` initializer may name a
+        // generic construction or call (which is then rejected as a non-constant expression, but only after the
+        // tables it consults exist).
         self.precompute_generic_costs();
+        self.collect_consts(program);
         self.check_bodies(program);
         // A second occurs-check sweep now that body analysis has interned any use-site instances (e.g.
         // `Bad<Int>` from a signature/annotation): a recursive generic instantiated only at a use site is
@@ -1450,11 +1512,180 @@ impl Analyzer {
         // identities (`GenericBase`/`GenericFuncId`/`Ty::Instance`) index them directly.
         self.model.generic_records = self.generic_records.clone();
         self.model.generic_enums = self.generic_enums.clone();
+        self.model.generic_enum_emitted = self.generic_enum_emitted.clone();
         self.model.generic_funcs = self.generic_funcs.clone();
         self.model.instances = self.instances.clone();
         self.model.func_types = self.func_types.clone();
         self.model.closed_order = self.closed_order.clone();
         self.model.subst_work_used = self.subst_work;
+    }
+
+    /// Registers the intrinsic prelude enums (A3): `Option<T> { None, Some(T) }` and `Result<T, E> { Ok(T), Err(E) }`.
+    /// A prelude enum is registered only if no top-level item has its name; it is appended after every user
+    /// generic enum, so user definition indices never change, and it is emitted into the module only once used
+    /// (`generic_enum_emitted`). A constructor shorthand is available only if its enum is registered and no top-level
+    /// item has the shorthand's name. Every top-level item named like a prelude item is reported (warning E0041).
+    fn register_prelude(&mut self, program: &Program) {
+        const PRELUDE_NAMES: [&str; 6] = ["Option", "Result", "Some", "None", "Ok", "Err"];
+        let mut top: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for item in &program.items {
+            let name = match item {
+                Item::Func(f) => &f.name,
+                Item::Const(c) => &c.name,
+                Item::Record(r) => &r.name,
+                Item::Enum(e) => &e.name,
+            };
+            top.insert(name.name.as_str());
+            if PRELUDE_NAMES.contains(&name.name.as_str()) {
+                self.warn(
+                    codes::PRELUDE_SHADOWED,
+                    format!(
+                        "`{}` shadows the prelude item of the same name in this program",
+                        name.name
+                    ),
+                    name.span,
+                );
+            }
+        }
+        type Variants = [(&'static str, Vec<FieldTy>); 2];
+        let defs: [(&str, usize, Variants); 2] = [
+            (
+                "Option",
+                1,
+                [("None", Vec::new()), ("Some", vec![FieldTy::Param(0)])],
+            ),
+            (
+                "Result",
+                2,
+                [
+                    ("Ok", vec![FieldTy::Param(0)]),
+                    ("Err", vec![FieldTy::Param(1)]),
+                ],
+            ),
+        ];
+        for (name, nparams, variants) in defs {
+            if top.contains(name) {
+                continue;
+            }
+            let geid = self.generic_enums.len() as u32;
+            self.generic_enum_index.insert(name.to_string(), geid);
+            self.generic_enums.push(GenericEnumDef {
+                name: name.to_string(),
+                params: vec![crate::identity::CapabilitySet::EMPTY; nparams],
+                variants: variants
+                    .iter()
+                    .map(|(v, p)| ((*v).to_string(), p.clone()))
+                    .collect(),
+            });
+            self.generic_enum_spans.push(Span::point(0));
+            self.generic_enum_emitted.push(false);
+            self.prelude_enums.push(geid);
+            for (v, _) in &variants {
+                if !top.contains(v) {
+                    self.prelude_shorthands.insert(v, geid);
+                }
+            }
+        }
+    }
+
+    /// Marks a generic base as emitted: every type with that base (concrete instance or open application) is
+    /// interned through [`Analyzer::intern_instance`] or [`Analyzer::intern_open_app`], so a prelude enum is emitted
+    /// exactly when some type of it exists (central demand-materialization invariant).
+    fn mark_emitted(&mut self, base: GenericBase) {
+        if let GenericBase::Enum(g) = base {
+            if let Some(e) = self.generic_enum_emitted.get_mut(g as usize) {
+                *e = true;
+            }
+        }
+    }
+
+    /// The prelude enum denoted at this point by the constructor shorthand `name` (`Some`, `None`, `Ok`, `Err`): the
+    /// shorthand must be available and the name must resolve to nothing else — no local, parameter, enclosing
+    /// binding, top-level `const`, function, generic function or native (the prelude is the outermost scope). A pure
+    /// lookup.
+    fn prelude_shorthand(&self, name: &str) -> Option<u32> {
+        let geid = *self.prelude_shorthands.get(name)?;
+        if self.lookup(name).is_some()
+            || self.functions.contains_key(name)
+            || self.generic_func_index.contains_key(name)
+            || native_builtin(name).is_some()
+        {
+            return None;
+        }
+        Some(geid)
+    }
+
+    /// Types a prelude constructor shorthand (`Some(x)`, `None`, `Ok(x)`, `Err(e)`) exactly as the qualified
+    /// constructor of its prelude enum without type arguments (`Option::Some(x)`), including expected-type
+    /// completion, and records the node for lowering.
+    fn infer_prelude_ctor(&mut self, id: NodeId, variant: &Ident, args: &[Expr], geid: u32) -> Ty {
+        self.charge_closure_lookup(variant.span);
+        self.model.prelude_ctors.insert(id);
+        let enum_name = Ident {
+            id: variant.id,
+            name: self.generic_enums[geid as usize].name.clone(),
+            span: variant.span,
+        };
+        self.infer_enum_ctor(&enum_name, &[], variant, args)
+    }
+
+    /// Whether the constructor expression `e` needs its expected type (A3 expected-type completion): it is an enum
+    /// constructor without type arguments (qualified, or a prelude shorthand) whose variant leaves some type
+    /// parameter unfixed by a bare-parameter payload, or one of whose payloads needs it. Constructors that do not
+    /// need it keep the inherited typing path exactly (same inference order, same interning order). Memoized by
+    /// node, so a nested constructor chain is examined once (it is bounded by the syntax-depth guard).
+    fn ctor_needs_expected(&self, e: &Expr) -> bool {
+        if let Some(&v) = self.ctor_need_memo.borrow().get(&e.id()) {
+            return v;
+        }
+        let (enum_name, variant, args): (String, &str, &[Expr]) = match e {
+            Expr::EnumCtor {
+                enum_name,
+                type_args,
+                variant,
+                args,
+                ..
+            } if type_args.is_empty() => (enum_name.name.clone(), variant.name.as_str(), args),
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } if type_args.is_empty() => match self.prelude_shorthand(&callee.name) {
+                Some(g) => (
+                    self.generic_enums[g as usize].name.clone(),
+                    callee.name.as_str(),
+                    args,
+                ),
+                None => return false,
+            },
+            Expr::Name(id) => match self.prelude_shorthand(&id.name) {
+                Some(g) => (
+                    self.generic_enums[g as usize].name.clone(),
+                    id.name.as_str(),
+                    &[],
+                ),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let need = (|| {
+            let g = *self.generic_enum_index.get(&enum_name)?;
+            let def = self.generic_enums.get(g as usize)?;
+            let (_, payloads) = def.variants.iter().find(|(n, _)| n == variant)?;
+            if payloads.len() != args.len() {
+                return Some(false);
+            }
+            let unfixed = (0..def.params.len() as u32).any(|k| {
+                !payloads
+                    .iter()
+                    .any(|p| matches!(p, FieldTy::Param(j) if *j == k))
+            });
+            Some(unfixed || args.iter().any(|a| self.ctor_needs_expected(a)))
+        })()
+        .unwrap_or(false);
+        self.ctor_need_memo.borrow_mut().insert(e.id(), need);
+        need
     }
 
     /// Registers every record and enum declaration with a nominal index. A name may be declared only
@@ -1523,6 +1754,7 @@ impl Analyzer {
                             variants: Vec::new(), // filled by resolve_composite_members
                         });
                         self.generic_enum_spans.push(e.name.span);
+                        self.generic_enum_emitted.push(true);
                     }
                 }
                 _ => {}
@@ -3662,6 +3894,7 @@ impl Analyzer {
     /// scope-appropriately: L3 (distinct concrete instances) does **not** apply to symbolic applications.
     /// Checks precede retention; both fail **closed**.
     fn intern_open_app(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
+        self.mark_emitted(base);
         if let Some(&i) = self.open_app_index.get(&(base, args.clone())) {
             return Ty::OpenApp(i); // already interned; its depth/nodes were charged at creation
         }
@@ -3780,6 +4013,7 @@ impl Analyzer {
     /// - **Depth limit (L4):** the semantic instantiation depth is checked **before** the instance is
     ///   created, so inference-/substitution-produced nesting (not only explicit syntax) is bounded.
     fn intern_instance(&mut self, base: GenericBase, args: Vec<Ty>, span: Span) -> Ty {
+        self.mark_emitted(base);
         // Closed-universe invariant, centralized: a symbolic argument routes to the open-application table.
         if args.iter().any(|a| a.is_symbolic()) {
             return self.intern_open_app(base, args, span);
@@ -3899,7 +4133,7 @@ impl Analyzer {
                 // An annotated binding initialized by a generic function used as a value: the annotation is the
                 // expected type that fixes its type arguments, so it is resolved first.
                 let decl_ty = match ty.as_ref() {
-                    Some(t) if self.denotes_generic_fn_value(init) => {
+                    Some(t) if self.takes_expected(init) => {
                         let decl = self.resolve_type(t);
                         let init_ty = self.infer_expr_expecting(init, decl);
                         self.check_annotation(t, decl, init_ty)
@@ -4002,7 +4236,7 @@ impl Analyzer {
     fn check_set_field(&mut self, target: &Expr, value: &Expr) {
         // A generic function used as a value takes its type arguments from the field's type, so the lvalue is
         // inferred first in that case only.
-        let (value_ty, target_ty) = if self.denotes_generic_fn_value(value) {
+        let (value_ty, target_ty) = if self.takes_expected(value) {
             let target_ty = self.infer_expr(target);
             (self.infer_expr_expecting(value, target_ty), target_ty)
         } else {
@@ -4159,7 +4393,12 @@ impl Analyzer {
                 ..
             } => {
                 let t = self.infer_call(*id, callee, type_args, args);
-                self.note_escapes(args, EscapeKind::PassedAsArgument);
+                let kind = if self.model.prelude_ctors.contains(id) {
+                    EscapeKind::StoredInComposite
+                } else {
+                    EscapeKind::PassedAsArgument
+                };
+                self.note_escapes(args, kind);
                 t
             }
             Expr::Apply {
@@ -4182,6 +4421,16 @@ impl Analyzer {
                 span,
                 ..
             } => {
+                // A record literal is not a constant expression (constant expressions are primitive); reported before
+                // any (generic) record metadata is consulted.
+                if self.const_depth > 0 {
+                    self.error(
+                        codes::NON_CONST,
+                        "a record literal is not a constant expression",
+                        *span,
+                    );
+                    return Ty::Error;
+                }
                 let t = self.infer_record_lit(type_name, type_args, fields, *span);
                 for f in fields {
                     self.note_escape(&f.value, EscapeKind::StoredInComposite);
@@ -4350,6 +4599,30 @@ impl Analyzer {
         variant: &Ident,
         args: &[Expr],
     ) -> Ty {
+        // A3 expected-type completion: the expected type supplied by the context (taken at entry, so a payload
+        // constructor never sees its parent's), used only when this constructor needs it.
+        let expected = self.expected_ctor.take();
+        // An enum constructor is not a constant expression (constant expressions are primitive). This is reported
+        // before any generic metadata is consulted.
+        if self.const_depth > 0 {
+            self.error(
+                codes::NON_CONST,
+                "an enum constructor is not a constant expression",
+                variant.span,
+            );
+            return Ty::Error;
+        }
+        if let Some(&geid) = self.generic_enum_index.get(&enum_name.name) {
+            if type_args.is_empty() {
+                if let Some(x) = expected {
+                    if let Some(t) =
+                        self.infer_generic_ctor_expected(enum_name, variant, args, geid, x)
+                    {
+                        return t;
+                    }
+                }
+            }
+        }
         // A generic function used as a payload value of a non-generic enum's variant takes the declared payload type
         // as its expected type.
         let arg_tys: Vec<(Ty, Span)> = args
@@ -4365,7 +4638,7 @@ impl Analyzer {
             .collect();
         // A1.3: a generic enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish).
         if self.generic_enum_index.contains_key(&enum_name.name) {
-            return self.infer_generic_enum_ctor(enum_name, type_args, variant, &arg_tys);
+            return self.infer_generic_enum_ctor(enum_name, type_args, variant, &arg_tys, None);
         }
         // Type arguments on a known non-generic enum. An unknown name falls through to the "not an enum"
         // diagnostic below, so it is never reported as an existing type.
@@ -4442,6 +4715,72 @@ impl Analyzer {
         Ty::Enum(idx)
     }
 
+    /// A3 expected-type completion of a generic enum constructor without type arguments. Applies only when the
+    /// constructor needs it ([`Analyzer::ctor_needs_expected`]) and the expected type is an instance or open
+    /// application of the same generic enum; otherwise returns `None` and the inherited path types the constructor.
+    /// The extra work is charged to the inference budget (L8) **before** the expected arguments are read: one unit per
+    /// type parameter. Each payload is inferred with its substituted payload type as expected type (so nested
+    /// constructors complete too); arguments fixed by payloads are never overridden by the expected type.
+    fn infer_generic_ctor_expected(
+        &mut self,
+        enum_name: &Ident,
+        variant: &Ident,
+        args: &[Expr],
+        geid: u32,
+        expected: Ty,
+    ) -> Option<Ty> {
+        let (base, eargs_len) = match expected {
+            Ty::Instance(i) => {
+                let d = self.instances.get(i as usize)?;
+                (d.base, d.args.len())
+            }
+            Ty::OpenApp(j) => {
+                let d = self.open_apps.get(j as usize)?;
+                (d.base, d.args.len())
+            }
+            _ => return None,
+        };
+        if base != GenericBase::Enum(geid) {
+            return None;
+        }
+        let nparams = self.generic_enums[geid as usize].params.len();
+        if eargs_len != nparams {
+            return None;
+        }
+        if !self.charge_infer_work(nparams as u64) {
+            return Some(Ty::Error);
+        }
+        let eargs: Vec<Ty> = match expected {
+            Ty::Instance(i) => self.instances[i as usize].args.clone(),
+            Ty::OpenApp(j) => self.open_apps[j as usize].args.clone(),
+            _ => return None,
+        };
+        let payloads: Option<Vec<FieldTy>> = self.generic_enums[geid as usize]
+            .variants
+            .iter()
+            .find(|(n, _)| n == &variant.name)
+            .map(|(_, p)| p.clone());
+        let arg_tys: Vec<(Ty, Span)> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let ty = match payloads.as_ref().and_then(|p| p.get(i)) {
+                    Some(pt) if self.takes_expected(a) => {
+                        let et = self.subst_field_open(pt, &eargs, a.span());
+                        if et == Ty::Error {
+                            self.infer_expr(a)
+                        } else {
+                            self.infer_expr_expecting(a, et)
+                        }
+                    }
+                    _ => self.infer_expr(a),
+                };
+                (ty, a.span())
+            })
+            .collect();
+        Some(self.infer_generic_enum_ctor(enum_name, &[], variant, &arg_tys, Some(&eargs)))
+    }
+
     /// Type-checks a **generic** enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish):
     /// resolve or infer the concrete type arguments, gate them against the parameters' bounds, check the
     /// payload arguments against the substituted payload types, and return the interned instance type.
@@ -4451,6 +4790,7 @@ impl Analyzer {
         type_args: &[pura_ast::TypeRef],
         variant: &Ident,
         arg_tys: &[(Ty, Span)],
+        expected_args: Option<&[Ty]>,
     ) -> Ty {
         let geid = self.generic_enum_index[&enum_name.name];
         // Bound the COMPLETE construction-inference operation against L8 **before** the metadata clone and
@@ -4507,7 +4847,10 @@ impl Analyzer {
             }
             (0..nparams)
                 .map(|k| {
-                    inferred[k].unwrap_or_else(|| {
+                    // A3: an argument the payloads leave unfixed is completed from the expected type.
+                    let completed =
+                        inferred[k].or_else(|| expected_args.and_then(|e| e.get(k).copied()));
+                    completed.unwrap_or_else(|| {
                         self.error(
                             codes::GENERICS_SEMA_PENDING,
                             format!(
@@ -5083,10 +5426,19 @@ impl Analyzer {
     fn infer_expr_expecting(&mut self, e: &Expr, expected: Ty) -> Ty {
         if self.denotes_generic_fn_value(e) && self.func_parts(expected).is_some() {
             self.expected_fn = Some(expected);
+        } else if self.ctor_needs_expected(e) {
+            self.expected_ctor = Some(expected);
         }
         let ty = self.infer_expr(e);
         self.expected_fn = None;
+        self.expected_ctor = None;
         ty
+    }
+
+    /// Whether `e` takes an expected type from its context: a generic function used as a value (A2), or an enum
+    /// constructor that needs expected-type completion (A3).
+    fn takes_expected(&self, e: &Expr) -> bool {
+        self.denotes_generic_fn_value(e) || self.ctor_needs_expected(e)
     }
 
     /// The parameter types of a direct call's callee when they are known without inference: a binding of function
@@ -5109,7 +5461,7 @@ impl Analyzer {
     /// The declared type of field `field` of the non-generic record `type_name`, when `value` is a generic function
     /// used as a value (its expected type); `None` otherwise. A pure lookup.
     fn declared_field_ty(&self, type_name: &Ident, field: &str, value: &Expr) -> Option<Ty> {
-        if !self.denotes_generic_fn_value(value) {
+        if !self.takes_expected(value) {
             return None;
         }
         let idx = *self.record_index.get(&type_name.name)?;
@@ -5130,7 +5482,7 @@ impl Analyzer {
         i: usize,
         value: &Expr,
     ) -> Option<Ty> {
-        if !self.denotes_generic_fn_value(value) {
+        if !self.takes_expected(value) {
             return None;
         }
         let idx = *self.enum_index.get(&enum_name.name)?;
@@ -5319,6 +5671,10 @@ impl Analyzer {
                         ident.span,
                     );
                     return Ty::Error;
+                }
+                // A3: the prelude shorthand `None` (the prelude is the outermost scope).
+                if let Some(geid) = self.prelude_shorthand(&ident.name) {
+                    return self.infer_prelude_ctor(ident.id, ident, &[], geid);
                 }
                 self.error(
                     codes::UNRESOLVED_NAME,
@@ -5920,11 +6276,27 @@ impl Analyzer {
         type_args: &[pura_ast::TypeRef],
         args: &[Expr],
     ) -> Ty {
+        // A3: a prelude constructor shorthand (`Some(x)`, `Ok(x)`, `Err(e)`) — only when the name resolves to nothing
+        // else (the prelude is the outermost scope).
+        if let Some(geid) = self.prelude_shorthand(&callee.name) {
+            if !type_args.is_empty() {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "the prelude constructor `{}` takes no type arguments; write `{}::<…>::{}`",
+                        callee.name, self.generic_enums[geid as usize].name, callee.name
+                    ),
+                    callee.span,
+                );
+                return Ty::Error;
+            }
+            return self.infer_prelude_ctor(call_id, callee, args, geid);
+        }
         let arg_spans: Vec<Span> = args.iter().map(pura_ast::Expr::span).collect();
         // An argument that is a generic function used as a value takes the parameter's type as its expected type
         // when the callee's parameter types are known without inference (a binding of function type, or a
         // non-generic function).
-        let expected = if args.iter().any(|a| self.denotes_generic_fn_value(a)) {
+        let expected = if args.iter().any(|a| self.takes_expected(a)) {
             self.known_param_types(callee, type_args)
         } else {
             None
@@ -6923,13 +7295,17 @@ mod tests {
             .collect();
         assert_eq!(gr, vec!["Box", "Pair"]);
         assert_eq!(m.generic_records()[1].params.len(), 2); // Pair has two type parameters
+                                                            // The user's generic enums come first, in declaration order; the intrinsic prelude enums follow every user
+                                                            // definition and are not emitted when the program does not use them.
         assert_eq!(
             m.generic_enums()
                 .iter()
                 .map(|d| d.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Opt"]
+            vec!["Opt", "Option", "Result"]
         );
+        assert!(m.generic_enum_emitted(0));
+        assert!(!m.generic_enum_emitted(1) && !m.generic_enum_emitted(2));
         assert_eq!(
             m.generic_funcs()
                 .iter()
@@ -9538,5 +9914,202 @@ mod ff_recursion_tests {
                 .any(|i| i == "semantic:E0032" || i == "semantic:E0031"),
             "{ids:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod prelude_tests {
+    //! Intrinsic `Option`/`Result`: availability, shadowing, demand materialization, constructor shorthand and
+    //! expected-type completion (with its exact inference charge).
+    use super::*;
+
+    fn run(src: &str) -> TestRun {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(
+            !p.diagnostics.has_errors(),
+            "{:?}",
+            p.diagnostics.semantic_ids()
+        );
+        analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+    }
+
+    fn ids(src: &str) -> Vec<String> {
+        run(src).diagnostics.semantic_ids()
+    }
+
+    fn model(src: &str) -> SemanticModel {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors());
+        let a = analyze(&p.program);
+        assert!(
+            !a.diagnostics.has_errors(),
+            "{:?}",
+            a.diagnostics.semantic_ids()
+        );
+        a.model.expect("model")
+    }
+
+    #[test]
+    fn an_unused_prelude_is_registered_after_user_enums_and_not_emitted() {
+        let m = model("enum Opt<T> { None, Some(T) }\nfn main() { print(Opt::Some(1)) }\n");
+        let names: Vec<&str> = m.generic_enums().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["Opt", "Option", "Result"]);
+        assert_eq!(
+            (0..3)
+                .map(|g| m.generic_enum_emitted(g))
+                .collect::<Vec<_>>(),
+            vec![true, false, false]
+        );
+    }
+
+    #[test]
+    fn only_the_used_prelude_enum_is_emitted() {
+        let m = model("fn f() -> Result<Int, Bool> { return Ok(1) }\nfn main() { print(f()) }\n");
+        assert!(!m.generic_enum_emitted(0), "Option is unused");
+        assert!(m.generic_enum_emitted(1), "Result is used");
+    }
+
+    #[test]
+    fn a_type_used_only_in_a_generic_signature_is_emitted() {
+        let m = model("fn wrap<T>(x: T) -> Option<T> { return Some(x) }\nfn main() {}\n");
+        assert!(m.generic_enum_emitted(0));
+        assert!(!m.generic_enum_emitted(1));
+    }
+
+    #[test]
+    fn a_top_level_declaration_shadows_the_prelude_name_and_is_reported() {
+        // A user `Result` replaces the prelude one (and hides `Ok`/`Err`); the warning names it.
+        let got = ids("enum Result { A, B }\nfn main() { print(Result::A) }\n");
+        assert_eq!(got, vec!["semantic:E0041".to_string()]);
+        let m = model("enum Result { A, B }\nfn main() { print(Result::A) }\n");
+        assert_eq!(
+            m.generic_enums()
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Option"]
+        );
+        // `Ok` is hidden with its type: it resolves to nothing.
+        let got = ids("enum Result { A, B }\nfn main() { print(Ok(1)) }\n");
+        assert_eq!(
+            got,
+            vec!["semantic:E0041".to_string(), "semantic:E0007".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_user_function_named_like_a_shorthand_keeps_its_meaning() {
+        let got = ids("fn Some(x: Int) -> Int { return x }\nfn main() { print(Some(1) + 1) }\n");
+        assert_eq!(got, vec!["semantic:E0041".to_string()]);
+    }
+
+    #[test]
+    fn a_local_binding_shadows_a_shorthand_lexically() {
+        assert!(ids("fn main() {\n    let None = 3\n    print(None + 1)\n}\n").is_empty());
+        // A local of a non-function type in call position is not callable (inherited rule), never the prelude.
+        assert_eq!(
+            ids("fn main() {\n    let Some = 3\n    print(Some(1))\n}\n"),
+            vec!["semantic:E0007".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_nullary_shorthand_without_an_expected_type_is_not_inferred() {
+        assert_eq!(
+            ids("fn main() {\n    let x = None\n    print(1)\n}\n"),
+            vec!["semantic:E0031".to_string()]
+        );
+    }
+
+    #[test]
+    fn shorthands_take_no_type_arguments() {
+        assert_eq!(
+            ids("fn main() { print(Some::<Int>(1)) }\n"),
+            vec!["semantic:E0031".to_string()]
+        );
+    }
+
+    #[test]
+    fn completion_never_overrides_a_payload_fixed_argument() {
+        // `Some(true)` is `Option<Bool>`; the annotation `Option<Int>` does not change it — a mismatch.
+        assert_eq!(
+            ids("fn main() {\n    let x: Option<Int> = Some(true)\n    print(1)\n}\n"),
+            vec!["semantic:E0010".to_string()]
+        );
+    }
+
+    #[test]
+    fn completion_reaches_every_expected_type_position() {
+        let src = "record R { o: Option<Int> }\n\
+            fn take(o: Option<Int>) -> Int { return 1 }\n\
+            fn ret() -> Result<Option<Int>, Bool> { return Ok(None) }\n\
+            fn main() {\n\
+                let a: Option<Int> = None\n\
+                var b: Result<Int, Bool> = Ok(1)\n\
+                b = Err(true)\n\
+                let r = R { o: None }\n\
+                print(take(None) + 1)\n\
+                let f = fn(o: Option<Bool>) -> Int { return 1 }\n\
+                print(f(None))\n\
+                print(a)\n\
+                print(b)\n\
+                print(r.o)\n\
+                print(ret())\n\
+            }\n";
+        assert!(ids(src).is_empty(), "{:?}", ids(src));
+    }
+
+    #[test]
+    fn completion_charges_one_inference_unit_per_type_parameter() {
+        // The same construction typed with a turbofish and by completion: completion adds exactly `n_params` units
+        // of inference work (L8), charged before the expected arguments are read.
+        let turbofish = run(
+            "fn f() -> Result<Int, Bool> { return Result::<Int, Bool>::Err(true) }\nfn main() {}\n",
+        );
+        let completed = run("fn f() -> Result<Int, Bool> { return Err(true) }\nfn main() {}\n");
+        assert!(!turbofish.diagnostics.has_errors() && !completed.diagnostics.has_errors());
+        assert_eq!(completed.infer_work, turbofish.infer_work + 2);
+        let opt_t = run("fn f() -> Option<Int> { return Option::<Int>::None }\nfn main() {}\n");
+        let opt_c = run("fn f() -> Option<Int> { return None }\nfn main() {}\n");
+        assert_eq!(opt_c.infer_work, opt_t.infer_work + 1);
+    }
+
+    #[test]
+    fn completion_fails_closed_when_the_inference_budget_is_exhausted() {
+        let (_, p) = pura_parser::parse_source(
+            "t.pr",
+            "fn f() -> Result<Int, Bool> { return Err(true) }\nfn main() {}\n",
+        );
+        // Enough for the plain construction (cost of `Result` + its one argument), not for the completion charge.
+        let baseline = run(
+            "fn f() -> Result<Int, Bool> { return Result::<Int, Bool>::Err(true) }\nfn main() {}\n",
+        );
+        let limits = crate::generics::GenericsLimits {
+            max_inference_work: baseline.infer_work + 1,
+            ..crate::generics::GenericsLimits::DEFAULT
+        };
+        let r = analyze_for_test(&p.program, limits);
+        let got = r.diagnostics.semantic_ids();
+        assert!(got.iter().any(|i| i == "semantic:E0031"), "{got:?}");
+        assert!(r.diagnostics.has_errors());
+    }
+
+    #[test]
+    fn enum_constructors_and_record_literals_are_not_constant_expressions() {
+        // Previously a top-level `const` with a generic construction or call reached an uncomputed cost table (a
+        // compiler panic); now every such initializer is reported, before any generic metadata is consulted.
+        for src in [
+            "enum Opt<T> { None, Some(T) }\nconst X = Opt::<Int>::None\nfn main() {}\n",
+            "record P<T> { a: T }\nconst X = P { a: 1 }\nfn main() {}\n",
+            "enum E { A }\nconst X = E::A\nfn main() {}\n",
+            "record Q { a: Int }\nconst X = Q { a: 1 }\nfn main() {}\n",
+            "const X = None\nfn main() {}\n",
+            "fn main() {\n    const X = Some(1)\n}\n",
+        ] {
+            assert_eq!(ids(src), vec!["semantic:E0020".to_string()], "{src}");
+        }
+        let got = ids("fn id<T>(x: T) -> T { return x }\nconst X = id(1)\nfn main() {}\n");
+        assert!(got.iter().all(|i| i == "semantic:E0020"), "{got:?}");
+        assert!(!got.is_empty());
     }
 }
