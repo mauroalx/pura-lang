@@ -1,0 +1,7 @@
+// `error_secondary` returns the prelude `Option`; a user `Option` shadows it, so the native cannot be used.
+enum Option { Nothing }
+
+fn main() {
+    let e = error("x")
+    let s = error_secondary(e, 0)
+}

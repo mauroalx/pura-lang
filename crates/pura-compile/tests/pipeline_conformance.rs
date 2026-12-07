@@ -25,9 +25,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pura_bytecode::{
-    decode, encode, verify, BytecodeModule, Instr, NativeArity, NativeRegistry, NativeSig, ValTy,
-};
+use pura_bytecode::{decode, encode, verify, BytecodeModule, NativeRegistry};
 use pura_compile::{evaluate_consts, lower_module, LowerResult, SourceMap};
 use pura_parser::parse_source;
 use pura_sema::analyze;
@@ -42,26 +40,10 @@ fn pipeline_dir() -> PathBuf {
         .join("pipeline")
 }
 
-/// A native registry covering every `NativeIdx` the module references (the only M0 native, `print`,
-/// is variadic and returns `Unit`). Sized to the highest index used, so no count is hard-coded.
-fn registry_for(m: &BytecodeModule) -> NativeRegistry {
-    let mut max_native: i64 = -1;
-    for f in &m.functions {
-        for instr in &f.code {
-            if let Instr::CallNative { native, .. } = instr {
-                max_native = max_native.max(i64::from(native.0));
-            }
-        }
-    }
-    NativeRegistry::from_sigs(
-        (0..=max_native)
-            .map(|_| NativeSig {
-                arity: NativeArity::AtLeast(0),
-                ret: pura_bytecode::NativeRet::Val(ValTy::Unit),
-                arg_caps: pura_bytecode::CapabilityBits::PRINTABLE,
-            })
-            .collect(),
-    )
+/// The native registry of the language catalog: the real contracts (arity, return types, handle catalog) every
+/// compiled module is verified against.
+fn registry_for(_m: &BytecodeModule) -> NativeRegistry {
+    pura_compile::native_registry(false)
 }
 
 /// The furthest stage a program reached, with the diagnostics observed there.

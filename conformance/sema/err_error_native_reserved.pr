@@ -1,0 +1,7 @@
+fn error(s: String) -> String {
+    return s
+}
+
+fn main() {
+    print(error("x"))
+}

@@ -44,7 +44,7 @@ fn run_decoded(name: &str, src: &str) -> Result<String, String> {
     if again != bytes {
         return Err("re-encoding the decoded module changed the bytes".into());
     }
-    let host = NativeHost::with_print();
+    let host = NativeHost::standard();
     let registry = host.registry();
     let verified = verify(&decoded, &registry).map_err(|e| format!("verify: {e}"))?;
     let mut out: Vec<u8> = Vec::new();

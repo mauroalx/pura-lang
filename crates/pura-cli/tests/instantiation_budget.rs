@@ -31,7 +31,7 @@ fn compile(src: &str) -> Result<Vec<u8>, Vec<String>> {
 }
 
 fn run_module(m: &pura_bytecode::BytecodeModule) -> Result<String, String> {
-    let host = NativeHost::with_print();
+    let host = NativeHost::standard();
     let reg = host.registry();
     let v = verify(m, &reg).map_err(|e| format!("verify: {e}"))?;
     let mut out = Vec::new();

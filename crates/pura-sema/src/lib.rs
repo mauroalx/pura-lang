@@ -242,6 +242,13 @@ pub enum Ty {
     /// (`open_funcs`). Like `OpenApp`, it is valid **only** inside that body, is never interned into the concrete
     /// universe, and is emitted by lowering through the function's open-type table.
     OpenFunc(u32),
+    /// The prelude error type `Error` (A3, bytecode v6): an immutable error value. `Printable` only. Distinct from
+    /// [`Ty::Error`], the analyzer's poison type.
+    ErrorValue,
+    /// An opaque native **handle** type of the native catalog (A3, bytecode v6), identified by its catalog id. It has
+    /// no capability and is confined: it can only be acquired by a `using`, borrowed as a call argument whose
+    /// parameter is exactly this type, and disposed by the runtime.
+    Handle(u16),
     Error,
 }
 
@@ -260,6 +267,8 @@ impl Ty {
             Ty::Param(_) => "type parameter",
             Ty::OpenApp(_) => "open generic application",
             Ty::Func(_) | Ty::OpenFunc(_) => "function",
+            Ty::ErrorValue => "Error",
+            Ty::Handle(_) => "handle",
             Ty::Error => "<error>",
         }
     }
@@ -662,38 +671,153 @@ struct FuncSig {
     ret: Ty,
 }
 
-/// Signature of a native builtin. This is the single, read-only seed of the RFC-0019
-/// native-signature catalog: in M0.2 it holds only `print` and is consulted in exactly one
-/// place (there are **no** per-function special cases scattered through the analyzer). A later
-/// milestone (M0.4) will source these from the VM's native-function registry — keyed by native
-/// identity + signature — instead of from names hard-coded here, so the frontend, compiler, and
-/// runtime share one contract. This type does not implement any of that infrastructure now.
-struct NativeSig {
-    /// Fixed parameter types, checked positionally.
-    params: &'static [Ty],
-    /// When true, the builtin also accepts any number of trailing *printable* arguments.
-    /// `print`'s variadic shape is the ratified M0 contract (MILESTONE_0 §9, decision D1):
-    /// zero or more printable arguments (Int/Float/Bool/String), returns Unit. User-defined
-    /// variadic functions are **not** introduced by this.
-    variadic_printable: bool,
-    ret: Ty,
+/// A leaf type of a native contract: module-independent (no composite or function identity).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeLeaf {
+    Int,
+    Str,
+    Unit,
+    /// The prelude `Error`.
+    Error,
+    /// The handle type with this catalog id.
+    Handle(u16),
 }
 
-/// The reserved native-builtin names in M0 (the enumerable face of the catalog).
-const NATIVE_NAMES: &[&str] = &["print"];
+/// The return contract of a native: a leaf, or the prelude `Option`/`Result` applied to leaves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NativeReturn {
+    Leaf(NativeLeaf),
+    Option(NativeLeaf),
+    Result(NativeLeaf, NativeLeaf),
+}
 
-/// The M0 native-builtin catalog. Returns the signature for a reserved native name, if any.
-fn native_builtin(name: &str) -> Option<NativeSig> {
-    match name {
-        // `print(...)`: MILESTONE_0 §9 (native-call infra). Variadic over printable types,
-        // returns `Unit` (ratified contract D1). The real native binding is M0.4.
-        "print" => Some(NativeSig {
+/// One entry of the native catalog (RFC-0019): the single source of the native contracts semantic analysis checks
+/// calls against. The table order is the native **identity** order shared with the VM host (a mismatch is detected
+/// by the cross-layer agreement test and, at run time, by the registry comparison).
+#[derive(Clone, Copy, Debug)]
+pub struct NativeDef {
+    pub name: &'static str,
+    /// Fixed parameter types, checked positionally.
+    pub params: &'static [NativeLeaf],
+    /// When true, the native also accepts any number of trailing *printable* arguments (`print`, MILESTONE_0 §9).
+    pub variadic_printable: bool,
+    pub ret: NativeReturn,
+    /// A test-only native, present only in the conformance catalog.
+    pub conformance_only: bool,
+}
+
+/// A handle type of the native catalog: its source name, its disposer native and whether disposal can fail.
+#[derive(Clone, Copy, Debug)]
+pub struct HandleTypeDef {
+    pub name: &'static str,
+    pub disposer: &'static str,
+    pub fallible: bool,
+}
+
+const fn native(
+    name: &'static str,
+    params: &'static [NativeLeaf],
+    ret: NativeReturn,
+    conformance_only: bool,
+) -> NativeDef {
+    NativeDef {
+        name,
+        params,
+        variadic_printable: false,
+        ret,
+        conformance_only,
+    }
+}
+
+/// The native catalog, in identity order: the language natives, then the conformance-only resource natives.
+const NATIVES: &[NativeDef] = {
+    use NativeLeaf as L;
+    use NativeReturn as R;
+    &[
+        // `print(...)`: variadic over printable types, returns `Unit` (MILESTONE_0 §9).
+        NativeDef {
+            name: "print",
             params: &[],
             variadic_printable: true,
-            ret: Ty::Unit,
-        }),
-        _ => None,
+            ret: R::Leaf(L::Unit),
+            conformance_only: false,
+        },
+        native("error", &[L::Str], R::Leaf(L::Error), false),
+        native("error_message", &[L::Error], R::Leaf(L::Str), false),
+        native("error_secondary_count", &[L::Error], R::Leaf(L::Int), false),
+        native(
+            "error_secondary",
+            &[L::Error, L::Int],
+            R::Option(L::Error),
+            false,
+        ),
+        native("error_omitted_count", &[L::Error], R::Leaf(L::Int), false),
+        native(
+            "test_open",
+            &[L::Str],
+            R::Result(L::Handle(0), L::Error),
+            true,
+        ),
+        native("test_open_opt", &[L::Str], R::Option(L::Handle(0)), true),
+        native("test_open_raw", &[L::Str], R::Leaf(L::Handle(0)), true),
+        native(
+            "test_write",
+            &[L::Handle(0), L::Str],
+            R::Result(L::Unit, L::Error),
+            true,
+        ),
+        native(
+            "test_close",
+            &[L::Handle(0)],
+            R::Result(L::Unit, L::Error),
+            true,
+        ),
+        native("test_lock", &[L::Str], R::Leaf(L::Handle(1)), true),
+        native("test_unlock", &[L::Handle(1)], R::Leaf(L::Unit), true),
+    ]
+};
+
+/// The conformance-only handle-type catalog, in id order.
+const HANDLE_TYPES: &[HandleTypeDef] = &[
+    HandleTypeDef {
+        name: "TestFile",
+        disposer: "test_close",
+        fallible: true,
+    },
+    HandleTypeDef {
+        name: "TestLock",
+        disposer: "test_unlock",
+        fallible: false,
+    },
+];
+
+/// The native catalog semantic analysis uses: the language natives, plus the conformance-only natives when
+/// `conformance` is set. Identity order (a native's position is its identity).
+#[must_use]
+pub fn native_catalog(conformance: bool) -> Vec<NativeDef> {
+    NATIVES
+        .iter()
+        .filter(|n| conformance || !n.conformance_only)
+        .copied()
+        .collect()
+}
+
+/// The handle-type catalog semantic analysis uses (empty unless `conformance` is set), in id order.
+#[must_use]
+pub fn handle_catalog(conformance: bool) -> Vec<HandleTypeDef> {
+    if conformance {
+        HANDLE_TYPES.to_vec()
+    } else {
+        Vec::new()
     }
+}
+
+/// Options of a semantic analysis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnalysisOptions {
+    /// Use the conformance catalog (the language natives plus test-only resource natives and handle types). Never set
+    /// by `pura run`; used by the conformance suite.
+    pub conformance_catalog: bool,
 }
 
 /// Kind of a binding, which determines mutability and const-expression eligibility.
@@ -763,12 +887,12 @@ pub struct FuncInfo {
     pub decl_span: Span,
 }
 
-/// A resolved native function identity (signature summary; full contract is the VM's in M0.4).
+/// A resolved native function identity and its return contract (the VM host holds the implementation).
 #[derive(Clone, Debug)]
 pub struct NativeInfo {
     pub id: NativeId,
     pub name: String,
-    pub ret: Ty,
+    pub ret: NativeReturn,
 }
 
 /// What a call resolves to: a Pura function or a native function. The compiler lowers each
@@ -1132,6 +1256,12 @@ struct Analyzer {
     functions: HashMap<String, FuncSig>,
     func_ids: HashMap<String, FuncId>,
     native_ids: HashMap<String, NativeId>,
+    /// The analysis options (the native catalog in use).
+    options: AnalysisOptions,
+    /// The active native catalog, in identity order.
+    catalog: Vec<NativeDef>,
+    /// The active handle-type catalog, in id order.
+    handle_types: Vec<HandleTypeDef>,
     /// Top-level `const` types, visible to every function body (forward reference) and to later
     /// top-level `const` initializers (in source order).
     global_consts: HashMap<String, Ty>,
@@ -1288,7 +1418,19 @@ pub fn analyze(program: &Program) -> Analysis {
 /// `analyze` is the default-budget form.
 #[must_use]
 pub fn analyze_with_budget(program: &Program, budget: usize) -> Analysis {
+    analyze_with_options(program, budget, AnalysisOptions::default())
+}
+
+/// Analyzes a parsed program under an explicit diagnostic budget and [`AnalysisOptions`] (the native catalog).
+#[must_use]
+pub fn analyze_with_options(
+    program: &Program,
+    budget: usize,
+    options: AnalysisOptions,
+) -> Analysis {
     let mut a = Analyzer::new(budget, crate::generics::GenericsLimits::DEFAULT);
+    a.options = options;
+    a.register_natives();
     a.run(program);
     let model = if a.diags.has_errors() {
         None
@@ -1383,6 +1525,9 @@ impl Analyzer {
             functions: HashMap::new(),
             func_ids: HashMap::new(),
             native_ids: HashMap::new(),
+            options: AnalysisOptions::default(),
+            catalog: Vec::new(),
+            handle_types: Vec::new(),
             global_consts: HashMap::new(),
             global_const_ids: HashMap::new(),
             scopes: Vec::new(),
@@ -1458,18 +1603,75 @@ impl Analyzer {
             .push(Diagnostic::warning(Category::Semantic, code, msg, span));
     }
 
-    /// Registers the native builtins as identities in the model (M0 catalog = `print`).
+    /// Registers the active native catalog as identities in the model (identity = catalog position) and its
+    /// handle types. Replaces any previous registration (the catalog is chosen by the analysis options).
     fn register_natives(&mut self) {
-        for name in NATIVE_NAMES {
-            let sig = native_builtin(name).expect("NATIVE_NAMES must be in the catalog");
-            let id = NativeId(self.model.natives.len() as u32);
+        self.catalog = native_catalog(self.options.conformance_catalog);
+        self.handle_types = handle_catalog(self.options.conformance_catalog);
+        self.model.natives.clear();
+        self.native_ids.clear();
+        for (i, d) in self.catalog.iter().enumerate() {
+            let id = NativeId(i as u32);
             self.model.natives.push(NativeInfo {
                 id,
-                name: (*name).to_string(),
-                ret: sig.ret,
+                name: d.name.to_string(),
+                ret: d.ret,
             });
-            self.native_ids.insert((*name).to_string(), id);
+            self.native_ids.insert(d.name.to_string(), id);
         }
+    }
+
+    /// The catalog contract of the native named `name`, if the active catalog has one.
+    fn native_def(&self, name: &str) -> Option<NativeDef> {
+        self.native_ids
+            .get(name)
+            .and_then(|id| self.catalog.get(id.0 as usize))
+            .copied()
+    }
+
+    /// The semantic type of a native leaf.
+    fn native_leaf_ty(leaf: NativeLeaf) -> Ty {
+        match leaf {
+            NativeLeaf::Int => Ty::Int,
+            NativeLeaf::Str => Ty::Str,
+            NativeLeaf::Unit => Ty::Unit,
+            NativeLeaf::Error => Ty::ErrorValue,
+            NativeLeaf::Handle(id) => Ty::Handle(id),
+        }
+    }
+
+    /// The prelude enum named `name` (`"Option"`/`"Result"`), when this program has it (it is absent when a top-level
+    /// item shadows it).
+    fn prelude_geid(&self, name: &str) -> Option<u32> {
+        self.prelude_enums.iter().copied().find(|&g| {
+            self.generic_enums
+                .get(g as usize)
+                .is_some_and(|e| e.name == name)
+        })
+    }
+
+    /// The semantic return type of a native call: a leaf, or the prelude `Option`/`Result` instance (interned, so it
+    /// is emitted). When the program shadows the needed prelude enum the native cannot be used: reported at `span`.
+    fn native_ret_ty(&mut self, name: &str, ret: NativeReturn, span: Span) -> Ty {
+        let (enum_name, args) = match ret {
+            NativeReturn::Leaf(l) => return Self::native_leaf_ty(l),
+            NativeReturn::Option(a) => ("Option", vec![Self::native_leaf_ty(a)]),
+            NativeReturn::Result(a, b) => (
+                "Result",
+                vec![Self::native_leaf_ty(a), Self::native_leaf_ty(b)],
+            ),
+        };
+        let Some(g) = self.prelude_geid(enum_name) else {
+            self.error(
+                codes::NOT_CALLABLE,
+                format!(
+                    "native `{name}` returns the prelude `{enum_name}`, which a declaration in this program shadows"
+                ),
+                span,
+            );
+            return Ty::Error;
+        };
+        self.intern_instance(GenericBase::Enum(g), args, span)
     }
 
     fn fresh_symbol(&mut self) -> SymbolId {
@@ -1545,7 +1747,7 @@ impl Analyzer {
     /// (`generic_enum_emitted`). A constructor shorthand is available only if its enum is registered and no top-level
     /// item has the shorthand's name. Every top-level item named like a prelude item is reported (warning E0041).
     fn register_prelude(&mut self, program: &Program) {
-        const PRELUDE_NAMES: [&str; 6] = ["Option", "Result", "Some", "None", "Ok", "Err"];
+        const PRELUDE_NAMES: [&str; 7] = ["Option", "Result", "Some", "None", "Ok", "Err", "Error"];
         let mut top: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in &program.items {
             let name = match item {
@@ -1627,7 +1829,7 @@ impl Analyzer {
         if self.lookup(name).is_some()
             || self.functions.contains_key(name)
             || self.generic_func_index.contains_key(name)
-            || native_builtin(name).is_some()
+            || self.native_def(name).is_some()
         {
             return None;
         }
@@ -2272,7 +2474,7 @@ impl Analyzer {
         for item in &program.items {
             let Item::Func(f) = item else { continue };
             if !f.generic_params.is_empty() {
-                if native_builtin(&f.name.name).is_some() {
+                if self.native_def(&f.name.name).is_some() {
                     self.error(
                         codes::RESERVED_NATIVE,
                         format!("`{}` is a reserved native function name", f.name.name),
@@ -2319,7 +2521,7 @@ impl Analyzer {
             }
             let params: Vec<Ty> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
             let ret = f.ret.as_ref().map_or(Ty::Unit, |t| self.resolve_type(t));
-            if native_builtin(&f.name.name).is_some() {
+            if self.native_def(&f.name.name).is_some() {
                 self.error(
                     codes::RESERVED_NATIVE,
                     format!("`{}` is a reserved native function name", f.name.name),
@@ -2360,7 +2562,7 @@ impl Analyzer {
             // A top-level const initializer is a constant expression evaluated with no locals;
             // names may only resolve to earlier top-level consts (source order).
             let ty = self.check_const_decl(c);
-            if native_builtin(&c.name.name).is_some() {
+            if self.native_def(&c.name.name).is_some() {
                 self.error(
                     codes::RESERVED_NATIVE,
                     format!("`{}` is a reserved native function name", c.name.name),
@@ -2803,6 +3005,12 @@ impl Analyzer {
                         t.span,
                     );
                     Ty::Error
+                } else if other == "Error" {
+                    // The prelude error type (A3); a user type of that name shadows it (above).
+                    Ty::ErrorValue
+                } else if let Some(h) = self.handle_types.iter().position(|h| h.name == other) {
+                    // A handle type of the active native catalog (conformance only in A3).
+                    Ty::Handle(h as u16)
                 } else {
                     self.error(
                         codes::UNKNOWN_TYPE,
@@ -5424,6 +5632,10 @@ impl Analyzer {
                 Some(n) => r.push(n),
                 None => r.push(&format!("<type parameter {k}>")),
             },
+            Ty::Handle(h) => match self.handle_types.get(h as usize) {
+                Some(d) => r.push(d.name),
+                None => r.push("handle"),
+            },
             other => r.push(other.name()),
         }
     }
@@ -6548,7 +6760,8 @@ impl Analyzer {
         // Type arguments on a known non-generic function or native. An unknown callee is reported by the
         // not-callable diagnostic below instead of being described as an existing function.
         if !type_args.is_empty()
-            && (self.functions.contains_key(&callee.name) || native_builtin(&callee.name).is_some())
+            && (self.functions.contains_key(&callee.name)
+                || self.native_def(&callee.name).is_some())
         {
             self.error(
                 codes::GENERICS_SEMA_PENDING,
@@ -6606,12 +6819,12 @@ impl Analyzer {
             );
             return Ty::Error;
         }
-        if let Some(sig) = native_builtin(&callee.name) {
+        if let Some(sig) = self.native_def(&callee.name) {
             self.check_native_call(&callee.name, &sig, args, &arg_tys);
             let nid = self.native_ids[&callee.name];
             self.model.calls.insert(call_id, Callable::Native(nid));
             self.model.calls.insert(callee.id, Callable::Native(nid));
-            return sig.ret;
+            return self.native_ret_ty(&callee.name, sig.ret, callee.span);
         }
         self.error(
             codes::NOT_CALLABLE,
@@ -6784,7 +6997,7 @@ impl Analyzer {
     /// Checks a call against a native-builtin signature (the one place native argument rules
     /// live). Fixed parameters are checked positionally; a variadic-printable builtin then
     /// accepts any number of trailing printable arguments.
-    fn check_native_call(&mut self, name: &str, sig: &NativeSig, args: &[Expr], arg_tys: &[Ty]) {
+    fn check_native_call(&mut self, name: &str, sig: &NativeDef, args: &[Expr], arg_tys: &[Ty]) {
         let fixed = sig.params.len();
         let arity_ok = if sig.variadic_printable {
             arg_tys.len() >= fixed
@@ -6808,7 +7021,8 @@ impl Analyzer {
             );
             return;
         }
-        for (i, expected) in sig.params.iter().enumerate() {
+        for (i, leaf) in sig.params.iter().enumerate() {
+            let expected = &Self::native_leaf_ty(*leaf);
             let got = arg_tys[i];
             if *expected != Ty::Error && got != Ty::Error && *expected != got {
                 self.error(

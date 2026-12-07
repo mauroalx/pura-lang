@@ -1,0 +1,7 @@
+// A user type named `Error` shadows the prelude `Error` (warning) and is the type the name denotes.
+record Error { code: Int }
+
+fn main() {
+    let e: Error = Error { code: 3 }
+    print(e.code)
+}

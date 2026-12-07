@@ -17,7 +17,7 @@ use pura_bytecode::{verify, FuncIdx};
 use pura_compile::{evaluate_consts_with_budget, lower_module_with_budget, SourceMap};
 use pura_diagnostics::{Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_parser::parse_source_with_budget;
-use pura_sema::analyze_with_budget;
+use pura_sema::{analyze_with_budget, analyze_with_options, AnalysisOptions};
 use pura_span::SourceFile;
 use pura_vm::{run, Limits, NativeHost, VmError};
 
@@ -49,10 +49,29 @@ fn remaining_budget(aggregate: &Diagnostics) -> usize {
     }
 }
 
+/// Options of [`run_source_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Compile and run against the conformance native catalog (the language natives plus test-only resource natives
+    /// and handle types) instead of the language catalog. Used by the conformance suite; `pura run` never sets it.
+    pub conformance_catalog: bool,
+}
+
 /// Compiles and runs `src` (named `name` for diagnostics), writing program output to `out` and
 /// diagnostics to `err`. Returns the process exit code. This is the full pipeline + VM; the caller
 /// provides the streams so it is deterministically testable.
 pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_source_with(name, src, out, err, RunOptions::default())
+}
+
+/// [`run_source`] with explicit [`RunOptions`].
+pub fn run_source_with(
+    name: &str,
+    src: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    options: RunOptions,
+) -> i32 {
     let sf = SourceFile::new(name, src);
 
     // Compilation-wide diagnostics (A1.0-F08 / BC-06): a SINGLE shared PRODUCTION budget across
@@ -73,7 +92,13 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
     }
 
     // Semantic analysis (bounded by what the compilation-wide budget has left).
-    let analysis = analyze_with_budget(&parsed.program, remaining_budget(&diags));
+    let analysis = analyze_with_options(
+        &parsed.program,
+        remaining_budget(&diags),
+        AnalysisOptions {
+            conformance_catalog: options.conformance_catalog,
+        },
+    );
     diags.absorb(&analysis.diagnostics);
     let Some(model) = analysis.model else {
         render_compile_diagnostics(&diags, &sf, err);
@@ -112,7 +137,11 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
     }
 
     // Verification + execution. The host is the single source of native contracts.
-    let host = NativeHost::with_print();
+    let host = if options.conformance_catalog {
+        NativeHost::conformance()
+    } else {
+        NativeHost::standard()
+    };
     let registry = host.registry();
     let verified = match verify(&low.module, &registry) {
         Ok(v) => v,

@@ -47,7 +47,16 @@ fn prim_of(ty: Ty) -> Option<PrimTy> {
         Ty::Int => Some(PrimTy::Int),
         Ty::Float => Some(PrimTy::Float),
         Ty::Str => Some(PrimTy::Str),
-        _ => None,
+        Ty::ErrorValue => Some(PrimTy::Error),
+        Ty::Handle(id) => Some(PrimTy::Handle(id)),
+        Ty::Record(_)
+        | Ty::Enum(_)
+        | Ty::Instance(_)
+        | Ty::Param(_)
+        | Ty::OpenApp(_)
+        | Ty::Func(_)
+        | Ty::OpenFunc(_)
+        | Ty::Error => None,
     }
 }
 

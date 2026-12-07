@@ -81,7 +81,14 @@ impl Analyzer {
                 }
                 let need = match item {
                     Item::Ty(t) => match t {
-                        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unit | Ty::Error => None,
+                        Ty::Int
+                        | Ty::Float
+                        | Ty::Bool
+                        | Ty::Str
+                        | Ty::Unit
+                        | Ty::ErrorValue
+                        | Ty::Handle(_)
+                        | Ty::Error => None,
                         Ty::Func(_) | Ty::OpenFunc(_) | Ty::Param(_) | Ty::OpenApp(_) => {
                             top.free = false;
                             None

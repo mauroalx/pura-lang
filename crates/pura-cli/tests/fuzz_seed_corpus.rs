@@ -106,7 +106,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
                 }
             }
         }
-        let host = NativeHost::with_print();
+        let host = NativeHost::standard();
         let reg = host.registry();
         match verify(&m, &reg) {
             Err(e) => {
@@ -155,7 +155,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
 /// reason: the decoder's rejection, or — after decoding and an exact re-encoding — the verifier's verdict.
 #[test]
 fn malformed_seeds_are_rejected_for_the_intended_reason() {
-    let host = NativeHost::with_print();
+    let host = NativeHost::standard();
     let reg = host.registry();
     let seeds = corpus::malformed();
     assert_eq!(seeds.len(), 17);
