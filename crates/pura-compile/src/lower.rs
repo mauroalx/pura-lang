@@ -1334,8 +1334,8 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The payload types of variant `tag` of a **concrete** enum type (a non-generic enum, or a concrete
-    /// instance of a generic enum, whose payload types are substituted). Pattern matching on an open
-    /// application is outside the supported scope (semantic analysis rejects it), so it fails closed here.
+    /// instance of a generic enum, whose payload types are substituted). An open application is not handled here: its
+    /// payload types come from semantic analysis (see `variant_payload_tys`), and this function fails closed for it.
     fn payload_tys(&self, ty: Ty, tag: u16) -> Option<Vec<Ty>> {
         match ty {
             Ty::Enum(e) => Some(
@@ -1912,7 +1912,15 @@ impl<'a> Lowerer<'a> {
                 let tag = self.model.pattern_variant_tag(*id)?;
                 let fj = self.emit_tag_test(val, tag, *span)?;
                 fail.push(fj);
-                self.lower_variant_subpatterns(val, val_ty, tag, subpatterns, *span, Some(fail))
+                let payload_tys = self.variant_payload_tys(val_ty, tag, *id)?;
+                self.lower_variant_subpatterns(
+                    val,
+                    tag,
+                    payload_tys,
+                    subpatterns,
+                    *span,
+                    Some(fail),
+                )
             }
             Pattern::Int { value, span } => {
                 let k = self.load_const(Const::Int(*value), *span)?;
@@ -1968,7 +1976,8 @@ impl<'a> Lowerer<'a> {
                 ..
             } => {
                 let tag = self.model.pattern_variant_tag(*id)?;
-                self.lower_variant_subpatterns(val, val_ty, tag, subpatterns, *span, None)
+                let payload_tys = self.variant_payload_tys(val_ty, tag, *id)?;
+                self.lower_variant_subpatterns(val, tag, payload_tys, subpatterns, *span, None)
             }
         }
     }
@@ -1980,13 +1989,12 @@ impl<'a> Lowerer<'a> {
     fn lower_variant_subpatterns(
         &mut self,
         val: Reg,
-        val_ty: Ty,
         tag: u16,
+        payload_tys: Vec<Ty>,
         subpatterns: &[Pattern],
         span: Span,
         mut fail: Option<&mut Vec<usize>>,
     ) -> Option<()> {
-        let payload_tys = self.payload_tys(val_ty, tag)?;
         if payload_tys.len() < subpatterns.len() {
             return None;
         }
@@ -2007,6 +2015,21 @@ impl<'a> Lowerer<'a> {
             }
         }
         Some(())
+    }
+
+    /// The payload types of variant `tag` of the scrutinee type `val_ty` for the variant pattern `pattern`: over an open
+    /// application (inside a generic body) the symbolic types semantic analysis recorded for this pattern; over a
+    /// concrete enum they are substituted here.
+    fn variant_payload_tys(
+        &self,
+        val_ty: Ty,
+        tag: u16,
+        pattern: pura_ast::NodeId,
+    ) -> Option<Vec<Ty>> {
+        match val_ty {
+            Ty::OpenApp(_) => Some(self.model.open_pattern_payloads(pattern)?.to_vec()),
+            _ => self.payload_tys(val_ty, tag),
+        }
     }
 
     /// Binds a binding-pattern identifier to the register already holding its matched value. The value

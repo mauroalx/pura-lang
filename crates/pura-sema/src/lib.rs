@@ -3957,9 +3957,10 @@ impl Analyzer {
         }
     }
 
-    /// The variant list of an enum-typed `ety` — a concrete `Ty::Enum` or a generic-enum `Ty::Instance` —
-    /// as ordered `(variant name, substituted payload types)`. `None` when `ety` is not an enum type. Used
-    /// by pattern resolution and exhaustiveness so both concrete and generic enums share one code path.
+    /// The variant list of an enum-typed `ety` — a concrete `Ty::Enum`, a generic-enum `Ty::Instance`, or a
+    /// generic-enum open application `Ty::OpenApp` inside a generic body — as ordered `(variant name, substituted
+    /// payload types)`. `None` when `ety` is not an enum type. Used by pattern resolution and exhaustiveness so
+    /// concrete, generic and open enums share one code path.
     fn enum_view(&mut self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
         match ety {
             Ty::Enum(e) => Some(
@@ -3988,6 +3989,35 @@ impl Analyzer {
                             let tys = pls
                                 .iter()
                                 .map(|p| self.subst_field(p, &args, Span::point(0)))
+                                .collect();
+                            (n, tys)
+                        })
+                        .collect(),
+                )
+            }
+            // An open application of a generic enum (inside a generic body, e.g. `Option<T>`): the declaration's
+            // variants, with payload types substituted symbolically by the open arguments. Each substitution is
+            // charged to the substitution budget (L7) and interned (L5) by `subst_field_open`, which fails closed.
+            Ty::OpenApp(j) => {
+                let (base, args) = {
+                    let d = self.open_apps.get(j as usize)?;
+                    (d.base, d.args.clone())
+                };
+                let GenericBase::Enum(ge) = base else {
+                    return None;
+                };
+                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
+                    .variants
+                    .iter()
+                    .map(|(n, pls)| (n.clone(), pls.clone()))
+                    .collect();
+                Some(
+                    variants
+                        .into_iter()
+                        .map(|(n, pls)| {
+                            let tys = pls
+                                .iter()
+                                .map(|p| self.subst_field_open(p, &args, Span::point(0)))
                                 .collect();
                             (n, tys)
                         })
@@ -6200,6 +6230,12 @@ impl Analyzer {
         for (sp, pty) in subpatterns.iter().zip(payloads.iter()) {
             subs.push(self.resolve_pattern(sp, *pty));
         }
+        // Over an open application, lowering cannot substitute closed arguments: record the symbolic payload types.
+        if matches!(ety, Ty::OpenApp(_)) {
+            self.model
+                .open_pattern_payloads
+                .insert(id, payloads.clone());
+        }
         self.model.pattern_variants.insert(id, tag as u16);
         NPat::Variant(tag as u16, subs)
     }
@@ -6241,7 +6277,7 @@ impl Analyzer {
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
-            Ty::Enum(_) | Ty::Instance(_) if self.enum_view(ty0).is_some() => {
+            Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_) if self.enum_view(ty0).is_some() => {
                 let variants = self.enum_view(ty0).expect("enum view");
                 let nv = variants.len();
                 let mut present = vec![false; nv];
@@ -6293,14 +6329,38 @@ impl Analyzer {
             return self.infer_prelude_ctor(call_id, callee, args, geid);
         }
         let arg_spans: Vec<Span> = args.iter().map(pura_ast::Expr::span).collect();
+        // A3: a call of a generic function with explicit type arguments has known parameter types. When an argument is
+        // a constructor that needs its expected type, the type arguments are resolved first (once; they are handed to
+        // the generic call below, so nothing is resolved or reported twice) and each argument expects its substituted
+        // parameter type. Every other call keeps the inherited order.
+        let mut pre_targs: Option<Vec<Ty>> = None;
+        let mut expected: Option<Vec<Ty>> = None;
+        if !type_args.is_empty()
+            && self.lookup_local(&callee.name).is_none()
+            && args.iter().any(|a| self.ctor_needs_expected(a))
+        {
+            if let Some(&g) = self.generic_func_index.get(&callee.name) {
+                let nparams = self.generic_funcs[g as usize].params.len();
+                if type_args.len() == nparams {
+                    let targs: Vec<Ty> = type_args.iter().map(|t| self.resolve_type(t)).collect();
+                    if !targs.contains(&Ty::Error) {
+                        let ptys = self.generic_funcs[g as usize].param_types.clone();
+                        expected = Some(
+                            ptys.iter()
+                                .map(|p| self.subst_field_open(p, &targs, callee.span))
+                                .collect(),
+                        );
+                    }
+                    pre_targs = Some(targs);
+                }
+            }
+        }
         // An argument that is a generic function used as a value takes the parameter's type as its expected type
         // when the callee's parameter types are known without inference (a binding of function type, or a
         // non-generic function).
-        let expected = if args.iter().any(|a| self.takes_expected(a)) {
-            self.known_param_types(callee, type_args)
-        } else {
-            None
-        };
+        if expected.is_none() && args.iter().any(|a| self.takes_expected(a)) {
+            expected = self.known_param_types(callee, type_args);
+        }
         let arg_tys: Vec<Ty> = args
             .iter()
             .enumerate()
@@ -6359,7 +6419,8 @@ impl Analyzer {
         }
         // A1.3: a call to a generic function (`id(5)` inferred, or `id::<Int>(5)` turbofish).
         if self.generic_func_index.contains_key(&callee.name) {
-            return self.infer_generic_call(call_id, callee, type_args, &arg_tys, &arg_spans);
+            return self
+                .infer_generic_call(call_id, callee, type_args, pre_targs, &arg_tys, &arg_spans);
         }
         // Type arguments on a known non-generic function or native. An unknown callee is reported by the
         // not-callable diagnostic below instead of being described as an existing function.
@@ -6446,6 +6507,7 @@ impl Analyzer {
         call_id: NodeId,
         callee: &Ident,
         type_args: &[pura_ast::TypeRef],
+        pre_targs: Option<Vec<Ty>>,
         arg_tys: &[Ty],
         arg_spans: &[Span],
     ) -> Ty {
@@ -6521,7 +6583,10 @@ impl Analyzer {
                 );
                 return Ty::Error;
             }
-            type_args.iter().map(|t| self.resolve_type(t)).collect()
+            match pre_targs {
+                Some(t) => t,
+                None => type_args.iter().map(|t| self.resolve_type(t)).collect(),
+            }
         };
 
         // Record the resolved generic model for this call site: the resolved generic function and
@@ -10111,5 +10176,81 @@ mod prelude_tests {
         let got = ids("fn id<T>(x: T) -> T { return x }\nconst X = id(1)\nfn main() {}\n");
         assert!(got.iter().all(|i| i == "semantic:E0020"), "{got:?}");
         assert!(!got.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod open_match_tests {
+    //! `match` on open applications of generic enums inside generic bodies: typing, exhaustiveness, recorded payloads.
+    use super::*;
+
+    fn ids(src: &str) -> Vec<String> {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(
+            !p.diagnostics.has_errors(),
+            "{:?}",
+            p.diagnostics.semantic_ids()
+        );
+        analyze_for_test(&p.program, crate::generics::GenericsLimits::DEFAULT)
+            .diagnostics
+            .semantic_ids()
+    }
+
+    #[test]
+    fn a_complete_match_on_an_open_application_is_exhaustive_and_typed() {
+        let src = "fn or_else<T>(o: Option<T>, d: T) -> T {\n    return match o {\n        Some(v) => v,\n        None => d,\n    }\n}\nfn main() {}\n";
+        assert!(ids(src).is_empty(), "{:?}", ids(src));
+    }
+
+    #[test]
+    fn a_missing_variant_of_an_open_application_is_reported() {
+        let src = "fn f<T>(o: Option<T>) -> Int {\n    return match o {\n        Some(_) => 1,\n    }\n}\nfn main() {}\n";
+        assert_eq!(ids(src), vec!["semantic:E0028".to_string()]);
+        let src = "fn f<T>(o: Option<Option<T>>) -> Int {\n    return match o {\n        Some(Some(_)) => 1,\n        None => 0,\n    }\n}\nfn main() {}\n";
+        assert_eq!(ids(src), vec!["semantic:E0028".to_string()]);
+    }
+
+    #[test]
+    fn a_payload_binding_has_the_symbolic_payload_type() {
+        // `v: T` cannot be returned as `Int`; `Ok(n)` over `Result<Int, E>` binds an `Int`.
+        let src = "fn f<T>(o: Option<T>) -> Int {\n    return match o {\n        Some(v) => v,\n        None => 0,\n    }\n}\nfn main() {}\n";
+        assert!(
+            ids(src).contains(&"semantic:E0029".to_string()),
+            "{:?}",
+            ids(src)
+        );
+        let src = "fn g<E>(r: Result<Int, E>) -> Int {\n    return match r {\n        Ok(n) => n + 1,\n        Err(_) => 0,\n    }\n}\nfn main() {}\n";
+        assert!(ids(src).is_empty(), "{:?}", ids(src));
+    }
+
+    #[test]
+    fn open_patterns_record_their_payload_types_for_lowering() {
+        let (_, p) = pura_parser::parse_source(
+            "t.pr",
+            "fn f<T>(o: Option<T>) -> Int {\n    return match o {\n        Some(_) => 1,\n        None => 0,\n    }\n}\nfn main() {}\n",
+        );
+        let a = analyze(&p.program);
+        let m = a.model.expect("model");
+        assert_eq!(
+            m.open_pattern_payloads.len(),
+            1,
+            "only the open variant pattern with payloads is recorded"
+        );
+        let tys = m.open_pattern_payloads.values().next().expect("one entry");
+        assert_eq!(tys.len(), 1);
+        assert!(matches!(tys[0], Ty::Param(_)), "{tys:?}");
+    }
+
+    #[test]
+    fn turbofish_calls_give_constructor_arguments_their_parameter_types() {
+        let src = "fn or_else<T>(o: Option<T>, d: T) -> T {\n    return match o {\n        Some(v) => v,\n        None => d,\n    }\n}\nfn main() {\n    print(or_else::<String>(None, \"d\"))\n}\n";
+        assert!(ids(src).is_empty(), "{:?}", ids(src));
+        // Without explicit type arguments the parameter type is not known: the argument is not completed.
+        let src = "fn or_else<T>(o: Option<T>, d: T) -> T {\n    return match o {\n        Some(v) => v,\n        None => d,\n    }\n}\nfn main() {\n    print(or_else(None, \"d\"))\n}\n";
+        assert!(
+            ids(src).contains(&"semantic:E0031".to_string()),
+            "{:?}",
+            ids(src)
+        );
     }
 }

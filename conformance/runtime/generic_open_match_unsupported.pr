@@ -1,3 +1,0 @@
-enum Opt<T> { None, Some(T) }
-fn g<T>(o: Opt<T>) -> Int { return match o { Some(_) => 1, None => 0 } }
-fn main() {}
