@@ -1359,6 +1359,85 @@ fn a_disposer_of_another_handle_type_releases_and_transfers_nothing() {
 }
 
 #[test]
+fn no_verified_execution_route_reaches_a_mismatched_disposal() {
+    // The central disposal check (`dispose_handle`) is defense in depth; this test shows that the public verified
+    // execution route cannot reach it with a mismatched disposer:
+    // (1) with the verifying host, the dispatch route of a disposer call and both registered-disposal routes (a
+    //     `CleanupRun` of a disposal entry, and disposal while unwinding) run the handle type's own disposer, once;
+    // (2) a host whose catalog differs from the registry the module was verified against — e.g. one that reassigns the
+    //     file's disposer — is refused before anything runs (`NativeRegistryMismatch`, no output);
+    // (3) the verifier rejects every module that would pass a handle to another type's disposer (its join and
+    //     native-argument tests). The direct defense is covered by
+    //     `a_disposer_of_another_handle_type_releases_and_transfers_nothing`.
+    let direct = module(
+        vec![func(
+            "main",
+            unit(),
+            3,
+            vec![
+                load(0, 0),
+                native(OPEN_RAW, 0, 1, 1),
+                native(CLOSE, 1, 1, 2),
+                ret_unit(),
+            ],
+        )],
+        &["a"],
+    );
+    let entry = module(
+        vec![func(
+            "main",
+            unit(),
+            3,
+            vec![
+                load(0, 0),
+                native(OPEN_RAW, 0, 1, 1),
+                push_dispose(1, FILE),
+                run(2),
+                ret_unit(),
+            ],
+        )],
+        &["a"],
+    );
+    let mut unwind_code = vec![load(0, 0), native(OPEN_RAW, 0, 1, 1), push_dispose(1, FILE)];
+    unwind_code.extend(div(3, 1, 2));
+    unwind_code.extend([run(2), ret_unit()]);
+    let unwinding = module_with_ints(vec![func("main", unit(), 5, unwind_code)], &["a"], &[1, 0]);
+    let host = NativeHost::conformance();
+    let registry = host.registry();
+    let mut other = NativeHost::conformance();
+    let recorder = other.push(
+        "recording_close",
+        pura_bytecode::NativeSig {
+            arity: pura_bytecode::NativeArity::Fixed(1),
+            ret: pura_bytecode::NativeRet::Val(pura_bytecode::ValTy::Unit),
+            arg_caps: CapabilityBits::empty(),
+        },
+        |_args, _ctx| Ok(Value::Unit),
+    );
+    other.handles[usize::from(FILE)].disposer = recorder as u32;
+    other.handles[usize::from(LOCK_TY)].disposer = CLOSE;
+    for (what, m, expect_ok) in [
+        ("direct disposer call", &direct, true),
+        ("CleanupRun of a disposal entry", &entry, true),
+        ("disposal while unwinding", &unwinding, false),
+    ] {
+        let v = verify(m, &registry).expect("verifies against the conformance catalog");
+        let mut out = Vec::new();
+        let r = execute(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default());
+        assert_eq!(r.is_ok(), expect_ok, "{what}: {r:?}");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "open a\nclose a\n",
+            "{what}"
+        );
+        let mut out = Vec::new();
+        let r = execute(&v, &other, FuncIdx(0), &[], &mut out, &Limits::default());
+        assert_eq!(r, Err(VmError::NativeRegistryMismatch), "{what}");
+        assert!(out.is_empty(), "{what}: nothing ran");
+    }
+}
+
+#[test]
 fn printing_charges_the_weight_of_nested_errors() {
     // a = s ⊕ s (weight 2); b = p ⊕ a; o = error_secondary(b, 0) = Some(a); print(o). Steps: load 1, error 2, load 1,
     // error 2, append 1, append 1, load 1, error_secondary 3, print 2 + the nested error's weight 2, return 1 = 17.

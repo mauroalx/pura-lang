@@ -1850,7 +1850,10 @@ pub(crate) fn dispose_handle(
     pcu: u32,
 ) -> Result<Value, VmError> {
     // The native must be exactly the registered disposer of the handle's own type. Otherwise nothing is released,
-    // transferred or called: a controlled integrity failure (a verified module never reaches it).
+    // transferred or called: a controlled integrity failure. Defense in depth: no execution reaches it through the
+    // verified route — the verifier admits a handle only for a native parameter of exactly its type and a disposal entry
+    // only for its own handle type, and execution refuses a host whose catalog differs from the verified registry
+    // (`NativeRegistryMismatch`).
     if host.handle_type(handle.ty).map(|t| t.disposer) != Some(disposer) {
         return Err(VmError::NativeArgumentContract {
             func: func_id,
