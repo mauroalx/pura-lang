@@ -1264,6 +1264,101 @@ fn the_vm_releases_the_slot_before_any_disposer_runs() {
 }
 
 #[test]
+fn a_disposer_of_another_handle_type_releases_and_transfers_nothing() {
+    // The VM defense independently of the verifier (which rejects such modules): `dispose_handle` is called directly,
+    // on a verified module's witness, with a file handle and a native that disposes locks. Nothing is released, no
+    // state is transferred and the native is not called — with the shipped lock disposer and with a disposer that
+    // trusts the VM and does not check its argument. With the matching disposer, the file is released as before.
+    use crate::exec::dispose_handle;
+    use crate::frame::ExecState;
+    let mut host = NativeHost::conformance();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = std::rc::Rc::clone(&seen);
+    let careless = host.push(
+        "careless_unlock",
+        pura_bytecode::NativeSig {
+            arity: pura_bytecode::NativeArity::Fixed(1),
+            ret: pura_bytecode::NativeRet::Val(pura_bytecode::ValTy::Unit),
+            arg_caps: CapabilityBits::empty(),
+        },
+        move |_args, ctx| {
+            log.borrow_mut().push(
+                ctx.disposing
+                    .as_ref()
+                    .and_then(|s| s.downcast_ref::<&str>().copied()),
+            );
+            Ok(Value::Unit)
+        },
+    );
+    host.declare_params(&[("careless_unlock", &[pura_bytecode::ValTy::Handle(LOCK_TY)])]);
+    host.handles[usize::from(LOCK_TY)].disposer = careless as u32;
+    let m = module(vec![func("main", unit(), 1, vec![ret_unit()])], &[]);
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let instances = v.frozen_instances();
+    let limits = Limits::default();
+    let mut state = ExecState::with_handle_slots(4);
+    let take = |ty: u16, tag: &'static str, state: &mut ExecState| {
+        let r = state.handles.reserve().expect("a free slot");
+        state.handles.occupy(r, ty, Box::new(tag))
+    };
+    let file = take(FILE, "file state", &mut state);
+    let lock = take(LOCK_TY, "lock state", &mut state);
+    let mut out: Vec<u8> = Vec::new();
+    for wrong in [careless as u32, 12 /* the shipped `test_unlock` */] {
+        let r = dispose_handle(
+            &host,
+            &v,
+            v.module(),
+            instances,
+            &mut state,
+            &mut out,
+            &limits,
+            file,
+            wrong,
+            0,
+            7,
+        );
+        assert_eq!(r, Err(VmError::NativeArgumentContract { func: 0, pc: 7 }));
+        assert!(state.handles.get_mut(file).is_ok(), "the file stays live");
+    }
+    assert!(
+        seen.borrow().is_empty(),
+        "the lock disposer was never called"
+    );
+    assert!(out.is_empty());
+    assert_eq!(state.handles.live(), 2);
+    // The matching association: the lock's own disposer receives the lock's state, once; a second disposal is stale.
+    for expected in [Some("lock state"), None] {
+        let r = dispose_handle(
+            &host,
+            &v,
+            v.module(),
+            instances,
+            &mut state,
+            &mut out,
+            &limits,
+            lock,
+            careless as u32,
+            0,
+            8,
+        );
+        assert_eq!(r, Ok(Value::Unit));
+        assert_eq!(seen.borrow().last().copied(), Some(expected));
+    }
+    // Only the lock was released; the file is still live and holds its own state.
+    assert_eq!(state.handles.live(), 1);
+    assert_eq!(
+        state
+            .handles
+            .get_mut(file)
+            .ok()
+            .and_then(|s| s.downcast_ref::<&str>().copied()),
+        Some("file state")
+    );
+}
+
+#[test]
 fn printing_charges_the_weight_of_nested_errors() {
     // a = s ⊕ s (weight 2); b = p ⊕ a; o = error_secondary(b, 0) = Some(a); print(o). Steps: load 1, error 2, load 1,
     // error 2, append 1, append 1, load 1, error_secondary 3, print 2 + the nested error's weight 2, return 1 = 17.

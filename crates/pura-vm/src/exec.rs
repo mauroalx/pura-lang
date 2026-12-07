@@ -677,9 +677,10 @@ pub(crate) fn execute(
                     }
                     // Dispatch generically via the host (no per-native dispatcher change, no print
                     // opcode). A missing implementation is a controlled error, never a silent success.
-                    // A disposer call releases the handle's slot first, centrally (at most one effective disposal).
-                    let result = match argvals.first() {
-                        Some(Value::Handle(h)) if host.is_disposer(native.0) => dispose_handle(
+                    // A disposer called with one handle goes through the central disposal: it checks that this native is
+                    // that handle type's disposer, then releases the slot before the call (at most one effective disposal).
+                    let result = match argvals.as_slice() {
+                        [Value::Handle(h)] if host.is_disposer(native.0) => dispose_handle(
                             host, verified, module, instances, &mut state, out, limits, *h,
                             native.0, func_id, pcu,
                         )?,
@@ -1828,11 +1829,14 @@ fn call_native(
     }
 }
 
-/// Disposes `handle` through `disposer`: the VM first releases the handle's slot (so the handle is stale for every
-/// later use or disposal), then calls the disposer with the released state. A stale handle releases nothing: the
-/// disposer is called without a state and reports success without reaching any resource.
+/// Disposes `handle` through `disposer` — the single path of every disposal (a direct disposer call, a registered
+/// disposal entry, a disposal while unwinding). First, `disposer` must be exactly the registered disposer of the
+/// handle's own type; otherwise nothing is released, transferred or called (`NativeArgumentContract`). Then the VM
+/// releases the handle's slot (so the handle is stale for every later use or disposal) and calls the disposer with the
+/// released state. A stale handle releases nothing: the disposer is called without a state and reports success without
+/// reaching any resource.
 #[allow(clippy::too_many_arguments)]
-fn dispose_handle(
+pub(crate) fn dispose_handle(
     host: &NativeHost,
     verified: &Verified,
     module: &BytecodeModule,
@@ -1845,6 +1849,14 @@ fn dispose_handle(
     func_id: u32,
     pcu: u32,
 ) -> Result<Value, VmError> {
+    // The native must be exactly the registered disposer of the handle's own type. Otherwise nothing is released,
+    // transferred or called: a controlled integrity failure (a verified module never reaches it).
+    if host.handle_type(handle.ty).map(|t| t.disposer) != Some(disposer) {
+        return Err(VmError::NativeArgumentContract {
+            func: func_id,
+            pc: pcu,
+        });
+    }
     let released = state.handles.release(handle).ok();
     call_native(
         host,
