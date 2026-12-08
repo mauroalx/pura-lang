@@ -288,12 +288,12 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
 /// How `pura run` finds a program on disk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunArgs {
-    /// The entry file, as the user spelled it.
-    pub path: String,
+    /// The entry file, as the user spelled it (any bytes the operating system accepts; shown lossily in messages).
+    pub path: std::path::PathBuf,
     /// `--package-root DIR`: the application root. Without it, the entry file's directory is the root.
-    pub package_root: Option<String>,
+    pub package_root: Option<std::path::PathBuf>,
     /// `--root ALIAS=DIR`: library packages, imported as `@ALIAS`.
-    pub roots: Vec<(String, String)>,
+    pub roots: Vec<(String, std::path::PathBuf)>,
 }
 
 /// Compiles and runs the program whose entry file is `args.path`, reading every source through the Linux source
@@ -305,7 +305,8 @@ pub fn run_path_with(
     err: &mut dyn Write,
     options: RunOptions,
 ) -> i32 {
-    let path = args.path.as_str();
+    let shown = args.path.to_string_lossy();
+    let path = shown.as_ref();
     let input = match path_input(args) {
         Ok(i) => i,
         Err(why) => {
@@ -343,7 +344,7 @@ pub fn run_path_with(
 #[doc(hidden)]
 pub fn compile_path_to_bytecode(args: &RunArgs, options: RunOptions) -> Result<Vec<u8>, String> {
     let input = path_input(args)?;
-    let c = compile_input(input, &args.path, options);
+    let c = compile_input(input, &args.path.to_string_lossy(), options);
     match c.low {
         Some(low) if !c.diags.has_errors() => {
             pura_bytecode::encode(&low.module).map_err(|e| format!("encode: {e:?}"))
@@ -356,55 +357,60 @@ pub fn compile_path_to_bytecode(args: &RunArgs, options: RunOptions) -> Result<V
     }
 }
 
-/// The resolver input for a program on disk. The application root is `--package-root` when given, otherwise the entry
-/// file's directory as spelled. Each root is acquired once, by the provider, through the path as the user spelled it;
-/// everything beneath a root is resolved by the provider, never by path here. With `--package-root`, the entry's
-/// directory relative to the root is computed from canonical paths: this only spells the relative path (it is not an
-/// access decision), and the provider then reads that path beneath the root descriptor, so a concurrent change can at
-/// worst make the read fail or read another file beneath the same authorized root.
+/// The resolver input for a program on disk.
+///
+/// The application root is `--package-root` when given, otherwise the entry file's directory as spelled. A root is
+/// acquired once, by the provider, through the path as the user spelled it: symbolic links in that spelling are part of
+/// the authorized root. Everything beneath the root is resolved by the provider, which refuses any symbolic link, the
+/// entry file included.
+///
+/// With `--package-root`, the entry's path relative to the root is derived **after** the root is acquired, and bound to
+/// it ([`relative_to_root`]): nothing is canonicalized, so a symbolic link or `..` beneath the root in the user's
+/// spelling is still seen, and refused, by the provider instead of being resolved away. If the entry is not beneath the
+/// root, it is refused. A concurrent replacement of the root pathname after acquisition can at worst make this
+/// derivation fail.
 fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
-    let p = std::path::Path::new(&args.path);
+    let p = args.path.as_path();
     let file = p.file_name().ok_or_else(|| "not a file path".to_string())?;
-    let parent = p
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
     let sources = LinuxSources::acquire().map_err(|e| acquire_text(&e))?;
-    let (root_path, display_root, dir, rel): (
-        std::path::PathBuf,
-        String,
-        Vec<String>,
-        std::path::PathBuf,
-    ) = match &args.package_root {
-        None => (
-            parent.to_path_buf(),
-            p.parent()
-                .map_or(String::new(), |d| d.to_string_lossy().into_owned()),
-            Vec::new(),
-            std::path::PathBuf::from(file),
-        ),
-        Some(root) => {
-            let canon_root = std::fs::canonicalize(root)
-                .map_err(|e| format!("the package root `{root}` cannot be resolved ({e})"))?;
-            let canon_dir = std::fs::canonicalize(parent)
-                .map_err(|e| format!("its directory cannot be resolved ({e})"))?;
-            let rel_dir = canon_dir
-                .strip_prefix(&canon_root)
-                .map_err(|_| format!("the entry file is not inside the package root `{root}`"))?;
-            let dir = rel_dir
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
+    let (root, display_root, rel) = match &args.package_root {
+        None => {
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let root = sources.root(parent).map_err(|e| acquire_text(&e))?;
             (
-                std::path::PathBuf::from(root),
-                root.clone(),
-                dir,
-                rel_dir.join(file),
+                root,
+                p.parent()
+                    .map_or(String::new(), |d| d.to_string_lossy().into_owned()),
+                std::path::PathBuf::from(file),
             )
         }
+        Some(root_path) => {
+            let root = sources.root(root_path).map_err(|e| acquire_text(&e))?;
+            let id = root.identity().map_err(|e| acquire_text(&e))?;
+            let rel = relative_to_root(p, root_path, id).ok_or_else(|| {
+                format!(
+                    "the entry file is not inside the package root `{}`",
+                    root_path.to_string_lossy()
+                )
+            })?;
+            (root, root_path.to_string_lossy().into_owned(), rel)
+        }
     };
-    let root = sources.root(&root_path).map_err(|e| acquire_text(&e))?;
     let entry = sources.entry(&root, &rel).map_err(|e| acquire_text(&e))?;
+    // The entry's logical directory: its components beneath the root. A component that is not valid UTF-8 becomes a
+    // lossy string, which is never a valid module segment, so relative imports from such a directory are refused (M0013)
+    // rather than misread.
+    let dir = rel
+        .parent()
+        .map(|d| {
+            d.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
     let stem = file
         .to_str()
         .map_or("", |f| f.strip_suffix(".pr").unwrap_or(f))
@@ -416,16 +422,20 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
     }];
     let mut aliases = Vec::new();
     for (alias, dir) in &args.roots {
-        let lib_root = sources
-            .root(std::path::Path::new(dir))
-            .map_err(|e| format!("library root `{dir}`: {}", acquire_text(&e)))?;
+        let lib_root = sources.root(dir).map_err(|e| {
+            format!(
+                "library root `{}`: {}",
+                dir.to_string_lossy(),
+                acquire_text(&e)
+            )
+        })?;
         let id = PackageId::Library {
             name: alias.clone(),
             disambiguator: String::new(),
         };
         packages.push(PackageRecord {
             id: id.clone(),
-            display_root: dir.clone(),
+            display_root: dir.to_string_lossy().into_owned(),
             source: Box::new(sources.package(&lib_root)),
         });
         aliases.push(AliasRecord {
@@ -436,7 +446,7 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
     }
     Ok(ResolvedProgramInput {
         entry: EntryInput {
-            display: args.path.clone(),
+            display: args.path.to_string_lossy().into_owned(),
             dir,
             stem,
             source: Box::new(entry),
@@ -444,6 +454,69 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         packages,
         aliases,
     })
+}
+
+/// The part of `entry` (as spelled) beneath the root, returned unresolved (`.` components dropped).
+///
+/// 1. If the entry is spelled through the root's own spelling (both absolute or both relative, component-wise prefix,
+///    nothing resolved), the remainder is exactly what follows it.
+/// 2. Otherwise (the root reached under another name, for example a symbolic-link alias of the root itself), the
+///    **shortest** ancestor of the entry spelling that is the directory with identity `root` (device, inode) marks the
+///    root.
+///
+/// The remainder is never resolved here: a `..` in it is refused by the provider (plain names only), and a symbolic link
+/// in it is refused by the kernel during confined resolution. Preferring the shortest ancestor matters: a longer one
+/// that also equals the root (for example `root/link/..`, or a link pointing back to the root) would swallow a
+/// symbolic link beneath the root into the "root" part and hide it.
+fn relative_to_root(
+    entry: &std::path::Path,
+    root_spelling: &std::path::Path,
+    root: (u64, u64),
+) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    let (e, r) = (plain_components(entry), plain_components(root_spelling));
+    if entry.is_absolute() == root_spelling.is_absolute()
+        && e.len() > r.len()
+        && e[..r.len()] == r[..]
+    {
+        return Some(e[r.len()..].iter().collect());
+    }
+    let mut ancestors: Vec<&Path> = entry.ancestors().skip(1).collect();
+    ancestors.reverse();
+    for a in ancestors {
+        let probe = if a.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            a
+        };
+        if file_identity(probe) == Some(root) {
+            let rest = entry.strip_prefix(a).ok()?;
+            return Some(plain_components(rest).into_iter().collect::<PathBuf>());
+        }
+    }
+    None
+}
+
+/// The (device, inode) of the file `p` names, following symbolic links; `None` if it cannot be inspected (or on a
+/// system without such identities, where no provider exists to compare it with).
+fn file_identity(p: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// The components of `p` without `.` components.
+fn plain_components(p: &std::path::Path) -> Vec<std::path::Component<'_>> {
+    p.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
 }
 
 fn acquire_text(e: &AcquireError) -> String {

@@ -69,7 +69,7 @@ fn run_args(args: &RunArgs) -> Run {
 
 fn run(t: &Tree, entry: &str) -> Run {
     run_args(&RunArgs {
-        path: t.path(entry),
+        path: t.path(entry).into(),
         ..RunArgs::default()
     })
 }
@@ -144,9 +144,9 @@ fn same_named_declarations_in_several_modules_and_packages_stay_distinct() {
     ]);
     let lib = Tree::new(&[("a.pr", "pub fn f() -> Int {\n    return 3\n}\n")]);
     let args = RunArgs {
-        path: app.path("main.pr"),
+        path: app.path("main.pr").into(),
         package_root: None,
-        roots: vec![("ext".to_string(), lib.0.to_string_lossy().into_owned())],
+        roots: vec![("ext".to_string(), lib.0.clone())],
     };
     let r = run_args(&args);
     assert_eq!(ok(&r), "0 1 2 3\ntrue\n5\na.main\n");
@@ -395,8 +395,8 @@ fn compiled_bytecode_is_deterministic_and_independent_of_location() {
     rev.reverse();
     let two = Tree::new(&rev);
     let args = |t: &Tree| RunArgs {
-        path: t.path("app/main.pr"),
-        package_root: Some(t.0.to_string_lossy().into_owned()),
+        path: t.path("app/main.pr").into(),
+        package_root: Some(t.0.clone()),
         roots: Vec::new(),
     };
     let a = compile_path_to_bytecode(&args(&one), RunOptions::default()).expect("compiles");
@@ -432,7 +432,7 @@ fn legacy_entry_names_and_working_directory_independence() {
     let rel = pathdiff(&t.0.join("Teste.pr"));
     assert_eq!(
         ok(&run_args(&RunArgs {
-            path: rel,
+            path: rel.into(),
             ..RunArgs::default()
         })),
         "T\n"
@@ -498,7 +498,7 @@ fn a_symbolic_link_entry_is_rejected_and_its_target_runs() {
     std::os::unix::fs::symlink(&t.0, t.0.with_extension("alias")).expect("dir symlink");
     let via = t.0.with_extension("alias");
     let r = run_args(&RunArgs {
-        path: via.join("real.pr").to_string_lossy().into_owned(),
+        path: via.join("real.pr"),
         ..RunArgs::default()
     });
     let _ = fs::remove_file(&via);
@@ -516,15 +516,15 @@ fn the_package_root_bounds_the_entry_and_its_imports() {
         ("outside.pr", "fn main() {}\n"),
     ]);
     let r = run_args(&RunArgs {
-        path: t.path("proj/app/main.pr"),
-        package_root: Some(t.path("proj")),
+        path: t.path("proj/app/main.pr").into(),
+        package_root: Some(t.path("proj").into()),
         roots: Vec::new(),
     });
     assert_eq!(ok(&r), "4\n");
     // An entry outside the package root is refused.
     let r = run_args(&RunArgs {
-        path: t.path("outside.pr"),
-        package_root: Some(t.path("proj")),
+        path: t.path("outside.pr").into(),
+        package_root: Some(t.path("proj").into()),
         roots: Vec::new(),
     });
     assert_eq!(r.code, exit::INPUT_ERROR);
@@ -539,4 +539,179 @@ fn the_package_root_bounds_the_entry_and_its_imports() {
         "{}",
         r.err
     );
+}
+
+// ---- entry path derivation under `--package-root` -----------------------------------------------------------------
+
+fn run_rooted(root: &Path, entry: &Path) -> Run {
+    run_args(&RunArgs {
+        path: entry.to_path_buf(),
+        package_root: Some(root.to_path_buf()),
+        roots: Vec::new(),
+    })
+}
+
+#[test]
+fn a_symbolic_link_beneath_the_root_in_the_entry_spelling_is_refused() {
+    // The link sits between the root and the entry file. Deriving the relative path by canonicalization would resolve
+    // it away and run the file; it must be refused, whether it points inside or outside the root.
+    let t = Tree::new(&[
+        ("proj/real/main.pr", "fn main() {\n    print(1)\n}\n"),
+        ("elsewhere/main.pr", "fn main() {\n    print(2)\n}\n"),
+    ]);
+    std::os::unix::fs::symlink("real", t.0.join("proj/inside")).expect("link");
+    std::os::unix::fs::symlink(t.0.join("elsewhere"), t.0.join("proj/outside")).expect("link");
+    std::os::unix::fs::symlink(".", t.0.join("proj/up")).expect("link to the root itself");
+    let root = t.0.join("proj");
+    for via in ["inside/main.pr", "outside/main.pr", "up/real/main.pr"] {
+        let r = run_rooted(&root, &root.join(via));
+        assert_eq!(r.code, exit::INPUT_ERROR, "{via}: {} {}", r.out, r.err);
+        assert!(r.err.contains("symbolic link"), "{via}: {}", r.err);
+        assert_eq!(r.out, "", "{via}");
+    }
+    // The same file through its own path runs.
+    assert_eq!(ok(&run_rooted(&root, &root.join("real/main.pr"))), "1\n");
+}
+
+#[test]
+fn an_authorized_root_alias_is_accepted_however_the_entry_is_spelled() {
+    let t = Tree::new(&[
+        (
+            "proj/app/main.pr",
+            "import lib\nfn main() {\n    print(lib.k())\n}\n",
+        ),
+        ("proj/lib.pr", "pub fn k() -> Int {\n    return 3\n}\n"),
+    ]);
+    std::os::unix::fs::symlink(t.0.join("proj"), t.0.join("alias")).expect("root alias");
+    let alias = t.0.join("alias");
+    let real = t.0.join("proj");
+    // Root through the alias, entry through the alias or through the real path.
+    assert_eq!(ok(&run_rooted(&alias, &alias.join("app/main.pr"))), "3\n");
+    assert_eq!(ok(&run_rooted(&alias, &real.join("app/main.pr"))), "3\n");
+    // Root through the real path, entry through the alias: the alias is the root itself, not a link beneath it.
+    assert_eq!(ok(&run_rooted(&real, &alias.join("app/main.pr"))), "3\n");
+}
+
+#[test]
+fn parent_components_are_accepted_in_the_root_spelling_and_refused_beneath_it() {
+    let t = Tree::new(&[
+        ("proj/app/main.pr", "fn main() {\n    print(4)\n}\n"),
+        ("proj/sub/keep", ""),
+    ]);
+    let spelled_root = t.0.join("proj/sub/..");
+    assert_eq!(
+        ok(&run_rooted(
+            &spelled_root,
+            &spelled_root.join("app/main.pr")
+        )),
+        "4\n"
+    );
+    let root = t.0.join("proj");
+    // `..` beneath the root is refused, also when it climbs back through a symbolic link to the root.
+    std::os::unix::fs::symlink("sub", root.join("link")).expect("link");
+    for via in ["app/../app/main.pr", "link/../app/main.pr"] {
+        let r = run_rooted(&root, &root.join(via));
+        assert_eq!(r.code, exit::INPUT_ERROR, "{via}: {}", r.err);
+        assert!(r.err.contains("plain names"), "{via}: {}", r.err);
+    }
+}
+
+#[test]
+fn an_alias_of_a_directory_inside_the_root_is_not_the_root() {
+    // A link outside the root that points into it is neither the root nor beneath it as spelled: refused, rather than
+    // resolved into the root as canonicalization would.
+    let t = Tree::new(&[("proj/real/main.pr", "fn main() {\n    print(1)\n}\n")]);
+    std::os::unix::fs::symlink(t.0.join("proj/real"), t.0.join("side")).expect("link");
+    let r = run_rooted(&t.0.join("proj"), &t.0.join("side/main.pr"));
+    assert_eq!(r.code, exit::INPUT_ERROR, "{}", r.err);
+    assert!(r.err.contains("not inside the package root"), "{}", r.err);
+}
+
+#[test]
+fn relative_and_absolute_spellings_of_root_and_entry_agree() {
+    let t = Tree::new(&[("proj/app/main.pr", "fn main() {\n    print(6)\n}\n")]);
+    let abs_root = t.0.join("proj");
+    let abs_entry = abs_root.join("app/main.pr");
+    // Relative spellings are resolved against the process's working directory; derive them from the absolute ones.
+    let cwd = std::env::current_dir().expect("cwd");
+    let rel = |p: &Path| -> std::path::PathBuf {
+        let mut up = std::path::PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            up.push("..");
+        }
+        up.join(p.strip_prefix("/").expect("absolute"))
+    };
+    for (root, entry) in [
+        (abs_root.clone(), abs_entry.clone()),
+        (rel(&abs_root), rel(&abs_entry)),
+        (abs_root.clone(), rel(&abs_entry)),
+        (rel(&abs_root), abs_entry.clone()),
+    ] {
+        assert_eq!(
+            ok(&run_rooted(&root, &entry)),
+            "6\n",
+            "{} {}",
+            root.display(),
+            entry.display()
+        );
+    }
+}
+
+#[test]
+fn a_non_utf8_entry_directory_runs_but_cannot_anchor_relative_imports() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = Tree::new(&[("proj/x.pr", "pub fn k() -> Int {\n    return 5\n}\n")]);
+    let odd = t.0.join("proj").join(std::ffi::OsStr::from_bytes(b"d\xff"));
+    fs::create_dir(&odd).expect("dir");
+    fs::write(
+        odd.join("main.pr"),
+        "import x\nfn main() {\n    print(x.k())\n}\n",
+    )
+    .expect("write");
+    fs::write(odd.join("rel.pr"), "import .y\nfn main() {}\n").expect("write");
+    let root = t.0.join("proj");
+    let r = run_rooted(&root, &odd.join("main.pr"));
+    assert_eq!(ok(&r), "5\n");
+    let r = run_rooted(&root, &odd.join("rel.pr"));
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(r.err.contains("M0013"), "{}", r.err);
+}
+
+#[test]
+fn the_binary_accepts_non_utf8_paths_and_refuses_a_non_utf8_alias() {
+    // Arguments reach the program as the operating system gives them: a non-UTF-8 path is a path, not a crash.
+    use std::os::unix::ffi::OsStrExt;
+    let t = Tree::new(&[("lib/k.pr", "pub fn k() -> Int {\n    return 8\n}\n")]);
+    let odd = t.0.join(std::ffi::OsStr::from_bytes(b"e\xfe"));
+    fs::create_dir(&odd).expect("dir");
+    fs::write(
+        odd.join("main.pr"),
+        "import @ext.k\nfn main() {\n    print(k.k())\n}\n",
+    )
+    .expect("write");
+    let mut spec = b"ext=".to_vec();
+    spec.extend_from_slice(t.0.join("lib").as_os_str().as_bytes());
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pura"))
+        .arg("run")
+        .arg(odd.join("main.pr"))
+        .arg("--root")
+        .arg(std::ffi::OsStr::from_bytes(&spec))
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, b"8\n");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pura"))
+        .arg("run")
+        .arg(odd.join("main.pr"))
+        .arg("--root")
+        .arg(std::ffi::OsStr::from_bytes(b"e\xfext=/"))
+        .output()
+        .expect("spawn");
+    assert_eq!(o.status.code(), Some(exit::USAGE));
+    assert!(o.stdout.is_empty());
 }

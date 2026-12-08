@@ -10,12 +10,13 @@ use std::process::ExitCode;
 use pura_cli::{exit, run_path_with, RunArgs, RunOptions};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    // Arguments are taken as the operating system gives them: a path need not be valid UTF-8.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let code = real_main(&args);
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
-fn real_main(args: &[String]) -> i32 {
+fn real_main(args: &[std::ffi::OsString]) -> i32 {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     let Some(run_args) = parse_args(args) else {
@@ -30,25 +31,43 @@ fn real_main(args: &[String]) -> i32 {
     run_path_with(&run_args, &mut stdout, &mut stderr, RunOptions::default())
 }
 
-/// `pura run <file.pr> [--package-root DIR] [--root ALIAS=DIR]...`. `.pr` is the official source extension.
-fn parse_args(args: &[String]) -> Option<RunArgs> {
-    if args.get(1).map(String::as_str) != Some("run") {
+/// `pura run <file.pr> [--package-root DIR] [--root ALIAS=DIR]...`. `.pr` is the official source extension. Paths are
+/// taken as given; an alias must be valid UTF-8 (it is a module name), so a non-UTF-8 alias is a usage error.
+fn parse_args(args: &[std::ffi::OsString]) -> Option<RunArgs> {
+    if args.get(1).and_then(|a| a.to_str()) != Some("run") {
         return None;
     }
     let mut out = RunArgs::default();
     let mut path = None;
     let mut rest = args.iter().skip(2);
     while let Some(a) = rest.next() {
-        match a.as_str() {
-            "--package-root" => out.package_root = Some(rest.next()?.clone()),
-            "--root" => {
-                let (alias, dir) = rest.next()?.split_once('=')?;
-                out.roots.push((alias.to_string(), dir.to_string()));
-            }
-            _ if path.is_none() => path = Some(a.clone()),
+        match a.to_str() {
+            Some("--package-root") => out.package_root = Some(rest.next()?.into()),
+            Some("--root") => out.roots.push(root_spec(rest.next()?)?),
+            _ if path.is_none() => path = Some(a.into()),
             _ => return None,
         }
     }
     out.path = path?;
     Some(out)
+}
+
+/// `ALIAS=DIR`: the alias is the UTF-8 text before the first `=`, the directory is the rest, taken as given.
+#[cfg(unix)]
+fn root_spec(spec: &std::ffi::OsStr) -> Option<(String, std::path::PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = spec.as_bytes();
+    let eq = bytes.iter().position(|&b| b == b'=')?;
+    let alias = std::str::from_utf8(&bytes[..eq]).ok()?;
+    Some((
+        alias.to_string(),
+        std::ffi::OsStr::from_bytes(&bytes[eq + 1..]).into(),
+    ))
+}
+
+/// `ALIAS=DIR` on a system whose paths are not byte strings: both parts must be valid Unicode.
+#[cfg(not(unix))]
+fn root_spec(spec: &std::ffi::OsStr) -> Option<(String, std::path::PathBuf)> {
+    let (alias, dir) = spec.to_str()?.split_once('=')?;
+    Some((alias.to_string(), dir.into()))
 }
