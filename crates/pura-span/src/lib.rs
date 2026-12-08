@@ -132,8 +132,9 @@ impl SourceFile {
     }
 
     /// The byte range `(start, end)` of the line containing `offset`, without its trailing `\n`/`\r` bytes — the same
-    /// line as [`SourceFile::line_text`], found through the line table in O(log lines) (only trailing terminator bytes
-    /// are examined, never the rest of the line).
+    /// line as [`SourceFile::line_text`]. The line is found through the line table in O(log lines); stripping the
+    /// trailing terminator bytes then costs the length of that run (which a source can make as long as the line), and
+    /// no other byte of the line is examined. A caller that needs the same line repeatedly should keep the result.
     #[must_use]
     pub fn line_bounds(&self, offset: u32) -> (usize, usize) {
         let idx = self.line_index(offset);

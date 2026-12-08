@@ -310,11 +310,20 @@ fn render_report(
     Ok(())
 }
 
-/// The location (line and column) of each source offset already rendered in one report: computing a column counts the
-/// characters from the line start, so each distinct offset is computed once per report (at most `S + 2` entries).
+/// What one report has already computed about the source, so repeated entries do not repeat the work. A report has at
+/// most `S + 2` located entries, so each map holds at most `S + 2` entries.
+///
+/// - `seen`: the location (line and column) of each offset rendered. A column counts the characters from the line
+///   start, so each distinct offset costs one such count; a repeated offset costs nothing.
+/// - `lines`: the bounds of each source line used, by line index. Finding them strips the line's trailing `\n`/`\r`
+///   bytes, a run as long as the source allows, so each line is stripped once per report however many entries (at any
+///   offsets) it has.
 #[derive(Default)]
 struct LocationCache {
     seen: std::collections::HashMap<u32, pura_span::LineCol>,
+    lines: std::collections::HashMap<usize, (usize, usize)>,
+    /// How many line bounds were computed (one per distinct line in a report).
+    line_scans: usize,
 }
 
 impl LocationCache {
@@ -323,6 +332,15 @@ impl LocationCache {
             .seen
             .entry(offset)
             .or_insert_with(|| sf.line_col(offset))
+    }
+
+    /// The bounds of the line containing `offset` ([`SourceFile::line_bounds`]), computed once per line.
+    fn line_bounds(&mut self, sf: &SourceFile, offset: u32) -> (usize, usize) {
+        let scans = &mut self.line_scans;
+        *self.lines.entry(sf.line_index(offset)).or_insert_with(|| {
+            *scans += 1;
+            sf.line_bounds(offset)
+        })
     }
 }
 
@@ -333,14 +351,21 @@ const EXCERPT_BYTES: usize = 256;
 /// up to 128 bytes before the location (moved left when the line ends sooner), both ends cut back to character
 /// boundaries; `…` marks text cut at either end. The caret line indents to the location within the window and draws
 /// the span's bytes up to the window's end (at least one caret; `…` when the span continues). A line that fits shows
-/// whole, with the caret line it always had. The line is found through the line table; only the window is read.
-fn source_excerpt(sf: &SourceFile, span: pura_span::Span) -> (String, String) {
+/// whole, with the caret line it always had. The line's bounds come from the report's cache (`locs`); only the window
+/// is read. The caret count is in bytes and the indentation in characters, so both stay bounded by the window; for text
+/// with multi-byte characters the carets may extend past the excerpt's visual width (display-column alignment is not
+/// computed).
+fn source_excerpt(
+    sf: &SourceFile,
+    span: pura_span::Span,
+    locs: &mut LocationCache,
+) -> (String, String) {
     let src = sf.src.as_str();
     let mut lo = (span.lo as usize).min(src.len());
     while !src.is_char_boundary(lo) {
         lo -= 1;
     }
-    let (ls, le) = sf.line_bounds(lo as u32);
+    let (ls, le) = locs.line_bounds(sf, lo as u32);
     let lo = lo.clamp(ls, le);
     let mut start = lo.saturating_sub(EXCERPT_BYTES / 2).max(ls);
     let mut end = (start + EXCERPT_BYTES).min(le);
@@ -384,7 +409,7 @@ fn render_located(
     if let Some((func, pc)) = error_location(e) {
         if let Some(span) = source_map.span(FuncIdx(func), pc as usize) {
             let lc = locs.line_col(sf, span.lo);
-            let (excerpt, caret) = source_excerpt(sf, span);
+            let (excerpt, caret) = source_excerpt(sf, span, locs);
             return writeln!(
                 err,
                 "{prefix}: {e}\n  --> {}:{}:{}\n   | {excerpt}\n   | {caret}",
@@ -531,7 +556,7 @@ mod report_tests {
         let sf = SourceFile::new("t.pr", "fn main() {\n    print(10 / zero)\n}\n");
         let lo = sf.src.find("10 / zero").unwrap() as u32;
         let span = Span::new(lo, lo + 9);
-        let (excerpt, caret) = source_excerpt(&sf, span);
+        let (excerpt, caret) = source_excerpt(&sf, span, &mut LocationCache::default());
         assert_eq!(excerpt, "    print(10 / zero)");
         // The original rendering: col − 1 spaces, then one caret per span byte.
         let col = sf.line_col(lo).col as usize;
@@ -549,7 +574,8 @@ mod report_tests {
             (99_998, true, false),
         ] {
             let lo = base + at;
-            let (excerpt, caret) = source_excerpt(&sf, Span::new(lo, lo + 1));
+            let (excerpt, caret) =
+                source_excerpt(&sf, Span::new(lo, lo + 1), &mut LocationCache::default());
             assert_eq!(excerpt.starts_with('…'), lead, "at {at}");
             assert_eq!(excerpt.ends_with('…'), trail, "at {at}");
             assert_eq!(content(&excerpt).len(), 256, "at {at}");
@@ -585,7 +611,11 @@ mod report_tests {
             let sf = SourceFile::new("t.pr", line.clone());
             for k in [0usize, 1, 63, 64, 1_000, 59_999] {
                 let lo = (k * width) as u32;
-                let (excerpt, caret) = source_excerpt(&sf, Span::new(lo, lo + width as u32));
+                let (excerpt, caret) = source_excerpt(
+                    &sf,
+                    Span::new(lo, lo + width as u32),
+                    &mut LocationCache::default(),
+                );
                 let c = content(&excerpt);
                 // Each end is cut back to a boundary, losing at most `width - 1` bytes.
                 assert!(
@@ -597,7 +627,7 @@ mod report_tests {
                 assert!(caret.ends_with('^'));
             }
             // An offset inside a character (a malformed span) is floored, never a panic.
-            let (excerpt, _) = source_excerpt(&sf, Span::new(1, 2));
+            let (excerpt, _) = source_excerpt(&sf, Span::new(1, 2), &mut LocationCache::default());
             assert!(content(&excerpt).len() <= 256);
         }
     }
@@ -605,7 +635,8 @@ mod report_tests {
     #[test]
     fn a_very_long_span_draws_at_most_the_window() {
         let sf = SourceFile::new("t.pr", "b".repeat(200_000));
-        let (excerpt, caret) = source_excerpt(&sf, Span::new(10, 190_000));
+        let (excerpt, caret) =
+            source_excerpt(&sf, Span::new(10, 190_000), &mut LocationCache::default());
         assert_eq!(content(&excerpt).len(), 256);
         assert_eq!(caret, format!("{}{}…", " ".repeat(10), "^".repeat(246)));
     }
@@ -652,6 +683,68 @@ mod report_tests {
             text.len() <= (4096 + 2) * (2048 + 4) + 1024,
             "{}",
             text.len()
+        );
+    }
+
+    #[test]
+    fn each_source_line_is_bounded_once_per_report_whatever_its_trailing_carriage_returns() {
+        // A line followed by a long run of carriage returns (the lexer reads them as whitespace) and a second short
+        // line. 66 located entries at seven distinct offsets on the first line and one on the second: the first line's
+        // trailing run is stripped once, not once per entry, and every excerpt is exact.
+        let run = 1 << 16;
+        let src = format!("print(1 / z){}\nok(2)\n", "\r".repeat(run));
+        let second = (12 + run + 1) as u32;
+        let sf = SourceFile::new("t.pr", src);
+        let mut spans: Vec<Span> = (0..7).map(|k| Span::new(k, k + 1)).collect();
+        spans.push(Span::new(second, second + 2));
+        let mut map = SourceMap::new("t.pr");
+        map.push_function(FunctionSpans::new(spans));
+        let secondaries = (0..64)
+            .map(|i| Secondary::Panic(VmError::IntOverflow { func: 0, pc: i % 8 }))
+            .collect();
+        let r = PanicReport {
+            primary: VmError::DivByZero { func: 0, pc: 6 },
+            context: None,
+            secondaries,
+            omitted: 0,
+            terminated_by: Some(VmError::DivByZero { func: 0, pc: 7 }),
+        };
+        let mut locs = LocationCache::default();
+        let mut out = Vec::new();
+        render_report(&r, &map, &sf, &mut locs, &mut out).unwrap();
+        assert_eq!(
+            locs.line_scans, 2,
+            "one bounds computation per distinct line"
+        );
+        assert_eq!(locs.lines.len(), 2);
+        assert_eq!(
+            locs.seen.len(),
+            8,
+            "one column computation per distinct offset"
+        );
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4 * 66);
+        assert_eq!(lines[1], "  --> t.pr:1:7");
+        assert_eq!(lines[2], "   | print(1 / z)");
+        assert_eq!(lines[3], "   |       ^");
+        assert_eq!(lines[4 * 65 + 1], "  --> t.pr:2:1");
+        assert_eq!(lines[4 * 65 + 2], "   | ok(2)");
+        assert_eq!(lines[4 * 65 + 3], "   | ^^");
+        // Each entry's excerpt is the one an uncached computation gives.
+        for (k, lo) in [(0u32, 0u32), (6, 6), (7, second)] {
+            let span = Span::new(lo, lo + if k == 7 { 2 } else { 1 });
+            let (ls, le) = sf.line_bounds(lo);
+            assert_eq!(
+                &sf.src[ls..le],
+                if k == 7 { "ok(2)" } else { "print(1 / z)" }
+            );
+            let fresh = source_excerpt(&sf, span, &mut LocationCache::default());
+            assert_eq!(source_excerpt(&sf, span, &mut locs), fresh);
+        }
+        assert_eq!(
+            locs.line_scans, 2,
+            "the shared cache still holds both lines"
         );
     }
 

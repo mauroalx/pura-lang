@@ -232,7 +232,10 @@ This budget is separate from the execution step budget; rendering a report runs 
 (the primary, each cleanup that panicked, and the failure that stopped the unwinding — at most
 `max_report_secondaries + 2`) shows its exact `file:line:col`, at most 256 bytes of its source line in a window around
 the location (cut on character boundaries, `…` marking cut text), and a caret line bounded by that window; a line that
-fits is shown whole, as before. So a report is at most about `(max_report_secondaries + 2) × 2 KiB` of located entries
+fits is shown whole, as before. The caret line counts the span in bytes and indents in characters: its length is
+bounded, but for text with multi-byte or wide characters the carets are not aligned to display columns and may extend
+past the excerpt as displayed. Within one report, each source line's bounds are found once and each distinct location's
+column is counted once. So a report is at most about `(max_report_secondaries + 2) × 2 KiB` of located entries
 (plus the file name), the expanded errors (under 2 MiB) and one bounded line per other entry.
 
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
