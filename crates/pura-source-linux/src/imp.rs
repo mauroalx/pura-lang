@@ -1,0 +1,431 @@
+//! The Linux implementation (x86-64 and 64-bit ARM, raw-syscall backend). Nothing from the external library appears in
+//! this crate's public interface.
+
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Component, Path};
+use std::rc::Rc;
+
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::io::Errno;
+
+use crate::{AcquireError, SourceError, AGGREGATE_RETRIES, RETRIES_PER_ACQUISITION};
+
+/// The resolution constraints applied to every source path beneath a root.
+pub(crate) const CONFINED: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+/// The inode number of a procfs root directory (`PROC_ROOT_INO` in the kernel).
+const PROC_ROOT_INO: u64 = 1;
+
+pub(crate) struct Sources {
+    /// `/proc/self/fd`, verified at acquisition.
+    fd_dir: Rc<OwnedFd>,
+    retries: Rc<Cell<u32>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Root {
+    fd: Rc<OwnedFd>,
+}
+
+pub(crate) struct Package {
+    root: Root,
+    fd_dir: Rc<OwnedFd>,
+    retries: Rc<Cell<u32>>,
+}
+
+pub(crate) struct Entry {
+    root: Root,
+    relative: OsString,
+    fd_dir: Rc<OwnedFd>,
+    retries: Rc<Cell<u32>>,
+}
+
+impl Sources {
+    pub(crate) fn acquire() -> Result<Self, AcquireError> {
+        let proc = rustix::fs::open(
+            "/proc",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| AcquireError::FacilityUnavailable("procfs is not available at /proc"))?;
+        if !is_procfs_root(&proc) {
+            return Err(AcquireError::FacilityUnavailable(
+                "/proc is not a procfs root",
+            ));
+        }
+        // `openat2` itself, with every flag the provider relies on. Without it (before Linux 5.6, or blocked by a
+        // seccomp policy) the provider must not run at all.
+        let fd_dir = match rustix::fs::openat2(
+            &proc,
+            "self/fd",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+        ) {
+            Ok(fd) => fd,
+            Err(e) => return Err(AcquireError::FacilityUnavailable(probe_failure(e))),
+        };
+        rustix::fs::openat2(
+            &proc,
+            ".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            CONFINED,
+        )
+        .map_err(|e| AcquireError::FacilityUnavailable(probe_failure(e)))?;
+        if !is_procfs(&fd_dir) {
+            return Err(AcquireError::FacilityUnavailable(
+                "/proc/self/fd is not on procfs",
+            ));
+        }
+        // The directory must be this process's own descriptor table: one of our descriptors, reached through it, must
+        // be the very object we hold.
+        if !reaches_own_descriptor(&fd_dir, &proc) {
+            return Err(AcquireError::FacilityUnavailable(
+                "/proc/self/fd does not reach this process's descriptors",
+            ));
+        }
+        Ok(Sources {
+            fd_dir: Rc::new(fd_dir),
+            retries: Rc::new(Cell::new(0)),
+        })
+    }
+
+    pub(crate) fn root(&self, path: &Path) -> Result<Root, AcquireError> {
+        let fd = rustix::fs::open(
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            AcquireError::Root(match e {
+                Errno::NOENT => "the package root does not exist".to_string(),
+                Errno::NOTDIR => "the package root is not a directory".to_string(),
+                Errno::ACCESS => "permission denied for the package root".to_string(),
+                e => format!("the package root cannot be opened ({e})"),
+            })
+        })?;
+        Ok(Root { fd: Rc::new(fd) })
+    }
+
+    pub(crate) fn package(&self, root: &Root) -> Package {
+        Package {
+            root: root.clone(),
+            fd_dir: Rc::clone(&self.fd_dir),
+            retries: Rc::clone(&self.retries),
+        }
+    }
+
+    pub(crate) fn entry(&self, root: &Root, relative: &Path) -> Result<Entry, AcquireError> {
+        let mut parts = Vec::new();
+        for c in relative.components() {
+            match c {
+                Component::Normal(s) => parts.push(s.to_os_string().into_vec()),
+                _ => {
+                    return Err(AcquireError::EntryPath(
+                        "the entry path must be plain names beneath its root",
+                    ))
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(AcquireError::EntryPath("the entry path is empty"));
+        }
+        Ok(Entry {
+            root: root.clone(),
+            relative: OsString::from_vec(parts.join(&b'/')),
+            fd_dir: Rc::clone(&self.fd_dir),
+            retries: Rc::clone(&self.retries),
+        })
+    }
+
+    pub(crate) fn retries_used(&self) -> u32 {
+        self.retries.get()
+    }
+}
+
+impl Package {
+    pub(crate) fn read(&self, path: &[String], max_bytes: u64) -> Result<Vec<u8>, SourceError> {
+        // The resolver passes validated segments; refuse anything else rather than trust the caller.
+        if path.is_empty() || !path.iter().all(|s| pura_modules::ids::is_valid_segment(s)) {
+            return Err(SourceError::Rejected {
+                reason: "invalid logical path",
+            });
+        }
+        let mut rel = path.join("/");
+        rel.push_str(".pr");
+        let mut attempts = Attempts::new(&self.retries);
+        acquire_source(
+            &self.root.fd,
+            Path::new(&rel),
+            &self.fd_dir,
+            max_bytes,
+            &mut attempts,
+        )
+    }
+}
+
+impl Entry {
+    pub(crate) fn read(&self, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
+        let mut attempts = Attempts::new(&self.retries);
+        acquire_source(
+            &self.root.fd,
+            Path::new(&self.relative),
+            &self.fd_dir,
+            max_bytes,
+            &mut attempts,
+        )
+    }
+}
+
+/// The retry allowance of one acquisition, drawing on the provider-wide aggregate.
+pub(crate) struct Attempts<'a> {
+    left: u32,
+    aggregate: &'a Cell<u32>,
+}
+
+impl<'a> Attempts<'a> {
+    pub(crate) fn new(aggregate: &'a Cell<u32>) -> Self {
+        Attempts {
+            left: RETRIES_PER_ACQUISITION,
+            aggregate,
+        }
+    }
+
+    /// Consumes one retry if both the per-acquisition and the aggregate allowance permit it.
+    fn take(&mut self) -> bool {
+        let used = self.aggregate.get();
+        if self.left == 0 || used >= AGGREGATE_RETRIES {
+            return false;
+        }
+        self.left -= 1;
+        self.aggregate.set(used + 1);
+        true
+    }
+}
+
+/// A failure of one step: a definitive errno, or transient failures beyond the retry allowance.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StepError {
+    Errno(Errno),
+    RetriesExhausted,
+}
+
+/// Runs `op`, retrying only `EAGAIN` and `EINTR`, within `attempts`.
+pub(crate) fn with_retries<T>(
+    attempts: &mut Attempts<'_>,
+    mut op: impl FnMut() -> Result<T, Errno>,
+) -> Result<T, StepError> {
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(Errno::AGAIN | Errno::INTR) => {
+                if !attempts.take() {
+                    return Err(StepError::RetriesExhausted);
+                }
+            }
+            Err(e) => return Err(StepError::Errno(e)),
+        }
+    }
+}
+
+/// Opens `rel` beneath `root` without opening the file itself, checks that it is a regular file, reopens that same
+/// file for reading through procfs, verifies the identity, and reads at most `max_bytes + 1` bytes.
+pub(crate) fn acquire_source(
+    root: &OwnedFd,
+    rel: &Path,
+    fd_dir: &OwnedFd,
+    max_bytes: u64,
+    attempts: &mut Attempts<'_>,
+) -> Result<Vec<u8>, SourceError> {
+    let (validated, st) = open_validated(root, rel, attempts)?;
+    let file = reopen_validated(fd_dir, &validated, &st, attempts)?;
+    // `validated` lives until here: its descriptor number cannot be reused before the reopened file is verified.
+    drop(validated);
+    read_bounded(file, &st, max_bytes, attempts)
+}
+
+/// Step 1–2: confined `O_PATH` resolution and type inspection. No I/O open happens.
+pub(crate) fn open_validated(
+    root: &OwnedFd,
+    rel: &Path,
+    attempts: &mut Attempts<'_>,
+) -> Result<(OwnedFd, Stat), SourceError> {
+    let fd = with_retries(attempts, || {
+        rustix::fs::openat2(
+            root,
+            rel,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            CONFINED,
+        )
+    })
+    .map_err(|e| resolve_failure(&e))?;
+    let st =
+        with_retries(attempts, || rustix::fs::fstat(&fd)).map_err(|e| io_failure("inspect", &e))?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile => Ok((fd, st)),
+        other => Err(SourceError::Rejected {
+            reason: non_regular_reason(other),
+        }),
+    }
+}
+
+/// Step 3–4: reopen the validated object for reading through the anchored procfs descriptor directory. This is the
+/// one intentional magic-link traversal: a single numeric component naming a descriptor this process holds, resolved
+/// inside the verified procfs directory. Source paths never traverse magic links (`CONFINED`).
+pub(crate) fn reopen_validated(
+    fd_dir: &OwnedFd,
+    validated: &OwnedFd,
+    st: &Stat,
+    attempts: &mut Attempts<'_>,
+) -> Result<std::fs::File, SourceError> {
+    let name = validated.as_raw_fd().to_string();
+    let fd = with_retries(attempts, || {
+        rustix::fs::openat(
+            fd_dir,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })
+    .map_err(|e| match e {
+        StepError::Errno(Errno::ACCESS) => SourceError::Rejected {
+            reason: "permission denied",
+        },
+        e => io_failure("reopen", &e),
+    })?;
+    let st2 =
+        with_retries(attempts, || rustix::fs::fstat(&fd)).map_err(|e| io_failure("verify", &e))?;
+    if FileType::from_raw_mode(st2.st_mode) != FileType::RegularFile
+        || st2.st_dev != st.st_dev
+        || st2.st_ino != st.st_ino
+    {
+        return Err(SourceError::Rejected {
+            reason: "file identity changed during access",
+        });
+    }
+    Ok(std::fs::File::from(fd))
+}
+
+/// Step 5: read at most `max_bytes + 1` bytes; more than `max_bytes` is too large.
+pub(crate) fn read_bounded(
+    mut file: std::fs::File,
+    st: &Stat,
+    max_bytes: u64,
+    attempts: &mut Attempts<'_>,
+) -> Result<Vec<u8>, SourceError> {
+    let cap = max_bytes
+        .checked_add(1)
+        .and_then(|c| usize::try_from(c).ok())
+        .ok_or_else(|| SourceError::Io("byte bound not representable".to_string()))?;
+    let size_hint = usize::try_from(st.st_size).unwrap_or(0);
+    let mut buf = Vec::with_capacity(size_hint.saturating_add(1).min(cap));
+    let mut chunk = [0u8; 8192];
+    while buf.len() < cap {
+        let want = chunk.len().min(cap - buf.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                if !attempts.take() {
+                    return Err(SourceError::Rejected {
+                        reason: "retries exhausted",
+                    });
+                }
+            }
+            Err(e) => return Err(SourceError::Io(format!("read failed ({e})"))),
+        }
+    }
+    if u64::try_from(buf.len()).map_or(true, |n| n > max_bytes) {
+        return Err(SourceError::TooLarge);
+    }
+    Ok(buf)
+}
+
+/// The rejection word for a non-regular object.
+pub(crate) fn non_regular_reason(t: FileType) -> &'static str {
+    match t {
+        FileType::RegularFile => "regular file",
+        FileType::Directory => "directory",
+        FileType::Symlink => "symbolic link",
+        FileType::Fifo => "fifo",
+        FileType::Socket => "socket",
+        FileType::CharacterDevice | FileType::BlockDevice => "device",
+        _ => "unknown file type",
+    }
+}
+
+/// Maps a failure of confined resolution. Only causes the errno actually establishes are named: `EXDEV` covers both
+/// an escape and a mount crossing, and `EPERM` has several causes, so neither is attributed further.
+pub(crate) fn resolve_failure(e: &StepError) -> SourceError {
+    let reason = match e {
+        StepError::RetriesExhausted => "retries exhausted",
+        StepError::Errno(Errno::NOENT) => return SourceError::NotFound,
+        StepError::Errno(Errno::NOSYS) => return SourceError::FacilityUnavailable,
+        StepError::Errno(Errno::LOOP) => "symbolic link in path",
+        StepError::Errno(Errno::XDEV) => "path leaves the root or crosses a mount",
+        StepError::Errno(Errno::NOTDIR) => "a path component is not a directory",
+        StepError::Errno(Errno::ACCESS) => "permission denied",
+        StepError::Errno(Errno::PERM) => "operation not permitted",
+        StepError::Errno(Errno::NAMETOOLONG) => "name too long",
+        StepError::Errno(e) => return SourceError::Io(format!("open failed ({e})")),
+    };
+    SourceError::Rejected { reason }
+}
+
+fn io_failure(step: &str, e: &StepError) -> SourceError {
+    match e {
+        StepError::RetriesExhausted => SourceError::Rejected {
+            reason: "retries exhausted",
+        },
+        StepError::Errno(e) => SourceError::Io(format!("{step} failed ({e})")),
+    }
+}
+
+/// Classifies a failure of the capability probe. Every outcome fails closed; the text says only what the errno shows.
+pub(crate) fn probe_failure(e: Errno) -> &'static str {
+    match e {
+        Errno::NOSYS => "openat2 is not implemented by this kernel",
+        Errno::PERM => "openat2 is not permitted here (for example by a seccomp policy)",
+        Errno::INVAL | Errno::TOOBIG => "openat2 does not accept the required resolution flags",
+        Errno::NOENT | Errno::ACCESS => "/proc/self/fd is not accessible",
+        _ => "procfs descriptor directory cannot be opened",
+    }
+}
+
+fn is_procfs(fd: &OwnedFd) -> bool {
+    rustix::fs::fstatfs(fd).is_ok_and(|s| s.f_type == rustix::fs::PROC_SUPER_MAGIC)
+}
+
+fn is_procfs_root(fd: &OwnedFd) -> bool {
+    is_procfs(fd)
+        && rustix::fs::fstat(fd).is_ok_and(|s| {
+            s.st_ino == PROC_ROOT_INO && FileType::from_raw_mode(s.st_mode) == FileType::Directory
+        })
+}
+
+fn reaches_own_descriptor(fd_dir: &OwnedFd, probe: &OwnedFd) -> bool {
+    let Ok(want) = rustix::fs::fstat(probe) else {
+        return false;
+    };
+    let name = probe.as_raw_fd().to_string();
+    rustix::fs::openat(
+        fd_dir,
+        name.as_str(),
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|fd| rustix::fs::fstat(&fd))
+    .is_ok_and(|got| got.st_dev == want.st_dev && got.st_ino == want.st_ino)
+}
+
+#[cfg(test)]
+mod tests;

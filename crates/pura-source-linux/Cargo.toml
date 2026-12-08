@@ -1,0 +1,24 @@
+[package]
+name = "pura-source-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Linux source provider for Pura-Lang module resolution: descriptor-relative, confined, bounded reads of package sources."
+
+# The only crate allowed to depend on an external library. The dependency is compiled only where the provider is
+# supported (64-bit x86 and ARM Linux, where it uses the raw-syscall backend); everywhere else the crate builds without
+# it and reports the provider as unavailable.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
+
+[dependencies]
+pura-modules = { path = "../pura-modules" }
+
+[dev-dependencies]
+pura-span = { path = "../pura-span" }
+
+[lints]
+workspace = true

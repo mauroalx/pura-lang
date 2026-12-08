@@ -99,9 +99,13 @@ Pura-Lang is a small, auditable toolchain, all in one Rust workspace:
 5. **A register-based virtual machine** executes the verified module via the `pura` CLI, with local reference
    counting for heap values and controlled runtime diagnostics.
 
-The workspace uses only the Rust standard library for the core (no external production dependencies) and
-forbids `unsafe` in all production crates; the only exception is the standalone, development-only fuzzing
-infrastructure, which is not part of the distributed product.
+The language core (lexer, parser, semantic analysis, bytecode, verifier, virtual machine and the logical module
+resolver) uses only the Rust standard library and has no external dependencies. The single external dependency in
+the workspace is `rustix`, pinned to one exact version and used only by the Linux source provider
+(`crates/pura-source-linux`), which needs kernel facilities the standard library does not expose
+(see [docs/internals/source-provider.md](docs/internals/source-provider.md)). `scripts/check-deps.sh` enforces this
+boundary. All production crates forbid `unsafe` in their own code; the only exception is the standalone,
+development-only fuzzing infrastructure, which is not part of the distributed product.
 
 ## Development status
 
