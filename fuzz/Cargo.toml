@@ -23,6 +23,7 @@ pura-lexer = { path = "../crates/pura-lexer" }
 pura-parser = { path = "../crates/pura-parser" }
 pura-bytecode = { path = "../crates/pura-bytecode" }
 pura-vm = { path = "../crates/pura-vm" }
+pura-modules = { path = "../crates/pura-modules" }
 
 [profile.release]
 debug = 1
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "exec"
 path = "fuzz_targets/exec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "modules"
+path = "fuzz_targets/modules.rs"
 test = false
 doc = false
 bench = false

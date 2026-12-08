@@ -1,0 +1,7 @@
+entry: main.pr
+expect: module:M0011
+expect: module:M0002
+expect: module:M0003
+expect: module:M0004
+expect: module:M0012
+expect: module:M0001

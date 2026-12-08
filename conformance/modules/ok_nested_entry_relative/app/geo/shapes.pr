@@ -1,0 +1,1 @@
+pub record Point { x: Int }

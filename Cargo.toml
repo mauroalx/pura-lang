@@ -12,6 +12,7 @@ members = [
     "crates/pura-compile",
     "crates/pura-vm",
     "crates/pura-cli",
+    "crates/pura-modules",
 ]
 
 [workspace.package]

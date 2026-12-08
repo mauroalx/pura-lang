@@ -94,6 +94,7 @@ dependencies = [
  "libfuzzer-sys",
  "pura-bytecode",
  "pura-lexer",
+ "pura-modules",
  "pura-parser",
  "pura-vm",
 ]
@@ -103,6 +104,16 @@ name = "pura-lexer"
 version = "0.0.0"
 dependencies = [
  "pura-diagnostics",
+ "pura-span",
+]
+
+[[package]]
+name = "pura-modules"
+version = "0.0.0"
+dependencies = [
+ "pura-ast",
+ "pura-diagnostics",
+ "pura-parser",
  "pura-span",
 ]
 

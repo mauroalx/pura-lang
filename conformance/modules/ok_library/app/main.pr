@@ -1,0 +1,4 @@
+from @stats.api import mean
+import math
+
+fn main() {}

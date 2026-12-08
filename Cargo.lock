@@ -54,6 +54,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pura-modules"
+version = "0.0.0"
+dependencies = [
+ "pura-ast",
+ "pura-diagnostics",
+ "pura-parser",
+ "pura-span",
+]
+
+[[package]]
 name = "pura-parser"
 version = "0.0.0"
 dependencies = [
