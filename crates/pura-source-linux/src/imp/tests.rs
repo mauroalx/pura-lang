@@ -197,11 +197,59 @@ fn resolution_failures_map_to_truthful_categories() {
 }
 
 #[test]
-fn capability_probe_failures_name_only_what_the_errno_shows() {
-    assert!(probe_failure(Errno::NOSYS).contains("not implemented"));
-    assert!(probe_failure(Errno::PERM).contains("not permitted"));
-    assert!(probe_failure(Errno::INVAL).contains("resolution flags"));
-    assert!(probe_failure(Errno::TOOBIG).contains("resolution flags"));
+fn acquisition_failures_name_the_operation_and_keep_the_errno() {
+    // `openat2` itself (ENOSYS, EPERM) and its flags (EINVAL, E2BIG) are named; any other errno of the same call is a
+    // failure to open `/proc/self/fd`, or of the capability probe. The operating system's errno wording is kept.
+    assert!(
+        fd_dir_open_failure(Errno::NOSYS).starts_with("openat2 is not implemented by this kernel")
+    );
+    assert!(fd_dir_open_failure(Errno::PERM).starts_with("openat2 was refused"));
+    assert!(fd_dir_open_failure(Errno::INVAL).contains("resolution flags"));
+    assert!(fd_dir_open_failure(Errno::TOOBIG).contains("resolution flags"));
+    assert!(fd_dir_open_failure(Errno::NOENT).starts_with("/proc/self/fd cannot be opened"));
+    assert!(fd_dir_open_failure(Errno::ACCESS).starts_with("/proc/self/fd cannot be opened"));
+    assert!(capability_probe_failure(Errno::NOSYS).starts_with("openat2 is not implemented"));
+    assert!(
+        capability_probe_failure(Errno::XDEV).starts_with("the openat2 capability probe failed")
+    );
+    for (e, f) in [
+        (Errno::PERM, fd_dir_open_failure(Errno::PERM)),
+        (Errno::NOENT, fd_dir_open_failure(Errno::NOENT)),
+        (Errno::XDEV, capability_probe_failure(Errno::XDEV)),
+    ] {
+        assert!(f.ends_with(&format!("({})", os_text(e))), "{f}");
+    }
+}
+
+#[test]
+fn a_directory_that_is_not_the_procfs_root_is_rejected_for_that_reason() {
+    // A scratch directory is inspected successfully and rejected as not procfs; `/proc/self` is procfs but not its root.
+    let s = Scratch::new();
+    assert_eq!(
+        check_procfs_root(&s.root()),
+        Err("/proc is not a procfs filesystem".to_string())
+    );
+    let self_dir = rustix::fs::open(
+        "/proc/self",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("/proc/self");
+    assert_eq!(
+        check_procfs_root(&self_dir),
+        Err("/proc is not the root directory of a procfs filesystem".to_string())
+    );
+    let proc = rustix::fs::open(
+        "/proc",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("/proc");
+    assert_eq!(check_procfs_root(&proc), Ok(()));
+    assert_eq!(
+        check_on_procfs(&s.root()),
+        Err("/proc/self/fd is not on procfs".to_string())
+    );
 }
 
 #[test]
@@ -296,13 +344,14 @@ fn growth_after_validation_cannot_exceed_the_bound() {
 #[test]
 fn the_procfs_anchor_is_verified_against_an_own_descriptor() {
     let dir = fd_dir();
-    assert!(is_procfs(&dir));
+    assert_eq!(check_on_procfs(&dir), Ok(()));
     assert_eq!(reaches_own_descriptor(&dir), Ok(()));
-    // A directory that is not a descriptor table fails the probe.
+    // A directory that is not a descriptor table cannot resolve the probe's number.
     let s = Scratch::new();
-    assert_eq!(
-        reaches_own_descriptor(&s.root()),
-        Err("/proc/self/fd does not reach this process's descriptors")
+    let err = reaches_own_descriptor(&s.root()).expect_err("not a descriptor table");
+    assert!(
+        err.starts_with("/proc/self/fd does not resolve this process's descriptors ("),
+        "{err}"
     );
 }
 
@@ -332,8 +381,11 @@ fn a_foreign_descriptor_table_holding_the_same_object_is_rejected() {
         .expect("spawn bash");
     let foreign = format!("{}/fd", child.id());
     let num = n.to_string();
+    let ours = rustix::fs::fstat(&proc).expect("proc");
+    // Ready only once the child's number `n` holds the `/proc` object: before its `exec n</proc` runs, the shell may
+    // hold another file under that number.
     let mut child_dir = None;
-    for _ in 0..300 {
+    for _ in 0..500 {
         if let Ok(d) = rustix::fs::openat2(
             &proc,
             foreign.as_str(),
@@ -341,14 +393,15 @@ fn a_foreign_descriptor_table_holding_the_same_object_is_rejected() {
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
         ) {
-            if rustix::fs::openat(
+            let same = rustix::fs::openat(
                 &d,
                 num.as_str(),
                 OFlags::PATH | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .is_ok()
-            {
+            .and_then(|fd| rustix::fs::fstat(&fd))
+            .is_ok_and(|st| (st.st_dev, st.st_ino) == (ours.st_dev, ours.st_ino));
+            if same {
                 child_dir = Some(d);
                 break;
             }
@@ -365,7 +418,6 @@ fn a_foreign_descriptor_table_holding_the_same_object_is_rejected() {
     )
     .and_then(|fd| rustix::fs::fstat(&fd))
     .expect("child fd n");
-    let ours = rustix::fs::fstat(&proc).expect("proc");
     assert_eq!((shared.st_dev, shared.st_ino), (ours.st_dev, ours.st_ino));
     // The probe rejects the foreign table and accepts our own.
     let foreign_accepted = reaches_own_descriptor(&child_dir).is_ok();

@@ -77,7 +77,7 @@ pub const AGGREGATE_RETRIES: u32 = 64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcquireError {
     /// A kernel or platform facility the provider needs is missing or not permitted. The provider fails closed.
-    FacilityUnavailable(&'static str),
+    FacilityUnavailable(String),
     /// The package root could not be opened as a directory.
     Root(String),
     /// The entry path cannot be expressed as plain components beneath its root.

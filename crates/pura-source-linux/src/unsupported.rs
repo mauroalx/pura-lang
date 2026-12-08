@@ -15,7 +15,7 @@ pub(crate) struct Entry(Infallible);
 impl Sources {
     pub(crate) fn acquire() -> Result<Self, AcquireError> {
         Err(AcquireError::FacilityUnavailable(
-            "no safe source provider exists for this platform",
+            "no safe source provider exists for this platform".to_string(),
         ))
     }
     pub(crate) fn root(&self, _path: &Path) -> Result<Root, AcquireError> {

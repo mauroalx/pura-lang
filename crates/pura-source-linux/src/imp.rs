@@ -48,30 +48,27 @@ pub(crate) struct Entry {
 }
 
 impl Sources {
+    /// Acquires the provider. Every failure names the operation that failed (with the operating system's wording of
+    /// its errno) or the check that rejected what was inspected; every failure is fail-closed.
     pub(crate) fn acquire() -> Result<Self, AcquireError> {
+        let fail = AcquireError::FacilityUnavailable;
         let proc = rustix::fs::open(
             "/proc",
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|_| AcquireError::FacilityUnavailable("procfs is not available at /proc"))?;
-        if !is_procfs_root(&proc) {
-            return Err(AcquireError::FacilityUnavailable(
-                "/proc is not a procfs root",
-            ));
-        }
+        .map_err(|e| fail(format!("/proc cannot be opened ({})", os_text(e))))?;
+        check_procfs_root(&proc).map_err(fail)?;
         // `openat2` itself, with every flag the provider relies on. Without it (before Linux 5.6, or blocked by a
         // seccomp policy) the provider must not run at all.
-        let fd_dir = match rustix::fs::openat2(
+        let fd_dir = rustix::fs::openat2(
             &proc,
             "self/fd",
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
-        ) {
-            Ok(fd) => fd,
-            Err(e) => return Err(AcquireError::FacilityUnavailable(probe_failure(e))),
-        };
+        )
+        .map_err(|e| fail(fd_dir_open_failure(e)))?;
         rustix::fs::openat2(
             &proc,
             ".",
@@ -79,15 +76,11 @@ impl Sources {
             Mode::empty(),
             CONFINED,
         )
-        .map_err(|e| AcquireError::FacilityUnavailable(probe_failure(e)))?;
-        if !is_procfs(&fd_dir) {
-            return Err(AcquireError::FacilityUnavailable(
-                "/proc/self/fd is not on procfs",
-            ));
-        }
+        .map_err(|e| fail(capability_probe_failure(e)))?;
+        check_on_procfs(&fd_dir).map_err(fail)?;
         // The directory must be this process's own descriptor table: a descriptor that only this process holds,
         // reached through it, must be the very object we hold.
-        reaches_own_descriptor(&fd_dir).map_err(AcquireError::FacilityUnavailable)?;
+        reaches_own_descriptor(&fd_dir).map_err(fail)?;
         Ok(Sources {
             fd_dir: Rc::new(fd_dir),
             retries: Rc::new(Cell::new(0)),
@@ -417,53 +410,117 @@ fn io_failure(step: &str, e: &StepError) -> SourceError {
     }
 }
 
-/// Classifies a failure of the capability probe. Every outcome fails closed; the text says only what the errno shows.
-pub(crate) fn probe_failure(e: Errno) -> &'static str {
+/// The operating system's wording of an errno (for example "Operation not permitted (os error 1)").
+pub(crate) fn os_text(e: Errno) -> String {
+    std::io::Error::from_raw_os_error(e.raw_os_error()).to_string()
+}
+
+/// Opening `/proc/self/fd` with `openat2` failed. `ENOSYS` and `EPERM` concern `openat2` itself (a kernel before 5.6,
+/// or a seccomp policy refusing the call); `EINVAL`/`E2BIG` mean the resolution flags are not accepted; anything else
+/// is a failure to open the directory.
+pub(crate) fn fd_dir_open_failure(e: Errno) -> String {
     match e {
-        Errno::NOSYS => "openat2 is not implemented by this kernel",
-        Errno::PERM => "openat2 is not permitted here (for example by a seccomp policy)",
-        Errno::INVAL | Errno::TOOBIG => "openat2 does not accept the required resolution flags",
-        Errno::NOENT | Errno::ACCESS => "/proc/self/fd is not accessible",
-        _ => "procfs descriptor directory cannot be opened",
+        Errno::NOSYS => format!("openat2 is not implemented by this kernel ({})", os_text(e)),
+        Errno::PERM => format!(
+            "openat2 was refused (for example by a seccomp policy) ({})",
+            os_text(e)
+        ),
+        Errno::INVAL | Errno::TOOBIG => format!(
+            "openat2 does not accept the required resolution flags ({})",
+            os_text(e)
+        ),
+        _ => format!("/proc/self/fd cannot be opened ({})", os_text(e)),
     }
 }
 
-fn is_procfs(fd: &OwnedFd) -> bool {
-    rustix::fs::fstatfs(fd).is_ok_and(|s| s.f_type == rustix::fs::PROC_SUPER_MAGIC)
+/// The `openat2` capability probe (every confinement flag the provider uses, on `/proc` itself) failed.
+pub(crate) fn capability_probe_failure(e: Errno) -> String {
+    match e {
+        Errno::NOSYS => format!("openat2 is not implemented by this kernel ({})", os_text(e)),
+        Errno::PERM => format!(
+            "openat2 was refused (for example by a seccomp policy) ({})",
+            os_text(e)
+        ),
+        Errno::INVAL | Errno::TOOBIG => format!(
+            "openat2 does not accept the required resolution flags ({})",
+            os_text(e)
+        ),
+        _ => format!("the openat2 capability probe failed ({})", os_text(e)),
+    }
 }
 
-fn is_procfs_root(fd: &OwnedFd) -> bool {
-    is_procfs(fd)
-        && rustix::fs::fstat(fd).is_ok_and(|s| {
-            s.st_ino == PROC_ROOT_INO && FileType::from_raw_mode(s.st_mode) == FileType::Directory
-        })
+/// `fd` must be the root directory of a procfs filesystem: a failed inspection and a rejected object are reported
+/// differently.
+pub(crate) fn check_procfs_root(fd: &OwnedFd) -> Result<(), String> {
+    let fs = rustix::fs::fstatfs(fd)
+        .map_err(|e| format!("/proc cannot be inspected (fstatfs: {})", os_text(e)))?;
+    if fs.f_type != rustix::fs::PROC_SUPER_MAGIC {
+        return Err("/proc is not a procfs filesystem".to_string());
+    }
+    let st = rustix::fs::fstat(fd)
+        .map_err(|e| format!("/proc cannot be inspected (fstat: {})", os_text(e)))?;
+    if st.st_ino != PROC_ROOT_INO || FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err("/proc is not the root directory of a procfs filesystem".to_string());
+    }
+    Ok(())
+}
+
+/// `fd` (the opened `/proc/self/fd`) must be on procfs.
+pub(crate) fn check_on_procfs(fd: &OwnedFd) -> Result<(), String> {
+    let fs = rustix::fs::fstatfs(fd).map_err(|e| {
+        format!(
+            "/proc/self/fd cannot be inspected (fstatfs: {})",
+            os_text(e)
+        )
+    })?;
+    if fs.f_type != rustix::fs::PROC_SUPER_MAGIC {
+        return Err("/proc/self/fd is not on procfs".to_string());
+    }
+    Ok(())
 }
 
 /// Checks that `fd_dir` is this process's own descriptor table; the error names the step that failed.
-pub(crate) fn reaches_own_descriptor(fd_dir: &OwnedFd) -> Result<(), &'static str> {
+pub(crate) fn reaches_own_descriptor(fd_dir: &OwnedFd) -> Result<(), String> {
     // The probe object is an anonymous memory file created here, close-on-exec, never passed to anyone: its inode
     // exists in this process's descriptor table only. A table that resolves the probe's number to that same inode is
     // therefore this process's own. (Probing with a shared object, such as the `/proc` directory itself, would not
     // discriminate: another process may hold a descriptor to the same object under the same number.)
     let probe = rustix::fs::memfd_create("pura-procfs-probe", rustix::fs::MemfdFlags::CLOEXEC)
-        .map_err(|_| {
-            "the procfs probe cannot create its anonymous memory file (memfd_create failed)"
+        .map_err(|e| {
+            format!(
+                "the procfs probe cannot create its anonymous memory file (memfd_create: {})",
+                os_text(e)
+            )
         })?;
-    let want =
-        rustix::fs::fstat(&probe).map_err(|_| "the procfs probe file cannot be inspected")?;
+    let want = rustix::fs::fstat(&probe).map_err(|e| {
+        format!(
+            "the procfs probe file cannot be inspected (fstat: {})",
+            os_text(e)
+        )
+    })?;
     let name = probe.as_raw_fd().to_string();
-    let same = rustix::fs::openat(
+    let got = rustix::fs::openat(
         fd_dir,
         name.as_str(),
         OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .and_then(|fd| rustix::fs::fstat(&fd))
-    .is_ok_and(|got| got.st_dev == want.st_dev && got.st_ino == want.st_ino);
-    if same {
+    .map_err(|e| {
+        format!(
+            "/proc/self/fd does not resolve this process's descriptors ({})",
+            os_text(e)
+        )
+    })?;
+    let got = rustix::fs::fstat(&got).map_err(|e| {
+        format!(
+            "the descriptor resolved through /proc/self/fd cannot be inspected (fstat: {})",
+            os_text(e)
+        )
+    })?;
+    if got.st_dev == want.st_dev && got.st_ino == want.st_ino {
         Ok(())
     } else {
-        Err("/proc/self/fd does not reach this process's descriptors")
+        Err("/proc/self/fd is not this process's descriptor table (a descriptor resolves to another object)".to_string())
     }
 }
 
