@@ -762,3 +762,29 @@ fn an_entry_that_cannot_be_loaded_reports_why() {
     let ok = Case::new("import nope\nfn main() {}\n", MemoryPackage::new()).run();
     assert_eq!(ok.entry_failure, None);
 }
+
+#[test]
+fn a_units_lexical_and_syntax_diagnostics_keep_the_parser_order() {
+    // The lexer reports both lone `|` (columns 19 and 26) before the parser reports anything: the resolver must not
+    // interleave them by offset, so a single file reports exactly what the parser reported.
+    let src = "fn main() {\n    let add_one = |x: Int| x + 1\n}\n";
+    let g = Case::new(src, MemoryPackage::new()).run();
+    let (_, parsed) = pura_parser::parse_source("src/main.pr", src);
+    let direct: Vec<(String, u32)> = parsed
+        .diagnostics
+        .items()
+        .iter()
+        .map(|d| (d.code.to_string(), d.span.lo))
+        .collect();
+    let resolved: Vec<(String, u32)> = g
+        .diagnostics
+        .items()
+        .iter()
+        .map(|d| (d.code.to_string(), d.span.lo))
+        .collect();
+    assert_eq!(resolved, direct);
+    assert!(
+        direct.windows(2).any(|w| w[0].1 > w[1].1),
+        "the parser order is not offset order here: {direct:?}"
+    );
+}

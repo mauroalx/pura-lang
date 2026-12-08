@@ -118,20 +118,35 @@ enum Known {
     Failed(&'static str, String),
 }
 
-/// Diagnostics attached to a module, kept in (module canonical name, offset) order. The collection never holds more
-/// than twice the diagnostic budget: when it reaches that, it is sorted and cut back to the budget, so a flood of
-/// failing imports cannot grow memory beyond what the output can ever show.
+/// Diagnostics attached to a module, ordered by module canonical name; within a module, its lexical and syntax
+/// diagnostics first, in the order the parser emitted them (single-file order, unchanged), then its discovery
+/// diagnostics by source offset. The collection never holds more than twice the diagnostic budget: when it
+/// reaches that, it is sorted and cut back to the budget, so a flood of failing imports cannot grow memory beyond what
+/// the output can ever show.
 struct Collector {
-    /// `(unit index, offset, diagnostic)`.
-    keyed: Vec<(usize, u32, Diagnostic)>,
+    /// `(unit index, class, offset, sequence, diagnostic)`: class 0 is parse (ordered by sequence), class 1 is
+    /// discovery (ordered by offset, then sequence).
+    keyed: Vec<(usize, u8, u32, u64, Diagnostic)>,
     tail: Vec<Diagnostic>,
     cap: usize,
     peak: usize,
+    seq: u64,
 }
 
 impl Collector {
+    /// A lexical or syntax diagnostic of a unit, kept in emission order.
+    fn parse(&mut self, unit: usize, d: Diagnostic, units: &[ModuleUnit]) {
+        self.push(unit, 0, d, units);
+    }
+
+    /// A discovery diagnostic at a site of a unit, kept in offset order.
     fn at(&mut self, unit: usize, d: Diagnostic, units: &[ModuleUnit]) {
-        self.keyed.push((unit, d.span.lo, d));
+        self.push(unit, 1, d, units);
+    }
+
+    fn push(&mut self, unit: usize, class: u8, d: Diagnostic, units: &[ModuleUnit]) {
+        self.seq = self.seq.saturating_add(1);
+        self.keyed.push((unit, class, d.span.lo, self.seq, d));
         self.peak = self.peak.max(self.keyed.len());
         if self.keyed.len() >= self.cap.saturating_mul(2).max(2) {
             self.compact(units);
@@ -142,7 +157,12 @@ impl Collector {
         self.keyed.sort_by(|a, b| {
             let ka = units.get(a.0).map_or("", |u| u.canonical.as_str());
             let kb = units.get(b.0).map_or("", |u| u.canonical.as_str());
-            ka.cmp(kb).then(a.1.cmp(&b.1))
+            let oa = if a.1 == 0 { 0 } else { a.2 };
+            let ob = if b.1 == 0 { 0 } else { b.2 };
+            ka.cmp(kb)
+                .then(a.1.cmp(&b.1))
+                .then(oa.cmp(&ob))
+                .then(a.3.cmp(&b.3))
         });
         self.keyed.truncate(self.cap);
     }
@@ -298,6 +318,7 @@ fn discover(
         tail: Vec::new(),
         cap: diag_budget,
         peak: 0,
+        seq: 0,
     };
     let mut next_node_id: u32 = 0;
     let mut complete = true;
@@ -385,7 +406,7 @@ fn discover(
         });
         let idx = units.len() - 1;
         for d in parsed.parsed.diagnostics.items() {
-            col.at(idx, d.clone(), units);
+            col.parse(idx, d.clone(), units);
         }
         Ok(idx)
     };
@@ -639,7 +660,7 @@ fn discover(
 
     // Output: keyed diagnostics in (module, offset) order, then the graph-level ones.
     col.compact(&units);
-    for (_, _, d) in col.keyed {
+    for (_, _, _, _, d) in col.keyed {
         out.push(d);
     }
     for d in col.tail {
