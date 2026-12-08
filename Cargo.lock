@@ -48,8 +48,10 @@ dependencies = [
  "pura-bytecode",
  "pura-compile",
  "pura-diagnostics",
+ "pura-modules",
  "pura-parser",
  "pura-sema",
+ "pura-source-linux",
  "pura-span",
  "pura-vm",
 ]

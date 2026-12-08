@@ -43,3 +43,7 @@ impl Entry {
         match self.0 {}
     }
 }
+
+pub(crate) fn not_found_text() -> String {
+    std::io::Error::from(std::io::ErrorKind::NotFound).to_string()
+}

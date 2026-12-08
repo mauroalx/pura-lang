@@ -257,17 +257,39 @@ pub fn run(
     limits: &Limits,
 ) -> Result<Value, VmError> {
     let module = verified.module();
-    let main_idx = module
+    // Executable admission (application entry): only **plain** functions named `main` are candidates. A closure body
+    // named `main` is never the entry point; structural verification itself requires no entry point at all.
+    let mut candidates = module
         .functions
         .iter()
-        .position(|f| f.name == "main")
-        .ok_or(VmError::NoEntryPoint)?;
-    // The entry point must be `() -> Unit` (ADR-0025): no parameters to supply at startup, and a
-    // Unit result. Validated before execution so a malformed entry signature is a controlled failure.
+        .enumerate()
+        .filter(|(_, f)| f.kind == FunctionKind::Plain && f.name == "main")
+        .map(|(i, _)| i);
+    let main_idx = match (candidates.next(), candidates.next()) {
+        (None, _) => {
+            return Err(if module.functions.iter().any(|f| f.name == "main") {
+                VmError::BadEntryPointKind
+            } else {
+                VmError::NoEntryPoint
+            });
+        }
+        (Some(_), Some(_)) => {
+            let count = 2 + candidates.count();
+            return Err(VmError::AmbiguousEntryPoint {
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+            });
+        }
+        (Some(i), None) => i,
+    };
+    // The entry point must be `() -> Unit` (ADR-0025) and non-generic: no parameters or type arguments to supply at
+    // startup, and a Unit result. Validated before execution so a malformed entry is a controlled failure.
     let main_fn = &module.functions[main_idx];
-    // The entry point must also be a plain function: a closure body runs only through a closure instance.
-    if main_fn.kind != FunctionKind::Plain {
-        return Err(VmError::BadEntryPointKind);
+    if main_fn.is_generic() {
+        return Err(VmError::BadEntryPointSignature {
+            arity: main_fn.arity,
+            ret: ValTy::Unit,
+            generic: true,
+        });
     }
     if !main_fn.params_ty.is_empty() || main_fn.ret_ty != TypeExpr::Prim(PrimTy::Unit) {
         return Err(VmError::BadEntryPointSignature {
@@ -276,6 +298,7 @@ pub fn run(
                 .type_resolver()
                 .resolve(&main_fn.ret_ty)
                 .unwrap_or(ValTy::Unit),
+            generic: false,
         });
     }
     execute(verified, host, FuncIdx(main_idx as u32), &[], out, limits)
@@ -2056,6 +2079,93 @@ mod tests {
         m
     }
 
+    fn ret_unit_chunk(name: &str, kind: FunctionKind) -> FunctionChunk {
+        let mut f = FunctionChunk::new(name, 0);
+        f.num_registers = 0;
+        f.kind = kind;
+        f.code = vec![Instr::Return { src: None }];
+        f
+    }
+
+    fn module_of(chunks: Vec<FunctionChunk>) -> BytecodeModule {
+        let mut m = BytecodeModule::new();
+        seed_instances(&mut m);
+        m.functions = chunks;
+        m
+    }
+
+    #[test]
+    fn executable_admission_considers_only_plain_functions_named_main() {
+        // Exactly one plain `main`: admitted, wherever it is and whatever else is named `main`.
+        for chunks in [
+            vec![ret_unit_chunk("main", FunctionKind::Plain)],
+            vec![
+                ret_unit_chunk("$app:m.main", FunctionKind::Plain),
+                ret_unit_chunk("main", FunctionKind::Plain),
+            ],
+        ] {
+            assert_eq!(
+                verified_run(&module_of(chunks), &Limits::default()),
+                Ok(Value::Unit)
+            );
+        }
+        // None.
+        assert_eq!(
+            verified_run(
+                &module_of(vec![ret_unit_chunk("other", FunctionKind::Plain)]),
+                &Limits::default()
+            ),
+            Err(VmError::NoEntryPoint)
+        );
+        // Two or three plain `main`: ambiguous, never "the first one".
+        for n in [2u32, 3] {
+            let chunks = (0..n)
+                .map(|_| ret_unit_chunk("main", FunctionKind::Plain))
+                .collect();
+            assert_eq!(
+                verified_run(&module_of(chunks), &Limits::default()),
+                Err(VmError::AmbiguousEntryPoint { count: n })
+            );
+        }
+    }
+
+    #[test]
+    fn a_closure_body_named_main_is_never_the_entry_point() {
+        // Alone: not admitted (a closure body runs only through a closure instance).
+        assert_eq!(
+            verified_run(
+                &module_of(vec![ret_unit_chunk("main", FunctionKind::ClosureBody)]),
+                &Limits::default()
+            ),
+            Err(VmError::BadEntryPointKind)
+        );
+        // Next to a plain `main`: the plain one is the entry point, not an ambiguity.
+        assert_eq!(
+            verified_run(
+                &module_of(vec![
+                    ret_unit_chunk("main", FunctionKind::ClosureBody),
+                    ret_unit_chunk("main", FunctionKind::Plain),
+                ]),
+                &Limits::default()
+            ),
+            Ok(Value::Unit)
+        );
+    }
+
+    #[test]
+    fn a_generic_main_is_a_bad_entry_signature() {
+        let mut f = ret_unit_chunk("main", FunctionKind::Plain);
+        f.generic_params = vec![pura_bytecode::CapabilityBits::default()];
+        assert_eq!(
+            verified_run(&module_of(vec![f]), &Limits::default()),
+            Err(VmError::BadEntryPointSignature {
+                arity: 0,
+                ret: ValTy::Unit,
+                generic: true
+            })
+        );
+    }
+
     #[test]
     fn trivial_main_runs_to_unit() {
         let m = main_only(vec![Instr::Return { src: None }], 0);
@@ -2704,7 +2814,8 @@ mod tests {
             run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
             VmError::BadEntryPointSignature {
                 arity: 1,
-                ret: ValTy::Unit
+                ret: ValTy::Unit,
+                generic: false
             }
         );
     }
@@ -3033,7 +3144,9 @@ mod tests {
 
     #[test]
     fn generic_entry_point_is_refused_before_execution() {
-        // An entry activation has no caller to supply type arguments: refused, never run with no tenv.
+        // An entry activation has no caller to supply type arguments: refused, never run with no tenv. Executable
+        // admission rejects a generic `main` as a bad entry signature; the executor's own guard stays for its other
+        // callers.
         let mut m = BytecodeModule::new();
         let mut main = FunctionChunk::new("main", 0);
         main.generic_params = vec![pura_bytecode::CapabilityBits::empty()];
@@ -3042,6 +3155,25 @@ mod tests {
         m.functions = vec![main];
         assert_eq!(
             verify_then_run(&m).unwrap_err(),
+            VmError::BadEntryPointSignature {
+                arity: 0,
+                ret: ValTy::Unit,
+                generic: true
+            }
+        );
+        let host = NativeHost::new();
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies");
+        assert_eq!(
+            execute(
+                &v,
+                &host,
+                FuncIdx(0),
+                &[],
+                &mut std::io::sink(),
+                &Limits::default()
+            )
+            .unwrap_err(),
             VmError::UnsupportedGenerics {
                 what: "generic entry point"
             }

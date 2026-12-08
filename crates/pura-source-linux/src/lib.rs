@@ -153,6 +153,12 @@ impl LinuxSources {
     }
 }
 
+/// The operating system's wording for a missing file, so a driver reports it as before.
+#[must_use]
+pub fn not_found_text() -> String {
+    imp::not_found_text()
+}
+
 impl pura_modules::PackageSource for LinuxPackage {
     fn read(&self, path: &[String], max_bytes: u64) -> Result<Vec<u8>, SourceError> {
         self.inner.read(path, max_bytes)

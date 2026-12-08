@@ -85,9 +85,9 @@ impl Sources {
                 "/proc/self/fd is not on procfs",
             ));
         }
-        // The directory must be this process's own descriptor table: one of our descriptors, reached through it, must
-        // be the very object we hold.
-        if !reaches_own_descriptor(&fd_dir, &proc) {
+        // The directory must be this process's own descriptor table: a descriptor that only this process holds,
+        // reached through it, must be the very object we hold.
+        if !reaches_own_descriptor(&fd_dir) {
             return Err(AcquireError::FacilityUnavailable(
                 "/proc/self/fd does not reach this process's descriptors",
             ));
@@ -104,13 +104,9 @@ impl Sources {
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
+        // The operating system's wording (for example "No such file or directory (os error 2)").
         .map_err(|e| {
-            AcquireError::Root(match e {
-                Errno::NOENT => "the package root does not exist".to_string(),
-                Errno::NOTDIR => "the package root is not a directory".to_string(),
-                Errno::ACCESS => "permission denied for the package root".to_string(),
-                e => format!("the package root cannot be opened ({e})"),
-            })
+            AcquireError::Root(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
         })?;
         Ok(Root { fd: Rc::new(fd) })
     }
@@ -326,14 +322,25 @@ pub(crate) fn read_bounded(
         .checked_add(1)
         .and_then(|c| usize::try_from(c).ok())
         .ok_or_else(|| SourceError::Io("byte bound not representable".to_string()))?;
-    let size_hint = usize::try_from(st.st_size).unwrap_or(0);
-    let mut buf = Vec::with_capacity(size_hint.saturating_add(1).min(cap));
+    let _ = st; // the size reported at inspection is not trusted for allocation: the file may change
+                // Capacity grows by doubling and is clamped to `cap` = max_bytes + 1, so the allocated capacity never exceeds `cap`;
+                // a failed reservation fails closed instead of aborting. The transient peak during a reallocation is at most the
+                // old plus the new capacity (at most 1.5 * cap), plus the fixed 8 KiB stack chunk.
+    let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     while buf.len() < cap {
         let want = chunk.len().min(cap - buf.len());
         match file.read(&mut chunk[..want]) {
             Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if buf.capacity() - buf.len() < n {
+                    let target = cap.min(buf.capacity().saturating_mul(2).max(buf.len() + n));
+                    buf.try_reserve_exact(target - buf.len()).map_err(|_| {
+                        SourceError::Io("cannot allocate the source buffer".to_string())
+                    })?;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => {
                 if !attempts.take() {
                     return Err(SourceError::Rejected {
@@ -347,7 +354,13 @@ pub(crate) fn read_bounded(
     if u64::try_from(buf.len()).map_or(true, |n| n > max_bytes) {
         return Err(SourceError::TooLarge);
     }
+    // The retained buffer is the bytes read, not the growth headroom.
+    buf.shrink_to_fit();
     Ok(buf)
+}
+
+pub(crate) fn not_found_text() -> String {
+    std::io::Error::from_raw_os_error(Errno::NOENT.raw_os_error()).to_string()
 }
 
 /// The rejection word for a non-regular object.
@@ -412,8 +425,16 @@ fn is_procfs_root(fd: &OwnedFd) -> bool {
         })
 }
 
-fn reaches_own_descriptor(fd_dir: &OwnedFd, probe: &OwnedFd) -> bool {
-    let Ok(want) = rustix::fs::fstat(probe) else {
+pub(crate) fn reaches_own_descriptor(fd_dir: &OwnedFd) -> bool {
+    // The probe object is an anonymous memory file created here, close-on-exec, never passed to anyone: its inode
+    // exists in this process's descriptor table only. A table that resolves the probe's number to that same inode is
+    // therefore this process's own. (Probing with a shared object, such as the `/proc` directory itself, would not
+    // discriminate: another process may hold a descriptor to the same object under the same number.)
+    let Ok(probe) = rustix::fs::memfd_create("pura-procfs-probe", rustix::fs::MemfdFlags::CLOEXEC)
+    else {
+        return false;
+    };
+    let Ok(want) = rustix::fs::fstat(&probe) else {
         return false;
     };
     let name = probe.as_raw_fd().to_string();

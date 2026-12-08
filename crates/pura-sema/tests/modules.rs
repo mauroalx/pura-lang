@@ -681,9 +681,9 @@ fn wildcard_program(n: usize) -> Prog {
 
 #[test]
 fn binding_work_is_charged_before_binding_at_the_exact_limit() {
-    // Work for this program: module `a` binds its 20 own names (20); the entry's wildcard charges the export table
-    // plus one (21), its 20 weak names are examined (20) and the entry's own `main` (1). Total 62.
-    let needed = 62;
+    // Work for this program, from the charging rules: the entry's wildcard charges module `a`'s export table plus one
+    // (21) and examines its 20 weak names (20). Own declarations are not charged. Total 41.
+    let needed = 41;
     let at = wildcard_program(20)
         .limits(BindingLimits {
             max_binding_work: needed,
@@ -890,4 +890,21 @@ fn analysis_is_deterministic() {
     };
     assert_eq!(names(&x), names(&y));
     assert_eq!(names(&x), ["$app:a.f", "$app:b.g", "main"]);
+}
+
+#[test]
+fn a_program_without_imports_charges_no_binding_work() {
+    let mut src = String::new();
+    for i in 0..50 {
+        src.push_str(&format!("fn f{i}() {{}}\n"));
+    }
+    src.push_str("fn main() {}\n");
+    let o = prog(&src)
+        .limits(BindingLimits {
+            max_binding_work: 1,
+            max_lookup_work: 1,
+        })
+        .run();
+    assert!(o.ok(), "{:?}", o.messages);
+    assert_eq!(o.model.expect("model").binding_work_used(), 0);
 }

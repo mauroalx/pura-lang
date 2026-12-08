@@ -297,9 +297,113 @@ fn growth_after_validation_cannot_exceed_the_bound() {
 fn the_procfs_anchor_is_verified_against_an_own_descriptor() {
     let dir = fd_dir();
     assert!(is_procfs(&dir));
+    assert!(reaches_own_descriptor(&dir));
+    // A directory that is not a descriptor table fails the probe.
     let s = Scratch::new();
-    let probe = s.root();
-    assert!(reaches_own_descriptor(&dir, &probe));
-    // A directory that is not the descriptor table fails the probe.
-    assert!(!reaches_own_descriptor(&probe, &probe));
+    assert!(!reaches_own_descriptor(&s.root()));
+}
+
+#[test]
+fn a_foreign_descriptor_table_holding_the_same_object_is_rejected() {
+    // A child process holds the `/proc` directory object under every descriptor number from 3 to 255. A probe that
+    // compares a shared object (the earlier design probed with this process's own `/proc` descriptor) would find the
+    // same object under its number in the child's table and accept it as ours. The anonymous-file probe must not.
+    let proc = rustix::fs::open(
+        "/proc",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("proc");
+    let n = proc.as_raw_fd();
+    assert!(
+        (3..=255).contains(&n),
+        "this test needs a small descriptor number, got {n}"
+    );
+    let script: String = (3..=255)
+        .map(|k| format!("exec {k}</proc; "))
+        .collect::<String>()
+        + "exec sleep 30";
+    let mut child = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .spawn()
+        .expect("spawn bash");
+    let foreign = format!("{}/fd", child.id());
+    let num = n.to_string();
+    let mut child_dir = None;
+    for _ in 0..300 {
+        if let Ok(d) = rustix::fs::openat2(
+            &proc,
+            foreign.as_str(),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+        ) {
+            if rustix::fs::openat(
+                &d,
+                num.as_str(),
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .is_ok()
+            {
+                child_dir = Some(d);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let child_dir = child_dir.expect("the child's descriptor table holds number n");
+    // The weakness: through number `n`, the child's table reaches the same object as ours.
+    let shared = rustix::fs::openat(
+        &child_dir,
+        num.as_str(),
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|fd| rustix::fs::fstat(&fd))
+    .expect("child fd n");
+    let ours = rustix::fs::fstat(&proc).expect("proc");
+    assert_eq!((shared.st_dev, shared.st_ino), (ours.st_dev, ours.st_ino));
+    // The probe rejects the foreign table and accepts our own.
+    let foreign_accepted = reaches_own_descriptor(&child_dir);
+    let own_accepted = reaches_own_descriptor(&fd_dir());
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        !foreign_accepted,
+        "a foreign descriptor table was accepted as this process's own"
+    );
+    assert!(own_accepted);
+}
+
+#[test]
+fn the_returned_buffer_capacity_never_exceeds_the_bound() {
+    let s = Scratch::new();
+    let dir = fd_dir();
+    let root = s.root();
+    for (len, bound) in [
+        (0usize, 0u64),
+        (1, 1),
+        (100_000, 100_000),
+        (100_000, 1_000_000),
+        (5, 4),
+    ] {
+        fs::write(s.0.join("b.pr"), vec![b'x'; len]).expect("write");
+        let agg = Cell::new(0);
+        let mut a = Attempts::new(&agg);
+        let (validated, st) = open_validated(&root, Path::new("b.pr"), &mut a).expect("validated");
+        let file = reopen_validated(&dir, &validated, &st, &mut a).expect("reopen");
+        match read_bounded(file, &st, bound, &mut a) {
+            Ok(v) => {
+                assert_eq!(v.len(), len);
+                let cap = usize::try_from(bound + 1).expect("cap");
+                assert!(
+                    v.capacity() <= cap,
+                    "capacity {} > bound + 1 = {cap}",
+                    v.capacity()
+                );
+            }
+            Err(e) => assert!(len as u64 > bound && e == SourceError::TooLarge, "{e:?}"),
+        }
+    }
 }

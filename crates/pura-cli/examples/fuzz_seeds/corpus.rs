@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 /// Conformance programs (relative to the repository root) compiled into the corpus, in output order. The
-/// generic runtime programs that compile — the positive ones, the prohibited-growth module (rejected by
-/// the verifier) and the generic entry point (refused at run time) — three non-generic programs, and the
+/// generic runtime programs that compile — the positive ones and the prohibited-growth module (rejected by
+/// the verifier) — three non-generic programs, and the
 /// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`), the closure
 /// programs (captures, cells, named self-reference, closures and function values in generic code), and the error and
 /// cleanup programs (`Error` values, `defer`, `using` and the exit protocol; those under `conformance/resources/` are
@@ -23,7 +23,6 @@ pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/generic_activation_isolation.pr",
     "conformance/runtime/generic_bounds_ops.pr",
     "conformance/runtime/generic_cross_feature.pr",
-    "conformance/runtime/generic_entry_point_unsupported.pr",
     "conformance/runtime/generic_enum_match.pr",
     "conformance/runtime/generic_fn_calls.pr",
     "conformance/runtime/generic_multi_param.pr",
@@ -132,6 +131,8 @@ use pura_bytecode::{
 pub enum Expect {
     Decode(&'static str),
     Verify(&'static str),
+    /// Verified, then refused by executable admission with this error variant.
+    Run(&'static str),
 }
 
 fn int() -> TypeExpr {
@@ -555,6 +556,23 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         Expect::Verify("none"),
     ));
     out.extend(v6_families());
+    // Executable admission (application entry): a generic plain `main` and two plain `main` functions verify (the
+    // verifier requires no entry point) and are refused before execution.
+    let mut generic_main = main_with(vec![ret.clone()], 1);
+    generic_main.generic_params = vec![pura_bytecode::CapabilityBits::empty()];
+    out.push((
+        "entry_generic_main",
+        enc(&module(vec![generic_main])),
+        Expect::Run("BadEntryPointSignature"),
+    ));
+    out.push((
+        "entry_two_plain_mains",
+        enc(&module(vec![
+            main_with(vec![ret.clone()], 1),
+            main_with(vec![ret.clone()], 1),
+        ])),
+        Expect::Run("AmbiguousEntryPoint"),
+    ));
     out.into_iter()
         .map(|(n, b, e)| (format!("v6m_{n}.bc"), b, e))
         .collect()

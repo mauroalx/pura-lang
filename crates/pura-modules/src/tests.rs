@@ -733,3 +733,32 @@ fn a_flood_of_failing_imports_keeps_at_most_twice_the_budget_of_diagnostics_in_m
     // The first diagnostic is the first import, not a later one that survived compaction.
     assert_eq!(offsets[0], "import ".len() as u32);
 }
+
+#[test]
+fn an_entry_that_cannot_be_loaded_reports_why() {
+    use crate::graph::EntryFailure;
+    let mut c = Case::new("", MemoryPackage::new());
+    let mut input = c.input();
+    input.entry.source = Box::new(MemoryEntry::error(SourceError::NotFound));
+    let g = resolve(input, c.limits, 100);
+    assert!(g.units.is_empty());
+    assert_eq!(
+        g.entry_failure,
+        Some(EntryFailure::Source(SourceError::NotFound))
+    );
+    let mut input = c.input();
+    input.entry.source = Box::new(MemoryEntry::bytes(vec![0xff, 0xfe]));
+    assert_eq!(
+        resolve(input, c.limits, 100).entry_failure,
+        Some(EntryFailure::InvalidUtf8)
+    );
+    c.limits.max_file_bytes = 3;
+    c.entry = "fn main() {}\n".to_string();
+    assert_eq!(
+        c.run().entry_failure,
+        Some(EntryFailure::Source(SourceError::TooLarge))
+    );
+    // A loadable entry reports none, even when its imports fail.
+    let ok = Case::new("import nope\nfn main() {}\n", MemoryPackage::new()).run();
+    assert_eq!(ok.entry_failure, None);
+}

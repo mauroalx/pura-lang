@@ -1,0 +1,2 @@
+// The application entry point may not be generic (it has no caller to supply type arguments).
+fn main<T>() {}

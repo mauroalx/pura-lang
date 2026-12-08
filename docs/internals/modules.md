@@ -8,8 +8,10 @@ A program can span several modules. Three stages handle them.
 | Name binding | `pura-sema` (`modules`) | the parsed modules in canonical order, with their import targets | one scope per module |
 | Semantic analysis | `pura-sema` | the modules and their scopes | one semantic model for the whole program |
 
-The resolver never touches a filesystem. On Linux, the [source provider](source-provider.md) supplies sources. The
-command-line driver does not run multi-module programs yet; single-file programs are unaffected.
+The resolver never touches a filesystem. `pura run` reads every source, the entry file included, through the
+[source provider](source-provider.md). The modules are then lowered together into one bytecode module (format v6):
+declarations outside the entry module are named `<canonical module>.<name>`, and only a plain function named `main`
+can be the application entry point (more than one is rejected as ambiguous; a generic `main` is rejected).
 
 ## Identity
 
@@ -66,7 +68,7 @@ Every cost is charged before the work it pays for. Exhaustion is `module:M0008`,
 
 | Work | Charged as |
 |---|---|
-| Name binding | one unit per declaration examined, per selective item and per re-export; the target's export-table size plus one for each wildcard import and each module alias (whose qualified names are all bound); one unit per wildcard candidate examined |
+| Name binding | one unit per selective item and per re-export (plus one per namespace bound); the target's export-table size plus one for each wildcard import and each module alias (whose qualified names are all bound); one unit per wildcard candidate examined. A module's own declarations are not charged: their number is bounded by the parsed source, and a program without imports pays no binding work |
 | Ambiguous lookups | the number of candidates, at every use of an ambiguous name |
 
 Ambiguity diagnostics list at most eight candidates, then `… and N more`.

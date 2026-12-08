@@ -14,11 +14,17 @@
 use std::io::Write;
 
 use pura_bytecode::{verify, FuncIdx};
-use pura_compile::{evaluate_consts_with_budget, lower_module_with_budget, SourceMap};
+use pura_compile::{
+    evaluate_program_consts_with_budget, lower_program_with_budget, CompileUnit, SourceMap,
+};
 use pura_diagnostics::{Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_parser::parse_source_with_budget;
-use pura_sema::{analyze_with_budget, analyze_with_options, AnalysisOptions};
-use pura_span::SourceFile;
+use pura_modules::{
+    resolve, AliasRecord, EntryInput, MemoryEntry, MemoryPackage, PackageId, PackageRecord,
+    ResolutionLimits, ResolvedProgramInput, SourceError,
+};
+use pura_sema::{analyze_modules, AnalysisOptions, BindingLimits, UnitInput};
+use pura_source_linux::{AcquireError, LinuxSources};
+use pura_span::{SourceFile, SourceSet};
 use pura_vm::native::{render_error_for_report, ReportBudget};
 use pura_vm::{run, Limits, NativeHost, PanicReport, Secondary, VmError};
 
@@ -65,7 +71,9 @@ pub fn run_source(name: &str, src: &str, out: &mut dyn Write, err: &mut dyn Writ
     run_source_with(name, src, out, err, RunOptions::default())
 }
 
-/// [`run_source`] with explicit [`RunOptions`].
+/// [`run_source`] with explicit [`RunOptions`]. The source is supplied in memory and goes through exactly the same
+/// pipeline as a program read from disk: module resolution (an in-memory entry, no packages), whole-program semantic
+/// analysis, constant evaluation, lowering, verification and execution.
 pub fn run_source_with(
     name: &str,
     src: &str,
@@ -73,73 +81,176 @@ pub fn run_source_with(
     err: &mut dyn Write,
     options: RunOptions,
 ) -> i32 {
-    let sf = SourceFile::new(name, src);
+    run_program(memory_input(name, src), name, out, err, options)
+}
 
-    // Compilation-wide diagnostics (A1.0-F08 / BC-06): a SINGLE shared PRODUCTION budget across
-    // the whole pipeline. Each stage is run with the budget REMAINING after the previous stages
-    // (`remaining_budget`), so no stage can produce more than the whole compilation has left — the total
-    // diagnostics produced across all stages is bounded by one budget, not one budget per stage. `diags`
-    // is the aggregate that holds the merged, ordered result for rendering and carries the single
-    // incompleteness marker. The pipeline is fail-fast: a stage that reports errors stops compilation
-    // (later stages assume a valid model).
-    let mut diags = Diagnostics::new();
-
-    // Lexer + Parser (the first stage starts with the full budget).
-    let (_, parsed) = parse_source_with_budget(name, src, DEFAULT_DIAGNOSTIC_BUDGET);
-    diags.absorb(&parsed.diagnostics);
-    if parsed.diagnostics.has_errors() {
-        render_compile_diagnostics(&diags, &sf, err);
-        return exit::COMPILE_ERROR;
-    }
-
-    // Semantic analysis (bounded by what the compilation-wide budget has left).
-    let analysis = analyze_with_options(
-        &parsed.program,
-        remaining_budget(&diags),
-        AnalysisOptions {
-            conformance_catalog: options.conformance_catalog,
+/// A resolver input for a single source held in memory: the entry, displayed as `name`, and an application package
+/// without modules.
+fn memory_input(name: &str, src: &str) -> ResolvedProgramInput {
+    let stem = std::path::Path::new(name)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .map_or("", |f| f.strip_suffix(".pr").unwrap_or(f))
+        .to_string();
+    ResolvedProgramInput {
+        entry: EntryInput {
+            display: name.to_string(),
+            dir: Vec::new(),
+            stem,
+            source: Box::new(MemoryEntry::new(src)),
         },
-    );
-    diags.absorb(&analysis.diagnostics);
-    let Some(model) = analysis.model else {
-        render_compile_diagnostics(&diags, &sf, err);
+        packages: vec![PackageRecord {
+            id: PackageId::Application,
+            display_root: String::new(),
+            source: Box::new(MemoryPackage::new()),
+        }],
+        aliases: Vec::new(),
+    }
+}
+
+/// The front of the pipeline, shared by every way a program is supplied: module resolution, then the compile stages.
+struct Compiled {
+    graph: pura_modules::ModuleGraph,
+    diags: Diagnostics,
+    low: Option<pura_compile::LowerResult>,
+}
+
+/// Resolves and compiles a program. A SINGLE compilation-wide PRODUCTION budget is shared across the stages
+/// (A1.0-F08 / BC-06): each stage runs with the budget remaining after the previous ones. The pipeline is fail-fast:
+/// a stage that reports errors stops compilation (later stages assume a valid model). `low` is set only when every
+/// stage succeeded.
+fn compile_input(input: ResolvedProgramInput, source_name: &str, options: RunOptions) -> Compiled {
+    let mut diags = Diagnostics::new();
+    let limits = ResolutionLimits::DEFAULT;
+    let graph = resolve(input, limits, DEFAULT_DIAGNOSTIC_BUDGET);
+    diags.absorb(&graph.diagnostics);
+    let Some(order) = graph.order.clone() else {
+        return Compiled {
+            graph,
+            diags,
+            low: None,
+        };
+    };
+    if graph.diagnostics.has_errors() {
+        return Compiled {
+            graph,
+            diags,
+            low: None,
+        };
+    }
+    // The modules in canonical order, each import target given by its position in that order.
+    let mut pos = vec![usize::MAX; graph.units.len()];
+    for (p, &u) in order.iter().enumerate() {
+        pos[u] = p;
+    }
+    let mut targets_of: Vec<Vec<usize>> = Vec::with_capacity(order.len());
+    for &u in &order {
+        let mut targets = Vec::with_capacity(graph.units[u].targets.len());
+        for t in &graph.units[u].targets {
+            // A complete, ordered graph resolves every import.
+            let Some(r) = t else {
+                return Compiled {
+                    graph,
+                    diags,
+                    low: None,
+                };
+            };
+            targets.push(pos[graph.index[graph.module(*r)]]);
+        }
+        targets_of.push(targets);
+    }
+    let low = {
+        let units: Vec<UnitInput<'_>> = order
+            .iter()
+            .zip(targets_of)
+            .map(|(&u, targets)| UnitInput {
+                canonical: graph.units[u].canonical.clone(),
+                is_entry: graph.units[u].id == pura_modules::ModuleId::Entry,
+                program: &graph.units[u].program,
+                targets,
+            })
+            .collect();
+        let analysis = analyze_modules(
+            &units,
+            remaining_budget(&diags),
+            AnalysisOptions {
+                conformance_catalog: options.conformance_catalog,
+            },
+            BindingLimits {
+                max_binding_work: limits.max_binding_work,
+                max_lookup_work: limits.max_resolution_work,
+            },
+        );
+        diags.absorb(&analysis.diagnostics);
+        match analysis.model {
+            None => None,
+            Some(model) => {
+                let cunits: Vec<CompileUnit<'_>> = units
+                    .iter()
+                    .map(|u| CompileUnit {
+                        canonical: &u.canonical,
+                        is_entry: u.is_entry,
+                        program: u.program,
+                    })
+                    .collect();
+                let consts =
+                    evaluate_program_consts_with_budget(&cunits, &model, remaining_budget(&diags));
+                diags.absorb(&consts.diagnostics);
+                if consts.diagnostics.has_errors() {
+                    None
+                } else {
+                    let low = lower_program_with_budget(
+                        &cunits,
+                        &model,
+                        &consts,
+                        source_name,
+                        remaining_budget(&diags),
+                    );
+                    diags.absorb(&low.diagnostics);
+                    (!low.diagnostics.has_errors()).then_some(low)
+                }
+            }
+        }
+    };
+    Compiled { graph, diags, low }
+}
+
+/// Compiles and runs a resolver input; `source_name` names the program in the source map.
+fn run_program(
+    input: ResolvedProgramInput,
+    source_name: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    options: RunOptions,
+) -> i32 {
+    run_compiled(
+        compile_input(input, source_name, options),
+        out,
+        err,
+        options,
+    )
+}
+
+/// Verifies and runs a compiled program, or reports why it did not compile.
+fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: RunOptions) -> i32 {
+    let Compiled { graph, diags, low } = c;
+    let Some(low) = low else {
+        render_compile_diagnostics(&diags, &graph.sources, err);
         return exit::COMPILE_ERROR;
     };
-
-    // Constant evaluation (bounded by the remaining shared budget).
-    let consts = evaluate_consts_with_budget(&parsed.program, &model, remaining_budget(&diags));
-    diags.absorb(&consts.diagnostics);
-    if consts.diagnostics.has_errors() {
-        render_compile_diagnostics(&diags, &sf, err);
-        return exit::COMPILE_ERROR;
-    }
-
-    // Lowering → bytecode (+ source map) (bounded by the remaining shared budget).
-    let low = lower_module_with_budget(
-        &parsed.program,
-        &model,
-        &consts,
-        name,
-        remaining_budget(&diags),
-    );
-    diags.absorb(&low.diagnostics);
-    if low.diagnostics.has_errors() {
-        render_compile_diagnostics(&diags, &sf, err);
-        return exit::COMPILE_ERROR;
-    }
 
     // Compilation-wide incompleteness gate (A1.0-F08 / BC-06): if the *aggregate* diagnostic
     // budget was exhausted anywhere across the stages, the compilation is INCOMPLETE and must NOT be
     // verified or executed — an exhausted global budget can never yield successful execution or program
     // output. This is enforced on the aggregate collector explicitly, not merely per stage.
     if diags.budget_exhausted() {
-        render_compile_diagnostics(&diags, &sf, err);
+        render_compile_diagnostics(&diags, &graph.sources, err);
         return exit::COMPILE_ERROR;
     }
 
     // The compilation succeeded: whatever it reported are warnings. They go to stderr before verification and
     // execution, so they are visible whatever the run's outcome; they change neither the exit status nor stdout.
-    render_compile_diagnostics(&diags, &sf, err);
+    render_compile_diagnostics(&diags, &graph.sources, err);
 
     // Verification + execution. The host is the single source of native contracts.
     let host = if options.conformance_catalog {
@@ -168,9 +279,196 @@ pub fn run_source_with(
             exit::SUCCESS
         }
         Err(e) => {
-            render_runtime_error(&e, &low.source_map, &sf, err);
+            render_runtime_error(&e, &low.source_map, &graph.sources, err);
             exit::RUNTIME_ERROR
         }
+    }
+}
+
+/// How `pura run` finds a program on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunArgs {
+    /// The entry file, as the user spelled it.
+    pub path: String,
+    /// `--package-root DIR`: the application root. Without it, the entry file's directory is the root.
+    pub package_root: Option<String>,
+    /// `--root ALIAS=DIR`: library packages, imported as `@ALIAS`.
+    pub roots: Vec<(String, String)>,
+}
+
+/// Compiles and runs the program whose entry file is `args.path`, reading every source through the Linux source
+/// provider: confined beneath the authorized package roots, no symbolic links, regular files only, bounded reads.
+/// There is no other way a source file is read. Entry-file failures are input errors (exit code 66).
+pub fn run_path_with(
+    args: &RunArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    options: RunOptions,
+) -> i32 {
+    let path = args.path.as_str();
+    let input = match path_input(args) {
+        Ok(i) => i,
+        Err(why) => {
+            let _ = writeln!(err, "error: cannot read `{path}`: {why}");
+            return exit::INPUT_ERROR;
+        }
+    };
+    let compiled = compile_input(input, path, options);
+    if let Some(f) = &compiled.graph.entry_failure {
+        let (graph, diags) = (&compiled.graph, &compiled.diags);
+        // The entry file itself could not be loaded: an input error, reported as such.
+        match f {
+            pura_modules::EntryFailure::InvalidUtf8 => {
+                let _ = writeln!(err, "error: `{path}` is not valid UTF-8");
+            }
+            pura_modules::EntryFailure::Source(e) => {
+                let _ = writeln!(err, "error: cannot read `{path}`: {}", entry_error_text(e));
+            }
+            pura_modules::EntryFailure::Limit => {
+                render_compile_diagnostics(diags, &graph.sources, err);
+            }
+        }
+        return exit::INPUT_ERROR;
+    }
+    run_compiled(compiled, out, err, options)
+}
+
+/// Compiles the program whose entry file is `args.path` (read through the Linux source provider, exactly as
+/// [`run_path_with`] does) and returns the encoded bytecode module, or the rendered input or compile errors. For tools
+/// and tests; `pura run` uses [`run_path_with`].
+///
+/// # Errors
+///
+/// The rendered diagnostics when the program cannot be read or compiled.
+#[doc(hidden)]
+pub fn compile_path_to_bytecode(args: &RunArgs, options: RunOptions) -> Result<Vec<u8>, String> {
+    let input = path_input(args)?;
+    let c = compile_input(input, &args.path, options);
+    match c.low {
+        Some(low) if !c.diags.has_errors() => {
+            pura_bytecode::encode(&low.module).map_err(|e| format!("encode: {e:?}"))
+        }
+        _ => {
+            let mut text = Vec::new();
+            render_compile_diagnostics(&c.diags, &c.graph.sources, &mut text);
+            Err(String::from_utf8_lossy(&text).into_owned())
+        }
+    }
+}
+
+/// The resolver input for a program on disk. The application root is `--package-root` when given, otherwise the entry
+/// file's directory as spelled. Each root is acquired once, by the provider, through the path as the user spelled it;
+/// everything beneath a root is resolved by the provider, never by path here. With `--package-root`, the entry's
+/// directory relative to the root is computed from canonical paths: this only spells the relative path (it is not an
+/// access decision), and the provider then reads that path beneath the root descriptor, so a concurrent change can at
+/// worst make the read fail or read another file beneath the same authorized root.
+fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
+    let p = std::path::Path::new(&args.path);
+    let file = p.file_name().ok_or_else(|| "not a file path".to_string())?;
+    let parent = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let sources = LinuxSources::acquire().map_err(|e| acquire_text(&e))?;
+    let (root_path, display_root, dir, rel): (
+        std::path::PathBuf,
+        String,
+        Vec<String>,
+        std::path::PathBuf,
+    ) = match &args.package_root {
+        None => (
+            parent.to_path_buf(),
+            p.parent()
+                .map_or(String::new(), |d| d.to_string_lossy().into_owned()),
+            Vec::new(),
+            std::path::PathBuf::from(file),
+        ),
+        Some(root) => {
+            let canon_root = std::fs::canonicalize(root)
+                .map_err(|e| format!("the package root `{root}` cannot be resolved ({e})"))?;
+            let canon_dir = std::fs::canonicalize(parent)
+                .map_err(|e| format!("its directory cannot be resolved ({e})"))?;
+            let rel_dir = canon_dir
+                .strip_prefix(&canon_root)
+                .map_err(|_| format!("the entry file is not inside the package root `{root}`"))?;
+            let dir = rel_dir
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            (
+                std::path::PathBuf::from(root),
+                root.clone(),
+                dir,
+                rel_dir.join(file),
+            )
+        }
+    };
+    let root = sources.root(&root_path).map_err(|e| acquire_text(&e))?;
+    let entry = sources.entry(&root, &rel).map_err(|e| acquire_text(&e))?;
+    let stem = file
+        .to_str()
+        .map_or("", |f| f.strip_suffix(".pr").unwrap_or(f))
+        .to_string();
+    let mut packages = vec![PackageRecord {
+        id: PackageId::Application,
+        display_root,
+        source: Box::new(sources.package(&root)),
+    }];
+    let mut aliases = Vec::new();
+    for (alias, dir) in &args.roots {
+        let lib_root = sources
+            .root(std::path::Path::new(dir))
+            .map_err(|e| format!("library root `{dir}`: {}", acquire_text(&e)))?;
+        let id = PackageId::Library {
+            name: alias.clone(),
+            disambiguator: String::new(),
+        };
+        packages.push(PackageRecord {
+            id: id.clone(),
+            display_root: dir.clone(),
+            source: Box::new(sources.package(&lib_root)),
+        });
+        aliases.push(AliasRecord {
+            importer: PackageId::Application,
+            alias: alias.clone(),
+            target: id,
+        });
+    }
+    Ok(ResolvedProgramInput {
+        entry: EntryInput {
+            display: args.path.clone(),
+            dir,
+            stem,
+            source: Box::new(entry),
+        },
+        packages,
+        aliases,
+    })
+}
+
+fn acquire_text(e: &AcquireError) -> String {
+    match e {
+        AcquireError::FacilityUnavailable(why) => {
+            format!("no safe source access on this system: {why}")
+        }
+        AcquireError::Root(why) => why.clone(),
+        AcquireError::EntryPath(why) => (*why).to_string(),
+    }
+}
+
+/// How an entry-file read failure is shown. A missing file keeps the operating system's wording.
+fn entry_error_text(e: &SourceError) -> String {
+    match e {
+        SourceError::NotFound => pura_source_linux::not_found_text(),
+        SourceError::Rejected {
+            reason: "symbolic link",
+        } => "the file is a symbolic link; run the file it points to by its own path".to_string(),
+        SourceError::Rejected { reason } => format!("source file rejected: {reason}"),
+        SourceError::TooLarge => {
+            "the file exceeds the source size limit (module:M0008)".to_string()
+        }
+        SourceError::FacilityUnavailable => "no safe source access on this system".to_string(),
+        SourceError::Io(m) => m.clone(),
     }
 }
 
@@ -183,40 +481,12 @@ pub fn run_source_with(
 /// returned. This is the diagnostic contract a future `pura check` would use.
 #[must_use]
 pub fn compile_diagnostics(name: &str, src: &str) -> Diagnostics {
-    let mut diags = Diagnostics::new();
-
-    let (_, parsed) = parse_source_with_budget(name, src, DEFAULT_DIAGNOSTIC_BUDGET);
-    diags.absorb(&parsed.diagnostics);
-    if parsed.diagnostics.has_errors() {
-        return diags;
-    }
-
-    let analysis = analyze_with_budget(&parsed.program, remaining_budget(&diags));
-    diags.absorb(&analysis.diagnostics);
-    let Some(model) = analysis.model else {
-        return diags;
-    };
-
-    let consts = evaluate_consts_with_budget(&parsed.program, &model, remaining_budget(&diags));
-    diags.absorb(&consts.diagnostics);
-    if consts.diagnostics.has_errors() {
-        return diags;
-    }
-
-    let low = lower_module_with_budget(
-        &parsed.program,
-        &model,
-        &consts,
-        name,
-        remaining_budget(&diags),
-    );
-    diags.absorb(&low.diagnostics);
-    diags
+    compile_input(memory_input(name, src), name, RunOptions::default()).diags
 }
 
-fn render_compile_diagnostics(diags: &Diagnostics, sf: &SourceFile, err: &mut dyn Write) {
+fn render_compile_diagnostics(diags: &Diagnostics, sources: &SourceSet, err: &mut dyn Write) {
     for d in diags.items() {
-        let _ = writeln!(err, "{}", d.render(sf));
+        let _ = writeln!(err, "{}", d.render_in(sources));
     }
 }
 
@@ -250,7 +520,12 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
 /// allows, and otherwise shown in a bounded fallback form. Each line is written as soon as it is rendered (the report is
 /// never assembled in memory), and the rendering stops at the first failed write. Rendering a report never runs program
 /// code.
-fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, err: &mut dyn Write) {
+fn render_runtime_error<S: Locate + ?Sized>(
+    e: &VmError,
+    source_map: &SourceMap,
+    sf: &S,
+    err: &mut dyn Write,
+) {
     let mut locs = LocationCache::default();
     let VmError::Panicked(r) = e else {
         let _ = render_located("error", e, source_map, sf, &mut locs, err);
@@ -260,10 +535,10 @@ fn render_runtime_error(e: &VmError, source_map: &SourceMap, sf: &SourceFile, er
 }
 
 /// The lines of a panic report after the primary, in order; the first failed write ends it.
-fn render_report(
+fn render_report<S: Locate + ?Sized>(
     r: &PanicReport,
     source_map: &SourceMap,
-    sf: &SourceFile,
+    sf: &S,
     locs: &mut LocationCache,
     err: &mut dyn Write,
 ) -> std::io::Result<()> {
@@ -320,27 +595,53 @@ fn render_report(
 ///   offsets) it has.
 #[derive(Default)]
 struct LocationCache {
+    /// Keyed by the global offset, which identifies the file too.
     seen: std::collections::HashMap<u32, pura_span::LineCol>,
-    lines: std::collections::HashMap<usize, (usize, usize)>,
+    /// Keyed by (file base, line index): line indices are per file.
+    lines: std::collections::HashMap<(u32, usize), (usize, usize)>,
     /// How many line bounds were computed (one per distinct line in a report).
     line_scans: usize,
 }
 
 impl LocationCache {
-    fn line_col(&mut self, sf: &SourceFile, offset: u32) -> pura_span::LineCol {
+    /// The line and column of the file-local `offset` of the file starting at global `base`.
+    fn line_col(&mut self, sf: &SourceFile, base: u32, offset: u32) -> pura_span::LineCol {
         *self
             .seen
-            .entry(offset)
+            .entry(base.saturating_add(offset))
             .or_insert_with(|| sf.line_col(offset))
     }
 
-    /// The bounds of the line containing `offset` ([`SourceFile::line_bounds`]), computed once per line.
-    fn line_bounds(&mut self, sf: &SourceFile, offset: u32) -> (usize, usize) {
+    /// The bounds of the line containing the file-local `offset` ([`SourceFile::line_bounds`]), computed once per line
+    /// of each file.
+    fn line_bounds(&mut self, sf: &SourceFile, base: u32, offset: u32) -> (usize, usize) {
         let scans = &mut self.line_scans;
-        *self.lines.entry(sf.line_index(offset)).or_insert_with(|| {
-            *scans += 1;
-            sf.line_bounds(offset)
-        })
+        *self
+            .lines
+            .entry((base, sf.line_index(offset)))
+            .or_insert_with(|| {
+                *scans += 1;
+                sf.line_bounds(offset)
+            })
+    }
+}
+
+/// The sources a report renders from: one file (single-file programs and tests) or the source set of a multi-file
+/// program. Spans are global offsets; `locate` gives the file that contains one and the file's base.
+trait Locate {
+    fn locate_global(&self, offset: u32) -> Option<(u32, &SourceFile)>;
+}
+
+impl Locate for SourceFile {
+    fn locate_global(&self, _offset: u32) -> Option<(u32, &SourceFile)> {
+        Some((0, self))
+    }
+}
+
+impl Locate for SourceSet {
+    fn locate_global(&self, offset: u32) -> Option<(u32, &SourceFile)> {
+        self.locate(offset)
+            .map(|(_, sf, local)| (offset - local, sf))
     }
 }
 
@@ -355,8 +656,19 @@ const EXCERPT_BYTES: usize = 256;
 /// is read. The caret count is in bytes and the indentation in characters, so both stay bounded by the window; for text
 /// with multi-byte characters the carets may extend past the excerpt's visual width (display-column alignment is not
 /// computed).
+#[cfg(test)]
 fn source_excerpt(
     sf: &SourceFile,
+    span: pura_span::Span,
+    locs: &mut LocationCache,
+) -> (String, String) {
+    source_excerpt_in(sf, 0, span, locs)
+}
+
+/// [`source_excerpt`] for a file starting at global `base`; `span` is file-local.
+fn source_excerpt_in(
+    sf: &SourceFile,
+    base: u32,
     span: pura_span::Span,
     locs: &mut LocationCache,
 ) -> (String, String) {
@@ -365,7 +677,7 @@ fn source_excerpt(
     while !src.is_char_boundary(lo) {
         lo -= 1;
     }
-    let (ls, le) = locs.line_bounds(sf, lo as u32);
+    let (ls, le) = locs.line_bounds(sf, base, lo as u32);
     let lo = lo.clamp(ls, le);
     let mut start = lo.saturating_sub(EXCERPT_BYTES / 2).max(ls);
     let mut end = (start + EXCERPT_BYTES).min(le);
@@ -398,23 +710,27 @@ fn source_excerpt(
 /// Renders one failure as `<prefix>: <failure>`, adding the source location **only** when the source map provides one
 /// — never fabricating a location. The location (`file:line:col`) is exact; the source line is shown as a bounded
 /// excerpt ([`source_excerpt`]).
-fn render_located(
+fn render_located<S: Locate + ?Sized>(
     prefix: &str,
     e: &VmError,
     source_map: &SourceMap,
-    sf: &SourceFile,
+    sources: &S,
     locs: &mut LocationCache,
     err: &mut dyn Write,
 ) -> std::io::Result<()> {
     if let Some((func, pc)) = error_location(e) {
         if let Some(span) = source_map.span(FuncIdx(func), pc as usize) {
-            let lc = locs.line_col(sf, span.lo);
-            let (excerpt, caret) = source_excerpt(sf, span, locs);
-            return writeln!(
-                err,
-                "{prefix}: {e}\n  --> {}:{}:{}\n   | {excerpt}\n   | {caret}",
-                sf.name, lc.line, lc.col
-            );
+            // The span is global: find its file, then work in that file's offsets.
+            if let Some((base, sf)) = sources.locate_global(span.lo) {
+                let local = pura_span::Span::new(span.lo - base, span.hi.saturating_sub(base));
+                let lc = locs.line_col(sf, base, local.lo);
+                let (excerpt, caret) = source_excerpt_in(sf, base, local, locs);
+                return writeln!(
+                    err,
+                    "{prefix}: {e}\n  --> {}:{}:{}\n   | {excerpt}\n   | {caret}",
+                    sf.name, lc.line, lc.col
+                );
+            }
         }
     }
     // No source location available (e.g. a resource limit, or no mapping) — do not fabricate one.
@@ -600,7 +916,7 @@ mod report_tests {
             );
             // The location metadata stays exact.
             let mut locs = LocationCache::default();
-            assert_eq!(locs.line_col(&sf, lo).col, at + 1);
+            assert_eq!(locs.line_col(&sf, 0, lo).col, at + 1);
         }
     }
 

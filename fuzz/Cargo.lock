@@ -81,6 +81,17 @@ name = "pura-bytecode"
 version = "0.0.0"
 
 [[package]]
+name = "pura-compile"
+version = "0.0.0"
+dependencies = [
+ "pura-ast",
+ "pura-bytecode",
+ "pura-diagnostics",
+ "pura-sema",
+ "pura-span",
+]
+
+[[package]]
 name = "pura-diagnostics"
 version = "0.0.0"
 dependencies = [
@@ -93,6 +104,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "pura-bytecode",
+ "pura-compile",
  "pura-lexer",
  "pura-modules",
  "pura-parser",

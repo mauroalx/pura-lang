@@ -13,7 +13,7 @@ external dependency is contained.
 | Confined resolution | `openat2` with `RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS \| RESOLVE_NO_MAGICLINKS \| RESOLVE_NO_XDEV`. The kernel resolves the whole path atomically: no component may be a symbolic link, a magic link, an escape above the root, or a mount crossing (bind mounts included). Concurrent substitution of any component is rejected at resolution time. No user-space check-then-use gap exists. |
 | Inspection before any I/O open | The first descriptor is opened with `O_PATH \| O_NOFOLLOW`. `O_PATH` does not open the file, so a FIFO cannot block and no device is opened. `fstat` must report a regular file. Under this flag combination a trailing symbolic link yields a descriptor *to the link*, not `ELOOP`, so the type check is what rejects it. |
 | Identity-preserving read access | The validated descriptor is reopened for reading through the process's own descriptor directory, `/proc/self/fd/<n>`. That reaches the already validated file object instead of resolving the source path again. See [procfs reopening](#procfs-reopening). |
-| Bounded reads | At most `max_bytes + 1` bytes are read. More than `max_bytes` is "too large". A file growing during the read cannot exceed the bound. |
+| Bounded reads | At most `max_bytes + 1` bytes are read. More than `max_bytes` is "too large". A file growing during the read cannot exceed the bound. The buffer is not sized from the file size reported at inspection; it grows by doubling, clamped to `max_bytes + 1`, and a failed allocation fails closed. The returned buffer is shrunk to its length, so the retained memory is the bytes read. The transient peak is at most the old plus the new capacity (at most 1.5 × (`max_bytes` + 1)), plus a fixed 8 KiB read chunk. |
 | Bounded retries | Only `EAGAIN` and `EINTR` are retried. One acquisition (resolve, inspect, reopen, verify and read together) gets at most 2 retries in total, so one step runs at most 3 times. One provider instance gets at most 64 retries over its lifetime. Exhausted retries fail closed. |
 | Fail closed | Without `openat2` (Linux before 5.6, or a seccomp policy that blocks it) or without a verified procfs, acquiring the provider fails. Nothing ever falls back to unconfined path access. |
 
@@ -26,9 +26,11 @@ acquired:
    and the procfs root directory (inode 1).
 2. `self/fd` is opened beneath it with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`, so it stays in the
    same procfs mount. It must also be on procfs.
-3. A probe through that directory must reach one of this process's own descriptors, with the same device and inode.
-   This rejects a descriptor table that is not this process's own, for example a procfs instance of another PID
-   namespace.
+3. A probe through that directory must reach an object only this process holds: an anonymous memory file created for
+   the probe (`memfd_create`, close-on-exec, never passed on), whose inode exists in no other descriptor table. The
+   same device and inode under the probe's number proves the table is this process's own. A shared object (such as
+   the `/proc` directory) would not prove it, because another process may hold that object under the same number,
+   for example in another PID namespace's procfs.
 
 For each source, the name looked up in that directory is the decimal number of the validated descriptor. It is a
 single component built from an integer and never from source text. The validated descriptor stays open until the
@@ -107,7 +109,9 @@ containers and under seccomp. Unsupported platforms never affect the platform-in
 - **Containment:** no type, flag or raw descriptor of the library appears in any public interface. The provider's
   public API uses the resolver's own `PackageSource`/`EntrySource` traits and standard-library types. The dependency
   can be replaced without any change to language semantics.
-- **Enforcement:** `scripts/check-deps.sh` (run in CI and by `scripts/validate.sh`) fails on:
+- **Enforcement:** the single policy file `scripts/dependency-policy.json` is enforced by `scripts/check-deps.py`
+  (through `scripts/check-deps.sh`, run in CI and by `scripts/validate.sh`). It fails closed when the dependency graph
+  cannot be read, and it fails on:
   - any registry package outside the exact allowlist (name, version, checksum);
   - any crate other than this one depending on `rustix`;
   - any registry dependency of a core crate, for any target;

@@ -38,7 +38,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (pinned 2026-11-29; Dependabot-maintained)
       - run: cargo check --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: dependency gate (exact allowlist, core sovereignty)
+      - name: fetch the locked dependencies (checksummed versions only)
+        run: cargo fetch --locked
+      - name: dependency gate (policy, core sovereignty, per-target activation)
         run: bash scripts/check-deps.sh
 
   test:

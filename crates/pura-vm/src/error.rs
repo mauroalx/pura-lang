@@ -15,6 +15,8 @@ use pura_bytecode::ValTy;
 pub enum VmError {
     /// The module has no executable entry point (`main`).
     NoEntryPoint,
+    /// More than one plain function is named `main`: the application entry point is ambiguous.
+    AmbiguousEntryPoint { count: u32 },
     /// A function's register window exceeds the allowed frame size (checked **before** allocation).
     FrameTooLarge { func: u32, requested: u32, max: u32 },
     /// The call stack grew past the allowed depth.
@@ -87,8 +89,12 @@ pub enum VmError {
         expected: ValTy,
         found: ValTy,
     },
-    /// The entry point (`main`) does not have the required `() -> Unit` signature.
-    BadEntryPointSignature { arity: u16, ret: ValTy },
+    /// The entry point (`main`) does not have the required non-generic `() -> Unit` signature.
+    BadEntryPointSignature {
+        arity: u16,
+        ret: ValTy,
+        generic: bool,
+    },
     /// The entry point (`main`) is not a plain function (a closure body cannot be an entry point).
     BadEntryPointKind,
     /// An indirect call's callee register does not hold a function value (`found` is its runtime type), or
@@ -262,6 +268,7 @@ impl VmError {
             | E::ResourceTableExhausted { .. } => TerminationClass::ResourceLimit,
             E::Panicked(r) => r.class(),
             E::NoEntryPoint
+            | E::AmbiguousEntryPoint { .. }
             | E::UninitializedRegister { .. }
             | E::TypeError { .. }
             | E::NativeNotFound { .. }
@@ -398,10 +405,17 @@ impl fmt::Display for VmError {
                 ty_name(*found),
                 ty_name(*expected)
             ),
-            E::BadEntryPointSignature { arity, ret } => write!(
+            E::BadEntryPointSignature {
+                generic: true, ..
+            } => write!(f, "entry point `main` must not be generic"),
+            E::BadEntryPointSignature { arity, ret, .. } => write!(
                 f,
                 "entry point `main` must be `() -> Unit`, found arity {arity} returning {}",
                 ty_name(*ret)
+            ),
+            E::AmbiguousEntryPoint { count } => write!(
+                f,
+                "ambiguous entry point: {count} plain functions are named `main`"
             ),
             E::InstanceNotFound { func, pc } => write!(
                 f,
@@ -538,7 +552,14 @@ mod tests {
             VmError::BadEntryPointSignature {
                 arity: 1,
                 ret: ValTy::Int,
+                generic: false,
             },
+            VmError::BadEntryPointSignature {
+                arity: 0,
+                ret: ValTy::Unit,
+                generic: true,
+            },
+            VmError::AmbiguousEntryPoint { count: 2 },
             VmError::UnsupportedGenerics {
                 what: "generic entry point",
             },

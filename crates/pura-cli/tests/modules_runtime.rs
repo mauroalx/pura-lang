@@ -1,0 +1,542 @@
+//! Multi-module programs end to end, through the real `pura run` path: real directory trees read by the Linux source
+//! provider, module resolution, whole-program analysis, lowering, verification and execution. Each test checks a
+//! relation across features, against program output, diagnostics and exit status.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use pura_cli::{compile_path_to_bytecode, exit, run_path_with, RunArgs, RunOptions};
+
+static SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// A project tree in a fresh directory under the system temporary directory, removed on drop.
+struct Tree(PathBuf);
+
+impl Tree {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let base = fs::canonicalize(std::env::temp_dir()).expect("temp");
+        let root = base.join(format!(
+            "pura-modrt-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).expect("create");
+        assert!(fs::canonicalize(&root)
+            .expect("canonical")
+            .starts_with(&base));
+        let t = Tree(root);
+        for (p, s) in files {
+            t.write(p, s);
+        }
+        t
+    }
+    fn write(&self, rel: &str, src: &str) {
+        let p = self.0.join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("dirs");
+        fs::write(p, src).expect("write");
+    }
+    fn path(&self, rel: &str) -> String {
+        self.0.join(rel).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+fn run_args(args: &RunArgs) -> Run {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_path_with(args, &mut out, &mut err, RunOptions::default());
+    Run {
+        code,
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err: String::from_utf8_lossy(&err).into_owned(),
+    }
+}
+
+fn run(t: &Tree, entry: &str) -> Run {
+    run_args(&RunArgs {
+        path: t.path(entry),
+        ..RunArgs::default()
+    })
+}
+
+fn ok(r: &Run) -> &str {
+    assert_eq!(r.code, exit::SUCCESS, "stderr: {}", r.err);
+    &r.out
+}
+
+#[test]
+fn one_declaration_through_absolute_relative_reexported_and_wildcard_paths() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import geo.shapes\nimport geo.util\nfrom geo.shapes import area\nfrom geo.util import *\n\
+             fn main() {\n    print(shapes.area(2, 3), area(2, 3), util.twice(1), surface(1, 1))\n    \
+             print(shapes.area == area)\n}\n",
+        ),
+        (
+            "geo/shapes.pr",
+            "pub fn area(w: Int, h: Int) -> Int {\n    return w * h\n}\n",
+        ),
+        (
+            "geo/util.pr",
+            "from .shapes import area\npub from geo.shapes import area as surface\n\
+             pub fn twice(n: Int) -> Int {\n    return area(n, 2)\n}\n",
+        ),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "6 6 2 1\ntrue\n");
+}
+
+#[test]
+fn a_diamond_runs_one_shared_declaration() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import b\nimport c\nfn main() {\n    print(b.f() + c.g())\n}\n",
+        ),
+        (
+            "b.pr",
+            "import d\npub fn f() -> Int {\n    return d.base() + 1\n}\n",
+        ),
+        (
+            "c.pr",
+            "import d\npub fn g() -> Int {\n    return d.base() + 2\n}\n",
+        ),
+        (
+            "d.pr",
+            "pub const K: Int = 10\npub fn base() -> Int {\n    return K\n}\n",
+        ),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "23\n");
+}
+
+#[test]
+fn same_named_declarations_in_several_modules_and_packages_stay_distinct() {
+    // `P`, `f` and `main` exist in the entry, in two application modules and in a library module named like one of
+    // them. Every one keeps its own identity through lowering: the right body runs, and chunk names are injective.
+    let app = Tree::new(&[
+        (
+            "main.pr",
+            "import a\nimport b\nimport @ext.a as xa\n\
+             record P { v: Int }\nfn f() -> Int {\n    return 0\n}\n\
+             fn main() {\n    print(f(), a.f(), b.f(), xa.f())\n    print(a.P { v: 1 } == a.P { v: 1 })\n    \
+             let p = P { v: 5 }\n    print(p.v)\n    a.main()\n}\n",
+        ),
+        (
+            "a.pr",
+            "pub record P { v: Int }\npub fn f() -> Int {\n    return 1\n}\npub fn main() {\n    print(\"a.main\")\n}\n",
+        ),
+        ("b.pr", "pub fn f() -> Int {\n    return 2\n}\n"),
+    ]);
+    let lib = Tree::new(&[("a.pr", "pub fn f() -> Int {\n    return 3\n}\n")]);
+    let args = RunArgs {
+        path: app.path("main.pr"),
+        package_root: None,
+        roots: vec![("ext".to_string(), lib.0.to_string_lossy().into_owned())],
+    };
+    let r = run_args(&args);
+    assert_eq!(ok(&r), "0 1 2 3\ntrue\n5\na.main\n");
+    let bytes = compile_path_to_bytecode(&args, RunOptions::default()).expect("compiles");
+    let m = pura_bytecode::decode(&bytes).expect("decodes");
+    let mut names: Vec<&str> = m
+        .functions
+        .iter()
+        .filter(|f| f.kind == pura_bytecode::FunctionKind::Plain)
+        .map(|f| f.name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "$app:a.f",
+            "$app:a.main",
+            "$app:b.f",
+            "ext:a.f",
+            "f",
+            "main"
+        ]
+    );
+}
+
+#[test]
+fn generic_functions_and_records_instantiate_across_modules() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import box\nimport u1\nimport u2\n\
+             fn sum(a: box.Box<Int>, b: box.Box<Int>) -> Int {\n    return a.v + b.v\n}\n\
+             fn main() {\n    print(sum(u1.make(), u2.make()))\n    print(box.unwrap::<Int>(u1.make()))\n    \
+             print(box.unwrap::<String>(box.Box { v: \"s\" }))\n    print(u1.make() == u2.make())\n}\n",
+        ),
+        (
+            "box.pr",
+            "pub record Box<T> { v: T }\npub fn unwrap<T>(b: Box<T>) -> T {\n    return b.v\n}\n",
+        ),
+        ("u1.pr", "import box\npub fn make() -> box.Box<Int> {\n    return box.Box { v: 1 }\n}\n"),
+        ("u2.pr", "from box import Box\npub fn make() -> Box<Int> {\n    return Box { v: 1 }\n}\n"),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "2\n1\ns\ntrue\n");
+}
+
+#[test]
+fn imported_enums_constants_patterns_and_function_values() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import s\nfrom s import Shape, LIMIT\n\
+             fn area(x: Shape) -> Int {\n    return match x {\n        Circle(r) => r * 3,\n        Square(w) => w * w,\n    }\n}\n\
+             fn main() {\n    print(area(s.Shape::Circle(2)), area(Shape::Square(3)))\n    \
+             match 7 {\n        s.LIMIT => print(\"limit\"),\n        _ => print(\"other\"),\n    }\n    \
+             let f = s.inc\n    let g: fn(Int) -> Int = s.inc\n    print(f(LIMIT), g(1))\n}\n",
+        ),
+        (
+            "s.pr",
+            "pub enum Shape { Circle(Int), Square(Int) }\npub const LIMIT: Int = 7\n\
+             pub fn inc(x: Int) -> Int {\n    return x + 1\n}\n",
+        ),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "6 9\nlimit\n8 2\n");
+}
+
+#[test]
+fn closures_from_imported_functions_keep_their_captures() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import k\nfn main() {\n    let add5 = k.adder(5)\n    let twice = k.compose(add5, add5)\n    \
+             print(add5(1), twice(1))\n    var n = 0\n    let bump = fn() { n = n + 1 }\n    k.call3(bump)\n    print(n)\n}\n",
+        ),
+        (
+            "k.pr",
+            "pub fn adder(n: Int) -> fn(Int) -> Int {\n    return fn(x: Int) -> Int { return x + n }\n}\n\
+             pub fn compose(f: fn(Int) -> Int, g: fn(Int) -> Int) -> fn(Int) -> Int {\n    \
+             return fn(x: Int) -> Int { return g(f(x)) }\n}\n\
+             pub fn call3(f: fn() -> Unit) {\n    f()\n    f()\n    f()\n}\n",
+        ),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "6 11\n3\n");
+}
+
+#[test]
+fn optional_and_fallible_values_and_error_propagation_cross_modules() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import p\nfn twice(s: String) -> Result<Int, Error> {\n    let d = p.digit(s)?\n    return Ok(d * 2)\n}\n\
+             fn first_even(x: Int) -> Option<Int> {\n    let h = p.half(x)?\n    return Some(h)\n}\n\
+             fn main() {\n    print(twice(\"7\"))\n    print(twice(\"x\"))\n    print(first_even(4), first_even(3))\n}\n",
+        ),
+        (
+            "p.pr",
+            "pub fn digit(s: String) -> Result<Int, Error> {\n    if s == \"7\" {\n        return Ok(7)\n    }\n    \
+             return Err(error(\"not a digit\"))\n}\n\
+             pub fn half(x: Int) -> Option<Int> {\n    if x % 2 == 0 {\n        return Some(x / 2)\n    }\n    return None\n}\n",
+        ),
+    ]);
+    let r = run(&t, "main.pr");
+    let out = ok(&r);
+    assert!(out.starts_with("Result::Ok(14)\nResult::Err("), "{out}");
+    assert!(out.contains("not a digit"), "{out}");
+    assert!(out.ends_with("Option::Some(2) Option::None\n"), "{out}");
+}
+
+#[test]
+fn prelude_shadowing_is_local_to_its_module_at_run_time() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import mine\nimport std_user\nfn main() {\n    print(mine.make().v)\n    print(std_user.get())\n}\n",
+        ),
+        (
+            "mine.pr",
+            "pub record Option { v: Int }\npub fn make() -> Option {\n    return Option { v: 41 }\n}\n",
+        ),
+        ("std_user.pr", "pub fn get() -> Option<Int> {\n    return Some(1)\n}\n"),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "41\nOption::Some(1)\n");
+    // A shadowing module meeting an intrinsic value through an imported nested type: E0050, in that module's file.
+    let bad = Tree::new(&[
+        ("main.pr", "import mine\nfn main() {\n    mine.use_it()\n}\n"),
+        (
+            "mine.pr",
+            "import std_user\nrecord Option { v: Int }\npub fn use_it() {\n    let b = std_user.boxed()\n}\n",
+        ),
+        (
+            "std_user.pr",
+            "pub record Box<T> { v: T }\npub fn boxed() -> Box<Option<Int>> {\n    let n: Option<Int> = None\n    \
+             return Box { v: n }\n}\n",
+        ),
+    ]);
+    let r = run(&bad, "main.pr");
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(
+        r.err.contains("E0050") && r.err.contains("mine.pr:4:"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn cleanups_run_in_order_across_module_boundaries() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import w\nfn main() {\n    defer print(\"main exit\")\n    w.work(\"a\")\n    print(\"after\")\n}\n",
+        ),
+        (
+            "w.pr",
+            "pub fn work(tag: String) {\n    defer print(\"work cleanup\", tag)\n    inner()\n    print(\"work body\")\n}\n\
+             fn inner() {\n    defer print(\"inner cleanup\")\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        ok(&run(&t, "main.pr")),
+        "inner cleanup\nwork body\nwork cleanup a\nafter\nmain exit\n"
+    );
+}
+
+#[test]
+fn runtime_failures_are_located_in_the_file_that_failed() {
+    // Two modules whose failing expressions sit at the same position of their own files: each report names its file.
+    let src = "pub fn fail(z: Int) -> Int {\n    return 10 / z\n}\n";
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import a\nimport b\nfn main() {\n    print(b.fail(0))\n}\n",
+        ),
+        ("a.pr", src),
+        ("b.pr", src),
+    ]);
+    let r = run(&t, "main.pr");
+    assert_eq!(r.code, exit::RUNTIME_ERROR);
+    let b = t.path("b.pr");
+    assert!(r.err.contains(&format!("--> {b}:2:12")), "{}", r.err);
+    assert!(!r.err.contains("a.pr"), "{}", r.err);
+    // A failure inside a closure created by an imported generic function, and inside a cleanup.
+    let t2 = Tree::new(&[
+        (
+            "main.pr",
+            "import g\nfn main() {\n    let f = g.divider::<Int>(0)\n    print(f(1))\n}\n",
+        ),
+        (
+            "g.pr",
+            "pub fn divider<T>(z: Int) -> fn(Int) -> Int {\n    return fn(x: Int) -> Int { return x / z }\n}\n",
+        ),
+    ]);
+    let r2 = run(&t2, "main.pr");
+    assert_eq!(r2.code, exit::RUNTIME_ERROR);
+    assert!(
+        r2.err.contains(&format!("--> {}:2:", t2.path("g.pr"))),
+        "{}",
+        r2.err
+    );
+}
+
+#[test]
+fn compile_diagnostics_name_the_module_file() {
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "from a import *\nfrom b import *\nfn main() {\n    print(f())\n}\n",
+        ),
+        ("a.pr", "pub fn f() -> Int {\n    return 1\n}\n"),
+        (
+            "b.pr",
+            "pub fn f() -> Int {\n    return 2\n}\nfn broken() {\n    let x: Int = \"s\"\n}\n",
+        ),
+    ]);
+    let r = run(&t, "main.pr");
+    assert_eq!(r.code, exit::COMPILE_ERROR);
+    assert!(
+        r.err.contains(&format!("{}:5:", t.path("b.pr"))),
+        "{}",
+        r.err
+    );
+    assert!(
+        r.err.contains("E0047") && r.err.contains(&format!("{}:4:", t.path("main.pr"))),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn compiled_bytecode_is_deterministic_and_independent_of_location() {
+    let files: [(&str, &str); 3] = [
+        (
+            "app/main.pr",
+            "import lib.m\nfn main() {\n    print(m.f(2))\n}\n",
+        ),
+        (
+            "lib/m.pr",
+            "import .n\npub fn f(x: Int) -> Int {\n    return n.g(x) * 2\n}\n",
+        ),
+        (
+            "lib/n.pr",
+            "pub fn g(x: Int) -> Int {\n    return x + 1\n}\n",
+        ),
+    ];
+    let one = Tree::new(&files);
+    // The same project created in another directory, files written in reverse order.
+    let mut rev = files;
+    rev.reverse();
+    let two = Tree::new(&rev);
+    let args = |t: &Tree| RunArgs {
+        path: t.path("app/main.pr"),
+        package_root: Some(t.0.to_string_lossy().into_owned()),
+        roots: Vec::new(),
+    };
+    let a = compile_path_to_bytecode(&args(&one), RunOptions::default()).expect("compiles");
+    let b = compile_path_to_bytecode(&args(&one), RunOptions::default()).expect("compiles");
+    let c = compile_path_to_bytecode(&args(&two), RunOptions::default()).expect("compiles");
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    // Decoded execution equals direct execution.
+    let m = pura_bytecode::decode(&a).expect("decode");
+    let host = pura_vm::NativeHost::standard();
+    let reg = host.registry();
+    let v = pura_bytecode::verify(&m, &reg).expect("verify");
+    let mut out = Vec::new();
+    pura_vm::run(&v, &host, &mut out, &pura_vm::Limits::default()).expect("run");
+    assert_eq!(String::from_utf8(out).expect("utf8"), "6\n");
+    assert_eq!(ok(&run_args(&args(&one))), "6\n");
+}
+
+// ---- entry file and roots -----------------------------------------------------------------------------------------
+
+#[test]
+fn legacy_entry_names_and_working_directory_independence() {
+    let t = Tree::new(&[
+        ("Teste.pr", "fn main() {\n    print(\"T\")\n}\n"),
+        (
+            "dir with space/hello-world.pr",
+            "fn main() {\n    print(\"H\")\n}\n",
+        ),
+    ]);
+    assert_eq!(ok(&run(&t, "Teste.pr")), "T\n");
+    assert_eq!(ok(&run(&t, "dir with space/hello-world.pr")), "H\n");
+    // The entry relative to another working directory gives the same output and the same display names.
+    let rel = pathdiff(&t.0.join("Teste.pr"));
+    assert_eq!(
+        ok(&run_args(&RunArgs {
+            path: rel,
+            ..RunArgs::default()
+        })),
+        "T\n"
+    );
+}
+
+/// `path` relative to the current directory (`../..` steps from it), so the run does not depend on an absolute
+/// spelling.
+fn pathdiff(path: &Path) -> String {
+    let cwd = fs::canonicalize(std::env::current_dir().expect("cwd")).expect("canonical cwd");
+    let depth = cwd.components().count() - 1;
+    let mut s = "../".repeat(depth);
+    let rest: PathBuf = path.components().skip(1).collect();
+    s.push_str(&rest.to_string_lossy());
+    s
+}
+
+#[test]
+fn entry_file_input_errors_keep_their_exit_status() {
+    let t = Tree::new(&[("ok.pr", "fn main() {}\n")]);
+    // Missing file: the operating system's wording, as before.
+    let r = run(&t, "missing.pr");
+    assert_eq!(r.code, exit::INPUT_ERROR);
+    assert_eq!(
+        r.err,
+        format!(
+            "error: cannot read `{}`: No such file or directory (os error 2)\n",
+            t.path("missing.pr")
+        )
+    );
+    // Missing directory.
+    let r = run(&t, "nodir/x.pr");
+    assert_eq!(r.code, exit::INPUT_ERROR);
+    assert!(r.err.contains("No such file or directory"), "{}", r.err);
+    // Invalid UTF-8: the legacy message.
+    fs::write(t.0.join("bad.pr"), [0xff, 0xfe]).expect("write");
+    let r = run(&t, "bad.pr");
+    assert_eq!(
+        (r.code, r.err.as_str()),
+        (
+            exit::INPUT_ERROR,
+            format!("error: `{}` is not valid UTF-8\n", t.path("bad.pr")).as_str()
+        )
+    );
+    // A directory named like a source file.
+    fs::create_dir(t.0.join("d.pr")).expect("dir");
+    let r = run(&t, "d.pr");
+    assert_eq!(r.code, exit::INPUT_ERROR);
+    assert!(r.err.contains("directory"), "{}", r.err);
+}
+
+#[test]
+fn a_symbolic_link_entry_is_rejected_and_its_target_runs() {
+    let t = Tree::new(&[("real.pr", "fn main() {\n    print(1)\n}\n")]);
+    std::os::unix::fs::symlink(t.0.join("real.pr"), t.0.join("link.pr")).expect("symlink");
+    let r = run(&t, "link.pr");
+    assert_eq!(r.code, exit::INPUT_ERROR, "{}", r.err);
+    assert!(r.err.contains("symbolic link"), "{}", r.err);
+    assert_eq!(r.out, "");
+    // The actual file path works.
+    assert_eq!(ok(&run(&t, "real.pr")), "1\n");
+    // A package root spelled through a symbolic link is acquired as given (authorized root acquisition).
+    std::os::unix::fs::symlink(&t.0, t.0.with_extension("alias")).expect("dir symlink");
+    let via = t.0.with_extension("alias");
+    let r = run_args(&RunArgs {
+        path: via.join("real.pr").to_string_lossy().into_owned(),
+        ..RunArgs::default()
+    });
+    let _ = fs::remove_file(&via);
+    assert_eq!(ok(&r), "1\n");
+}
+
+#[test]
+fn the_package_root_bounds_the_entry_and_its_imports() {
+    let t = Tree::new(&[
+        (
+            "proj/app/main.pr",
+            "import geo\nfn main() {\n    print(geo.k())\n}\n",
+        ),
+        ("proj/geo.pr", "pub fn k() -> Int {\n    return 4\n}\n"),
+        ("outside.pr", "fn main() {}\n"),
+    ]);
+    let r = run_args(&RunArgs {
+        path: t.path("proj/app/main.pr"),
+        package_root: Some(t.path("proj")),
+        roots: Vec::new(),
+    });
+    assert_eq!(ok(&r), "4\n");
+    // An entry outside the package root is refused.
+    let r = run_args(&RunArgs {
+        path: t.path("outside.pr"),
+        package_root: Some(t.path("proj")),
+        roots: Vec::new(),
+    });
+    assert_eq!(r.code, exit::INPUT_ERROR);
+    assert!(r.err.contains("not inside the package root"), "{}", r.err);
+    // A module reached through a symbolic link beneath the root is rejected.
+    std::os::unix::fs::symlink(t.0.join("proj/geo.pr"), t.0.join("proj/app/geo.pr"))
+        .expect("symlink");
+    let r = run(&t, "proj/app/main.pr");
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(
+        r.err.contains("M0005") && r.err.contains("symbolic link"),
+        "{}",
+        r.err
+    );
+}

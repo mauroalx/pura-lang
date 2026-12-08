@@ -3688,7 +3688,14 @@ impl Analyzer {
                     .ret
                     .as_ref()
                     .map_or(Ty::Unit, |t| self.resolve_type(t));
-                if !first.params.is_empty() || ret != Ty::Unit {
+                if !first.generic_params.is_empty() {
+                    // The application entry point is never generic.
+                    self.error(
+                        codes::MAIN_SIGNATURE,
+                        "`main` must not be generic: it takes no type parameters, no parameters and returns `Unit`",
+                        first.name.span,
+                    );
+                } else if !first.params.is_empty() || ret != Ty::Unit {
                     self.error(
                         codes::MAIN_SIGNATURE,
                         "`main` must take no parameters and return `Unit`",

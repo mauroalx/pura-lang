@@ -36,6 +36,17 @@ Run it:
 target/release/pura run hello.pr
 ```
 
+A program can span several files. `pura run main.pr` treats the entry file's directory as the application root;
+`--package-root DIR` names another root, and `--root ALIAS=DIR` adds a library package imported as `@ALIAS`:
+
+```sh
+target/release/pura run app/main.pr --package-root .
+```
+
+Sources are read only beneath their root and never through a symbolic link: if the entry file is itself a symbolic
+link, run the file it points to by its own path (for example `pura run "$(readlink -f link.pr)"`). Reading sources
+needs Linux on x86-64 or 64-bit ARM; on other systems `pura run` reports that no safe source access is available.
+
 ## What the language supports today
 
 - **Values:** `Int` (64-bit, checked arithmetic), `Float` (IEEE-754), `Bool`, `String` (literals), and `Unit`.

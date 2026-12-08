@@ -7,7 +7,7 @@
 mod corpus;
 
 use pura_bytecode::{decode, encode, verify, Instr, TypeRef};
-use pura_vm::{run, Limits, NativeHost, VmError};
+use pura_vm::{run, Limits, NativeHost};
 
 fn manifest_names(rel: &str) -> Vec<String> {
     let text = std::fs::read_to_string(corpus::repo_root().join(rel)).expect("manifest");
@@ -44,7 +44,7 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
 fn corpus_exercises_the_v5_and_v6_paths() {
     let (mut generic_defs, mut applied, mut open_tables, mut targs) = (0, 0, 0, 0);
     let (mut value_eq, mut value_cmp, mut composite_eq, mut open_constructions) = (0, 0, 0, 0);
-    let (mut verified, mut ran, mut rejected, mut refused) = (0, 0, 0, 0);
+    let (mut verified, mut ran, mut rejected) = (0, 0, 0);
     let (mut make_func, mut call_indirect, mut func_types) = (0, 0, 0);
     let (mut make_closure, mut get_capture, mut cell_ops, mut load_self) = (0, 0, 0, 0);
     let (mut generic_bodies, mut open_value_targs, mut cell_slots) = (0, 0, 0);
@@ -147,10 +147,6 @@ fn corpus_exercises_the_v5_and_v6_paths() {
                 verified += 1;
                 match run(&v, &host, &mut std::io::sink(), &Limits::default()) {
                     Ok(_) => ran += 1,
-                    Err(VmError::UnsupportedGenerics { .. }) => {
-                        assert_eq!(name, "v6_generic_entry_point_unsupported.bc");
-                        refused += 1;
-                    }
                     Err(e) => panic!("{name}: run {e}"),
                 }
             }
@@ -185,7 +181,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     ] {
         assert!(n > 0, "the corpus has no {what}");
     }
-    assert_eq!((verified, ran, rejected, refused), (42, 41, 1, 1));
+    assert_eq!((verified, ran, rejected), (41, 41, 1));
 }
 
 /// Every malformed or boundary seed reaches the boundary it targets and is decided there for the intended
@@ -196,7 +192,7 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
     let host = NativeHost::conformance();
     let reg = host.registry();
     let seeds = corpus::malformed();
-    assert_eq!(seeds.len(), 25);
+    assert_eq!(seeds.len(), 27);
     for (name, bytes, expect) in seeds {
         match (decode(&bytes), expect) {
             (Err(e), corpus::Expect::Decode(want)) => {
@@ -206,6 +202,14 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
                 assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
                 match verify(&m, &reg) {
                     Ok(_) => assert_eq!(want, "none", "{name}: accepted"),
+                    Err(e) => assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}"),
+                }
+            }
+            (Ok(m), corpus::Expect::Run(want)) => {
+                assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
+                let v = verify(&m, &reg).unwrap_or_else(|e| panic!("{name}: verify {e:?}"));
+                match run(&v, &host, &mut std::io::sink(), &Limits::default()) {
+                    Ok(_) => panic!("{name}: admitted"),
                     Err(e) => assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}"),
                 }
             }

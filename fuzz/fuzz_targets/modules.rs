@@ -3,7 +3,9 @@
 //! modules and one library, all taken from the input. Reaches path normalization, relative and aliased paths, discovery,
 //! cycle detection and every resolution budget; then, for a resolved acyclic program, name binding (imports, aliases,
 //! qualified names, re-exports, wildcard tiers, visibility), per-module prelude shadowing and the semantic checks over
-//! all modules (small limits keep each run fast). Must never panic, hang or exceed its budgets. Does not reach any
+//! all modules; then, for an analyzed program, constant evaluation, lowering into one bytecode module, verification
+//! and execution under small explicit budgets (steps, frames, call depth, equality and resolution work), with output
+//! discarded. Small limits keep each run fast. Must never panic, hang or exceed its budgets. Does not reach any
 //! filesystem: the production source providers are not exercised here.
 //!
 //! Input layout: chunks separated by NUL bytes. Chunk 0 is the entry source. Every later chunk is `path\nsource`, where
@@ -13,6 +15,7 @@ use pura_modules::{
     resolve, AliasRecord, EntryInput, MemoryEntry, MemoryPackage, PackageId, PackageRecord,
     ResolutionLimits, ResolvedProgramInput,
 };
+use pura_compile::{evaluate_program_consts_with_budget, lower_program_with_budget, CompileUnit};
 use pura_sema::{analyze_modules, AnalysisOptions, BindingLimits, UnitInput};
 
 fuzz_target!(|data: &[u8]| {
@@ -106,6 +109,33 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(a.model.is_some(), !a.diagnostics.has_errors());
         if let Some(m) = &a.model {
             assert!(m.binding_work_used() <= 4096 && m.lookup_work_used() <= 4096);
+            // Lowering, verification and bounded execution of the whole program.
+            let cunits: Vec<CompileUnit<'_>> = units
+                .iter()
+                .map(|u| CompileUnit { canonical: &u.canonical, is_entry: u.is_entry, program: u.program })
+                .collect();
+            let consts = evaluate_program_consts_with_budget(&cunits, m, 100);
+            if consts.diagnostics.has_errors() {
+                return;
+            }
+            let low = lower_program_with_budget(&cunits, m, &consts, "main.pr", 100);
+            if low.diagnostics.has_errors() {
+                return;
+            }
+            // The compiler's output must always verify.
+            let host = pura_vm::NativeHost::standard();
+            let reg = host.registry();
+            let v = pura_bytecode::verify(&low.module, &reg).expect("compiler output verifies");
+            let limits = pura_vm::Limits {
+                max_steps: 20_000,
+                max_call_depth: 64,
+                max_frame_registers: 4096,
+                max_total_registers: 65_536,
+                max_eq_work: 1 << 14,
+                max_resolve_work: 1 << 14,
+                ..pura_vm::Limits::default()
+            };
+            let _ = pura_vm::run(&v, &host, &mut std::io::sink(), &limits);
         }
     }
 });

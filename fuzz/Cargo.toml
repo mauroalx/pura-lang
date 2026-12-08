@@ -25,6 +25,7 @@ pura-bytecode = { path = "../crates/pura-bytecode" }
 pura-vm = { path = "../crates/pura-vm" }
 pura-modules = { path = "../crates/pura-modules" }
 pura-sema = { path = "../crates/pura-sema" }
+pura-compile = { path = "../crates/pura-compile" }
 
 [profile.release]
 debug = 1

@@ -38,8 +38,9 @@ pub struct UnitInput<'a> {
 /// resolution-work dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingLimits {
-    /// Name associations: one per selective item and re-export; the export-table size per wildcard import and per
-    /// module alias (whose qualified names `m.x` are all bound); one per duplicate association examined.
+    /// Name associations created by imports: one per selective item and re-export (plus one per namespace bound); the
+    /// export-table size plus one per wildcard import and per module alias (whose qualified names `m.x` are all
+    /// bound); one per wildcard candidate examined. A module's own declarations are not charged.
     pub max_binding_work: u64,
     /// Candidates examined by lookups of names that are ambiguous at use, summed over every such lookup.
     pub max_lookup_work: u64,
@@ -392,9 +393,8 @@ fn bind_unit(
     // (as in a single module); here a clash with an imported strong name or an alias is E0046 / E0048.
     for (i, item) in unit.program.items.iter().enumerate() {
         let name = item_name(item);
-        if !b.charge(1, name.span) {
-            return sc;
-        }
+        // Own declarations are not charged: their number is bounded by the parsed source, and a program without imports
+        // must not pay binding work at all (single-file behavior is unchanged).
         if sc.aliases.contains_key(&name.name) {
             b.error(
                 codes::ALIAS_SHADOWED,

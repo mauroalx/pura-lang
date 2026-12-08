@@ -79,6 +79,20 @@ pub struct ModuleGraph {
     pub counters: (u64, u64, u64, u64, u64, u64),
     /// The most module-attached diagnostics held at once during discovery (evidence for the collection bound).
     pub peak_held_diagnostics: usize,
+    /// Why the entry file could not be loaded, when it could not (then no unit exists). A driver uses it to report
+    /// input errors distinctly from compilation errors.
+    pub entry_failure: Option<EntryFailure>,
+}
+
+/// Why the entry file could not be loaded.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EntryFailure {
+    /// The source provider refused or failed the read.
+    Source(SourceError),
+    /// The bytes are not valid UTF-8.
+    InvalidUtf8,
+    /// A resolution budget (source bytes, modules) was exceeded.
+    Limit,
 }
 
 impl ModuleGraph {
@@ -235,6 +249,7 @@ pub fn resolve(
         complete: false,
         counters: (0, 0, 0, 0, 0, 0),
         peak_held_diagnostics: 0,
+        entry_failure: None,
     };
     if let Err(e) = limits.validate() {
         diagnostics.push(module_error(
@@ -297,7 +312,7 @@ fn discover(
                 units: &mut Vec<ModuleUnit>,
                 col: &mut Collector,
                 next_node_id: &mut u32|
-     -> Result<usize, (&'static str, String, bool)> {
+     -> Result<usize, (&'static str, String, bool, EntryFailure)> {
         let allowance = budget.read_allowance();
         let read = match &id {
             ModuleId::Entry => input.entry.source.read(allowance),
@@ -308,7 +323,7 @@ fn discover(
         };
         let bytes = read.map_err(|e| {
             let (code, msg) = source_error(&e);
-            (code, msg, false)
+            (code, msg, false, EntryFailure::Source(e))
         })?;
         let n = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if n > allowance {
@@ -317,16 +332,23 @@ fn discover(
                 codes::RESOLUTION_LIMIT,
                 limit_message(Dimension::SourceBytes),
                 false,
+                EntryFailure::Limit,
             ));
         }
-        budget
-            .charge_source_bytes(n)
-            .map_err(|d| (codes::RESOLUTION_LIMIT, limit_message(d), true))?;
+        budget.charge_source_bytes(n).map_err(|d| {
+            (
+                codes::RESOLUTION_LIMIT,
+                limit_message(d),
+                true,
+                EntryFailure::Limit,
+            )
+        })?;
         let text = String::from_utf8(bytes).map_err(|_| {
             (
                 codes::INVALID_UTF8,
                 "source file is not valid UTF-8".to_string(),
                 false,
+                EntryFailure::InvalidUtf8,
             )
         })?;
         let display = display_of(input, &id);
@@ -337,6 +359,7 @@ fn discover(
                     codes::RESOLUTION_LIMIT,
                     limit_message(Dimension::SourceBytes),
                     true,
+                    EntryFailure::Limit,
                 )
             })?;
         let canonical = id.canonical_name();
@@ -345,6 +368,7 @@ fn discover(
                 codes::RESOLUTION_LIMIT,
                 limit_message(Dimension::SourceBytes),
                 true,
+                EntryFailure::Limit,
             ));
         };
         let parsed = parse_unit(sf, base, *next_node_id, diag_budget);
@@ -367,8 +391,10 @@ fn discover(
     };
 
     // The entry.
+    let mut entry_failure: Option<EntryFailure> = None;
     let entry_ok = match budget.charge_module() {
         Err(d) => {
+            entry_failure = Some(EntryFailure::Limit);
             col.tail.push(module_error(
                 codes::RESOLUTION_LIMIT,
                 limit_message(d),
@@ -390,8 +416,9 @@ fn discover(
                 known.push(Known::Loaded(i));
                 true
             }
-            Err((code, msg, _)) => {
+            Err((code, msg, _, why)) => {
                 col.tail.push(module_error(code, msg, Span::point(0)));
+                entry_failure = Some(why);
                 false
             }
         },
@@ -507,7 +534,7 @@ fn discover(
                 budget.release_failed_lookup();
                 known[next_ref as usize] = Known::Loaded(i);
             }
-            Err((code, msg, stop)) => {
+            Err((code, msg, stop, _)) => {
                 budget.commit_failed_lookup();
                 known[next_ref as usize] = Known::Failed(code, msg.clone());
                 if stop {
@@ -629,6 +656,7 @@ fn discover(
         complete,
         counters: budget.counters(),
         peak_held_diagnostics: col.peak,
+        entry_failure,
     }
 }
 
