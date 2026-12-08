@@ -954,6 +954,7 @@ unchanged.
 | distinct module lookups that failed | 64 |
 | import binding work (names bound by imports, wildcard expansion) | 1,048,576 |
 | name-binding bytes (bytes of imported names hashed, compared or bound in other modules) | 64 MiB |
+| declaration-name bytes (the qualified names of the declarations of imported modules, counted per copy, checked before analysis) | 64 MiB |
 | resolution work (paths, lookups, graph, lookups of ambiguous names) | 4,194,304 |
 
 An entry file over the per-file limit is an input error (exit status 66); an imported file over it is

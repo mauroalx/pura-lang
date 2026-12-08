@@ -55,7 +55,7 @@ These are reported as ``error: cannot read `<file>`: <reason>`` (or ``error: `<f
 - the entry is not a regular file: a directory (`source file rejected: directory`), a FIFO, a socket, a device,
   `/dev/stdin`, `/dev/fd/N` or a process substitution `<(…)` (rejected, never read or waited on);
 - the spelling requires a directory (`main.pr/`, `main.pr/.`, `.`, `..`: "the entry path must name a file; this spelling
-  names a directory") or is empty ("the entry path is empty");
+  requires a directory") or is empty ("the entry path is empty");
 - the entry path names a directory (`source file rejected: directory`) or another non-regular file;
 - the entry file is larger than 16 MiB (`the file exceeds the source size limit (module:M0008)`);
 - the entry file is not inside the `--package-root` directory, or its path beneath the root is not made of plain names

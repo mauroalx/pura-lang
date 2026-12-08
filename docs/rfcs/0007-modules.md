@@ -295,6 +295,7 @@ are rejected, never clamped). `pura run` uses the defaults.
 | distinct module lookups that failed | 64 | 4,096 |
 | import binding work (name associations, wildcard expansion) | 1,048,576 | 16,777,216 |
 | name-binding bytes (bytes of names propagated into other modules' scopes) | 64 MiB | 1 GiB |
+| declaration-name bytes (program-wide names `<module>.<name>` of non-entry declarations, per copy the compiler keeps) | 64 MiB | 1 GiB |
 | resolution work (normalization, lookups, graph, ambiguous-name lookups) | 4,194,304 | 67,108,864 |
 
 The existing compilation-wide diagnostic budget (100) applies to the whole program, not to each module.

@@ -71,6 +71,16 @@ Compatibility for existing single-file programs:
 - `--root` aliases that the resolver rejects are reported (`module:M0010`) without opening their directories.
 - An entry spelling that requires a directory (`main.pr/`, `main.pr/.`, `.`, `..`) or is empty is an input error
   (exit status 66); a symbolic-link entry is refused without advising to follow it.
+- A declaration of a module other than the entry is named `<module>.<name>` throughout compilation; a long module
+  path times many declarations could make that cost far more memory than the source. A new resolution limit,
+  **declaration-name bytes** (default 64 MiB, ceiling 1 GiB), is checked before analysis starts (`module:M0008`).
+- The tool that produces encoded bytecode checks that the module it produced loads under the decoder's limits, and
+  reports it otherwise instead of returning bytecode that could not be loaded.
+- Limits passed directly to the multi-module analysis are validated like the resolver's (`module:M0010` outside
+  `[1, ceiling]`).
+- `--root` configurations are validated as a whole (aliases, duplicates, counts) before any library root is opened.
+- The inference error for a prelude constructor no longer suggests `Option::<…>::None` (or `Result::<…>::Err`) where
+  that type name cannot be written in the module.
 - When the source provider cannot start, the error names the operation that failed (opening, inspecting or probing
   `/proc`, `openat2`, the descriptor-table probe) and keeps the operating system's errno wording.
 
