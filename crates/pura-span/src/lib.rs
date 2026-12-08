@@ -152,9 +152,148 @@ impl SourceFile {
     }
 }
 
+/// Identity of one source file inside a [`SourceSet`] (A4). Files are numbered in the order they are added.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct FileId(pub u32);
+
+/// Why a file could not be added to a [`SourceSet`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceSetError {
+    /// The file would not fit in the shared `u32` offset space.
+    OffsetSpaceExhausted,
+}
+
+/// A set of source files sharing **one global byte-offset space** (A4). Each file occupies `[base, base + len]`, and the
+/// next file starts one byte later, so a point span at the end of one file never coincides with the first byte of the
+/// next. A [`Span`] is therefore file-aware without carrying a file id: [`SourceSet::locate`] maps its offset back to
+/// the file and the file-local offset. A single file added first gets base 0, so its spans are exactly the spans a
+/// stand-alone [`SourceFile`] produces.
+#[derive(Default)]
+pub struct SourceSet {
+    /// `(base, file)` in increasing base order.
+    files: Vec<(u32, SourceFile)>,
+}
+
+impl SourceSet {
+    #[must_use]
+    pub fn new() -> Self {
+        SourceSet { files: Vec::new() }
+    }
+
+    /// The base offset the next added file will receive, or `None` if the offset space is exhausted.
+    #[must_use]
+    pub fn next_base(&self) -> Option<u32> {
+        match self.files.last() {
+            None => Some(0),
+            Some((base, sf)) => {
+                let len = u32::try_from(sf.src.len()).ok()?;
+                base.checked_add(len)?.checked_add(1)
+            }
+        }
+    }
+
+    /// Adds a file and returns its id and base offset. Fails closed when `base + len` does not fit in `u32` (checked
+    /// arithmetic; the caller's source-byte budget normally stops far earlier).
+    pub fn add(&mut self, sf: SourceFile) -> Result<(FileId, u32), SourceSetError> {
+        let base = self
+            .next_base()
+            .ok_or(SourceSetError::OffsetSpaceExhausted)?;
+        let len = u32::try_from(sf.src.len()).map_err(|_| SourceSetError::OffsetSpaceExhausted)?;
+        base.checked_add(len)
+            .ok_or(SourceSetError::OffsetSpaceExhausted)?;
+        let id = FileId(
+            u32::try_from(self.files.len()).map_err(|_| SourceSetError::OffsetSpaceExhausted)?,
+        );
+        self.files.push((base, sf));
+        Ok((id, base))
+    }
+
+    /// Number of files.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The file with id `id`.
+    #[must_use]
+    pub fn file(&self, id: FileId) -> Option<&SourceFile> {
+        self.files.get(id.0 as usize).map(|(_, sf)| sf)
+    }
+
+    /// The base offset of file `id`.
+    #[must_use]
+    pub fn base(&self, id: FileId) -> Option<u32> {
+        self.files.get(id.0 as usize).map(|(b, _)| *b)
+    }
+
+    /// The file containing global `offset` and the offset local to that file. An offset in the one-byte gap after a
+    /// file (or past the last file) maps to the end of the preceding file; `None` only for an empty set.
+    #[must_use]
+    pub fn locate(&self, offset: u32) -> Option<(FileId, &SourceFile, u32)> {
+        let idx = match self.files.binary_search_by(|(b, _)| b.cmp(&offset)) {
+            Ok(i) => i,
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let (base, sf) = &self.files[idx];
+        let local = (offset - base).min(u32::try_from(sf.src.len()).unwrap_or(u32::MAX));
+        Some((FileId(idx as u32), sf, local))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_set_gives_each_file_its_own_offset_range() {
+        let mut set = SourceSet::new();
+        let (a, base_a) = set.add(SourceFile::new("a.pr", "ab\ncd")).unwrap();
+        let (b, base_b) = set.add(SourceFile::new("b.pr", "xyz")).unwrap();
+        assert_eq!((a, base_a), (FileId(0), 0));
+        // One byte of gap after `a` (len 5): the end-of-file point 5 is still `a`, and `b` starts at 6.
+        assert_eq!((b, base_b), (FileId(1), 6));
+        assert_eq!(set.locate(0).map(|(f, _, l)| (f, l)), Some((FileId(0), 0)));
+        assert_eq!(set.locate(5).map(|(f, _, l)| (f, l)), Some((FileId(0), 5)));
+        assert_eq!(set.locate(6).map(|(f, _, l)| (f, l)), Some((FileId(1), 0)));
+        assert_eq!(set.locate(8).map(|(f, _, l)| (f, l)), Some((FileId(1), 2)));
+        // Past the last file: clamped to its end.
+        assert_eq!(
+            set.locate(1000).map(|(f, _, l)| (f, l)),
+            Some((FileId(1), 3))
+        );
+        assert_eq!(SourceSet::new().locate(0).map(|(f, _, _)| f), None);
+        // Equal file-local offsets in two files are distinct global spans.
+        assert_ne!(
+            Span::new(base_a + 1, base_a + 2),
+            Span::new(base_b + 1, base_b + 2)
+        );
+    }
+
+    #[test]
+    fn a_source_set_fails_closed_when_the_offset_space_is_exhausted() {
+        let mut set = SourceSet::new();
+        // Simulate a nearly full space with a file whose end sits just below `u32::MAX`.
+        set.files
+            .push((u32::MAX - 3, SourceFile::new("big.pr", "ab")));
+        // next base = (MAX - 3) + 2 + 1 = MAX: a 0-byte file still fits, a 1-byte file does not.
+        assert_eq!(set.next_base(), Some(u32::MAX));
+        assert_eq!(
+            set.add(SourceFile::new("one.pr", "x")),
+            Err(SourceSetError::OffsetSpaceExhausted)
+        );
+        assert!(set.add(SourceFile::new("empty.pr", "")).is_ok());
+        assert_eq!(set.next_base(), None);
+        assert_eq!(
+            set.add(SourceFile::new("more.pr", "")),
+            Err(SourceSetError::OffsetSpaceExhausted)
+        );
+    }
 
     #[test]
     fn span_union_and_len() {

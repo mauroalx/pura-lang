@@ -143,6 +143,9 @@ pub mod codes {
     pub const RESOURCE_ESCAPE: &str = "E0040";
     /// A native handle type in a forbidden type position (A3).
     pub const RESOURCE_TYPE_POSITION: &str = "E0042";
+    /// An import declaration reached single-unit analysis, which has no module resolver (A4): imports are only
+    /// meaningful in a multi-module compilation.
+    pub const IMPORT_WITHOUT_RESOLVER: &str = "E0052";
 }
 
 /// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
@@ -1837,6 +1840,16 @@ impl Analyzer {
     }
 
     fn run(&mut self, program: &Program) {
+        // A4: single-unit analysis has no module resolver, so an import can never be resolved here. Each one is
+        // rejected explicitly (never ignored); names it would have imported are then reported as unresolved by the
+        // ordinary checks.
+        for import in &program.imports {
+            self.error(
+                codes::IMPORT_WITHOUT_RESOLVER,
+                "import declarations need multi-module compilation, which this entry point does not perform",
+                import.span,
+            );
+        }
         // Composite types first: their names must be known to resolve signatures and each other's members.
         self.collect_composite_names(program); // (1) register all record + enum names (+ generic records)
         self.register_prelude(program); // (1b) A3: the intrinsic prelude enums, after every user definition
@@ -11175,5 +11188,42 @@ mod try_tests {
             ids("fn f(_: Int, _: Int) {}\nfn main() {}\n"),
             vec!["semantic:E0021".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod a4_single_unit_tests {
+    use super::*;
+
+    fn sema_ids(src: &str) -> Vec<String> {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        assert!(
+            !parsed.diagnostics.has_errors(),
+            "{:?}",
+            parsed.diagnostics.semantic_ids()
+        );
+        analyze(&parsed.program).diagnostics.semantic_ids()
+    }
+
+    #[test]
+    fn an_import_in_single_unit_analysis_is_rejected_not_ignored() {
+        // Each import is reported (E0052); the names it would bind are then unresolved by the ordinary checks.
+        let ids =
+            sema_ids("import geo.shapes\nfrom geo import area\nfn main() { print(area(1)) }\n");
+        assert_eq!(
+            ids.iter().filter(|d| *d == "semantic:E0052").count(),
+            2,
+            "{ids:?}"
+        );
+        assert!(ids.iter().any(|d| d != "semantic:E0052"), "{ids:?}");
+    }
+
+    #[test]
+    fn pub_items_in_a_single_unit_are_analyzed_like_private_ones() {
+        // Visibility has no effect inside one module; a `pub` program behaves exactly like its unmarked twin.
+        let a = sema_ids("pub fn f() -> Int {\n  return 1\n}\nfn main() { print(f()) }\n");
+        let b = sema_ids("fn f() -> Int {\n  return 1\n}\nfn main() { print(f()) }\n");
+        assert_eq!(a, b);
+        assert!(a.is_empty(), "{a:?}");
     }
 }
