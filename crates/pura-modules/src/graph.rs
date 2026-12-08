@@ -77,6 +77,8 @@ pub struct ModuleGraph {
     /// The budget's final counters, for evidence: `(modules, source bytes, import occurrences, failed lookups, binding
     /// work, resolution work)`.
     pub counters: (u64, u64, u64, u64, u64, u64),
+    /// The most module-attached diagnostics held at once during discovery (evidence for the collection bound).
+    pub peak_held_diagnostics: usize,
 }
 
 impl ModuleGraph {
@@ -110,11 +112,13 @@ struct Collector {
     keyed: Vec<(usize, u32, Diagnostic)>,
     tail: Vec<Diagnostic>,
     cap: usize,
+    peak: usize,
 }
 
 impl Collector {
     fn at(&mut self, unit: usize, d: Diagnostic, units: &[ModuleUnit]) {
         self.keyed.push((unit, d.span.lo, d));
+        self.peak = self.peak.max(self.keyed.len());
         if self.keyed.len() >= self.cap.saturating_mul(2).max(2) {
             self.compact(units);
         }
@@ -230,6 +234,7 @@ pub fn resolve(
         next_node_id: 0,
         complete: false,
         counters: (0, 0, 0, 0, 0, 0),
+        peak_held_diagnostics: 0,
     };
     if let Err(e) = limits.validate() {
         diagnostics.push(module_error(
@@ -277,6 +282,7 @@ fn discover(
         keyed: Vec::new(),
         tail: Vec::new(),
         cap: diag_budget,
+        peak: 0,
     };
     let mut next_node_id: u32 = 0;
     let mut complete = true;
@@ -622,6 +628,7 @@ fn discover(
         next_node_id,
         complete,
         counters: budget.counters(),
+        peak_held_diagnostics: col.peak,
     }
 }
 

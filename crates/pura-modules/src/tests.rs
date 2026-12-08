@@ -715,6 +715,9 @@ fn a_flood_of_failing_imports_keeps_at_most_twice_the_budget_of_diagnostics_in_m
     entry.push_str("fn main() {}\n");
     let case = Case::new(&entry, MemoryPackage::new());
     let g = resolve(case.input(), case.limits, 7);
+    // 500 failing imports never held more than twice the budget (14) at once.
+    assert!(g.peak_held_diagnostics <= 14, "{}", g.peak_held_diagnostics);
+    assert!(g.peak_held_diagnostics >= 7);
     // The output keeps the first diagnostics in (module, offset) order, within budget.
     let items = g.diagnostics.items();
     assert!(items.len() <= 7);
