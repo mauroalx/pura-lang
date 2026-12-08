@@ -587,7 +587,8 @@ fn entry_error_text(e: &SourceError) -> String {
         SourceError::NotFound => pura_source_linux::not_found_text(),
         SourceError::Rejected {
             reason: "symbolic link",
-        } => "the file is a symbolic link; run the file it points to by its own path".to_string(),
+        } => "the file is a symbolic link; sources are never read through a symbolic link"
+            .to_string(),
         SourceError::Rejected { reason } => format!("source file rejected: {reason}"),
         SourceError::TooLarge => {
             "the file exceeds the source size limit (module:M0008)".to_string()
