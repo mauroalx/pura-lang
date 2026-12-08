@@ -372,7 +372,23 @@ pub fn compile_path_to_bytecode(args: &RunArgs, options: RunOptions) -> Result<V
 /// derivation fail.
 fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
     let p = args.path.as_path();
-    let file = p.file_name().ok_or_else(|| "not a file path".to_string())?;
+    // The spelling itself must name a file. A trailing separator, `.` or `..` requires a directory: path normalization
+    // must not erase that requirement (`main.pr/` is not `main.pr`).
+    let spelled = p.as_os_str().as_encoded_bytes();
+    if spelled.is_empty() {
+        return Err("the entry path is empty".to_string());
+    }
+    if spelled.ends_with(b"/")
+        || spelled == b"."
+        || spelled == b".."
+        || spelled.ends_with(b"/.")
+        || spelled.ends_with(b"/..")
+    {
+        return Err("the entry path must name a file; this spelling names a directory".to_string());
+    }
+    let file = p.file_name().ok_or_else(|| {
+        "the entry path must name a file; this spelling names a directory".to_string()
+    })?;
     let sources = LinuxSources::acquire().map_err(|e| acquire_text(&e))?;
     let (root, display_root, rel) = match &args.package_root {
         None => {
@@ -412,9 +428,13 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
                 .collect()
         })
         .unwrap_or_default();
+    // The entry occupies a logical location only when its file name is a module file name (`<segment>.pr`); any other
+    // name (`main`, `hello-world.pr`, a non-UTF-8 name) runs as the entry but cannot be named by an import, so an import
+    // of `main` from a program whose entry is the file `main` names `main.pr`, a different file.
     let stem = file
         .to_str()
-        .map_or("", |f| f.strip_suffix(".pr").unwrap_or(f))
+        .and_then(|f| f.strip_suffix(".pr"))
+        .unwrap_or("")
         .to_string();
     let mut packages = vec![PackageRecord {
         id: PackageId::Application,
@@ -422,14 +442,23 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         source: Box::new(sources.package(&root)),
     }];
     let mut aliases = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (alias, dir) in &args.roots {
-        let lib_root = sources.root(dir).map_err(|e| {
-            format!(
-                "library root `{}`: {}",
-                dir.to_string_lossy(),
-                acquire_text(&e)
-            )
-        })?;
+        // The configuration is validated before any root is opened: an alias the resolver will reject (invalid,
+        // reserved or repeated, `module:M0010`) gets a source that is never read, so its directory is not acquired.
+        let valid = pura_modules::ids::is_valid_segment(alias) && alias != "std";
+        let source: Box<dyn pura_modules::PackageSource> = if valid && seen.insert(alias.clone()) {
+            let lib_root = sources.root(dir).map_err(|e| {
+                format!(
+                    "library root `{}`: {}",
+                    dir.to_string_lossy(),
+                    acquire_text(&e)
+                )
+            })?;
+            Box::new(sources.package(&lib_root))
+        } else {
+            Box::new(UnreadPackage)
+        };
         let id = PackageId::Library {
             name: alias.clone(),
             disambiguator: String::new(),
@@ -437,7 +466,7 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         packages.push(PackageRecord {
             id: id.clone(),
             display_root: dir.to_string_lossy().into_owned(),
-            source: Box::new(sources.package(&lib_root)),
+            source,
         });
         aliases.push(AliasRecord {
             importer: PackageId::Application,
@@ -455,6 +484,22 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         packages,
         aliases,
     })
+}
+
+/// The source of a library root whose configuration the resolver rejects before reading anything (`module:M0010`):
+/// its directory is never opened, and a read would be refused.
+struct UnreadPackage;
+
+impl pura_modules::PackageSource for UnreadPackage {
+    fn read(
+        &self,
+        _path: &[String],
+        _max_bytes: u64,
+    ) -> Result<Vec<u8>, pura_modules::SourceError> {
+        Err(pura_modules::SourceError::Rejected {
+            reason: "invalid library root configuration",
+        })
+    }
 }
 
 /// The part of `entry` (as spelled) beneath the root, returned unresolved (`.` components dropped).

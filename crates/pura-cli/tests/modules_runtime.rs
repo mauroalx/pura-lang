@@ -1017,3 +1017,120 @@ fn long_names_reaching_many_importers_are_charged_or_shared_not_copied() {
     );
     assert_eq!(r.out, "");
 }
+
+// ---- entry spellings and configuration order ------------------------------------------------------------------------
+
+fn pura_in(dir: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_pura"))
+        .current_dir(dir)
+        .arg("run")
+        .args(args)
+        .output()
+        .expect("spawn")
+}
+
+#[test]
+fn a_spelling_that_requires_a_directory_is_not_a_file_entry() {
+    // `main.pr/` and `main.pr/.` require a directory; normalization must not turn them into the file `main.pr`.
+    let t = Tree::new(&[("app/main.pr", "fn main() {\n    print(1)\n}\n")]);
+    let app = t.0.join("app");
+    for spelled in ["main.pr/", "main.pr/.", ".", "..", "./..", ""] {
+        let o = pura_in(&app, &[std::ffi::OsStr::new(spelled)]);
+        assert_eq!(o.status.code(), Some(exit::INPUT_ERROR), "{spelled:?}");
+        assert!(o.stdout.is_empty(), "{spelled:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        let want = if spelled.is_empty() {
+            "the entry path is empty"
+        } else {
+            "this spelling names a directory"
+        };
+        assert!(err.contains(want), "{spelled:?}: {err}");
+    }
+    // Legitimate dot components still name the file, relative and absolute, with an implicit or explicit root.
+    for spelled in ["./main.pr", "././main.pr"] {
+        let o = pura_in(&app, &[std::ffi::OsStr::new(spelled)]);
+        assert_eq!(
+            o.stdout,
+            b"1\n",
+            "{spelled:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let abs = app.join("main.pr");
+    let o = pura_in(&t.0, &[abs.as_os_str()]);
+    assert_eq!(o.stdout, b"1\n");
+    let o = pura_in(
+        &t.0,
+        &[
+            std::ffi::OsStr::new("app/./main.pr"),
+            std::ffi::OsStr::new("--package-root"),
+            std::ffi::OsStr::new("."),
+        ],
+    );
+    assert_eq!(o.stdout, b"1\n", "{}", String::from_utf8_lossy(&o.stderr));
+    let slash = format!("{}/", abs.display());
+    let o = pura_in(&t.0, &[std::ffi::OsStr::new(&slash)]);
+    assert_eq!(o.status.code(), Some(exit::INPUT_ERROR));
+}
+
+#[test]
+fn an_entry_without_the_module_extension_has_no_importable_location() {
+    // The entry file `main` is not `main.pr`: `import main` names the separate module file `main.pr`.
+    let t = Tree::new(&[
+        ("main", "import x\nfn main() {\n    print(x.k())\n}\n"),
+        (
+            "x.pr",
+            "import main\npub fn k() -> Int {\n    return main.z()\n}\n",
+        ),
+        ("main.pr", "pub fn z() -> Int {\n    return 3\n}\n"),
+    ]);
+    assert_eq!(ok(&run(&t, "main")), "3\n");
+    // The genuine self-import is still refused when the entry is `main.pr`.
+    let t = Tree::new(&[
+        ("main.pr", "import x\nfn main() {\n    print(1)\n}\n"),
+        (
+            "x.pr",
+            "import main\npub fn k() -> Int {\n    return 1\n}\n",
+        ),
+    ]);
+    let r = run(&t, "main.pr");
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(r.err.contains("M0012"), "{}", r.err);
+    // A legacy entry name (not a module file name) runs and is not importable either.
+    let t = Tree::new(&[("hello-world.pr", "fn main() {\n    print(5)\n}\n")]);
+    assert_eq!(ok(&run(&t, "hello-world.pr")), "5\n");
+}
+
+#[test]
+fn invalid_library_aliases_are_rejected_before_their_roots_are_opened() {
+    // An alias the resolver rejects (reserved, invalid, repeated) is `module:M0010` even when its directory does not
+    // exist: the directory is never opened. A valid alias with a missing directory is an input error.
+    let t = Tree::new(&[
+        ("main.pr", "fn main() {\n    print(1)\n}\n"),
+        ("lib/k.pr", ""),
+    ]);
+    let lib = t.path("lib");
+    for roots in [
+        vec![("std", "/nonexistent-root")],
+        vec![("Bad", "/nonexistent-root")],
+        vec![("ok", lib.as_str()), ("ok", "/nonexistent-root")],
+    ] {
+        let r = run_args(&RunArgs {
+            path: t.path("main.pr").into(),
+            package_root: None,
+            roots: roots
+                .iter()
+                .map(|(a, d)| ((*a).to_string(), PathBuf::from(d)))
+                .collect(),
+        });
+        assert_eq!(r.code, exit::COMPILE_ERROR, "{roots:?}: {}", r.err);
+        assert!(r.err.contains("M0010"), "{roots:?}: {}", r.err);
+        assert!(!r.err.contains("nonexistent"), "{roots:?}: {}", r.err);
+    }
+    let r = run_args(&RunArgs {
+        path: t.path("main.pr").into(),
+        package_root: None,
+        roots: vec![("ok".to_string(), PathBuf::from("/nonexistent-root"))],
+    });
+    assert_eq!(r.code, exit::INPUT_ERROR, "{}", r.err);
+}
