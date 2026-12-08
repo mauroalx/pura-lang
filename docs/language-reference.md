@@ -14,10 +14,12 @@
 > **Out of M0 scope** (diagnosed, not silently partial): objects, modules, concurrency, reactivity,
 > SQLite, GUI, regex, serialization, package manager, public FFI, advanced optimizations, `Dynamic`,
 > generics, and full flow typing. See [`language-directions.md`](language-directions.md) and the RFCs
-> for the planned evolution.
+> for the planned evolution. Several of these have since been added by the Alpha (sections 11–16); modules are
+> section 16.
 >
 > **Alpha additions.** Sections 11 (composite types) and 12 (minimal generics) document Alpha batches that are
-> EXPERIMENTAL and not stable; section 12 (generics) is technically homologated.
+> EXPERIMENTAL and not stable; section 12 (generics) is technically homologated. Section 16 (modules and imports) is
+> EXPERIMENTAL.
 
 ## 1. Program structure
 
@@ -26,6 +28,9 @@ executable statements at the top level. Execution begins at **exactly one** `fn 
 returning `Unit` initially). A missing or duplicate `main`, or an incompatible signature, is a
 diagnostic. Normal termination yields **exit code 0**; any compilation, validation, or execution
 failure yields a non-zero exit code. (MILESTONE_0 §1; RFC-0001.)
+
+Since Alpha A4 a program may span several source files (modules): `main` is then required only in the **entry**
+module, each module starts with its import declarations, and top-level items may be marked `pub` (§16).
 
 ## 2. Lexical structure
 
@@ -692,6 +697,301 @@ rolled back. Resources still held when a run ends are released by the runtime wi
 ### 15.7 Limitations
 
 See [`known-limitations.md`](known-limitations.md) (KL-A3-04 to KL-A3-11).
+
+## 16. Modules and imports (Alpha A4 — EXPERIMENTAL)
+
+A program can span several source files. Modules are a **compile-time** mechanism: `pura run` resolves every module
+the entry file reaches, analyzes them together and compiles them into **one** bytecode module. Nothing happens per
+module at run time (there are no top-level statements, no module initialization and no runtime loader). The
+normative contract is the Alpha subset of [RFC-0007](rfcs/0007-modules.md) (adopted by
+[ADR-0026](adr/0026-alpha-module-system.md)).
+
+### 16.1 Files and module paths
+
+A module is one `.pr` file. Its **logical path** is written with `.` separators: `geo.shapes` is the file
+`geo/shapes.pr` beneath a package root. Directories are not modules (no index file, no search order), and a missing
+file is `module:M0001`.
+
+| Form | Example | Resolves from |
+|---|---|---|
+| absolute | `geo.shapes` | the root of the importing module's own package |
+| relative | `.shapes`, `..geo.shapes` | the importing module's directory: one dot is that directory, each further dot climbs one level |
+| rooted | `@mathlib.stats` | the root of the library package that the alias `mathlib` names (§16.5) |
+
+- Path segments and aliases are lowercase: `[a-z][a-z0-9_]*`, at most 64 bytes, and not a Windows device name (`con`,
+  `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`); otherwise `module:M0002`. The **entry file's** name is not
+  restricted (`Teste.pr`, `hello-world.pr` and `Main-Program.pr` all work as entry files).
+- A path is written without spaces (`geo.shapes`, not `geo . shapes`); a path with spaces is `syntax:S0017`.
+- A relative path that climbs above its package root is `module:M0011`. The entry module's directory is its
+  directory relative to the application root; if that directory name is not a valid segment, relative imports from
+  the entry are `module:M0013`.
+- `@std` is reserved for the standard library, which is not available yet (`module:M0003`).
+- The entry file cannot be imported (`module:M0012`).
+
+### 16.2 Import forms
+
+Imports come first in a module, before every declaration (`syntax:S0016` otherwise).
+
+| Form | Binds |
+|---|---|
+| `import geo.shapes` | the module alias `shapes`; use `shapes.area(…)`, `shapes.Point { … }` |
+| `import text.format as fmt` | the module alias `fmt` |
+| `from geo.shapes import Point, area as rect_area` | the names `Point` and `rect_area` (a trailing comma is allowed) |
+| `from geo.util import *` | every **public** name of `geo.util`, as wildcard names (§16.4) |
+| `pub from .shapes import area as surface` | a named re-export (§16.3) |
+
+`pub import …`, `pub from … import *`, `import *`, string paths and `@alias` without a module are `syntax:S0017`.
+
+A qualified name `m.x`, where `m` is a module alias, names a public item of that module: `m.f(…)`, `m.f` as a
+function value, `m.K`, the types `m.T` and `m.T<A>`, the record literal `m.T { … }`, the enum constructor
+`m.E::V(…)` and the constant pattern `m.K`. Enum-variant patterns stay bare (`Circle(r) => …`) and are resolved
+against the matched value's enum type, wherever that enum is declared.
+
+Example — a project whose root is `shop/`:
+
+```
+// shop/geo/shapes.pr — a reusable module: no `main`, two public items and one private helper.
+pub record Point { x: Int, y: Int }
+
+pub fn area(w: Int, h: Int) -> Int {
+    return checked(w) * checked(h)
+}
+
+fn checked(n: Int) -> Int {
+    if n < 0 {
+        return 0
+    }
+    return n
+}
+```
+
+```
+// shop/geo/util.pr — relative imports: `.shapes` is a sibling of this file.
+from .shapes import Point
+pub from .shapes import area as surface
+
+pub fn origin() -> Point {
+    return Point { x: 0, y: 0 }
+}
+```
+
+```
+// shop/text/format.pr
+pub fn label(name: String, n: Int) {
+    print(name, n)
+}
+```
+
+```
+// shop/app/main.pr — the entry module.
+import geo.shapes
+import text.format as fmt
+from geo.shapes import Point, area as rect_area
+from geo.util import *
+
+fn main() {
+    let p = Point { x: 2, y: 3 }
+    print(shapes.area(p.x, p.y))
+    print(rect_area(4, 5))
+    let o = origin()
+    print(surface(o.x + 1, 7))
+    fmt.label("total", shapes.area(1, 1))
+}
+```
+
+From `shop/`, `pura run app/main.pr --package-root .` prints `6`, `20`, `7` and `total 1`. Without
+`--package-root`, the root is the entry file's directory `app/`, so `geo.shapes` is not found (`module:M0001`).
+
+### 16.3 Visibility and re-exports
+
+- Every top-level declaration is **private to its module** unless marked `pub` (`pub fn`, `pub const`, `pub record`,
+  `pub enum`). The fields of a `pub record` and the variants of a `pub enum` are public.
+- Naming another module's private declaration, by import or by qualified name, is `semantic:E0043`; naming an item a
+  module does not have or export is `semantic:E0044`:
+
+  ```
+  import geo.shapes
+  from geo.shapes import checked      // E0043: `checked` is private to module `$app:geo.shapes`
+
+  fn main() {
+      print(shapes.volume(1))         // E0044: module `$app:geo.shapes` has no public item `volume`
+  }
+  ```
+- A `pub` declaration may not expose a private type in its resolved signature (parameters, result, a constant's
+  type, fields, payloads, nested type arguments): `pub fn open() -> Secret`, where `Secret` is a private record, is
+  `semantic:E0045`.
+- **Named re-exports.** `pub from P import x [as y]` makes `y` (or `x`) a public name of this module that denotes
+  the **same declaration** as `x` in `P`. `x` must itself be public in `P` (`semantic:E0043` otherwise). There are no
+  wildcard re-exports and no default exports.
+
+Modules are told apart by identity, not by spelling: a module is its package plus its logical path, so `geo.shapes`
+imported absolutely and `.shapes` imported from `geo/util.pr` are the same module, and its declarations exist once.
+Same-named declarations of different modules are different (two records `P` in two modules are two types). In
+diagnostics a module is shown by its canonical name: `$entry`, `$app:geo.shapes`, or `mathlib:stats` for a library.
+
+### 16.4 Name resolution and precedence
+
+A module's **strong** names are its own declarations, its explicitly imported names, its module aliases and its
+re-exports. **Wildcard** imports add weaker names. The prelude (`Option`, `Result`, `Error`, `Some`, `None`, `Ok`,
+`Err`) is an outer scope.
+
+- **Strong names must be unique** in a module (per namespace: types; functions and constants). Binding one twice is
+  `semantic:E0046`, as is importing the same module twice as a whole module or twice by wildcard (whatever the
+  spelling). A whole import, selective imports and one wildcard import of the same module may be combined.
+- **Explicit beats wildcard.** A strong name always wins over a wildcard name. When it hides a *different*
+  declaration, the warning `semantic:E0051` is reported once; the result never depends on the order of the imports.
+- **Wildcard conflicts are reported where they matter.** If two wildcard imports provide different declarations of
+  one name, or a wildcard name equals a prelude name, using that name is `semantic:E0047` at the use site (at most 8
+  candidates are listed, then `… and N more`). The same declaration reached through several imports is one
+  candidate. A program that never uses the name is valid.
+- **Module aliases cannot be shadowed.** A declaration, parameter, local, pattern binding or closure named like a
+  module alias of the same module is `semantic:E0048`.
+
+Example — `colors.pr` and `sizes.pr` each declare `pub fn name() -> String` (returning `"colors"` and `"sizes"`) and
+a public constant (`RED`, `LARGE`):
+
+```
+// main.pr
+from colors import *
+from sizes import *
+from sizes import name
+
+fn main() {
+    print(RED, LARGE, name())
+}
+```
+
+prints `1 3 sizes`, with the warning `E0051` (``wildcard-imported `name` from `$app:colors` is hidden by a strong
+name of this module``). Without the line `from sizes import name`, the call `name()` is
+`E0047` (`` `name` is ambiguous here: `name` from `$app:colors`, `name` from `$app:sizes` ``), while `RED` and
+`LARGE` still resolve. A local `fn name()` would also win over both wildcard names.
+
+**Prelude shadowing is per module.** A strong name equal to a prelude item shadows it in that module only (warning
+`semantic:E0041`); other modules keep the prelude item. In a module that shadows the prelude type `Option`, `Result`
+or `Error`, a value whose type contains the prelude type of that name — for example one returned by an imported
+function — is `semantic:E0050`, because that module could not name its type.
+
+### 16.5 Packages and `@` aliases
+
+The **application package** is the root directory of the program: the directory given by `--package-root DIR`, or the
+entry file's directory. A **library package** is another root directory, given as `--root ALIAS=DIR`, and imported
+from the application as `@ALIAS.path`:
+
+```
+// vendor/mathlib/stats.pr — inside a library, bare paths resolve in the library itself.
+import internal.sum
+
+pub fn mean2(a: Int, b: Int) -> Int {
+    return sum.add(a, b) / 2
+}
+```
+
+```
+// vendor/mathlib/internal/sum.pr
+pub fn add(a: Int, b: Int) -> Int {
+    return a + b
+}
+```
+
+```
+// app/main.pr
+import @mathlib.stats
+from @mathlib.stats import mean2 as avg
+
+fn main() {
+    print(stats.mean2(4, 8))
+    print(avg(10, 20))
+}
+```
+
+`pura run app/main.pr --root mathlib=vendor/mathlib` prints `6` and `15`. Without `--root`, `@mathlib` is an unknown
+alias (`module:M0004`).
+
+- An alias belongs to the **importing** package and is never part of a module's identity.
+- An alias has the segment form (`[a-z][a-z0-9_]*`); `std` is reserved. An invalid or repeated alias is
+  `module:M0010` (invalid resolver input), reported before any source is read.
+- In this release only the application has aliases: a library cannot import the application or another library.
+
+### 16.6 Entry module and `main`
+
+The file given to `pura run` is the **entry module**. It must contain exactly one `fn main()` taking no parameters,
+not generic, returning `Unit`: missing is `semantic:E0001`, duplicated `semantic:E0002`, any other signature
+`semantic:E0003`. Other modules are reusable and need no `main`; a `main` declared in another module is an ordinary
+function (`greet.main()` can be called like any other). Running a module without `main` directly — for example
+`pura run geo/shapes.pr` — is `E0001`.
+
+The virtual machine independently admits only one plain, non-generic `fn main() -> Unit` as entry point; a bytecode
+module with two plain `main` functions is refused as ambiguous.
+
+### 16.7 Cycles
+
+Imports must not form a cycle. A cycle, including a module that imports itself, is `module:M0007`, reported before
+semantic analysis with the import sites that form it:
+
+```
+// main.pr: import orders · orders.pr: import customers · customers.pr: import orders
+error[M0007] (module): import cycle of 2 module(s): customers.pr imports orders.pr (customers.pr:1:8); orders.pr imports customers.pr (orders.pr:1:8)
+```
+
+A report shows at most 16 edges of one cycle (the first 8, `… N more …`, the last 8) and at most 16 cycles; the
+truncation is always marked. Move the shared declarations into a third module that both import.
+
+### 16.8 Limits
+
+Module resolution charges every cost before doing the work; exhausting a limit is `module:M0008` (naming the limit)
+and the compilation fails. The values are **provisional defaults** that may be revised; `pura run` uses them
+unchanged.
+
+| Limit | Default |
+|---|---|
+| packages (application and libraries) | 256 |
+| package aliases | 1,024 |
+| modules in one program, entry included | 4,096 |
+| bytes of one source file | 16 MiB |
+| bytes of all source files together | 64 MiB |
+| import declarations in all modules | 65,536 |
+| segments of one module path (as written and after resolving dots) | 32 |
+| distinct module lookups that failed | 64 |
+| import binding work (names bound by imports, wildcard expansion) | 1,048,576 |
+| resolution work (paths, lookups, graph, lookups of ambiguous names) | 4,194,304 |
+
+An entry file over the per-file limit is an input error (exit status 66); an imported file over it is
+`module:M0008`. The compilation-wide limit of 100 diagnostics covers the whole program. See RFC-0007 for the
+supported ceilings.
+
+### 16.9 Reading source files
+
+`pura run` reads every source file, the entry file included, through a Linux **source provider**: only beneath its
+package root, never through a symbolic link, never across a mount point, only regular files, at most the size limit.
+A module rejected by the provider is `module:M0005` with the reason (for example `symbolic link`). This is path
+confinement, not a sandbox. The command line, exit codes and platform requirements are in the
+[CLI reference](cli-reference.md); the guarantees are in [internals/source-provider.md](internals/source-provider.md).
+
+### 16.10 Compatibility
+
+A single-file program without imports behaves as before, except:
+
+- `import`, `from`, `as` and `pub` are reserved words (`let from = 1` is now a syntax error);
+- an entry file larger than 16 MiB is rejected (exit status 66);
+- a `record` or `enum` named `Int`, `Float`, `Bool`, `String` or `Unit` is `semantic:E0021`;
+- a `const` named like a generic function is `semantic:E0005`;
+- a generic `main` is `semantic:E0003`, and the virtual machine refuses a generic entry point;
+- prelude-shadowing messages say "module" instead of "program" (codes unchanged);
+- the virtual machine refuses a bytecode module with two plain `main` functions (ambiguous entry point) instead of
+  running the first;
+- a symbolic-link entry file is rejected (exit status 66): run the file it points to by its own path, for example
+  `pura run "$(readlink -f link.pr)"`; a directory given as entry reads `source file rejected: directory` (exit
+  status 66);
+- on systems without a source provider — anything other than Linux on x86-64 or 64-bit ARM, for example macOS or
+  Windows — `pura run` refuses to load source files (exit status 66) instead of reading them unconfined.
+
+### 16.11 Limitations
+
+No package manager, manifests, lockfiles, versions or registries; library roots are passed with `--root`. No
+`@std` modules yet. No remote, dynamic or file-path imports. No cycles. No unused-import diagnostic (`E0049` is
+reserved). Libraries cannot import other packages. Module identity is logical: two paths reaching one file through a
+hard link are two modules, and on case-insensitive file systems the stored case of a file name is not checked (use
+lowercase file names). See [`known-limitations.md`](known-limitations.md) (KL-A4-01 to KL-A4-06).
 
 ## References
 

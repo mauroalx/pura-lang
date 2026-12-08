@@ -17,7 +17,7 @@ Deprecated. New language features require an approved RFC before implementation 
 | 0004 | Memory model: reference counting, cycles, worker isolation | Draft | — |
 | 0005 | Object model: records, classes, composition | Draft | — |
 | 0006 | Concurrency and parallelism | Draft | — |
-| 0007 | Module system, imports, and resolution | Draft | — |
+| 0007 | Module system, imports, and resolution | Draft; **Alpha subset adopted** (ADR-0026) | — |
 | 0008 | Persistence: `std.db` and embedded SQLite | Draft | — |
 | 0009 | Standard library architecture | Draft | — |
 | 0010 | `std.io`: streams, readers, writers, buffers | Draft | — |

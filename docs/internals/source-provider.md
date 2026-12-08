@@ -86,9 +86,11 @@ All of them fail closed.
 
 | Target | Status |
 |---|---|
-| Linux x86-64 (glibc) | implemented and **tested** |
-| Linux 64-bit ARM, Linux x86-64 and 64-bit ARM with musl | implemented with the same dependency set; **not tested** |
-| any other target (other Linux architectures, macOS, Windows, …) | the crate builds, and acquisition reports the provider unavailable |
+| Linux x86-64 (glibc) | implemented, built and **tested** (full test suite) |
+| Linux x86-64 (musl) | implemented, built (static) and **tested** (full test suite, run natively) |
+| Linux 64-bit ARM (glibc) | implemented; compiles and type-checks with its tests; not linked or run: **unverified** |
+| Linux 64-bit ARM (musl) | implemented; builds and links a static executable; not run: **unverified** |
+| any other target (other Linux architectures, macOS, Windows, …) | intended to build with acquisition reporting the provider unavailable; **not build-verified** |
 
 A kernel version alone proves nothing. The provider checks the facilities themselves at runtime, including inside
 containers and under seccomp. Unsupported platforms never affect the platform-independent compiler.
