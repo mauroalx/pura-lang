@@ -1978,8 +1978,8 @@ fn param_join(
     param_join_padded(params, ret, write, use_, write_on_then, 0)
 }
 
-/// [`param_join`] with `pad` extra instructions (`r8 = 7`; r8 is scratch, never a parameter) on the branch that does
-/// not write the parameter. The verifier's worklist is first-in first-out from the entry, so a branch reaches the join
+/// [`param_join`] with `pad` extra instructions (`r5 = 7`; r5 is used for nothing else in these tests) on the branch
+/// that does not write the parameter. The verifier's worklist is first-in first-out from the entry, so a branch reaches the join
 /// after as many visits as it has instructions (plus its closing jump on the `then` side). With no padding the
 /// unwritten branch always reaches the join first; with `pad = write.len() + 2` the writing branch always does, in both
 /// source layouts.
@@ -1992,7 +1992,7 @@ fn param_join_padded(
     pad: usize,
 ) -> BytecodeModule {
     let mut code = vec![load(6, 1)];
-    let other = vec![load(8, 2); pad];
+    let other = vec![load(5, 2); pad];
     let (then, els) = if write_on_then {
         (write, other)
     } else {
@@ -2034,8 +2034,8 @@ const MERGED: &str = "a register that merges a handle-bearing value with another
 fn a_parameter_written_on_one_path_keeps_its_handle_provenance_at_the_join() {
     // A body write of a handle into a parameter register on one path, the declared type on the other. The join
     // must meet the write with the declared type (the implicit baseline), not drop it and fall back to the declared
-    // type — every read of the result is then rejected at verification. Both predecessor orders, both checked on built
-    // and decoded modules.
+    // type — every read of the result is then rejected at verification. Both source layouts (in each, the unwritten
+    // path reaches the join first; see the write-first test for the other order), built and decoded.
     let lock_into = |p: u32| vec![native(LOCK, 7, 0, p)];
     let open_into = |p: u32| vec![native(RAW_OPEN, 7, 0, p)];
     let merged = || Err(confinement(MERGED));
@@ -2115,7 +2115,7 @@ fn a_parameter_written_on_one_path_keeps_its_handle_provenance_at_the_join() {
 #[test]
 fn a_parameter_written_on_one_path_keeps_its_cell_provenance_at_the_join() {
     // The analogous cell route: a cell written into an Int parameter on one path; the join is a cell conflict, so the
-    // parameter cannot be read as an Int (`CellMisuse`), in both predecessor orders.
+    // parameter cannot be read as an Int (`CellMisuse`), in both source layouts (unwritten path first in each).
     for then in [true, false] {
         let m = param_join(
             vec![int()],
@@ -2181,7 +2181,7 @@ fn parameter_baseline_joins_keep_legitimate_programs() {
 
 #[test]
 fn parameter_baseline_joins_in_generic_functions_closure_bodies_and_loops() {
-    // Positive controls beyond plain functions, each in both predecessor orders, built and decoded: a same-type write
+    // Positive controls beyond plain functions, each in both source layouts, built and decoded: a same-type write
     // into a generic parameter, into a closure body's parameter (from its capture), and inside a loop. Each has a
     // handle-writing counterpart that must still be rejected, so the controls are not vacuous.
     let generic = |write: Vec<Instr>, use_: Vec<Instr>, then: bool| {
@@ -2442,6 +2442,28 @@ fn a_parameter_written_on_the_first_arriving_path_keeps_its_provenance_at_the_jo
             typed_both(&other_reg),
             Ok(()),
             "other register, then = {then}"
+        );
+        // A register that is not a parameter, written only on the first-arriving path and read after the join: it is
+        // uninitialized on the other path, so the read is rejected. (A parameter would be met with its declared type;
+        // any other register is dropped from the join.)
+        let one_sided = param_join_write_first(
+            vec![int()],
+            unit(),
+            vec![load(8, 2)],
+            vec![native(PRINT, 8, 1, 7), ret_unit()],
+            then,
+        );
+        assert!(
+            matches!(
+                typed_both(&one_sided),
+                Err(VerifyError::UseOfUninitializedRegister {
+                    func: 1,
+                    reg: 8,
+                    ..
+                })
+            ),
+            "one-sided non-parameter, then = {then}: {:?}",
+            typed_both(&one_sided)
         );
     }
 }

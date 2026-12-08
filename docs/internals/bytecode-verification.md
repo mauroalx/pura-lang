@@ -64,11 +64,32 @@ exact type; the typed opcodes give their result types (`IntArith` → `Int`, com
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
-- **accepts** an `Unknown` type where the operation allows one — with authoritative signatures this is only a **join
-  of two different concrete types** (parameters and call results are typed from the signatures) — but records a
-  **`VmObligation::DynamicTypeCheck`**; the VM **must** check the runtime type. Several operations do not allow one and
-  reject an `Unknown` operand instead: equality and ordering, composite operations, every typed read in a generic
-  function body, and a call argument for a callee parameter whose type is not concrete.
+- treats an **`Unknown`** operand according to the instruction's own rule. With authoritative signatures, `Unknown`
+  only arises from a control-flow join of two different types. Either type may be concrete or abstract (a type
+  parameter or an open application). This includes a parameter register written with another type on one path. There
+  are two outcomes:
+  - **Run-time validation.** The instruction accepts the operand statically and records a VM obligation:
+    `VmObligation::DynamicTypeCheck`, or `CallArgumentTypes` for a call argument. The VM **must** check the runtime
+    type and fails in a controlled way on a mismatch. Examples:
+    - arithmetic, printing, a return or a direct-call argument of a concrete type, in a non-generic function;
+    - a native-call argument that is not a handle parameter. This holds in a generic function too: the native's
+      required capability is then checked at run time instead of statically. An operand whose type is still a known
+      abstract type, not a join, keeps its static capability check.
+  - **Static rejection.** The instruction needs a statically known type, so the module is rejected. Examples:
+    - equality and ordering;
+    - composite operations;
+    - creating or assigning a cell;
+    - a closure capture;
+    - error aggregation and the cleanup error context;
+    - the callee of an indirect call;
+    - a call argument for a callee parameter whose type is not concrete;
+    - in a generic function body, typed reads such as arithmetic, a return or a direct-call argument.
+
+  These are examples, not a complete list.
+
+  Neither outcome applies to handles or cells. A join that mixes a handle-bearing value with another type is rejected
+  on any read. A join that mixes a cell with a non-cell cannot be read as a value. See *Errors, cleanup and native
+  resources*.
 
 No gap is left to silent assumption: definite initialization is always enforced, and every
 unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
