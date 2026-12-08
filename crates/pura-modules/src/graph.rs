@@ -47,9 +47,14 @@ pub struct ModuleUnit {
     pub display: String,
     pub file: FileId,
     pub program: Program,
-    /// The module each import declaration denotes, in `program.imports` order (`None` when it does not resolve).
-    pub targets: Vec<Option<ModuleId>>,
+    /// The module each import declaration denotes, in `program.imports` order (`None` when it does not resolve). A
+    /// reference into [`ModuleGraph::modules`]: an import costs one small index however long the module's path is.
+    pub targets: Vec<Option<ModuleRef>>,
 }
+
+/// An index into [`ModuleGraph::modules`], the interned set of distinct module identities met during discovery.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ModuleRef(pub u32);
 
 /// The result of module discovery.
 pub struct ModuleGraph {
@@ -57,6 +62,9 @@ pub struct ModuleGraph {
     pub sources: SourceSet,
     /// Discovered modules; the entry is first.
     pub units: Vec<ModuleUnit>,
+    /// Every distinct module identity an import resolved to (loaded or not), interned once; the entry is first.
+    pub modules: Vec<ModuleId>,
+    /// The unit of each loaded module.
     pub index: BTreeMap<ModuleId, usize>,
     /// The canonical compilation order (dependencies first, ties by canonical name, entry last). `None` when
     /// discovery was incomplete, an import did not resolve to a loaded module, or the graph has a cycle.
@@ -71,21 +79,54 @@ pub struct ModuleGraph {
     pub counters: (u64, u64, u64, u64, u64, u64),
 }
 
+impl ModuleGraph {
+    /// The identity behind a [`ModuleRef`].
+    #[must_use]
+    pub fn module(&self, r: ModuleRef) -> &ModuleId {
+        &self.modules[r.0 as usize]
+    }
+
+    /// The identity import `k` of unit `unit` resolved to, if any.
+    #[must_use]
+    pub fn target(&self, unit: usize, k: usize) -> Option<&ModuleId> {
+        self.units
+            .get(unit)
+            .and_then(|u| u.targets.get(k))
+            .and_then(|t| t.map(|r| self.module(r)))
+    }
+}
+
 enum Known {
     Loaded(usize),
     Pending,
     Failed(&'static str, String),
 }
 
+/// Diagnostics attached to a module, kept in (module canonical name, offset) order. The collection never holds more
+/// than twice the diagnostic budget: when it reaches that, it is sorted and cut back to the budget, so a flood of
+/// failing imports cannot grow memory beyond what the output can ever show.
 struct Collector {
-    /// `(module canonical name, offset, diagnostic)`, sorted before output.
-    keyed: Vec<(String, u32, Diagnostic)>,
+    /// `(unit index, offset, diagnostic)`.
+    keyed: Vec<(usize, u32, Diagnostic)>,
     tail: Vec<Diagnostic>,
+    cap: usize,
 }
 
 impl Collector {
-    fn at(&mut self, module: &str, d: Diagnostic) {
-        self.keyed.push((module.to_string(), d.span.lo, d));
+    fn at(&mut self, unit: usize, d: Diagnostic, units: &[ModuleUnit]) {
+        self.keyed.push((unit, d.span.lo, d));
+        if self.keyed.len() >= self.cap.saturating_mul(2).max(2) {
+            self.compact(units);
+        }
+    }
+
+    fn compact(&mut self, units: &[ModuleUnit]) {
+        self.keyed.sort_by(|a, b| {
+            let ka = units.get(a.0).map_or("", |u| u.canonical.as_str());
+            let kb = units.get(b.0).map_or("", |u| u.canonical.as_str());
+            ka.cmp(kb).then(a.1.cmp(&b.1))
+        });
+        self.keyed.truncate(self.cap);
     }
 }
 
@@ -182,6 +223,7 @@ pub fn resolve(
     let empty = |diagnostics: Diagnostics| ModuleGraph {
         sources: SourceSet::new(),
         units: Vec::new(),
+        modules: Vec::new(),
         index: BTreeMap::new(),
         order: None,
         diagnostics,
@@ -226,11 +268,15 @@ fn discover(
     let mut budget = Budget::new(limits);
     let mut sources = SourceSet::new();
     let mut units: Vec<ModuleUnit> = Vec::new();
-    let mut known: BTreeMap<ModuleId, Known> = BTreeMap::new();
-    let mut pending: BTreeMap<String, ModuleId> = BTreeMap::new();
+    // Interned identities: `ids[r]` is the identity of `ModuleRef(r)`, `id_of` finds it, `known[r]` is its state.
+    let mut ids: Vec<ModuleId> = Vec::new();
+    let mut id_of: BTreeMap<ModuleId, u32> = BTreeMap::new();
+    let mut known: Vec<Known> = Vec::new();
+    let mut pending: BTreeMap<String, u32> = BTreeMap::new();
     let mut col = Collector {
         keyed: Vec::new(),
         tail: Vec::new(),
+        cap: diag_budget,
     };
     let mut next_node_id: u32 = 0;
     let mut complete = true;
@@ -295,12 +341,8 @@ fn discover(
                 true,
             ));
         };
-        let remaining = diag_budget.saturating_sub(col.keyed.len());
-        let parsed = parse_unit(sf, base, *next_node_id, remaining);
+        let parsed = parse_unit(sf, base, *next_node_id, diag_budget);
         *next_node_id = parsed.next_node_id;
-        for d in parsed.parsed.diagnostics.items() {
-            col.at(&canonical, d.clone());
-        }
         let program = parsed.parsed.program;
         let targets = vec![None; program.imports.len()];
         units.push(ModuleUnit {
@@ -311,7 +353,11 @@ fn discover(
             program,
             targets,
         });
-        Ok(units.len() - 1)
+        let idx = units.len() - 1;
+        for d in parsed.parsed.diagnostics.items() {
+            col.at(idx, d.clone(), units);
+        }
+        Ok(idx)
     };
 
     // The entry.
@@ -333,7 +379,9 @@ fn discover(
             &mut next_node_id,
         ) {
             Ok(i) => {
-                known.insert(ModuleId::Entry, Known::Loaded(i));
+                ids.push(ModuleId::Entry);
+                id_of.insert(ModuleId::Entry, 0);
+                known.push(Known::Loaded(i));
                 true
             }
             Err((code, msg, _)) => {
@@ -356,7 +404,6 @@ fn discover(
             let ui = cursor;
             cursor += 1;
             let importer = units[ui].id.clone();
-            let importer_name = units[ui].canonical.clone();
             for k in 0..units[ui].program.imports.len() {
                 let decl = &units[ui].program.imports[k];
                 let site = decl.path.span;
@@ -391,13 +438,14 @@ fn discover(
                     }
                     Err(e) => {
                         let (code, msg) = path_error(&e);
-                        col.at(&importer_name, module_error(code, msg, site));
+                        col.at(ui, module_error(code, msg, site), &units);
                         unresolved = true;
                         continue;
                     }
                 };
-                units[ui].targets[k] = Some(target.clone());
-                if !known.contains_key(&target) {
+                let r = if let Some(&r) = id_of.get(&target) {
+                    r
+                } else {
                     if let Err(d) = budget.charge_module() {
                         col.tail.push(module_error(
                             codes::RESOLUTION_LIMIT,
@@ -407,15 +455,22 @@ fn discover(
                         complete = false;
                         break 'outer;
                     }
-                    known.insert(target.clone(), Known::Pending);
-                    pending.insert(target.canonical_name(), target);
-                }
+                    // `ids.len()` is bounded by the module limit (≤ 65,536), so it fits in `u32`.
+                    let r = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+                    pending.insert(target.canonical_name(), r);
+                    id_of.insert(target.clone(), r);
+                    ids.push(target);
+                    known.push(Known::Pending);
+                    r
+                };
+                units[ui].targets[k] = Some(ModuleRef(r));
             }
         }
         // Load the smallest pending module.
-        let Some((_, next)) = pending.pop_first() else {
+        let Some((_, next_ref)) = pending.pop_first() else {
             break;
         };
+        let next = ids[next_ref as usize].clone();
         if let Err(d) = budget.charge_work(1) {
             col.tail.push(module_error(
                 codes::RESOLUTION_LIMIT,
@@ -444,11 +499,11 @@ fn discover(
         ) {
             Ok(i) => {
                 budget.release_failed_lookup();
-                known.insert(next, Known::Loaded(i));
+                known[next_ref as usize] = Known::Loaded(i);
             }
             Err((code, msg, stop)) => {
                 budget.commit_failed_lookup();
-                known.insert(next, Known::Failed(code, msg.clone()));
+                known[next_ref as usize] = Known::Failed(code, msg.clone());
                 if stop {
                     col.tail.push(module_error(code, msg, Span::point(0)));
                     complete = false;
@@ -459,23 +514,32 @@ fn discover(
     }
 
     // Report each import whose target failed to load, at the import site.
-    for u in &units {
-        for (k, t) in u.targets.iter().enumerate() {
-            if let Some(Known::Failed(code, msg)) = t.as_ref().and_then(|t| known.get(t)) {
-                let site = u.program.imports[k].path.span;
-                col.at(&u.canonical, module_error(code, msg.clone(), site));
+    for ui in 0..units.len() {
+        for k in 0..units[ui].targets.len() {
+            let Some(ModuleRef(r)) = units[ui].targets[k] else {
+                continue;
+            };
+            if let Known::Failed(code, msg) = &known[r as usize] {
+                let site = units[ui].program.imports[k].path.span;
+                col.at(ui, module_error(code, msg.clone(), site), &units);
                 unresolved = true;
             }
         }
     }
 
-    let index: BTreeMap<ModuleId, usize> = known
+    let index: BTreeMap<ModuleId, usize> = ids
         .iter()
+        .zip(&known)
         .filter_map(|(id, k)| match k {
             Known::Loaded(i) => Some((id.clone(), *i)),
             _ => None,
         })
         .collect();
+    // The unit of each interned identity, when it is loaded.
+    let unit_of = |r: ModuleRef| match known.get(r.0 as usize) {
+        Some(Known::Loaded(i)) => Some(*i),
+        _ => None,
+    };
 
     // Edges between loaded modules: for each importer, its distinct targets with the first import site, sorted by
     // (target canonical name, site).
@@ -483,7 +547,7 @@ fn discover(
     for u in &units {
         let mut first: BTreeMap<usize, Span> = BTreeMap::new();
         for (k, t) in u.targets.iter().enumerate() {
-            if let Some(&ti) = t.as_ref().and_then(|t| index.get(t)) {
+            if let Some(ti) = t.and_then(unit_of) {
                 let site = u.program.imports[k].path.span;
                 first
                     .entry(ti)
@@ -541,7 +605,7 @@ fn discover(
     }
 
     // Output: keyed diagnostics in (module, offset) order, then the graph-level ones.
-    col.keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    col.compact(&units);
     for (_, _, d) in col.keyed {
         out.push(d);
     }
@@ -551,6 +615,7 @@ fn discover(
     ModuleGraph {
         sources,
         units,
+        modules: ids,
         index,
         order,
         diagnostics: out,

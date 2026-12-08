@@ -13,7 +13,7 @@ pub mod limits;
 pub mod resolve;
 pub mod source;
 
-pub use graph::{resolve, ModuleGraph, ModuleUnit, MD_CYCLES, MD_CYCLE_EDGES};
+pub use graph::{resolve, ModuleGraph, ModuleRef, ModuleUnit, MD_CYCLES, MD_CYCLE_EDGES};
 pub use ids::{ModuleId, PackageId};
 pub use input::{AliasRecord, EntryInput, PackageRecord, ResolvedProgramInput, ValidatedInput};
 pub use limits::{Budget, Dimension, ResolutionLimits};

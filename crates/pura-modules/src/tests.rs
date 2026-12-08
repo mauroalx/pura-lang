@@ -141,9 +141,10 @@ fn relative_paths_normalize_from_the_logical_directory() {
     case.entry_dir = vec!["app".to_string()];
     let g = case.run();
     assert!(ids(&g).is_empty(), "{:?}", ids(&g));
-    let util = &g.units[g.index[&app_mod("app.util")]];
+    let ui = g.index[&app_mod("app.util")];
+    let util = &g.units[ui];
     assert_eq!(
-        util.targets,
+        (0..2).map(|k| g.target(ui, k).cloned()).collect::<Vec<_>>(),
         vec![Some(app_mod("geo.shapes")), Some(app_mod("app.helper"))]
     );
     // The display name is built from the user's root spelling and the logical path.
@@ -641,12 +642,13 @@ fn library_modules_use_their_own_package_for_bare_paths() {
     let case = Case::new("import @lib.stats\nfn main() {}\n", app).lib("lib", lib);
     let g = case.run();
     assert!(ids(&g).is_empty(), "{:?}", ids(&g));
-    let stats = &g.units[g.index[&ModuleId::Path {
+    let si = g.index[&ModuleId::Path {
         package: lib_id("lib"),
         path: vec!["stats".into()],
-    }]];
+    }];
+    let stats = &g.units[si];
     assert_eq!(
-        stats.targets[0],
+        g.target(si, 0).cloned(),
         Some(ModuleId::Path {
             package: lib_id("lib"),
             path: vec!["internal".into(), "math".into()]
@@ -679,4 +681,52 @@ fn the_diagnostic_budget_is_shared_and_bounded() {
     assert!(g.diagnostics.items().len() <= 10);
     assert!(g.diagnostics.budget_exhausted());
     let _ = codes::NOT_FOUND;
+}
+
+#[test]
+fn deep_relative_imports_cost_an_index_per_occurrence_not_a_path() {
+    // A module 31 directories deep imports its sibling 2,000 times through a 2-byte relative path. Every import must
+    // resolve to the same interned identity: one stored path, 2,000 small references.
+    let dir: Vec<String> = (0..31).map(|i| format!("d{i}")).collect();
+    let deep = format!("{}.m", dir.join("."));
+    let sib = format!("{}.s", dir.join("."));
+    let mut body = String::new();
+    for i in 0..2_000 {
+        body.push_str(&format!("from .s import x{i}\n"));
+    }
+    let app = MemoryPackage::new().with(&deep, &body).with(&sib, "");
+    let mut case = Case::new(&format!("import {deep}\nfn main() {{}}\n"), app);
+    case.limits = limited(|l| l.max_import_occurrences = 4_096);
+    let g = case.run();
+    assert!(ids(&g).is_empty(), "{:?}", ids(&g));
+    // Three distinct identities: the entry, `m` and `s`.
+    assert_eq!(g.modules.len(), 3);
+    let mi = g.index[&app_mod(&deep)];
+    let refs: std::collections::BTreeSet<_> = g.units[mi].targets.iter().copied().collect();
+    assert_eq!(refs.len(), 1, "every occurrence shares one reference");
+}
+
+#[test]
+fn a_flood_of_failing_imports_keeps_at_most_twice_the_budget_of_diagnostics_in_memory() {
+    let mut entry = String::new();
+    for i in 0..500 {
+        entry.push_str(&format!("import ..up{i}\n"));
+    }
+    entry.push_str("fn main() {}\n");
+    let case = Case::new(&entry, MemoryPackage::new());
+    let g = resolve(case.input(), case.limits, 7);
+    // The output keeps the first diagnostics in (module, offset) order, within budget.
+    let items = g.diagnostics.items();
+    assert!(items.len() <= 7);
+    assert!(items[..items.len() - 1].iter().all(|d| d.code == "M0011"));
+    let offsets: Vec<u32> = items
+        .iter()
+        .filter(|d| d.code == "M0011")
+        .map(|d| d.span.lo)
+        .collect();
+    let mut sorted = offsets.clone();
+    sorted.sort_unstable();
+    assert_eq!(offsets, sorted);
+    // The first diagnostic is the first import, not a later one that survived compaction.
+    assert_eq!(offsets[0], "import ".len() as u32);
 }
