@@ -1134,3 +1134,30 @@ fn invalid_library_aliases_are_rejected_before_their_roots_are_opened() {
     });
     assert_eq!(r.code, exit::INPUT_ERROR, "{}", r.err);
 }
+
+#[test]
+fn a_rejected_import_path_reads_no_file_through_the_cli() {
+    // `a/b.pr` is not valid UTF-8: reading it would add `module:M0006`. Each malformed spelling reports only S0017.
+    let t = Tree::new(&[("main.pr", "")]);
+    fs::create_dir(t.0.join("a")).expect("dir");
+    fs::write(t.0.join("a/b.pr"), [0xff, 0xfe]).expect("write");
+    for src in [
+        "import a . b\nfn main() {\n    print(1)\n}\n",
+        "from a . b import x\nfn main() {\n    print(1)\n}\n",
+        "import a.\nb\nfn main() {\n    print(1)\n}\n",
+    ] {
+        fs::write(t.0.join("main.pr"), src).expect("write");
+        let r = run(&t, "main.pr");
+        assert_eq!(r.code, exit::COMPILE_ERROR, "{src:?}");
+        assert!(r.err.contains("S0017"), "{src:?}: {}", r.err);
+        assert!(
+            !r.err.contains("M0006") && !r.err.contains("M0001"),
+            "{src:?}: {}",
+            r.err
+        );
+    }
+    // Control: the joined spelling does read the trap.
+    fs::write(t.0.join("main.pr"), "import a.b\nfn main() {}\n").expect("write");
+    let r = run(&t, "main.pr");
+    assert!(r.err.contains("M0006"), "{}", r.err);
+}

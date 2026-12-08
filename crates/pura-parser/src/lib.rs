@@ -249,6 +249,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips the rest of a rejected import declaration: every token on the line it ends on (up to a `;`). Its tail
+    /// (for example `import x` after a malformed `from` path) is never parsed as a declaration of its own.
+    fn skip_rest_of_declaration(&mut self) {
+        while !self.at_eof() && !self.lines_differ(self.prev_hi(), self.peek_span().lo) {
+            if self.eat(&TokenKind::Semi) {
+                return;
+            }
+            self.bump();
+        }
+    }
+
     fn synchronize(&mut self) {
         while !self.at_eof() {
             match self.peek() {
@@ -384,7 +395,10 @@ impl<'a> Parser<'a> {
         let start = pub_span.unwrap_or(kw.span);
         let id = self.fresh();
         let decl = if kw.kind == TokenKind::KwImport {
-            let path = self.parse_module_path()?;
+            let Some(path) = self.parse_module_path() else {
+                self.skip_rest_of_declaration();
+                return None;
+            };
             let alias = if self.eat(&TokenKind::KwAs) {
                 Some(self.expect_ident("S0002")?)
             } else {
@@ -406,7 +420,10 @@ impl<'a> Parser<'a> {
                 span: start.to(end),
             }
         } else {
-            let path = self.parse_module_path()?;
+            let Some(path) = self.parse_module_path() else {
+                self.skip_rest_of_declaration();
+                return None;
+            };
             if !self.expect(&TokenKind::KwImport, "S0003", "import") {
                 return None;
             }
@@ -552,6 +569,9 @@ impl<'a> Parser<'a> {
                 "a module path is written without spaces: `@alias.a.b`, `.a.b` or `a.b`",
                 span,
             );
+            // The rejected path is not a module path: the import declaration is dropped, so nothing ever resolves or
+            // reads the segments as if they had been written joined.
+            return None;
         }
         Some(ModulePath {
             root,

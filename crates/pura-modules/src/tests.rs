@@ -788,3 +788,55 @@ fn a_units_lexical_and_syntax_diagnostics_keep_the_parser_order() {
         "the parser order is not offset order here: {direct:?}"
     );
 }
+
+#[test]
+fn a_path_the_parser_rejects_is_never_resolved_or_read() {
+    // Every spacing of a module path is rejected by the parser (S0017). The declaration is dropped, so no source is
+    // read for the segments as if they had been written joined: the app package holds `a.b`, `a`, `b` and the library
+    // holds `b`, and none of them is read.
+    let app = || {
+        MemoryPackage::new()
+            .with("a.b", "pub fn x() {}\n")
+            .with("a", "pub fn x() {}\n")
+            .with("b", "pub fn x() {}\n")
+    };
+    for entry in [
+        "import a . b\nfn main() {}\n",
+        "import a .b\nfn main() {}\n",
+        "import a. b\nfn main() {}\n",
+        "import a.\nb\nfn main() {}\n",
+        "import a\n.b\nfn main() {}\n",
+        "from a . b import x\nfn main() {}\n",
+        "from a .b import x as y\nfn main() {}\n",
+        "import .a .b\nfn main() {}\n",
+        "from . a import x\nfn main() {}\n",
+        "import @lib .b\nfn main() {}\n",
+        "import @lib. b\nfn main() {}\n",
+    ] {
+        let lib = Rc::new(MemoryPackage::new().with("b", "pub fn x() {}\n"));
+        let mut case = Case::new(entry, app());
+        case.libs.push((lib_id("lib"), Rc::clone(&lib)));
+        case.aliases.push(AliasRecord {
+            importer: PackageId::Application,
+            alias: "lib".to_string(),
+            target: lib_id("lib"),
+        });
+        let g = case.run();
+        assert!(
+            ids(&g).iter().any(|i| i == "syntax:S0017"),
+            "{entry:?}: {:?}",
+            ids(&g)
+        );
+        assert!(
+            ids(&g).iter().all(|i| i.starts_with("syntax:")),
+            "{entry:?}: {:?}",
+            ids(&g)
+        );
+        assert_eq!(case.app.reads() + lib.reads(), 0, "{entry:?}");
+    }
+    // Control: the contiguous spelling is resolved and read.
+    let case = Case::new("import a.b\nfn main() {}\n", app());
+    let g = case.run();
+    assert!(ids(&g).is_empty(), "{:?}", ids(&g));
+    assert_eq!(case.app.reads(), 1);
+}
