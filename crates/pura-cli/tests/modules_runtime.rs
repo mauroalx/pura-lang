@@ -715,3 +715,134 @@ fn the_binary_accepts_non_utf8_paths_and_refuses_a_non_utf8_alias() {
     assert_eq!(o.status.code(), Some(exit::USAGE));
     assert!(o.stdout.is_empty());
 }
+
+// ---- resources across modules (conformance native catalog) -------------------------------------------------------
+
+fn run_conformance(t: &Tree, entry: &str) -> Run {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_path_with(
+        &RunArgs {
+            path: t.path(entry).into(),
+            ..RunArgs::default()
+        },
+        &mut out,
+        &mut err,
+        RunOptions {
+            conformance_catalog: true,
+        },
+    );
+    Run {
+        code,
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err: String::from_utf8_lossy(&err).into_owned(),
+    }
+}
+
+const STORE: &str = "import util\n\
+pub fn done() {}\n\
+pub fn save(name: String) -> Result<Unit, Error> {\n    using f = test_open(name)? {\n        defer print(\"store cleanup\", name)\n        util.write_twice(f)?\n    }\n    print(\"after using\", name)\n    return Ok(done())\n}\n\
+pub fn with_lock<T: Printable>(x: T) -> T {\n    using l = test_lock(\"generic\") {\n        print(\"holding\", x)\n    }\n    return x\n}\n\
+pub fn saver() -> fn(String) -> Result<Unit, Error> {\n    return fn(name: String) -> Result<Unit, Error> {\n        using f = test_open(name)? {\n            util.write_twice(f)?\n        }\n        return Ok(done())\n    }\n}\n";
+
+const UTIL: &str = "pub fn write_twice(f: TestFile) -> Result<Unit, Error> {\n    test_write(f, \"one\")?\n    test_write(f, \"two\")?\n    return Ok(ok_unit())\n}\n\
+fn ok_unit() {}\n";
+
+#[test]
+fn resources_are_acquired_used_and_disposed_across_module_boundaries() {
+    // Acquisition in an imported function, the handle borrowed by a function of a third module, disposal after the
+    // body's cleanups on success, on `?` propagation (with the close failure appended as a secondary), on a failed
+    // acquisition (nothing registered), through a generic function and through an imported closure.
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import store\n\
+             fn report(what: String, r: Result<Unit, Error>) {\n    match r {\n        Ok(u) => print(what, \"ok\"),\n        Err(e) => print(what, \"err:\", e),\n    }\n}\n\
+             fn main() {\n    defer print(\"main cleanup\")\n    report(\"clean\", store.save(\"data\"))\n    \
+             report(\"close\", store.save(\"fail-close\"))\n    report(\"write\", store.save(\"fail-write-fail-close\"))\n    \
+             report(\"open\", store.save(\"fail-open\"))\n    print(store.with_lock(3))\n    \
+             let s = store.saver()\n    report(\"closure\", s(\"c\"))\n}\n",
+        ),
+        ("store.pr", STORE),
+        ("util.pr", UTIL),
+    ]);
+    let r = run_conformance(&t, "main.pr");
+    assert_eq!(
+        ok(&r),
+        "open data\nwrite data: one\nwrite data: two\nstore cleanup data\nclose data\nafter using data\nclean ok\n\
+         open fail-close\nwrite fail-close: one\nwrite fail-close: two\nstore cleanup fail-close\nclose fail-close\n\
+         close err: close failed: fail-close\n\
+         open fail-write-fail-close\nstore cleanup fail-write-fail-close\nclose fail-write-fail-close\n\
+         write err: write failed: fail-write-fail-close (also: close failed: fail-write-fail-close)\n\
+         open err: cannot open fail-open\n\
+         lock generic\nholding 3\nunlock generic\n3\n\
+         open c\nwrite c: one\nwrite c: two\nclose c\nclosure ok\n\
+         main cleanup\n"
+    );
+}
+
+#[test]
+fn a_panic_inside_an_imported_using_body_disposes_and_names_the_module_file() {
+    let t = Tree::new(&[
+        ("main.pr", "import worker\nfn main() {\n    worker.crash(0)\n}\n"),
+        (
+            "worker.pr",
+            "pub fn crash(z: Int) {\n    using l = test_lock(\"held\") {\n        defer print(\"worker cleanup\")\n        print(10 / z)\n    }\n}\n",
+        ),
+    ]);
+    let r = run_conformance(&t, "main.pr");
+    assert_eq!(r.code, exit::RUNTIME_ERROR, "{}", r.err);
+    assert_eq!(r.out, "lock held\nworker cleanup\nunlock held\n");
+    assert!(
+        r.err.contains(&format!("--> {}:4:", t.path("worker.pr"))),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn handles_cannot_escape_through_imported_signatures() {
+    // A handle can be neither returned, stored in a public record or enum, passed through an imported generic function,
+    // captured by a closure, nor reached through a function value of an imported function, whichever module declares
+    // the function; each is rejected as in a single file.
+    let cases: [(&str, &str, &str, &str); 6] = [
+        (
+            "import h\nfn main() {}\n",
+            "h.pr",
+            "pub fn leak() -> TestLock {\n    using l = test_lock(\"x\") {\n        return l\n    }\n}\n",
+            "E0042",
+        ),
+        ("import h\nfn main() {}\n", "h.pr", "pub record Holder { l: TestLock }\n", "E0042"),
+        (
+            "import g\nfn main() {\n    using l = test_lock(\"x\") {\n        g.id(l)\n    }\n}\n",
+            "g.pr",
+            "pub fn id<T>(x: T) -> T {\n    return x\n}\n",
+            "E0042",
+        ),
+        (
+            "import u\nfn main() {\n    using l = test_lock(\"x\") {\n        u.call(fn() { test_unlock(l) })\n    }\n}\n",
+            "u.pr",
+            "pub fn call(f: fn() -> Unit) {\n    f()\n}\n",
+            "E0040",
+        ),
+        (
+            "import u\nfn main() {\n    let f = u.release\n    using l = test_lock(\"x\") {\n        f(l)\n    }\n}\n",
+            "u.pr",
+            "pub fn release(l: TestLock) {\n    test_unlock(l)\n}\n",
+            "E0040",
+        ),
+        ("import h\nfn main() {}\n", "h.pr", "pub enum Slot {\n    Held(TestLock),\n    Empty,\n}\n", "E0042"),
+    ];
+    for (main, file, lib, code) in cases {
+        let t = Tree::new(&[("main.pr", main), (file, lib)]);
+        let r = run_conformance(&t, "main.pr");
+        assert_eq!(r.code, exit::COMPILE_ERROR, "{lib}\n{}", r.err);
+        assert!(r.err.contains(code), "{lib}\n{}", r.err);
+        assert_eq!(r.out, "");
+    }
+    // Control: borrowing the handle into an imported function of exactly its type is permitted.
+    let t = Tree::new(&[
+        ("main.pr", "import u\nfn main() {\n    using l = test_lock(\"x\") {\n        u.release(l)\n    }\n}\n"),
+        ("u.pr", "pub fn release(l: TestLock) {\n    test_unlock(l)\n}\n"),
+    ]);
+    assert_eq!(ok(&run_conformance(&t, "main.pr")), "lock x\nunlock x\n");
+}
