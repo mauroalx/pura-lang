@@ -297,10 +297,13 @@ fn growth_after_validation_cannot_exceed_the_bound() {
 fn the_procfs_anchor_is_verified_against_an_own_descriptor() {
     let dir = fd_dir();
     assert!(is_procfs(&dir));
-    assert!(reaches_own_descriptor(&dir));
+    assert_eq!(reaches_own_descriptor(&dir), Ok(()));
     // A directory that is not a descriptor table fails the probe.
     let s = Scratch::new();
-    assert!(!reaches_own_descriptor(&s.root()));
+    assert_eq!(
+        reaches_own_descriptor(&s.root()),
+        Err("/proc/self/fd does not reach this process's descriptors")
+    );
 }
 
 #[test]
@@ -365,8 +368,8 @@ fn a_foreign_descriptor_table_holding_the_same_object_is_rejected() {
     let ours = rustix::fs::fstat(&proc).expect("proc");
     assert_eq!((shared.st_dev, shared.st_ino), (ours.st_dev, ours.st_ino));
     // The probe rejects the foreign table and accepts our own.
-    let foreign_accepted = reaches_own_descriptor(&child_dir);
-    let own_accepted = reaches_own_descriptor(&fd_dir());
+    let foreign_accepted = reaches_own_descriptor(&child_dir).is_ok();
+    let own_accepted = reaches_own_descriptor(&fd_dir()).is_ok();
     let _ = child.kill();
     let _ = child.wait();
     assert!(

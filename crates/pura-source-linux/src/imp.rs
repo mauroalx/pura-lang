@@ -87,11 +87,7 @@ impl Sources {
         }
         // The directory must be this process's own descriptor table: a descriptor that only this process holds,
         // reached through it, must be the very object we hold.
-        if !reaches_own_descriptor(&fd_dir) {
-            return Err(AcquireError::FacilityUnavailable(
-                "/proc/self/fd does not reach this process's descriptors",
-            ));
-        }
+        reaches_own_descriptor(&fd_dir).map_err(AcquireError::FacilityUnavailable)?;
         Ok(Sources {
             fd_dir: Rc::new(fd_dir),
             retries: Rc::new(Cell::new(0)),
@@ -331,12 +327,13 @@ pub(crate) fn read_bounded(
         .checked_add(1)
         .and_then(|c| usize::try_from(c).ok())
         .ok_or_else(|| SourceError::Io("byte bound not representable".to_string()))?;
-    let _ = st; // the size reported at inspection is not trusted for allocation: the file may change
-                // Requested capacity grows by doubling and is clamped to `cap` = max_bytes + 1; a failed reservation fails closed
-                // instead of aborting. Because the buffer only grows when the next bytes do not fit, the requested capacity is at
-                // most min(cap, 2 * bytes read). That is what Rust requests from the allocator; the block the allocator actually
-                // provides may be larger (allocator-dependent rounding), and a reallocation briefly holds the old block and the new
-                // one (old <= new / 2 while doubling), plus the fixed 8 KiB stack chunk.
+    // The size reported at inspection is not trusted for allocation: the file may change.
+    let _ = st;
+    // Requested capacity grows by doubling and is clamped to `cap` = max_bytes + 1; a failed reservation fails closed
+    // instead of aborting. Because the buffer only grows when the next bytes do not fit, the requested capacity is at
+    // most min(cap, 2 * bytes read). That is what Rust requests from the allocator; the block the allocator actually
+    // provides may be larger (allocator-dependent rounding), and a reallocation briefly holds the old block and the new
+    // one (old <= new / 2 while doubling), plus the fixed 8 KiB stack chunk.
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     while buf.len() < cap {
@@ -442,27 +439,32 @@ fn is_procfs_root(fd: &OwnedFd) -> bool {
         })
 }
 
-pub(crate) fn reaches_own_descriptor(fd_dir: &OwnedFd) -> bool {
+/// Checks that `fd_dir` is this process's own descriptor table; the error names the step that failed.
+pub(crate) fn reaches_own_descriptor(fd_dir: &OwnedFd) -> Result<(), &'static str> {
     // The probe object is an anonymous memory file created here, close-on-exec, never passed to anyone: its inode
     // exists in this process's descriptor table only. A table that resolves the probe's number to that same inode is
     // therefore this process's own. (Probing with a shared object, such as the `/proc` directory itself, would not
     // discriminate: another process may hold a descriptor to the same object under the same number.)
-    let Ok(probe) = rustix::fs::memfd_create("pura-procfs-probe", rustix::fs::MemfdFlags::CLOEXEC)
-    else {
-        return false;
-    };
-    let Ok(want) = rustix::fs::fstat(&probe) else {
-        return false;
-    };
+    let probe = rustix::fs::memfd_create("pura-procfs-probe", rustix::fs::MemfdFlags::CLOEXEC)
+        .map_err(|_| {
+            "the procfs probe cannot create its anonymous memory file (memfd_create failed)"
+        })?;
+    let want =
+        rustix::fs::fstat(&probe).map_err(|_| "the procfs probe file cannot be inspected")?;
     let name = probe.as_raw_fd().to_string();
-    rustix::fs::openat(
+    let same = rustix::fs::openat(
         fd_dir,
         name.as_str(),
         OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .and_then(|fd| rustix::fs::fstat(&fd))
-    .is_ok_and(|got| got.st_dev == want.st_dev && got.st_ino == want.st_ino)
+    .is_ok_and(|got| got.st_dev == want.st_dev && got.st_ino == want.st_ino);
+    if same {
+        Ok(())
+    } else {
+        Err("/proc/self/fd does not reach this process's descriptors")
+    }
 }
 
 #[cfg(test)]
