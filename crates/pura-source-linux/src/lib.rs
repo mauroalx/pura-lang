@@ -105,6 +105,18 @@ pub struct LinuxEntry {
     inner: imp::Entry,
 }
 
+impl RootDir {
+    /// The (device, inode) of the directory this root capability holds, read from the descriptor itself. A driver can
+    /// compare it with paths the user spelled, so that path derivation is bound to the capability actually acquired.
+    ///
+    /// # Errors
+    ///
+    /// [`AcquireError::Root`] if the descriptor cannot be inspected.
+    pub fn identity(&self) -> Result<(u64, u64), AcquireError> {
+        self.inner.identity()
+    }
+}
+
 impl LinuxSources {
     /// Checks the required kernel facilities and anchors procfs.
     ///

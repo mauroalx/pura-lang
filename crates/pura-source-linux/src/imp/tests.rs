@@ -378,14 +378,20 @@ fn a_foreign_descriptor_table_holding_the_same_object_is_rejected() {
 
 #[test]
 fn the_returned_buffer_capacity_never_exceeds_the_bound() {
+    // The requested capacity of the returned buffer is at most min(bound + 1, 2 * length): what Rust asked the allocator
+    // for (`Vec::capacity`), not the allocator's own block size, which is allocator-dependent.
     let s = Scratch::new();
     let dir = fd_dir();
     let root = s.root();
     for (len, bound) in [
         (0usize, 0u64),
+        (0, 100),
         (1, 1),
+        (8191, 1 << 20),
+        (8193, 1 << 20),
         (100_000, 100_000),
         (100_000, 1_000_000),
+        (300_001, 1 << 22),
         (5, 4),
     ] {
         fs::write(s.0.join("b.pr"), vec![b'x'; len]).expect("write");
@@ -397,9 +403,10 @@ fn the_returned_buffer_capacity_never_exceeds_the_bound() {
             Ok(v) => {
                 assert_eq!(v.len(), len);
                 let cap = usize::try_from(bound + 1).expect("cap");
+                let limit = cap.min(2 * len);
                 assert!(
-                    v.capacity() <= cap,
-                    "capacity {} > bound + 1 = {cap}",
+                    v.capacity() <= limit,
+                    "length {len}, bound {bound}: capacity {} > min(bound + 1, 2 * length) = {limit}",
                     v.capacity()
                 );
             }

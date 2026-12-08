@@ -147,6 +147,15 @@ impl Sources {
     }
 }
 
+impl Root {
+    pub(crate) fn identity(&self) -> Result<(u64, u64), AcquireError> {
+        let st = rustix::fs::fstat(&*self.fd).map_err(|e| {
+            AcquireError::Root(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        })?;
+        Ok((st.st_dev, st.st_ino))
+    }
+}
+
 impl Package {
     pub(crate) fn read(&self, path: &[String], max_bytes: u64) -> Result<Vec<u8>, SourceError> {
         // The resolver passes validated segments; refuse anything else rather than trust the caller.
@@ -323,9 +332,11 @@ pub(crate) fn read_bounded(
         .and_then(|c| usize::try_from(c).ok())
         .ok_or_else(|| SourceError::Io("byte bound not representable".to_string()))?;
     let _ = st; // the size reported at inspection is not trusted for allocation: the file may change
-                // Capacity grows by doubling and is clamped to `cap` = max_bytes + 1, so the allocated capacity never exceeds `cap`;
-                // a failed reservation fails closed instead of aborting. The transient peak during a reallocation is at most the
-                // old plus the new capacity (at most 1.5 * cap), plus the fixed 8 KiB stack chunk.
+                // Requested capacity grows by doubling and is clamped to `cap` = max_bytes + 1; a failed reservation fails closed
+                // instead of aborting. Because the buffer only grows when the next bytes do not fit, the requested capacity is at
+                // most min(cap, 2 * bytes read). That is what Rust requests from the allocator; the block the allocator actually
+                // provides may be larger (allocator-dependent rounding), and a reallocation briefly holds the old block and the new
+                // one (old <= new / 2 while doubling), plus the fixed 8 KiB stack chunk.
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     while buf.len() < cap {
@@ -354,8 +365,8 @@ pub(crate) fn read_bounded(
     if u64::try_from(buf.len()).map_or(true, |n| n > max_bytes) {
         return Err(SourceError::TooLarge);
     }
-    // The retained buffer is the bytes read, not the growth headroom.
-    buf.shrink_to_fit();
+    // No shrink: `shrink_to_fit` reallocates, and a failed reallocation aborts the process instead of failing closed.
+    // The requested capacity is already at most twice the bytes read (and at most `cap`).
     Ok(buf)
 }
 

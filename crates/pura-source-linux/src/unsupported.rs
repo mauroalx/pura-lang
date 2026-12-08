@@ -32,6 +32,12 @@ impl Sources {
     }
 }
 
+impl Root {
+    pub(crate) fn identity(&self) -> Result<(u64, u64), AcquireError> {
+        match self.0 {}
+    }
+}
+
 impl Package {
     pub(crate) fn read(&self, _path: &[String], _max_bytes: u64) -> Result<Vec<u8>, SourceError> {
         match self.0 {}
