@@ -460,9 +460,10 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
 ///
 /// 1. If the entry is spelled through the root's own spelling (both absolute or both relative, component-wise prefix,
 ///    nothing resolved), the remainder is exactly what follows it.
-/// 2. Otherwise (the root reached under another name, for example a symbolic-link alias of the root itself), the
-///    **shortest** ancestor of the entry spelling that is the directory with identity `root` (device, inode) marks the
-///    root.
+/// 2. Otherwise (the root reached under another name, for example a symbolic-link alias of the root itself, or a root
+///    above a relative entry such as `--package-root ..`), the **shortest** ancestor of the entry spelling (a relative
+///    one anchored at the physical working directory) that is the directory with identity `root` (device, inode)
+///    marks the root.
 ///
 /// The remainder is never resolved here: a `..` in it is refused by the provider (plain names only), and a symbolic link
 /// in it is refused by the kernel during confined resolution. Preferring the shortest ancestor matters: a longer one
@@ -481,15 +482,20 @@ fn relative_to_root(
     {
         return Some(e[r.len()..].iter().collect());
     }
+    // A relative entry is anchored at the working directory first, so that its ancestors include the directories above
+    // it (`pura run main.pr --package-root ..`). The working directory is the kernel's physical path (no symbolic
+    // link in it); the entry's own spelling is appended unchanged.
+    let anchored;
+    let entry = if entry.is_relative() {
+        anchored = std::env::current_dir().ok()?.join(entry);
+        anchored.as_path()
+    } else {
+        entry
+    };
     let mut ancestors: Vec<&Path> = entry.ancestors().skip(1).collect();
     ancestors.reverse();
     for a in ancestors {
-        let probe = if a.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            a
-        };
-        if file_identity(probe) == Some(root) {
+        if file_identity(a) == Some(root) {
             let rest = entry.strip_prefix(a).ok()?;
             return Some(plain_components(rest).into_iter().collect::<PathBuf>());
         }

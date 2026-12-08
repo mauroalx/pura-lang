@@ -590,6 +590,13 @@ fn an_authorized_root_alias_is_accepted_however_the_entry_is_spelled() {
     assert_eq!(ok(&run_rooted(&alias, &real.join("app/main.pr"))), "3\n");
     // Root through the real path, entry through the alias: the alias is the root itself, not a link beneath it.
     assert_eq!(ok(&run_rooted(&real, &alias.join("app/main.pr"))), "3\n");
+    // Root through the alias, entry through the real path and a link beneath the root back to the root: the shortest
+    // ancestor that is the root is `proj`, so the link stays in the path the provider resolves and is refused. (A
+    // longer ancestor, `proj/back`, is the root too and would hide it.)
+    std::os::unix::fs::symlink(".", real.join("back")).expect("link back to the root");
+    let r = run_rooted(&alias, &real.join("back/app/main.pr"));
+    assert_eq!(r.code, exit::INPUT_ERROR, "{}", r.err);
+    assert!(r.err.contains("symbolic link"), "{}", r.err);
 }
 
 #[test]
@@ -655,6 +662,114 @@ fn relative_and_absolute_spellings_of_root_and_entry_agree() {
             entry.display()
         );
     }
+}
+
+#[test]
+fn a_dot_root_with_an_absolute_entry_is_the_working_directory() {
+    // `--package-root .` and an absolute entry: the root's spelling is relative and the entry's is absolute, so the
+    // entry is placed beneath the root by identity, not by text (an empty relative spelling is a prefix of nothing).
+    let t = Tree::new(&[("proj/app/main.pr", "fn main() {\n    print(7)\n}\n")]);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_pura"))
+        .current_dir(t.0.join("proj"))
+        .arg("run")
+        .arg(t.0.join("proj/app/main.pr"))
+        .arg("--package-root")
+        .arg(".")
+        .output()
+        .expect("spawn");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, b"7\n");
+}
+
+#[test]
+fn diagnostics_are_phase_major_then_canonical_module_order_then_position() {
+    // Canonical order is `other`, `dep`, `main` (dependencies first, the entry last). All name-binding diagnostics come
+    // before any type-check diagnostic, whatever module they are in; within a phase, modules in canonical order;
+    // within a module, by position.
+    let t = Tree::new(&[
+        (
+            "dep.pr",
+            "from other import missing\npub fn f() -> Int {\n    return \"s\"\n}\n",
+        ),
+        ("other.pr", "pub fn h() -> Int {\n    return true\n}\n"),
+        (
+            "main.pr",
+            "from dep import f, nope\nfn main() {\n    let x: Int = \"t\"\n    print(f())\n}\n",
+        ),
+    ]);
+    let r = run(&t, "main.pr");
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    let order: Vec<(String, String)> = r
+        .err
+        .lines()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter_map(|w| {
+            let code = w[0].strip_prefix("error[")?.split(']').next()?.to_string();
+            let at = w[1].trim_start().strip_prefix("--> ")?;
+            let file = Path::new(at.split(':').next()?)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            let line = at.split(':').nth(1)?.to_string();
+            Some((code, format!("{file}:{line}")))
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("E0044", "dep.pr:1"),
+        ("E0044", "main.pr:1"),
+        ("E0017", "other.pr:2"),
+        ("E0017", "dep.pr:3"),
+        ("E0010", "main.pr:3"),
+    ]
+    .iter()
+    .map(|(c, f)| ((*c).to_string(), (*f).to_string()))
+    .collect();
+    assert_eq!(order, want, "{}", r.err);
+}
+
+#[test]
+fn a_root_above_a_relative_entry_is_found_from_the_working_directory() {
+    // `cd proj/app && pura run main.pr --package-root ..`: the entry's spelling holds no part of the root, so the root
+    // is found among the working directory's ancestors; the entry's directory beneath it is `app`.
+    let t = Tree::new(&[
+        (
+            "proj/app/main.pr",
+            "import .k\nimport lib\nfn main() {\n    print(k.v() + lib.w())\n}\n",
+        ),
+        ("proj/app/k.pr", "pub fn v() -> Int {\n    return 1\n}\n"),
+        ("proj/lib.pr", "pub fn w() -> Int {\n    return 10\n}\n"),
+    ]);
+    let run_in = |dir: &Path, entry: &str, root: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_pura"))
+            .current_dir(dir)
+            .args(["run", entry, "--package-root", root])
+            .output()
+            .expect("spawn")
+    };
+    let o = run_in(&t.0.join("proj/app"), "main.pr", "..");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(o.stdout, b"11\n");
+    // A link beneath the root in the entry's spelling is still refused from there.
+    std::os::unix::fs::symlink("app", t.0.join("proj/alias")).expect("link");
+    let o = run_in(&t.0.join("proj"), "alias/main.pr", ".");
+    assert_eq!(o.status.code(), Some(exit::INPUT_ERROR));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("symbolic link"));
+    // An entry outside the root is refused.
+    fs::create_dir(t.0.join("other")).expect("dir");
+    let o = run_in(&t.0.join("proj/app"), "main.pr", "../../other");
+    assert_eq!(o.status.code(), Some(exit::INPUT_ERROR));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not inside the package root"));
 }
 
 #[test]
