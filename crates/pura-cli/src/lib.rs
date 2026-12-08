@@ -178,6 +178,7 @@ fn compile_input(input: ResolvedProgramInput, source_name: &str, options: RunOpt
             },
             BindingLimits {
                 max_binding_work: limits.max_binding_work,
+                max_binding_bytes: limits.max_binding_bytes,
                 max_lookup_work: limits.max_resolution_work,
             },
         );

@@ -687,6 +687,7 @@ fn binding_work_is_charged_before_binding_at_the_exact_limit() {
     let at = wildcard_program(20)
         .limits(BindingLimits {
             max_binding_work: needed,
+            max_binding_bytes: u64::MAX,
             max_lookup_work: 1,
         })
         .run();
@@ -694,6 +695,7 @@ fn binding_work_is_charged_before_binding_at_the_exact_limit() {
     let below = wildcard_program(20)
         .limits(BindingLimits {
             max_binding_work: needed - 1,
+            max_binding_bytes: u64::MAX,
             max_lookup_work: 1,
         })
         .run();
@@ -709,6 +711,7 @@ fn ambiguous_lookups_are_charged_per_candidate_at_the_exact_limit() {
             .module("b", "pub fn f() -> Int {\n    return 2\n}\n")
             .limits(BindingLimits {
                 max_binding_work: 1_000,
+                max_binding_bytes: u64::MAX,
                 max_lookup_work: limit,
             })
             .run()
@@ -902,9 +905,132 @@ fn a_program_without_imports_charges_no_binding_work() {
     let o = prog(&src)
         .limits(BindingLimits {
             max_binding_work: 1,
+            max_binding_bytes: u64::MAX,
             max_lookup_work: 1,
         })
         .run();
     assert!(o.ok(), "{:?}", o.messages);
     assert_eq!(o.model.expect("model").binding_work_used(), 0);
+}
+
+// ---- name-binding bytes (long names reaching many importers) ------------------------------------------------------
+
+fn limits_bytes(bytes: u64) -> BindingLimits {
+    BindingLimits {
+        max_binding_bytes: bytes,
+        ..BindingLimits::DEFAULT
+    }
+}
+
+#[test]
+fn binding_bytes_are_charged_before_binding_at_the_exact_limit() {
+    // From the charging rules: the wildcard compares each exported name into the entry's candidate table (50 bytes for
+    // f0..f19), each weak name is resolved once (50), and each is hashed into the entry's function view (50). Own
+    // declarations are not charged. Total 150.
+    let needed = 150;
+    let at = wildcard_program(20).limits(limits_bytes(needed)).run();
+    assert!(at.ok(), "{:?}", at.messages);
+    assert_eq!(at.model.expect("model").binding_bytes_used(), needed);
+    let below = wildcard_program(20).limits(limits_bytes(needed - 1)).run();
+    assert!(below.has("module:M0008"), "{:?}", below.messages);
+    assert!(
+        below
+            .messages
+            .iter()
+            .any(|m| m.contains("name-binding bytes")),
+        "{:?}",
+        below.messages
+    );
+    // A program without imports charges nothing.
+    let single = prog("fn main() {\n    print(1)\n}\n")
+        .limits(limits_bytes(1))
+        .run();
+    assert!(single.ok(), "{:?}", single.messages);
+    assert_eq!(single.model.expect("model").binding_bytes_used(), 0);
+}
+
+fn aliased_long_name(importers: usize, len: usize) -> Prog {
+    // Module `p` exports one function with a `len`-byte name; `importers` modules each alias `p` under their own name
+    // and call it qualified; the entry imports them all.
+    let long = "a".repeat(len);
+    let mut entry = String::new();
+    for k in 0..importers {
+        entry.push_str(&format!("import k{k}\n"));
+    }
+    entry.push_str("fn main() {\n    print(1)\n}\n");
+    let mut p = prog(&entry).module(
+        "p",
+        &format!("pub fn {long}() -> Int {{\n    return 1\n}}\n"),
+    );
+    for k in 0..importers {
+        p = p.module(
+            &format!("k{k}"),
+            &format!("import p as q{k}\npub fn g{k}() -> Int {{\n    return q{k}.{long}()\n}}\n"),
+        );
+    }
+    p
+}
+
+#[test]
+fn qualified_access_cost_does_not_grow_with_the_number_of_aliasing_modules() {
+    // Module `p`'s export table is built once per binding phase (its one name charged three times), whatever the number
+    // of modules that alias it: no qualified name is materialized per importer. (Before the shared tables, every alias
+    // materialized `q{k}.<name>`, a fresh copy of the 1000-byte name per importer.)
+    for importers in [1, 8, 40] {
+        let out = aliased_long_name(importers, 1000).run();
+        assert!(out.ok(), "{importers}: {:?}", out.messages);
+        let m = out.model.expect("model");
+        // p's table: 3 × 1000, once. The entry also aliases each `k{k}`, whose own table holds `g{k}` (3 × its length).
+        let own_tables: u64 = (0..importers)
+            .map(|k| 3 * format!("g{k}").len() as u64)
+            .sum();
+        assert_eq!(
+            m.binding_bytes_used(),
+            3 * 1000 + own_tables,
+            "{importers} importers"
+        );
+    }
+}
+
+#[test]
+fn a_long_name_copied_into_a_wildcard_warning_is_presented_within_the_budget() {
+    // E0051 at the wildcard names a declaration of another module; its 10,000-byte name is not written at the wildcard,
+    // so it is shortened like every name copied into a diagnostic.
+    let long = "b".repeat(10_000);
+    let out = prog(&format!(
+        "from a import *\nfn {long}() -> Int {{\n    return 1\n}}\nfn main() {{\n    print({long}())\n}}\n"
+    ))
+    .module("a", &format!("pub fn {long}() -> Int {{\n    return 2\n}}\n"))
+    .run();
+    let msg = out
+        .messages
+        .iter()
+        .find(|m| m.contains("E0051"))
+        .expect("E0051 reported");
+    assert!(msg.len() < 5_000, "{} bytes", msg.len());
+    assert!(msg.contains('…'), "shortened");
+}
+
+#[test]
+fn an_ambiguity_lists_long_names_within_the_budget() {
+    let long = "c".repeat(10_000);
+    let out = prog(&format!(
+        "from a import *\nfrom b import *\nfn main() {{\n    print({long}())\n}}\n"
+    ))
+    .module(
+        "a",
+        &format!("pub fn {long}() -> Int {{\n    return 1\n}}\n"),
+    )
+    .module(
+        "b",
+        &format!("pub fn {long}() -> Int {{\n    return 2\n}}\n"),
+    )
+    .run();
+    let msg = out
+        .messages
+        .iter()
+        .find(|m| m.contains("E0047"))
+        .expect("E0047 reported");
+    // The name as written at the use once, plus two shortened copies (≤ 4,096 bytes each).
+    assert!(msg.len() < 10_000 + 2 * 4_096 + 400, "{} bytes", msg.len());
 }

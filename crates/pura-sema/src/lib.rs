@@ -22,6 +22,7 @@
 //! folding and overflow checking belong to the bytecode/VM phases (M0.3/M0.4).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use pura_ast::{
     BinOp, Block, ConstDecl, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, NodeId,
@@ -38,6 +39,7 @@ pub mod generics;
 pub mod identity;
 /// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
 pub mod modules;
+mod names;
 pub use modules::{BindingLimits, UnitInput, MD_CANDIDATES};
 use modules::{Candidate, DeclRef, Ns};
 
@@ -1034,6 +1036,8 @@ pub struct SemanticModel {
     subst_work_used: u64,
     /// A4: name-binding work charged by the module scopes (zero for a single module without imports).
     binding_work_used: u64,
+    /// A4: name-binding bytes charged (logical name bytes propagated between modules).
+    binding_bytes_used: u64,
     /// A4: candidates examined by lookups of names that were ambiguous at use.
     lookup_work_used: u64,
     // ---- Prelude and fallible values (A3) ----------------------------------------------------------
@@ -1245,6 +1249,12 @@ impl SemanticModel {
         self.binding_work_used
     }
 
+    /// A4: name-binding bytes charged for the module scopes and imported bindings.
+    #[must_use]
+    pub fn binding_bytes_used(&self) -> u64 {
+        self.binding_bytes_used
+    }
+
     /// A4: candidates examined by lookups of names that were ambiguous at use.
     #[must_use]
     pub fn lookup_work_used(&self) -> u64 {
@@ -1288,15 +1298,15 @@ struct Resolved {
 /// indices, `FuncId`, `SymbolId`) are global, so an imported name maps to the very declaration it came from.
 #[derive(Default)]
 struct NameView {
-    functions: HashMap<String, FuncSig>,
-    func_ids: HashMap<String, FuncId>,
-    global_consts: HashMap<String, Ty>,
-    global_const_ids: HashMap<String, SymbolId>,
-    record_index: HashMap<String, u32>,
-    enum_index: HashMap<String, u32>,
-    generic_record_index: HashMap<String, u32>,
-    generic_enum_index: HashMap<String, u32>,
-    generic_func_index: HashMap<String, u32>,
+    functions: names::NameMap<Rc<FuncSig>>,
+    func_ids: names::NameMap<FuncId>,
+    global_consts: names::NameMap<Ty>,
+    global_const_ids: names::NameMap<SymbolId>,
+    record_index: names::NameMap<u32>,
+    enum_index: names::NameMap<u32>,
+    generic_record_index: names::NameMap<u32>,
+    generic_enum_index: names::NameMap<u32>,
+    generic_func_index: names::NameMap<u32>,
     prelude_shorthands: HashMap<&'static str, u32>,
     error_shadowed: bool,
 }
@@ -1308,7 +1318,7 @@ enum DeclTarget {
     Enum(u32),
     GenericRecord(u32),
     GenericEnum(u32),
-    Func(FuncId, FuncSig),
+    Func(FuncId, Rc<FuncSig>),
     GenericFunc(u32),
     Const(SymbolId, Ty),
 }
@@ -1319,6 +1329,20 @@ enum BindPhase {
     Types,
     Functions,
     Consts,
+}
+
+/// A module's export tables for qualified access (A4), one per kind; shared by every module that aliases it.
+#[derive(Clone)]
+struct QualTables {
+    record: Rc<HashMap<modules::Name, u32>>,
+    enums: Rc<HashMap<modules::Name, u32>>,
+    generic_record: Rc<HashMap<modules::Name, u32>>,
+    generic_enum: Rc<HashMap<modules::Name, u32>>,
+    func_ids: Rc<HashMap<modules::Name, FuncId>>,
+    functions: Rc<HashMap<modules::Name, Rc<FuncSig>>>,
+    generic_func: Rc<HashMap<modules::Name, u32>>,
+    const_ids: Rc<HashMap<modules::Name, SymbolId>>,
+    consts: Rc<HashMap<modules::Name, Ty>>,
 }
 
 /// The analysis state of one closure literal whose body is being checked.
@@ -1365,8 +1389,8 @@ struct Analyzer {
     /// Parallel to `generic_enums`: whether the definition is emitted (user: always; prelude: once used).
     generic_enum_emitted: Vec<bool>,
     diags: Diagnostics,
-    functions: HashMap<String, FuncSig>,
-    func_ids: HashMap<String, FuncId>,
+    functions: names::NameMap<Rc<FuncSig>>,
+    func_ids: names::NameMap<FuncId>,
     native_ids: HashMap<String, NativeId>,
     /// The analysis options (the native catalog in use).
     options: AnalysisOptions,
@@ -1392,8 +1416,8 @@ struct Analyzer {
     error_shadowed: bool,
     /// Top-level `const` types, visible to every function body (forward reference) and to later
     /// top-level `const` initializers (in source order).
-    global_consts: HashMap<String, Ty>,
-    global_const_ids: HashMap<String, SymbolId>,
+    global_consts: names::NameMap<Ty>,
+    global_const_ids: names::NameMap<SymbolId>,
     /// Lexical scope stack for function-local bindings (parameters + `let`/`var`/`const`).
     scopes: Vec<Scope>,
     /// Return type of the function currently being checked.
@@ -1407,31 +1431,31 @@ struct Analyzer {
     /// Record definitions in declaration order; `records[i]` ↔ `Ty::Record(i)`.
     records: Vec<RecordDef>,
     /// Record name → index into `records` (for name resolution).
-    record_index: HashMap<String, u32>,
+    record_index: names::NameMap<u32>,
     /// Declaration span of each record (parallel to `records`), for diagnostics.
     record_spans: Vec<Span>,
     /// Enum definitions in declaration order; `enums[i]` ↔ `Ty::Enum(i)`.
     enums: Vec<EnumDef>,
     /// Enum name → index into `enums` (for name resolution).
-    enum_index: HashMap<String, u32>,
+    enum_index: names::NameMap<u32>,
     /// Declaration span of each enum (parallel to `enums`), for diagnostics.
     enum_spans: Vec<Span>,
     /// Generic record definitions (A1.3), in declaration order.
     generic_records: Vec<GenericRecordDef>,
     /// Generic-record name → index into `generic_records`.
-    generic_record_index: HashMap<String, u32>,
+    generic_record_index: names::NameMap<u32>,
     /// Declaration span of each generic record (parallel to `generic_records`).
     generic_record_spans: Vec<Span>,
     /// Generic enum definitions (A1.3), in declaration order.
     generic_enums: Vec<GenericEnumDef>,
     /// Generic-enum name → index into `generic_enums`.
-    generic_enum_index: HashMap<String, u32>,
+    generic_enum_index: names::NameMap<u32>,
     /// Declaration span of each generic enum (parallel to `generic_enums`).
     generic_enum_spans: Vec<Span>,
     /// Generic function definitions (A1.3).
     generic_funcs: Vec<GenericFuncDef>,
     /// Generic-function name → index into `generic_funcs`.
-    generic_func_index: HashMap<String, u32>,
+    generic_func_index: names::NameMap<u32>,
     /// Precomputed conservative structural cost of each generic declaration (parallel to
     /// `generic_records`/`generic_enums`/`generic_funcs`), computed once after the declarations are built.
     /// A generic construction/call charges this O(1) value (plus its argument count) **before** the
@@ -1557,6 +1581,13 @@ struct Analyzer {
     /// A4: for each closed type examined by the private-in-public check, its first non-public nominal type.
     private_memo: HashMap<Ty, Option<String>>,
     binding_limits: BindingLimits,
+    /// A4: name-binding bytes charged so far (by name binding, then by the imported bindings of each kind), and
+    /// whether a binding budget ran out (reported once; nothing further is bound).
+    binding_bytes: u64,
+    binding_exhausted: bool,
+    /// A4: per target module and binding phase, its export tables for qualified access, built once and shared by
+    /// every module that aliases it.
+    qual_tables: HashMap<(usize, u8), QualTables>,
     /// A4: candidates examined by lookups of ambiguous names (charged before the lookup).
     lookup_work: u64,
     lookup_exhausted: bool,
@@ -1707,8 +1738,8 @@ impl Analyzer {
             prelude_enums: Vec::new(),
             generic_enum_emitted: Vec::new(),
             diags: Diagnostics::with_budget(budget),
-            functions: HashMap::new(),
-            func_ids: HashMap::new(),
+            functions: names::NameMap::default(),
+            func_ids: names::NameMap::default(),
             native_ids: HashMap::new(),
             options: AnalysisOptions::default(),
             catalog: Vec::new(),
@@ -1721,27 +1752,27 @@ impl Analyzer {
             allow_resource_instance: false,
             resource_position_reported: std::collections::HashSet::new(),
             error_shadowed: false,
-            global_consts: HashMap::new(),
-            global_const_ids: HashMap::new(),
+            global_consts: names::NameMap::default(),
+            global_const_ids: names::NameMap::default(),
             scopes: Vec::new(),
             current_ret: Ty::Unit,
             const_depth: 0,
             model: SemanticModel::default(),
             next_symbol: 0,
             records: Vec::new(),
-            record_index: HashMap::new(),
+            record_index: names::NameMap::default(),
             record_spans: Vec::new(),
             enums: Vec::new(),
-            enum_index: HashMap::new(),
+            enum_index: names::NameMap::default(),
             enum_spans: Vec::new(),
             generic_records: Vec::new(),
-            generic_record_index: HashMap::new(),
+            generic_record_index: names::NameMap::default(),
             generic_record_spans: Vec::new(),
             generic_enums: Vec::new(),
-            generic_enum_index: HashMap::new(),
+            generic_enum_index: names::NameMap::default(),
             generic_enum_spans: Vec::new(),
             generic_funcs: Vec::new(),
-            generic_func_index: HashMap::new(),
+            generic_func_index: names::NameMap::default(),
             generic_record_cost: Vec::new(),
             generic_enum_cost: Vec::new(),
             generic_func_cost: Vec::new(),
@@ -1797,8 +1828,12 @@ impl Analyzer {
             // sets the resolver's budgets.
             binding_limits: BindingLimits {
                 max_binding_work: u64::MAX,
+                max_binding_bytes: u64::MAX,
                 max_lookup_work: u64::MAX,
             },
+            binding_bytes: 0,
+            binding_exhausted: false,
+            qual_tables: HashMap::new(),
             lookup_work: 0,
             lookup_exhausted: false,
             ambiguity_reported: HashSet::new(),
@@ -2023,6 +2058,8 @@ impl Analyzer {
         let binding = modules::bind(units, self.binding_limits, &mut self.diags);
         self.unit_scopes = binding.scopes;
         self.model.binding_work_used = binding.binding_work;
+        self.binding_bytes = binding.binding_bytes;
+        self.binding_exhausted = binding.exhausted;
         // Composite types first: their names must be known to resolve signatures and each other's members.
         for (u, unit) in units.iter().enumerate() {
             self.enter_unit(u);
@@ -2275,64 +2312,206 @@ impl Analyzer {
         }
     }
 
-    /// Binds module `u`'s imported names of one kind: strong imports and re-exports, resolving weak names, and the
-    /// qualified names `m.x` of each module alias. Every binding is the original declaration's registered identity. A
-    /// name already bound in the module is kept (a clash was reported by name binding).
+    /// Binds module `u`'s imported names of one kind: strong imports and re-exports, and resolving weak names. Every
+    /// binding is the original declaration's registered identity and shares its interned name; the name's length is
+    /// charged (name-binding bytes) before it is hashed into the view. Qualified names `m.x` are not stored: each
+    /// module alias is bound to its target's export table of this kind, built once per target ([`Self::qual_tables`]).
+    /// A name already bound in the module is kept (a clash was reported by name binding).
     fn bind_imported_unit(&mut self, u: usize, phase: BindPhase) {
+        if self.binding_exhausted {
+            return;
+        }
         let scope = &self.unit_scopes[u];
-        let mut binds: Vec<(String, DeclRef)> = Vec::new();
+        let mut binds: Vec<(modules::Name, DeclRef, Span)> = Vec::new();
         for nss in [&scope.types, &scope.values] {
-            for (name, (d, _)) in &nss.strong {
+            for (name, (d, site)) in &nss.strong {
                 if d.unit as usize != u {
-                    binds.push((name.clone(), *d));
+                    binds.push((Rc::clone(name), *d, *site));
                 }
             }
             for (name, d) in &nss.weak {
-                binds.push((name.clone(), *d));
+                binds.push((Rc::clone(name), *d, Span::point(0)));
             }
         }
-        for (alias, (t, _)) in &scope.aliases {
-            let target = &self.unit_scopes[*t];
-            for nss in [&target.types, &target.values] {
-                for (name, d) in &nss.exports {
-                    binds.push((format!("{alias}.{name}"), *d));
-                }
-            }
-        }
-        let view = &mut self.views[u];
-        for (name, d) in binds {
-            let Some(t) = self.decl_targets.get(&d) else {
+        let aliases: Vec<(modules::Name, usize, Span)> = scope
+            .aliases
+            .iter()
+            .map(|(a, (t, site))| (Rc::clone(a), *t, *site))
+            .collect();
+        for (name, d, site) in binds {
+            let Some(t) = self.decl_targets.get(&d).cloned() else {
                 continue; // the declaration itself was rejected
             };
-            match (phase, t) {
-                (BindPhase::Types, DeclTarget::Record(i)) => {
-                    view.record_index.entry(name).or_insert(*i);
+            let kind_matches = matches!(
+                (phase, &t),
+                (
+                    BindPhase::Types,
+                    DeclTarget::Record(_)
+                        | DeclTarget::Enum(_)
+                        | DeclTarget::GenericRecord(_)
+                        | DeclTarget::GenericEnum(_)
+                ) | (
+                    BindPhase::Functions,
+                    DeclTarget::Func(..) | DeclTarget::GenericFunc(_)
+                ) | (BindPhase::Consts, DeclTarget::Const(..))
+            );
+            if !kind_matches {
+                continue;
+            }
+            if !self.charge_binding_bytes(name.len() as u64, site) {
+                return;
+            }
+            let view = &mut self.views[u];
+            match t {
+                DeclTarget::Record(i) => view.record_index.or_insert(name, i),
+                DeclTarget::Enum(i) => view.enum_index.or_insert(name, i),
+                DeclTarget::GenericRecord(i) => view.generic_record_index.or_insert(name, i),
+                DeclTarget::GenericEnum(i) => view.generic_enum_index.or_insert(name, i),
+                DeclTarget::Func(fid, sig) => {
+                    if !view.func_ids.contains_key(&*name) {
+                        view.func_ids.insert(Rc::clone(&name), fid);
+                        view.functions.insert(name, sig);
+                    }
                 }
-                (BindPhase::Types, DeclTarget::Enum(i)) => {
-                    view.enum_index.entry(name).or_insert(*i);
+                DeclTarget::GenericFunc(i) => view.generic_func_index.or_insert(name, i),
+                DeclTarget::Const(sym, ty) => {
+                    if !view.global_const_ids.contains_key(&*name) {
+                        view.global_const_ids.insert(Rc::clone(&name), sym);
+                        view.global_consts.insert(name, ty);
+                    }
                 }
-                (BindPhase::Types, DeclTarget::GenericRecord(i)) => {
-                    view.generic_record_index.entry(name).or_insert(*i);
+            }
+        }
+        for (alias, t, site) in aliases {
+            let Some(tables) = self.qual_tables(t, phase, site) else {
+                return;
+            };
+            let view = &mut self.views[u];
+            match phase {
+                BindPhase::Types => {
+                    view.record_index
+                        .bind_alias(Rc::clone(&alias), tables.record);
+                    view.enum_index.bind_alias(Rc::clone(&alias), tables.enums);
+                    view.generic_record_index
+                        .bind_alias(Rc::clone(&alias), tables.generic_record);
+                    view.generic_enum_index
+                        .bind_alias(alias, tables.generic_enum);
                 }
-                (BindPhase::Types, DeclTarget::GenericEnum(i)) => {
-                    view.generic_enum_index.entry(name).or_insert(*i);
+                BindPhase::Functions => {
+                    view.func_ids.bind_alias(Rc::clone(&alias), tables.func_ids);
+                    view.functions
+                        .bind_alias(Rc::clone(&alias), tables.functions);
+                    view.generic_func_index
+                        .bind_alias(alias, tables.generic_func);
                 }
-                (BindPhase::Functions, DeclTarget::Func(fid, sig))
-                    if !view.func_ids.contains_key(&name) =>
-                {
-                    view.func_ids.insert(name.clone(), *fid);
-                    view.functions.insert(name, sig.clone());
+                BindPhase::Consts => {
+                    view.global_const_ids
+                        .bind_alias(Rc::clone(&alias), tables.const_ids);
+                    view.global_consts.bind_alias(alias, tables.consts);
                 }
-                (BindPhase::Functions, DeclTarget::GenericFunc(i)) => {
-                    view.generic_func_index.entry(name).or_insert(*i);
+            }
+        }
+    }
+
+    /// Module `t`'s export tables of the kinds `phase` binds, for qualified access through a module alias. Built once
+    /// per target and phase (its export names' lengths charged as name-binding bytes before they are hashed) and
+    /// shared by every importer; `None` once a binding budget is exhausted.
+    fn qual_tables(&mut self, t: usize, phase: BindPhase, site: Span) -> Option<QualTables> {
+        let key = (t, phase as u8);
+        if let Some(tables) = self.qual_tables.get(&key) {
+            return Some(tables.clone());
+        }
+        let exports: Vec<(modules::Name, DeclRef)> = {
+            let sc = &self.unit_scopes[t];
+            sc.types
+                .exports
+                .iter()
+                .chain(sc.values.exports.iter())
+                .map(|(n, d)| (Rc::clone(n), *d))
+                .collect()
+        };
+        let bytes = exports
+            .iter()
+            .fold(0u64, |acc, (n, _)| acc.saturating_add(n.len() as u64));
+        if !self.charge_binding_bytes(bytes, site) {
+            return None;
+        }
+        let mut record = HashMap::new();
+        let mut enums = HashMap::new();
+        let mut generic_record = HashMap::new();
+        let mut generic_enum = HashMap::new();
+        let mut func_ids = HashMap::new();
+        let mut functions = HashMap::new();
+        let mut generic_func = HashMap::new();
+        let mut const_ids = HashMap::new();
+        let mut consts = HashMap::new();
+        for (name, d) in exports {
+            match (phase, self.decl_targets.get(&d)) {
+                (BindPhase::Types, Some(DeclTarget::Record(i))) => {
+                    record.insert(name, *i);
                 }
-                (BindPhase::Consts, DeclTarget::Const(sym, ty))
-                    if !view.global_const_ids.contains_key(&name) =>
-                {
-                    view.global_const_ids.insert(name.clone(), *sym);
-                    view.global_consts.insert(name, *ty);
+                (BindPhase::Types, Some(DeclTarget::Enum(i))) => {
+                    enums.insert(name, *i);
+                }
+                (BindPhase::Types, Some(DeclTarget::GenericRecord(i))) => {
+                    generic_record.insert(name, *i);
+                }
+                (BindPhase::Types, Some(DeclTarget::GenericEnum(i))) => {
+                    generic_enum.insert(name, *i);
+                }
+                (BindPhase::Functions, Some(DeclTarget::Func(fid, sig))) => {
+                    func_ids.insert(Rc::clone(&name), *fid);
+                    functions.insert(name, Rc::clone(sig));
+                }
+                (BindPhase::Functions, Some(DeclTarget::GenericFunc(i))) => {
+                    generic_func.insert(name, *i);
+                }
+                (BindPhase::Consts, Some(DeclTarget::Const(sym, ty))) => {
+                    const_ids.insert(Rc::clone(&name), *sym);
+                    consts.insert(name, *ty);
                 }
                 _ => {}
+            }
+        }
+        let tables = QualTables {
+            record: Rc::new(record),
+            enums: Rc::new(enums),
+            generic_record: Rc::new(generic_record),
+            generic_enum: Rc::new(generic_enum),
+            func_ids: Rc::new(func_ids),
+            functions: Rc::new(functions),
+            generic_func: Rc::new(generic_func),
+            const_ids: Rc::new(const_ids),
+            consts: Rc::new(consts),
+        };
+        self.qual_tables.insert(key, tables.clone());
+        Some(tables)
+    }
+
+    /// Charges name-binding bytes before the operation; the first excess is reported once (`module:M0008`) and nothing
+    /// further is bound.
+    fn charge_binding_bytes(&mut self, bytes: u64, span: Span) -> bool {
+        if self.binding_exhausted {
+            return false;
+        }
+        match self.binding_bytes.checked_add(bytes) {
+            Some(b) if b <= self.binding_limits.max_binding_bytes => {
+                self.binding_bytes = b;
+                self.model.binding_bytes_used = b;
+                true
+            }
+            _ => {
+                self.binding_exhausted = true;
+                self.diags.push(Diagnostic::error(
+                    Category::Module,
+                    modules::codes::RESOLUTION_LIMIT,
+                    format!(
+                        "module resolution limit exceeded: name-binding bytes (at most {})",
+                        self.binding_limits.max_binding_bytes
+                    ),
+                    span,
+                ));
+                false
             }
         }
     }
@@ -2377,10 +2556,16 @@ impl Analyzer {
                 let mut shown: Vec<String> = cands
                     .iter()
                     .map(|c| match c {
-                        Candidate::Decl(d) => {
-                            format!("`{}` from `{}`", name, self.unit_names[d.unit as usize])
+                        // The listed copies are presented within the diagnostic name budget; the name itself is
+                        // written at the use and shown as written.
+                        Candidate::Decl(d) => format!(
+                            "`{}` from `{}`",
+                            pura_diagnostics::presented(name),
+                            self.unit_names[d.unit as usize]
+                        ),
+                        Candidate::Prelude => {
+                            format!("`{}` from the prelude", pura_diagnostics::presented(name))
                         }
-                        Candidate::Prelude => format!("`{name}` from the prelude"),
                     })
                     .collect();
                 shown.sort();
@@ -3501,7 +3686,8 @@ impl Analyzer {
             self.func_ids.insert(f.name.name.clone(), fid);
             self.model.func_decls.insert(f.name.id, fid);
             let sig = FuncSig { params, ret };
-            self.note_decl(item_ix, DeclTarget::Func(fid, sig.clone()));
+            let sig = Rc::new(sig);
+            self.note_decl(item_ix, DeclTarget::Func(fid, Rc::clone(&sig)));
             self.functions.insert(f.name.name.clone(), sig);
         }
     }
@@ -3713,7 +3899,7 @@ impl Analyzer {
         if self
             .unit_scopes
             .get(self.cur_unit)
-            .is_some_and(|sc| sc.aliases.contains_key(&ident.name))
+            .is_some_and(|sc| sc.aliases.contains_key(ident.name.as_str()))
         {
             self.error(
                 modules::codes::ALIAS_SHADOWED,

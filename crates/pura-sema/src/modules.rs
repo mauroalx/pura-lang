@@ -15,8 +15,14 @@
 //! Every binding refers to the original declaration ([`DeclRef`]). Aliases, re-exports and wildcards never create
 //! identities, so the same declaration reached by several paths is one candidate. Binding work is charged against
 //! [`BindingLimits::max_binding_work`] **before** each binding set is built.
+//!
+//! Names are interned ([`Name`]): one allocation per distinct spelling, shared by every scope that binds it, so the
+//! memory a binding retains does not depend on the length of the name. The time spent hashing and comparing a name
+//! does, so every propagation of a name into another module's scope charges its length against
+//! [`BindingLimits::max_binding_bytes`] before the operation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 
 use pura_ast::{ImportKind, Item, Program, Visibility};
 use pura_diagnostics::{Category, Diagnostic, Diagnostics};
@@ -34,14 +40,19 @@ pub struct UnitInput<'a> {
     pub targets: Vec<usize>,
 }
 
-/// Budgets for name binding, charged before the work. The units match the module resolver's binding-work and
-/// resolution-work dimensions.
+/// Budgets for name binding, charged before the work. The units match the module resolver's binding-work,
+/// binding-bytes and resolution-work dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingLimits {
     /// Name associations created by imports: one per selective item and re-export (plus one per namespace bound); the
     /// export-table size plus one per wildcard import and per module alias (whose qualified names `m.x` are all
     /// bound); one per wildcard candidate examined. A module's own declarations are not charged.
     pub max_binding_work: u64,
+    /// Logical bytes of names propagated into other modules' scopes: the length of a name is charged each time it is
+    /// hashed, compared or bound in an importer (a wildcard candidate, a selective item, a weak-name resolution, an
+    /// imported binding of each kind, an export table built for qualified access). A module's own declarations are
+    /// not charged. This bounds work, not memory: a binding retains a shared name.
+    pub max_binding_bytes: u64,
     /// Candidates examined by lookups of names that are ambiguous at use, summed over every such lookup.
     pub max_lookup_work: u64,
 }
@@ -49,8 +60,31 @@ pub struct BindingLimits {
 impl BindingLimits {
     pub const DEFAULT: BindingLimits = BindingLimits {
         max_binding_work: 1_048_576,
+        max_binding_bytes: 64 << 20,
         max_lookup_work: 4_194_304,
     };
+}
+
+/// An interned name: shared by every scope and binding that names it.
+pub(crate) type Name = Rc<str>;
+
+/// The names of one compilation, one allocation per distinct spelling.
+#[derive(Default)]
+pub(crate) struct Interner {
+    names: HashSet<Name>,
+}
+
+impl Interner {
+    /// The shared name spelled `text`, allocated on first use. Hashes `text` once; callers intern only text that is
+    /// written in the source (declarations, import items), so the work is proportional to the source.
+    pub fn intern(&mut self, text: &str) -> Name {
+        if let Some(n) = self.names.get(text) {
+            return Rc::clone(n);
+        }
+        let n: Name = Rc::from(text);
+        self.names.insert(Rc::clone(&n));
+        n
+    }
 }
 
 /// A declaration: the module that declares it and its index among that module's items. This is the declaration's
@@ -79,13 +113,13 @@ pub(crate) enum Candidate {
 #[derive(Default)]
 pub(crate) struct NsScope {
     /// Strong names: name → (declaration, binding site).
-    pub strong: BTreeMap<String, (DeclRef, Span)>,
+    pub strong: BTreeMap<Name, (DeclRef, Span)>,
     /// Weak names that resolve: exactly one declaration, not hidden, not ambiguous.
-    pub weak: BTreeMap<String, DeclRef>,
+    pub weak: BTreeMap<Name, DeclRef>,
     /// Names that are ambiguous at use (E0047), with their candidates in canonical order.
-    pub ambiguous: BTreeMap<String, Vec<Candidate>>,
+    pub ambiguous: BTreeMap<Name, Vec<Candidate>>,
     /// Public names of the module: its `pub` declarations and named re-exports → the original declaration.
-    pub exports: BTreeMap<String, DeclRef>,
+    pub exports: BTreeMap<Name, DeclRef>,
 }
 
 /// The scope of one module.
@@ -94,7 +128,7 @@ pub(crate) struct UnitScope {
     pub types: NsScope,
     pub values: NsScope,
     /// Module aliases: name → (module index, binding site).
-    pub aliases: BTreeMap<String, (usize, Span)>,
+    pub aliases: BTreeMap<Name, (usize, Span)>,
 }
 
 impl UnitScope {
@@ -178,14 +212,19 @@ fn item_public(item: &Item) -> bool {
 pub(crate) struct Binding {
     pub scopes: Vec<UnitScope>,
     pub binding_work: u64,
+    pub binding_bytes: u64,
+    /// Whether a binding budget ran out (reported once); later binding stages must not continue.
+    pub exhausted: bool,
 }
 
 struct Binder<'u, 'a> {
     units: &'u [UnitInput<'a>],
     limits: BindingLimits,
     work: u64,
+    bytes: u64,
     exhausted: bool,
     diags: &'u mut Diagnostics,
+    names: Interner,
 }
 
 impl Binder<'_, '_> {
@@ -221,6 +260,33 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// Charges `bytes` of name-binding bytes before the operation that hashes, compares or binds them; the first
+    /// excess is reported once (as for binding work) and nothing further is bound.
+    fn charge_bytes(&mut self, bytes: u64, span: Span) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        match self.bytes.checked_add(bytes) {
+            Some(b) if b <= self.limits.max_binding_bytes => {
+                self.bytes = b;
+                true
+            }
+            _ => {
+                self.exhausted = true;
+                self.diags.push(Diagnostic::error(
+                    Category::Module,
+                    codes::RESOLUTION_LIMIT,
+                    format!(
+                        "module resolution limit exceeded: name-binding bytes (at most {})",
+                        self.limits.max_binding_bytes
+                    ),
+                    span,
+                ));
+                false
+            }
+        }
+    }
+
     fn module_name(&self, unit: usize) -> &str {
         &self.units[unit].canonical
     }
@@ -237,8 +303,10 @@ pub(crate) fn bind(
         units,
         limits,
         work: 0,
+        bytes: 0,
         exhausted: false,
         diags,
+        names: Interner::default(),
     };
     let mut scopes: Vec<UnitScope> = Vec::with_capacity(units.len());
     for (u, unit) in units.iter().enumerate() {
@@ -248,6 +316,8 @@ pub(crate) fn bind(
     Binding {
         scopes,
         binding_work: b.work,
+        binding_bytes: b.bytes,
+        exhausted: b.exhausted,
     }
 }
 
@@ -263,7 +333,7 @@ fn bind_unit(
         item: item as u32,
     };
     // Weak candidates per namespace: name → (identity, the wildcard import's span).
-    let mut weak: [BTreeMap<String, Vec<(DeclRef, Span)>>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    let mut weak: [BTreeMap<Name, Vec<(DeclRef, Span)>>; 2] = [BTreeMap::new(), BTreeMap::new()];
     let mut whole_targets: BTreeSet<usize> = BTreeSet::new();
     let mut wildcard_targets: BTreeSet<usize> = BTreeSet::new();
     for (k, import) in unit.program.imports.iter().enumerate() {
@@ -292,7 +362,9 @@ fn bind_unit(
                     );
                     continue;
                 }
-                if sc.aliases.contains_key(&name.name) || sc.strong_any(&name.name).is_some() {
+                if sc.aliases.contains_key(name.name.as_str())
+                    || sc.strong_any(&name.name).is_some()
+                {
                     b.error(
                         codes::DUPLICATE_BINDING,
                         format!("`{}` is already bound in this module", name.name),
@@ -300,7 +372,8 @@ fn bind_unit(
                     );
                     continue;
                 }
-                sc.aliases.insert(name.name.clone(), (t, name.span));
+                let alias = b.names.intern(&name.name);
+                sc.aliases.insert(alias, (t, name.span));
             }
             ImportKind::Selective(items) => {
                 for it in items {
@@ -308,9 +381,21 @@ fn bind_unit(
                         return sc;
                     }
                     let bound = it.alias.as_ref().unwrap_or(&it.name);
+                    // The item is looked up in the target's export tables and bound under its own spelling.
+                    let item_bytes =
+                        (it.name.name.len() as u64).saturating_add(bound.name.len() as u64);
+                    if !b.charge_bytes(item_bytes, it.name.span) {
+                        return sc;
+                    }
                     let found: Vec<(Ns, DeclRef)> = [Ns::Type, Ns::Value]
                         .into_iter()
-                        .filter_map(|ns| target.ns(ns).exports.get(&it.name.name).map(|d| (ns, *d)))
+                        .filter_map(|ns| {
+                            target
+                                .ns(ns)
+                                .exports
+                                .get(it.name.name.as_str())
+                                .map(|d| (ns, *d))
+                        })
                         .collect();
                     if found.is_empty() {
                         let private = b.units[t]
@@ -334,7 +419,7 @@ fn bind_unit(
                         }
                         continue;
                     }
-                    if sc.aliases.contains_key(&bound.name) {
+                    if sc.aliases.contains_key(bound.name.as_str()) {
                         b.error(
                             codes::DUPLICATE_BINDING,
                             format!(
@@ -349,8 +434,9 @@ fn bind_unit(
                         if !b.charge(1, bound.span) {
                             return sc;
                         }
+                        let bound_name = b.names.intern(&bound.name);
                         let nss = sc.ns_mut(ns);
-                        if nss.strong.contains_key(&bound.name) {
+                        if nss.strong.contains_key(&bound_name) {
                             b.error(
                                 codes::DUPLICATE_BINDING,
                                 format!("`{}` is already bound in this module", bound.name),
@@ -358,9 +444,9 @@ fn bind_unit(
                             );
                             continue;
                         }
-                        nss.strong.insert(bound.name.clone(), (d, bound.span));
+                        nss.strong.insert(Rc::clone(&bound_name), (d, bound.span));
                         if import.reexport {
-                            nss.exports.insert(bound.name.clone(), d);
+                            nss.exports.insert(bound_name, d);
                         }
                     }
                 }
@@ -378,10 +464,20 @@ fn bind_unit(
                     );
                     continue;
                 }
+                // Every exported name is compared into this module's candidate table: its length is charged first.
+                let mut name_bytes: u64 = 0;
+                for ns in [Ns::Type, Ns::Value] {
+                    for name in target.ns(ns).exports.keys() {
+                        name_bytes = name_bytes.saturating_add(name.len() as u64);
+                    }
+                }
+                if !b.charge_bytes(name_bytes, *star) {
+                    return sc;
+                }
                 for (ns, slot) in [(Ns::Type, 0usize), (Ns::Value, 1usize)] {
                     for (name, d) in &target.ns(ns).exports {
                         weak[slot]
-                            .entry(name.clone())
+                            .entry(Rc::clone(name))
                             .or_default()
                             .push((*d, import.span));
                     }
@@ -395,7 +491,7 @@ fn bind_unit(
         let name = item_name(item);
         // Own declarations are not charged: their number is bounded by the parsed source, and a program without imports
         // must not pay binding work at all (single-file behavior is unchanged).
-        if sc.aliases.contains_key(&name.name) {
+        if sc.aliases.contains_key(name.name.as_str()) {
             b.error(
                 codes::ALIAS_SHADOWED,
                 format!(
@@ -407,8 +503,9 @@ fn bind_unit(
             continue;
         }
         let ns = item_ns(item);
+        let own_name = b.names.intern(&name.name);
         let nss = sc.ns_mut(ns);
-        match nss.strong.get(&name.name) {
+        match nss.strong.get(&own_name) {
             Some((d, _)) if d.unit as usize != u => {
                 b.error(
                     codes::DUPLICATE_BINDING,
@@ -418,11 +515,11 @@ fn bind_unit(
             }
             Some(_) => {} // a duplicate local declaration: reported by the declaration passes
             None => {
-                nss.strong.insert(name.name.clone(), (own(i), name.span));
+                nss.strong.insert(Rc::clone(&own_name), (own(i), name.span));
             }
         }
         if item_public(item) {
-            nss.exports.entry(name.name.clone()).or_insert(own(i));
+            nss.exports.entry(own_name).or_insert(own(i));
         }
     }
     // Weak names: deduplicated by identity; hidden by a strong name or an alias (E0051 once per name); ambiguous with
@@ -435,11 +532,15 @@ fn bind_unit(
             if !b.charge(cands.len() as u64, cands[0].1) {
                 return sc;
             }
+            // The name is compared against this module's strong names and aliases and bound once.
+            if !b.charge_bytes(name.len() as u64, cands[0].1) {
+                return sc;
+            }
             let mut ids: Vec<DeclRef> = cands.iter().map(|(d, _)| *d).collect();
             ids.sort();
             ids.dedup();
             let hider = sc.ns(ns).strong.get(&name).map(|(d, _)| *d);
-            let alias = sc.aliases.contains_key(&name);
+            let alias = sc.aliases.contains_key(&*name);
             if hider.is_some() || alias {
                 let hidden: Vec<&DeclRef> = ids.iter().filter(|d| Some(**d) != hider).collect();
                 if let Some(first) = hidden.first() {
@@ -453,17 +554,20 @@ fn bind_unit(
                         .iter()
                         .find(|(d, _)| d == *first)
                         .map_or(cands[0].1, |(_, s)| *s);
+                    // The name is copied from another module's declaration (it is not written at the wildcard), so
+                    // it is presented within the diagnostic name budget.
+                    let shown = pura_diagnostics::presented(&name);
                     b.diags.push(Diagnostic::warning(
                         Category::Semantic,
                         codes::WILDCARD_HIDDEN,
-                        format!("wildcard-imported `{name}` from `{from}` is hidden by {by} of this module"),
+                        format!("wildcard-imported `{shown}` from `{from}` is hidden by {by} of this module"),
                         site,
                     ));
                 }
                 continue;
             }
             let nss = sc.ns_mut(ns);
-            if prelude.contains(&name.as_str()) {
+            if prelude.contains(&&*name) {
                 let mut c: Vec<Candidate> = ids.into_iter().map(Candidate::Decl).collect();
                 c.push(Candidate::Prelude);
                 nss.ambiguous.insert(name, c);

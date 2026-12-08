@@ -961,3 +961,59 @@ fn handles_cannot_escape_through_imported_signatures() {
     ]);
     assert_eq!(ok(&run_conformance(&t, "main.pr")), "lock x\nunlock x\n");
 }
+
+// ---- long names reaching many importers --------------------------------------------------------------------------
+
+#[test]
+fn long_names_reaching_many_importers_are_charged_or_shared_not_copied() {
+    // A 1 MiB function name. Thirty modules alias its module and call it qualified: the program runs (qualified names
+    // are found through one shared table, not copied per importer). Thirty modules importing it by wildcard propagate
+    // the name into thirty scopes: the name-binding bytes run out first, a controlled `module:M0008`.
+    let long = "a".repeat(1 << 20);
+    let p = format!("pub fn {long}() -> Int {{\n    return 1\n}}\n");
+    let mut files: Vec<(String, String)> = vec![("p.pr".to_string(), p)];
+    let mut entry = String::new();
+    for k in 0..30 {
+        files.push((
+            format!("k{k}.pr"),
+            format!("import p as q{k}\npub fn g{k}() -> Int {{\n    return q{k}.{long}()\n}}\n"),
+        ));
+        entry.push_str(&format!("import k{k}\n"));
+    }
+    entry.push_str("fn main() {\n    print(k0.g0() + k29.g29())\n}\n");
+    files.push(("main.pr".to_string(), entry));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let t = Tree::new(&refs);
+    assert_eq!(ok(&run(&t, "main.pr")), "2\n");
+
+    let mut files: Vec<(String, String)> = vec![(
+        "p.pr".to_string(),
+        format!("pub fn {long}() -> Int {{\n    return 1\n}}\n"),
+    )];
+    let mut entry = String::new();
+    for k in 0..30 {
+        files.push((
+            format!("w{k}.pr"),
+            format!("from p import *\npub fn g{k}() -> Int {{\n    return 1\n}}\n"),
+        ));
+        entry.push_str(&format!("import w{k}\n"));
+    }
+    entry.push_str("fn main() {\n    print(1)\n}\n");
+    files.push(("main.pr".to_string(), entry));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let t = Tree::new(&refs);
+    let r = run(&t, "main.pr");
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(
+        r.err.contains("name-binding bytes"),
+        "{}",
+        &r.err[..r.err.len().min(300)]
+    );
+    assert_eq!(r.out, "");
+}
