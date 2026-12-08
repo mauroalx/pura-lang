@@ -1588,6 +1588,8 @@ struct Analyzer {
     /// A4: per target module and binding phase, its export tables for qualified access, built once and shared by
     /// every module that aliases it.
     qual_tables: HashMap<(usize, u8), QualTables>,
+    /// A4: the prelude enum of each constructor shorthand, by the shorthand's node (see [`Self::generic_enum_named`]).
+    prelude_ctor_enum: HashMap<NodeId, u32>,
     /// A4: candidates examined by lookups of ambiguous names (charged before the lookup).
     lookup_work: u64,
     lookup_exhausted: bool,
@@ -1833,6 +1835,7 @@ impl Analyzer {
             },
             binding_bytes: 0,
             binding_exhausted: false,
+            prelude_ctor_enum: HashMap::new(),
             qual_tables: HashMap::new(),
             lookup_work: 0,
             lookup_exhausted: false,
@@ -2227,12 +2230,19 @@ impl Analyzer {
             self.generic_enum_owner.push((u32::MAX, true));
             self.prelude_enums.push(geid);
             for (u, sc) in self.unit_scopes.iter().enumerate() {
-                if shadowed(sc, name) || ambiguous(sc, name) {
+                // A strong name of the enum's spelling shadows the intrinsic type in this module: neither its name nor
+                // its constructor shorthands are available there (values of it are E0050).
+                if shadowed(sc, name) {
                     continue;
                 }
-                self.views[u]
-                    .generic_enum_index
-                    .insert(name.to_string(), geid);
+                // A weak name of that spelling makes only the type *name* ambiguous at use (E0047). The constructor
+                // shorthands are value names of their own: each stays available unless it is itself shadowed or
+                // ambiguous.
+                if !ambiguous(sc, name) {
+                    self.views[u]
+                        .generic_enum_index
+                        .insert(name.to_string(), geid);
+                }
                 for (v, _) in &variants {
                     if !shadowed(sc, v) && !ambiguous(sc, v) {
                         self.views[u].prelude_shorthands.insert(v, geid);
@@ -3025,7 +3035,20 @@ impl Analyzer {
             name: self.generic_enums[geid as usize].name.clone(),
             span: variant.span,
         };
+        // The shorthand denotes the prelude enum by identity: the constructor path resolves this synthesized name
+        // through its node, never by looking the spelling up (in a module where a wildcard-imported type of the same
+        // spelling makes the *type name* ambiguous, the shorthand still has one candidate).
+        self.prelude_ctor_enum.insert(variant.id, geid);
         self.infer_enum_ctor(&enum_name, &[], variant, args)
+    }
+
+    /// The generic enum an enum constructor names: the prelude enum for a constructor shorthand (by identity, recorded
+    /// on the shorthand's node), otherwise the enum its spelling denotes in the current module.
+    fn generic_enum_named(&self, enum_name: &Ident) -> Option<u32> {
+        if let Some(&g) = self.prelude_ctor_enum.get(&enum_name.id) {
+            return Some(g);
+        }
+        self.generic_enum_index.get(&enum_name.name).copied()
     }
 
     /// Whether the constructor expression `e` needs its expected type (A3 expected-type completion): it is an enum
@@ -3037,14 +3060,16 @@ impl Analyzer {
         if let Some(&v) = self.ctor_need_memo.borrow().get(&e.id()) {
             return v;
         }
-        let (enum_name, variant, args): (String, &str, &[Expr]) = match e {
+        let (known, enum_name, variant, args): (Option<u32>, String, &str, &[Expr]) = match e {
             Expr::EnumCtor {
                 enum_name,
                 type_args,
                 variant,
                 args,
                 ..
-            } if type_args.is_empty() => (enum_name.name.clone(), variant.name.as_str(), args),
+            } if type_args.is_empty() => {
+                (None, enum_name.name.clone(), variant.name.as_str(), args)
+            }
             Expr::Call {
                 callee,
                 type_args,
@@ -3052,6 +3077,7 @@ impl Analyzer {
                 ..
             } if type_args.is_empty() => match self.prelude_shorthand(&callee.name) {
                 Some(g) => (
+                    Some(g),
                     self.generic_enums[g as usize].name.clone(),
                     callee.name.as_str(),
                     args,
@@ -3060,6 +3086,7 @@ impl Analyzer {
             },
             Expr::Name(id) => match self.prelude_shorthand(&id.name) {
                 Some(g) => (
+                    Some(g),
                     self.generic_enums[g as usize].name.clone(),
                     id.name.as_str(),
                     &[],
@@ -3069,7 +3096,10 @@ impl Analyzer {
             _ => return false,
         };
         let need = (|| {
-            let g = *self.generic_enum_index.get(&enum_name)?;
+            let g = match known {
+                Some(g) => g,
+                None => *self.generic_enum_index.get(&enum_name)?,
+            };
             let def = self.generic_enums.get(g as usize)?;
             let (_, payloads) = def.variants.iter().find(|(n, _)| n == variant)?;
             if payloads.len() != args.len() {
@@ -6396,7 +6426,7 @@ impl Analyzer {
             );
             return Ty::Error;
         }
-        if let Some(&geid) = self.generic_enum_index.get(&enum_name.name) {
+        if let Some(geid) = self.generic_enum_named(enum_name) {
             if type_args.is_empty() {
                 if let Some(x) = expected {
                     if let Some(t) =
@@ -6421,7 +6451,7 @@ impl Analyzer {
             })
             .collect();
         // A1.3: a generic enum constructor (`Opt::Some(1)` inferred, or `Opt::<Int>::None` turbofish).
-        if self.generic_enum_index.contains_key(&enum_name.name) {
+        if self.generic_enum_named(enum_name).is_some() {
             return self.infer_generic_enum_ctor(enum_name, type_args, variant, &arg_tys, None);
         }
         // Type arguments on a known non-generic enum. An unknown name falls through to the "not an enum"
@@ -6579,7 +6609,9 @@ impl Analyzer {
         arg_tys: &[(Ty, Span)],
         expected_args: Option<&[Ty]>,
     ) -> Ty {
-        let geid = self.generic_enum_index[&enum_name.name];
+        let geid = self
+            .generic_enum_named(enum_name)
+            .expect("a generic enum constructor names a generic enum");
         // Bound the COMPLETE construction-inference operation against L8 **before** the metadata clone and
         // the variant scan. The charge is the enum's precomputed structural cost — which includes the
         // number of variants (so payload-free variants are accounted) and every payload's nested TypeExpr

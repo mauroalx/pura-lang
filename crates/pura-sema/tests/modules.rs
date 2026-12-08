@@ -1034,3 +1034,43 @@ fn an_ambiguity_lists_long_names_within_the_budget() {
     // The name as written at the use once, plus two shortened copies (≤ 4,096 bytes each).
     assert!(msg.len() < 10_000 + 2 * 4_096 + 400, "{} bytes", msg.len());
 }
+
+// ---- a weak `Option`/`Result` and the prelude shorthands ---------------------------------------------------------
+
+#[test]
+fn a_wildcard_imported_option_keeps_the_prelude_constructor_shorthands() {
+    // `Option` (the type name) is ambiguous in the entry: a wildcard brings a record of that name. The value names
+    // `Some`/`None`/`Ok`/`Err` have one candidate each (the prelude) and stay available; values of the intrinsic type
+    // made here, or returned from another module, are matched as usual.
+    let out = prog(
+        "from a import *\nimport b\nfn main() {\n    let o = Some(1)\n    match o {\n        Some(x) => print(x),\n        None => print(0),\n    }\n    match b.none() {\n        Some(x) => print(x),\n        None => print(0),\n    }\n    match g() {\n        Ok(v) => print(v),\n        Err(e) => print(e),\n    }\n}\n",
+    )
+    .module(
+        "a",
+        "pub record Option { v: Int }\npub fn g() -> Result<Int, Error> {\n    return Ok(4)\n}\n",
+    )
+    .module("b", "pub fn none() -> Option<Int> {\n    return None\n}\n")
+    .run();
+    assert!(out.errors().is_empty(), "{:?}", out.messages);
+}
+
+#[test]
+fn the_ambiguous_type_name_itself_is_still_reported_where_it_is_written() {
+    // Writing `Option` in this module names the type: two candidates, E0047, even inside a shorthand's argument.
+    for body in [
+        "fn h(x: Option<Int>) {}\nfn main() {}\n",
+        "fn main() {\n    let f = Some(fn(x: Option<Int>) -> Int {\n        return 1\n    })\n}\n",
+    ] {
+        let out = prog(&format!("from a import *\n{body}"))
+            .module("a", "pub record Option { v: Int }\n")
+            .run();
+        assert!(out.has("semantic:E0047"), "{body}: {:?}", out.messages);
+    }
+}
+
+#[test]
+fn a_strong_option_still_removes_the_shorthands_in_its_module() {
+    // A declaration named `Option` shadows the intrinsic type in its module: the shorthands are not available there.
+    let out = prog("record Option { v: Int }\nfn main() {\n    let o = Some(1)\n}\n").run();
+    assert!(!out.errors().is_empty(), "{:?}", out.messages);
+}
