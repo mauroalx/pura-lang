@@ -109,10 +109,28 @@ fn rejected_import_forms_are_s0017() {
 }
 
 #[test]
-fn a_dot_after_whitespace_ends_the_module_path() {
-    // `a . b` is not a path continuation: the path is `a`, and the stray `.` is reported (not silently joined).
-    let c = codes("import a .b\n");
-    assert!(!c.is_empty(), "{c:?}");
+fn whitespace_around_a_path_dot_is_a_malformed_module_path() {
+    // Every token of a module path is contiguous: whitespace on either side of a dot between segments is `S0017`
+    // (never a silent join, and never a generic syntax error about a stray `.`).
+    for src in [
+        "import a . b\n",
+        "import a .b\n",
+        "import a. b\n",
+        "import a.b .c\n",
+        "from a . b import x\n",
+        "pub from a .b import x\n",
+    ] {
+        let c = codes(src);
+        assert!(c.contains(&"syntax:S0017".to_string()), "{src:?}: {c:?}");
+        assert!(
+            c.iter().all(|d| d == "syntax:S0017"),
+            "only the path diagnostic: {src:?}: {c:?}"
+        );
+    }
+    // Control: the contiguous spellings parse cleanly.
+    for src in ["import a.b\n", "from a.b import x\n", "import a.b.c as d\n"] {
+        assert!(codes(src).is_empty(), "{src:?}: {:?}", codes(src));
+    }
 }
 
 #[test]

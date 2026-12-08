@@ -533,9 +533,14 @@ impl<'a> Parser<'a> {
             let seg = self.expect_ident("S0017")?;
             last_hi = seg.span.hi;
             segments.push(seg);
-            // A `.` continues the path only when it is glued to the previous segment.
-            if matches!(self.peek(), TokenKind::Dot) && self.peek_span().lo == last_hi {
-                last_hi = self.bump().span.hi;
+            // A `.` after a segment always continues the path (nothing else may follow a segment with a dot); one that is
+            // not glued to the segment makes the path non-contiguous (`a . b`, `a .b`: `S0017`), never a silent join.
+            if matches!(self.peek(), TokenKind::Dot) {
+                let d = self.bump().span;
+                if d.lo != last_hi {
+                    contiguous = false;
+                }
+                last_hi = d.hi;
             } else {
                 break;
             }
