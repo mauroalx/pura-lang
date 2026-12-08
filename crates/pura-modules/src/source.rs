@@ -48,6 +48,8 @@ pub trait EntrySource {
 pub struct MemoryPackage {
     files: BTreeMap<Vec<String>, Result<Vec<u8>, SourceError>>,
     reads: Cell<u64>,
+    /// The byte bound of the most recent read request.
+    last_bound: Cell<Option<u64>>,
 }
 
 impl MemoryPackage {
@@ -83,6 +85,12 @@ impl MemoryPackage {
     pub fn reads(&self) -> u64 {
         self.reads.get()
     }
+
+    /// The `max_bytes` bound passed to the most recent read, so tests can check the bound a provider was given.
+    #[must_use]
+    pub fn last_bound(&self) -> Option<u64> {
+        self.last_bound.get()
+    }
 }
 
 fn split(dotted: &str) -> Vec<String> {
@@ -100,6 +108,7 @@ fn bounded(bytes: &[u8], max_bytes: u64) -> Result<Vec<u8>, SourceError> {
 impl PackageSource for MemoryPackage {
     fn read(&self, path: &[String], max_bytes: u64) -> Result<Vec<u8>, SourceError> {
         self.reads.set(self.reads.get().saturating_add(1));
+        self.last_bound.set(Some(max_bytes));
         match self.files.get(path) {
             None => Err(SourceError::NotFound),
             Some(Err(e)) => Err(e.clone()),

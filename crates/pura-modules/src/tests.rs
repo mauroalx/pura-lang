@@ -512,6 +512,9 @@ fn source_byte_limits_bound_each_read() {
         ids(&g)
     );
     assert_eq!(g.counters.1, 22, "only the entry's bytes are retained");
+    // The read itself is bounded by what is left of the aggregate (9 bytes), not by the per-file limit: the provider
+    // is never asked for more than the compilation could retain.
+    assert_eq!(case.app.last_bound(), Some(9));
 }
 
 #[test]
