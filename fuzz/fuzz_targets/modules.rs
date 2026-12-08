@@ -102,7 +102,12 @@ fuzz_target!(|data: &[u8]| {
             &units,
             100,
             AnalysisOptions::default(),
-            BindingLimits { max_binding_work: 4096, max_binding_bytes: 1 << 16, max_lookup_work: 4096 },
+            BindingLimits {
+                max_binding_work: 4096,
+                max_binding_bytes: 1 << 16,
+                max_declaration_name_bytes: 1 << 20,
+                max_lookup_work: 4096,
+            },
         );
         assert!(a.diagnostics.items().len() <= 100);
         // A model exists exactly when no error was reported, and then its work counters respect the limits.
@@ -110,6 +115,7 @@ fuzz_target!(|data: &[u8]| {
         if let Some(m) = &a.model {
             assert!(m.binding_work_used() <= 4096 && m.lookup_work_used() <= 4096);
             assert!(m.binding_bytes_used() <= 1 << 16);
+            assert!(m.declaration_name_bytes_used() <= 1 << 20);
             // Lowering, verification and bounded execution of the whole program.
             let cunits: Vec<CompileUnit<'_>> = units
                 .iter()

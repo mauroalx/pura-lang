@@ -29,6 +29,11 @@ pub struct ResolutionLimits {
     /// spent on long names reaching many importers; retained memory per binding does not depend on name length
     /// (names are shared). A logical-byte budget, not a process memory bound.
     pub max_binding_bytes: u64,
+    /// Logical bytes of the program-wide names of the declarations of non-entry modules
+    /// (`<canonical module name>.<name>`), counted once per copy the compiler pipeline materializes (semantic
+    /// analysis, the published model, lowering and the bytecode names). Charged by a preflight before any declaration is
+    /// registered. Bounds the product of declaration count and canonical-name length; not a process memory bound.
+    pub max_declaration_name_bytes: u64,
     /// Resolution work: path normalization, lookups, edges, graph traversal and diagnostic preparation.
     pub max_resolution_work: u64,
 }
@@ -46,6 +51,7 @@ impl ResolutionLimits {
         max_failed_lookups: 64,
         max_binding_work: 1 << 20,
         max_binding_bytes: 64 << 20,
+        max_declaration_name_bytes: 64 << 20,
         max_resolution_work: 4 << 20,
     };
 
@@ -62,10 +68,11 @@ impl ResolutionLimits {
         max_failed_lookups: 4_096,
         max_binding_work: 16 << 20,
         max_binding_bytes: 1 << 30,
+        max_declaration_name_bytes: 1 << 30,
         max_resolution_work: 64 << 20,
     };
 
-    fn fields(&self) -> [(&'static str, u64); 11] {
+    fn fields(&self) -> [(&'static str, u64); 12] {
         [
             ("max_packages", self.max_packages),
             ("max_aliases", self.max_aliases),
@@ -77,6 +84,10 @@ impl ResolutionLimits {
             ("max_failed_lookups", self.max_failed_lookups),
             ("max_binding_work", self.max_binding_work),
             ("max_binding_bytes", self.max_binding_bytes),
+            (
+                "max_declaration_name_bytes",
+                self.max_declaration_name_bytes,
+            ),
             ("max_resolution_work", self.max_resolution_work),
         ]
     }
@@ -318,6 +329,26 @@ mod tests {
         let mut l = ResolutionLimits::DEFAULT;
         l.max_binding_bytes = ResolutionLimits::CEILING.max_binding_bytes;
         assert_eq!(l.validate(), Ok(()));
+        for (v, ok) in [
+            (0, false),
+            (1, true),
+            (ResolutionLimits::CEILING.max_declaration_name_bytes, true),
+            (
+                ResolutionLimits::CEILING.max_declaration_name_bytes + 1,
+                false,
+            ),
+            (u64::MAX, false),
+        ] {
+            let mut l = ResolutionLimits::DEFAULT;
+            l.max_declaration_name_bytes = v;
+            assert_eq!(l.validate().is_ok(), ok, "{v}");
+            if !ok {
+                assert_eq!(
+                    l.validate().unwrap_err().limit,
+                    "max_declaration_name_bytes"
+                );
+            }
+        }
         let mut l = ResolutionLimits::DEFAULT;
         l.max_failed_lookups = u64::MAX;
         assert_eq!(l.validate().unwrap_err().limit, "max_failed_lookups");
@@ -333,6 +364,7 @@ mod tests {
             max_failed_lookups: 1,
             max_binding_work: 1,
             max_binding_bytes: 1,
+            max_declaration_name_bytes: 1,
             max_resolution_work: 1,
         };
         assert_eq!(one.validate(), Ok(()));

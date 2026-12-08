@@ -53,6 +53,11 @@ pub struct BindingLimits {
     /// imported binding of each kind, an export table built for qualified access). A module's own declarations are
     /// not charged. This bounds work, not memory: a binding retains a shared name.
     pub max_binding_bytes: u64,
+    /// Logical bytes of the program-wide names of the declarations of non-entry modules
+    /// (`<canonical module name>.<name>`), counted once per copy the compiler pipeline materializes: a non-generic
+    /// function twice, a generic function four times, a record or enum (generic or not) three times, a constant never.
+    /// Charged by a preflight before any declaration is registered; the entry module's names are bare and not charged.
+    pub max_declaration_name_bytes: u64,
     /// Candidates examined by lookups of names that are ambiguous at use, summed over every such lookup.
     pub max_lookup_work: u64,
 }
@@ -61,8 +66,65 @@ impl BindingLimits {
     pub const DEFAULT: BindingLimits = BindingLimits {
         max_binding_work: 1_048_576,
         max_binding_bytes: 64 << 20,
+        max_declaration_name_bytes: 64 << 20,
         max_lookup_work: 4_194_304,
     };
+
+    /// The supported ceilings: the ceilings of the resolution limits each value comes from (`max_lookup_work` is the
+    /// resolution-work dimension). A test keeps them equal to the module resolver's.
+    pub const CEILING: BindingLimits = BindingLimits {
+        max_binding_work: 16 << 20,
+        max_binding_bytes: 1 << 30,
+        max_declaration_name_bytes: 1 << 30,
+        max_lookup_work: 64 << 20,
+    };
+
+    /// Checks every limit is within `[1, ceiling]`. The first offending limit is reported; nothing is clamped.
+    ///
+    /// # Errors
+    ///
+    /// The offending limit's name, its value and its ceiling.
+    pub fn validate(&self) -> Result<(), (&'static str, u64, u64)> {
+        let c = Self::CEILING;
+        for (limit, value, ceiling) in [
+            (
+                "max_binding_work",
+                self.max_binding_work,
+                c.max_binding_work,
+            ),
+            (
+                "max_binding_bytes",
+                self.max_binding_bytes,
+                c.max_binding_bytes,
+            ),
+            (
+                "max_declaration_name_bytes",
+                self.max_declaration_name_bytes,
+                c.max_declaration_name_bytes,
+            ),
+            ("max_lookup_work", self.max_lookup_work, c.max_lookup_work),
+        ] {
+            if value == 0 || value > ceiling {
+                return Err((limit, value, ceiling));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The number of copies of a non-entry declaration's program-wide name the compiler pipeline materializes (see
+/// [`BindingLimits::max_declaration_name_bytes`]): kept next to the producers it describes.
+pub(crate) fn declaration_name_copies(item: &Item) -> u64 {
+    match item {
+        // The model's function name and the bytecode chunk name.
+        Item::Func(f) if f.generic_params.is_empty() => 2,
+        // The analysis definition, the published model, the lowering consistency check and the chunk name.
+        Item::Func(_) => 4,
+        // The analysis definition, the published model and the bytecode type name.
+        Item::Record(_) | Item::Enum(_) => 3,
+        // Constants are evaluated; no qualified name is materialized.
+        Item::Const(_) => 0,
+    }
 }
 
 /// An interned name: shared by every scope and binding that names it.

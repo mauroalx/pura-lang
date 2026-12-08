@@ -1038,6 +1038,8 @@ pub struct SemanticModel {
     binding_work_used: u64,
     /// A4: name-binding bytes charged (logical name bytes propagated between modules).
     binding_bytes_used: u64,
+    /// A4: declaration-name bytes charged by the preflight (program-wide names of non-entry declarations, per copy).
+    declaration_name_bytes_used: u64,
     /// A4: candidates examined by lookups of names that were ambiguous at use.
     lookup_work_used: u64,
     // ---- Prelude and fallible values (A3) ----------------------------------------------------------
@@ -1253,6 +1255,12 @@ impl SemanticModel {
     #[must_use]
     pub fn binding_bytes_used(&self) -> u64 {
         self.binding_bytes_used
+    }
+
+    /// A4: declaration-name bytes charged by the preflight.
+    #[must_use]
+    pub fn declaration_name_bytes_used(&self) -> u64 {
+        self.declaration_name_bytes_used
     }
 
     /// A4: candidates examined by lookups of names that were ambiguous at use.
@@ -1647,6 +1655,19 @@ pub fn analyze_modules(
 ) -> Analysis {
     let mut a = Analyzer::new(budget, crate::generics::GenericsLimits::DEFAULT);
     a.options = options;
+    // The limits are validated at this public boundary, before any work, like the resolver validates its own.
+    if let Err((limit, value, ceiling)) = limits.validate() {
+        a.diags.push(Diagnostic::error(
+            Category::Module,
+            "M0010",
+            format!("unsupported resolution limit `{limit}` = {value} (supported: 1 to {ceiling})"),
+            Span::point(0),
+        ));
+        return Analysis {
+            diagnostics: a.diags,
+            model: None,
+        };
+    }
     a.register_natives();
     a.binding_limits = limits;
     a.run_units(units);
@@ -1831,6 +1852,7 @@ impl Analyzer {
             binding_limits: BindingLimits {
                 max_binding_work: u64::MAX,
                 max_binding_bytes: u64::MAX,
+                max_declaration_name_bytes: u64::MAX,
                 max_lookup_work: u64::MAX,
             },
             binding_bytes: 0,
@@ -2063,6 +2085,10 @@ impl Analyzer {
         self.model.binding_work_used = binding.binding_work;
         self.binding_bytes = binding.binding_bytes;
         self.binding_exhausted = binding.exhausted;
+        // (0b) The program-wide names of non-entry declarations, charged before any declaration is registered.
+        if !self.charge_declaration_names(units) {
+            return;
+        }
         // Composite types first: their names must be known to resolve signatures and each other's members.
         for (u, unit) in units.iter().enumerate() {
             self.enter_unit(u);
@@ -2496,6 +2522,41 @@ impl Analyzer {
         };
         self.qual_tables.insert(key, tables.clone());
         Some(tables)
+    }
+
+    /// Preflight of the program-wide declaration names (A4): for every declaration of a non-entry module, the length of
+    /// `<canonical module name>.<name>` times the copies the pipeline materializes ([`modules::declaration_name_copies`]),
+    /// summed with checked arithmetic and compared with the limit before any declaration is registered. Reads lengths
+    /// only; nothing is materialized. An excess (or an overflow) is `module:M0008`, reported at the first declaration
+    /// that crosses the limit, and stops the analysis.
+    fn charge_declaration_names(&mut self, units: &[UnitInput<'_>]) -> bool {
+        let limit = self.binding_limits.max_declaration_name_bytes;
+        let mut total: u64 = 0;
+        for unit in units.iter().filter(|u| !u.is_entry) {
+            let prefix = (unit.canonical.len() as u64).saturating_add(1);
+            for item in &unit.program.items {
+                let name = modules::item_name(item);
+                let cost = prefix
+                    .checked_add(name.name.len() as u64)
+                    .and_then(|q| q.checked_mul(modules::declaration_name_copies(item)));
+                match cost.and_then(|c| total.checked_add(c)) {
+                    Some(t) if t <= limit => total = t,
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            Category::Module,
+                            modules::codes::RESOLUTION_LIMIT,
+                            format!(
+                                "module resolution limit exceeded: declaration-name bytes (at most {limit})"
+                            ),
+                            name.span,
+                        ));
+                        return false;
+                    }
+                }
+            }
+        }
+        self.model.declaration_name_bytes_used = total;
+        true
     }
 
     /// Charges name-binding bytes before the operation; the first excess is reported once (`module:M0008`) and nothing
@@ -6670,14 +6731,24 @@ impl Analyzer {
                     let completed =
                         inferred[k].or_else(|| expected_args.and_then(|e| e.get(k).copied()));
                     completed.unwrap_or_else(|| {
+                        // The turbofish advice is given only when the enum's spelling names this very enum here: a
+                        // prelude enum whose name is ambiguous or shadowed in this module cannot be written.
+                        let nameable = self.generic_enum_index.get(&enum_name.name).copied()
+                            == Some(geid);
+                        let advice = if nameable {
+                            format!("use turbofish `{}::<…>::{}`", enum_name.name, variant.name)
+                        } else {
+                            format!(
+                                "`{}` cannot be named in this module, so give the constructor its type from the context (for example an argument or return of a known type)",
+                                enum_name.name
+                            )
+                        };
                         self.error(
                             codes::GENERICS_SEMA_PENDING,
                             format!(
-                                "cannot infer type argument #{} of `{}`; use turbofish `{}::<…>::{}`",
+                                "cannot infer type argument #{} of `{}`; {advice}",
                                 k + 1,
                                 enum_name.name,
-                                enum_name.name,
-                                variant.name
                             ),
                             variant.span,
                         );

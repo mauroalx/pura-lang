@@ -687,7 +687,8 @@ fn binding_work_is_charged_before_binding_at_the_exact_limit() {
     let at = wildcard_program(20)
         .limits(BindingLimits {
             max_binding_work: needed,
-            max_binding_bytes: u64::MAX,
+            max_binding_bytes: BindingLimits::CEILING.max_binding_bytes,
+            max_declaration_name_bytes: BindingLimits::CEILING.max_declaration_name_bytes,
             max_lookup_work: 1,
         })
         .run();
@@ -695,7 +696,8 @@ fn binding_work_is_charged_before_binding_at_the_exact_limit() {
     let below = wildcard_program(20)
         .limits(BindingLimits {
             max_binding_work: needed - 1,
-            max_binding_bytes: u64::MAX,
+            max_binding_bytes: BindingLimits::CEILING.max_binding_bytes,
+            max_declaration_name_bytes: BindingLimits::CEILING.max_declaration_name_bytes,
             max_lookup_work: 1,
         })
         .run();
@@ -711,7 +713,8 @@ fn ambiguous_lookups_are_charged_per_candidate_at_the_exact_limit() {
             .module("b", "pub fn f() -> Int {\n    return 2\n}\n")
             .limits(BindingLimits {
                 max_binding_work: 1_000,
-                max_binding_bytes: u64::MAX,
+                max_binding_bytes: BindingLimits::CEILING.max_binding_bytes,
+                max_declaration_name_bytes: BindingLimits::CEILING.max_declaration_name_bytes,
                 max_lookup_work: limit,
             })
             .run()
@@ -905,7 +908,8 @@ fn a_program_without_imports_charges_no_binding_work() {
     let o = prog(&src)
         .limits(BindingLimits {
             max_binding_work: 1,
-            max_binding_bytes: u64::MAX,
+            max_binding_bytes: BindingLimits::CEILING.max_binding_bytes,
+            max_declaration_name_bytes: BindingLimits::CEILING.max_declaration_name_bytes,
             max_lookup_work: 1,
         })
         .run();
@@ -1073,4 +1077,183 @@ fn a_strong_option_still_removes_the_shorthands_in_its_module() {
     // A declaration named `Option` shadows the intrinsic type in its module: the shorthands are not available there.
     let out = prog("record Option { v: Int }\nfn main() {\n    let o = Some(1)\n}\n").run();
     assert!(!out.errors().is_empty(), "{:?}", out.messages);
+}
+
+// ---- declaration-name bytes (canonical module name × declarations) -----------------------------------------------
+
+fn limits_decl_names(bytes: u64) -> BindingLimits {
+    BindingLimits {
+        max_declaration_name_bytes: bytes,
+        ..BindingLimits::DEFAULT
+    }
+}
+
+fn one_of_each_kind() -> Prog {
+    // Module `a` (canonical `$app:a`, so every program-wide name is `$app:a.` + 1 byte = 8 bytes): a function (×2), a
+    // generic function (×4), a record (×3), an enum (×3) and a constant (×0): 16 + 32 + 24 + 24 = 96 bytes.
+    prog("import a\nfn main() {\n    a.f()\n}\n").module(
+        "a",
+        "pub fn f() {}\npub fn g<T>(x: T) -> T {\n    return x\n}\npub record R { v: Int }\npub enum E { A, B }\npub const C = 1\n",
+    )
+}
+
+#[test]
+fn declaration_names_are_charged_per_copy_before_registration_at_the_exact_limit() {
+    let at = one_of_each_kind().limits(limits_decl_names(96)).run();
+    assert!(at.ok(), "{:?}", at.messages);
+    assert_eq!(at.model.expect("model").declaration_name_bytes_used(), 96);
+    let below = one_of_each_kind().limits(limits_decl_names(95)).run();
+    assert!(below.has("module:M0008"), "{:?}", below.messages);
+    assert!(
+        below
+            .messages
+            .iter()
+            .any(|m| m.contains("declaration-name bytes")),
+        "{:?}",
+        below.messages
+    );
+    // Nothing is analyzed after the preflight fails: the only error is the limit.
+    assert_eq!(below.errors().len(), 1, "{:?}", below.messages);
+}
+
+#[test]
+fn the_charge_grows_with_the_canonical_name_and_the_entry_is_not_charged() {
+    // The same declarations one directory deeper cost their longer canonical name; declarations of the entry module
+    // keep bare names and cost nothing.
+    let deep = prog("import aa.bb\nfn main() {\n    bb.f()\n}\n")
+        .module("aa.bb", "pub fn f() {}\n")
+        .run();
+    // `$app:aa.bb.f` is 12 bytes, ×2.
+    assert_eq!(deep.model.expect("model").declaration_name_bytes_used(), 24);
+    let entry_only = prog("fn f() {}\nrecord R { v: Int }\nfn main() {\n    f()\n}\n")
+        .limits(limits_decl_names(1))
+        .run();
+    assert!(entry_only.ok(), "{:?}", entry_only.messages);
+    assert_eq!(
+        entry_only
+            .model
+            .expect("model")
+            .declaration_name_bytes_used(),
+        0
+    );
+}
+
+// ---- limits validated at the public analysis boundary ---------------------------------------------------------------
+
+#[test]
+fn binding_limits_are_validated_before_any_work() {
+    let c = BindingLimits::CEILING;
+    type Setter = fn(&mut BindingLimits, u64);
+    let fields: [(&str, Setter, u64); 4] = [
+        (
+            "max_binding_work",
+            |l, v| l.max_binding_work = v,
+            c.max_binding_work,
+        ),
+        (
+            "max_binding_bytes",
+            |l, v| l.max_binding_bytes = v,
+            c.max_binding_bytes,
+        ),
+        (
+            "max_declaration_name_bytes",
+            |l, v| l.max_declaration_name_bytes = v,
+            c.max_declaration_name_bytes,
+        ),
+        (
+            "max_lookup_work",
+            |l, v| l.max_lookup_work = v,
+            c.max_lookup_work,
+        ),
+    ];
+    for (name, set, ceiling) in fields {
+        for (value, ok) in [
+            (0, false),
+            (1, true),
+            (ceiling, true),
+            (ceiling + 1, false),
+            (u64::MAX, false),
+        ] {
+            let mut l = BindingLimits::DEFAULT;
+            set(&mut l, value);
+            assert_eq!(l.validate().is_ok(), ok, "{name} = {value}");
+            if value == 1 {
+                // The minimum is a supported configuration, even if a real program then exceeds it.
+                continue;
+            }
+            let out = one_of_each_kind().limits(l).run();
+            if ok {
+                assert!(out.ok(), "{name} = {value}: {:?}", out.messages);
+            } else {
+                assert!(
+                    out.has("module:M0010"),
+                    "{name} = {value}: {:?}",
+                    out.messages
+                );
+                assert!(out.model.is_none());
+                assert_eq!(
+                    out.ids.len(),
+                    1,
+                    "nothing else is analyzed: {:?}",
+                    out.messages
+                );
+                assert!(out.messages[0].contains(name), "{:?}", out.messages);
+            }
+        }
+    }
+    assert_eq!(BindingLimits::DEFAULT.validate(), Ok(()));
+    assert_eq!(BindingLimits::CEILING.validate(), Ok(()));
+}
+
+#[test]
+fn binding_ceilings_are_the_resolution_ceilings() {
+    let r = pura_modules::ResolutionLimits::CEILING;
+    let b = BindingLimits::CEILING;
+    assert_eq!(b.max_binding_work, r.max_binding_work);
+    assert_eq!(b.max_binding_bytes, r.max_binding_bytes);
+    assert_eq!(b.max_declaration_name_bytes, r.max_declaration_name_bytes);
+    assert_eq!(b.max_lookup_work, r.max_resolution_work);
+    let d = pura_modules::ResolutionLimits::DEFAULT;
+    assert_eq!(
+        BindingLimits::DEFAULT.max_binding_bytes,
+        d.max_binding_bytes
+    );
+    assert_eq!(
+        BindingLimits::DEFAULT.max_declaration_name_bytes,
+        d.max_declaration_name_bytes
+    );
+}
+
+#[test]
+fn constructor_advice_never_names_a_type_that_cannot_be_written_here() {
+    // Beside a wildcard-imported `Option`, `None` without an expected type cannot be inferred; the advice must not be
+    // the turbofish `Option::<…>::None`, which this module cannot spell. Where the prelude type is nameable, the
+    // turbofish advice stays.
+    let weak = prog("from a import *\nfn main() {\n    let n = None\n}\n")
+        .module("a", "pub record Option { v: Int }\n")
+        .run();
+    let msg = weak
+        .messages
+        .iter()
+        .find(|m| m.contains("E0031"))
+        .expect("E0031");
+    assert!(!msg.contains("turbofish"), "{msg}");
+    assert!(msg.contains("cannot be named in this module"), "{msg}");
+    let plain = prog("fn main() {\n    let n = None\n}\n").run();
+    let msg = plain
+        .messages
+        .iter()
+        .find(|m| m.contains("E0031"))
+        .expect("E0031");
+    assert!(msg.contains("Option::<…>::None"), "{msg}");
+    // `Err` beside a wildcard-imported `Result`: same rule.
+    let weak = prog("from a import *\nfn main() {\n    let e = Err(error(\"x\"))\n}\n")
+        .module("a", "pub record Result { v: Int }\n")
+        .run();
+    let msg = weak
+        .messages
+        .iter()
+        .find(|m| m.contains("E0031"))
+        .expect("E0031");
+    assert!(!msg.contains("turbofish"), "{msg}");
 }
