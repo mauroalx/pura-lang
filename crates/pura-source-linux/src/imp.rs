@@ -334,7 +334,7 @@ pub(crate) fn read_bounded(
             Ok(0) => break,
             Ok(n) => {
                 if buf.capacity() - buf.len() < n {
-                    let target = cap.min(buf.capacity().saturating_mul(2).max(buf.len() + n));
+                    let target = grown_capacity(buf.capacity(), buf.len() + n, cap);
                     buf.try_reserve_exact(target - buf.len()).map_err(|_| {
                         SourceError::Io("cannot allocate the source buffer".to_string())
                     })?;
@@ -361,6 +361,12 @@ pub(crate) fn read_bounded(
 
 pub(crate) fn not_found_text() -> String {
     std::io::Error::from_raw_os_error(Errno::NOENT.raw_os_error()).to_string()
+}
+
+/// The capacity to grow a read buffer to: at least `needed`, doubling the current capacity for amortized growth, and
+/// never more than `cap` (the read bound plus its sentinel byte). `needed` never exceeds `cap` in the read loop.
+pub(crate) fn grown_capacity(capacity: usize, needed: usize, cap: usize) -> usize {
+    cap.min(capacity.saturating_mul(2).max(needed))
 }
 
 /// The rejection word for a non-regular object.

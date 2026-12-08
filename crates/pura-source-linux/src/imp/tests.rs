@@ -407,3 +407,35 @@ fn the_returned_buffer_capacity_never_exceeds_the_bound() {
         }
     }
 }
+
+#[test]
+fn buffer_growth_never_exceeds_the_bound_and_always_fits_the_bytes() {
+    // Every combination around the boundaries: empty, one, the bound, the bound - 1, and large capacities.
+    for cap in [1usize, 2, 8192, 8193, 16 * 1024 * 1024 + 1, usize::MAX] {
+        for capacity in [0usize, 1, cap / 2, cap.saturating_sub(1), cap] {
+            for needed in [
+                1usize,
+                capacity.saturating_add(1),
+                cap / 2 + 1,
+                cap.saturating_sub(1),
+                cap,
+            ] {
+                if needed > cap || needed == 0 {
+                    continue;
+                }
+                let g = grown_capacity(capacity, needed, cap);
+                assert!(
+                    g <= cap,
+                    "grew past the bound: capacity {capacity} needed {needed} cap {cap} -> {g}"
+                );
+                assert!(
+                    g >= needed,
+                    "too small: capacity {capacity} needed {needed} cap {cap} -> {g}"
+                );
+            }
+        }
+    }
+    // Amortized growth: below the bound, the capacity at least doubles.
+    assert_eq!(grown_capacity(100, 101, 1_000), 200);
+    assert_eq!(grown_capacity(600, 601, 1_000), 1_000);
+}
