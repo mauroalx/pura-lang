@@ -48,7 +48,7 @@ target/release/pura run app/main.pr --root mathlib=vendor/mathlib
 ```
 
 Sources are read only beneath their root and never through a symbolic link: if the entry file is itself a symbolic
-link, run the file it points to by its own path (for example `pura run "$(readlink -f link.pr)"`). The full command
+link and its target is a regular source file, run the target by its own path. The full command
 line, exit codes and platform requirements are in the [CLI reference](cli-reference.md).
 
 ## What the language supports today

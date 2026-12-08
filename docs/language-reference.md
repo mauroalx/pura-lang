@@ -953,6 +953,7 @@ unchanged.
 | segments of one module path (as written and after resolving dots) | 32 |
 | distinct module lookups that failed | 64 |
 | import binding work (names bound by imports, wildcard expansion) | 1,048,576 |
+| name-binding bytes (bytes of imported names hashed, compared or bound in other modules) | 64 MiB |
 | resolution work (paths, lookups, graph, lookups of ambiguous names) | 4,194,304 |
 
 An entry file over the per-file limit is an input error (exit status 66); an imported file over it is
@@ -979,9 +980,11 @@ A single-file program without imports behaves as before, except:
 - prelude-shadowing messages say "module" instead of "program" (codes unchanged);
 - the virtual machine refuses a bytecode module with two plain `main` functions (ambiguous entry point) instead of
   running the first;
-- a symbolic-link entry file is rejected (exit status 66): run the file it points to by its own path, for example
-  `pura run "$(readlink -f link.pr)"`; a directory given as entry reads `source file rejected: directory` (exit
-  status 66);
+- a symbolic-link entry file is rejected (exit status 66); if the link's target is a regular source file, run it by its
+  own path. Every other non-regular entry is rejected too (exit status 66): a directory reads `source file rejected:
+  directory`, and a FIFO, a socket, a device, `/dev/stdin`, `/dev/fd/N` or a process substitution `<(…)` is refused
+  instead of being read; a spelling that requires a directory (`main.pr/`, `main.pr/.`, `.`, `..`) or an empty path is
+  refused before anything is opened;
 - on systems without a source provider — anything other than Linux on x86-64 or 64-bit ARM, for example macOS or
   Windows — `pura run` refuses to load source files (exit status 66) instead of reading them unconfined.
 

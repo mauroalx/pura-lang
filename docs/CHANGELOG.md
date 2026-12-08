@@ -59,6 +59,20 @@ Compatibility for existing single-file programs:
 - With `--package-root`, a symbolic link or `..` beneath the root in the entry's spelling is refused instead of being
   resolved away, and an entry spelled relative to a root above the working directory (`--package-root ..`) is found.
 - Whitespace around a dot inside a module path is reported as `syntax:S0017` in every position.
+- An import whose path is rejected as malformed is dropped: nothing is resolved or read for it, and the rest of its line
+  is not parsed as another declaration.
+- Name binding no longer copies imported names into every importing module: names and function signatures are shared,
+  and qualified access `m.x` goes through one export table per module. A new resolution limit, **name-binding bytes**
+  (default 64 MiB, ceiling 1 GiB), bounds the work of propagating long names into many modules (`module:M0008`).
+- A wildcard-imported type named `Option` or `Result` no longer removes the prelude constructor shorthands
+  (`Some`, `None`, `Ok`, `Err`) of the importing module; the type name itself stays ambiguous where it is written.
+- An entry file whose name is not a module file name (for example `main`, without `.pr`) has no importable location,
+  so `import main` names the module file `main.pr`.
+- `--root` aliases that the resolver rejects are reported (`module:M0010`) without opening their directories.
+- An entry spelling that requires a directory (`main.pr/`, `main.pr/.`, `.`, `..`) or is empty is an input error
+  (exit status 66); a symbolic-link entry is refused without advising to follow it.
+- When the source provider cannot start, the error names the operation that failed (opening, inspecting or probing
+  `/proc`, `openat2`, the descriptor-table probe) and keeps the operating system's errno wording.
 
 ### Added (A3 optional and fallible values, in progress — EXPERIMENTAL Alpha)
 

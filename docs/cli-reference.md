@@ -50,8 +50,12 @@ These are reported as ``error: cannot read `<file>`: <reason>`` (or ``error: `<f
 - the entry file does not exist (the operating system's message, for example `No such file or directory (os error 2)`),
   or a library root given with `--root` does not exist;
 - the entry file is not valid UTF-8;
-- the entry file is a symbolic link (`the file is a symbolic link; run the file it points to by its own path`); run the
-  target by its own path, for example `pura run "$(readlink -f link.pr)"`;
+- the entry file is a symbolic link (`the file is a symbolic link; sources are never read through a symbolic link`);
+  if the link's target is a regular source file, run the target by its own path;
+- the entry is not a regular file: a directory (`source file rejected: directory`), a FIFO, a socket, a device,
+  `/dev/stdin`, `/dev/fd/N` or a process substitution `<(…)` (rejected, never read or waited on);
+- the spelling requires a directory (`main.pr/`, `main.pr/.`, `.`, `..`: "the entry path must name a file; this spelling
+  names a directory") or is empty ("the entry path is empty");
 - the entry path names a directory (`source file rejected: directory`) or another non-regular file;
 - the entry file is larger than 16 MiB (`the file exceeds the source size limit (module:M0008)`);
 - the entry file is not inside the `--package-root` directory, or its path beneath the root is not made of plain names
