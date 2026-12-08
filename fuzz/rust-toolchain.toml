@@ -1,0 +1,6 @@
+# Fuzzing only. The fuzz workspace needs a nightly compiler (sanitizers, coverage instrumentation); it is pinned to an
+# exact, validated nightly so that campaigns are reproducible. Production code builds with the stable toolchain pinned
+# in ../rust-toolchain.toml.
+[toolchain]
+channel = "nightly-2026-11-12"
+profile = "minimal"
