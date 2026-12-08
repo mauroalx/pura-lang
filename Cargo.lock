@@ -107,6 +107,7 @@ version = "0.0.0"
 dependencies = [
  "pura-ast",
  "pura-diagnostics",
+ "pura-modules",
  "pura-parser",
  "pura-span",
 ]

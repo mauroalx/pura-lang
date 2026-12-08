@@ -1,0 +1,7 @@
+// The valid control: names that differ from the built-in type names are accepted.
+record Integer { x: Int }
+enum Flag { On, Off }
+fn main() {
+    let i = Integer { x: 1 }
+    print(i.x)
+}

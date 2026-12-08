@@ -106,6 +106,9 @@ struct Parser<'a> {
     restrict_record_lit: bool,
     /// Base of this file in the global offset space (A4); token spans are global, the `SourceFile` is file-local.
     base: u32,
+    /// The module aliases this unit's whole-module imports bind (A4). A use `m.x` where `m` is one of them is a
+    /// qualified name, parsed as one identifier `m.x`; module aliases cannot be shadowed, so this is decided here.
+    aliases: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -121,6 +124,7 @@ impl<'a> Parser<'a> {
             node_overflow: false,
             restrict_record_lit: false,
             base: 0,
+            aliases: Vec::new(),
         }
     }
 
@@ -317,6 +321,12 @@ impl<'a> Parser<'a> {
                         );
                     }
                     if let Some(decl) = self.parse_import(pub_span) {
+                        if let ImportKind::Whole { alias } = &decl.kind {
+                            let bound = alias.as_ref().or(decl.path.segments.last());
+                            if let Some(a) = bound {
+                                self.aliases.push(a.name.clone());
+                            }
+                        }
                         imports.push(decl);
                     } else {
                         self.synchronize();
@@ -557,6 +567,24 @@ impl<'a> Parser<'a> {
         r
     }
 
+    /// Joins a qualified name `m.x` (A4) when `name` is a module alias of this unit and `.` followed by an identifier
+    /// comes next. Returns the (possibly joined) name and span.
+    fn qualified(&mut self, name: String, span: Span) -> (String, Span) {
+        if !matches!(self.peek(), TokenKind::Dot) || !self.aliases.contains(&name) {
+            return (name, span);
+        }
+        let Some(Token {
+            kind: TokenKind::Ident(member),
+            span: mspan,
+        }) = self.toks.get(self.pos + 1).cloned()
+        else {
+            return (name, span);
+        };
+        self.bump(); // .
+        self.bump(); // member
+        (format!("{name}.{member}"), span.to(mspan))
+    }
+
     fn parse_type_inner(&mut self) -> Option<TypeRef> {
         if matches!(self.peek(), TokenKind::KwFn) {
             return self.parse_fn_type();
@@ -564,6 +592,7 @@ impl<'a> Parser<'a> {
         if let TokenKind::Ident(name) = self.peek().clone() {
             let start = self.peek_span();
             self.bump();
+            let (name, start) = self.qualified(name, start);
             // Type-position generic application `Name<T, U>` (A1.3). Angle brackets in type position are
             // unambiguous (there is no comparison here). `?` is not in the grammar (optionals are A3).
             let (args, span) = if matches!(self.peek(), TokenKind::Lt) {
@@ -1476,6 +1505,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
                 if matches!(self.peek(), TokenKind::ColonColon) {
@@ -1714,6 +1744,7 @@ impl<'a> Parser<'a> {
                 if name == "_" {
                     return Some(Pattern::Wildcard { span });
                 }
+                let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
                 if matches!(self.peek(), TokenKind::LParen) {

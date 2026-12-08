@@ -17,6 +17,9 @@ use pura_span::Span;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
+/// A name. A qualified name `m.x` (A4), where `m` is a module alias bound by an import of the same unit, is one `Ident`
+/// whose `name` is `m.x` and whose span covers both parts: the parser joins it only after an alias, so `.` never
+/// appears in any other name.
 #[derive(Clone, Debug)]
 pub struct Ident {
     pub id: NodeId,

@@ -203,3 +203,35 @@ fn a_unit_at_base_zero_is_identical_to_the_single_file_parse() {
         unit.parsed.diagnostics.semantic_ids()
     );
 }
+
+#[test]
+fn a_qualified_name_is_joined_only_after_a_module_alias() {
+    // `m` is the alias of `import a.m`; `n` aliases `b`. `x.y` is ordinary field access.
+    let src = "import a.m\nimport b as n\n\
+               fn f(p: m.T, q: n.U<Int>) -> m.T {\n\
+               let r = m.T { v: m.K }\n\
+               let e = m.E::V(1)\n\
+               let g = m.f::<Int>(2)\n\
+               let h = x.y\n\
+               match 1 {\n    m.K => print(1),\n    _ => print(2),\n}\n\
+               return r\n}\n";
+    let out = sexpr_ok(src);
+    for joined in ["m.T", "n.U<Int>", "m.K", "m.E", "m.f"] {
+        assert!(out.contains(joined), "{joined} not joined in {out}");
+    }
+    assert!(
+        !out.contains("x.y"),
+        "a non-alias base stays field access: {out}"
+    );
+    // A module's last segment is not an alias once the import renames it: `b.T` in type position stays the syntax
+    // error it is without imports.
+    assert!(codes("import b as n\nfn f(p: b.T) {}\n").contains(&"syntax:S0003".to_string()));
+}
+
+#[test]
+fn without_imports_dotted_names_parse_exactly_as_before() {
+    // No alias exists, so nothing is joined: type position keeps rejecting `.`, and values keep field access.
+    assert!(codes("fn f(p: m.T) {}\n").contains(&"syntax:S0003".to_string()));
+    let out = sexpr_ok("fn main() {\n    let h = x.y\n}\n");
+    assert!(!out.contains("x.y"), "{out}");
+}

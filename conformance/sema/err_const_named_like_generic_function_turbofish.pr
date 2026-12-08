@@ -1,0 +1,11 @@
+// A top-level constant may not share its name with a generic function, also when the function is named with
+// explicit type arguments.
+const id: Int = 7
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let v = id::<Int>
+    print(v(5))
+    print(id::<Int>(3))
+    print(id(1))
+    print(id)
+}

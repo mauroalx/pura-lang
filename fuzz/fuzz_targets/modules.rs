@@ -1,7 +1,9 @@
 #![no_main]
-//! Fuzz module resolution (A4) with in-memory sources: the entry file, application modules and one library, all taken
-//! from the input. Reaches path normalization, relative and aliased paths, discovery, cycle detection and every
-//! resolution budget (small limits keep each run fast). Must never panic, hang or exceed its budgets. Does not reach any
+//! Fuzz module resolution and multi-module semantic analysis (A4) with in-memory sources: the entry file, application
+//! modules and one library, all taken from the input. Reaches path normalization, relative and aliased paths, discovery,
+//! cycle detection and every resolution budget; then, for a resolved acyclic program, name binding (imports, aliases,
+//! qualified names, re-exports, wildcard tiers, visibility), per-module prelude shadowing and the semantic checks over
+//! all modules (small limits keep each run fast). Must never panic, hang or exceed its budgets. Does not reach any
 //! filesystem: the production source providers are not exercised here.
 //!
 //! Input layout: chunks separated by NUL bytes. Chunk 0 is the entry source. Every later chunk is `path\nsource`, where
@@ -11,6 +13,7 @@ use pura_modules::{
     resolve, AliasRecord, EntryInput, MemoryEntry, MemoryPackage, PackageId, PackageRecord,
     ResolutionLimits, ResolvedProgramInput,
 };
+use pura_sema::{analyze_modules, AnalysisOptions, BindingLimits, UnitInput};
 
 fuzz_target!(|data: &[u8]| {
     let mut chunks = data.split(|b| *b == 0);
@@ -69,6 +72,40 @@ fuzz_target!(|data: &[u8]| {
         for &i in order {
             assert!(!seen[i]);
             seen[i] = true;
+        }
+        // Semantic analysis of the whole program, in canonical order. Every import target precedes its importer.
+        let mut pos = vec![usize::MAX; g.units.len()];
+        for (p, &u) in order.iter().enumerate() {
+            pos[u] = p;
+        }
+        let mut units = Vec::with_capacity(order.len());
+        for &u in order {
+            let unit = &g.units[u];
+            let mut targets = Vec::with_capacity(unit.targets.len());
+            for t in &unit.targets {
+                let r = t.expect("a complete graph resolves every import");
+                let p = pos[g.index[g.module(r)]];
+                assert!(p < pos[u], "an import target precedes its importer");
+                targets.push(p);
+            }
+            units.push(UnitInput {
+                canonical: unit.canonical.clone(),
+                is_entry: u == 0,
+                program: &unit.program,
+                targets,
+            });
+        }
+        let a = analyze_modules(
+            &units,
+            100,
+            AnalysisOptions::default(),
+            BindingLimits { max_binding_work: 4096, max_lookup_work: 4096 },
+        );
+        assert!(a.diagnostics.items().len() <= 100);
+        // A model exists exactly when no error was reported, and then its work counters respect the limits.
+        assert_eq!(a.model.is_some(), !a.diagnostics.has_errors());
+        if let Some(m) = &a.model {
+            assert!(m.binding_work_used() <= 4096 && m.lookup_work_used() <= 4096);
         }
     }
 });

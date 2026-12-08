@@ -96,6 +96,7 @@ dependencies = [
  "pura-lexer",
  "pura-modules",
  "pura-parser",
+ "pura-sema",
  "pura-vm",
 ]
 
@@ -124,6 +125,16 @@ dependencies = [
  "pura-ast",
  "pura-diagnostics",
  "pura-lexer",
+ "pura-span",
+]
+
+[[package]]
+name = "pura-sema"
+version = "0.0.0"
+dependencies = [
+ "pura-ast",
+ "pura-diagnostics",
+ "pura-parser",
  "pura-span",
 ]
 

@@ -36,6 +36,10 @@ use pura_span::{SourceFile, Span};
 mod ff;
 pub mod generics;
 pub mod identity;
+/// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
+pub mod modules;
+pub use modules::{BindingLimits, UnitInput, MD_CANDIDATES};
+use modules::{Candidate, DeclRef, Ns};
 
 /// Stable semantic diagnostic codes (MILESTONE_0 §10/T-Q). The textual message may evolve;
 /// the `semantic:<code>` identity is stable and is what the conformance suite checks.
@@ -701,6 +705,7 @@ mod ty_rendering_tests {
 }
 
 /// Signature of a declared function.
+#[derive(Clone)]
 struct FuncSig {
     params: Vec<Ty>,
     ret: Ty,
@@ -1027,6 +1032,10 @@ pub struct SemanticModel {
     /// The substitution/traversal work (L7) the analysis consumed; later phases of the same layer charge the
     /// remaining budget.
     subst_work_used: u64,
+    /// A4: name-binding work charged by the module scopes (zero for a single module without imports).
+    binding_work_used: u64,
+    /// A4: candidates examined by lookups of names that were ambiguous at use.
+    lookup_work_used: u64,
     // ---- Prelude and fallible values (A3) ----------------------------------------------------------
     /// Parallel to `generic_enums`: whether the definition is emitted into the module. A user definition is
     /// always emitted; a prelude enum only once some type with that base was interned (demand materialization),
@@ -1229,6 +1238,18 @@ impl SemanticModel {
     pub fn substitution_work_used(&self) -> u64 {
         self.subst_work_used
     }
+
+    /// A4: name-binding work charged for the module scopes.
+    #[must_use]
+    pub fn binding_work_used(&self) -> u64 {
+        self.binding_work_used
+    }
+
+    /// A4: candidates examined by lookups of names that were ambiguous at use.
+    #[must_use]
+    pub fn lookup_work_used(&self) -> u64 {
+        self.lookup_work_used
+    }
 }
 
 /// Result of a full analysis: the diagnostics plus, **only when there are no errors**, the
@@ -1260,6 +1281,44 @@ struct Resolved {
     mutable: bool,
     is_global_const: bool,
     symbol: SymbolId,
+}
+
+/// The top-level name maps of one module (A4). The analyzer works on the current module's maps; every other
+/// module's maps wait here and are swapped in by [`Analyzer::enter_unit`]. Identities (record, enum and instance
+/// indices, `FuncId`, `SymbolId`) are global, so an imported name maps to the very declaration it came from.
+#[derive(Default)]
+struct NameView {
+    functions: HashMap<String, FuncSig>,
+    func_ids: HashMap<String, FuncId>,
+    global_consts: HashMap<String, Ty>,
+    global_const_ids: HashMap<String, SymbolId>,
+    record_index: HashMap<String, u32>,
+    enum_index: HashMap<String, u32>,
+    generic_record_index: HashMap<String, u32>,
+    generic_enum_index: HashMap<String, u32>,
+    generic_func_index: HashMap<String, u32>,
+    prelude_shorthands: HashMap<&'static str, u32>,
+    error_shadowed: bool,
+}
+
+/// What a declaration became once registered (A4), so that every import binds that same identity.
+#[derive(Clone)]
+enum DeclTarget {
+    Record(u32),
+    Enum(u32),
+    GenericRecord(u32),
+    GenericEnum(u32),
+    Func(FuncId, FuncSig),
+    GenericFunc(u32),
+    Const(SymbolId, Ty),
+}
+
+/// The import-binding phases (A4): each binds the imported names of one kind once that kind is registered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindPhase {
+    Types,
+    Functions,
+    Consts,
 }
 
 /// The analysis state of one closure literal whose body is being checked.
@@ -1471,6 +1530,37 @@ struct Analyzer {
     func_type_depths: Vec<u32>,
     /// Every closed type in creation order (instances and function types).
     closed_order: Vec<ClosedTypeRef>,
+    /// A4: canonical name and entry flag of each module, in canonical order (single-unit analysis has one entry
+    /// module).
+    unit_names: Vec<String>,
+    unit_is_entry: Vec<bool>,
+    /// A4: the module whose maps are swapped in, and whether one is.
+    cur_unit: usize,
+    unit_entered: bool,
+    views: Vec<NameView>,
+    /// A4: each module's scope (imports, aliases, exports, wildcard tiers) from [`modules::bind`].
+    unit_scopes: Vec<modules::UnitScope>,
+    /// A4: each module's own top-level names → whether `pub` (for E0043 on qualified access).
+    unit_decls: Vec<HashMap<String, bool>>,
+    decl_targets: HashMap<DeclRef, DeclTarget>,
+    /// A4: the declaring module and visibility of each nominal type, parallel to the tables (the prelude enums are
+    /// public).
+    record_owner: Vec<(u32, bool)>,
+    enum_owner: Vec<(u32, bool)>,
+    generic_record_owner: Vec<(u32, bool)>,
+    generic_enum_owner: Vec<(u32, bool)>,
+    /// A4: per module, which intrinsic prelude types (`Option`, `Result`, `Error`) its strong names shadow, and
+    /// whether E0050 was already reported for each.
+    shadows_intrinsic: Vec<[bool; 3]>,
+    intrinsic_reported: Vec<[bool; 3]>,
+    intrinsic_memo: HashMap<(Ty, u8), bool>,
+    /// A4: for each closed type examined by the private-in-public check, its first non-public nominal type.
+    private_memo: HashMap<Ty, Option<String>>,
+    binding_limits: BindingLimits,
+    /// A4: candidates examined by lookups of ambiguous names (charged before the lookup).
+    lookup_work: u64,
+    lookup_exhausted: bool,
+    ambiguity_reported: HashSet<Span>,
 }
 
 /// Analyzes a parsed program (M0.2 checks + M0.3 resolved model). Returns the semantic
@@ -1501,6 +1591,32 @@ pub fn analyze_with_options(
     a.options = options;
     a.register_natives();
     a.run(program);
+    let model = if a.diags.has_errors() {
+        None
+    } else {
+        Some(a.model)
+    };
+    Analysis {
+        diagnostics: a.diags,
+        model,
+    }
+}
+
+/// Analyzes a whole program of several modules (A4): the modules in canonical order (every import target before its
+/// importer, the entry module last), each with the import targets the module resolver established. All modules are
+/// analyzed into one semantic model: one declaration identity per declaration, however many paths name it.
+#[must_use]
+pub fn analyze_modules(
+    units: &[UnitInput<'_>],
+    budget: usize,
+    options: AnalysisOptions,
+    limits: BindingLimits,
+) -> Analysis {
+    let mut a = Analyzer::new(budget, crate::generics::GenericsLimits::DEFAULT);
+    a.options = options;
+    a.register_natives();
+    a.binding_limits = limits;
+    a.run_units(units);
     let model = if a.diags.has_errors() {
         None
     } else {
@@ -1661,6 +1777,31 @@ impl Analyzer {
             func_type_index: HashMap::new(),
             func_type_depths: Vec::new(),
             closed_order: Vec::new(),
+            unit_names: Vec::new(),
+            unit_is_entry: Vec::new(),
+            cur_unit: 0,
+            unit_entered: false,
+            views: Vec::new(),
+            unit_scopes: Vec::new(),
+            unit_decls: Vec::new(),
+            decl_targets: HashMap::new(),
+            record_owner: Vec::new(),
+            enum_owner: Vec::new(),
+            generic_record_owner: Vec::new(),
+            generic_enum_owner: Vec::new(),
+            shadows_intrinsic: Vec::new(),
+            intrinsic_reported: Vec::new(),
+            intrinsic_memo: HashMap::new(),
+            private_memo: HashMap::new(),
+            // Single-unit analysis has no module resolver and no binding budget of its own; multi-module analysis
+            // sets the resolver's budgets.
+            binding_limits: BindingLimits {
+                max_binding_work: u64::MAX,
+                max_lookup_work: u64::MAX,
+            },
+            lookup_work: 0,
+            lookup_exhausted: false,
+            ambiguity_reported: HashSet::new(),
         };
         a.model.scopes.push(ScopeInfo {
             id: ScopeId(0),
@@ -1742,7 +1883,7 @@ impl Analyzer {
             self.error(
                 codes::NOT_CALLABLE,
                 format!(
-                    "native `{name}` returns the prelude `{enum_name}`, which a declaration in this program shadows"
+                    "native `{name}` returns the prelude `{enum_name}`, which a declaration in this module shadows"
                 ),
                 span,
             );
@@ -1850,11 +1991,52 @@ impl Analyzer {
                 import.span,
             );
         }
+        let units = [UnitInput {
+            canonical: "$entry".to_string(),
+            is_entry: true,
+            program,
+            targets: Vec::new(),
+        }];
+        self.run_units(&units);
+    }
+
+    /// Analyzes a whole program of one or more modules (A4), in canonical order: every target of an import precedes
+    /// its importer, and the entry module comes last. All modules share one set of declaration tables; each module
+    /// resolves names through its own scope.
+    fn run_units(&mut self, units: &[UnitInput<'_>]) {
+        self.unit_names = units.iter().map(|u| u.canonical.clone()).collect();
+        self.unit_is_entry = units.iter().map(|u| u.is_entry).collect();
+        self.views = units.iter().map(|_| NameView::default()).collect();
+        self.unit_decls = units
+            .iter()
+            .map(|u| {
+                u.program
+                    .items
+                    .iter()
+                    .map(|it| (modules::item_name(it).name.clone(), item_is_pub(it)))
+                    .collect()
+            })
+            .collect();
+        self.shadows_intrinsic = vec![[false; 3]; units.len()];
+        self.intrinsic_reported = vec![[false; 3]; units.len()];
+        // (0) Name binding: module scopes, imports, aliases, exports and wildcard tiers (no type is resolved yet).
+        let binding = modules::bind(units, self.binding_limits, &mut self.diags);
+        self.unit_scopes = binding.scopes;
+        self.model.binding_work_used = binding.binding_work;
         // Composite types first: their names must be known to resolve signatures and each other's members.
-        self.collect_composite_names(program); // (1) register all record + enum names (+ generic records)
-        self.register_prelude(program); // (1b) A3: the intrinsic prelude enums, after every user definition
+        for (u, unit) in units.iter().enumerate() {
+            self.enter_unit(u);
+            self.collect_composite_names(unit.program); // (1) register all record + enum names (+ generic records)
+            self.leave_unit();
+        }
+        self.bind_imported(BindPhase::Types);
+        self.register_prelude(units); // (1b) A3: the intrinsic prelude enums, after every user definition
         self.in_member_resolution = true; // (2) defer capability gating until all members are resolved
-        self.resolve_composite_members(program); // resolve record fields, enum payloads, generic fields
+        for (u, unit) in units.iter().enumerate() {
+            self.enter_unit(u);
+            self.resolve_composite_members(unit.program); // resolve record fields, enum payloads, generic fields
+            self.leave_unit();
+        }
         self.in_member_resolution = false;
         // Composite tables are built; precompute the occurs-check component costs now, before the first
         // occurs-check sweep reads them (so the sweep charges enum component edges O(1), no re-traversal).
@@ -1863,20 +2045,41 @@ impl Analyzer {
         self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
         self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
         self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
-        self.collect_functions(program);
+        for (u, unit) in units.iter().enumerate() {
+            self.enter_unit(u);
+            self.collect_functions(unit.program);
+            self.leave_unit();
+        }
+        self.bind_imported(BindPhase::Functions);
         // Generic declarations are now fully built; precompute their structural costs once so later
         // per-construction/per-call resource charges read an O(1) value instead of re-traversing metadata. This
         // runs before the top-level `const` declarations are checked, because a `const` initializer may name a
         // generic construction or call (which is then rejected as a non-constant expression, but only after the
         // tables it consults exist).
         self.precompute_generic_costs();
-        self.collect_consts(program);
-        self.check_bodies(program);
+        // Constants module by module: a module's initializers may name its dependencies' constants, which canonical
+        // order has already registered.
+        for (u, unit) in units.iter().enumerate() {
+            self.bind_imported_unit(u, BindPhase::Consts);
+            self.enter_unit(u);
+            self.collect_consts(unit.program);
+            self.leave_unit();
+        }
+        for (u, unit) in units.iter().enumerate() {
+            self.enter_unit(u);
+            self.check_bodies(unit.program);
+            self.leave_unit();
+        }
         // A second occurs-check sweep now that body analysis has interned any use-site instances (e.g.
         // `Bad<Int>` from a signature/annotation): a recursive generic instantiated only at a use site is
         // rejected at the semantic level. Deduplicated by base.
         self.reject_infinite_instances();
-        self.check_main(program);
+        if let Some(e) = units.iter().position(|u| u.is_entry) {
+            self.enter_unit(e);
+            self.check_main(units[e].program);
+            self.leave_unit();
+        }
+        self.check_private_in_public(units);
         // Publish the composite tables to the model for lowering.
         self.model.record_defs = self.records.clone();
         self.model.enum_defs = self.enums.clone();
@@ -1893,6 +2096,7 @@ impl Analyzer {
         self.model.func_types = self.func_types.clone();
         self.model.closed_order = self.closed_order.clone();
         self.model.subst_work_used = self.subst_work;
+        self.model.lookup_work_used = self.lookup_work;
     }
 
     /// Registers the intrinsic prelude enums (A3): `Option<T> { None, Some(T) }` and `Result<T, E> { Ok(T), Err(E) }`.
@@ -1900,29 +2104,57 @@ impl Analyzer {
     /// generic enum, so user definition indices never change, and it is emitted into the module only once used
     /// (`generic_enum_emitted`). A constructor shorthand is available only if its enum is registered and no top-level
     /// item has the shorthand's name. Every top-level item named like a prelude item is reported (warning E0041).
-    fn register_prelude(&mut self, program: &Program) {
+    fn register_prelude(&mut self, units: &[UnitInput<'_>]) {
         const PRELUDE_NAMES: [&str; 7] = ["Option", "Result", "Some", "None", "Ok", "Err", "Error"];
-        let mut top: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for item in &program.items {
-            let name = match item {
-                Item::Func(f) => &f.name,
-                Item::Const(c) => &c.name,
-                Item::Record(r) => &r.name,
-                Item::Enum(e) => &e.name,
-            };
-            top.insert(name.name.as_str());
-            if PRELUDE_NAMES.contains(&name.name.as_str()) {
-                self.warn(
-                    codes::PRELUDE_SHADOWED,
-                    format!(
-                        "`{}` shadows the prelude item of the same name in this program",
-                        name.name
-                    ),
-                    name.span,
-                );
+        // A module shadows a prelude item with any strong name of that spelling (a declaration or an explicit
+        // import, in either namespace), in that module only (A4). A weak name of that spelling is ambiguous with the
+        // prelude at use: it also makes the prelude item unavailable there, without shadowing it.
+        let shadowed = |sc: &modules::UnitScope, n: &str| {
+            sc.types.strong.contains_key(n) || sc.values.strong.contains_key(n)
+        };
+        let ambiguous = |sc: &modules::UnitScope, n: &str| {
+            sc.types.ambiguous.contains_key(n) || sc.values.ambiguous.contains_key(n)
+        };
+        for (u, unit) in units.iter().enumerate() {
+            for import in &unit.program.imports {
+                if let pura_ast::ImportKind::Selective(items) = &import.kind {
+                    for it in items {
+                        let bound = it.alias.as_ref().unwrap_or(&it.name);
+                        if PRELUDE_NAMES.contains(&bound.name.as_str()) {
+                            self.warn(
+                                codes::PRELUDE_SHADOWED,
+                                format!(
+                                    "`{}` shadows the prelude item of the same name in this module",
+                                    bound.name
+                                ),
+                                bound.span,
+                            );
+                        }
+                    }
+                }
             }
+            for item in &unit.program.items {
+                let name = modules::item_name(item);
+                if PRELUDE_NAMES.contains(&name.name.as_str()) {
+                    self.warn(
+                        codes::PRELUDE_SHADOWED,
+                        format!(
+                            "`{}` shadows the prelude item of the same name in this module",
+                            name.name
+                        ),
+                        name.span,
+                    );
+                }
+            }
+            let sc = &self.unit_scopes[u];
+            self.shadows_intrinsic[u] = [
+                shadowed(sc, "Option"),
+                shadowed(sc, "Result"),
+                shadowed(sc, "Error"),
+            ];
+            let err = shadowed(sc, "Error") || ambiguous(sc, "Error");
+            self.views[u].error_shadowed = err;
         }
-        self.error_shadowed = top.contains("Error");
         type Variants = [(&'static str, Vec<FieldTy>); 2];
         let defs: [(&str, usize, Variants); 2] = [
             (
@@ -1940,11 +2172,11 @@ impl Analyzer {
             ),
         ];
         for (name, nparams, variants) in defs {
-            if top.contains(name) {
+            // One intrinsic identity per program, registered when at least one module leaves the name unshadowed.
+            if self.unit_scopes.iter().all(|sc| shadowed(sc, name)) {
                 continue;
             }
             let geid = self.generic_enums.len() as u32;
-            self.generic_enum_index.insert(name.to_string(), geid);
             self.generic_enums.push(GenericEnumDef {
                 name: name.to_string(),
                 params: vec![crate::identity::CapabilitySet::EMPTY; nparams],
@@ -1955,12 +2187,523 @@ impl Analyzer {
             });
             self.generic_enum_spans.push(Span::point(0));
             self.generic_enum_emitted.push(false);
+            self.generic_enum_owner.push((u32::MAX, true));
             self.prelude_enums.push(geid);
-            for (v, _) in &variants {
-                if !top.contains(v) {
-                    self.prelude_shorthands.insert(v, geid);
+            for (u, sc) in self.unit_scopes.iter().enumerate() {
+                if shadowed(sc, name) || ambiguous(sc, name) {
+                    continue;
+                }
+                self.views[u]
+                    .generic_enum_index
+                    .insert(name.to_string(), geid);
+                for (v, _) in &variants {
+                    if !shadowed(sc, v) && !ambiguous(sc, v) {
+                        self.views[u].prelude_shorthands.insert(v, geid);
+                    }
                 }
             }
+        }
+    }
+
+    // ---- A4: modules ---------------------------------------------------------------------
+
+    /// Swaps the maps of module `u` with the analyzer's current maps.
+    fn swap_view(&mut self, u: usize) {
+        let mut v = std::mem::take(&mut self.views[u]);
+        std::mem::swap(&mut self.functions, &mut v.functions);
+        std::mem::swap(&mut self.func_ids, &mut v.func_ids);
+        std::mem::swap(&mut self.global_consts, &mut v.global_consts);
+        std::mem::swap(&mut self.global_const_ids, &mut v.global_const_ids);
+        std::mem::swap(&mut self.record_index, &mut v.record_index);
+        std::mem::swap(&mut self.enum_index, &mut v.enum_index);
+        std::mem::swap(&mut self.generic_record_index, &mut v.generic_record_index);
+        std::mem::swap(&mut self.generic_enum_index, &mut v.generic_enum_index);
+        std::mem::swap(&mut self.generic_func_index, &mut v.generic_func_index);
+        std::mem::swap(&mut self.prelude_shorthands, &mut v.prelude_shorthands);
+        std::mem::swap(&mut self.error_shadowed, &mut v.error_shadowed);
+        self.views[u] = v;
+    }
+
+    /// Makes module `u` current: its names are now the ones every lookup sees.
+    fn enter_unit(&mut self, u: usize) {
+        assert!(!self.unit_entered, "a module is already current");
+        self.swap_view(u);
+        self.cur_unit = u;
+        self.unit_entered = true;
+    }
+
+    fn leave_unit(&mut self) {
+        assert!(self.unit_entered, "no module is current");
+        self.swap_view(self.cur_unit);
+        self.unit_entered = false;
+    }
+
+    /// The program-wide name of a declaration of the current module: the bare name in the entry module, otherwise
+    /// `<canonical module name>.<name>`. Distinct modules never produce equal names.
+    fn decl_name(&self, name: &str) -> String {
+        if self
+            .unit_is_entry
+            .get(self.cur_unit)
+            .copied()
+            .unwrap_or(true)
+        {
+            name.to_string()
+        } else {
+            format!("{}.{name}", self.unit_names[self.cur_unit])
+        }
+    }
+
+    fn owner(&self, vis: pura_ast::Visibility) -> (u32, bool) {
+        (
+            u32::try_from(self.cur_unit).unwrap_or(u32::MAX),
+            vis == pura_ast::Visibility::Public,
+        )
+    }
+
+    fn note_decl(&mut self, item: usize, target: DeclTarget) {
+        let d = DeclRef {
+            unit: u32::try_from(self.cur_unit).unwrap_or(u32::MAX),
+            item: u32::try_from(item).unwrap_or(u32::MAX),
+        };
+        self.decl_targets.insert(d, target);
+    }
+
+    /// Binds, in every module, the imported names of the kind `phase` registers.
+    fn bind_imported(&mut self, phase: BindPhase) {
+        for u in 0..self.unit_scopes.len() {
+            self.bind_imported_unit(u, phase);
+        }
+    }
+
+    /// Binds module `u`'s imported names of one kind: strong imports and re-exports, resolving weak names, and the
+    /// qualified names `m.x` of each module alias. Every binding is the original declaration's registered identity. A
+    /// name already bound in the module is kept (a clash was reported by name binding).
+    fn bind_imported_unit(&mut self, u: usize, phase: BindPhase) {
+        let scope = &self.unit_scopes[u];
+        let mut binds: Vec<(String, DeclRef)> = Vec::new();
+        for nss in [&scope.types, &scope.values] {
+            for (name, (d, _)) in &nss.strong {
+                if d.unit as usize != u {
+                    binds.push((name.clone(), *d));
+                }
+            }
+            for (name, d) in &nss.weak {
+                binds.push((name.clone(), *d));
+            }
+        }
+        for (alias, (t, _)) in &scope.aliases {
+            let target = &self.unit_scopes[*t];
+            for nss in [&target.types, &target.values] {
+                for (name, d) in &nss.exports {
+                    binds.push((format!("{alias}.{name}"), *d));
+                }
+            }
+        }
+        let view = &mut self.views[u];
+        for (name, d) in binds {
+            let Some(t) = self.decl_targets.get(&d) else {
+                continue; // the declaration itself was rejected
+            };
+            match (phase, t) {
+                (BindPhase::Types, DeclTarget::Record(i)) => {
+                    view.record_index.entry(name).or_insert(*i);
+                }
+                (BindPhase::Types, DeclTarget::Enum(i)) => {
+                    view.enum_index.entry(name).or_insert(*i);
+                }
+                (BindPhase::Types, DeclTarget::GenericRecord(i)) => {
+                    view.generic_record_index.entry(name).or_insert(*i);
+                }
+                (BindPhase::Types, DeclTarget::GenericEnum(i)) => {
+                    view.generic_enum_index.entry(name).or_insert(*i);
+                }
+                (BindPhase::Functions, DeclTarget::Func(fid, sig))
+                    if !view.func_ids.contains_key(&name) =>
+                {
+                    view.func_ids.insert(name.clone(), *fid);
+                    view.functions.insert(name, sig.clone());
+                }
+                (BindPhase::Functions, DeclTarget::GenericFunc(i)) => {
+                    view.generic_func_index.entry(name).or_insert(*i);
+                }
+                (BindPhase::Consts, DeclTarget::Const(sym, ty))
+                    if !view.global_const_ids.contains_key(&name) =>
+                {
+                    view.global_const_ids.insert(name.clone(), *sym);
+                    view.global_consts.insert(name, *ty);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reports why `name` does not resolve when the module system explains it, returning whether it did: a qualified
+    /// name naming a private (E0043) or missing (E0044) item, a name ambiguous at use (E0047, its candidate lookup
+    /// charged first), or a module alias used where a value or type is expected.
+    fn name_failure(&mut self, name: &str, span: Span, ns: Ns) -> bool {
+        let Some(scope) = self.unit_scopes.get(self.cur_unit) else {
+            return false;
+        };
+        if let Some((m, member)) = name.split_once('.') {
+            if let Some(&(t, _)) = scope.aliases.get(m) {
+                let exported = self.unit_scopes[t].types.exports.contains_key(member)
+                    || self.unit_scopes[t].values.exports.contains_key(member);
+                if exported {
+                    // A public item of the other kind (a function where a constant or a type is expected, …): the
+                    // caller reports its own diagnostic.
+                    return false;
+                }
+                let target = &self.unit_names[t];
+                let (code, msg) = if self.unit_decls[t].contains_key(member) {
+                    (
+                        modules::codes::PRIVATE_DECL,
+                        format!("`{member}` is private to module `{target}`"),
+                    )
+                } else {
+                    (
+                        modules::codes::UNKNOWN_EXPORT,
+                        format!("module `{target}` has no public item `{member}`"),
+                    )
+                };
+                self.error(code, msg, span);
+                return true;
+            }
+        }
+        if let Some(cands) = scope.ns(ns).ambiguous.get(name).cloned() {
+            if !self.charge_lookup_work(cands.len() as u64, span) {
+                return true;
+            }
+            if self.ambiguity_reported.insert(span) {
+                let mut shown: Vec<String> = cands
+                    .iter()
+                    .map(|c| match c {
+                        Candidate::Decl(d) => {
+                            format!("`{}` from `{}`", name, self.unit_names[d.unit as usize])
+                        }
+                        Candidate::Prelude => format!("`{name}` from the prelude"),
+                    })
+                    .collect();
+                shown.sort();
+                let more = shown.len().saturating_sub(MD_CANDIDATES);
+                shown.truncate(MD_CANDIDATES);
+                let mut list = shown.join(", ");
+                if more > 0 {
+                    list.push_str(&format!(", … and {more} more"));
+                }
+                self.error(
+                    modules::codes::AMBIGUOUS_NAME,
+                    format!(
+                        "`{name}` is ambiguous here: {list}; import it explicitly or qualify it"
+                    ),
+                    span,
+                );
+            }
+            return true;
+        }
+        if scope.aliases.contains_key(name) {
+            let what = match ns {
+                Ns::Type => "a type",
+                Ns::Value => "a value",
+            };
+            self.error(
+                codes::UNRESOLVED_NAME,
+                format!("`{name}` is a module alias, not {what}; name one of its items as `{name}.<item>`"),
+                span,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Charges ambiguous-lookup work before the lookup; the first excess is reported once and fails closed.
+    fn charge_lookup_work(&mut self, units: u64, span: Span) -> bool {
+        if self.lookup_exhausted {
+            return false;
+        }
+        match self.lookup_work.checked_add(units) {
+            Some(w) if w <= self.binding_limits.max_lookup_work => {
+                self.lookup_work = w;
+                true
+            }
+            _ => {
+                self.lookup_exhausted = true;
+                self.diags.push(Diagnostic::error(
+                    Category::Module,
+                    modules::codes::RESOLUTION_LIMIT,
+                    format!(
+                        "module resolution limit exceeded: ambiguous-name lookup work (at most {})",
+                        self.binding_limits.max_lookup_work
+                    ),
+                    span,
+                ));
+                false
+            }
+        }
+    }
+
+    /// E0050 (A4): in a module whose strong names shadow the intrinsic prelude type `Option`, `Result` or `Error`, a
+    /// value whose resolved type contains that intrinsic type is rejected, at the first such site in source order.
+    fn check_intrinsic_use(&mut self, ty: Ty, span: Span) {
+        let u = self.cur_unit;
+        let Some(sh) = self.shadows_intrinsic.get(u).copied() else {
+            return;
+        };
+        for (k, name) in ["Option", "Result", "Error"].into_iter().enumerate() {
+            if !sh[k] || self.intrinsic_reported[u][k] || !self.ty_contains_intrinsic(ty, k as u8) {
+                continue;
+            }
+            self.intrinsic_reported[u][k] = true;
+            self.error(
+                modules::codes::INTRINSIC_IN_SHADOWING_MODULE,
+                format!(
+                    "a value of the prelude type `{name}` (here `{}`) cannot appear in this module, which declares or \
+                     imports its own `{name}`",
+                    self.ty_display(ty)
+                ),
+                span,
+            );
+        }
+    }
+
+    /// The component types of a type: type arguments and function-type components. Nominal records and enums
+    /// have none (their members are separate declarations).
+    fn type_components(&self, t: Ty) -> Vec<Ty> {
+        match t {
+            Ty::Instance(i) => self
+                .instances
+                .get(i as usize)
+                .map(|d| d.args.clone())
+                .unwrap_or_default(),
+            Ty::OpenApp(i) => self
+                .open_apps
+                .get(i as usize)
+                .map(|d| d.args.clone())
+                .unwrap_or_default(),
+            Ty::Func(i) => self
+                .func_types
+                .get(i as usize)
+                .map(|f| f.params.iter().copied().chain([f.ret]).collect())
+                .unwrap_or_default(),
+            Ty::OpenFunc(i) => self
+                .open_funcs
+                .get(i as usize)
+                .map(|f| f.params.iter().copied().chain([f.ret]).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the type itself (not its components) is the intrinsic prelude type `k`.
+    fn is_intrinsic_node(&self, t: Ty, k: u8) -> bool {
+        let base = match t {
+            Ty::ErrorValue => return k == 2,
+            Ty::Instance(i) => self.instances.get(i as usize).map(|d| d.base),
+            Ty::OpenApp(i) => self.open_apps.get(i as usize).map(|d| d.base),
+            _ => None,
+        };
+        let Some(GenericBase::Enum(g)) = base else {
+            return false;
+        };
+        if !self.prelude_enums.contains(&g) {
+            return false;
+        }
+        let n = self.generic_enums[g as usize].name.as_str();
+        (k == 0 && n == "Option") || (k == 1 && n == "Result")
+    }
+
+    /// Whether `ty` contains the intrinsic prelude type `k` (0 `Option`, 1 `Result`, 2 `Error`) through its type
+    /// arguments or function components. Iterative post-order with every closed node memoized, so a shared component
+    /// is examined once per program; body-scoped open types are memoized only for this query (their indices are
+    /// reused by the next generic body).
+    fn ty_contains_intrinsic(&mut self, ty: Ty, k: u8) -> bool {
+        if let Some(&r) = self.intrinsic_memo.get(&(ty, k)) {
+            return r;
+        }
+        let is_open = |t: Ty| matches!(t, Ty::OpenApp(_) | Ty::OpenFunc(_) | Ty::Param(_));
+        let mut local: HashMap<Ty, bool> = HashMap::new();
+        let mut expanded: HashSet<Ty> = HashSet::new();
+        let mut stack = vec![(ty, false)];
+        while let Some((t, done)) = stack.pop() {
+            let known = |a: &Self, local: &HashMap<Ty, bool>, t: Ty| {
+                a.intrinsic_memo
+                    .get(&(t, k))
+                    .or_else(|| local.get(&t))
+                    .copied()
+            };
+            if known(self, &local, t).is_some() {
+                continue;
+            }
+            let comps = self.type_components(t);
+            if !done {
+                if !expanded.insert(t) {
+                    continue; // already in progress (cannot happen for interned types; guards termination)
+                }
+                stack.push((t, true));
+                for c in comps {
+                    if known(self, &local, c).is_none() {
+                        stack.push((c, false));
+                    }
+                }
+                continue;
+            }
+            let r = self.is_intrinsic_node(t, k)
+                || comps
+                    .iter()
+                    .any(|c| known(self, &local, *c).unwrap_or(false));
+            if is_open(t) {
+                local.insert(t, r);
+            } else {
+                self.intrinsic_memo.insert((t, k), r);
+            }
+        }
+        self.intrinsic_memo
+            .get(&(ty, k))
+            .or_else(|| local.get(&ty))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// E0045 (A4): every `pub` declaration's resolved signature (parameter and return types, a constant's
+    /// inferred type, field and payload types, and every nested type argument and function-type component) may only
+    /// mention public nominal types.
+    fn check_private_in_public(&mut self, units: &[UnitInput<'_>]) {
+        for (u, unit) in units.iter().enumerate() {
+            for (i, item) in unit.program.items.iter().enumerate() {
+                if !item_is_pub(item) {
+                    continue;
+                }
+                let d = DeclRef {
+                    unit: u as u32,
+                    item: i as u32,
+                };
+                let Some(target) = self.decl_targets.get(&d).cloned() else {
+                    continue;
+                };
+                let mut tys: Vec<Ty> = Vec::new();
+                let mut fields: Vec<FieldTy> = Vec::new();
+                match target {
+                    DeclTarget::Record(r) => {
+                        tys.extend(self.records[r as usize].fields.iter().map(|f| f.1))
+                    }
+                    DeclTarget::Enum(e) => {
+                        for v in &self.enums[e as usize].variants {
+                            tys.extend(v.payloads.iter().copied());
+                        }
+                    }
+                    DeclTarget::GenericRecord(g) => {
+                        fields.extend(
+                            self.generic_records[g as usize]
+                                .fields
+                                .iter()
+                                .map(|f| f.1.clone()),
+                        );
+                    }
+                    DeclTarget::GenericEnum(g) => {
+                        for (_, ps) in &self.generic_enums[g as usize].variants {
+                            fields.extend(ps.iter().cloned());
+                        }
+                    }
+                    DeclTarget::Func(_, sig) => {
+                        tys.extend(sig.params.iter().copied());
+                        tys.push(sig.ret);
+                    }
+                    DeclTarget::GenericFunc(g) => {
+                        let f = &self.generic_funcs[g as usize];
+                        fields.extend(f.param_types.iter().cloned());
+                        fields.push(f.ret.clone());
+                    }
+                    DeclTarget::Const(_, ty) => tys.push(ty),
+                }
+                // Flatten the open field types into their closed leaves and nominal bases.
+                let mut bases: Vec<GenericBase> = Vec::new();
+                while let Some(f) = fields.pop() {
+                    match f {
+                        FieldTy::Param(_) => {}
+                        FieldTy::Closed(t) => tys.push(t),
+                        FieldTy::App(b, args) => {
+                            bases.push(b);
+                            fields.extend(args);
+                        }
+                        FieldTy::Func(ps, r) => {
+                            fields.extend(ps);
+                            fields.push(*r);
+                        }
+                    }
+                }
+                if let Some(private) = self.first_private_nominal(&tys, &bases) {
+                    let name = modules::item_name(item);
+                    self.error(
+                        modules::codes::PRIVATE_IN_PUBLIC,
+                        format!(
+                            "public `{}` exposes the non-public type `{private}`",
+                            name.name
+                        ),
+                        name.span,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The first non-public nominal type reachable from `tys` (through type arguments and function components) or
+    /// among `bases`, by name. Every closed type's answer is memoized (post-order), so a component shared by many
+    /// public signatures is examined once per program.
+    fn first_private_nominal(&mut self, tys: &[Ty], bases: &[GenericBase]) -> Option<String> {
+        for b in bases {
+            if let Some(n) = self.private_base(*b) {
+                return Some(n);
+            }
+        }
+        for &root in tys {
+            let mut stack = vec![(root, false)];
+            let mut expanded: HashSet<Ty> = HashSet::new();
+            while let Some((t, done)) = stack.pop() {
+                if self.private_memo.contains_key(&t) {
+                    continue;
+                }
+                let comps = self.type_components(t);
+                if !done {
+                    if !expanded.insert(t) {
+                        continue;
+                    }
+                    stack.push((t, true));
+                    for c in comps {
+                        if !self.private_memo.contains_key(&c) {
+                            stack.push((c, false));
+                        }
+                    }
+                    continue;
+                }
+                let own = match t {
+                    Ty::Record(r) if !self.record_owner[r as usize].1 => {
+                        Some(self.records[r as usize].name.clone())
+                    }
+                    Ty::Enum(e) if !self.enum_owner[e as usize].1 => {
+                        Some(self.enums[e as usize].name.clone())
+                    }
+                    Ty::Instance(i) => self.private_base(self.instances[i as usize].base),
+                    _ => None,
+                };
+                let r = own.or_else(|| {
+                    comps
+                        .iter()
+                        .find_map(|c| self.private_memo.get(c).cloned().flatten())
+                });
+                self.private_memo.insert(t, r);
+            }
+            if let Some(Some(n)) = self.private_memo.get(&root) {
+                return Some(n.clone());
+            }
+        }
+        None
+    }
+
+    fn private_base(&self, b: GenericBase) -> Option<String> {
+        match b {
+            GenericBase::Record(g) => (!self.generic_record_owner[g as usize].1)
+                .then(|| self.generic_records[g as usize].name.clone()),
+            GenericBase::Enum(g) => (!self.generic_enum_owner[g as usize].1)
+                .then(|| self.generic_enums[g as usize].name.clone()),
         }
     }
 
@@ -2164,9 +2907,20 @@ impl Analyzer {
     /// ([`Self::resolve_composite_members`]) so composites may reference one another (acyclically,
     /// checked in [`Self::reject_recursive_composites`]). Generic parameters are not in the grammar.
     fn collect_composite_names(&mut self, program: &Program) {
-        for item in &program.items {
+        for (item_ix, item) in program.items.iter().enumerate() {
             match item {
                 Item::Record(r) => {
+                    if is_primitive_type_name(&r.name.name) {
+                        self.error(
+                            codes::REDECLARATION,
+                            format!(
+                                "`{}` is a built-in type and cannot be redeclared",
+                                r.name.name
+                            ),
+                            r.name.span,
+                        );
+                        continue;
+                    }
                     if self.is_composite_name(&r.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -2179,10 +2933,12 @@ impl Analyzer {
                         let idx = self.records.len() as u32;
                         self.record_index.insert(r.name.name.clone(), idx);
                         self.records.push(RecordDef {
-                            name: r.name.name.clone(),
+                            name: self.decl_name(&r.name.name),
                             fields: Vec::new(), // filled by resolve_composite_members
                         });
                         self.record_spans.push(r.name.span);
+                        self.record_owner.push(self.owner(r.vis));
+                        self.note_decl(item_ix, DeclTarget::Record(idx));
                     } else {
                         // Generic record (A1.3): register its parameter bounds; fields (as open field
                         // types) are resolved in the second pass.
@@ -2190,14 +2946,27 @@ impl Analyzer {
                         let gid = self.generic_records.len() as u32;
                         self.generic_record_index.insert(r.name.name.clone(), gid);
                         self.generic_records.push(GenericRecordDef {
-                            name: r.name.name.clone(),
+                            name: self.decl_name(&r.name.name),
                             params,
                             fields: Vec::new(), // filled by resolve_composite_members
                         });
                         self.generic_record_spans.push(r.name.span);
+                        self.generic_record_owner.push(self.owner(r.vis));
+                        self.note_decl(item_ix, DeclTarget::GenericRecord(gid));
                     }
                 }
                 Item::Enum(e) => {
+                    if is_primitive_type_name(&e.name.name) {
+                        self.error(
+                            codes::REDECLARATION,
+                            format!(
+                                "`{}` is a built-in type and cannot be redeclared",
+                                e.name.name
+                            ),
+                            e.name.span,
+                        );
+                        continue;
+                    }
                     if self.is_composite_name(&e.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -2210,22 +2979,26 @@ impl Analyzer {
                         let idx = self.enums.len() as u32;
                         self.enum_index.insert(e.name.name.clone(), idx);
                         self.enums.push(EnumDef {
-                            name: e.name.name.clone(),
+                            name: self.decl_name(&e.name.name),
                             variants: Vec::new(), // filled by resolve_composite_members
                         });
                         self.enum_spans.push(e.name.span);
+                        self.enum_owner.push(self.owner(e.vis));
+                        self.note_decl(item_ix, DeclTarget::Enum(idx));
                     } else {
                         // Generic enum (A1.3): register parameter bounds; variants resolved in pass 2.
                         let params = self.resolve_param_bounds(&e.generic_params);
                         let geid = self.generic_enums.len() as u32;
                         self.generic_enum_index.insert(e.name.name.clone(), geid);
                         self.generic_enums.push(GenericEnumDef {
-                            name: e.name.name.clone(),
+                            name: self.decl_name(&e.name.name),
                             params,
                             variants: Vec::new(), // filled by resolve_composite_members
                         });
                         self.generic_enum_spans.push(e.name.span);
                         self.generic_enum_emitted.push(true);
+                        self.generic_enum_owner.push(self.owner(e.vis));
+                        self.note_decl(item_ix, DeclTarget::GenericEnum(geid));
                     }
                 }
                 _ => {}
@@ -2642,7 +3415,7 @@ impl Analyzer {
     // ---- pass 1: function signatures (forward references) ------------------------------
 
     fn collect_functions(&mut self, program: &Program) {
-        for item in &program.items {
+        for (item_ix, item) in program.items.iter().enumerate() {
             let Item::Func(f) = item else { continue };
             if !f.generic_params.is_empty() {
                 if self.native_def(&f.name.name).is_some() {
@@ -2683,8 +3456,9 @@ impl Analyzer {
                 }
                 let geid = self.generic_funcs.len() as u32;
                 self.generic_func_index.insert(f.name.name.clone(), geid);
+                self.note_decl(item_ix, DeclTarget::GenericFunc(geid));
                 self.generic_funcs.push(GenericFuncDef {
-                    name: f.name.name.clone(),
+                    name: self.decl_name(&f.name.name),
                     params,
                     param_types,
                     ret,
@@ -2719,22 +3493,23 @@ impl Analyzer {
             let fid = FuncId(self.model.functions.len() as u32);
             self.model.functions.push(FuncInfo {
                 id: fid,
-                name: f.name.name.clone(),
+                name: self.decl_name(&f.name.name),
                 params: params.clone(),
                 ret,
                 decl_span: f.name.span,
             });
             self.func_ids.insert(f.name.name.clone(), fid);
             self.model.func_decls.insert(f.name.id, fid);
-            self.functions
-                .insert(f.name.name.clone(), FuncSig { params, ret });
+            let sig = FuncSig { params, ret };
+            self.note_decl(item_ix, DeclTarget::Func(fid, sig.clone()));
+            self.functions.insert(f.name.name.clone(), sig);
         }
     }
 
     // ---- pass 2: top-level const types (source order) ----------------------------------
 
     fn collect_consts(&mut self, program: &Program) {
-        for item in &program.items {
+        for (item_ix, item) in program.items.iter().enumerate() {
             let Item::Const(c) = item else { continue };
             // A top-level const initializer is a constant expression evaluated with no locals;
             // names may only resolve to earlier top-level consts (source order).
@@ -2747,7 +3522,9 @@ impl Analyzer {
                 );
                 continue;
             }
+            // A constant may not share its name with a function, generic or not, nor with another constant.
             if self.functions.contains_key(&c.name.name)
+                || self.generic_func_index.contains_key(&c.name.name)
                 || self.global_consts.contains_key(&c.name.name)
             {
                 self.error(
@@ -2770,6 +3547,8 @@ impl Analyzer {
             self.model.decls.insert(c.name.id, sym);
             self.global_const_ids.insert(c.name.name.clone(), sym);
             self.global_consts.insert(c.name.name.clone(), ty);
+            self.note_decl(item_ix, DeclTarget::Const(sym, ty));
+            self.check_intrinsic_use(ty, c.name.span);
         }
     }
 
@@ -2924,6 +3703,22 @@ impl Analyzer {
 
     fn declare(&mut self, ident: &Ident, ty: Ty, kind: BindKind) {
         let scope_id = self.scopes.last().expect("a scope must be active").id;
+        if self
+            .unit_scopes
+            .get(self.cur_unit)
+            .is_some_and(|sc| sc.aliases.contains_key(&ident.name))
+        {
+            self.error(
+                modules::codes::ALIAS_SHADOWED,
+                format!(
+                    "`{}` is a module alias in this module and cannot be shadowed",
+                    ident.name
+                ),
+                ident.span,
+            );
+            return;
+        }
+        self.check_intrinsic_use(ty, ident.span);
         if self
             .scopes
             .last()
@@ -3205,11 +4000,13 @@ impl Analyzer {
                     // A handle type of the active native catalog (conformance only in A3).
                     Ty::Handle(h as u16)
                 } else {
-                    self.error(
-                        codes::UNKNOWN_TYPE,
-                        format!("unknown type `{other}`"),
-                        t.span,
-                    );
+                    if !self.name_failure(other, t.span, Ns::Type) {
+                        self.error(
+                            codes::UNKNOWN_TYPE,
+                            format!("unknown type `{other}`"),
+                            t.span,
+                        );
+                    }
                     Ty::Error
                 }
             }
@@ -3438,7 +4235,7 @@ impl Analyzer {
                     ),
                     t.span,
                 );
-            } else {
+            } else if !self.name_failure(&t.name, t.span, Ns::Type) {
                 self.error(
                     codes::UNKNOWN_TYPE,
                     format!("unknown generic type `{}`", t.name),
@@ -3686,6 +4483,9 @@ impl Analyzer {
                     t.name
                 )
             } else {
+                if self.name_failure(&t.name, t.span, Ns::Type) {
+                    return FieldTy::Closed(Ty::Error);
+                }
                 format!("unknown generic type `{}`", t.name)
             };
             self.error(codes::GENERICS_SEMA_PENDING, msg, t.span);
@@ -5110,6 +5910,7 @@ impl Analyzer {
         }
         let ty = self.infer_expr_inner(e);
         self.model.expr_types.insert(e.id(), ty);
+        self.check_intrinsic_use(ty, e.span());
         if self.resource_bearing(ty) && !self.resource_ok.contains(&e.id()) {
             self.error(
                 codes::RESOURCE_ESCAPE,
@@ -5154,6 +5955,7 @@ impl Analyzer {
                 _ => unreachable!("only binary and field links are collected"),
             };
             self.model.expr_types.insert(node.id(), ty);
+            self.check_intrinsic_use(ty, node.span());
         }
         ty
     }
@@ -5447,6 +6249,9 @@ impl Analyzer {
             let msg = if self.record_index.contains_key(&enum_name.name) {
                 format!("`{}` is a record, not an enum", enum_name.name)
             } else {
+                if self.name_failure(&enum_name.name, enum_name.span, Ns::Type) {
+                    return Ty::Error;
+                }
                 format!("`{}` is not an enum type", enum_name.name)
             };
             self.error(codes::ENUM_SHAPE, msg, enum_name.span);
@@ -5771,11 +6576,13 @@ impl Analyzer {
             return Ty::Error;
         }
         let Some(&idx) = self.record_index.get(&type_name.name) else {
-            self.error(
-                codes::RECORD_SHAPE,
-                format!("`{}` is not a record type", type_name.name),
-                type_name.span,
-            );
+            if !self.name_failure(&type_name.name, type_name.span, Ns::Type) {
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("`{}` is not a record type", type_name.name),
+                    type_name.span,
+                );
+            }
             return Ty::Error;
         };
         // Clone the declared fields to avoid borrowing `self` across the diagnostic calls below.
@@ -6469,11 +7276,13 @@ impl Analyzer {
                 if let Some(geid) = self.prelude_shorthand(&ident.name) {
                     return self.infer_prelude_ctor(ident.id, ident, &[], geid);
                 }
-                self.error(
-                    codes::UNRESOLVED_NAME,
-                    format!("cannot find `{}` in this scope", ident.name),
-                    ident.span,
-                );
+                if !self.name_failure(&ident.name, ident.span, Ns::Value) {
+                    self.error(
+                        codes::UNRESOLVED_NAME,
+                        format!("cannot find `{}` in this scope", ident.name),
+                        ident.span,
+                    );
+                }
                 Ty::Error
             }
         }
@@ -6530,7 +7339,7 @@ impl Analyzer {
                     format!("`{}` is a value and takes no type arguments", name.name),
                     name.span,
                 );
-            } else {
+            } else if !self.name_failure(&name.name, name.span, Ns::Value) {
                 self.error(
                     codes::UNRESOLVED_NAME,
                     format!("cannot find `{}` in this scope", name.name),
@@ -6927,7 +7736,21 @@ impl Analyzer {
                 return NPat::Opaque;
             }
         }
-        // (3) A new immutable binding of the expected type.
+        // (3) A new immutable binding of the expected type. A qualified name `m.x` (A4) never binds: it must name a
+        // public constant of module `m`.
+        if ident.name.contains('.') {
+            if !self.name_failure(&ident.name, ident.span, Ns::Value) {
+                self.error(
+                    codes::MATCH_PATTERN,
+                    format!(
+                        "`{}` is not a constant, so it cannot be a pattern",
+                        ident.name
+                    ),
+                    ident.span,
+                );
+            }
+            return NPat::Wild;
+        }
         self.declare(ident, ety, BindKind::Let);
         NPat::Wild
     }
@@ -7282,7 +8105,7 @@ impl Analyzer {
                 self.error(
                     codes::NOT_CALLABLE,
                     format!(
-                        "native `{}` uses the prelude `Error`, which a declaration in this program shadows",
+                        "native `{}` uses the prelude `Error`, which a declaration in this module shadows",
                         callee.name
                     ),
                     callee.span,
@@ -7295,11 +8118,13 @@ impl Analyzer {
             self.model.calls.insert(callee.id, Callable::Native(nid));
             return self.native_ret_ty(&callee.name, sig.ret, callee.span);
         }
-        self.error(
-            codes::NOT_CALLABLE,
-            format!("cannot find function `{}`", callee.name),
-            callee.span,
-        );
+        if !self.name_failure(&callee.name, callee.span, Ns::Value) {
+            self.error(
+                codes::NOT_CALLABLE,
+                format!("cannot find function `{}`", callee.name),
+                callee.span,
+            );
+        }
         Ty::Error
     }
 
@@ -7549,6 +8374,22 @@ impl Analyzer {
 
 /// The nominal result type of an operator, used to limit error cascades when an operand is
 /// already poisoned: arithmetic yields `Error` (type unknown), everything else yields `Bool`.
+/// Whether a top-level item is declared `pub` (A4).
+/// The built-in type names, which no record or enum may take.
+fn is_primitive_type_name(name: &str) -> bool {
+    matches!(name, "Int" | "Float" | "Bool" | "String" | "Unit")
+}
+
+fn item_is_pub(item: &Item) -> bool {
+    let vis = match item {
+        Item::Func(f) => f.vis,
+        Item::Const(c) => c.vis,
+        Item::Record(r) => r.vis,
+        Item::Enum(e) => e.vis,
+    };
+    vis == pura_ast::Visibility::Public
+}
+
 fn nominal_result(op: BinOp) -> Ty {
     match op {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Error,
@@ -11216,6 +12057,22 @@ mod a4_single_unit_tests {
             "{ids:?}"
         );
         assert!(ids.iter().any(|d| d != "semantic:E0052"), "{ids:?}");
+    }
+
+    #[test]
+    fn a_single_module_that_shadows_the_prelude_types_never_meets_their_intrinsic_values() {
+        // In one module, natives are the only source of intrinsic prelude values, and the shadowing
+        // module cannot call them, so E0050 cannot trigger; the diagnostics are exactly the A3 ones.
+        let ids = sema_ids(
+            "record Option { v: Int }\nenum Result { A }\nrecord Error { c: Int }\n\
+             fn main() {\n    let o = Option { v: 1 }\n    print(o.v)\n}\n",
+        );
+        assert!(!ids.iter().any(|d| d == "semantic:E0050"), "{ids:?}");
+        assert_eq!(
+            ids.iter().filter(|d| *d == "semantic:E0041").count(),
+            3,
+            "{ids:?}"
+        );
     }
 
     #[test]
