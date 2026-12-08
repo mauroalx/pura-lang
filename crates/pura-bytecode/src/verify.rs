@@ -449,6 +449,9 @@ pub enum VerifyError {
     /// handle type, or a handle type whose disposer is absent or does not have the disposer contract. Checked before
     /// any module-dependent work.
     NativeCatalogMalformed { what: &'static str },
+    /// The dataflow analysis produced no state for a reachable instruction. The verifier's own analysis guarantees one,
+    /// so this is an internal inconsistency; the module is rejected rather than checked against a default state.
+    IncompleteAnalysis { func: u32, pc: u32 },
 }
 
 /// The supported ceiling of [`VerifyLimits::max_cleanup_depth`] (v6): a larger configured value is
@@ -771,6 +774,10 @@ impl fmt::Display for VerifyError {
                 "function {func} instr {pc}: native return type has no closed instance in the module"
             ),
             E::NativeCatalogMalformed { what } => write!(f, "malformed native catalog: {what}"),
+            E::IncompleteAnalysis { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: the dataflow analysis computed no state for this reachable instruction"
+            ),
         }
     }
 }
@@ -1096,14 +1103,15 @@ fn value_reads(instr: &Instr) -> Vec<u32> {
     }
 }
 
-/// The abstract state of a frame as a **sparse** map: a register index is present iff it was written
-/// in the function **body**. Function parameters are *not* stored here; they are an implicit baseline
-/// (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
+/// The abstract state of a frame as a **sparse** map: a register index is present only if the function **body** wrote
+/// it on the paths reaching the state (a join drops a non-parameter register written on one path only, and omits a
+/// parameter whose met value equals its declared type). A parameter register that is absent stands for its implicit
+/// baseline (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
 /// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): the state of a
 /// straight-line instruction shares its predecessor's instead of copying it, so retained states grow with the
-/// changes made, not with their accumulated size; its contents and joins are exactly those of a plain map.
+/// changes made, not with their accumulated size. Its contents are those of a plain map; joins go through [`meet_into`].
 type FrameMap = crate::regmap::RegMap<AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
@@ -2719,13 +2727,15 @@ fn analyze_reachability(func: &FunctionChunk, fi: u32) -> Result<Vec<bool>, Veri
 
 // ---- (3) Definite-initialization fixpoint -----------------------------------------------
 
-/// Computes, for every reachable instruction, the frame on entry: the body-written registers
-/// definitely initialized on all reachable paths reaching it, with their abstract types (parameters
-/// are the implicit baseline, not stored). This is a monotone "must" analysis (meet = intersection),
-/// so the worklist converges regardless of processing order; backedges/loops — **including a backedge
-/// to the entry instruction** — are handled by iterating to a fixpoint. The entry's in-state is
-/// seeded empty and is itself meet-updated if a backedge targets it, which correctly requires a
-/// register read at the header to be initialized on the entry path **and** every backedge.
+/// Computes, for every reachable instruction, the frame on entry, as the meet ([`meet_into`]) of the out-states of its
+/// reachable predecessors over **effective** states. A non-parameter register is present only if it is initialized on
+/// every reachable path (an intersection), with the meet of its abstract types. A parameter register is always
+/// initialized: on each path its value is the body's last write, or its declared type if the path never wrote it, and
+/// the join meets those values (a write on one path is met with the declared type from the other, never dropped). The
+/// abstract values form a finite descending lattice, so the worklist converges regardless of processing order;
+/// backedges/loops — **including a backedge to the entry instruction** — are handled by iterating to a fixpoint. The
+/// entry's in-state is seeded empty (the bare parameter baseline) and is itself meet-updated if a backedge targets it,
+/// which requires a register read at the header to be initialized on the entry path **and** every backedge.
 fn init_fixpoint<'m>(
     st: &FnStatic<'m>,
     gen: &mut Gen<'m, '_>,
@@ -3178,6 +3188,25 @@ fn check_value_op<'m>(
     Ok(())
 }
 
+/// The computed in-state of the reachable instruction `pc`. Reachability and the fixpoint follow the same successor
+/// relation from the same entry, and the fixpoint seeds the entry and meets every reachable successor of each visited
+/// instruction, so every reachable instruction gets a state (or the fixpoint returns an error first). A missing state
+/// would mean the analysis did not cover the instruction: it is rejected, never read as a default state (an empty map
+/// would stand for the bare parameter baseline, the least constrained state for parameter registers).
+fn reachable_in_state(
+    in_states: &[Option<FrameMap>],
+    fi: u32,
+    pc: usize,
+) -> Result<&FrameMap, VerifyError> {
+    in_states
+        .get(pc)
+        .and_then(Option::as_ref)
+        .ok_or(VerifyError::IncompleteAnalysis {
+            func: fi,
+            pc: pc as u32,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_reads_and_types<'m>(
     st: &FnStatic<'m>,
@@ -3191,7 +3220,6 @@ fn check_reads_and_types<'m>(
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
-    let empty = FrameMap::new();
     for (pc, instr) in func.code.iter().enumerate() {
         if !reachable[pc] {
             continue; // unreachable code: structurally valid already, no dataflow meaning
@@ -3216,8 +3244,7 @@ fn check_reads_and_types<'m>(
                 what: "read/type analysis work",
             });
         }
-        // A reachable node always has a computed in-state; fall back conservatively otherwise.
-        let state = in_states[pc].as_ref().unwrap_or(&empty);
+        let state = reachable_in_state(in_states, fi, pc)?;
         let pcu = pc as u32;
         let generic = ft.generic();
         // A cell is an internal reference: no instruction may read one as a value (one central check, before every
@@ -4065,6 +4092,31 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
 mod tests {
     use super::*;
     use crate::{CodeOffset, Const, ConstIdx, FuncIdx, Instr, NativeIdx, NumBinOp, PrimTy, Reg};
+
+    #[test]
+    fn a_reachable_instruction_without_a_computed_state_is_rejected() {
+        // The read/type pass looks every reachable instruction's state up through `reachable_in_state`. A missing
+        // state (not produced by the verifier's own analysis, which covers every reachable instruction) is rejected
+        // with a controlled error naming the instruction, never read as the empty map, which would stand for the bare
+        // parameter baseline. An index past the states is rejected the same way.
+        let mut written = FrameMap::new();
+        written.insert(9, AbsTy::Ty(VTy::C(ValTy::Int)));
+        let states = vec![Some(FrameMap::new()), None, Some(written)];
+        assert!(reachable_in_state(&states, 4, 0).is_ok_and(|m| m.len() == 0));
+        assert!(reachable_in_state(&states, 4, 2).is_ok_and(|m| m.len() == 1));
+        assert_eq!(
+            reachable_in_state(&states, 4, 1).err(),
+            Some(VerifyError::IncompleteAnalysis { func: 4, pc: 1 })
+        );
+        assert_eq!(
+            reachable_in_state(&states, 4, 3).err(),
+            Some(VerifyError::IncompleteAnalysis { func: 4, pc: 3 })
+        );
+        assert_eq!(
+            VerifyError::IncompleteAnalysis { func: 4, pc: 1 }.to_string(),
+            "function 4 instr 1: the dataflow analysis computed no state for this reachable instruction"
+        );
+    }
 
     // ---- builders ----------------------------------------------------------------------
 

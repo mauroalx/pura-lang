@@ -51,7 +51,8 @@ the types declared in the function's signature (authoritative since format v2; i
 parameter may have an abstract type `Param(k)` or an open application) and leaves the rest uninitialized. The transfer
 function marks an instruction's destination initialized with its result type. At control-flow joins
 the states are combined by **intersection** (`meet`): a register is initialized only if initialized on
-**every** incoming path. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
+**every** incoming path. A parameter register is initialized on every path, so a join meets its values: the body's
+last write on each path, or the declared type on a path that never wrote it. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
 convergence). After convergence, a final pass checks that every reachable instruction reads only
 registers initialized on all paths reaching it; otherwise **`UseOfUninitializedRegister`**. An
 uninitialized register is **not** `Unit`, `nil`, or any language value.
@@ -63,9 +64,11 @@ exact type; the typed opcodes give their result types (`IntArith` → `Int`, com
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
-- **accepts** an `Unknown` type — with authoritative signatures this is only a **join of two different
-  concrete types** (parameters and call results are typed from the signatures) — but records a
-  **`VmObligation::DynamicTypeCheck`**; the VM **must** check the runtime type.
+- **accepts** an `Unknown` type where the operation allows one — with authoritative signatures this is only a **join
+  of two different concrete types** (parameters and call results are typed from the signatures) — but records a
+  **`VmObligation::DynamicTypeCheck`**; the VM **must** check the runtime type. Several operations do not allow one and
+  reject an `Unknown` operand instead: equality and ordering, composite operations, every typed read in a generic
+  function body, and a call argument for a callee parameter whose type is not concrete.
 
 No gap is left to silent assumption: definite initialization is always enforced, and every
 unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
@@ -325,7 +328,11 @@ closure-generated instances.
   read of it is rejected (`HandleConfinement`), so a merged register can never carry a handle past these checks. A
   parameter register that is written on only one path is met with its declared type on the other (it is not reset to
   that type), so the same holds for parameters, and a cell written into a parameter on one path cannot be read as a
-  value either. Joins of non-handle types keep their inherited meaning (an `Unknown` value checked at run time).
+  value either. Joins of non-handle types keep their general meaning: the register is `Unknown`, and the rules for an
+  `Unknown` operand apply to it — a run-time check where the operation allows one, a rejection where it does not (see
+  *Static type safety*). This holds for parameter registers too, so a parameter written with another non-handle type on
+  one path is `Unknown` after the join, not its declared type. Retaining these states is real analysis work and is
+  charged to the fixpoint work budget like any other (`ResourceLimitExceeded` when exhausted).
   With a catalog that declares no parameter types, every handle-bearing native argument is rejected (fail closed). The
   confinement check reads the serialized closed table, so it runs after that table is structurally validated.
 - **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the

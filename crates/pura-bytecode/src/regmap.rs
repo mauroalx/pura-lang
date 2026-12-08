@@ -5,9 +5,12 @@
 //! map retains memory quadratic in the function's length. A [`RegMap`] shares structure instead: a state is a chain
 //! of single-register changes (`Delta` nodes) over a sorted base vector, and a clone is a reference-count bump. A
 //! chain is flattened into a new base after [`FLATTEN_AFTER`] changes, which bounds both the length of a lookup and the
-//! depth of a chain (so dropping one never recurses deeply). Joins materialize both sides and intersect them with the
-//! same semantics as before. The map is keyed by the register numbers actually written, never by a register count or
-//! magnitude, so its size stays proportional to the code.
+//! depth of a chain (so dropping one never recurses deeply). A join ([`RegMap::meet_into`]) materializes both sides and
+//! meets them over effective states: a register absent from a map stands for its baseline value if it has one (for the
+//! verifier, a parameter register and its declared type), and for "absent" otherwise. So a register without a baseline
+//! that is present on one side only is dropped (an intersection), while a register with a baseline that is present on
+//! one side only is met with that baseline. The map is keyed by the register numbers actually written, never by a
+//! register count or magnitude, so its size stays proportional to the code.
 
 use std::rc::Rc;
 

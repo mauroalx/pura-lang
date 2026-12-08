@@ -1975,11 +1975,28 @@ fn param_join(
     use_: Vec<Instr>,
     write_on_then: bool,
 ) -> BytecodeModule {
+    param_join_padded(params, ret, write, use_, write_on_then, 0)
+}
+
+/// [`param_join`] with `pad` extra instructions (`r8 = 7`; r8 is scratch, never a parameter) on the branch that does
+/// not write the parameter. The verifier's worklist is first-in first-out from the entry, so a branch reaches the join
+/// after as many visits as it has instructions (plus its closing jump on the `then` side). With no padding the
+/// unwritten branch always reaches the join first; with `pad = write.len() + 2` the writing branch always does, in both
+/// source layouts.
+fn param_join_padded(
+    params: Vec<TypeExpr>,
+    ret: TypeExpr,
+    write: Vec<Instr>,
+    use_: Vec<Instr>,
+    write_on_then: bool,
+    pad: usize,
+) -> BytecodeModule {
     let mut code = vec![load(6, 1)];
+    let other = vec![load(8, 2); pad];
     let (then, els) = if write_on_then {
-        (write, vec![])
+        (write, other)
     } else {
-        (vec![], write)
+        (other, write)
     };
     let jf = code.len();
     code.push(Instr::JumpIfFalse {
@@ -2271,6 +2288,162 @@ fn parameter_baseline_joins_in_generic_functions_closure_bodies_and_loops() {
         Err(confinement(MERGED)),
         "loop with a handle"
     );
+}
+
+/// [`param_join_padded`] with the writing branch reaching the join first: the join's state is first adopted from the
+/// write, and the unwritten branch then arrives as the incoming state.
+fn param_join_write_first(
+    params: Vec<TypeExpr>,
+    ret: TypeExpr,
+    write: Vec<Instr>,
+    use_: Vec<Instr>,
+    write_on_then: bool,
+) -> BytecodeModule {
+    let pad = write.len() + 2;
+    param_join_padded(params, ret, write, use_, write_on_then, pad)
+}
+
+#[test]
+fn a_parameter_written_on_the_first_arriving_path_keeps_its_provenance_at_the_join() {
+    // The other meet-operand order: here the path that writes the parameter reaches the join first, so the join's
+    // state holds the write and the unwritten path arrives second. The meet must still take the parameter's declared
+    // type from the arriving side's baseline instead of dropping the register. Both source layouts, built and decoded.
+    let merged = || Err(confinement(MERGED));
+    for then in [true, false] {
+        let printed = param_join_write_first(
+            vec![int()],
+            unit(),
+            vec![native(LOCK, 7, 0, 0)],
+            vec![native(PRINT, 0, 1, 7), ret_unit()],
+            then,
+        );
+        assert_eq!(typed_both(&printed), merged(), "print, then = {then}");
+        let returned = param_join_write_first(
+            vec![int()],
+            int(),
+            vec![native(LOCK, 7, 0, 0)],
+            vec![ret(0)],
+            then,
+        );
+        assert_eq!(typed_both(&returned), merged(), "return, then = {then}");
+        let compared = param_join_write_first(
+            vec![int()],
+            unit(),
+            vec![native(LOCK, 7, 0, 0)],
+            vec![
+                Instr::ValueEq {
+                    ne: false,
+                    dst: r(7),
+                    a: r(0),
+                    b: r(0),
+                },
+                ret_unit(),
+            ],
+            then,
+        );
+        assert_eq!(typed_both(&compared), merged(), "==, then = {then}");
+        let unlock = param_join_write_first(
+            vec![handle(1)],
+            unit(),
+            vec![native(RAW_OPEN, 7, 0, 0)],
+            vec![native(UNLOCK, 0, 1, 7), ret_unit()],
+            then,
+        );
+        assert_eq!(typed_both(&unlock), merged(), "disposer, then = {then}");
+        let dispose = param_join_write_first(
+            vec![handle(1)],
+            unit(),
+            vec![native(RAW_OPEN, 7, 0, 0)],
+            vec![push_dispose(0, 1), run(7), ret_unit()],
+            then,
+        );
+        assert_eq!(
+            typed_both(&dispose),
+            merged(),
+            "disposal entry, then = {then}"
+        );
+        let third = param_join_write_first(
+            vec![int(), int(), int()],
+            unit(),
+            vec![native(LOCK, 7, 0, 2)],
+            vec![native(PRINT, 2, 1, 7), ret_unit()],
+            then,
+        );
+        assert_eq!(
+            typed_both(&third),
+            merged(),
+            "third parameter, then = {then}"
+        );
+        let wrapper = param_join_write_first(
+            vec![int()],
+            unit(),
+            vec![load(7, 0), native(OPEN_OPT, 7, 1, 0)],
+            vec![native(PRINT, 0, 1, 7), ret_unit()],
+            then,
+        );
+        assert_eq!(typed_both(&wrapper), merged(), "wrapper, then = {then}");
+        // The cell route in the same order.
+        let cell = param_join_write_first(
+            vec![int()],
+            int(),
+            vec![
+                load(7, 2),
+                Instr::CellNew {
+                    dst: r(0),
+                    src: r(7),
+                    ty: TypeRef::Open(0),
+                },
+            ],
+            vec![ret(0)],
+            then,
+        );
+        assert!(
+            matches!(
+                typed_both(&cell),
+                Err(VerifyError::CellMisuse { func: 1, .. })
+            ),
+            "cell, then = {then}: {:?}",
+            typed_both(&cell)
+        );
+        // Positive controls in the same order: the declared type rewritten, the same handle type over a handle
+        // parameter, and a write to a register that is not a parameter.
+        let same_int = param_join_write_first(
+            vec![int()],
+            int(),
+            vec![load(0, 2)],
+            vec![
+                Instr::IntArith {
+                    op: NumBinOp::Add,
+                    dst: r(7),
+                    a: r(0),
+                    b: r(0),
+                },
+                ret(7),
+            ],
+            then,
+        );
+        assert_eq!(typed_both(&same_int), Ok(()), "same Int, then = {then}");
+        let same_lock = param_join_write_first(
+            vec![handle(1)],
+            unit(),
+            vec![native(LOCK, 7, 0, 0)],
+            vec![native(UNLOCK, 0, 1, 7), ret_unit()],
+            then,
+        );
+        assert_eq!(typed_both(&same_lock), Ok(()), "same lock, then = {then}");
+        let other_reg = param_join_write_first(
+            vec![int(), handle(1)],
+            unit(),
+            vec![native(LOCK, 7, 0, 8)],
+            vec![native(UNLOCK, 1, 1, 7), native(PRINT, 0, 1, 7), ret_unit()],
+            then,
+        );
+        assert_eq!(
+            typed_both(&other_reg),
+            Ok(()),
+            "other register, then = {then}"
+        );
+    }
 }
 
 #[test]
