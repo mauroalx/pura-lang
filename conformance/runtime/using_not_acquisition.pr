@@ -1,0 +1,5 @@
+fn main() {
+    using r = 1 {
+        print(r)
+    }
+}

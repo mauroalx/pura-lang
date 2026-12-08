@@ -1,0 +1,6 @@
+exit=0
+Result::Ok(Option::Some(3))
+Result::Ok(Option::None)
+Result::Err("e")
+Option::Some(true)
+Option::None

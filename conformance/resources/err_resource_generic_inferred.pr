@@ -1,0 +1,6 @@
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    using l = test_lock("x") {
+        id(l)
+    }
+}

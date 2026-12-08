@@ -51,7 +51,8 @@ the types declared in the function's signature (authoritative since format v2; i
 parameter may have an abstract type `Param(k)` or an open application) and leaves the rest uninitialized. The transfer
 function marks an instruction's destination initialized with its result type. At control-flow joins
 the states are combined by **intersection** (`meet`): a register is initialized only if initialized on
-**every** incoming path. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
+**every** incoming path. A parameter register is initialized on every path, so a join meets its values: the body's
+last write on each path, or the declared type on a path that never wrote it. Backedges are handled by iterating a worklist to a fixpoint (monotone meet ⇒
 convergence). After convergence, a final pass checks that every reachable instruction reads only
 registers initialized on all paths reaching it; otherwise **`UseOfUninitializedRegister`**. An
 uninitialized register is **not** `Unit`, `nil`, or any language value.
@@ -63,9 +64,32 @@ exact type; the typed opcodes give their result types (`IntArith` → `Int`, com
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
-- **accepts** an `Unknown` type — with authoritative signatures this is only a **join of two different
-  concrete types** (parameters and call results are typed from the signatures) — but records a
-  **`VmObligation::DynamicTypeCheck`**; the VM **must** check the runtime type.
+- treats an **`Unknown`** operand according to the instruction's own rule. With authoritative signatures, `Unknown`
+  only arises from a control-flow join of two different types. Either type may be concrete or abstract (a type
+  parameter or an open application). This includes a parameter register written with another type on one path. There
+  are two outcomes:
+  - **Run-time validation.** The instruction accepts the operand statically and records a VM obligation:
+    `VmObligation::DynamicTypeCheck`, or `CallArgumentTypes` for a call argument. The VM **must** check the runtime
+    type and fails in a controlled way on a mismatch. Examples:
+    - arithmetic, printing, a return or a direct-call argument of a concrete type, in a non-generic function;
+    - a native-call argument that is not a handle parameter. This holds in a generic function too: the native's
+      required capability is then checked at run time instead of statically. An operand whose type is still a known
+      abstract type, not a join, keeps its static capability check.
+  - **Static rejection.** The instruction needs a statically known type, so the module is rejected. Examples:
+    - equality and ordering;
+    - composite operations;
+    - creating or assigning a cell;
+    - a closure capture;
+    - error aggregation and the cleanup error context;
+    - the callee of an indirect call;
+    - a call argument for a callee parameter whose type is not concrete;
+    - in a generic function body, typed reads such as arithmetic, a return or a direct-call argument.
+
+  These are examples, not a complete list.
+
+  Neither outcome applies to handles or cells. A join that mixes a handle-bearing value with another type is rejected
+  on any read. A join that mixes a cell with a non-cell cannot be read as a value. See *Errors, cleanup and native
+  resources*.
 
 No gap is left to silent assumption: definite initialization is always enforced, and every
 unprovable type check becomes an explicit VM obligation, so no value can be interpreted unsafely.
@@ -271,6 +295,69 @@ closure-generated instances.
   or directly constructed (bounded by L3 and L10). A directly constructed table longer than the remaining L10 budget
   allows (at least 3 bytes per entry) is rejected before any per-entry storage is reserved; every interning attempt of a generated entry charges L7 `1 + n` before hashing (a hit is never free);
   function-type parameter counts are checked against L15 at every insertion point.
+
+## Errors, cleanup and native resources (format v6)
+
+- **Native catalog.** Before any module-dependent work the injected catalog is checked (`NativeCatalogMalformed`
+  otherwise): every native return leaf is module-independent (`Unit`, `Bool`, `Int`, `Float`, `String`, `Error`, or a
+  `Handle` of a declared handle type — never a composite, function or cell identity), and every handle type's disposer
+  is a declared native with exactly one argument returning `Unit` (infallible) or `Result<Unit, Error>` (fallible),
+  as the handle type declares. A catalog may also declare every native's fixed parameter types (the language and
+  conformance catalogs do); they must match the arities and be module-independent, and a disposer's parameter must be
+  exactly its handle type.
+- **Intrinsic definitions.** A definition marked `Option` must be exactly `enum Option<T> { None, Some(T) }` and one
+  marked `Result` exactly `enum Result<T, E> { Ok(T), Err(E) }` (unbounded parameters; these names, payloads and
+  order); each marker occurs at most once (`IntrinsicMalformed`).
+- **Native returns.** A native returning `Option<…>`/`Result<…>` is resolved, per module, to the closed instance of the
+  marked definition applied to its leaves; when the module has no such instance, a call of that native is rejected
+  (`NativeReturnUnresolved`). Each lookup is charged to L7 before it is made.
+- **Cleanup shapes.** A forward analysis over the reachable instructions of every function computes the sequence of
+  registered entry kinds (infallible/fallible). The lattice is flat: every path reaching an instruction must carry the
+  identical sequence (`CleanupShapeMismatch`), so each instruction has exactly one shape and each push interns at most
+  one shape node. A `CleanupRun` on the empty shape is `CleanupUnderflow`; a `Return` with registered entries is
+  `CleanupPendingAtReturn`; a push beyond `max_cleanup_depth` entries in one frame is `CleanupDepthExceeded`
+  (default 256, supported maximum 4096 — a larger configuration is `UnsupportedLimit` before any module work, never
+  clamped; `0` forbids every push). Every transfer and every edge is charged one unit of fixpoint work before it is
+  performed. A `CleanupRun` result is `Unit` for an infallible entry and the intrinsic `Result<Unit, Error>` for a
+  fallible one.
+- **Entry typing.** A `CleanupPushClosure` target is a closure body (`MakeClosureOnPlain`) with no parameters,
+  returning `Unit` or exactly the intrinsic `Result<Unit, Error>`; its captures are checked exactly like
+  `MakeClosure`'s. A `CleanupPushDispose` names a declared handle type whose disposer's return resolves in the module,
+  and its operand is exactly a `Handle` of that type. A run context and both `ErrAppend` operands are `Error`s
+  (`CleanupEntryType` otherwise).
+- **Handle confinement.** A value is handle-bearing when a handle can be reached from it: a handle, or a closed
+  instance with a handle-bearing argument. A function value is not: a function type whose only handles are exact
+  handle parameters takes a handle as a borrow and holds none, so `fn(Handle) -> Unit` is not handle-bearing, while a
+  function type with a handle-bearing result or a handle-bearing non-handle parameter (e.g. a wrapper) is rejected.
+  Two rules follow. **Closed entries** (the module's type table, which types registers and composite arguments) are
+  judged by that structure: allowed are the handle itself, exactly `Option<Handle>` / `Result<Handle, Error>` of the
+  intrinsic definitions (the acquisition wrappers, in registers only), and every entry that is not handle-bearing —
+  including function types that take a handle and composites of them (`Box<fn(Handle) -> Unit>`); every other
+  handle-bearing entry is rejected (e.g. `Box<Handle>`, `Option<Option<Handle>>`, `Result<Int, Handle>`).
+  **Declarative positions** are stricter and reject any type that mentions a handle at all, `fn(Handle) -> Unit`
+  included: a type definition slot, a capture slot, a cell element, an open type table, a type argument of a call,
+  function value, closure or cleanup closure, a function's return type, and a function parameter other than exactly a
+  handle (the borrow). So a function value taking a handle can be held in a register or a composite and called
+  (directly or indirectly) with a handle as a borrow, but it cannot be captured, put in a cell, passed to or returned
+  from a non-native function, or used to instantiate a generic definition, and nothing in it stores a handle. Every construction or cell of a
+  handle-bearing type is rejected (`HandleConfinement`; only an acquisition native creates a wrapper). Handles and wrappers
+  have no capabilities, so equality and ordering reject them. A native argument whose static type is a handle or a
+  wrapper is accepted only for a declared parameter of exactly that handle type, and a handle parameter accepts only that
+  handle type, statically known (a merged `Unknown` register is rejected there); `print` (which has no handle
+  parameter) therefore rejects both. Handle provenance survives control-flow joins: a register that holds a
+  handle-bearing value on one path and a value of another type (or another handle type) on another is poisoned, and any
+  read of it is rejected (`HandleConfinement`), so a merged register can never carry a handle past these checks. A
+  parameter register that is written on only one path is met with its declared type on the other (it is not reset to
+  that type), so the same holds for parameters, and a cell written into a parameter on one path cannot be read as a
+  value either. Joins of non-handle types keep their general meaning: the register is `Unknown`, and the rules for an
+  `Unknown` operand apply to it — a run-time check where the operation allows one, a rejection where it does not (see
+  *Static type safety*). This holds for parameter registers too, so a parameter written with another non-handle type on
+  one path is `Unknown` after the join, not its declared type. Retaining these states is real analysis work and is
+  charged to the fixpoint work budget like any other (`ResourceLimitExceeded` when exhausted).
+  With a catalog that declares no parameter types, every handle-bearing native argument is rejected (fail closed). The
+  confinement check reads the serialized closed table, so it runs after that table is structurally validated.
+- **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the
+  instance can never be obtained, copied or called except by running its entry.
 
 ## Known gaps (documented, not silent)
 

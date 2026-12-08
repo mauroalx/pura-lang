@@ -15,8 +15,8 @@
 | `lex` | `pura_lexer::lex(&str)` | tokenizer |
 | `parse` | `pura_parser::parse_source` | parser (incl. the deep/degenerate class) |
 | `decode` | `pura_bytecode::decode(&[u8])` | bytecode decoder (DecodeLimits) |
-| `verify` | `decode` then `pura_bytecode::verify` (standard `print` registry) | bytecode verifier (VerifyLimits) |
-| `exec` | `decode`, `verify`, then `pura_vm::run` under tight `Limits` | execution of verified modules (VM limits) |
+| `verify` | `decode` then `pura_bytecode::verify` (conformance catalog: standard natives, test resource natives and handle types) | bytecode verifier (VerifyLimits) |
+| `exec` | `decode`, `verify` (conformance catalog), then `pura_vm::run` on the conformance host under tight `Limits` | execution of verified modules (VM limits, cleanup entries, handle table) |
 
 Each target must **never** panic / hit UB / OOM / hang on arbitrary input — only produce a controlled
 result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`/`VmError`).
@@ -30,20 +30,22 @@ bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so t
 check. The fuzzer's expanded working corpus (`corpus/`) is regenerable and git-ignored; `seeds/` is the
 reproducible starting point.
 
-### Format-v5 bytecode corpus (generated, not stored)
+### Format-v6 bytecode corpus (generated, not stored)
 
-Seeds that reach v5 decoding, verification and execution are generated from public conformance programs
+Seeds that reach v6 decoding, verification and execution are generated from public conformance programs
 by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
-in its `corpus.rs` with the production pipeline and writes `v5_<name>.bc`. Generation is deterministic,
-so no binary seed is stored: `seeds/v5-corpus.sha256` is the manifest of the expected files. The
+in its `corpus.rs` with the production pipeline and writes `v6_<name>.bc`. Generation is deterministic,
+so no binary seed is stored: `seeds/v6-corpus.sha256` is the manifest of the expected files. The
 `fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
 exactly the generated seeds, and that the corpus covers generic definitions, applied instances, open-type
 tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, plain function values
 (`MakeFunc`), indirect calls (`CallIndirect`), closed function-type entries, closures (`MakeClosure`,
 `GetCapture`, `LoadSelf`), cells and cell capture slots, generic closure bodies, function values with open type
-arguments, verifier rejection and execution.
+arguments, verifier rejection and execution, and the v6 error and cleanup paths (`CleanupPushClosure`,
+`CleanupPushDispose`, `CleanupRun` with and without context, `ErrAppend`, intrinsic definitions and handle leaves; the
+programs under `conformance/resources/` are compiled against the conformance native catalog).
 
-The same example also writes hand-constructed **malformed and boundary seeds** (`v5m_<family>.bc`), each with a
+The same example also writes hand-constructed **malformed and boundary seeds** (`v6m_<family>.bc`), each with a
 required outcome checked by `fuzz_seed_corpus`: an invalid function kind or capture-slot kind byte, a plain function
 with captures, `MakeClosure` on a plain function, a direct `Call` of a closure body, `MakeFunc` of a closure body,
 `GetCapture` outside a closure, cell misuse (a cell used as a value or placed in a value slot), a cell of function
@@ -53,22 +55,24 @@ closed function-type DAG at the depth limit.
 
 ```
 # from the repository root
-cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v5
-(cd fuzz/corpus/v5 && sha256sum -c ../../seeds/v5-corpus.sha256)
-# then pass fuzz/corpus/v5 as an extra corpus directory to decode, verify or exec
+cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v6
+(cd fuzz/corpus/v6 && sha256sum -c ../../seeds/v6-corpus.sha256)
+# then pass fuzz/corpus/v6 as an extra corpus directory to decode, verify or exec
 ```
 
-### Format-v4 rejection seeds (stored)
+### Format-v4 and format-v5 rejection seeds (stored)
 
-The previous generated corpus (format v4) is kept in `seeds/v4-rejection/` as hex text (`<seed>.bc.hex`),
-together with its original manifest (`v4-corpus.sha256`, over the binary files). The active pipeline accepts
-only format v5, so these seeds exercise the version check; the `fuzz_seed_corpus` test asserts that every one
-of them is rejected with `UnsupportedVersion`.
+The previous generated corpora are kept as hex text (`<seed>.bc.hex`), each with its original manifest over
+the binary files: format v4 in `seeds/v4-rejection/` (`v4-corpus.sha256`) and the format-v5 program seeds in
+`seeds/v5-rejection/` (`v5-corpus.sha256`). The active pipeline accepts only format v6, so these seeds
+exercise the version check; the `fuzz_seed_corpus` test asserts that every one of them is rejected with
+`UnsupportedVersion` carrying its exact found version.
 
 ```
 mkdir -p fuzz/corpus/v4-rejection
 for f in fuzz/seeds/v4-rejection/*.hex; do xxd -r -p "$f" > "fuzz/corpus/v4-rejection/$(basename "$f" .hex)"; done
 (cd fuzz/corpus/v4-rejection && sha256sum -c ../../seeds/v4-rejection/v4-corpus.sha256)
+# the same for v5: replace v4 with v5 in the three lines above
 ```
 
 ## Reproduction

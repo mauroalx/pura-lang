@@ -17,6 +17,7 @@ pub mod frame;
 pub mod heap;
 pub mod limits;
 pub mod native;
+pub mod resources;
 pub mod value;
 
 #[cfg(test)]
@@ -25,10 +26,12 @@ mod function_tests;
 mod functional_tests;
 #[cfg(test)]
 mod generic_tests;
+#[cfg(test)]
+mod v6_tests;
 
-pub use error::VmError;
+pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;
-pub use frame::{ExecState, Frame};
+pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
 pub use heap::{Obj, ObjId, WeakObj};
 pub use limits::Limits;
 pub use native::{NativeFailure, NativeHost};

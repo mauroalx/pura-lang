@@ -1,0 +1,8 @@
+// Formerly a rejection fixture (matching an open application inside a generic body was outside the supported
+// subset); the same program is now accepted. `main` also calls `g`, so the match executes.
+enum Opt<T> { None, Some(T) }
+fn g<T>(o: Opt<T>) -> Int { return match o { Some(_) => 1, None => 0 } }
+fn main() {
+    print(g::<Int>(Opt::Some(5)))
+    print(g::<Bool>(Opt::<Bool>::None))
+}

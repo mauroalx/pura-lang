@@ -1,0 +1,11 @@
+exit=0
+open data
+write data: one
+write data: two
+body cleanup
+close data
+after using
+ok
+lock guard
+locked
+unlock guard

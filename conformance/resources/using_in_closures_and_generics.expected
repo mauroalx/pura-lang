@@ -1,0 +1,15 @@
+exit=0
+open c
+write c: from closure
+closure body cleanup
+close c
+saved
+open fail-close
+write fail-close: from closure
+closure body cleanup
+close fail-close
+err: close failed: fail-close
+lock generic
+holding 3
+unlock generic
+3

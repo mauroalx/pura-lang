@@ -1,0 +1,21 @@
+exit=0
+open fail-close
+write fail-close: x
+close fail-close
+fall err: close failed: fail-close
+open clean
+write clean: x
+close clean
+fall-clean ok
+open fail-write-fail-close
+close fail-write-fail-close
+propagate err: write failed: fail-write-fail-close (also: close failed: fail-write-fail-close)
+open fail-close
+close fail-close
+return-err err: explicit (also: close failed: fail-close)
+open fail-close-outer
+open fail-close-inner
+close fail-close-inner
+close fail-close-outer
+nested err: close failed: fail-close-inner (also: close failed: fail-close-outer)
+open err: cannot open fail-open

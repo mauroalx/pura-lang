@@ -1,0 +1,15 @@
+exit=0
+Result::Ok(8)
+Result::Err("negative")
+Result::Ok("big")
+Result::Err("negative")
+Option::Some(2)
+Option::None
+Option::Some(-2)
+Result::Ok(3)
+Result::Err("b")
+Option::Some(5)
+Option::None
+Result::Ok(101)
+Result::Err("negative")
+Result::Ok(2)

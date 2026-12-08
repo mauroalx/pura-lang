@@ -1,0 +1,4 @@
+fn same<T>(a: Option<T>, b: Option<T>) -> Bool {
+    return a == b
+}
+fn main() {}

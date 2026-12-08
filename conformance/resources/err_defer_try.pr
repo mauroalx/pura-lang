@@ -1,0 +1,8 @@
+fn f() -> Result<Int, Error> {
+    defer {
+        let x = g()?
+    }
+    return Ok(1)
+}
+fn g() -> Result<Int, Error> { return Ok(1) }
+fn main() { let _ = f() }

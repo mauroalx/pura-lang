@@ -35,12 +35,13 @@ pub use encode::{
 
 pub mod verify;
 pub use verify::{
-    first_generic_construct, verify, verify_with_limits, NativeArity, NativeRegistry, NativeSig,
-    TypeResolver, ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
-    MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
-    MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_FUNCTION_INSTANTIATIONS,
-    MAX_SUPPORTED_GENERIC_METADATA_BYTES, MAX_SUPPORTED_SUBSTITUTION_WORK,
-    MAX_SUPPORTED_TOTAL_INSTRUCTIONS, MAX_SUPPORTED_TYPE_EXPR_NODES,
+    first_generic_construct, verify, verify_with_limits, HandleTypeSig, NativeArity,
+    NativeRegistry, NativeRet, NativeSig, TypeResolver, ValTy, Verified, VerifyError, VerifyLimits,
+    VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_CLEANUP_DEPTH,
+    MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, MAX_SUPPORTED_FIXPOINT_WORK,
+    MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+    MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+    MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
 mod function_free;
 mod regmap;
@@ -48,6 +49,8 @@ mod verify_generic;
 
 #[cfg(test)]
 mod function_tests;
+#[cfg(test)]
+mod v6_tests;
 
 // ---- Versioned format identity (MILESTONE_0 §7) ----------------------------------------
 
@@ -79,7 +82,12 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// `CellNew`, `CellGet`, `CellSet`, `LoadSelf`). The active pipeline accepts **only v5** and rejects every
 /// earlier version (`UnsupportedVersion`); there is no dual runtime. Historical layouts are preserved in
 /// Git; previously accepted source programs recompile to v5.
-pub const BYTECODE_FORMAT_VERSION: u16 = 5;
+///
+/// **v6 (Alpha, errors and resources):** adds the `Error` and `Handle` primitive leaves, an intrinsic marker on
+/// the prelude enum definitions (type-definition kind `2`), module-relative native return shapes, and appends
+/// opcodes 34–37 (`CleanupPushClosure`, `CleanupPushDispose`, `CleanupRun`, `ErrAppend`). The active pipeline
+/// accepts **only v6**; every earlier version is rejected (`UnsupportedVersion`).
+pub const BYTECODE_FORMAT_VERSION: u16 = 6;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -432,6 +440,31 @@ pub enum Instr {
     /// `dst := ` the **active callee value** (opcode 33): the plain function value (function, frame type
     /// arguments) in a plain function, or the closure instance being called in a closure body.
     LoadSelf { dst: Reg },
+    /// Registers a cleanup entry of the current frame (opcode 34, v6) holding a **new closure instance** of the
+    /// zero-parameter closure body `func`, with type environment `targs` and capture operands `caps` (exactly as
+    /// `MakeClosure`). The instance is built inside the entry and never exists in a register, so it cannot be
+    /// copied, stored, returned or called except by `CleanupRun` or unwinding.
+    CleanupPushClosure {
+        func: FuncIdx,
+        targs: Vec<TypeExpr>,
+        caps: Vec<Reg>,
+    },
+    /// Registers a cleanup entry of the current frame (opcode 35, v6) that disposes the native handle in `handle`
+    /// through the disposer of the catalog's handle type `ty`. The type is an operand so the cleanup-shape analysis
+    /// knows the entry's kind (the disposer's fallibility) without the register types; the type check then requires
+    /// `handle` to hold exactly `Handle(ty)`.
+    CleanupPushDispose { handle: Reg, ty: u16 },
+    /// Removes the current frame's most recent cleanup entry, then runs it (opcode 36, v6). `dst` receives `Unit`
+    /// (infallible entry) or the entry's `Result<Unit, Error>` (fallible entry). `ctx`, when present, holds the
+    /// in-flight `Error` recorded as context if the cleanup raises a controlled panic.
+    CleanupRun { dst: Reg, ctx: Option<Reg> },
+    /// `dst := ` `primary` with `secondary` appended as its next secondary error (opcode 37, v6), subject to the
+    /// secondaries and weight limits (an excess is counted as omitted, never silently dropped).
+    ErrAppend {
+        dst: Reg,
+        primary: Reg,
+        secondary: Reg,
+    },
 }
 
 // ---- Module / function model -----------------------------------------------------------
@@ -509,7 +542,9 @@ impl TypeTag {
 
 /// A primitive leaf of a [`TypeExpr`] or [`ClosedArg`] (format v4). The five M0 primitive categories,
 /// with the **same** stable discriminant bytes as the primitive [`TypeTag`]s (`0x00..=0x04`), so v4
-/// primitives and v3 signature primitives share one byte encoding.
+/// primitives and v3 signature primitives share one byte encoding. Format v6 adds two leaves that are not
+/// composites: `Error` (tag `0x0A`) and `Handle(id)` (tag `0x0B` followed by the `u16` handle-type id of the
+/// native catalog).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PrimTy {
     Unit,
@@ -517,6 +552,11 @@ pub enum PrimTy {
     Int,
     Float,
     Str,
+    /// The prelude `Error` value type (v6): immutable, opaque, printable, never a composite.
+    Error,
+    /// An opaque native resource handle of the native catalog's handle type `id` (v6). Confined by the verifier
+    /// to registers, native boundaries and disposal entries.
+    Handle(u16),
 }
 
 impl PrimTy {
@@ -529,6 +569,9 @@ impl PrimTy {
             PrimTy::Int => 2,
             PrimTy::Float => 3,
             PrimTy::Str => 4,
+            PrimTy::Error => 0x0A,
+            // The wire form is this byte followed by the `u16` handle-type id (written by the encoder).
+            PrimTy::Handle(_) => 0x0B,
         }
     }
 
@@ -541,8 +584,16 @@ impl PrimTy {
             2 => Some(PrimTy::Int),
             3 => Some(PrimTy::Float),
             4 => Some(PrimTy::Str),
+            0x0A => Some(PrimTy::Error),
+            // `0x0B` (a handle) carries a `u16` operand and is decoded by the decoder itself.
             _ => None,
         }
+    }
+
+    /// Whether this leaf is an opaque native handle.
+    #[must_use]
+    pub const fn is_handle(self) -> bool {
+        matches!(self, PrimTy::Handle(_))
     }
 
     #[must_use]
@@ -553,6 +604,8 @@ impl PrimTy {
             PrimTy::Int => "Int",
             PrimTy::Float => "Float",
             PrimTy::Str => "String",
+            PrimTy::Error => "Error",
+            PrimTy::Handle(_) => "handle",
         }
     }
 }
@@ -847,7 +900,41 @@ pub enum TypeDef {
         name: String,
         params: Vec<CapabilityBits>,
         variants: Vec<EnumVariant>,
+        /// The intrinsic prelude enum this definition is (v6), or `None` for an ordinary definition. Natives whose
+        /// return shape is `Option`/`Result` resolve against the marked definition; the verifier checks its exact
+        /// shape and that each marker occurs at most once in a module.
+        intrinsic: Option<Intrinsic>,
     },
+}
+
+/// The intrinsic prelude enums a type definition may be marked as (format v6, type-definition kind `2`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Intrinsic {
+    /// `Option<T> { None, Some(T) }`.
+    Option,
+    /// `Result<T, E> { Ok(T), Err(E) }`.
+    Result,
+}
+
+impl Intrinsic {
+    /// The wire byte following type-definition kind `2`.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Intrinsic::Option => 1,
+            Intrinsic::Result => 2,
+        }
+    }
+
+    /// Decodes the marker byte; `None` for an unknown value.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Intrinsic::Option),
+            2 => Some(Intrinsic::Result),
+            _ => None,
+        }
+    }
 }
 
 impl TypeDef {
@@ -1019,12 +1106,11 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v5 (functions: closed type table with function types, function kinds and
-        // capture slots, opcodes 26–33). Historical identities are preserved in the Git history of this
-        // test.
+        // Current format is v6 (errors and resources: `Error`/`Handle` leaves, intrinsic markers, opcodes 34–37).
+        // Historical identities are preserved in the Git history of this test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 5);
-        assert_eq!(BytecodeModule::new().format_version, 5);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 6);
+        assert_eq!(BytecodeModule::new().format_version, 6);
     }
 
     #[test]

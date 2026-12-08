@@ -210,6 +210,37 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
+    /// `defer { stmts }` or `defer expr` (A3): registers a cleanup of the innermost enclosing scope.
+    Defer(Box<DeferStmt>),
+    /// `using name = init { body }` (A3): acquires a native resource owned by `body`'s scope.
+    Using(Box<UsingStmt>),
+}
+
+/// A `defer` statement. Its body runs when the enclosing scope exits (by any exit), after the cleanups registered
+/// later in that scope. It is analyzed as a zero-parameter closure (`id` identifies it like a closure literal).
+#[derive(Clone, Debug)]
+pub struct DeferStmt {
+    pub id: NodeId,
+    pub body: DeferBody,
+    pub span: Span,
+}
+
+/// The body of a `defer`: a block (an infallible cleanup) or an expression (`Unit`, or `Result<Unit, Error>` for a
+/// fallible cleanup).
+#[derive(Clone, Debug)]
+pub enum DeferBody {
+    Block(Block),
+    Expr(Expr),
+}
+
+/// A `using` statement: `init` acquires a resource bound immutably to `name` for `body`; the resource is disposed
+/// when `body`'s scope exits.
+#[derive(Clone, Debug)]
+pub struct UsingStmt {
+    pub name: Ident,
+    pub init: Expr,
+    pub body: Block,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +352,13 @@ pub enum Expr {
     /// A closure literal `fn [name](params) [-> R] { body }` (A2), boxed so that adding it does not enlarge every
     /// expression (and every recursive parser, analysis and lowering frame holding one).
     Closure(Box<ClosureLit>),
+    /// The error-propagation operator `expr?`: the success payload of a `Result`/`Option`, or an early exit of the
+    /// enclosing function or closure with the error (or `None`). A postfix operator.
+    Try {
+        id: NodeId,
+        expr: Box<Expr>,
+        span: Span,
+    },
 }
 
 /// A closure literal `fn [name](params) [-> R] { body }` (A2). Each evaluation creates a new closure instance.
@@ -430,7 +468,8 @@ impl Expr {
             | Expr::RecordLit { span, .. }
             | Expr::Field { span, .. }
             | Expr::EnumCtor { span, .. }
-            | Expr::Match { span, .. } => *span,
+            | Expr::Match { span, .. }
+            | Expr::Try { span, .. } => *span,
             Expr::Closure(c) => c.span,
             Expr::Name(id) => id.span,
         }
@@ -452,7 +491,8 @@ impl Expr {
             | Expr::RecordLit { id, .. }
             | Expr::Field { id, .. }
             | Expr::EnumCtor { id, .. }
-            | Expr::Match { id, .. } => *id,
+            | Expr::Match { id, .. }
+            | Expr::Try { id, .. } => *id,
             Expr::Closure(c) => c.id,
             Expr::Name(ident) => ident.id,
         }
@@ -495,6 +535,7 @@ fn detach_boxed_children(e: &mut Expr, work: &mut Vec<Expr>) {
         Expr::Apply { callee, .. } => take(callee),
         Expr::Field { base, .. } => take(base),
         Expr::Match { scrutinee, .. } => take(scrutinee),
+        Expr::Try { expr, .. } => take(expr),
         Expr::Int { .. }
         | Expr::Float { .. }
         | Expr::Bool { .. }
@@ -516,6 +557,7 @@ fn has_boxed_children(e: &Expr) -> bool {
             | Expr::Apply { .. }
             | Expr::Field { .. }
             | Expr::Match { .. }
+            | Expr::Try { .. }
     )
 }
 
@@ -804,6 +846,21 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
             expr_sexpr(e, s);
             s.push(')');
         }
+        Stmt::Defer(d) => {
+            s.push_str("(defer ");
+            match &d.body {
+                DeferBody::Block(b) => block_sexpr(b, s),
+                DeferBody::Expr(e) => expr_sexpr(e, s),
+            }
+            s.push(')');
+        }
+        Stmt::Using(u) => {
+            s.push_str(&format!("(using {} ", u.name.name));
+            expr_sexpr(&u.init, s);
+            s.push(' ');
+            block_sexpr(&u.body, s);
+            s.push(')');
+        }
     }
 }
 
@@ -869,6 +926,11 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
                 s.push(' ');
                 expr_sexpr(a, s);
             }
+            s.push(')');
+        }
+        Expr::Try { expr, .. } => {
+            s.push_str("(try ");
+            expr_sexpr(expr, s);
             s.push(')');
         }
         Expr::Apply { callee, args, .. } => {

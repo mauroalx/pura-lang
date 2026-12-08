@@ -1,0 +1,20 @@
+exit=0
+1 2 3
+Option::Some(0)
+Option::None
+Option::Some(123456)
+Option::None
+Option::Some(42)
+Option::Some(15)
+Option::None
+Option::Some(P { a: 1, b: 2, c: 3 })
+Option::Some(Pair::Two(5, 9))
+Option::Some(1023)
+Option::None
+Option::Some(1000)
+115
+105
+34
+true
+987658
+44

@@ -1,0 +1,37 @@
+// `defer` in a generic function captures values of the type parameter; a closure literal may register its own
+// cleanups (they run when the closure returns); a closure nested in a `defer` body is an ordinary closure; a fallible
+// `defer` expression reports its failure through the enclosing `Result<T, Error>`.
+fn done() {}
+
+fn fail(msg: String) -> Result<Unit, Error> {
+    return Err(error(msg))
+}
+
+fn show<T: Printable>(x: T) -> T {
+    defer print("leaving show with", x)
+    print("in show")
+    return x
+}
+
+fn fallible_defer() -> Result<Int, Error> {
+    defer fail("cleanup failed")
+    return Ok(5)
+}
+
+fn main() {
+    print(show(42))
+    print(show("s"))
+    let f = fn(n: Int) -> Int {
+        defer print("closure cleanup", n)
+        return n * 2
+    }
+    print(f(21))
+    defer {
+        let g = fn() { print("nested closure in defer") }
+        g()
+    }
+    match fallible_defer() {
+        Ok(v) => print("unexpected", v),
+        Err(e) => print("err:", e),
+    }
+}

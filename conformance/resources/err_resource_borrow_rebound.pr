@@ -1,0 +1,5 @@
+fn keep(l: TestLock) -> Int {
+    let copy = l
+    return 1
+}
+fn main() {}

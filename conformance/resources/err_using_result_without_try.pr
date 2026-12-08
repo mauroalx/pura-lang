@@ -1,0 +1,8 @@
+fn f() -> Result<Unit, Error> {
+    using h = test_open("x") {
+        print("body")
+    }
+    return test_write_none()
+}
+fn test_write_none() -> Result<Unit, Error> { return Err(error("x")) }
+fn main() { let _ = f() }

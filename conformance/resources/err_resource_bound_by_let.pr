@@ -1,0 +1,3 @@
+fn main() {
+    let l = test_lock("x")
+}

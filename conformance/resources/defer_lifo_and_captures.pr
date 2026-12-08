@@ -1,0 +1,15 @@
+// `defer` registers a cleanup of the enclosing scope: cleanups run in reverse registration order when the scope ends,
+// a `let` is captured by value when the `defer` runs, a `var` is shared (the cleanup sees its value at exit), and a
+// cleanup registered in an inner block runs when that block ends.
+fn main() {
+    let a = "first"
+    var b = 1
+    defer { print("deferred", a) }
+    defer print("b at exit", b)
+    if true {
+        defer print("inner")
+        print("in block")
+    }
+    b = 2
+    print("end of main body")
+}

@@ -55,7 +55,26 @@ pub struct Limits {
     /// execution, not how often a site runs: every unit is **also** charged to the global step budget
     /// (`max_steps`), which is never reset. Ratified initial Alpha default `1 << 20`.
     pub max_resolve_work: u64,
+    /// Live cleanup entries across all frames — registered, detached while unwinding, or being run (v6). Checked
+    /// **before** a registration allocates; exceeding it is a resource-limit termination. `0..=1,048,576`.
+    pub max_cleanup_entries: u32,
+    /// Secondary errors one `Error` value stores (v6); further ones are counted as omitted. `0..=4096`.
+    pub max_error_secondaries: u32,
+    /// Weight (nodes with multiplicity) of one `Error` value (v6); an append that would exceed it is counted as
+    /// omitted. `1..=1,048,576` (a single `Error` has weight 1, so `0` is rejected).
+    pub max_error_weight: u64,
+    /// Secondary failures one panic report records (v6); further ones are counted. `0..=4096`.
+    pub max_report_secondaries: u32,
+    /// Slots of the run's native handle table (v6). `0..=1,048,576` (`0` makes every acquisition exhaust).
+    pub max_handle_slots: u32,
 }
+
+/// Supported ceilings of the v6 VM limits (configuration above them is refused before execution, never clamped).
+pub const MAX_SUPPORTED_CLEANUP_ENTRIES: u32 = 1 << 20;
+pub const MAX_SUPPORTED_ERROR_SECONDARIES: u32 = 4096;
+pub const MAX_SUPPORTED_ERROR_WEIGHT: u64 = 1 << 20;
+pub const MAX_SUPPORTED_REPORT_SECONDARIES: u32 = 4096;
+pub const MAX_SUPPORTED_HANDLE_SLOTS: u32 = 1 << 20;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -72,11 +91,65 @@ impl Default for Limits {
             // `MAX_PRINT_WORK`. Bounds time and the equality worklist (aux memory ≤ ~16 MiB worst case).
             max_eq_work: crate::value::MAX_EQ_WORK,
             max_resolve_work: 1 << 20,
+            max_cleanup_entries: 65_536,
+            max_error_secondaries: 64,
+            max_error_weight: 4096,
+            max_report_secondaries: 64,
+            max_handle_slots: 65_536,
         }
     }
 }
 
 impl Limits {
+    /// Validates the v6 limits against their supported ranges, before any execution.
+    ///
+    /// # Errors
+    /// [`crate::VmError::UnsupportedLimit`] naming the first out-of-range limit.
+    pub fn validate(&self) -> Result<(), crate::VmError> {
+        let checks: [(&'static str, u64, u64, u64); 5] = [
+            (
+                "max_cleanup_entries",
+                u64::from(self.max_cleanup_entries),
+                0,
+                u64::from(MAX_SUPPORTED_CLEANUP_ENTRIES),
+            ),
+            (
+                "max_error_secondaries",
+                u64::from(self.max_error_secondaries),
+                0,
+                u64::from(MAX_SUPPORTED_ERROR_SECONDARIES),
+            ),
+            (
+                "max_error_weight",
+                self.max_error_weight,
+                1,
+                MAX_SUPPORTED_ERROR_WEIGHT,
+            ),
+            (
+                "max_report_secondaries",
+                u64::from(self.max_report_secondaries),
+                0,
+                u64::from(MAX_SUPPORTED_REPORT_SECONDARIES),
+            ),
+            (
+                "max_handle_slots",
+                u64::from(self.max_handle_slots),
+                0,
+                u64::from(MAX_SUPPORTED_HANDLE_SLOTS),
+            ),
+        ];
+        for (what, configured, min, max) in checks {
+            if configured < min || configured > max {
+                return Err(crate::VmError::UnsupportedLimit {
+                    what,
+                    configured,
+                    supported_max: max,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Conservative defaults (same as [`Default`]).
     #[must_use]
     pub fn conservative() -> Self {

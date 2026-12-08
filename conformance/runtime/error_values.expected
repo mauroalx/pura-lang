@@ -1,0 +1,8 @@
+exit=0
+disk full
+disk full
+0 0
+Option::None
+Result::Ok(14)
+Result::Err(Error(not a digit))
+not a digit

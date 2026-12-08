@@ -9,7 +9,7 @@ use crate::*;
 fn natives() -> NativeRegistry {
     NativeRegistry::from_sigs(vec![NativeSig {
         arity: NativeArity::AtLeast(0),
-        ret: ValTy::Unit,
+        ret: crate::NativeRet::Val(ValTy::Unit),
         arg_caps: CapabilityBits::PRINTABLE,
     }])
 }
@@ -1937,6 +1937,7 @@ fn cell_defs() -> (Vec<TypeDef>, Vec<ClosedEntry>) {
                     name: "A".into(),
                     payloads: vec![int()],
                 }],
+                intrinsic: None,
             },
         ],
         vec![

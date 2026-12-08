@@ -6,6 +6,84 @@
 
 ## [Unreleased]
 
+### Added (A3 optional and fallible values, in progress — EXPERIMENTAL Alpha)
+
+- **Prelude `Option` and `Result`.** `Option<T> { None, Some(T) }` and `Result<T, E> { Ok(T), Err(E) }` are available
+  in every program. `Some(x)`, `None`, `Ok(x)` and `Err(e)` construct them without qualification. A top-level
+  declaration with one of these names shadows the prelude item (warning `E0041`); a program that does not use the
+  prelude compiles to the same bytecode as before. See the language reference §14.
+- **Expected-type completion for enum constructors.** A constructor whose payloads leave a type argument unfixed
+  takes it from the expected type of its position (annotated binding, assignment, return value, call argument of
+  known parameter type, record field or enum payload of known type, enclosing constructor payload), for every
+  generic enum. Arguments fixed by the payloads are never overridden. The work is charged to the inference budget.
+- **`match` on open generic enum applications.** Inside a generic function, `match` accepts values such as
+  `Option<T>` or `Result<A, B>`; payload bindings have the symbolic payload types and exhaustiveness is checked as
+  for concrete instances.
+- **The `?` operator.** `expr?` yields the success payload of a `Result`/`Option` or returns `Err(e)`/`None` from the
+  enclosing function or closure. It requires the identical error type (no implicit conversion, `E0035`) and a
+  `Result`/`Option` operand (`E0034`); inside a closure it exits the closure. Postfix, same line as its operand.
+- **Unused-value warning.** An expression statement producing a `Result` or `Option` is reported (`E0036`);
+  `let _ = expr` discards it explicitly.
+
+- **The `Error` type.** A prelude type for failures (message, secondary errors, omitted count; printable only) with the
+  natives `error`, `error_message`, `error_secondary_count`, `error_secondary` and `error_omitted_count`. See the language
+  reference §15.1.
+- **`defer` and `using`.** `defer` registers a cleanup of the enclosing block; `using` acquires a native resource for its
+  body and releases it when the body is left. Cleanups run last first on every exit; a failing cleanup turns a successful
+  result into `Err` or is attached to the error in flight. A `defer` body cannot leave by `return` or `?` (`E0037`); a
+  fallible cleanup needs a `Result<T, Error>` context (`E0038`); a `using` initializer must acquire a resource (`E0039`);
+  resources cannot escape their `using` scope (`E0040`, `E0042`); syntax `S0014`/`S0015`. The language catalog declares no resource type yet. See the language reference
+  §15.2–§15.6.
+- **Unwinding.** A controlled panic now runs the registered cleanups of every frame, last first, before the run ends
+  with exit status 1; cleanup failures while unwinding are reported (bounded), and a resource-limit failure still ends the
+  run at once.
+- **Bytecode format v6 (foundations).** The primitive `Error` and native handle leaves, intrinsic `Option`/`Result`
+  definitions, and four instructions for cleanup entries and error aggregation (`CleanupPushClosure`,
+  `CleanupPushDispose`, `CleanupRun`, `ErrAppend`). The verifier checks the native catalog, the intrinsic shapes,
+  module-relative native returns, per-frame cleanup shapes (limit `max_cleanup_depth`, default 256, maximum 4096) and
+  transitive handle confinement; the VM adds immutable error values, a generation-checked handle table and per-frame
+  cleanup stacks, with five new execution limits validated before execution. The language features built on them are
+  listed above. See `docs/internals/bytecode-encoding.md` and `docs/internals/vm-runtime.md`.
+
+### Changed (A3, in progress)
+
+- `using` and `defer` are reserved words. `error`, `error_message`, `error_secondary_count`, `error_secondary` and
+  `error_omitted_count` are reserved native names (`E0022` for a function or constant of that name). A top-level item
+  named `Error` shadows the prelude type (`E0041`).
+- The conformance fixture `no_feature_bleed_using` (a `using` without a body) now expects the syntax error `S0014`
+  instead of `S0005`; the new fixture `using_not_acquisition` expects `E0039`.
+
+- `pura run` reports the warnings of a successful compilation on stderr (previously they were not shown); the exit
+  status and stdout are unchanged.
+
+- The bytecode format version is 6; format-v5 modules are rejected with `UnsupportedVersion`. The generated fuzz seed
+  corpus is now format v6 and the previous v5 corpus is kept as rejection seeds.
+
+- `let _` may be repeated in one scope; each declares a fresh `_` (previously a redeclaration error, `E0021`).
+  `_` remains an ordinary, readable binding.
+- Enum constructors and record literals in a `const` initializer are reported as non-constant expressions
+  (`E0020`). Such constants could not be evaluated: an enum constant was accepted while unused and failed with an
+  internal lowering error when used.
+- The conformance fixture `no_feature_bleed_question_mark` now expects `E0034` (its operand is an `Int`) instead of
+  an unknown-character error; the former rejection fixture for `match` on open applications is renamed
+  `generic_open_match_supported` and runs the function.
+
+### Fixed (A3, in progress)
+
+- A `?` or a `match` used as a later call argument or as a right operand (for example `pick(x, y?)`,
+  `f(7, match o { … })` or `1 + y?`) could overwrite the values already computed for earlier arguments or operands,
+  giving a wrong result or bytecode that verification rejected; both now keep every earlier value.
+- A generic definition whose field or payload applies the prelude `Option`/`Result` (for example
+  `enum Wrap<T> { W(Option<T>) }`) in a program that mentions that type nowhere else compiled to bytecode that
+  verification rejected.
+
+- A function whose body ends with an `if` without `else` whose branch returns (for example
+  `fn g(x: Int) { if x > 0 { return } }`) compiled to bytecode that verification rejected; it now compiles and runs.
+
+- A top-level `const` whose initializer named a generic enum constructor, a generic record literal or a generic
+  function call made the compiler panic (an internal table was read before it was built). It is now reported as a
+  non-constant expression (`E0020`).
+
 ### Added (A2 functions, in progress — EXPERIMENTAL Alpha)
 
 - **Function types and function values.** `fn(P…) -> R` is a structural, invariant type (at most 255 parameters,

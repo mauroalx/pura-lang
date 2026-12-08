@@ -1,0 +1,24 @@
+// A function whose last statement is an `if` without `else` ending in `return` falls through when the condition is
+// false: the code after the `if` (or the implicit return) is reached.
+fn f(x: Int) {
+    if x > 0 {
+        return
+    }
+    print("non-positive", x)
+}
+
+fn g(x: Int) {
+    if x > 0 {
+        return
+    }
+}
+
+fn main() {
+    f(1)
+    f(-1)
+    g(1)
+    g(-1)
+    if true {
+        return
+    }
+}

@@ -1,0 +1,6 @@
+fn bad<T>(o: Option<T>) -> Int {
+    return match o {
+        Some(_) => 1,
+    }
+}
+fn main() {}

@@ -1,0 +1,12 @@
+// Capabilities of the prelude types: derived from their arguments, also over bounded type parameters.
+fn same<T: Equatable>(a: Option<T>, b: Option<T>) -> Bool {
+    return a == b
+}
+fn show<T: Printable>(r: Result<T, String>) {
+    print(r)
+}
+fn main() {
+    print(same::<Int>(Some(1), Some(1)))
+    print(same::<Int>(Some(1), None))
+    show::<Bool>(Ok(true))
+}

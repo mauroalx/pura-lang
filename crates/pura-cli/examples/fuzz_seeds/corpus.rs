@@ -1,4 +1,4 @@
-//! The format-v5 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
+//! The format-v6 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
 //! public conformance programs, compiled with the production pipeline and encoded. Generation is
 //! deterministic (the compiler is), so the corpus is reproduced from source instead of being stored as
 //! binary files. Shared by the `fuzz_seeds` example (which writes the files) and its integration test.
@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 /// Conformance programs (relative to the repository root) compiled into the corpus, in output order. The
 /// generic runtime programs that compile — the positive ones, the prohibited-growth module (rejected by
 /// the verifier) and the generic entry point (refused at run time) — three non-generic programs, and the
-/// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`), and the closure
-/// programs (captures, cells, named self-reference, closures and function values in generic code).
+/// function-value programs (function types, closed function-type entries, `MakeFunc`, `CallIndirect`), the closure
+/// programs (captures, cells, named self-reference, closures and function values in generic code), and the error and
+/// cleanup programs (`Error` values, `defer`, `using` and the exit protocol; those under `conformance/resources/` are
+/// compiled against the conformance native catalog).
 pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/eq_record.pr",
     "conformance/runtime/factorial.pr",
@@ -39,6 +41,21 @@ pub const PROGRAMS: &[&str] = &[
     "conformance/runtime/fn_value_expected_type.pr",
     "conformance/runtime/generic_closures.pr",
     "conformance/runtime/generic_fn_types_and_values.pr",
+    "conformance/runtime/prelude_option_result.pr",
+    "conformance/runtime/prelude_in_generic_body.pr",
+    "conformance/runtime/try_operator.pr",
+    "conformance/runtime/try_in_generic_closure.pr",
+    "conformance/runtime/try_and_match_in_later_operands.pr",
+    "conformance/runtime/prelude_in_unused_generic_slot.pr",
+    "conformance/runtime/error_values.pr",
+    "conformance/runtime/if_return_without_else.pr",
+    "conformance/resources/defer_lifo_and_captures.pr",
+    "conformance/resources/defer_generic_and_closures.pr",
+    "conformance/resources/using_disposes_at_scope_end.pr",
+    "conformance/resources/exit_protocol_errors.pr",
+    "conformance/resources/exit_protocol_none_and_loops.pr",
+    "conformance/resources/using_in_closures_and_generics.pr",
+    "conformance/resources/try_in_borrow_argument.pr",
 ];
 
 /// The repository root (two levels above this crate).
@@ -50,13 +67,13 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Seed file name for a program path: `v5_<file stem>.bc`.
+/// Seed file name for a program path: `v6_<file stem>.bc`.
 pub fn seed_name(program: &str) -> String {
     let stem = Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .expect("program path has a UTF-8 file stem");
-    format!("v5_{stem}.bc")
+    format!("v6_{stem}.bc")
 }
 
 /// Compiles one program to encoded bytecode. The module is named by its file name only, so the bytes do
@@ -72,9 +89,16 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
     if parsed.diagnostics.has_errors() {
         return Err(format!("{program}: parse errors"));
     }
-    let model = pura_sema::analyze(&parsed.program)
-        .model
-        .ok_or_else(|| format!("{program}: semantic errors"))?;
+    let options = pura_sema::AnalysisOptions {
+        conformance_catalog: program.starts_with("conformance/resources/"),
+    };
+    let model = pura_sema::analyze_with_options(
+        &parsed.program,
+        pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+        options,
+    )
+    .model
+    .ok_or_else(|| format!("{program}: semantic errors"))?;
     let consts = pura_compile::evaluate_consts(&parsed.program, &model);
     let low = pura_compile::lower_module(&parsed.program, &model, &consts, name);
     if low.diagnostics.has_errors() {
@@ -213,7 +237,7 @@ fn shared_closed_dag() -> BytecodeModule {
     m
 }
 
-/// The malformed and boundary families of the v5 corpus, with their required outcome.
+/// The malformed and boundary families of the v6 corpus, with their required outcome.
 pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
     let ret = Instr::Return { src: None };
     let load = Instr::LoadConst {
@@ -530,7 +554,159 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         enc(&shared_closed_dag()),
         Expect::Verify("none"),
     ));
+    out.extend(v6_families());
     out.into_iter()
-        .map(|(n, b, e)| (format!("v5m_{n}.bc"), b, e))
+        .map(|(n, b, e)| (format!("v6m_{n}.bc"), b, e))
         .collect()
+}
+
+/// The intrinsic `Option`/`Result` definitions (format v6).
+fn intrinsic_defs() -> Vec<TypeDef> {
+    let v = |name: &str, payloads: Vec<TypeExpr>| pura_bytecode::EnumVariant {
+        name: name.into(),
+        payloads,
+    };
+    vec![
+        TypeDef::Enum {
+            name: "Option".into(),
+            params: vec![pura_bytecode::CapabilityBits::empty()],
+            variants: vec![v("None", vec![]), v("Some", vec![TypeExpr::Param(0)])],
+            intrinsic: Some(pura_bytecode::Intrinsic::Option),
+        },
+        TypeDef::Enum {
+            name: "Result".into(),
+            params: vec![pura_bytecode::CapabilityBits::empty(); 2],
+            variants: vec![
+                v("Ok", vec![TypeExpr::Param(0)]),
+                v("Err", vec![TypeExpr::Param(1)]),
+            ],
+            intrinsic: Some(pura_bytecode::Intrinsic::Result),
+        },
+    ]
+}
+
+/// The format-v6 families, verified against the conformance catalog (natives: `test_open` 6, `test_lock` 11; handle
+/// types: 0 `TestFile`, 1 `TestLock`): one per module-level v6 verifier rejection.
+fn v6_families() -> Vec<(&'static str, Vec<u8>, Expect)> {
+    let ret = Instr::Return { src: None };
+    let lock = |dst: u32| {
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(1),
+            },
+            Instr::CallNative {
+                native: NativeIdx(11),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(dst),
+            },
+        ]
+    };
+    let with_consts = |funcs: Vec<FunctionChunk>| {
+        let mut m = module(funcs);
+        m.consts.intern(Const::Str("l".into()));
+        m.consts.intern(Const::Bool(true));
+        m
+    };
+    let push = |h: u32, ty: u16| Instr::CleanupPushDispose { handle: Reg(h), ty };
+    let run = Instr::CleanupRun {
+        dst: Reg(2),
+        ctx: None,
+    };
+    let mut out: Vec<(&'static str, Vec<u8>, Expect)> = Vec::new();
+    out.push((
+        "cleanup_underflow",
+        enc(&with_consts(vec![main_with(
+            vec![run.clone(), ret.clone()],
+            3,
+        )])),
+        Expect::Verify("CleanupUnderflow"),
+    ));
+    let mut pending = lock(1);
+    pending.extend([push(1, 1), ret.clone()]);
+    out.push((
+        "cleanup_pending_at_return",
+        enc(&with_consts(vec![main_with(pending, 3)])),
+        Expect::Verify("CleanupPendingAtReturn"),
+    ));
+    let mut mismatch = lock(1);
+    mismatch.extend([
+        Instr::LoadConst {
+            dst: Reg(2),
+            k: ConstIdx(2),
+        },
+        Instr::JumpIfFalse {
+            cond: Reg(2),
+            target: pura_bytecode::CodeOffset(5),
+        },
+        push(1, 1),
+        ret.clone(),
+    ]);
+    out.push((
+        "cleanup_shape_mismatch",
+        enc(&with_consts(vec![main_with(mismatch, 3)])),
+        Expect::Verify("CleanupShapeMismatch"),
+    ));
+    let mut deep = lock(1);
+    deep.extend((0..257).map(|_| push(1, 1)));
+    deep.extend((0..257).map(|_| run.clone()));
+    deep.push(ret.clone());
+    out.push((
+        "cleanup_depth_over_default",
+        enc(&with_consts(vec![main_with(deep, 3)])),
+        Expect::Verify("CleanupDepthExceeded"),
+    ));
+    let mut undeclared = lock(1);
+    undeclared.extend([push(1, 9), run.clone(), ret.clone()]);
+    out.push((
+        "cleanup_undeclared_handle_type",
+        enc(&with_consts(vec![main_with(undeclared, 3)])),
+        Expect::Verify("CleanupEntryType"),
+    ));
+    let mut field = with_consts(vec![main_with(vec![ret.clone()], 1)]);
+    field.type_defs.push(TypeDef::Record {
+        name: "Holder".into(),
+        params: vec![],
+        fields: vec![("h".into(), TypeExpr::Prim(PrimTy::Handle(1)))],
+    });
+    out.push((
+        "handle_in_record_field",
+        enc(&field),
+        Expect::Verify("HandleConfinement"),
+    ));
+    let mut swapped = with_consts(vec![main_with(vec![ret.clone()], 1)]);
+    swapped.type_defs = intrinsic_defs();
+    if let TypeDef::Enum { variants, .. } = &mut swapped.type_defs[0] {
+        variants.swap(0, 1);
+    }
+    out.push((
+        "intrinsic_wrong_shape",
+        enc(&swapped),
+        Expect::Verify("IntrinsicMalformed"),
+    ));
+    // `test_open` returns `Result<TestFile, Error>`; the module has the intrinsic definitions but not that instance.
+    let mut unresolved = with_consts(vec![main_with(
+        vec![
+            Instr::LoadConst {
+                dst: Reg(0),
+                k: ConstIdx(1),
+            },
+            Instr::CallNative {
+                native: NativeIdx(6),
+                base: Reg(0),
+                argc: 1,
+                dst: Reg(1),
+            },
+            ret,
+        ],
+        2,
+    )]);
+    unresolved.type_defs = intrinsic_defs();
+    out.push((
+        "native_return_unresolved",
+        enc(&unresolved),
+        Expect::Verify("NativeReturnUnresolved"),
+    ));
+    out
 }

@@ -129,7 +129,8 @@ cover. The budget bounds instructions and comparison work, not wall-clock time.
 Reads the source, runs the pipeline + VM, writes program output to **stdout** and diagnostics to
 **stderr**, and exits `0` on success or non-zero on failure (`RUNTIME_ERROR=1`, `COMPILE_ERROR=2`,
 `USAGE=64`, `INPUT_ERROR=66`). Compile diagnostics reuse `Diagnostic::render` (`file:line:col` + source
-line + caret). Runtime errors render with a source location **only** when the source map provides one —
+line + caret). Warnings of a successful compilation are rendered on stderr the same way, before verification
+and execution; they change neither the exit status nor stdout. Runtime errors render with a source location **only** when the source map provides one —
 never fabricated; errors without a single-instruction span render without a location. Handles a missing
 file and invalid UTF-8. `.pr` is the official extension. `main`'s normative signature is unchanged.
 
@@ -161,6 +162,86 @@ native recursion.
 A **cell** is a heap object with one field, created by `CellNew` and shared by the closures that capture a mutable
 binding. `CellGet` copies its content and `CellSet` replaces it (one step each); the previous content is released by
 the iterative engine. Cells are never compared or printed; they are released like composites.
+
+## Errors, cleanup and native resources (format v6)
+
+**Limits.** Five limits are added, each validated before execution against its supported range (a value outside it
+is `UnsupportedLimit`, never clamped): `max_cleanup_entries` (default 65,536; `0..=1,048,576`),
+`max_error_secondaries` (64; `0..=4096`), `max_error_weight` (4096; `1..=1,048,576` — a single error weighs 1, so `0`
+is refused), `max_report_secondaries` (64; `0..=4096`) and `max_handle_slots` (65,536; `0..=1,048,576`). They bound
+the counted structures; they do not promise an absolute heap bound.
+
+**Error values.** An `Error` is immutable and reference-counted: a message, the stored secondary errors (at most
+`max_error_secondaries`), and a count of omitted ones. Its **weight** is its node count with multiplicity (checked
+arithmetic) and is at most `max_error_weight`; `ErrAppend` stores the secondary only if both limits allow it, and
+otherwise counts it as omitted. Its **text bytes** (message bytes with multiplicity) are not limited — a message's
+length is not, and a shared message counts once per occurrence — so they saturate at `u64::MAX` (a lower bound, shown as
+"at least") and every budget comparison they enter fails closed. Releasing an error is iterative. Printing an error first
+charges `weight + text bytes + 16 × weight` work units against the print work budget, then renders the message, the
+stored secondaries as ` (also: s1; s2)` and ` (and N more)` for omitted ones, by an explicit walk (no recursion) whose path
+is bounded by the print depth limit; a secondary nested deeper than that limit fails the print with no output for that
+argument. The charge is a work budget, not a byte count: separators and markers can take up to 33 bytes per node, so the
+text of an accepted error is at most `text bytes + 33 × weight` bytes (less than twice the budget). `print` also charges
+the weight of every `Error` an argument contains (top-level or nested in a composite) as execution steps, before that
+argument is written.
+
+**Handle table.** Each run owns a table of `max_handle_slots` slots. A handle is a (slot, generation) pair of a
+handle type; generations start at 1 and a slot whose generation would overflow is retired. Acquisition reserves a
+slot before any host effect, performs the acquisition, then either occupies the slot (issuing the handle) or rolls
+the reservation back, so a failed or exhausted acquisition leaves no slot in use. An exhausted table is the `Err` or
+`None` of a `Result`/`Option`-returning native and a resource-limit termination for a native returning a bare handle;
+a failed acquisition of a bare handle is a controlled panic. Disposal invalidates the slot before the host release;
+disposing a stale handle succeeds and does nothing (at most one effective disposal); using a stale handle is a
+controlled failure of the operation (`Err` from a `Result`-returning native, the controlled panic `ResourceStale` from
+an infallible one). The VM itself releases a handle's slot **before** calling any disposer — when a disposal entry runs,
+while unwinding, and when the program calls a disposer directly — and hands the released state to the disposer, which
+is the only way it reaches the resource; a stale handle hands over nothing. Remaining resources are released when the
+run ends.
+
+**Cleanup entries.** Each frame has a segment of the run's cleanup stack. `max_cleanup_entries` bounds the **live**
+entries of the run — registered, or being run — and is checked before an entry, or the closure instance it holds, is
+allocated; exceeding it is a resource-limit termination. `CleanupRun` removes the most recent entry of the current
+frame before running it, so an entry never runs twice: a closure entry runs as a zero-argument call of its instance
+(the entry stays live until that call returns), a disposal entry calls its disposer with the handle. Returning with
+registered entries is impossible in a verified module and refused defensively.
+
+**Unwinding.** A controlled panic unwinds: frames are removed from the top, each one **popped first** (its registers
+released), then its cleanup segment is detached and its entries run last first — a disposal synchronously, a closure in a
+frame of its own that runs like any code. The unwinding state (the report and its levels) is owned by the VM outside every
+frame. A cleanup that returns `Err` while unwinding is recorded as a secondary failure; a cleanup that panics is recorded
+too, and a nested level first unwinds that cleanup's own frames (from its frame, inclusive) before the enclosing level
+continues — unless the current level has nothing pending, in which case it simply continues itself (its next steps are
+the same), so every level below the top holds a pending entry and there are at most `live entries + 1` levels. The
+detached entries of all levels share one stack (each level owns a contiguous run of it). Detaching a segment costs one
+step per entry, charged before the move; invoking an entry costs like a call. Detached and running entries stay counted
+in `max_cleanup_entries`. Memory: the cleanup stack and the detached-entry stack each hold at most
+`max_cleanup_entries` entries; like any vector their capacity keeps its historical peak and grows geometrically (with
+the current toolchain at most `max(4, 2 × peak)` entries), so the retained capacity follows the peak of live entries,
+not their current number. This describes the counted structures, not an absolute heap bound. A panic raised by a
+cleanup run on an exit path records the error that was in flight (`CleanupRun`'s context) in the report. A
+resource-limit or integrity failure ends the run immediately, also while unwinding: the remaining entries do not run. The run ends with exit status 1; the report
+lists the primary failure (with its source location when known), the context, the recorded secondaries (at most
+`max_report_secondaries`; the rest are counted) and the failure that stopped the unwinding, if any. `Error` values in the
+report share one presentation budget per report: 2^20 work units (the print charge of each error, deducted before it is
+expanded, in report order: the context, then the stored cleanup errors). An error whose charge does not fit what is left
+(or that is nested too deeply) is shown as the first 256 bytes of its message, cut back to a character boundary, with its
+weight and byte total; this fallback is bounded on its own and does not use the budget. So the expanded errors of a whole
+report take less than 2 MiB, each other entry is one bounded line, and the report holds at most
+`max_report_secondaries + 1` errors. Each line is written as it is rendered, and writing stops at the first failed write.
+This budget is separate from the execution step budget; rendering a report runs no program code. Each located entry
+(the primary, each cleanup that panicked, and the failure that stopped the unwinding — at most
+`max_report_secondaries + 2`) shows its exact `file:line:col`, at most 256 bytes of its source line in a window around
+the location (cut on character boundaries, `…` marking cut text), and a caret line bounded by that window; a line that
+fits is shown whole, as before. The caret line counts the span in bytes and indents in characters: its length is
+bounded, but for text with multi-byte or wide characters the carets are not aligned to display columns and may extend
+past the excerpt as displayed. Within one report, each source line's bounds are found once and each distinct location's
+column is counted once. So a report is at most about `(max_report_secondaries + 2) × 2 KiB` of located entries
+(plus the file name), the expanded errors (under 2 MiB) and one bounded line per other entry.
+
+**Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
+failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,
+resolution work, live cleanup entries, an exhausted handle table) or an **integrity** failure (a verified contract
+found violated, or execution could not start).
 
 ## Limitations
 

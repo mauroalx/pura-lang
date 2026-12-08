@@ -170,9 +170,11 @@ fn output_finalization_failure_is_not_a_silent_success_r13() {
 
 #[test]
 fn warnings_do_not_block_execution() {
-    // Unreachable code after a return is a non-blocking warning (E0019); the program still runs.
-    ok_stdout(
-        "fn f() -> Int { return 1\n  print(\"unreachable\") }\nfn main() { print(f()) }",
-        "1\n",
-    );
+    // Unreachable code after a return is a non-blocking warning (E0019); the program still runs, with the same
+    // stdout and exit status, and the warning is reported on stderr.
+    let (out, err, code) =
+        run("fn f() -> Int { return 1\n  print(\"unreachable\") }\nfn main() { print(f()) }");
+    assert_eq!(code, exit::SUCCESS, "stderr: {err}");
+    assert_eq!(out, "1\n");
+    assert!(err.contains("E0019"), "the warning is reported: {err}");
 }

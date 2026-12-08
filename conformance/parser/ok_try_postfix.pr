@@ -1,0 +1,7 @@
+fn f(a: Option<Int>, b: Option<Int>, c: Option<Option<Int>>) -> Option<Int> {
+    let n = -a?
+    let s = n + b?
+    let t = c??
+    let u = g(a?)?.x
+    return Some(s + t)
+}

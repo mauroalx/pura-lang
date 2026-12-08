@@ -1,0 +1,4 @@
+fn main() {
+    let x: Option<Int> = Some(true)
+    print(1)
+}

@@ -75,6 +75,10 @@ pub enum ValTy {
     /// The run-time tag of a cell — an internal reference created by `CellNew`. Never the type of a value position:
     /// the verifier rejects every value use of a cell, so no signature, field or check ever has this type.
     Cell,
+    /// The prelude `Error` value (v6).
+    Error,
+    /// An opaque native handle of the catalog's handle type `id` (v6).
+    Handle(u16),
 }
 
 impl ValTy {
@@ -88,6 +92,8 @@ impl ValTy {
             ValTy::Composite(_) => "composite",
             ValTy::Func(_) => "function",
             ValTy::Cell => "cell",
+            ValTy::Error => "Error",
+            ValTy::Handle(_) => "handle",
         }
     }
 
@@ -131,9 +137,31 @@ pub enum NativeArity {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NativeSig {
     pub arity: NativeArity,
-    pub ret: ValTy,
+    pub ret: NativeRet,
     /// Capabilities every argument with an abstract static type must provide (empty = none required).
     pub arg_caps: CapabilityBits,
+}
+
+/// The return contract of a native (v6). A leaf is a module-independent value type (`Unit`, `Bool`, `Int`, `Float`,
+/// `Str`, `Error` or a `Handle`); `Option`/`Result` are **module-relative**: the verifier resolves them to the unique
+/// closed instance of the module's intrinsic prelude definition applied to the leaves (missing → a verification
+/// error), and the VM receives that resolved type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NativeRet {
+    /// A leaf value type.
+    Val(ValTy),
+    /// `Option<leaf>` of the module's intrinsic `Option`.
+    Option(ValTy),
+    /// `Result<ok, err>` of the module's intrinsic `Result`.
+    Result(ValTy, ValTy),
+}
+
+/// The contract of one handle type of the native catalog (v6), indexed by its handle-type id: the native that
+/// disposes it (`fn(Handle) -> Unit` or `fn(Handle) -> Result<Unit, Error>`), and whether that disposal is fallible.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HandleTypeSig {
+    pub disposer: u32,
+    pub fallible: bool,
 }
 
 /// The registry of native-function contracts, indexed by [`NativeIdx`](crate::NativeIdx). Injected
@@ -145,6 +173,11 @@ pub struct NativeSig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeRegistry {
     sigs: Vec<NativeSig>,
+    /// The catalog's handle types (v6), indexed by handle-type id.
+    handles: Vec<HandleTypeSig>,
+    /// The fixed parameter types of every native (v6), when the catalog declares them. Without them the verifier cannot
+    /// check a handle argument against its parameter, so it rejects every handle-bearing native argument (fail closed).
+    params: Option<Vec<Vec<ValTy>>>,
 }
 
 impl NativeRegistry {
@@ -156,7 +189,47 @@ impl NativeRegistry {
     /// Builds a registry from an ordered list of signatures; index = `NativeIdx`.
     #[must_use]
     pub fn from_sigs(sigs: Vec<NativeSig>) -> Self {
-        NativeRegistry { sigs }
+        NativeRegistry {
+            sigs,
+            handles: Vec::new(),
+            params: None,
+        }
+    }
+
+    /// Builds a registry from ordered native signatures and handle types (v6).
+    #[must_use]
+    pub fn from_parts(sigs: Vec<NativeSig>, handles: Vec<HandleTypeSig>) -> Self {
+        NativeRegistry {
+            sigs,
+            handles,
+            params: None,
+        }
+    }
+
+    /// Declares the fixed parameter types of every native (index = `NativeIdx`; a variadic native lists its required
+    /// leading parameters only). Checked with the rest of the catalog before any module-dependent work.
+    #[must_use]
+    pub fn with_param_types(mut self, params: Vec<Vec<ValTy>>) -> Self {
+        self.params = Some(params);
+        self
+    }
+
+    /// The declared fixed parameter types of native `idx`, if the catalog declares parameter types.
+    #[must_use]
+    pub fn param_types(&self, idx: usize) -> Option<&[ValTy]> {
+        self.params.as_ref()?.get(idx).map(Vec::as_slice)
+    }
+
+    /// The contract of handle type `id`, if the catalog declares it.
+    #[must_use]
+    pub fn handle_type(&self, id: u16) -> Option<&HandleTypeSig> {
+        self.handles.get(usize::from(id))
+    }
+
+    /// The number of handle types the catalog declares.
+    #[must_use]
+    pub fn handle_type_count(&self) -> usize {
+        self.handles.len()
     }
 
     /// Appends a native, returning its index.
@@ -350,7 +423,40 @@ pub enum VerifyError {
         pc: u32,
         what: &'static str,
     },
+    /// A cleanup entry does not have a cleanup signature (v6): a cleanup closure body must take no parameters and
+    /// return `Unit` or the intrinsic `Result<Unit, Error>`; a disposal entry must name a catalog handle type held by
+    /// its operand.
+    CleanupEntryType {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
+    /// A cleanup push would exceed `max_cleanup_depth` registered entries in one frame (v6).
+    CleanupDepthExceeded { func: u32, pc: u32 },
+    /// A `CleanupRun` with no registered entry in the frame (v6).
+    CleanupUnderflow { func: u32, pc: u32 },
+    /// A `Return` while the frame still holds registered cleanup entries (v6).
+    CleanupPendingAtReturn { func: u32, pc: u32 },
+    /// Two control-flow paths reach one instruction with different cleanup shapes (v6).
+    CleanupShapeMismatch { func: u32, pc: u32 },
+    /// An intrinsic prelude definition does not have its exact shape, or a marker occurs twice (v6).
+    IntrinsicMalformed { what: &'static str },
+    /// A handle, or a type containing one, appears where it could leave the registers of the active frames (v6).
+    HandleConfinement { what: &'static str },
+    /// A native's `Option`/`Result` return shape has no matching closed instance in the module (v6).
+    NativeReturnUnresolved { func: u32, pc: u32 },
+    /// The injected native catalog is inconsistent (v6): a return leaf that is module-relative or names an undeclared
+    /// handle type, or a handle type whose disposer is absent or does not have the disposer contract. Checked before
+    /// any module-dependent work.
+    NativeCatalogMalformed { what: &'static str },
+    /// The dataflow analysis produced no state for a reachable instruction. The verifier's own analysis guarantees one,
+    /// so this is an internal inconsistency; the module is rejected rather than checked against a default state.
+    IncompleteAnalysis { func: u32, pc: u32 },
 }
+
+/// The supported ceiling of [`VerifyLimits::max_cleanup_depth`] (v6): a larger configured value is
+/// [`VerifyError::UnsupportedLimit`] before any module-dependent work, never clamped.
+pub const MAX_SUPPORTED_CLEANUP_DEPTH: u32 = 4096;
 
 /// The supported ceiling of [`VerifyLimits::max_fixpoint_work`] (equal to its default): a larger configured value is
 /// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
@@ -435,6 +541,9 @@ pub struct VerifyLimits {
     /// [`MAX_SUPPORTED_FUNCTION_TYPE_PARAMS`](crate::MAX_SUPPORTED_FUNCTION_TYPE_PARAMS), otherwise
     /// [`VerifyError::UnsupportedLimit`]).
     pub max_function_type_params: u16,
+    /// Registered cleanup entries one frame may hold at any instruction (v6; static, per function). `0` rejects every
+    /// cleanup push. Supported ceiling [`MAX_SUPPORTED_CLEANUP_DEPTH`].
+    pub max_cleanup_depth: u32,
 }
 
 impl Default for VerifyLimits {
@@ -455,6 +564,7 @@ impl Default for VerifyLimits {
             max_generic_metadata_bytes: MAX_SUPPORTED_GENERIC_METADATA_BYTES, // L10
             max_captures_per_closure: 256, // L14
             max_function_type_params: 255, // L15
+            max_cleanup_depth: 256,       // v6, cleanup entries registered per frame
         }
     }
 }
@@ -638,6 +748,36 @@ impl fmt::Display for VerifyError {
             E::ClosureContract { func, pc, what } => {
                 write!(f, "function {func} instr {pc}: closure contract violated ({what})")
             }
+            E::CleanupEntryType { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: invalid cleanup entry ({what})")
+            }
+            E::CleanupDepthExceeded { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: cleanup depth limit exceeded"
+            ),
+            E::CleanupUnderflow { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: cleanup run with no registered entry"
+            ),
+            E::CleanupPendingAtReturn { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: return with registered cleanup entries"
+            ),
+            E::CleanupShapeMismatch { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: paths reach this instruction with different cleanup shapes"
+            ),
+            E::IntrinsicMalformed { what } => write!(f, "malformed intrinsic definition: {what}"),
+            E::HandleConfinement { what } => write!(f, "handle confinement violated: {what}"),
+            E::NativeReturnUnresolved { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: native return type has no closed instance in the module"
+            ),
+            E::NativeCatalogMalformed { what } => write!(f, "malformed native catalog: {what}"),
+            E::IncompleteAnalysis { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: the dataflow analysis computed no state for this reachable instruction"
+            ),
         }
     }
 }
@@ -694,6 +834,7 @@ type VerifiedParts = (
     Vec<Option<u32>>,
     FuncTypes,
     InstSigs,
+    Vec<Option<ValTy>>,
 );
 
 /// Proof that a module passed verification **against a specific native registry**.
@@ -756,9 +897,19 @@ pub struct Verified<'a> {
     /// execution can require (a `MakeFunc`/`MakeClosure` target, or a body using `LoadSelf`), keyed by the function
     /// and its canonical closed type arguments. Computed by verification; execution only looks it up.
     inst_sigs: InstSigs,
+    /// The return type of every native of the registry resolved against this module (v6; `None` when unresolved —
+    /// such a native is never called by a verified module).
+    native_rets: Vec<Option<ValTy>>,
 }
 
 impl<'a> Verified<'a> {
+    /// The return type of native `idx` resolved against this module (v6), or `None` when the module never calls it
+    /// with a resolvable contract.
+    #[must_use]
+    pub fn native_ret(&self, idx: usize) -> Option<ValTy> {
+        self.native_rets.get(idx).copied().flatten()
+    }
+
     /// The verified module (shared, immutable).
     #[must_use]
     pub fn module(&self) -> &'a BytecodeModule {
@@ -859,15 +1010,26 @@ enum AbsTy {
     /// A register that merges a cell with anything else (another cell type, a value, an unknown value): poisoned —
     /// every read of it is rejected (`CellMisuse`).
     CellConflict,
+    /// A register that merges a handle-bearing value (a handle or an acquisition wrapper) with a value of another type
+    /// (v6): poisoned — every read of it is rejected (`HandleConfinement`). It keeps the handle's provenance through
+    /// joins, so `Unknown` never stands for a value that may be handle-bearing.
+    HandleConflict,
 }
 
-fn absty_meet(a: AbsTy, b: AbsTy) -> AbsTy {
+/// The meet of two abstract register types. `bearing` tells whether a known type is handle-bearing. Equal types meet
+/// to themselves; a cell involved gives `CellConflict` (it takes precedence); a `HandleConflict` involved, or two
+/// different types (or `Unknown` and a type) of which one is handle-bearing, give `HandleConflict`; any other mix of
+/// different types gives `Unknown`. The operation is commutative, associative and idempotent.
+fn absty_meet(a: AbsTy, b: AbsTy, bearing: &dyn Fn(VTy) -> bool) -> AbsTy {
+    let hb = |t: AbsTy| matches!(t, AbsTy::Ty(v) if bearing(v));
     match (a, b) {
         (AbsTy::Ty(p), AbsTy::Ty(q)) if p == q => AbsTy::Ty(p),
         (AbsTy::Cell(p), AbsTy::Cell(q)) if p == q => AbsTy::Cell(p),
         (AbsTy::Cell(_) | AbsTy::CellConflict, _) | (_, AbsTy::Cell(_) | AbsTy::CellConflict) => {
             AbsTy::CellConflict
         }
+        (AbsTy::HandleConflict, _) | (_, AbsTy::HandleConflict) => AbsTy::HandleConflict,
+        _ if hb(a) || hb(b) => AbsTy::HandleConflict,
         _ => AbsTy::Unknown,
     }
 }
@@ -879,6 +1041,7 @@ fn absty_name(t: AbsTy) -> &'static str {
         AbsTy::Unknown => "unknown (merged control-flow join)",
         AbsTy::Cell(_) => "cell",
         AbsTy::CellConflict => "cell merged with a non-cell",
+        AbsTy::HandleConflict => "handle-bearing value merged with another type",
     }
 }
 
@@ -930,17 +1093,25 @@ fn value_reads(instr: &Instr) -> Vec<u32> {
         Instr::SetField { target, value, .. } => vec![target.0, value.0],
         Instr::MatchDispatch { scrutinee, .. } => vec![scrutinee.0],
         Instr::CellNew { src, .. } => vec![src.0],
+        // v6: capture operands of a cleanup closure are checked against their slot kinds (as for `MakeClosure`).
+        Instr::CleanupPushClosure { .. } => Vec::new(),
+        Instr::CleanupPushDispose { handle, .. } => vec![handle.0],
+        Instr::CleanupRun { ctx, .. } => ctx.iter().map(|r| r.0).collect(),
+        Instr::ErrAppend {
+            primary, secondary, ..
+        } => vec![primary.0, secondary.0],
     }
 }
 
-/// The abstract state of a frame as a **sparse** map: a register index is present iff it was written
-/// in the function **body**. Function parameters are *not* stored here; they are an implicit baseline
-/// (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
+/// The abstract state of a frame as a **sparse** map: a register index is present only if the function **body** wrote
+/// it on the paths reaching the state (a join drops a non-parameter register written on one path only, and omits a
+/// parameter whose met value equals its declared type). A parameter register that is absent stands for its implicit
+/// baseline (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
 /// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): the state of a
 /// straight-line instruction shares its predecessor's instead of copying it, so retained states grow with the
-/// changes made, not with their accumulated size; its contents and joins are exactly those of a plain map.
+/// changes made, not with their accumulated size. Its contents are those of a plain map; joins go through [`meet_into`].
 type FrameMap = crate::regmap::RegMap<AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
@@ -1001,12 +1172,57 @@ fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<
     Ok(())
 }
 
-/// Meets `incoming` into `slot` (intersection semantics over body-written registers), returning
-/// whether `slot` changed. `None` is the top (unreached) element: the first meet adopts `incoming`.
-/// A register present on only one side is dropped (uninitialized on the other path); the parameter
-/// baseline is identical on all paths, so it never needs storing.
-fn meet_into(slot: &mut Option<FrameMap>, incoming: &FrameMap) -> bool {
-    FrameMap::meet_into(slot, incoming, absty_meet)
+/// Meets `incoming` into `slot` over **effective** frame states, returning whether `slot` changed and how many
+/// parameter registers were met with their baseline on one side (extra join work). `None` is the top (unreached)
+/// element: the first meet adopts `incoming`. A register absent from a map is read by [`classify`] as its parameter
+/// baseline if it is a parameter, else as uninitialized; the meet uses exactly that reading. So a register present on
+/// only one side is dropped if it is not a parameter (uninitialized on the other path), but a parameter register
+/// written on one path only is met with its declared type on the other — a body write to a parameter is never lost at
+/// a join, and never silently replaced by the declared type.
+fn meet_into(
+    slot: &mut Option<FrameMap>,
+    incoming: &FrameMap,
+    params: &[VTy],
+    bearing: &dyn Fn(VTy) -> bool,
+) -> (bool, usize) {
+    FrameMap::meet_into(
+        slot,
+        incoming,
+        |a, b| absty_meet(a, b, bearing),
+        |r| params.get(r as usize).map(|t| AbsTy::Ty(*t)),
+    )
+}
+
+/// Whether a known value type is handle-bearing (v6): a handle, or a closed instance with a handle argument (an
+/// acquisition wrapper — every other handle-bearing closed entry is rejected by confinement). Abstract types never are
+/// (no type argument is handle-bearing). An unresolvable instance id counts as handle-bearing (fail closed).
+fn vty_handle_bearing(entries: &[ClosedEntry], t: VTy) -> bool {
+    match t {
+        VTy::C(ValTy::Handle(_)) => true,
+        VTy::C(ValTy::Composite(id)) => entries.get(id as usize).is_none_or(|e| {
+            e.args()
+                .any(|a| matches!(a, ClosedArg::Prim(p) if p.is_handle()))
+        }),
+        _ => false,
+    }
+}
+
+/// Every register an instruction reads, in any position (values, cells, `Move` sources, capture operands). A
+/// `HandleConflict` register may not be read in any of them.
+fn all_reads(instr: &Instr) -> Vec<u32> {
+    let mut v = value_reads(instr);
+    match instr {
+        Instr::Move { src, .. } | Instr::CellSet { src, .. } => v.push(src.0),
+        Instr::CellGet { cell, .. } => v.push(cell.0),
+        Instr::MakeClosure { caps, .. } | Instr::CleanupPushClosure { caps, .. } => {
+            v.extend(caps.iter().map(|r| r.0));
+        }
+        _ => {}
+    }
+    if let Instr::CellSet { cell, .. } = instr {
+        v.push(cell.0);
+    }
+    v
 }
 
 // ---- Public entry point -----------------------------------------------------------------
@@ -1149,6 +1365,16 @@ pub(crate) fn verify_impl<'a>(
             supported_max: u64::from(crate::MAX_SUPPORTED_FUNCTION_TYPE_PARAMS),
         });
     }
+    if limits.max_cleanup_depth > MAX_SUPPORTED_CLEANUP_DEPTH {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_cleanup_depth",
+            configured: u64::from(limits.max_cleanup_depth),
+            supported_max: u64::from(MAX_SUPPORTED_CLEANUP_DEPTH),
+        });
+    }
+    // The injected native catalog is validated before any module-dependent work (its size is the embedder's, not the
+    // module's).
+    check_native_catalog(natives)?;
     let n_consts = module.consts.len();
     let mut obligations = Vec::new();
 
@@ -1174,7 +1400,7 @@ pub(crate) fn verify_impl<'a>(
     stats.l9 = budget.l9;
     stats.l10 = budget.l10;
     stats.body_scans = budget.body_scans;
-    let (frozen, signatures, sig_ids, func_types, inst_sigs) = result?;
+    let (frozen, signatures, sig_ids, func_types, inst_sigs, native_rets) = result?;
     Ok(Verified {
         module,
         natives,
@@ -1184,6 +1410,7 @@ pub(crate) fn verify_impl<'a>(
         sig_ids,
         func_types,
         inst_sigs,
+        native_rets,
     })
 }
 
@@ -1203,6 +1430,9 @@ fn verify_generic_and_functions(
     // kinds and capture counts (L14), every serialized type expression (scope/arity/base/L4/L5/L10/L15),
     // generic and function-value instruction operands, and the function-kind target restrictions.
     let pre = prepass(module, budget)?;
+    // (1b) v6: intrinsic definitions have their exact shapes (handle confinement runs after the serialized closed table
+    // is structurally validated, step 4).
+    check_intrinsics(defs)?;
     // (2) Definition well-formedness: an acyclic definition graph (nested bases included), then the universal
     // bound-entailment rule on every application in every slot, with the definition's own bounds as Γ.
     check_def_graph(defs)?;
@@ -1234,7 +1464,8 @@ fn verify_generic_and_functions(
         for instr in &f.code {
             if let Instr::Call { func, targs, .. }
             | Instr::MakeFunc { func, targs, .. }
-            | Instr::MakeClosure { func, targs, .. } = instr
+            | Instr::MakeClosure { func, targs, .. }
+            | Instr::CleanupPushClosure { func, targs, .. } = instr
             {
                 if targs.is_empty() {
                     continue;
@@ -1259,6 +1490,11 @@ fn verify_generic_and_functions(
     // closed bound entailment, then each instance's resolved component types.
     let frozen = build_closure(module, &pre, budget)?;
     stats.l7_after_closure = budget.l7;
+    // (4b) v6: handles are confined to registers, native boundaries and disposal entries (transitively, over every type
+    // position and construction). It reads the serialized closed table, so it runs only once `build_closure` has
+    // validated that table (base range, arity, topological order, uniqueness) and the pre-pass has validated every
+    // construction index.
+    check_confinement(module)?;
     let inst_caps = instance_caps(&frozen, defs, &mut caps, budget)?;
     let uni = build_universe(frozen, inst_caps, defs, budget)?;
 
@@ -1271,8 +1507,9 @@ fn verify_generic_and_functions(
     let mut needs_sig = vec![false; module.functions.len()];
     for f in &module.functions {
         for instr in &f.code {
-            if let Instr::MakeFunc { func, targs, .. } | Instr::MakeClosure { func, targs, .. } =
-                instr
+            if let Instr::MakeFunc { func, targs, .. }
+            | Instr::MakeClosure { func, targs, .. }
+            | Instr::CleanupPushClosure { func, targs, .. } = instr
             {
                 if targs.is_empty() {
                     if let Some(slot) = needs_sig.get_mut(func.0 as usize) {
@@ -1327,6 +1564,8 @@ fn verify_generic_and_functions(
     }
     let const_types: Vec<ValTy> = module.consts.entries().iter().map(const_ty).collect();
     let func_arities: Vec<u16> = module.functions.iter().map(|f| f.arity).collect();
+    // v6: every native's return contract resolved against this module's frozen universe.
+    let native_rets = resolve_native_rets(module, natives, &uni.frozen.ids, budget)?;
 
     // Move the budget into the shared generic state for the per-function phase, then hand it back.
     let mut gen = Gen {
@@ -1350,6 +1589,7 @@ fn verify_generic_and_functions(
             sig_ids: &sig_ids,
             const_types: &const_types,
             natives,
+            native_rets: &native_rets,
         };
         if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations) {
             res = Err(e);
@@ -1362,7 +1602,7 @@ fn verify_generic_and_functions(
     let func_types = gen.uni.funcs;
     let entries = gen.uni.frozen.entries;
     let inst_sigs = gen.uni.frozen.inst_sigs;
-    res.map(|()| (entries, nongen, sig_ids, func_types, inst_sigs))
+    res.map(|()| (entries, nongen, sig_ids, func_types, inst_sigs, native_rets))
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or
@@ -1575,6 +1815,8 @@ fn closed_arg_of(v: ValTy) -> Result<ClosedArg, VerifyError> {
         ValTy::Bool => ClosedArg::Prim(crate::PrimTy::Bool),
         ValTy::Str => ClosedArg::Prim(crate::PrimTy::Str),
         ValTy::Unit => ClosedArg::Prim(crate::PrimTy::Unit),
+        ValTy::Error => ClosedArg::Prim(crate::PrimTy::Error),
+        ValTy::Handle(id) => ClosedArg::Prim(crate::PrimTy::Handle(id)),
         ValTy::Composite(id) | ValTy::Func(id) => ClosedArg::Ref(id),
         ValTy::Cell => {
             return Err(VerifyError::InstanceMalformed {
@@ -1599,6 +1841,9 @@ struct FnStatic<'a> {
     sig_ids: &'a [Option<u32>],
     const_types: &'a [ValTy],
     natives: &'a NativeRegistry,
+    /// The return type of every native of the registry, resolved against this module (v6; `None` for an
+    /// `Option`/`Result` shape without a matching closed instance).
+    native_rets: &'a [Option<ValTy>],
 }
 
 /// The function-scoped typing state: the scope (bounds + symbolic arena), the parameter baseline and
@@ -1621,6 +1866,8 @@ struct FnTypes<'m> {
     /// function (looked up; `None` when absent, which fails closed), or the function's own signature over its
     /// abstract parameters for a generic one.
     self_ty: Option<VTy>,
+    /// The result type of each `CleanupRun` (by pc), from the frame's cleanup shape (v6).
+    cleanup_run_tys: HashMap<usize, VTy>,
 }
 
 impl<'m> FnTypes<'m> {
@@ -1687,8 +1934,11 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
     let mut fval_tys = HashMap::new();
     let mut site_caps = HashMap::new();
     for &pc in &st.pre.fvals[st.fi as usize] {
-        if let Some(Instr::MakeFunc { func, targs, .. } | Instr::MakeClosure { func, targs, .. }) =
-            f.code.get(pc)
+        if let Some(
+            Instr::MakeFunc { func, targs, .. }
+            | Instr::MakeClosure { func, targs, .. }
+            | Instr::CleanupPushClosure { func, targs, .. },
+        ) = f.code.get(pc)
         {
             let callee =
                 st.module
@@ -1745,6 +1995,7 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
         cap_tys,
         site_caps,
         self_ty,
+        cleanup_run_tys: HashMap::new(),
     })
 }
 
@@ -1779,9 +2030,35 @@ fn verify_function<'m>(
     // (2) Control flow: reachability + no invalid fallthrough past the code.
     let reachable = analyze_reachability(func, fi)?;
 
+    // (2b) Cleanup shapes (v6): the sequence of registered entry kinds at every reachable instruction, identical on
+    // every incoming path, empty at `Return`, bounded by `max_cleanup_depth`; charged to the fixpoint work.
+    let limits = *gen.budget.limits();
+    let run_kinds = cleanup_shapes(st, &reachable, &limits, work)?;
+
     // (3)+(4) Function-scoped types, definite initialization (fixpoint, budgeted) and static type checks.
     let mut ft = fn_types(st, gen)?;
-    let limits = *gen.budget.limits();
+    for (pc, fallible) in run_kinds {
+        let t = if fallible {
+            let def = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Result).ok_or(
+                VerifyError::CleanupEntryType {
+                    func: fi,
+                    pc: pc as u32,
+                    what: "a fallible cleanup entry needs the intrinsic Result definition",
+                },
+            )?;
+            let te = TypeExpr::App {
+                base: def,
+                args: vec![
+                    TypeExpr::Prim(crate::PrimTy::Unit),
+                    TypeExpr::Prim(crate::PrimTy::Error),
+                ],
+            };
+            gen.canon(&mut ft.sc, &te, &[])?
+        } else {
+            VTy::C(ValTy::Unit)
+        };
+        ft.cleanup_run_tys.insert(pc, t);
+    }
     let in_states = init_fixpoint(st, gen, &mut ft, &reachable, &limits, work)?;
     check_reads_and_types(
         st,
@@ -1794,6 +2071,476 @@ fn verify_function<'m>(
         obligations,
     )?;
     Ok(())
+}
+
+/// The cleanup kind a cleanup push registers (v6): `Some(true)` fallible, `Some(false)` infallible, `None` not a push.
+/// A closure entry's kind is its body's return type — `Unit`, or exactly the intrinsic `Result<Unit, Error>`; a
+/// disposal entry's kind is its handle type's disposer fallibility.
+fn push_kind(st: &FnStatic<'_>, instr: &Instr, pc: u32) -> Result<Option<bool>, VerifyError> {
+    let fi = st.fi;
+    match instr {
+        Instr::CleanupPushClosure { func, .. } => {
+            let body = st
+                .module
+                .functions
+                .get(func.0 as usize)
+                .ok_or(VerifyError::FuncIndexOutOfRange { func: fi, pc })?;
+            // The instance lives only inside its entry: a body that could obtain it (`LoadSelf`) could call it again.
+            if st
+                .pre
+                .load_self
+                .get(func.0 as usize)
+                .copied()
+                .unwrap_or(true)
+            {
+                return Err(VerifyError::CleanupEntryType {
+                    func: fi,
+                    pc,
+                    what: "a cleanup closure body must not use LoadSelf",
+                });
+            }
+            let result = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Result);
+            let fallible = match &body.ret_ty {
+                TypeExpr::Prim(crate::PrimTy::Unit) => false,
+                TypeExpr::App { base, args }
+                    if Some(*base) == result
+                        && args.as_slice()
+                            == [
+                                TypeExpr::Prim(crate::PrimTy::Unit),
+                                TypeExpr::Prim(crate::PrimTy::Error),
+                            ] =>
+                {
+                    true
+                }
+                _ => {
+                    return Err(VerifyError::CleanupEntryType {
+                        func: fi,
+                        pc,
+                        what: "a cleanup closure must return Unit or Result<Unit, Error>",
+                    })
+                }
+            };
+            Ok(Some(fallible))
+        }
+        Instr::CleanupPushDispose { ty, .. } => {
+            let h = st
+                .natives
+                .handle_type(*ty)
+                .ok_or(VerifyError::CleanupEntryType {
+                    func: fi,
+                    pc,
+                    what: "disposal of a handle type the native catalog does not declare",
+                })?;
+            // The disposer's return (`Unit`, or the intrinsic `Result<Unit, Error>`) must resolve in this module, so the
+            // `CleanupRun` result has a frozen type and the VM can build it.
+            if st
+                .native_rets
+                .get(h.disposer as usize)
+                .copied()
+                .flatten()
+                .is_none()
+            {
+                return Err(VerifyError::CleanupEntryType {
+                    func: fi,
+                    pc,
+                    what: "the disposer's return type has no closed instance in the module",
+                });
+            }
+            Ok(Some(h.fallible))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The cleanup-shape analysis of one function (v6): a forward dataflow over the reachable instructions whose state is
+/// the interned sequence of registered entry kinds. The lattice is flat — two paths reaching one instruction must
+/// carry the **identical** shape (`CleanupShapeMismatch`) — so every instruction has exactly one shape and every push
+/// interns at most one node. A push beyond `max_cleanup_depth` is `CleanupDepthExceeded`; a `CleanupRun` on the empty
+/// shape is `CleanupUnderflow`; a `Return` with a non-empty shape is `CleanupPendingAtReturn`. Every transfer and every
+/// join edge is charged one unit of fixpoint work **before** it is performed. Returns the kind (`true` = fallible) of
+/// the entry each `CleanupRun` removes.
+fn cleanup_shapes(
+    st: &FnStatic<'_>,
+    reachable: &[bool],
+    limits: &VerifyLimits,
+    work: &mut u64,
+) -> Result<HashMap<usize, bool>, VerifyError> {
+    let code = &st.func.code;
+    let fi = st.fi;
+    // Interned shapes: node 0 is the empty shape; node k = (parent, fallible, depth).
+    let mut nodes: Vec<(u32, bool, u32)> = vec![(0, false, 0)];
+    let mut interned: HashMap<(u32, bool), u32> = HashMap::new();
+    let mut at: Vec<Option<u32>> = vec![None; code.len()];
+    let mut runs = HashMap::new();
+    if code.is_empty()
+        || !code.iter().any(|i| {
+            matches!(
+                i,
+                Instr::CleanupPushClosure { .. }
+                    | Instr::CleanupPushDispose { .. }
+                    | Instr::CleanupRun { .. }
+            )
+        })
+    {
+        return Ok(runs); // no cleanup instruction: every shape is empty
+    }
+    let charge = |work: &mut u64| -> Result<(), VerifyError> {
+        *work = work.saturating_add(1);
+        if *work > limits.max_fixpoint_work {
+            return Err(VerifyError::ResourceLimitExceeded {
+                what: "cleanup-shape analysis work",
+            });
+        }
+        Ok(())
+    };
+    at[0] = Some(0);
+    let mut stack = vec![0usize];
+    while let Some(pc) = stack.pop() {
+        let shape = at[pc].expect("a queued instruction has a shape");
+        let pcu = pc as u32;
+        charge(work)?;
+        let instr = &code[pc];
+        let out = if let Some(fallible) = push_kind(st, instr, pcu)? {
+            let depth = nodes[shape as usize].2 + 1;
+            if depth > limits.max_cleanup_depth {
+                return Err(VerifyError::CleanupDepthExceeded { func: fi, pc: pcu });
+            }
+            match interned.get(&(shape, fallible)) {
+                Some(&n) => n,
+                None => {
+                    let n = nodes.len() as u32;
+                    nodes.push((shape, fallible, depth));
+                    interned.insert((shape, fallible), n);
+                    n
+                }
+            }
+        } else if let Instr::CleanupRun { .. } = instr {
+            if shape == 0 {
+                return Err(VerifyError::CleanupUnderflow { func: fi, pc: pcu });
+            }
+            let (parent, fallible, _) = nodes[shape as usize];
+            runs.insert(pc, fallible);
+            parent
+        } else if let Instr::Return { .. } = instr {
+            if shape != 0 {
+                return Err(VerifyError::CleanupPendingAtReturn { func: fi, pc: pcu });
+            }
+            shape
+        } else {
+            shape
+        };
+        for s in successors(instr, pc) {
+            if s >= code.len() || !reachable[s] {
+                continue;
+            }
+            charge(work)?;
+            match at[s] {
+                None => {
+                    at[s] = Some(out);
+                    stack.push(s);
+                }
+                Some(existing) if existing != out => {
+                    return Err(VerifyError::CleanupShapeMismatch {
+                        func: fi,
+                        pc: s as u32,
+                    })
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(runs)
+}
+
+/// The index of the type definition marked with intrinsic `k`, if the module has one.
+fn intrinsic_def(defs: &[TypeDef], k: crate::Intrinsic) -> Option<u32> {
+    defs.iter()
+        .position(|d| matches!(d, TypeDef::Enum { intrinsic: Some(i), .. } if *i == k))
+        .map(|i| i as u32)
+}
+
+/// Validates the native catalog (v6). Every return leaf is module-independent (`Composite`/`Func`/`Cell` identities
+/// are module-relative and never a native contract) and a `Handle` leaf names a declared handle type. Every handle
+/// type's disposer is a declared native taking exactly one argument and returning `Unit` (infallible) or
+/// `Result<Unit, Error>` (fallible), as its declared fallibility says.
+fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
+    let n_handles = natives.handle_type_count();
+    if n_handles > usize::from(u16::MAX) + 1 {
+        return Err(VerifyError::NativeCatalogMalformed {
+            what: "more handle types than a u16 id can name",
+        });
+    }
+    let leaf_ok = |v: ValTy| match v {
+        ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit | ValTy::Error => true,
+        ValTy::Handle(id) => usize::from(id) < n_handles,
+        ValTy::Composite(_) | ValTy::Func(_) | ValTy::Cell => false,
+    };
+    for i in 0..natives.len() {
+        let Some(sig) = natives.get(i) else { continue };
+        let ok = match sig.ret {
+            NativeRet::Val(v) | NativeRet::Option(v) => leaf_ok(v),
+            NativeRet::Result(a, b) => leaf_ok(a) && leaf_ok(b),
+        };
+        if !ok {
+            return Err(VerifyError::NativeCatalogMalformed {
+                what: "a native return leaf is module-relative or names an undeclared handle type",
+            });
+        }
+    }
+    if let Some(params) = &natives.params {
+        if params.len() != natives.len() {
+            return Err(VerifyError::NativeCatalogMalformed {
+                what: "the parameter types do not list every native",
+            });
+        }
+        for (i, ps) in params.iter().enumerate() {
+            let n = match natives.get(i).map(|s| s.arity) {
+                Some(NativeArity::Fixed(n) | NativeArity::AtLeast(n)) => usize::from(n),
+                None => 0,
+            };
+            if ps.len() != n || !ps.iter().all(|v| leaf_ok(*v)) {
+                return Err(VerifyError::NativeCatalogMalformed {
+                    what:
+                        "a native's parameter types do not match its arity or are module-relative",
+                });
+            }
+        }
+    }
+    for id in 0..n_handles {
+        let Some(h) = natives.handle_type(id as u16) else {
+            continue;
+        };
+        let sig = natives
+            .get(h.disposer as usize)
+            .ok_or(VerifyError::NativeCatalogMalformed {
+                what: "a handle type's disposer is not a declared native",
+            })?;
+        let expected = if h.fallible {
+            NativeRet::Result(ValTy::Unit, ValTy::Error)
+        } else {
+            NativeRet::Val(ValTy::Unit)
+        };
+        let param_ok = natives
+            .param_types(h.disposer as usize)
+            .is_none_or(|ps| ps == [ValTy::Handle(id as u16)]);
+        if sig.arity != NativeArity::Fixed(1) || sig.ret != expected || !param_ok {
+            return Err(VerifyError::NativeCatalogMalformed {
+                what: "a handle type's disposer does not take one argument and return Unit or Result<Unit, Error> \
+                       as its fallibility declares",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks every intrinsic marker (v6): `Option` is exactly `enum Option<T> { None, Some(T) }` and `Result` exactly
+/// `enum Result<T, E> { Ok(T), Err(E) }` (unbounded parameters, these variant names, payloads and order), and each
+/// marker occurs at most once.
+fn check_intrinsics(defs: &[TypeDef]) -> Result<(), VerifyError> {
+    let mut seen = [false; 2];
+    for d in defs {
+        let TypeDef::Enum {
+            params,
+            variants,
+            intrinsic: Some(k),
+            ..
+        } = d
+        else {
+            continue;
+        };
+        let (slot, expected): (usize, &[(&str, &[u16])]) = match k {
+            crate::Intrinsic::Option => (0, &[("None", &[]), ("Some", &[0])]),
+            crate::Intrinsic::Result => (1, &[("Ok", &[0]), ("Err", &[1])]),
+        };
+        if seen[slot] {
+            return Err(VerifyError::IntrinsicMalformed {
+                what: "an intrinsic marker occurs twice",
+            });
+        }
+        seen[slot] = true;
+        let n_params = if slot == 0 { 1 } else { 2 };
+        let shape_ok = params.len() == n_params
+            && params.iter().all(|c| c.is_empty())
+            && variants.len() == expected.len()
+            && variants.iter().zip(expected).all(|(v, (name, slots))| {
+                v.name == *name
+                    && v.payloads.len() == slots.len()
+                    && v.payloads
+                        .iter()
+                        .zip(slots.iter())
+                        .all(|(p, k)| *p == TypeExpr::Param(*k))
+            });
+        if !shape_ok {
+            return Err(VerifyError::IntrinsicMalformed {
+                what: "an intrinsic definition does not have its exact shape",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether an open type expression mentions a handle anywhere (bounded by the validated L4 depth).
+fn mentions_handle(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Prim(p) => p.is_handle(),
+        TypeExpr::Param(_) => false,
+        TypeExpr::App { args, .. } => args.iter().any(mentions_handle),
+        TypeExpr::Func { params, ret } => {
+            params.iter().any(mentions_handle) || mentions_handle(ret)
+        }
+    }
+}
+
+/// Transitive handle confinement (v6). A value type is handle-bearing if a handle can be reached from a value of it:
+/// a handle, or a closed instance with a handle-bearing argument. A function type is not handle-bearing — its exact
+/// handle parameters are borrows — but one with a handle-bearing result or a handle-bearing non-handle parameter is
+/// rejected. Closed entries are judged by that flag: allowed are the handle, exactly the acquisition wrappers
+/// `Option<Handle>` / `Result<Handle, Error>` of the intrinsic definitions (registers only) and every entry that is
+/// not handle-bearing (including `fn(Handle) -> Unit` and composites of it). Declarative positions reject any type
+/// that mentions a handle at all (`fn(Handle)` included): user definition slots, function return types, function
+/// parameters other than exactly a handle, open tables, capture slots, and type arguments of calls, function values,
+/// closures and cleanup closures. Constructions and cells of handle-bearing types are rejected (cells also need
+/// function-free elements, checked separately). Precondition: the serialized closed table and every construction index
+/// are structurally valid; an index that is nevertheless unresolvable is treated as handle-bearing (fail closed).
+fn check_confinement(module: &BytecodeModule) -> Result<(), VerifyError> {
+    let defs = &module.type_defs;
+    let option = intrinsic_def(defs, crate::Intrinsic::Option);
+    let result = intrinsic_def(defs, crate::Intrinsic::Result);
+    let reject = |what| Err(VerifyError::HandleConfinement { what });
+    for d in defs {
+        for t in crate::verify_generic::slots(d) {
+            if mentions_handle(t) {
+                return reject("a type definition mentions a handle");
+            }
+        }
+    }
+    // Handle-bearing flags of the serialized closed entries, in table (topological) order.
+    let mut hb = Vec::with_capacity(module.closed.len());
+    for e in &module.closed {
+        let arg_hb = |a: &ClosedArg| match a {
+            ClosedArg::Prim(p) => p.is_handle(),
+            ClosedArg::Ref(j) => hb.get(*j as usize).copied().unwrap_or(true),
+        };
+        let (bearing, is_wrapper) = match e {
+            ClosedEntry::Instance(i) => {
+                let bearing = i.args.iter().any(arg_hb);
+                let is_wrapper = match i.args.as_slice() {
+                    [ClosedArg::Prim(h)] => h.is_handle() && Some(i.base) == option,
+                    [ClosedArg::Prim(h), ClosedArg::Prim(crate::PrimTy::Error)] => {
+                        h.is_handle() && Some(i.base) == result
+                    }
+                    _ => false,
+                };
+                (bearing, is_wrapper)
+            }
+            ClosedEntry::Func(f) => {
+                // A function type may take a handle (a borrow) but neither a wrapper nor any handle in its result.
+                let bad_param = f
+                    .params
+                    .iter()
+                    .any(|a| matches!(a, ClosedArg::Ref(_)) && arg_hb(a));
+                if bad_param || arg_hb(&f.ret) {
+                    return reject("a function type carries a handle-bearing value other than a handle parameter");
+                }
+                (false, false)
+            }
+        };
+        if bearing && !is_wrapper {
+            return reject("a closed type contains a handle outside an acquisition wrapper");
+        }
+        hb.push(bearing);
+    }
+    for f in &module.functions {
+        for p in &f.params_ty {
+            if mentions_handle(p) && !matches!(p, TypeExpr::Prim(h) if h.is_handle()) {
+                return reject("a function parameter type contains a handle inside another type");
+            }
+        }
+        if mentions_handle(&f.ret_ty) {
+            return reject("a function returns a handle-bearing type");
+        }
+        if f.type_exprs.iter().any(mentions_handle) {
+            return reject("an open type table mentions a handle");
+        }
+        if f.captures.iter().any(|c| mentions_handle(&c.ty)) {
+            return reject("a capture slot holds a handle-bearing type");
+        }
+        for instr in &f.code {
+            match instr {
+                Instr::Call { targs, .. }
+                | Instr::MakeFunc { targs, .. }
+                | Instr::MakeClosure { targs, .. }
+                | Instr::CleanupPushClosure { targs, .. }
+                    if targs.iter().any(mentions_handle) =>
+                {
+                    return reject("a type argument mentions a handle");
+                }
+                Instr::NewRecord { ty, .. }
+                | Instr::NewEnum { ty, .. }
+                | Instr::CellNew { ty, .. } => {
+                    let bearing = match ty {
+                        TypeRef::Instance(i) => hb.get(*i as usize).copied().unwrap_or(true),
+                        TypeRef::Open(e) => {
+                            f.type_exprs.get(*e as usize).is_none_or(mentions_handle)
+                        }
+                    };
+                    if bearing {
+                        return reject("a construction or cell of a handle-bearing type");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves every native's return contract against this module (v6): a leaf is itself; `Option`/`Result` is the
+/// frozen closed instance of the module's intrinsic definition applied to the leaves, or `None` when the module holds
+/// no such instance (a call of that native is then rejected). Each lookup is charged to L7 before it is made.
+fn resolve_native_rets(
+    module: &BytecodeModule,
+    natives: &NativeRegistry,
+    ids: &HashMap<ClosedEntry, u32>,
+    budget: &mut Budget,
+) -> Result<Vec<Option<ValTy>>, VerifyError> {
+    let mut out = Vec::with_capacity(natives.len());
+    for i in 0..natives.len() {
+        let Some(sig) = natives.get(i) else {
+            out.push(None);
+            continue;
+        };
+        let (k, leaves) = match sig.ret {
+            NativeRet::Val(v) => {
+                out.push(Some(v));
+                continue;
+            }
+            NativeRet::Option(a) => (crate::Intrinsic::Option, vec![a]),
+            NativeRet::Result(a, b) => (crate::Intrinsic::Result, vec![a, b]),
+        };
+        budget.l7(1 + leaves.len() as u64)?;
+        let resolved = match intrinsic_def(&module.type_defs, k) {
+            Some(base) => {
+                let mut args = Vec::with_capacity(leaves.len());
+                let mut ok = true;
+                for l in leaves {
+                    match closed_arg_of(l) {
+                        Ok(a) => args.push(a),
+                        Err(_) => ok = false,
+                    }
+                }
+                if ok {
+                    ids.get(&ClosedEntry::Instance(InstanceEntry { base, args }))
+                        .map(|id| ValTy::Composite(*id))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        out.push(resolved);
+    }
+    Ok(out)
 }
 
 /// The static type of a constant.
@@ -1834,6 +2581,13 @@ fn check_structural(
     match *instr {
         Instr::LoadConst { k, .. } if !const_in_range(k, n_consts) => {
             return Err(VerifyError::ConstIndexOutOfRange { func: fi, pc });
+        }
+        Instr::CleanupPushDispose { ty, .. } if natives.handle_type(ty).is_none() => {
+            return Err(VerifyError::CleanupEntryType {
+                func: fi,
+                pc,
+                what: "disposal of a handle type the native catalog does not declare",
+            });
         }
         Instr::Jump { target } if !offset_in_range(target, code_len) => {
             return Err(VerifyError::JumpTargetOutOfRange {
@@ -1973,13 +2727,15 @@ fn analyze_reachability(func: &FunctionChunk, fi: u32) -> Result<Vec<bool>, Veri
 
 // ---- (3) Definite-initialization fixpoint -----------------------------------------------
 
-/// Computes, for every reachable instruction, the frame on entry: the body-written registers
-/// definitely initialized on all reachable paths reaching it, with their abstract types (parameters
-/// are the implicit baseline, not stored). This is a monotone "must" analysis (meet = intersection),
-/// so the worklist converges regardless of processing order; backedges/loops — **including a backedge
-/// to the entry instruction** — are handled by iterating to a fixpoint. The entry's in-state is
-/// seeded empty and is itself meet-updated if a backedge targets it, which correctly requires a
-/// register read at the header to be initialized on the entry path **and** every backedge.
+/// Computes, for every reachable instruction, the frame on entry, as the meet ([`meet_into`]) of the out-states of its
+/// reachable predecessors over **effective** states. A non-parameter register is present only if it is initialized on
+/// every reachable path (an intersection), with the meet of its abstract types. A parameter register is always
+/// initialized: on each path its value is the body's last write, or its declared type if the path never wrote it, and
+/// the join meets those values (a write on one path is met with the declared type from the other, never dropped). The
+/// abstract values form a finite descending lattice, so the worklist converges regardless of processing order;
+/// backedges/loops — **including a backedge to the entry instruction** — are handled by iterating to a fixpoint. The
+/// entry's in-state is seeded empty (the bare parameter baseline) and is itself meet-updated if a backedge targets it,
+/// which requires a register read at the header to be initialized on the entry path **and** every backedge.
 fn init_fixpoint<'m>(
     st: &FnStatic<'m>,
     gen: &mut Gen<'m, '_>,
@@ -2023,7 +2779,17 @@ fn init_fixpoint<'m>(
             if s >= n || !reachable[s] {
                 continue;
             }
-            let changed = meet_into(&mut in_states[s], &out);
+            let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
+            let (changed, one_sided) = meet_into(&mut in_states[s], &out, &ft.params, &|t| {
+                vty_handle_bearing(entries, t)
+            });
+            // Each parameter register met with its baseline on one side is one more unit of join work.
+            *work = work.saturating_add(one_sided as u64);
+            if *work > limits.max_fixpoint_work {
+                return Err(VerifyError::ResourceLimitExceeded {
+                    what: "fixpoint work",
+                });
+            }
             if changed && !in_queue[s] {
                 in_queue[s] = true;
                 queue.push_back(s);
@@ -2094,14 +2860,30 @@ fn transfer<'m>(
             out.insert(dst.0, ty);
         }
         Instr::CallNative { dst, native, .. } => {
-            // The native's declared return type (from the injected registry) is authoritative; the VM
-            // enforces the implementation's return contract. Index validated structurally.
+            // The native's declared return type (from the injected registry, resolved against this module for an
+            // `Option`/`Result` shape) is authoritative; the VM enforces the implementation's return contract. An
+            // unresolved shape is rejected by the type pass.
             let ty = st
-                .natives
+                .native_rets
                 .get(native.0 as usize)
-                .map_or(AbsTy::Unknown, |s| known(VTy::C(s.ret)));
+                .copied()
+                .flatten()
+                .map_or(AbsTy::Unknown, |v| known(VTy::C(v)));
             out.insert(dst.0, ty);
         }
+        Instr::CleanupRun { dst, .. } => {
+            // `Unit` for an infallible entry, the intrinsic `Result<Unit, Error>` for a fallible one (by the frame's
+            // cleanup shape at this instruction).
+            let ty = ft
+                .cleanup_run_tys
+                .get(&pc)
+                .map_or(AbsTy::Unknown, |t| known(*t));
+            out.insert(dst.0, ty);
+        }
+        Instr::ErrAppend { dst, .. } => {
+            out.insert(dst.0, known(VTy::C(ValTy::Error)));
+        }
+        Instr::CleanupPushClosure { .. } | Instr::CleanupPushDispose { .. } => {}
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
         Instr::NewRecord { dst, ty, .. } | Instr::NewEnum { dst, ty, .. } => {
             let abs = match ty {
@@ -2406,6 +3188,25 @@ fn check_value_op<'m>(
     Ok(())
 }
 
+/// The computed in-state of the reachable instruction `pc`. Reachability and the fixpoint follow the same successor
+/// relation from the same entry, and the fixpoint seeds the entry and meets every reachable successor of each visited
+/// instruction, so every reachable instruction gets a state (or the fixpoint returns an error first). A missing state
+/// would mean the analysis did not cover the instruction: it is rejected, never read as a default state (an empty map
+/// would stand for the bare parameter baseline, the least constrained state for parameter registers).
+fn reachable_in_state(
+    in_states: &[Option<FrameMap>],
+    fi: u32,
+    pc: usize,
+) -> Result<&FrameMap, VerifyError> {
+    in_states
+        .get(pc)
+        .and_then(Option::as_ref)
+        .ok_or(VerifyError::IncompleteAnalysis {
+            func: fi,
+            pc: pc as u32,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_reads_and_types<'m>(
     st: &FnStatic<'m>,
@@ -2419,7 +3220,6 @@ fn check_reads_and_types<'m>(
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
-    let empty = FrameMap::new();
     for (pc, instr) in func.code.iter().enumerate() {
         if !reachable[pc] {
             continue; // unreachable code: structurally valid already, no dataflow meaning
@@ -2433,7 +3233,9 @@ fn check_reads_and_types<'m>(
             | Instr::CallNative { argc, .. }
             | Instr::CallIndirect { argc, .. } => 2 * u64::from(argc),
             // Each capture operand is checked once for initialization and once for its slot type.
-            Instr::MakeClosure { ref caps, .. } => 2 * caps.len() as u64,
+            Instr::MakeClosure { ref caps, .. } | Instr::CleanupPushClosure { ref caps, .. } => {
+                2 * caps.len() as u64
+            }
             _ => 0,
         };
         *work = work.saturating_add(instr_cost);
@@ -2442,8 +3244,7 @@ fn check_reads_and_types<'m>(
                 what: "read/type analysis work",
             });
         }
-        // A reachable node always has a computed in-state; fall back conservatively otherwise.
-        let state = in_states[pc].as_ref().unwrap_or(&empty);
+        let state = reachable_in_state(in_states, fi, pc)?;
         let pcu = pc as u32;
         let generic = ft.generic();
         // A cell is an internal reference: no instruction may read one as a value (one central check, before every
@@ -2451,6 +3252,15 @@ fn check_reads_and_types<'m>(
         for r in value_reads(instr) {
             if is_cellish(classify(state, r, &ft.params)) {
                 return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
+            }
+        }
+        // v6: a register that merges a handle-bearing value with another type may not be read in any position (one
+        // central check, so a later check never sees a value whose handle provenance was lost in a join).
+        for r in all_reads(instr) {
+            if matches!(classify(state, r, &ft.params), Some(AbsTy::HandleConflict)) {
+                return Err(VerifyError::HandleConfinement {
+                    what: "a register that merges a handle-bearing value with another type is read",
+                });
             }
         }
         // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
@@ -2659,6 +3469,15 @@ fn check_reads_and_types<'m>(
             Instr::CallNative {
                 native, base, argc, ..
             } => {
+                if st
+                    .native_rets
+                    .get(native.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_none()
+                {
+                    return Err(VerifyError::NativeReturnUnresolved { func: fi, pc: pcu });
+                }
                 require_args_init(state, params, base.0, argc, fi, pcu)?;
                 // An argument with an abstract static type must provide the native's required
                 // capabilities (e.g. `print` needs `Printable`): its concrete type is only known per
@@ -2667,14 +3486,40 @@ fn check_reads_and_types<'m>(
                     .natives
                     .get(native.0 as usize)
                     .map_or(CapabilityBits::empty(), |s| s.arg_caps);
+                let declared = st.natives.param_types(native.0 as usize);
                 for i in 0..u32::from(argc) {
-                    if let Some(AbsTy::Ty(t)) = classify(state, base.0 + i, &ft.params) {
-                        if gen.is_abstract(&ft.sc, t) && !gen.caps_of(&mut ft.sc, t)?.contains(need)
-                        {
-                            return Err(VerifyError::CapabilityNotAvailable {
-                                what: "native argument of an abstract type lacks a required capability",
+                    let arg = classify(state, base.0 + i, &ft.params);
+                    let param = declared.and_then(|ps| ps.get(i as usize)).copied();
+                    // A handle parameter accepts exactly its handle type — a statically known `Handle(h)` — and nothing
+                    // else, including a merged `Unknown` (which is never a handle: a join with a handle-bearing value is a
+                    // `HandleConflict`, rejected by the central read check).
+                    if let Some(ValTy::Handle(h)) = param {
+                        if arg != Some(AbsTy::Ty(VTy::C(ValTy::Handle(h)))) {
+                            return Err(VerifyError::HandleConfinement {
+                                what: "a native handle parameter receives a value of another type",
                             });
                         }
+                    }
+                    // A merged non-handle `Unknown` argument keeps its inherited run-time check (the native's contract).
+                    let Some(AbsTy::Ty(t)) = arg else {
+                        continue;
+                    };
+                    // A handle-bearing value (a handle, or an acquisition wrapper) reaches a native only as an argument
+                    // for a parameter of exactly its handle type.
+                    if !matches!(param, Some(ValTy::Handle(_)))
+                        && vty_handle_bearing(&gen.uni.frozen.entries, t)
+                    {
+                        return Err(VerifyError::HandleConfinement {
+                            what: "a handle-bearing value is passed to a native parameter that is not its handle type",
+                        });
+                    }
+                    // An argument with an abstract static type must provide the native's required capabilities (e.g.
+                    // `print` needs `Printable`): its concrete type is only known per instantiation. A concrete argument's
+                    // type is checked by the native at run time, except that a handle-bearing one is rejected above.
+                    if gen.is_abstract(&ft.sc, t) && !gen.caps_of(&mut ft.sc, t)?.contains(need) {
+                        return Err(VerifyError::CapabilityNotAvailable {
+                            what: "native argument of an abstract type lacks a required capability",
+                        });
                     }
                 }
                 // Native parameter types are not in the signature (e.g. variadic `print` accepts any
@@ -2774,7 +3619,58 @@ fn check_reads_and_types<'m>(
                     });
                 }
             }
+            Instr::CleanupPushDispose { handle, ty } => {
+                // The operand holds exactly the handle type whose disposer the entry runs.
+                require_init(state, params, handle.0, fi, pcu)?;
+                match classify(state, handle.0, params) {
+                    Some(AbsTy::Ty(VTy::C(ValTy::Handle(h)))) if h == ty => {}
+                    _ => {
+                        return Err(VerifyError::CleanupEntryType {
+                            func: fi,
+                            pc: pcu,
+                            what: "disposal operand is not a handle of the entry's handle type",
+                        })
+                    }
+                }
+            }
+            Instr::CleanupRun { ctx, .. } => {
+                if let Some(c) = ctx {
+                    require_init(state, params, c.0, fi, pcu)?;
+                    if !matches!(
+                        classify(state, c.0, params),
+                        Some(AbsTy::Ty(VTy::C(ValTy::Error)))
+                    ) {
+                        return Err(VerifyError::CleanupEntryType {
+                            func: fi,
+                            pc: pcu,
+                            what: "cleanup-run context is not an Error",
+                        });
+                    }
+                }
+            }
+            Instr::ErrAppend {
+                primary, secondary, ..
+            } => {
+                for r in [primary, secondary] {
+                    require_init(state, params, r.0, fi, pcu)?;
+                    if !matches!(
+                        classify(state, r.0, params),
+                        Some(AbsTy::Ty(VTy::C(ValTy::Error)))
+                    ) {
+                        return Err(VerifyError::CleanupEntryType {
+                            func: fi,
+                            pc: pcu,
+                            what: "error aggregation operand is not an Error",
+                        });
+                    }
+                }
+            }
             Instr::MakeClosure {
+                func: body,
+                ref caps,
+                ..
+            }
+            | Instr::CleanupPushClosure {
                 func: body,
                 ref caps,
                 ..
@@ -2923,6 +3819,10 @@ fn check_return(
             Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
                 Err(VerifyError::CellMisuse { func: fi, pc })
             }
+            // Rejected earlier by the central read check; kept explicit (defense in depth).
+            Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
+                what: "a register that merges a handle-bearing value with another type is read",
+            }),
             Some(AbsTy::Ty(t)) => {
                 if t == ret {
                     Ok(())
@@ -2990,6 +3890,11 @@ fn check_call_arg_types(
         match classify(state, base + i, params) {
             Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
                 return Err(VerifyError::CellMisuse { func: fi, pc })
+            }
+            Some(AbsTy::HandleConflict) => {
+                return Err(VerifyError::HandleConfinement {
+                    what: "a register that merges a handle-bearing value with another type is read",
+                })
             }
             Some(AbsTy::Ty(t)) => {
                 if t != expected {
@@ -3076,6 +3981,9 @@ fn require_ty(
 ) -> Result<(), VerifyError> {
     match classify(state, r, params) {
         Some(AbsTy::Cell(_) | AbsTy::CellConflict) => Err(VerifyError::CellMisuse { func: fi, pc }),
+        Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
+            what: "a register that merges a handle-bearing value with another type is read",
+        }),
         Some(AbsTy::Ty(t)) => {
             if t == VTy::C(want) {
                 Ok(())
@@ -3165,6 +4073,18 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         Instr::CellNew { dst, src, .. } => vec![dst.0, src.0],
         Instr::CellGet { dst, cell } => vec![dst.0, cell.0],
         Instr::CellSet { cell, src } => vec![cell.0, src.0],
+        Instr::CleanupPushClosure { caps, .. } => caps.iter().map(|r| r.0).collect(),
+        Instr::CleanupPushDispose { handle, .. } => vec![handle.0],
+        Instr::CleanupRun { dst, ctx } => {
+            let mut v = vec![dst.0];
+            v.extend(ctx.iter().map(|r| r.0));
+            v
+        }
+        Instr::ErrAppend {
+            dst,
+            primary,
+            secondary,
+        } => vec![dst.0, primary.0, secondary.0],
     }
 }
 
@@ -3173,13 +4093,38 @@ mod tests {
     use super::*;
     use crate::{CodeOffset, Const, ConstIdx, FuncIdx, Instr, NativeIdx, NumBinOp, PrimTy, Reg};
 
+    #[test]
+    fn a_reachable_instruction_without_a_computed_state_is_rejected() {
+        // The read/type pass looks every reachable instruction's state up through `reachable_in_state`. A missing
+        // state (not produced by the verifier's own analysis, which covers every reachable instruction) is rejected
+        // with a controlled error naming the instruction, never read as the empty map, which would stand for the bare
+        // parameter baseline. An index past the states is rejected the same way.
+        let mut written = FrameMap::new();
+        written.insert(9, AbsTy::Ty(VTy::C(ValTy::Int)));
+        let states = vec![Some(FrameMap::new()), None, Some(written)];
+        assert!(reachable_in_state(&states, 4, 0).is_ok_and(|m| m.len() == 0));
+        assert!(reachable_in_state(&states, 4, 2).is_ok_and(|m| m.len() == 1));
+        assert_eq!(
+            reachable_in_state(&states, 4, 1).err(),
+            Some(VerifyError::IncompleteAnalysis { func: 4, pc: 1 })
+        );
+        assert_eq!(
+            reachable_in_state(&states, 4, 3).err(),
+            Some(VerifyError::IncompleteAnalysis { func: 4, pc: 3 })
+        );
+        assert_eq!(
+            VerifyError::IncompleteAnalysis { func: 4, pc: 1 }.to_string(),
+            "function 4 instr 1: the dataflow analysis computed no state for this reachable instruction"
+        );
+    }
+
     // ---- builders ----------------------------------------------------------------------
 
     /// A registry with a single `print`-like native at index 0 (variadic, returns Unit).
     fn print_registry() -> NativeRegistry {
         NativeRegistry::from_sigs(vec![NativeSig {
             arity: NativeArity::AtLeast(0),
-            ret: ValTy::Unit,
+            ret: NativeRet::Val(ValTy::Unit),
             arg_caps: CapabilityBits::PRINTABLE,
         }])
     }
@@ -3959,7 +4904,7 @@ mod tests {
         // A fixed-arity-2 native called with 1 argument.
         let nat = NativeRegistry::from_sigs(vec![NativeSig {
             arity: NativeArity::Fixed(2),
-            ret: ValTy::Unit,
+            ret: NativeRet::Val(ValTy::Unit),
             arg_caps: CapabilityBits::empty(),
         }]);
         let m = one_fn(

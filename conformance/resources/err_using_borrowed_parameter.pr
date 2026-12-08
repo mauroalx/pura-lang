@@ -1,0 +1,6 @@
+fn reuse(f: TestLock) {
+    using g = f {
+        print("body")
+    }
+}
+fn main() {}

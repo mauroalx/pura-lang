@@ -31,6 +31,10 @@ pub enum TokenKind {
     KwEnum,
     /// `match` (A1.2).
     KwMatch,
+    /// `using` (A3, reserved with bytecode v6): a resource scope.
+    KwUsing,
+    /// `defer` (A3, reserved with bytecode v6): a cleanup registration.
+    KwDefer,
     // Literals and names.
     Ident(String),
     Int(i64),
@@ -67,6 +71,7 @@ pub enum TokenKind {
     AmpAmp,   // &&
     PipePipe, // ||
     Bang,     // !
+    Question, // ? (error propagation)
     Eof,
 }
 
@@ -266,6 +271,8 @@ impl<'a> Lexer<'a> {
             "record" => TokenKind::KwRecord,
             "enum" => TokenKind::KwEnum,
             "match" => TokenKind::KwMatch,
+            "using" => TokenKind::KwUsing,
+            "defer" => TokenKind::KwDefer,
             _ => TokenKind::Ident(text.to_string()),
         };
         Some(kind)
@@ -409,6 +416,7 @@ impl<'a> Lexer<'a> {
                     '/' => TokenKind::Slash,
                     '%' => TokenKind::Percent,
                     '!' => TokenKind::Bang,
+                    '?' => TokenKind::Question,
                     '&' => {
                         self.error(
                             "L0005",

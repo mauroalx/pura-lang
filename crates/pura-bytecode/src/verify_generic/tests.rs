@@ -70,6 +70,7 @@ fn enm(name: &str, params: Vec<CapabilityBits>, variants: Vec<Vec<TypeExpr>>) ->
                 payloads,
             })
             .collect(),
+        intrinsic: None,
     }
 }
 
@@ -122,7 +123,7 @@ fn module(defs: Vec<TypeDef>, funcs: Vec<FunctionChunk>) -> BytecodeModule {
 fn natives() -> NativeRegistry {
     NativeRegistry::from_sigs(vec![NativeSig {
         arity: NativeArity::AtLeast(0),
-        ret: ValTy::Unit,
+        ret: crate::NativeRet::Val(ValTy::Unit),
         arg_caps: PRINT,
     }])
 }
@@ -165,6 +166,9 @@ fn ref_prim(p: PrimTy) -> CapabilityBits {
         PrimTy::Bool => caps(&[EQ, HASH, PRINT]),
         PrimTy::Float => caps(&[EQ, CMP, PRINT]),
         PrimTy::Unit => EQ,
+        // v6: `Error` is printable only; a handle provides no capability.
+        PrimTy::Error => PRINT,
+        PrimTy::Handle(_) => caps(&[]),
     }
 }
 
@@ -2124,8 +2128,8 @@ fn acceptance_every_truncation_of_a_generic_module_is_a_controlled_error() {
 
 #[test]
 fn acceptance_reserved_type_expression_tags_are_rejected() {
-    // (C) a TypeExpr tag outside the defined set (`0x05`, `0x08`, `0x0A..=0xFF`; `0x09` is the v5 function
-    // type) is `UnknownTypeExprTag`. The tag is located by encoding a parameter type of Int against one of Bool
+    // (C) a TypeExpr tag outside the defined set (`0x05`, `0x08`, `0x0C..=0xFF`; `0x09` is the v5 function
+    // type, `0x0A` the v6 `Error` leaf and `0x0B` the v6 handle leaf) is `UnknownTypeExprTag`. The tag is located by encoding a parameter type of Int against one of Bool
     // (they differ in exactly that byte).
     let sig = |t: TypeExpr| {
         crate::encode(&module(
@@ -2137,7 +2141,7 @@ fn acceptance_reserved_type_expression_tags_are_rejected() {
     let (a, b) = (sig(int()), sig(boolean()));
     let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
     assert_eq!(diffs.len(), 1);
-    for tag in [0x05u8, 0x08, 0x0a, 0x7f, 0xff] {
+    for tag in [0x05u8, 0x08, 0x0c, 0x7f, 0xff] {
         let mut x = a.clone();
         x[diffs[0]] = tag;
         assert_eq!(
@@ -2145,6 +2149,22 @@ fn acceptance_reserved_type_expression_tags_are_rejected() {
             crate::DecodeError::UnknownTypeExprTag { value: tag }
         );
     }
+    // `0x0A` is the v6 `Error` leaf: the same one-byte mutation decodes to an `Error` parameter.
+    let mut x = a.clone();
+    x[diffs[0]] = 0x0a;
+    let back = crate::decode(&x).expect("0x0A is the Error leaf");
+    assert_eq!(
+        back.functions[0].params_ty,
+        vec![TypeExpr::Prim(PrimTy::Error)]
+    );
+    // `0x0B` is the v6 handle leaf: it is followed by a `u16` handle-type id and round-trips exactly.
+    let h = sig(TypeExpr::Prim(PrimTy::Handle(0x0102)));
+    assert_eq!(h[diffs[0]], 0x0b);
+    assert_eq!(&h[diffs[0] + 1..diffs[0] + 3], &[0x02, 0x01]);
+    assert_eq!(
+        crate::decode(&h).unwrap().functions[0].params_ty,
+        vec![TypeExpr::Prim(PrimTy::Handle(0x0102))]
+    );
     // `0x09` is a defined tag now: in that position it starts a function type, so the same mutation is no
     // longer an unknown tag (here the bytes that follow are not a well-formed function type).
     let mut x = a.clone();

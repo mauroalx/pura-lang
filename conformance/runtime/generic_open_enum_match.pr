@@ -1,0 +1,50 @@
+// Matching open applications of generic enums inside generic bodies (and inside a closure in a generic body).
+enum Opt<T> { None, Some(T) }
+fn or_else<T>(o: Option<T>, d: T) -> T {
+    return match o {
+        Some(v) => v,
+        None => d,
+    }
+}
+fn flat<T>(o: Option<Option<T>>) -> Option<T> {
+    let none: Option<T> = None
+    return match o {
+        Some(Some(v)) => Option::<T>::Some(v),
+        Some(None) => none,
+        None => none,
+    }
+}
+fn swap<A, B>(r: Result<A, B>) -> Result<B, A> {
+    return match r {
+        Ok(a) => Result::<B, A>::Err(a),
+        Err(b) => Result::<B, A>::Ok(b),
+    }
+}
+fn count<T>(o: Opt<T>) -> Int {
+    let f = fn(x: Opt<T>) -> Int {
+        return match x {
+            Some(_) => 1,
+            None => 0,
+        }
+    }
+    return f(o)
+}
+fn first_int<E>(r: Result<Int, E>) -> Int {
+    return match r {
+        Ok(0) => 100,
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+}
+fn main() {
+    print(or_else::<Int>(Some(3), 0))
+    print(or_else::<String>(None, "d"))
+    print(flat::<Bool>(Some(Some(true))))
+    print(flat::<Int>(Some(None)))
+    print(swap::<Int, String>(Ok(1)))
+    print(count::<Int>(Opt::Some(1)))
+    print(count::<Int>(Opt::<Int>::None))
+    print(first_int::<Bool>(Ok(0)))
+    print(first_int::<Bool>(Ok(7)))
+    print(first_int::<Bool>(Err(true)))
+}

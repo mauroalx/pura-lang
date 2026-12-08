@@ -15,7 +15,8 @@ without the lexer/parser/sema (MILESTONE_0 §12).
 
 ## Format identity (NORMATIVE)
 
-- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION = 1`.
+- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION` (`1` at M0; `6` currently — see
+  [bytecode-encoding.md](bytecode-encoding.md)).
 - The **format version** is distinct from the **language version**, the **edition**, and the
   **compiler version**. The same language version may emit different format versions over time; a
   verifier (step 7) rejects an incompatible format version.
@@ -80,6 +81,24 @@ documents its operands, register effects, preconditions, and possible failures.
 | 29 | `GetCapture dst, idx` | A copy of value slot `idx` of the active closure instance (closure bodies only). |
 | 30–32 | `CellNew dst, src, ty`, `CellGet dst, cell`, `CellSet cell, src` | Cells for captured mutable bindings: a new cell holding a copy of `src` (its element type `ty` must be function-free), a copy of a cell's content, a new content of exactly the element type. One step each. A cell is an internal reference: it may only be moved, read or written by these instructions, and captured by a cell slot; every other use is rejected (`CellMisuse`). Generic functions may not use cells yet. |
 | 33 | `LoadSelf dst` | The active callee: in a plain function, its own plain function value; in a closure body, the closure instance that was called. It is held by the frame, never stored in a heap object. |
+
+### Cleanup, errors and native resources (format v6)
+
+Two value types are added. `Error` is an immutable error value (a message, stored secondary errors and a count of
+omitted ones); it is `Printable` and nothing else. A **handle** `Handle(t)` is an opaque reference to a native
+resource of the catalog's handle type `t` (a table slot and a generation); it has no capability and can only live
+in registers. Each frame owns a stack of **cleanup entries**; an entry is either a closure instance (built inside
+the entry, never in a register) or the disposal of a handle by its type's disposer native.
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 34 | `CleanupPushClosure func, targs, caps` | Registers an entry holding a new closure instance of the zero-parameter closure body `func` (built exactly as by `MakeClosure`). The body returns `Unit` (infallible entry) or `Result<Unit, Error>` (fallible entry). The live-entry limit is checked before the instance is built. |
+| 35 | `CleanupPushDispose handle, ty` | Registers an entry that disposes the handle in `handle` (which must be a `Handle(ty)`) through the disposer of handle type `ty`; the entry is fallible exactly when that disposer is. |
+| 36 | `CleanupRun dst, ctx` | Removes the frame's most recent entry, then runs it; `dst` receives `Unit` or the entry's `Result<Unit, Error>`. `ctx`, when present, is an `Error` register recorded as context if the cleanup itself fails. |
+| 37 | `ErrAppend dst, primary, secondary` | A new `Error`: `primary` with `secondary` appended as its next secondary. An append beyond the secondaries or weight limit is counted as omitted, never silently dropped. Costs `1 + s` steps (`s` = the secondaries copied), charged before the allocation. |
+
+Type definitions may be marked as the intrinsic `Option` or `Result`: natives whose contract returns `Option`/`Result`
+are resolved against the marked definitions of the module being verified.
 
 ## Module model
 

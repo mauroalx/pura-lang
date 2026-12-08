@@ -1,0 +1,4 @@
+fn main() {
+    let a = error("a")
+    print(a == a)
+}

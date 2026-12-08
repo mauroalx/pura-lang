@@ -18,6 +18,61 @@ mod source_map;
 pub use lower::{lower_module, lower_module_with_budget, LowerResult};
 pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
 
+/// The bytecode native registry of the semantic native catalog (the language natives, plus the conformance-only
+/// resource natives and handle types when `conformance` is set): the compiler's statement of the contracts its
+/// modules are verified against. The VM host must provide exactly this registry (checked by the cross-layer
+/// agreement test and, at run time, by the registry comparison).
+#[must_use]
+pub fn native_registry(conformance: bool) -> pura_bytecode::NativeRegistry {
+    use pura_bytecode::{CapabilityBits, HandleTypeSig, NativeArity, NativeRet, NativeSig, ValTy};
+    use pura_sema::{NativeLeaf, NativeReturn};
+    let leaf = |l: NativeLeaf| match l {
+        NativeLeaf::Int => ValTy::Int,
+        NativeLeaf::Str => ValTy::Str,
+        NativeLeaf::Unit => ValTy::Unit,
+        NativeLeaf::Error => ValTy::Error,
+        NativeLeaf::Handle(id) => ValTy::Handle(id),
+    };
+    let catalog = pura_sema::native_catalog(conformance);
+    let sigs = catalog
+        .iter()
+        .map(|d| NativeSig {
+            arity: if d.variadic_printable {
+                NativeArity::AtLeast(d.params.len() as u16)
+            } else {
+                NativeArity::Fixed(d.params.len() as u16)
+            },
+            ret: match d.ret {
+                NativeReturn::Leaf(a) => NativeRet::Val(leaf(a)),
+                NativeReturn::Option(a) => NativeRet::Option(leaf(a)),
+                NativeReturn::Result(a, b) => NativeRet::Result(leaf(a), leaf(b)),
+            },
+            arg_caps: if d.variadic_printable {
+                CapabilityBits::PRINTABLE
+            } else {
+                CapabilityBits::empty()
+            },
+        })
+        .collect();
+    let handles = pura_sema::handle_catalog(conformance)
+        .iter()
+        .map(|h| HandleTypeSig {
+            // A disposer absent from the catalog is an internal inconsistency; `u32::MAX` makes the verifier reject
+            // the catalog (fail closed) rather than pick another native.
+            disposer: catalog
+                .iter()
+                .position(|d| d.name == h.disposer)
+                .map_or(u32::MAX, |i| i as u32),
+            fallible: h.fallible,
+        })
+        .collect();
+    let params = catalog
+        .iter()
+        .map(|d| d.params.iter().map(|l| leaf(*l)).collect())
+        .collect();
+    pura_bytecode::NativeRegistry::from_parts(sigs, handles).with_param_types(params)
+}
+
 use std::collections::HashMap;
 
 use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, MatchBody, Program, Stmt, UnOp};
@@ -168,6 +223,14 @@ impl Evaluator<'_> {
                 self.eval_block_consts(body);
             }
             Stmt::Return { value: None, .. } => {}
+            Stmt::Defer(d) => match &d.body {
+                pura_ast::DeferBody::Block(b) => self.eval_block_consts(b),
+                pura_ast::DeferBody::Expr(e) => self.eval_nested_consts(e),
+            },
+            Stmt::Using(u) => {
+                self.eval_nested_consts(&u.init);
+                self.eval_block_consts(&u.body);
+            }
         }
     }
 
@@ -199,6 +262,8 @@ impl Evaluator<'_> {
             | Expr::Match { .. } => None,
             // A closure is not a constant expression (sema rejects it, E0020).
             Expr::Closure(_) => None,
+            // The `?` operator is not a constant expression (sema rejects it, E0020).
+            Expr::Try { .. } => None,
         }
     }
 
@@ -215,7 +280,7 @@ impl Evaluator<'_> {
                 | Expr::Str { .. }
                 | Expr::Name(_)
                 | Expr::GenericName { .. } => {}
-                Expr::Unary { expr, .. } => stack.push(expr),
+                Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(expr),
                 Expr::Binary { lhs, rhs, .. } => {
                     stack.push(lhs);
                     stack.push(rhs);

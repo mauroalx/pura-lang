@@ -1,0 +1,28 @@
+// The prelude `Error` and its natives: construction, message, secondaries and omitted count, printing at the top
+// level and nested, and `Error` as the error type of a `Result` propagated by `?`.
+fn parse_digit(s: String) -> Result<Int, Error> {
+    if s == "7" {
+        return Ok(7)
+    }
+    return Err(error("not a digit"))
+}
+
+fn twice(s: String) -> Result<Int, Error> {
+    let d = parse_digit(s)?
+    return Ok(d * 2)
+}
+
+fn main() {
+    let e = error("disk full")
+    print(e)
+    print(error_message(e))
+    print(error_secondary_count(e), error_omitted_count(e))
+    print(error_secondary(e, 0))
+    print(twice("7"))
+    print(twice("x"))
+    let r = match twice("y") {
+        Ok(v) => "ok",
+        Err(x) => error_message(x),
+    }
+    print(r)
+}

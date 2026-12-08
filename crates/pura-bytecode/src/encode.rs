@@ -24,7 +24,7 @@ use std::fmt;
 use crate::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp, Const,
     ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind,
-    InstanceEntry, Instr, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef,
+    InstanceEntry, Instr, Intrinsic, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef,
     BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
@@ -142,7 +142,7 @@ pub enum DecodeError {
     /// A closed-argument reference named this entry's own index or a later one (not acyclic /
     /// topologically ordered) — doubles as the closed-type occurs-check.
     ClosedCycle,
-    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x0A..=0xFF`) (format v5).
+    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x0C..=0xFF`) (format v6).
     UnknownTypeExprTag { value: u8 },
     /// A closed-table entry kind byte was neither `0x00` (instance) nor `0x01` (function type).
     UnknownClosedKind { value: u8 },
@@ -397,10 +397,14 @@ mod op {
     pub const CELL_GET: u8 = 31;
     pub const CELL_SET: u8 = 32;
     pub const LOAD_SELF: u8 = 33;
+    pub const CLEANUP_PUSH_CLOSURE: u8 = 34;
+    pub const CLEANUP_PUSH_DISPOSE: u8 = 35;
+    pub const CLEANUP_RUN: u8 = 36;
+    pub const ERR_APPEND: u8 = 37;
 }
 
-/// `TypeExpr` wire tags (format v5). `0x00..=0x04` primitives, `0x06` `Param`, `0x07` `App`, `0x09`
-/// `Func`. `0x05`, `0x08` and `≥0x0A` are rejected.
+/// `TypeExpr` wire tags (format v6). `0x00..=0x04` and `0x0A` (`Error`) primitives, `0x0B` + `u16` a handle leaf,
+/// `0x06` `Param`, `0x07` `App`, `0x09` `Func`. `0x05`, `0x08` and `≥0x0C` are rejected.
 mod te {
     pub const PARAM: u8 = 0x06;
     pub const APP: u8 = 0x07;
@@ -661,7 +665,7 @@ fn enc_cap_bits(w: &mut Writer, c: CapabilityBits) {
 /// `u16 n_args` + the args. Bounded in the model by construction; the decoder enforces L4/L5.
 fn enc_type_expr(w: &mut Writer, t: &TypeExpr) -> Result<(), EncodeError> {
     match t {
-        TypeExpr::Prim(p) => w.u8(p.to_byte()),
+        TypeExpr::Prim(p) => enc_prim(w, *p),
         TypeExpr::Param(k) => {
             w.u8(te::PARAM);
             w.u16(*k);
@@ -686,10 +690,18 @@ fn enc_type_expr(w: &mut Writer, t: &TypeExpr) -> Result<(), EncodeError> {
     Ok(())
 }
 
+/// Encode a primitive leaf: its tag byte, followed by the `u16` handle-type id for a handle (v6).
+fn enc_prim(w: &mut Writer, p: PrimTy) {
+    w.u8(p.to_byte());
+    if let PrimTy::Handle(id) = p {
+        w.u16(id);
+    }
+}
+
 /// Encode one closed argument: a primitive byte, or the reference tag plus a `u32` index.
 fn enc_closed_arg(w: &mut Writer, a: &ClosedArg) {
     match a {
-        ClosedArg::Prim(p) => w.u8(p.to_byte()),
+        ClosedArg::Prim(p) => enc_prim(w, *p),
         ClosedArg::Ref(idx) => {
             w.u8(ia::CLOSED_REF);
             w.u32(*idx);
@@ -761,8 +773,17 @@ fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
             name,
             params,
             variants,
+            intrinsic,
         } => {
-            w.u8(1);
+            // Kind `1` is an ordinary enum (unchanged layout); kind `2` is an intrinsic prelude enum, followed by its
+            // marker byte, then the same layout.
+            match intrinsic {
+                None => w.u8(1),
+                Some(i) => {
+                    w.u8(2);
+                    w.u8(i.to_byte());
+                }
+            }
             w.bytes(name.as_bytes(), "type-definition name length")?;
             w.u16(field_u16(params.len(), "type-parameter count")?);
             for c in params {
@@ -913,6 +934,22 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
             w.u16(field_u16(targs.len(), "make-func type-argument count")?);
             for t in targs {
                 enc_type_expr(w, t)?;
+            }
+            return Ok(());
+        }
+        Instr::CleanupPushClosure { func, targs, caps } => {
+            w.u8(op::CLEANUP_PUSH_CLOSURE);
+            w.u32(func.0);
+            w.u16(field_u16(
+                targs.len(),
+                "cleanup closure type-argument count",
+            )?);
+            for t in targs {
+                enc_type_expr(w, t)?;
+            }
+            w.u16(field_u16(caps.len(), "cleanup closure capture count")?);
+            for r in caps {
+                w.reg(*r);
             }
             return Ok(());
         }
@@ -1086,8 +1123,35 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
             w.u8(op::LOAD_SELF);
             w.reg(dst);
         }
+        Instr::CleanupPushDispose { handle, ty } => {
+            w.u8(op::CLEANUP_PUSH_DISPOSE);
+            w.reg(handle);
+            w.u16(ty);
+        }
+        Instr::CleanupRun { dst, ctx } => {
+            w.u8(op::CLEANUP_RUN);
+            w.reg(dst);
+            match ctx {
+                None => w.u8(0),
+                Some(c) => {
+                    w.u8(1);
+                    w.reg(c);
+                }
+            }
+        }
+        Instr::ErrAppend {
+            dst,
+            primary,
+            secondary,
+        } => {
+            w.u8(op::ERR_APPEND);
+            w.reg(dst);
+            w.reg(primary);
+            w.reg(secondary);
+        }
         // Handled by reference at the top of the function (non-Copy operands).
-        Instr::NewRecord { .. }
+        Instr::CleanupPushClosure { .. }
+        | Instr::NewRecord { .. }
         | Instr::NewEnum { .. }
         | Instr::MatchDispatch { .. }
         | Instr::MakeFunc { .. }
@@ -1433,6 +1497,10 @@ fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeE
         acct.te_node(1)?;
         return Ok(TypeExpr::Prim(p));
     }
+    if tag == HANDLE_TAG {
+        acct.te_node(3)?; // tag + u16 handle-type id
+        return Ok(TypeExpr::Prim(PrimTy::Handle(r.u16()?)));
+    }
     match tag {
         te::PARAM => {
             acct.te_node(3)?; // tag + u16
@@ -1496,6 +1564,14 @@ fn dec_closed_arg(
             acct.meta(1)?;
         }
         Ok(ClosedArg::Prim(p))
+    } else if tag == HANDLE_TAG {
+        // A handle leaf: tag + u16 handle-type id (charged like a primitive, with its exact wire bytes).
+        if charges_nodes {
+            acct.te_node(3)?;
+        } else {
+            acct.meta(3)?;
+        }
+        Ok(ClosedArg::Prim(PrimTy::Handle(r.u16()?)))
     } else if tag == ia::CLOSED_REF {
         acct.meta(5)?; // tag + u32; a reference names an entry already charged (no L5 node)
         let idx = r.u32()?;
@@ -1511,6 +1587,9 @@ fn dec_closed_arg(
         Err(DecodeError::MalformedClosedArg { value: tag })
     }
 }
+
+/// The wire tag of a handle leaf (v6), followed by its `u16` handle-type id.
+const HANDLE_TAG: u8 = 0x0B;
 
 /// The smallest L10 charge of a closed-table entry's header (a function type's kind byte + `u16 n_params`); the
 /// declared table count is pre-bounded by the remaining L10 budget divided by it.
@@ -1597,7 +1676,16 @@ fn dec_type_def(
                 fields,
             })
         }
-        1 => {
+        1 | 2 => {
+            let intrinsic = if kind == 2 {
+                let b = r.u8()?;
+                Some(Intrinsic::from_byte(b).ok_or(DecodeError::BadTag {
+                    what: "intrinsic marker",
+                    value: b,
+                })?)
+            } else {
+                None
+            };
             let name = dec_string_limited(r, limits, total)?;
             let n_params = dec_n_params(r, limits, "enum definition")?;
             let params = dec_cap_bounds(r, n_params)?;
@@ -1629,6 +1717,7 @@ fn dec_type_def(
                 name,
                 params,
                 variants,
+                intrinsic,
             })
         }
         other => Err(DecodeError::BadTypeDefKind { kind: other }),
@@ -2018,6 +2107,39 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
             src: r.reg()?,
         },
         op::LOAD_SELF => Instr::LoadSelf { dst: r.reg()? },
+        op::CLEANUP_PUSH_CLOSURE => {
+            let func = FuncIdx(r.u32()?);
+            let n_targs = r.u16()?;
+            let mut targs = Vec::new();
+            for _ in 0..n_targs {
+                targs.push(dec_type_expr(r, acct, 0)?);
+            }
+            let n_caps = r.u16()?;
+            // Grows with real input bytes; the u16 count self-bounds the allocation.
+            let mut caps = Vec::new();
+            for _ in 0..n_caps {
+                caps.push(r.reg()?);
+            }
+            Instr::CleanupPushClosure { func, targs, caps }
+        }
+        op::CLEANUP_PUSH_DISPOSE => Instr::CleanupPushDispose {
+            handle: r.reg()?,
+            ty: r.u16()?,
+        },
+        op::CLEANUP_RUN => {
+            let dst = r.reg()?;
+            let ctx = if dec_bool(r.u8()?, "cleanup-run context flag")? {
+                Some(r.reg()?)
+            } else {
+                None
+            };
+            Instr::CleanupRun { dst, ctx }
+        }
+        op::ERR_APPEND => Instr::ErrAppend {
+            dst: r.reg()?,
+            primary: r.reg()?,
+            secondary: r.reg()?,
+        },
         other => return Err(DecodeError::BadOpcode(other)),
     };
     Ok(instr)
@@ -2568,7 +2690,7 @@ mod tests {
         // MAGIC + version(5) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x05, 0x00, // format version = 5 (u16 LE)
+            0x06, 0x00, // format version = 6 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
@@ -2596,7 +2718,7 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x05, 0x00, // version 5 (Alpha Batch 04)
+            0x06, 0x00, // version 6 (errors and resources)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2810,10 +2932,11 @@ mod tests {
                     ],
                 },
             ],
+            intrinsic: None,
         });
         let bytes = enc(&m);
-        let back = decode(&bytes).expect("v5 module with type-defs decodes");
-        assert_eq!(back.format_version, 5);
+        let back = decode(&bytes).expect("v6 module with type-defs decodes");
+        assert_eq!(back.format_version, 6);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -2840,6 +2963,7 @@ mod tests {
                     payloads: vec![TypeExpr::Prim(PrimTy::Int)],
                 },
             ],
+            intrinsic: None,
         });
         // v4 instance table: one canonical App(base, []) per composite def; instance id == typedef idx.
         m.closed.push(crate::ClosedEntry::from(InstanceEntry {
@@ -2899,9 +3023,9 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v4_are_rejected_only_v5_accepted() {
-        // The active pipeline accepts only v5: v1, v2, v3 AND v4 headers are UnsupportedVersion.
-        for bad in [1u16, 2u16, 3u16, 4u16] {
+    fn v1_to_v5_are_rejected_only_v6_accepted() {
+        // The active pipeline accepts only v6: v1 through v5 headers are UnsupportedVersion (v5 included).
+        for bad in [1u16, 2u16, 3u16, 4u16, 5u16] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -2912,7 +3036,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 5,
+                    expected: 6,
                 },
                 "version {bad} must be rejected"
             );
@@ -3443,6 +3567,7 @@ mod tests {
                     name: "Vv".into(),
                     payloads: vec![],
                 }],
+                intrinsic: None,
             },
         ];
         m.closed = (vec![
@@ -3511,6 +3636,7 @@ mod tests {
                         payloads: vec![int_te(), int_te()],
                     },
                 ],
+                intrinsic: None,
             },
         ];
         m.closed = (vec![

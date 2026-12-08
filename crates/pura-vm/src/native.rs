@@ -14,11 +14,17 @@
 
 use std::io::Write;
 
+use std::rc::Rc;
+
 use pura_bytecode::{
-    CapabilityBits, ClosedArg, ClosedEntry, NativeArity, NativeRegistry, NativeSig, TypeDef, ValTy,
+    CapabilityBits, ClosedArg, ClosedEntry, HandleTypeSig, NativeArity, NativeRegistry, NativeRet,
+    NativeSig, TypeDef, ValTy,
 };
 
-use crate::value::Value;
+use crate::heap::Obj;
+use crate::limits::Limits;
+use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable};
+use crate::value::{Composite, Value};
 
 /// Maximum nesting depth when formatting a composite value for `print` (resource limit). A value
 /// nested deeper than this yields a controlled [`NativeFailure::FormatLimitExceeded`], never a stack
@@ -42,16 +48,60 @@ pub enum NativeFailure {
     /// Formatting a composite value exceeded the depth or total-work limit. Controlled; the
     /// partial output already written is not rolled back.
     FormatLimitExceeded,
+    /// A native precharged data-dependent work (e.g. printing an `Error`) beyond the step budget (v6).
+    StepBudget,
+    /// An argument does not have the native's parameter type (defense in depth; a verified program never does).
+    ArgumentContract,
+    /// An acquisition native returning a bare handle found the handle table full (resource-limit termination, v6).
+    ResourceTableExhausted,
+    /// An acquisition native returning a bare handle could not acquire the resource (controlled panic, v6).
+    AcquisitionFailed,
+    /// An infallible native received a handle whose resource is closed (controlled panic, v6).
+    ResourceStale,
 }
 
-type NativeFn =
-    dyn Fn(&[Value], &[TypeDef], &[ClosedEntry], &mut dyn Write) -> Result<Value, NativeFailure>;
+/// The execution context of one native call (v6): the module's type tables, the output sink, the native's return
+/// type resolved for this module, the run's handle table, the limits and the global step counter (for natives with
+/// data-dependent work, which they precharge).
+pub struct NativeCtx<'a> {
+    pub type_defs: &'a [TypeDef],
+    pub instances: &'a [ClosedEntry],
+    pub out: &'a mut dyn Write,
+    pub ret: ValTy,
+    pub handles: &'a mut HandleTable,
+    pub limits: &'a Limits,
+    pub steps: &'a mut u64,
+    /// For a disposer call: the resource state the VM released from the handle table before the call (`None` when the
+    /// handle was already stale). A disposer reaches its resource only through this, so it is released at most once.
+    pub disposing: Option<Box<dyn std::any::Any>>,
+}
+
+impl NativeCtx<'_> {
+    /// A value of the resolved intrinsic `Option`/`Result` return type: `variant` with `payload` (if any).
+    fn wrap(&self, variant: u32, payload: Option<Value>) -> Result<Value, NativeFailure> {
+        let ValTy::Composite(type_idx) = self.ret else {
+            return Err(NativeFailure::ReturnContract {
+                expected: self.ret,
+                found: ValTy::Unit,
+            });
+        };
+        Ok(Value::Composite(Composite {
+            type_idx,
+            variant,
+            obj: Obj::new(payload.into_iter().collect()),
+        }))
+    }
+}
+
+type NativeFn = dyn Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
 
 /// One native: its name (for diagnostics only — never used for dispatch), its contract, and its
 /// implementation.
 struct NativeEntry {
     name: &'static str,
     sig: NativeSig,
+    /// The fixed parameter types (the leading ones of a variadic native).
+    params: Vec<ValTy>,
     func: Box<NativeFn>,
 }
 
@@ -60,6 +110,8 @@ struct NativeEntry {
 #[derive(Default)]
 pub struct NativeHost {
     entries: Vec<NativeEntry>,
+    /// The catalog's handle types (v6), indexed by handle-type id.
+    pub(crate) handles: Vec<HandleTypeSig>,
 }
 
 impl std::fmt::Debug for NativeHost {
@@ -80,7 +132,7 @@ impl NativeHost {
         Self::default()
     }
 
-    /// The standard M0 host: `print` at index 0 (the sole native in the M0 catalog).
+    /// The M0 host: `print` at index 0 only.
     #[must_use]
     pub fn with_print() -> Self {
         let mut host = Self::new();
@@ -88,12 +140,132 @@ impl NativeHost {
             "print",
             NativeSig {
                 arity: NativeArity::AtLeast(0),
-                ret: ValTy::Unit,
+                ret: NativeRet::Val(ValTy::Unit),
                 // An argument of an abstract (generic) static type must be statically `Printable`.
                 arg_caps: CapabilityBits::PRINTABLE,
             },
-            print_impl,
+            print_native,
         );
+        host
+    }
+
+    /// The standard host of the language (v6): `print`, then the `Error` natives, in the order semantic analysis
+    /// assigns native identities (`print`, `error`, `error_message`, `error_secondary_count`, `error_secondary`,
+    /// `error_omitted_count`).
+    #[must_use]
+    pub fn standard() -> Self {
+        let mut host = Self::with_print();
+        let fixed = |n: u16, ret: NativeRet| NativeSig {
+            arity: NativeArity::Fixed(n),
+            ret,
+            arg_caps: CapabilityBits::empty(),
+        };
+        host.push("error", fixed(1, NativeRet::Val(ValTy::Error)), error_new);
+        host.push(
+            "error_message",
+            fixed(1, NativeRet::Val(ValTy::Str)),
+            error_message,
+        );
+        host.push(
+            "error_secondary_count",
+            fixed(1, NativeRet::Val(ValTy::Int)),
+            error_secondary_count,
+        );
+        host.push(
+            "error_secondary",
+            fixed(2, NativeRet::Option(ValTy::Error)),
+            error_secondary,
+        );
+        host.push(
+            "error_omitted_count",
+            fixed(1, NativeRet::Val(ValTy::Int)),
+            error_omitted_count,
+        );
+        host.declare_params(&[
+            ("error", &[ValTy::Str]),
+            ("error_message", &[ValTy::Error]),
+            ("error_secondary_count", &[ValTy::Error]),
+            ("error_secondary", &[ValTy::Error, ValTy::Int]),
+            ("error_omitted_count", &[ValTy::Error]),
+        ]);
+        host
+    }
+
+    /// The conformance host (v6): the standard host plus the **test-only** resource catalog used by the conformance
+    /// suite to exercise cleanup and handles — handle type 0 `TestFile` (fallible disposer `test_close`) and handle
+    /// type 1 `TestLock` (infallible disposer `test_unlock`). It is not reachable from `pura run`; it is not a standard
+    /// library. Resource behavior is scripted by the resource name: a name containing `fail-open`, `fail-write` or
+    /// `fail-close` makes that operation fail. Every effective operation writes one line to the output.
+    #[must_use]
+    pub fn conformance() -> Self {
+        let mut host = Self::standard();
+        let fixed = |n: u16, ret: NativeRet| NativeSig {
+            arity: NativeArity::Fixed(n),
+            ret,
+            arg_caps: CapabilityBits::empty(),
+        };
+        let file = ValTy::Handle(TEST_FILE);
+        let lock = ValTy::Handle(TEST_LOCK);
+        host.push(
+            "test_open",
+            fixed(1, NativeRet::Result(file, ValTy::Error)),
+            test_open,
+        );
+        host.push(
+            "test_open_opt",
+            fixed(1, NativeRet::Option(file)),
+            test_open_opt,
+        );
+        host.push(
+            "test_open_raw",
+            fixed(1, NativeRet::Val(file)),
+            test_open_raw,
+        );
+        host.push(
+            "test_write",
+            fixed(2, NativeRet::Result(ValTy::Unit, ValTy::Error)),
+            test_write,
+        );
+        let close = host.push(
+            "test_close",
+            fixed(1, NativeRet::Result(ValTy::Unit, ValTy::Error)),
+            test_close,
+        );
+        host.push("test_lock", fixed(1, NativeRet::Val(lock)), test_lock);
+        let unlock = host.push(
+            "test_unlock",
+            fixed(1, NativeRet::Val(ValTy::Unit)),
+            test_unlock,
+        );
+        host.push(
+            "test_lock_opt",
+            fixed(1, NativeRet::Option(lock)),
+            test_lock_opt,
+        );
+        host.push(
+            "test_touch",
+            fixed(1, NativeRet::Val(ValTy::Unit)),
+            test_touch,
+        );
+        host.handles.push(HandleTypeSig {
+            disposer: close as u32,
+            fallible: true,
+        });
+        host.handles.push(HandleTypeSig {
+            disposer: unlock as u32,
+            fallible: false,
+        });
+        host.declare_params(&[
+            ("test_open", &[ValTy::Str]),
+            ("test_open_opt", &[ValTy::Str]),
+            ("test_open_raw", &[ValTy::Str]),
+            ("test_write", &[file, ValTy::Str]),
+            ("test_close", &[file]),
+            ("test_lock", &[ValTy::Str]),
+            ("test_unlock", &[lock]),
+            ("test_lock_opt", &[ValTy::Str]),
+            ("test_touch", &[lock]),
+        ]);
         host
     }
 
@@ -103,21 +275,55 @@ impl NativeHost {
         &mut self,
         name: &'static str,
         sig: NativeSig,
-        func: impl Fn(&[Value], &[TypeDef], &[ClosedEntry], &mut dyn Write) -> Result<Value, NativeFailure>
-            + 'static,
-    ) {
+        func: impl Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure> + 'static,
+    ) -> usize {
         self.entries.push(NativeEntry {
             name,
             sig,
+            params: Vec::new(),
             func: Box::new(func),
         });
+        self.entries.len() - 1
+    }
+
+    /// Declares the fixed parameter types of the natives named in `table` (the registry states them, so the verifier
+    /// checks handle arguments statically).
+    pub(crate) fn declare_params(&mut self, table: &[(&str, &[ValTy])]) {
+        for (name, ps) in table {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.name == *name) {
+                e.params = ps.to_vec();
+            }
+        }
+    }
+
+    /// The catalog's handle-type contract `id` (its disposer native and fallibility), if declared.
+    #[must_use]
+    pub fn handle_type(&self, id: u16) -> Option<HandleTypeSig> {
+        self.handles.get(usize::from(id)).copied()
+    }
+
+    /// Whether native `idx` is the disposer of some handle type (the VM then releases the handle's slot itself before
+    /// calling it).
+    #[must_use]
+    pub fn is_disposer(&self, idx: u32) -> bool {
+        self.handles.iter().any(|h| h.disposer == idx)
+    }
+
+    /// The name of native `idx` (diagnostics only).
+    #[must_use]
+    pub fn name(&self, idx: usize) -> Option<&'static str> {
+        self.entries.get(idx).map(|e| e.name)
     }
 
     /// The [`NativeRegistry`] (contracts) to verify a module against — the single source shared with
     /// the verifier, so the executed implementation and the verified contract cannot diverge.
     #[must_use]
     pub fn registry(&self) -> NativeRegistry {
-        NativeRegistry::from_sigs(self.entries.iter().map(|e| e.sig).collect())
+        NativeRegistry::from_parts(
+            self.entries.iter().map(|e| e.sig).collect(),
+            self.handles.clone(),
+        )
+        .with_param_types(self.entries.iter().map(|e| e.params.clone()).collect())
     }
 
     #[must_use]
@@ -139,17 +345,16 @@ impl NativeHost {
         &self,
         idx: usize,
         args: &[Value],
-        type_defs: &[TypeDef],
-        instances: &[ClosedEntry],
-        out: &mut dyn Write,
+        ctx: &mut NativeCtx<'_>,
     ) -> Option<Result<Value, NativeFailure>> {
         self.entries.get(idx).map(|e| {
-            let v = (e.func)(args, type_defs, instances, out)?;
-            if v.ty() == e.sig.ret {
+            let v = (e.func)(args, ctx)?;
+            // The return contract is the native's declared return type resolved for this module (v6).
+            if v.ty() == ctx.ret {
                 Ok(v)
             } else {
                 Err(NativeFailure::ReturnContract {
-                    expected: e.sig.ret,
+                    expected: ctx.ret,
                     found: v.ty(),
                 })
             }
@@ -157,29 +362,267 @@ impl NativeHost {
     }
 }
 
+/// The handle-type ids of the conformance catalog.
+const TEST_FILE: u16 = 0;
+const TEST_LOCK: u16 = 1;
+
+/// `print` with the v6 precharge: an `Error` argument charges its weight in execution steps before anything is
+/// formatted, so repeated printing of a large error is bounded by the step budget.
+fn print_native(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    // The weight of every `Error` met, top-level or nested, is charged as steps before its argument is written.
+    let NativeCtx {
+        type_defs,
+        instances,
+        out,
+        steps,
+        limits,
+        ..
+    } = ctx;
+    print_args(args, type_defs, instances, &mut **out, |w| {
+        **steps = steps.saturating_add(w);
+        if **steps > limits.max_steps {
+            Err(NativeFailure::StepBudget)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn arg_str(args: &[Value], i: usize) -> Result<Rc<str>, NativeFailure> {
+    match args.get(i) {
+        Some(Value::Str(s)) => Ok(Rc::clone(s)),
+        _ => Err(NativeFailure::ArgumentContract),
+    }
+}
+
+fn arg_error(args: &[Value], i: usize) -> Result<Rc<ErrorObj>, NativeFailure> {
+    match args.get(i) {
+        Some(Value::Error(e)) => Ok(Rc::clone(e)),
+        _ => Err(NativeFailure::ArgumentContract),
+    }
+}
+
+fn arg_handle(args: &[Value], i: usize, ty: u16) -> Result<Handle, NativeFailure> {
+    match args.get(i) {
+        Some(Value::Handle(h)) if h.ty == ty => Ok(*h),
+        _ => Err(NativeFailure::ArgumentContract),
+    }
+}
+
+fn int_of(n: u64) -> Value {
+    Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// `error(message: String) -> Error`.
+fn error_new(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    Ok(Value::Error(Rc::new(ErrorObj::new(arg_str(args, 0)?))))
+}
+
+/// `error_message(e: Error) -> String`.
+fn error_message(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    Ok(Value::Str(Rc::clone(arg_error(args, 0)?.message())))
+}
+
+/// `error_secondary_count(e: Error) -> Int` (stored secondaries).
+fn error_secondary_count(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    Ok(int_of(arg_error(args, 0)?.secondaries().len() as u64))
+}
+
+/// `error_omitted_count(e: Error) -> Int` (secondaries not stored because of a limit, at this node).
+fn error_omitted_count(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    Ok(int_of(u64::from(arg_error(args, 0)?.omitted())))
+}
+
+/// `error_secondary(e: Error, i: Int) -> Option<Error>`: `Some` of the `i`-th stored secondary, `None` out of range.
+fn error_secondary(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let e = arg_error(args, 0)?;
+    let Some(Value::Int(i)) = args.get(1) else {
+        return Err(NativeFailure::ArgumentContract);
+    };
+    match usize::try_from(*i)
+        .ok()
+        .and_then(|i| e.secondaries().get(i))
+    {
+        Some(s) => ctx.wrap(1, Some(Value::Error(Rc::clone(s)))),
+        None => ctx.wrap(0, None),
+    }
+}
+
+/// The host state of a conformance test resource: its name (for the scripted behavior and the output lines).
+struct TestResource {
+    name: Rc<str>,
+}
+
+fn write_line(ctx: &mut NativeCtx<'_>, line: &str) -> Result<(), NativeFailure> {
+    ctx.out
+        .write_all(line.as_bytes())
+        .and_then(|()| ctx.out.write_all(b"\n"))
+        .map_err(|_| NativeFailure::OutputWrite)
+}
+
+/// The shared acquisition protocol: reserve a slot first (no host effect); then acquire; on failure roll the
+/// reservation back; on success occupy the slot and issue the handle. `Err(None)` = table exhausted; `Err(Some(m))` =
+/// acquisition failed with message `m`.
+fn acquire(
+    ctx: &mut NativeCtx<'_>,
+    ty: u16,
+    name: &Rc<str>,
+    verb: &str,
+) -> Result<Result<Handle, Option<String>>, NativeFailure> {
+    let r = match ctx.handles.reserve() {
+        Ok(r) => r,
+        Err(_) => return Ok(Err(None)),
+    };
+    if name.contains("fail-open") {
+        ctx.handles.rollback(r);
+        return Ok(Err(Some(format!("cannot open {name}"))));
+    }
+    // The acquisition's observable effect (its output line) happens before the slot is occupied: a failed write
+    // rolls the reservation back, so no slot is ever occupied without its handle being issued.
+    if let Err(e) = write_line(ctx, &format!("{verb} {name}")) {
+        ctx.handles.rollback(r);
+        return Err(e);
+    }
+    let h = ctx.handles.occupy(
+        r,
+        ty,
+        Box::new(TestResource {
+            name: Rc::clone(name),
+        }),
+    );
+    Ok(Ok(h))
+}
+
+fn new_error(msg: &str) -> Value {
+    Value::Error(Rc::new(ErrorObj::new(Rc::from(msg))))
+}
+
+/// `test_open(name: String) -> Result<TestFile, Error>`.
+fn test_open(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let name = arg_str(args, 0)?;
+    match acquire(ctx, TEST_FILE, &name, "open")? {
+        Ok(h) => ctx.wrap(0, Some(Value::Handle(h))),
+        Err(None) => ctx.wrap(1, Some(new_error("resource table is full"))),
+        Err(Some(m)) => ctx.wrap(1, Some(new_error(&m))),
+    }
+}
+
+/// `test_open_opt(name: String) -> Option<TestFile>`.
+fn test_open_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let name = arg_str(args, 0)?;
+    match acquire(ctx, TEST_FILE, &name, "open")? {
+        Ok(h) => ctx.wrap(1, Some(Value::Handle(h))),
+        Err(_) => ctx.wrap(0, None),
+    }
+}
+
+/// `test_open_raw(name: String) -> TestFile`: exhaustion is a resource-limit termination, failure a controlled panic.
+fn test_open_raw(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let name = arg_str(args, 0)?;
+    match acquire(ctx, TEST_FILE, &name, "open")? {
+        Ok(h) => Ok(Value::Handle(h)),
+        Err(None) => Err(NativeFailure::ResourceTableExhausted),
+        Err(Some(_)) => Err(NativeFailure::AcquisitionFailed),
+    }
+}
+
+/// `test_write(f: TestFile, text: String) -> Result<Unit, Error>`: a stale handle is `Err("resource is closed")`.
+fn test_write(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let h = arg_handle(args, 0, TEST_FILE)?;
+    let text = arg_str(args, 1)?;
+    let name = match ctx.handles.get_mut(h) {
+        Ok(state) => match state.downcast_ref::<TestResource>() {
+            Some(r) => Rc::clone(&r.name),
+            None => return Err(NativeFailure::ArgumentContract),
+        },
+        Err(HandleFault::Stale | HandleFault::Exhausted) => {
+            return ctx.wrap(1, Some(new_error("resource is closed")));
+        }
+    };
+    if name.contains("fail-write") {
+        return ctx.wrap(1, Some(new_error(&format!("write failed: {name}"))));
+    }
+    write_line(ctx, &format!("write {name}: {text}"))?;
+    ctx.wrap(0, Some(Value::Unit))
+}
+
+/// `test_close(f: TestFile) -> Result<Unit, Error>` — the fallible disposer. The slot is invalidated before the host
+/// release; a stale handle is `Ok(())` and does nothing (at-most-once effective disposal).
+fn test_close(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    arg_handle(args, 0, TEST_FILE)?;
+    let Some(state) = ctx.disposing.take() else {
+        return ctx.wrap(0, Some(Value::Unit));
+    };
+    let name = state
+        .downcast_ref::<TestResource>()
+        .map(|r| Rc::clone(&r.name))
+        .ok_or(NativeFailure::ArgumentContract)?;
+    write_line(ctx, &format!("close {name}"))?;
+    if name.contains("fail-close") {
+        return ctx.wrap(1, Some(new_error(&format!("close failed: {name}"))));
+    }
+    ctx.wrap(0, Some(Value::Unit))
+}
+
+/// `test_lock(name: String) -> TestLock`.
+fn test_lock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let name = arg_str(args, 0)?;
+    match acquire(ctx, TEST_LOCK, &name, "lock")? {
+        Ok(h) => Ok(Value::Handle(h)),
+        Err(None) => Err(NativeFailure::ResourceTableExhausted),
+        Err(Some(_)) => Err(NativeFailure::AcquisitionFailed),
+    }
+}
+
+/// `test_lock_opt(name: String) -> Option<TestLock>`: `None` when the table is full or the acquisition fails.
+fn test_lock_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let name = arg_str(args, 0)?;
+    match acquire(ctx, TEST_LOCK, &name, "lock")? {
+        Ok(h) => ctx.wrap(1, Some(Value::Handle(h))),
+        Err(_) => ctx.wrap(0, None),
+    }
+}
+
+/// `test_touch(l: TestLock) -> Unit`: an infallible use of a resource; a stale handle is a controlled panic
+/// (`ResourceStale`).
+fn test_touch(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let h = arg_handle(args, 0, TEST_LOCK)?;
+    let name = match ctx.handles.get_mut(h) {
+        Ok(state) => state
+            .downcast_ref::<TestResource>()
+            .map(|r| Rc::clone(&r.name))
+            .ok_or(NativeFailure::ArgumentContract)?,
+        Err(_) => return Err(NativeFailure::ResourceStale),
+    };
+    write_line(ctx, &format!("touch {name}"))?;
+    Ok(Value::Unit)
+}
+
+/// `test_unlock(l: TestLock) -> Unit` — the infallible disposer; a stale handle does nothing.
+fn test_unlock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    arg_handle(args, 0, TEST_LOCK)?;
+    if let Some(state) = ctx.disposing.take() {
+        if let Some(r) = state.downcast_ref::<TestResource>() {
+            let name = Rc::clone(&r.name);
+            write_line(ctx, &format!("unlock {name}"))?;
+        }
+    }
+    Ok(Value::Unit)
+}
+
 /// `print(...)` per MILESTONE_0 §9.1: zero or more printable arguments (`Int`/`Float`/`Bool`/
 /// `String`), separated by a single space, terminated by a newline; `print()` writes an empty line.
 /// Deterministic, locale-independent formatting; returns `Unit`. A write failure is a controlled
 /// `NativeFailure::OutputWrite` (no uncontrolled Rust panic); bytes already written are not rolled
 /// back.
+#[cfg(test)]
 fn print_impl(
     args: &[Value],
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     out: &mut dyn Write,
 ) -> Result<Value, NativeFailure> {
-    for (i, a) in args.iter().enumerate() {
-        if i > 0 {
-            out.write_all(b" ")
-                .map_err(|_| NativeFailure::OutputWrite)?;
-        }
-        let s = format_printable(a, type_defs, instances)?;
-        out.write_all(s.as_bytes())
-            .map_err(|_| NativeFailure::OutputWrite)?;
-    }
-    out.write_all(b"\n")
-        .map_err(|_| NativeFailure::OutputWrite)?;
-    Ok(Value::Unit)
+    print_args(args, type_defs, instances, out, |_| Ok(()))
 }
 
 /// Canonical, locale-independent textual form of a **top-level** printable value (§9.1 / RFC-0003
@@ -187,21 +630,67 @@ fn print_impl(
 /// exactly as required). A top-level `String` is rendered **unquoted** (M0 behavior); `String`s
 /// **nested inside** a composite are quoted and escaped. A composite renders structurally via its
 /// module-local type definition. Bare `Unit` is not printable at top level (M0).
+#[cfg(test)]
 fn format_printable(
     v: &Value,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
 ) -> Result<String, NativeFailure> {
+    format_printable_weighted(v, type_defs, instances).map(|(s, _)| s)
+}
+
+/// [`format_printable`], also returning the total weight of the `Error` values it rendered (top-level or nested), which
+/// the caller charges as execution steps.
+fn format_printable_weighted(
+    v: &Value,
+    type_defs: &[TypeDef],
+    instances: &[ClosedEntry],
+) -> Result<(String, u64), NativeFailure> {
+    let mut work = PrintWork::default();
+    let mut buf = String::new();
     match v {
-        Value::Str(s) => Ok(s.to_string()), // top-level string: unquoted (M0)
-        Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
-        _ => {
-            let mut buf = String::new();
-            let mut work: u64 = 0;
-            format_nested(v, type_defs, instances, 0, &mut work, &mut buf)?;
-            Ok(buf)
+        Value::Str(s) => buf.push_str(s), // top-level string: unquoted (M0)
+        Value::Unit => return Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
+        // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget.
+        Value::Error(e) => {
+            precharge_error(e, &mut work)?;
+            render_error(e, 0, &mut buf)?;
         }
+        _ => format_nested(v, type_defs, instances, 0, &mut work, &mut buf)?,
     }
+    Ok((buf, work.error_weight))
+}
+
+/// The per-argument print work: rendered units (bounded by `MAX_PRINT_WORK`) and the weight of the `Error` values met.
+#[derive(Default)]
+struct PrintWork {
+    units: u64,
+    error_weight: u64,
+}
+
+/// Writes the arguments separated by one space and a final newline, one argument at a time: each is formatted (its
+/// work bounded by `MAX_PRINT_WORK`), then `charge` receives the weight of the `Error` values it contains (top-level or
+/// nested) before it is written. Only one argument's text is held at a time.
+fn print_args(
+    args: &[Value],
+    type_defs: &[TypeDef],
+    instances: &[ClosedEntry],
+    out: &mut dyn Write,
+    mut charge: impl FnMut(u64) -> Result<(), NativeFailure>,
+) -> Result<Value, NativeFailure> {
+    for (i, a) in args.iter().enumerate() {
+        let (s, weight) = format_printable_weighted(a, type_defs, instances)?;
+        charge(weight)?;
+        if i > 0 {
+            out.write_all(b" ")
+                .map_err(|_| NativeFailure::OutputWrite)?;
+        }
+        out.write_all(s.as_bytes())
+            .map_err(|_| NativeFailure::OutputWrite)?;
+    }
+    out.write_all(b"\n")
+        .map_err(|_| NativeFailure::OutputWrite)?;
+    Ok(Value::Unit)
 }
 
 /// Append the **nested** textual form of a value (recursive). Strings are quoted+escaped; composites
@@ -212,14 +701,14 @@ fn format_nested(
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     depth: u32,
-    work: &mut u64,
+    work: &mut PrintWork,
     buf: &mut String,
 ) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
     }
-    *work += 1;
-    if *work > MAX_PRINT_WORK {
+    work.units += 1;
+    if work.units > MAX_PRINT_WORK {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     match v {
@@ -230,6 +719,19 @@ fn format_nested(
         Value::Unit => buf.push_str("()"),
         // A cell is never printed (verified); defensively, a controlled failure.
         Value::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
+        // A handle is not printable (verified); defensively, a controlled failure.
+        Value::Handle(h) => {
+            return Err(NativeFailure::NotPrintable {
+                found: ValTy::Handle(h.ty),
+            })
+        }
+        // A nested `Error` renders as `Error(…)`, precharged against the same per-call work.
+        Value::Error(e) => {
+            precharge_error(e, work)?;
+            buf.push_str("Error(");
+            render_error(e, depth + 1, buf)?;
+            buf.push(')');
+        }
         Value::Func(fv) => {
             // An opaque rendering from the static type only: `<fn(P…) -> R>`. No address, captured state,
             // function name or instance distinction is shown.
@@ -312,7 +814,7 @@ fn render_func_type(
     type_defs: &[TypeDef],
     entries: &[ClosedEntry],
     depth: u32,
-    work: &mut u64,
+    work: &mut PrintWork,
     buf: &mut String,
 ) -> Result<(), NativeFailure> {
     let f = entries
@@ -339,14 +841,14 @@ fn render_closed_arg(
     type_defs: &[TypeDef],
     entries: &[ClosedEntry],
     depth: u32,
-    work: &mut u64,
+    work: &mut PrintWork,
     buf: &mut String,
 ) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
     }
-    *work += 1;
-    if *work > MAX_PRINT_WORK {
+    work.units += 1;
+    if work.units > MAX_PRINT_WORK {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     match a {
@@ -383,6 +885,139 @@ fn render_closed_arg(
     Ok(())
 }
 
+/// Precharges the rendering of an `Error` against the per-call print work **before** anything is formatted (v6):
+/// `weight + text_bytes + 16 × weight` — its nodes with multiplicity, its message bytes with multiplicity, and sixteen
+/// units per node for the separators and the omitted marker. Exceeding `MAX_PRINT_WORK` is the controlled
+/// `FormatLimitExceeded` with no partial rendering of that value. The sum saturates instead of wrapping: a saturated
+/// operand (a `text_bytes` that reached `u64::MAX`) makes the sum `u64::MAX`, which exceeds the limit, so saturation
+/// always fails closed. The formula is a **work** budget, not an exact bound on the bytes written: a node's separators
+/// and omitted marker can take more than sixteen bytes (at most `9 + 2 + 22 = 33`), so the rendered text of an accepted
+/// `Error` is at most `text_bytes + 33 × weight` bytes, not `MAX_PRINT_WORK`.
+fn precharge_error(e: &ErrorObj, work: &mut PrintWork) -> Result<(), NativeFailure> {
+    work.units = work.units.saturating_add(error_charge(e));
+    work.error_weight = work.error_weight.saturating_add(e.weight());
+    if work.units > MAX_PRINT_WORK {
+        return Err(NativeFailure::FormatLimitExceeded);
+    }
+    Ok(())
+}
+
+/// The presentation work charge of an `Error` — `weight + text bytes + 16 × weight`, saturating (a saturated charge
+/// exceeds every budget) — the single definition used by the `print` precharge and by panic-report admission.
+fn error_charge(e: &ErrorObj) -> u64 {
+    e.weight()
+        .saturating_add(e.text_bytes())
+        .saturating_add(e.weight().saturating_mul(16))
+}
+
+/// Renders an `Error` at nesting depth `depth`: its message, then ` (also: s1; s2)` for its stored secondaries and
+/// ` (and N more)` for omitted ones. The secondaries are rendered in order, each the same way, by an explicit walk
+/// instead of recursion: `path` holds one frame per open `Error` (the node and the index of its next secondary).
+/// A secondary deeper than `MAX_PRINT_DEPTH` is `FormatLimitExceeded` before it is entered, so `path` never holds
+/// more than `MAX_PRINT_DEPTH + 1 - depth` frames; it is allocated once with at most that capacity (129 frames of
+/// two words), a fixed temporary independent of the value's size. The rendering work was precharged (one frame per
+/// node met, at most `weight`). On failure `buf` holds a partial rendering that the callers discard.
+fn render_error(e: &ErrorObj, depth: u32, buf: &mut String) -> Result<(), NativeFailure> {
+    if depth > MAX_PRINT_DEPTH {
+        return Err(NativeFailure::FormatLimitExceeded);
+    }
+    let max_frames = (MAX_PRINT_DEPTH - depth) as usize + 1;
+    let cap = usize::try_from(e.weight()).map_or(max_frames, |w| w.min(max_frames));
+    let mut path: Vec<(&ErrorObj, usize)> = Vec::with_capacity(cap);
+    buf.push_str(e.message());
+    path.push((e, 0));
+    while let Some(top) = path.last_mut() {
+        let (node, next) = *top;
+        if let Some(child) = node.secondaries().get(next) {
+            top.1 = next + 1;
+            // The open frames are the child's ancestors: it is at depth `depth + path.len()`.
+            if path.len() >= max_frames {
+                return Err(NativeFailure::FormatLimitExceeded);
+            }
+            buf.push_str(if next == 0 { " (also: " } else { "; " });
+            buf.push_str(child.message());
+            path.push((child, 0));
+        } else {
+            if !node.secondaries().is_empty() {
+                buf.push(')');
+            }
+            if node.omitted() > 0 {
+                buf.push_str(" (and ");
+                buf.push_str(&node.omitted().to_string());
+                buf.push_str(" more)");
+            }
+            path.pop();
+        }
+    }
+    Ok(())
+}
+
+/// Length in bytes of the fallback's message prefix: the first `REPORT_MESSAGE_PREFIX` bytes of the message, cut back
+/// to a character boundary so the prefix stays valid UTF-8.
+const REPORT_MESSAGE_PREFIX: usize = 256;
+
+/// The aggregate presentation budget of one panic report (v6): `MAX_PRINT_WORK` work units shared by every `Error` the
+/// report expands in full, in report order. It is a host-side diagnostic budget, separate from the execution step
+/// budget, and it is never reset during a report. An `Error` whose charge does not fit the remaining budget is shown in
+/// the bounded fallback form, which does not draw on it.
+#[derive(Debug)]
+pub struct ReportBudget {
+    remaining: u64,
+}
+
+impl ReportBudget {
+    /// A fresh budget for one report: `MAX_PRINT_WORK` units.
+    #[must_use]
+    pub fn new() -> Self {
+        ReportBudget {
+            remaining: MAX_PRINT_WORK,
+        }
+    }
+
+    /// The units left.
+    #[must_use]
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+}
+
+impl Default for ReportBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Renders an `Error` for a panic report (v6), deterministically and within `budget`. The full rendering is admitted
+/// only if its charge — the print charge `weight + text bytes + 16 × weight`, with saturating arithmetic, so a saturated
+/// charge never fits — is at most what `budget` has left; the charge is deducted before the rendering. Otherwise, or
+/// when the `Error` is nested deeper than the print depth limit, the fallback is shown: the first 256 bytes of its
+/// message, cut back to a character boundary, with its weight and its byte total (a saturated total as "at least").
+/// The fallback is bounded on its own (at most 256 message bytes and two decimal numbers) and does not use the budget.
+/// This rendering has no recoverable failure path; an admitted rendering is at most `charge + 16 × weight` bytes.
+#[must_use]
+pub fn render_error_for_report(e: &ErrorObj, budget: &mut ReportBudget) -> String {
+    let charge = error_charge(e);
+    if charge <= budget.remaining {
+        budget.remaining -= charge;
+        let mut buf = String::new();
+        if render_error(e, 0, &mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let msg: &str = e.message();
+    let mut cut = msg.len().min(REPORT_MESSAGE_PREFIX);
+    while !msg.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let bytes = e.text_bytes();
+    let qualifier = if bytes == u64::MAX { "at least " } else { "" };
+    format!(
+        "{}… (error too large to render: weight {}, {qualifier}{bytes} bytes)",
+        &msg[..cut],
+        e.weight(),
+    )
+}
+
 /// Append a `String` in quoted, escaped form (`"..."`), for a string nested inside a composite.
 fn push_quoted(s: &str, buf: &mut String) {
     buf.push('"');
@@ -412,6 +1047,688 @@ mod tests {
         Ok(String::from_utf8(buf).unwrap())
     }
 
+    /// An error whose message has `len` bytes.
+    fn error_of_len(len: usize) -> Value {
+        Value::Error(Rc::new(ErrorObj::new(Rc::from("m".repeat(len).as_str()))))
+    }
+
+    #[test]
+    fn error_print_precharge_is_exact_at_the_work_limit() {
+        // A single error costs `weight + text_bytes + 16 × weight` = 17 + len work units, charged before anything is
+        // written: exactly `MAX_PRINT_WORK` prints; one more unit fails with no output at all.
+        let at = (MAX_PRINT_WORK - 17) as usize;
+        let mut buf = Vec::new();
+        print_impl(&[error_of_len(at - 1)], &[], &[], &mut buf).unwrap();
+        assert_eq!(buf.len(), at); // the message and the newline
+        buf.clear();
+        print_impl(&[error_of_len(at)], &[], &[], &mut buf).unwrap();
+        assert_eq!(buf.len(), at + 1);
+        buf.clear();
+        assert_eq!(
+            print_impl(&[error_of_len(at + 1)], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty(), "no partial output for the value");
+    }
+
+    /// Measurements of the `Error` representation (run explicitly: `cargo test -p pura-vm --release -- --ignored
+    /// error_measurements --nocapture`). Prints sizes and timings; asserts nothing about time.
+    #[test]
+    #[ignore = "measurement, run on demand"]
+    fn error_measurements() {
+        use std::time::Instant;
+        println!(
+            "size_of::<ErrorObj>() = {}",
+            std::mem::size_of::<ErrorObj>()
+        );
+        println!(
+            "per node (Rc header + ErrorObj, excluding message bytes and secondary vectors) = {}",
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<ErrorObj>()
+        );
+        let leaf = Rc::new(ErrorObj::new(Rc::from("s")));
+        for (s, limit) in [
+            (0usize, 64u32),
+            (63, 64),
+            (64, 64),
+            (4095, 4096),
+            (4096, 4096),
+        ] {
+            let mut p = Rc::new(ErrorObj::new(Rc::from("p")));
+            for _ in 0..s {
+                p = Rc::new(ErrorObj::append(&p, &leaf, 4096, 1 << 20));
+            }
+            let n = 1000;
+            let t = Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(ErrorObj::append(&p, &leaf, limit, 1 << 20));
+            }
+            println!(
+                "append at s = {s} (limit {limit}): {:.3} us",
+                t.elapsed().as_secs_f64() * 1e6 / f64::from(n)
+            );
+        }
+        let mut dag = Rc::new(ErrorObj::new(Rc::from("x".repeat(1 << 20).as_str())));
+        for _ in 0..20 {
+            dag = Rc::new(ErrorObj::append(&dag, &dag, 64, 1 << 20));
+        }
+        let mut chain = Rc::new(ErrorObj::new(Rc::from("leaf")));
+        for _ in 1..(1u64 << 20) {
+            chain = Rc::new(ErrorObj::append(
+                &Rc::new(ErrorObj::new(Rc::from("n"))),
+                &chain,
+                1,
+                1 << 20,
+            ));
+        }
+        for (what, e) in [
+            ("maximal-weight DAG (1 MiB message)", &dag),
+            ("maximal chain", &chain),
+        ] {
+            let v = Value::Error(Rc::clone(e));
+            let t = Instant::now();
+            for _ in 0..1000 {
+                let mut buf = Vec::new();
+                let _ =
+                    std::hint::black_box(print_impl(std::slice::from_ref(&v), &[], &[], &mut buf));
+            }
+            println!(
+                "print of {what}, 1000 attempts: {:.3} ms total",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        // The largest single error the print work limit accepts (17 + len = MAX_PRINT_WORK), rendered 100 times.
+        let near = Value::Error(Rc::new(ErrorObj::new(Rc::from(
+            "m".repeat((MAX_PRINT_WORK - 17) as usize).as_str(),
+        ))));
+        let t = Instant::now();
+        for _ in 0..100 {
+            let mut buf = Vec::new();
+            print_impl(std::slice::from_ref(&near), &[], &[], &mut buf).expect("accepted");
+            std::hint::black_box(buf);
+        }
+        println!(
+            "print of the largest accepted error (1 MiB - 17 bytes), 100 renderings: {:.3} ms total",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        let t = Instant::now();
+        drop(chain);
+        println!(
+            "drop of the maximal chain: {:.3} ms",
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
+    #[test]
+    fn a_maximal_dag_sharing_a_long_message_is_rejected_before_rendering() {
+        // 2^20-weight DAG built by repeated self-appends of one error with a 1 MiB message: its precharge exceeds the
+        // work limit at once, so every print attempt (here 1000) fails in constant time, writing nothing.
+        let big = Rc::new(ErrorObj::new(Rc::from("x".repeat(1 << 20).as_str())));
+        let mut d = Rc::clone(&big);
+        for _ in 0..20 {
+            d = Rc::new(ErrorObj::append(&d, &d, 64, 1 << 20));
+        }
+        assert_eq!(d.weight(), 1 << 20);
+        assert_eq!(d.text_bytes(), 1u64 << 40);
+        let v = Value::Error(d);
+        for _ in 0..1000 {
+            let mut buf = Vec::new();
+            assert_eq!(
+                print_impl(std::slice::from_ref(&v), &[], &[], &mut buf),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+            assert!(buf.is_empty());
+        }
+        // The report rendering of the same value is bounded: the first 256 bytes of the message and the sizes.
+        let Value::Error(e) = &v else { unreachable!() };
+        let r = render_error_for_report(e, &mut ReportBudget::new());
+        assert!(r.len() < 400, "{}", r.len());
+        assert!(r.contains("1048576"), "{r}");
+    }
+
+    /// The recursive definition of the `Error` rendering (test oracle for the iterative renderer): `None` past the
+    /// depth limit.
+    fn reference_render(e: &ErrorObj, depth: u32) -> Option<String> {
+        if depth > MAX_PRINT_DEPTH {
+            return None;
+        }
+        let mut s = e.message().to_string();
+        if !e.secondaries().is_empty() {
+            s.push_str(" (also: ");
+            for (i, c) in e.secondaries().iter().enumerate() {
+                if i > 0 {
+                    s.push_str("; ");
+                }
+                s.push_str(&reference_render(c, depth + 1)?);
+            }
+            s.push(')');
+        }
+        if e.omitted() > 0 {
+            s.push_str(&format!(" (and {} more)", e.omitted()));
+        }
+        Some(s)
+    }
+
+    fn err(msg: &str) -> Rc<ErrorObj> {
+        Rc::new(ErrorObj::new(Rc::from(msg)))
+    }
+
+    fn append(p: &Rc<ErrorObj>, s: &Rc<ErrorObj>, max_secondaries: u32) -> Rc<ErrorObj> {
+        Rc::new(ErrorObj::append(p, s, max_secondaries, 1 << 20))
+    }
+
+    /// A chain of `levels` errors (`levels - 1` nesting steps): `e0 (also: e1 (also: …))`.
+    fn chain(levels: u32) -> Rc<ErrorObj> {
+        let mut c = err(&format!("e{}", levels - 1));
+        for i in (0..levels - 1).rev() {
+            c = append(&err(&format!("e{i}")), &c, 64);
+        }
+        c
+    }
+
+    fn render(e: &ErrorObj, depth: u32) -> Result<String, NativeFailure> {
+        let mut buf = String::new();
+        render_error(e, depth, &mut buf).map(|()| buf)
+    }
+
+    #[test]
+    fn the_iterative_rendering_matches_the_recursive_definition() {
+        // Order of secondaries, separators, omitted markers (with and without stored secondaries), shared subterms
+        // rendered at each occurrence, empty messages and non-ASCII text.
+        let a = err("a");
+        let b = append(&err("b"), &err("b1"), 64);
+        let b = append(&b, &err("b2"), 64);
+        let full = append(&err("q"), &err("x"), 1);
+        let full = append(&full, &err("y"), 1); // omitted: stores nothing new
+        let full = append(&full, &err("z"), 1);
+        let only_omitted = append(&err("o"), &a, 0);
+        let mut p = append(&err("p€"), &a, 64);
+        for s in [&b, &full, &only_omitted, &a, &err("")] {
+            p = append(&p, s, 64);
+        }
+        let shared = append(&p, &p, 64);
+        for (e, expected) in [
+            (&a, "a"),
+            (&full, "q (also: x) (and 2 more)"),
+            (&only_omitted, "o (and 1 more)"),
+            (
+                &p,
+                "p€ (also: a; b (also: b1; b2); q (also: x) (and 2 more); o (and 1 more); a; )",
+            ),
+        ] {
+            assert_eq!(render(e, 0).unwrap(), expected);
+        }
+        for e in [&a, &b, &full, &only_omitted, &p, &shared, &chain(129)] {
+            for depth in [0, 1, 64, 127, 128, 129] {
+                assert_eq!(
+                    render(e, depth).ok(),
+                    reference_render(e, depth),
+                    "depth {depth}"
+                );
+            }
+        }
+        // A large omitted count is written in full.
+        let many = Rc::new(ErrorObj::from_parts_for_test(
+            Rc::from("m"),
+            vec![],
+            u32::MAX,
+            1,
+            1,
+        ));
+        assert_eq!(render(&many, 0).unwrap(), "m (and 4294967295 more)");
+    }
+
+    #[test]
+    fn error_nesting_depth_boundaries_are_exact() {
+        // A top-level error is at depth 0 and each secondary one deeper: 129 levels (depths 0..=128) render, 130 do
+        // not — for `print` (no output) and for the report (which falls back to the bounded form).
+        let at = chain(MAX_PRINT_DEPTH + 1);
+        let over = chain(MAX_PRINT_DEPTH + 2);
+        let printed = print_to_string(&[Value::Error(Rc::clone(&at))]).unwrap();
+        assert!(printed.starts_with("e0 (also: e1 (also: "), "{printed}");
+        assert!(printed.ends_with(&format!("e128{})\n", ")".repeat(127))));
+        let mut buf = Vec::new();
+        assert_eq!(
+            print_impl(&[Value::Error(Rc::clone(&over))], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty(), "no partial output");
+        assert_eq!(
+            render_error_for_report(&at, &mut ReportBudget::new()),
+            printed.trim_end()
+        );
+        assert_eq!(
+            render_error_for_report(&over, &mut ReportBudget::new()),
+            format!(
+                "e0… (error too large to render: weight 130, {} bytes)",
+                over.text_bytes()
+            )
+        );
+        // A rendering that starts deeper (an `Error` nested in a composite starts one below the composite) has
+        // correspondingly fewer levels.
+        assert!(render(&chain(2), MAX_PRINT_DEPTH - 1).is_ok());
+        assert_eq!(
+            render(&chain(2), MAX_PRINT_DEPTH),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(render(&chain(1), MAX_PRINT_DEPTH).is_ok());
+        assert_eq!(
+            render(&chain(1), MAX_PRINT_DEPTH + 1),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+    }
+
+    /// `Status::On(Status::On(… Error …))`: an `Error` under `levels` composite layers.
+    fn nested_in_composites(
+        levels: u32,
+        e: &Rc<ErrorObj>,
+    ) -> (Value, Vec<TypeDef>, Vec<ClosedEntry>) {
+        use crate::heap::Obj;
+        use crate::value::Composite;
+        use pura_bytecode::EnumVariant;
+        let defs = vec![TypeDef::Enum {
+            name: "W".to_string(),
+            params: vec![],
+            variants: vec![EnumVariant {
+                name: "On".to_string(),
+                payloads: vec![TypeExpr::Prim(PrimTy::Error)],
+            }],
+            intrinsic: None,
+        }];
+        let instances = vec![ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![],
+        })];
+        let mut v = Value::Error(Rc::clone(e));
+        for _ in 0..levels {
+            v = Value::Composite(Composite {
+                type_idx: 0,
+                variant: 0,
+                obj: Obj::new(vec![v]),
+            });
+        }
+        (v, defs, instances)
+    }
+
+    #[test]
+    fn errors_nested_in_composites_share_the_depth_limit() {
+        // Under `k` composite layers an `Error` starts at depth `k + 1`: with `k = 126` a two-level chain reaches
+        // depth 128 (accepted); one more layer, or one more level, is rejected with no output.
+        for (layers, levels, accepted) in [
+            (126, 2, true),
+            (127, 2, false),
+            (126, 3, false),
+            (127, 1, true),
+        ] {
+            let (v, defs, inst) = nested_in_composites(layers, &chain(levels));
+            let mut buf = Vec::new();
+            let r = print_impl(std::slice::from_ref(&v), &defs, &inst, &mut buf);
+            if accepted {
+                assert_eq!(r, Ok(Value::Unit), "{layers}/{levels}");
+                let s = String::from_utf8(buf).unwrap();
+                assert!(s.starts_with("W::On(W::On("), "{s}");
+                assert!(s.contains("Error(e0"), "{s}");
+            } else {
+                assert_eq!(
+                    r,
+                    Err(NativeFailure::FormatLimitExceeded),
+                    "{layers}/{levels}"
+                );
+                assert!(buf.is_empty());
+            }
+        }
+    }
+
+    /// The number of bytes the rendering of `e` produces, computed from its structure.
+    fn rendered_len(e: &ErrorObj) -> u64 {
+        let mut n = e.message().len() as u64;
+        if !e.secondaries().is_empty() {
+            n += 9 + 2 * (e.secondaries().len() as u64 - 1);
+            n += e.secondaries().iter().map(|c| rendered_len(c)).sum::<u64>();
+        }
+        if e.omitted() > 0 {
+            n += 12 + e.omitted().to_string().len() as u64;
+        }
+        n
+    }
+
+    #[test]
+    fn the_largest_accepted_shared_dag_renders_in_full() {
+        // A DAG of weight 2^k built from one shared leaf: cost = 17 × 2^k + 2^k × len. With k = 12 (weight 4096) and a
+        // leaf message of len bytes, the cost is exactly MAX_PRINT_WORK when 4096 × (17 + len) = 2^20, i.e. len = 239.
+        let build = |len: usize| {
+            let mut d = err(&"m".repeat(len));
+            for _ in 0..12 {
+                d = append(&d, &d, 64);
+            }
+            d
+        };
+        let at = build(239);
+        assert_eq!(at.weight(), 4096);
+        assert_eq!(17 * at.weight() + at.text_bytes(), MAX_PRINT_WORK);
+        let mut buf = Vec::new();
+        print_impl(&[Value::Error(Rc::clone(&at))], &[], &[], &mut buf).unwrap();
+        // The expanded rendering is written in full: text bytes plus at most 33 bytes of separators and markers per
+        // node.
+        assert_eq!(buf.len() as u64, rendered_len(&at) + 1);
+        assert!(rendered_len(&at) <= at.text_bytes() + 33 * at.weight());
+        assert_eq!(
+            render_error_for_report(&at, &mut ReportBudget::new()).len() as u64,
+            rendered_len(&at)
+        );
+        // One more message byte per node exceeds the budget: no output, and the report falls back.
+        let over = build(240);
+        buf.clear();
+        assert_eq!(
+            print_impl(&[Value::Error(Rc::clone(&over))], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty());
+        assert!(render_error_for_report(&over, &mut ReportBudget::new())
+            .contains("error too large to render: weight 4096, 983040 bytes"));
+    }
+
+    #[test]
+    fn separators_and_omitted_markers_can_exceed_sixteen_bytes_per_node() {
+        // Each node of a chain stores one secondary and has omitted ones: 9 + 22 bytes of markup per node with a
+        // ten-digit omitted count, all charged as 17 units. Rendered bytes stay within text + 33 × weight.
+        let mut c = Rc::new(ErrorObj::from_parts_for_test(
+            Rc::from(""),
+            vec![],
+            u32::MAX,
+            1,
+            0,
+        ));
+        for _ in 0..100 {
+            let w = c.weight() + 1;
+            c = Rc::new(ErrorObj::from_parts_for_test(
+                Rc::from(""),
+                vec![c],
+                u32::MAX,
+                w,
+                0,
+            ));
+        }
+        let s = render(&c, 0).unwrap();
+        assert_eq!(s.len() as u64, rendered_len(&c));
+        assert!(
+            s.len() as u64 > 17 * c.weight(),
+            "{} bytes for weight {}",
+            s.len(),
+            c.weight()
+        );
+        assert!(s.len() as u64 <= c.text_bytes() + 33 * c.weight());
+    }
+
+    #[test]
+    fn oversized_errors_are_rejected_repeatedly_without_expansion() {
+        // A shared DAG whose expansion is 2^40 message bytes: every print attempt and every report rendering is
+        // rejected by the precharge (constant time), and every report rendering is the bounded fallback.
+        let mut d = err(&"x".repeat(1 << 20));
+        for _ in 0..20 {
+            d = append(&d, &d, 64);
+        }
+        let v = Value::Error(Rc::clone(&d));
+        for _ in 0..1000 {
+            let mut buf = Vec::new();
+            assert_eq!(
+                print_impl(std::slice::from_ref(&v), &[], &[], &mut buf),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+            assert!(buf.is_empty());
+            let r = render_error_for_report(&d, &mut ReportBudget::new());
+            assert_eq!(
+                r,
+                format!(
+                    "{}… (error too large to render: weight 1048576, 1099511627776 bytes)",
+                    "x".repeat(256)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_report_fallback_cuts_the_message_on_a_character_boundary() {
+        // The fallback shows at most 256 bytes of the message, cut back to a character boundary: the result is valid
+        // UTF-8 (a `String`) and the prefix is the longest one that fits.
+        let big = err(&"x".repeat(1 << 20)); // makes any error it is appended to too large
+        let cases: [(String, usize); 7] = [
+            ("a".repeat(10), 10),
+            ("a".repeat(256), 256),
+            ("a".repeat(257), 256),
+            (format!("{}é", "a".repeat(255)), 255), // 2-byte char across the cut
+            (format!("{}é", "a".repeat(254)), 256), // ends exactly at the cut
+            (format!("{}€", "a".repeat(254)), 254), // 3-byte char across the cut
+            (format!("{}😀", "a".repeat(253)), 253), // 4-byte char across the cut
+        ];
+        for (msg, prefix) in cases {
+            let e = append(&err(&msg), &big, 64);
+            let r = render_error_for_report(&e, &mut ReportBudget::new());
+            let expected = format!(
+                "{}… (error too large to render: weight 2, {} bytes)",
+                &msg[..prefix],
+                msg.len() + (1 << 20)
+            );
+            assert_eq!(r, expected, "message of {} bytes", msg.len());
+        }
+    }
+
+    #[test]
+    fn a_saturated_byte_total_fails_closed_and_is_reported_as_a_lower_bound() {
+        let sat = Rc::new(ErrorObj::from_parts_for_test(
+            Rc::from("s"),
+            vec![],
+            0,
+            1,
+            u64::MAX,
+        ));
+        // Appending saturates (never wraps).
+        let more = append(&err("p"), &sat, 64);
+        assert_eq!(more.text_bytes(), u64::MAX);
+        assert_eq!(more.weight(), 2);
+        // The precharge fails closed, with or without other work already charged.
+        for e in [&sat, &more] {
+            let mut work = PrintWork::default();
+            assert_eq!(
+                precharge_error(e, &mut work),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+            assert_eq!(work.units, u64::MAX);
+            let mut work = PrintWork {
+                units: MAX_PRINT_WORK,
+                error_weight: 0,
+            };
+            assert_eq!(
+                precharge_error(e, &mut work),
+                Err(NativeFailure::FormatLimitExceeded)
+            );
+        }
+        // A saturated weight term fails closed too.
+        let heavy = ErrorObj::from_parts_for_test(Rc::from("h"), vec![], 0, u64::MAX, 0);
+        assert_eq!(
+            precharge_error(&heavy, &mut PrintWork::default()),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        // print rejects with no output; the report shows the saturated total as a lower bound, never as exact.
+        let mut buf = Vec::new();
+        assert_eq!(
+            print_impl(&[Value::Error(Rc::clone(&more))], &[], &[], &mut buf),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+        assert!(buf.is_empty());
+        assert_eq!(
+            render_error_for_report(&more, &mut ReportBudget::new()),
+            "p… (error too large to render: weight 2, at least 18446744073709551615 bytes)"
+        );
+        // One below saturation is shown as exact.
+        let near = ErrorObj::from_parts_for_test(Rc::from("n"), vec![], 0, 1, u64::MAX - 1);
+        assert!(render_error_for_report(&near, &mut ReportBudget::new())
+            .ends_with("weight 1, 18446744073709551614 bytes)"));
+    }
+
+    #[test]
+    fn deepest_error_renderings_run_on_the_minimum_supported_stack() {
+        // The supported minimum thread stack is 1 MiB (release) / 2 MiB (debug); run the deepest accepted shapes —
+        // a 129-level chain, and a chain under 126 composite layers — on 1 MiB, for print and for the report.
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let at = chain(MAX_PRINT_DEPTH + 1);
+                assert!(print_to_string(&[Value::Error(Rc::clone(&at))]).is_ok());
+                assert!(
+                    !render_error_for_report(&at, &mut ReportBudget::new()).contains("too large")
+                );
+                let (v, defs, inst) = nested_in_composites(126, &chain(2));
+                let mut buf = Vec::new();
+                print_impl(std::slice::from_ref(&v), &defs, &inst, &mut buf).unwrap();
+                assert!(render_error_for_report(
+                    &chain(MAX_PRINT_DEPTH + 2),
+                    &mut ReportBudget::new()
+                )
+                .contains("too large"));
+            })
+            .expect("spawn")
+            .join()
+            .expect("rendering completed on a 1 MiB stack");
+    }
+
+    /// The bound on one fallback rendering: 256 message bytes, the ellipsis and the metadata with two 20-digit numbers.
+    const FALLBACK_MAX: usize = 256
+        + "… (error too large to render: weight 18446744073709551615, at least 18446744073709551615 bytes)".len();
+
+    #[test]
+    fn a_report_shares_one_presentation_budget_across_its_errors() {
+        // One error that fits alone (600,017 units) is expanded once; the same error again no longer fits what is
+        // left, so it falls back — the budget is aggregate, never reset per error.
+        let big = err(&"b".repeat(600_000));
+        let mut budget = ReportBudget::new();
+        let first = render_error_for_report(&big, &mut budget);
+        assert_eq!(first.len(), 600_000);
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK - 600_017);
+        for _ in 0..1000 {
+            let again = render_error_for_report(&big, &mut budget);
+            assert!(
+                again.contains("error too large to render: weight 1, 600000 bytes"),
+                "{again}"
+            );
+            assert!(again.len() <= FALLBACK_MAX);
+        }
+        assert_eq!(
+            budget.remaining(),
+            MAX_PRINT_WORK - 600_017,
+            "fallbacks draw nothing"
+        );
+    }
+
+    #[test]
+    fn report_admission_is_exact_at_the_remaining_budget() {
+        // e1 costs MAX_PRINT_WORK − 1000 units, e2 exactly the 1000 left: both are expanded, leaving 0; e3, the cheapest
+        // possible error (an empty message: 17 units), then falls back.
+        let e1 = err(&"x".repeat((MAX_PRINT_WORK - 1000 - 17) as usize));
+        let e2 = err(&"y".repeat(1000 - 17));
+        let e3 = err("");
+        let mut budget = ReportBudget::new();
+        assert!(!render_error_for_report(&e1, &mut budget).contains("too large"));
+        assert_eq!(budget.remaining(), 1000);
+        assert_eq!(render_error_for_report(&e2, &mut budget), "y".repeat(983));
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(
+            render_error_for_report(&e3, &mut budget),
+            "… (error too large to render: weight 1, 0 bytes)"
+        );
+        // One unit short: e2 then falls back.
+        let mut budget = ReportBudget::new();
+        let _ = render_error_for_report(
+            &err(&"x".repeat((MAX_PRINT_WORK - 999 - 17) as usize)),
+            &mut budget,
+        );
+        assert_eq!(budget.remaining(), 999);
+        assert!(render_error_for_report(&e2, &mut budget).contains("too large"));
+        assert_eq!(budget.remaining(), 999);
+    }
+
+    #[test]
+    fn a_saturated_charge_is_never_admitted_and_costs_nothing() {
+        let sat = ErrorObj::from_parts_for_test(Rc::from("s"), vec![], 0, u64::MAX, u64::MAX);
+        let mut budget = ReportBudget::new();
+        let r = render_error_for_report(&sat, &mut budget);
+        assert_eq!(
+            r,
+            "s… (error too large to render: weight 18446744073709551615, at least 18446744073709551615 bytes)"
+        );
+        assert!(r.len() <= FALLBACK_MAX);
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK);
+        assert_eq!(render_error_for_report(&err("small"), &mut budget), "small");
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK - 22);
+        // Weight 1 with a saturated byte total: a wrapping sum would make the charge 16 and admit it; saturation keeps
+        // the charge at `u64::MAX`, so it falls back and the budget is untouched.
+        let one = ErrorObj::from_parts_for_test(Rc::from("w"), vec![], 0, 1, u64::MAX);
+        let before = budget.remaining();
+        assert_eq!(
+            render_error_for_report(&one, &mut budget),
+            "w… (error too large to render: weight 1, at least 18446744073709551615 bytes)"
+        );
+        assert_eq!(budget.remaining(), before);
+    }
+
+    #[test]
+    fn a_too_deep_error_falls_back_after_its_charge_is_deducted() {
+        // The charge is deducted before the rendering, which then finds the error deeper than the print limit.
+        let deep = chain(MAX_PRINT_DEPTH + 2);
+        let charge = 17 * deep.weight() + deep.text_bytes();
+        let mut budget = ReportBudget::new();
+        assert!(render_error_for_report(&deep, &mut budget)
+            .starts_with("e0… (error too large to render: weight 130"));
+        assert_eq!(budget.remaining(), MAX_PRINT_WORK - charge);
+    }
+
+    #[test]
+    fn print_and_report_use_the_same_error_charge() {
+        // For errors across the range — small, at the print limit, over it, saturated — the print precharge adds exactly
+        // the charge, and a report admits an error exactly when that charge fits and deducts exactly it.
+        let errors = vec![
+            err(""),
+            err("abc"),
+            chain(5),
+            err(&"m".repeat((MAX_PRINT_WORK - 17) as usize)),
+            err(&"m".repeat((MAX_PRINT_WORK - 16) as usize)),
+            Rc::new(ErrorObj::from_parts_for_test(
+                Rc::from("s"),
+                vec![],
+                0,
+                1,
+                u64::MAX,
+            )),
+            Rc::new(ErrorObj::from_parts_for_test(
+                Rc::from("w"),
+                vec![],
+                0,
+                u64::MAX,
+                0,
+            )),
+        ];
+        for e in &errors {
+            let c = error_charge(e);
+            assert_eq!(
+                c,
+                e.weight()
+                    .saturating_add(e.text_bytes())
+                    .saturating_add(e.weight().saturating_mul(16))
+            );
+            let mut work = PrintWork::default();
+            let _ = precharge_error(e, &mut work);
+            assert_eq!(work.units, c);
+            let mut budget = ReportBudget::new();
+            let r = render_error_for_report(e, &mut budget);
+            if c <= MAX_PRINT_WORK {
+                assert_eq!(budget.remaining(), MAX_PRINT_WORK - c);
+                assert!(!r.contains("too large"));
+            } else {
+                assert_eq!(budget.remaining(), MAX_PRINT_WORK);
+                assert!(r.contains("too large"));
+            }
+        }
+    }
+
     #[test]
     fn composite_printable_structural_form() {
         use crate::heap::Obj;
@@ -439,6 +1756,7 @@ mod tests {
                         payloads: vec![TypeExpr::Prim(PrimTy::Int)],
                     },
                 ],
+                intrinsic: None,
             },
         ];
         // v4: a composite's type_idx is its TypeInstanceId; map each via the module instance table
@@ -709,8 +2027,21 @@ mod tests {
         // unreachable, but the host enforces it defensively.
         let host = NativeHost::with_print();
         let mut sink = std::io::sink();
-        assert!(host.call(0, &[], &[], &[], &mut sink).is_some()); // print exists
-        assert!(host.call(5, &[], &[], &[], &mut sink).is_none()); // out of range → no silent success
+        let mut handles = HandleTable::new(0);
+        let limits = Limits::default();
+        let mut steps = 0;
+        let mut ctx = NativeCtx {
+            type_defs: &[],
+            instances: &[],
+            out: &mut sink,
+            ret: ValTy::Unit,
+            handles: &mut handles,
+            limits: &limits,
+            steps: &mut steps,
+            disposing: None,
+        };
+        assert!(host.call(0, &[], &mut ctx).is_some()); // print exists
+        assert!(host.call(5, &[], &mut ctx).is_none()); // out of range → no silent success
     }
 
     #[test]
@@ -723,7 +2054,7 @@ mod tests {
             reg.get(0),
             Some(&NativeSig {
                 arity: NativeArity::AtLeast(0),
-                ret: ValTy::Unit,
+                ret: NativeRet::Val(ValTy::Unit),
                 arg_caps: CapabilityBits::PRINTABLE,
             })
         );

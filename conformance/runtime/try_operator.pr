@@ -1,0 +1,54 @@
+// The `?` operator: propagation of `Err`/`None`, a different success type in the return, closures (exit the closure only),
+// generic bodies (symbolic error type), nested optionals, prefix/binary precedence, and the `let _` discard.
+fn parse(x: Int) -> Result<Int, String> {
+    if x < 0 { return Err("negative") }
+    return Ok(x)
+}
+fn double(x: Int) -> Result<Int, String> {
+    let v = parse(x)?
+    return Ok(v * 2)
+}
+fn as_text(x: Int) -> Result<String, String> {
+    let v = parse(x)?
+    if v > 9 { return Ok("big") }
+    return Ok("small")
+}
+fn half(x: Int) -> Option<Int> {
+    if x % 2 == 0 { return Some(x / 2) }
+    return None
+}
+fn quarter(x: Int) -> Option<Int> {
+    return Some(half(half(x)?)?)
+}
+fn neg(x: Int) -> Option<Int> {
+    return Some(-half(x)?)
+}
+fn sum<E>(a: Result<Int, E>, b: Result<Int, E>) -> Result<Int, E> {
+    return Ok(a? + b?)
+}
+fn inner(o: Option<Option<Int>>) -> Option<Int> {
+    let x = o??
+    return Some(x)
+}
+fn main() {
+    print(double(4))
+    print(double(-1))
+    print(as_text(12))
+    print(as_text(-3))
+    print(quarter(8))
+    print(quarter(6))
+    print(neg(4))
+    print(sum::<String>(Ok(1), Ok(2)))
+    print(sum::<String>(Ok(1), Err("b")))
+    print(inner(Some(Some(5))))
+    print(inner(Some(None)))
+    let f = fn(x: Int) -> Result<Int, String> {
+        let v = parse(x)?
+        return Ok(v + 100)
+    }
+    print(f(1))
+    print(f(-1))
+    let _ = parse(1)
+    let _ = parse(2)
+    print(_)
+}

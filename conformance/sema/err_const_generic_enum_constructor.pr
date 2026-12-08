@@ -1,0 +1,3 @@
+enum Opt<T> { None, Some(T) }
+const X = Opt::<Int>::None
+fn main() {}

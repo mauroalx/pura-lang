@@ -15,19 +15,17 @@ A correct, testable core that compiles to verified bytecode and runs on a regist
 integers and floats, `let`/`var`/`const`, functions and recursion, `if`/`while`, short-circuit
 operators, and `print`. Accepted and frozen as the foundation — not stable, not production-ready.
 
-## Alpha — Language-core maturation · **Planned** (architecture **adopted**; implementation **not started**)
+## Alpha — Language-core maturation · **In development**
 
-> The Alpha **architecture is ratified and adopted** (ADR-0024; see
-> [architecture/ALPHA_NORMATIVE_BASELINE.md](architecture/ALPHA_NORMATIVE_BASELINE.md) and the "Alpha subset"
-> sections of the relevant RFCs). **Adopted is not implemented:** no Alpha feature is implemented or conformant, and
-> implementation of the first batch (A1) has not begun.
+> The Alpha architecture is ratified (ADR-0024; see
+> [architecture/ALPHA_NORMATIVE_BASELINE.md](architecture/ALPHA_NORMATIVE_BASELINE.md)). Implemented capabilities are
+> EXPERIMENTAL; the [feature matrix](feature-matrix.md) gives the exact status of each.
 
-- Composite types: records and enums; a minimal, coherent generics subset (with direct generic function execution).
-- Modules and stable type identity.
-- Fallible-value core: public `Result`, sound optionals, deterministic cleanup (`using`/`defer`).
-- Collections and iterator adapters; essential standard library (strings, math, files, streams, env,
-  CLI, time).
-- First-class functions and closures.
+- **Available (EXPERIMENTAL):** records and enums with pattern matching; a minimal, coherent generics subset (with
+  direct generic function execution); first-class functions and closures.
+- **In development:** the fallible-value core — public `Result`/`Option`, `?`, deterministic cleanup (`using`/`defer`).
+- **Planned:** modules and stable type identity; collections and iterator adapters; essential standard library
+  (strings, math, files, streams, env, CLI, time).
 
 ## Beta — Real desktop applications · **Planned**
 

@@ -1,0 +1,10 @@
+// User declarations shadow the prelude names (with a warning): the program keeps its own meaning.
+enum Option { None, Some(Int) }
+fn Ok(x: Int) -> Int { return x + 1 }
+
+fn main() {
+    print(Option::Some(1))
+    print(Ok(1))
+    let r: Result<Int, Int> = Err(2)
+    print(r)
+}

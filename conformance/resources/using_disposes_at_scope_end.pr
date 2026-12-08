@@ -1,0 +1,32 @@
+// `using` acquires a resource for its body and disposes it when the body's scope ends, after the cleanups registered
+// in the body; a borrow passes the binding to a parameter of exactly its type.
+fn done() {}
+
+fn write_twice(f: TestFile) -> Result<Unit, Error> {
+    test_write(f, "one")?
+    test_write(f, "two")?
+    return Ok(done())
+}
+
+fn save(name: String) -> Result<Unit, Error> {
+    using f = test_open(name)? {
+        defer print("body cleanup")
+        write_twice(f)?
+    }
+    print("after using")
+    return Ok(done())
+}
+
+fn report(r: Result<Unit, Error>) {
+    match r {
+        Ok(u) => print("ok"),
+        Err(e) => print("err:", e),
+    }
+}
+
+fn main() {
+    report(save("data"))
+    using l = test_lock("guard") {
+        print("locked")
+    }
+}

@@ -1,0 +1,4 @@
+fn make() -> TestLock {
+    return test_lock("x")
+}
+fn main() {}

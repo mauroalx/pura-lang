@@ -1,0 +1,7 @@
+// A generic definition whose slot applies the prelude `Option` is emitted with it, even when nothing else mentions
+// `Option`.
+enum Wrap<T> { W(Option<T>) }
+
+fn main() {
+    print(1)
+}

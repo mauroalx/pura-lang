@@ -1,15 +1,15 @@
 #![no_main]
-//! Fuzz the execution boundary: decode arbitrary bytes, verify (standard registry), and execute any module
-//! the verifier accepts under tight runtime limits. Exercises generic execution (per-activation type
-//! environments, lookup-only resolution, ValueEq/ValueCmp) on verified modules. Must never panic/UB/OOM/
-//! hang — only controlled DecodeError/VerifyError/VmError.
+//! Fuzz the execution boundary: decode arbitrary bytes, verify against the conformance catalog (the standard
+//! natives plus the test-only resource natives and handle types), and execute any module the verifier accepts
+//! under tight runtime limits. Exercises generic execution, error values, cleanup entries and the handle table on
+//! verified modules. Must never panic/UB/OOM/hang — only controlled DecodeError/VerifyError/VmError.
 use libfuzzer_sys::fuzz_target;
 use pura_bytecode::{decode, verify};
 use pura_vm::{run, Limits, NativeHost};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(module) = decode(data) else { return };
-    let host = NativeHost::with_print();
+    let host = NativeHost::conformance();
     let reg = host.registry();
     let Ok(verified) = verify(&module, &reg) else { return };
     let limits = Limits {
@@ -19,6 +19,11 @@ fuzz_target!(|data: &[u8]| {
         max_total_registers: 16_384,
         max_eq_work: 20_000,
         max_resolve_work: 20_000,
+        max_cleanup_entries: 64,
+        max_error_secondaries: 8,
+        max_error_weight: 256,
+        max_report_secondaries: 8,
+        max_handle_slots: 8,
     };
     let _ = run(&verified, &host, &mut std::io::sink(), &limits);
 });

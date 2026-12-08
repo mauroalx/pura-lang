@@ -1,0 +1,11 @@
+// An infallible operation on a released resource is a controlled panic: the run unwinds (registered cleanups run)
+// and ends with exit status 1.
+fn main() {
+    defer print("cleanup runs")
+    using l = test_lock("t") {
+        test_touch(l)
+        test_unlock(l)
+        test_touch(l)
+        print("not reached")
+    }
+}

@@ -1,9 +1,9 @@
-//! Writes the format-v5 bytecode seed corpus for the fuzz targets into a directory.
+//! Writes the format-v6 bytecode seed corpus for the fuzz targets into a directory.
 //!
 //! Usage (from the repository root): `cargo run -p pura-cli --example fuzz_seeds -- <output directory>`
 //!
 //! The directory is created if needed; existing files with the same names are overwritten, nothing else
-//! is touched. The expected SHA-256 of every file is listed in `fuzz/seeds/v5-corpus.sha256`.
+//! is touched. The expected SHA-256 of every file is listed in `fuzz/seeds/v6-corpus.sha256`.
 
 mod corpus;
 
