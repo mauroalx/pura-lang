@@ -1042,7 +1042,7 @@ fn a_spelling_that_requires_a_directory_is_not_a_file_entry() {
         let want = if spelled.is_empty() {
             "the entry path is empty"
         } else {
-            "this spelling names a directory"
+            "this spelling requires a directory"
         };
         assert!(err.contains(want), "{spelled:?}: {err}");
     }
@@ -1160,4 +1160,60 @@ fn a_rejected_import_path_reads_no_file_through_the_cli() {
     fs::write(t.0.join("main.pr"), "import a.b\nfn main() {}\n").expect("write");
     let r = run(&t, "main.pr");
     assert!(r.err.contains("M0006"), "{}", r.err);
+}
+
+#[test]
+fn a_rejected_root_configuration_opens_no_library_root() {
+    // A repeated alias whose directories do not exist is the configuration error (M0010), not a failure to open the
+    // first one; and 300 roots (more packages than the resolver accepts) under a descriptor limit of 64 are refused as
+    // configuration before any root is opened — opening them would exhaust the descriptors first.
+    let t = Tree::new(&[
+        ("main.pr", "fn main() {\n    print(1)\n}\n"),
+        ("lib/k.pr", ""),
+    ]);
+    let r = run_args(&RunArgs {
+        path: t.path("main.pr").into(),
+        package_root: None,
+        roots: vec![
+            ("x".to_string(), PathBuf::from("/nonexistent-root")),
+            ("x".to_string(), PathBuf::from("/nonexistent-root")),
+        ],
+    });
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(r.err.contains("M0010"), "{}", r.err);
+    assert!(!r.err.contains("No such file"), "{}", r.err);
+    let mut cmd = format!(
+        "ulimit -n 64; exec '{}' run '{}'",
+        env!("CARGO_BIN_EXE_pura"),
+        t.path("main.pr")
+    );
+    for k in 0..300 {
+        cmd.push_str(&format!(" --root a{k}='{}'", t.path("lib")));
+    }
+    let o = std::process::Command::new("bash")
+        .args(["-c", &cmd])
+        .output()
+        .expect("spawn");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(exit::COMPILE_ERROR), "{err}");
+    assert!(
+        err.contains("M0010") && err.contains("packages exceed"),
+        "{err}"
+    );
+    assert!(!err.contains("Too many open files"), "{err}");
+    // Control: the same 300 roots under the same descriptor limit, but only 100 of them (a valid configuration), are
+    // opened and the program runs.
+    let mut cmd = format!(
+        "ulimit -n 256; exec '{}' run '{}'",
+        env!("CARGO_BIN_EXE_pura"),
+        t.path("main.pr")
+    );
+    for k in 0..100 {
+        cmd.push_str(&format!(" --root a{k}='{}'", t.path("lib")));
+    }
+    let o = std::process::Command::new("bash")
+        .args(["-c", &cmd])
+        .output()
+        .expect("spawn");
+    assert_eq!(o.stdout, b"1\n", "{}", String::from_utf8_lossy(&o.stderr));
 }

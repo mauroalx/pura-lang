@@ -349,7 +349,11 @@ pub fn compile_path_to_bytecode(args: &RunArgs, options: RunOptions) -> Result<V
     let c = compile_input(input, &args.path.to_string_lossy(), options);
     match c.low {
         Some(low) if !c.diags.has_errors() => {
-            pura_bytecode::encode(&low.module).map_err(|e| format!("encode: {e:?}"))
+            let bytes = pura_bytecode::encode(&low.module).map_err(|e| format!("encode: {e:?}"))?;
+            // The produced module must load: a module the decoder's default load limits would reject (too large, too
+            // many functions, too many name bytes, …) is reported instead of being returned.
+            ensure_loadable(&bytes, pura_bytecode::DecodeLimits::default())?;
+            Ok(bytes)
         }
         _ => {
             let mut text = Vec::new();
@@ -385,10 +389,12 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         || spelled.ends_with(b"/.")
         || spelled.ends_with(b"/..")
     {
-        return Err("the entry path must name a file; this spelling names a directory".to_string());
+        return Err(
+            "the entry path must name a file; this spelling requires a directory".to_string(),
+        );
     }
     let file = p.file_name().ok_or_else(|| {
-        "the entry path must name a file; this spelling names a directory".to_string()
+        "the entry path must name a file; this spelling requires a directory".to_string()
     })?;
     let sources = LinuxSources::acquire().map_err(|e| acquire_text(&e))?;
     let (root, display_root, rel) = match &args.package_root {
@@ -443,12 +449,24 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         source: Box::new(sources.package(&root)),
     }];
     let mut aliases = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // The whole library-root configuration is validated before any root is opened: if the resolver will reject it
+    // (an invalid or reserved alias, an alias given twice, more packages or aliases than its limits allow), no
+    // library root is acquired at all; each gets a source that is never read and the resolver reports the
+    // configuration (`module:M0010`).
+    let configuration_valid = {
+        let limits = ResolutionLimits::DEFAULT;
+        let mut seen = std::collections::HashSet::new();
+        let count = args.roots.len() as u64;
+        count.saturating_add(1) <= limits.max_packages
+            && count <= limits.max_aliases
+            && args.roots.iter().all(|(alias, _)| {
+                pura_modules::ids::is_valid_segment(alias)
+                    && alias != "std"
+                    && seen.insert(alias.as_str())
+            })
+    };
     for (alias, dir) in &args.roots {
-        // The configuration is validated before any root is opened: an alias the resolver will reject (invalid,
-        // reserved or repeated, `module:M0010`) gets a source that is never read, so its directory is not acquired.
-        let valid = pura_modules::ids::is_valid_segment(alias) && alias != "std";
-        let source: Box<dyn pura_modules::PackageSource> = if valid && seen.insert(alias.clone()) {
+        let source: Box<dyn pura_modules::PackageSource> = if configuration_valid {
             let lib_root = sources.root(dir).map_err(|e| {
                 format!(
                     "library root `{}`: {}",
@@ -485,6 +503,18 @@ fn path_input(args: &RunArgs) -> Result<ResolvedProgramInput, String> {
         packages,
         aliases,
     })
+}
+
+/// Checks that encoded bytecode loads under `limits` (decoding it), so that a producer never returns a module the
+/// supported decoder would reject.
+fn ensure_loadable(bytes: &[u8], limits: pura_bytecode::DecodeLimits) -> Result<(), String> {
+    pura_bytecode::decode_with_limits(bytes, &limits)
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "the compiled module exceeds the bytecode load limits and would not load: {e:?}"
+            )
+        })
 }
 
 /// The source of a library root whose configuration the resolver rejects before reading anything (`module:M0010`):
@@ -1255,5 +1285,89 @@ mod report_tests {
             "no write is attempted after the first failure"
         );
         assert_eq!(w.left, 0);
+    }
+}
+
+#[cfg(test)]
+mod loadable_tests {
+    use super::*;
+
+    #[test]
+    fn encoded_bytecode_over_a_load_limit_is_reported_not_returned() {
+        // A real program, compiled by the encoded-bytecode producer (which checks it against the default limits), then
+        // checked against limits it exceeds by one (input length, function count, aggregate string bytes, one string's
+        // length): each excess is reported; exactly at each limit, it loads.
+        let dir = std::env::temp_dir().join(format!("pura-loadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("main.pr");
+        std::fs::write(
+            &file,
+            "fn f() {}\nfn g() {}\nfn main() {\n    print(\"hello\")\n}\n",
+        )
+        .expect("write");
+        let bytes = compile_path_to_bytecode(
+            &RunArgs {
+                path: file,
+                ..RunArgs::default()
+            },
+            RunOptions::default(),
+        )
+        .expect("compiles and loads");
+        let _ = std::fs::remove_dir_all(&dir);
+        let module = pura_bytecode::decode(&bytes).expect("decode");
+        let names: u64 = module.functions.iter().map(|f| f.name.len() as u64).sum();
+        let longest = module
+            .functions
+            .iter()
+            .map(|f| f.name.len())
+            .max()
+            .unwrap_or(0) as u32;
+        let d = pura_bytecode::DecodeLimits::default;
+        let over: [(&str, pura_bytecode::DecodeLimits); 4] = [
+            (
+                "input",
+                pura_bytecode::DecodeLimits {
+                    max_input_len: bytes.len() - 1,
+                    ..d()
+                },
+            ),
+            (
+                "functions",
+                pura_bytecode::DecodeLimits {
+                    max_functions: module.functions.len() as u32 - 1,
+                    ..d()
+                },
+            ),
+            (
+                "one string",
+                pura_bytecode::DecodeLimits {
+                    max_string_len: longest - 1,
+                    ..d()
+                },
+            ),
+            (
+                "aggregate strings",
+                pura_bytecode::DecodeLimits {
+                    max_total_string_bytes: names - 1,
+                    ..d()
+                },
+            ),
+        ];
+        for (why, limits) in over {
+            let e = ensure_loadable(&bytes, limits).expect_err(why);
+            assert!(e.contains("would not load"), "{why}: {e}");
+        }
+        for limits in [
+            pura_bytecode::DecodeLimits {
+                max_input_len: bytes.len(),
+                ..d()
+            },
+            pura_bytecode::DecodeLimits {
+                max_functions: module.functions.len() as u32,
+                ..d()
+            },
+        ] {
+            assert_eq!(ensure_loadable(&bytes, limits), Ok(()));
+        }
     }
 }
