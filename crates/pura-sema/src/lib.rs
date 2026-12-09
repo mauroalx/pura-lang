@@ -12041,6 +12041,40 @@ mod exhaustiveness_depth_tests {
     }
 
     #[test]
+    fn splitting_an_enum_charges_its_variant_view_before_building_it() {
+        // 64 variants with 200-byte names, every one matched: the check splits the enum once, and its work includes
+        // one unit per variant, per name byte and per payload of the view it materializes (here at least 64 × 201).
+        let name = |i: usize| format!("V{i:0>199}");
+        let variants: Vec<String> = (0..64).map(name).collect();
+        let arms: String = (0..64)
+            .map(|i| format!("        {} => {i},\n", name(i)))
+            .collect();
+        let src = format!(
+            "enum E {{ {} }}\nfn pick(x: E) -> Int {{\n    return match x {{\n{arms}    }}\n}}\nfn main() {{\n    print(1)\n}}\n",
+            variants.join(", ")
+        );
+        let (_, p) = pura_parser::parse_source("t.pr", &src);
+        assert!(!p.diagnostics.has_errors());
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.run(&p.program);
+        assert!(!a.diags.has_errors(), "{:?}", a.diags.items());
+        assert!(
+            a.exhaust_work >= 64 * 201,
+            "work charged: {}",
+            a.exhaust_work
+        );
+        // Without the view, the same check costs a few units per arm.
+        assert!(
+            a.exhaust_work < 64 * 201 + 64 * 8,
+            "work charged: {}",
+            a.exhaust_work
+        );
+    }
+
+    #[test]
     fn the_depth_limit_is_exact_and_reported_as_depth() {
         // Five Bool columns: the check needs 6 levels.
         let src = all_combinations(5);
