@@ -152,6 +152,20 @@ where a unit is one visited value pair plus `min(len_a, len_b)` per string pair 
 operations are bounded by their per-operation limits (`max_eq_work`, `max_resolve_work`, the cleanup, error and
 formatting limits). A step budget bounds instructions and comparison work, not wall-clock time.
 
+### Provenance of the defaults
+
+The defaults are **provisional admission values**, chosen when each limit was introduced and kept configurable. No
+numerical derivation was recorded for them; the absence of one does not mean a limit is unnecessary. What is known:
+
+| Limit | Default | Purpose | Evidence | Review |
+|---|---|---|---|---|
+| `max_frame_registers` | 4,096 | bounds one frame's allocation before it is made | a frame costs 32 bytes per register plus about 100 bytes; long expressions use one register per operand, so about 2,000 operands fit | at the next register-allocation change (register reuse) |
+| `max_total_registers` | 1,048,576 | bounds the memory of all active frames (32 MiB) | measured: frames of about 1,000 registers cost about 31 KB each | with the call-depth review |
+| `max_call_depth` | 1,024 | bounds the frame stack | measured: narrow frames cost little at this depth, and the aggregate register limit already bounds register memory, so this limit restricts recursive programs more than it protects memory | before Alpha final homologation |
+| `max_eq_work`, `max_resolve_work` | 2^20 per operation | bound the work of one comparison or one runtime type resolution | the same unit as the print work limit; none of the benchmark workloads reaches it | when collections are introduced |
+| step budget | none (ordinary); explicit when finite | bounds total instructions when a host asks for it | the previous default of 10^8 steps stopped ordinary programs after about a second of simple loops | — |
+| diagnostic budget | 100 per compilation | bounds stored diagnostics | warnings beyond half of it are counted, not stored | with diagnostic localization |
+
 ## CLI (`pura run file.pr`)
 
 Reads the source, runs the pipeline + VM, writes program output to **stdout** and diagnostics to
