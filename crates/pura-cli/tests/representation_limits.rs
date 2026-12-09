@@ -130,34 +130,22 @@ fn exhaustiveness_is_exact_at_the_limit() {
 }
 
 #[test]
-fn an_exhaustiveness_check_over_its_work_budget_is_rejected_not_assumed() {
-    // Every variant covered, plus 64 wildcard arms: each variant's specialization keeps every wildcard row, so the
-    // check would examine about 65,535 × 65 rows — more than the per-match budget (2^22). The match is rejected
-    // (`E0054`) instead of being treated as exhaustive or checked without bound.
+fn every_variant_plus_catch_all_arms_is_exhaustive_at_the_limit() {
+    // Every variant covered, plus 64 catch-all arms: a catch-all row covers the whole scrutinee, so the check accepts
+    // the match without specializing it once per variant (it used to cost about 65,535 × 65 rows). The budget
+    // rejections of genuinely expensive matches are tested in `exhaustiveness_limits.rs`.
     let arms: String = (0..LIMIT)
         .map(|i| format!("        V{i} => {i},\n"))
         .chain((0..64).map(|_| "        _ => 0,\n".to_string()))
         .collect();
     let src = format!(
-        "enum Big {{ {} }}\nfn main() {{\n    let x = Big::V0\n    let k = match x {{\n{arms}    }}\n    print(k)\n}}\n",
-        variants(LIMIT)
-    );
-    let (code, out, err) = run(&src);
-    assert_eq!(code, exit::COMPILE_ERROR, "{out}");
-    assert!(err.contains("E0054"), "{err}");
-    assert!(!err.contains("E0028"), "{err}");
-    // Fewer wildcard arms keep the same match within the budget: it compiles and runs.
-    let arms: String = (0..LIMIT)
-        .map(|i| format!("        V{i} => {i},\n"))
-        .chain((0..8).map(|_| "        _ => 0,\n".to_string()))
-        .collect();
-    let src = format!(
-        "enum Big {{ {} }}\nfn main() {{\n    let x = Big::V7\n    let k = match x {{\n{arms}    }}\n    print(k)\n}}\n",
-        variants(LIMIT)
+        "enum Big {{ {} }}\nfn main() {{\n    let x = Big::V{}\n    let k = match x {{\n{arms}    }}\n    print(k)\n}}\n",
+        variants(LIMIT),
+        LIMIT - 1
     );
     let (code, out, err) = run(&src);
     assert_eq!(code, exit::SUCCESS, "{err}");
-    assert_eq!(out, "7\n");
+    assert_eq!(out, format!("{}\n", LIMIT - 1));
 }
 
 #[test]

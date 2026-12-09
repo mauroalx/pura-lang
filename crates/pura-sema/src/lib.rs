@@ -189,11 +189,20 @@ pub fn qualified_decl_name(canonical: &str, name: &str) -> String {
 /// 65,534 and fit their 16-bit operands. Checked when a declaration is registered, before its members are resolved.
 pub const MAX_COMPOSITE_MEMBERS: usize = u16::MAX as usize;
 
-/// Work budget of one `match`'s exhaustiveness check: pattern rows examined or produced by specialization, charged
-/// before they are built. Specialization by enum variant partitions the rows once, so a flat match over any admitted
-/// enum costs about one unit per arm plus one per variant; nested patterns can multiply the work, which this bounds.
-/// Exhausting the budget rejects the match (`E0054`); an incomplete check never counts as exhaustive.
+/// Work budget of one `match`'s exhaustiveness check: the pattern cells (rows × columns, at least one unit per
+/// matrix) of every matrix the check builds, plus the variants of each enum it splits, charged before they are built,
+/// so it bounds both the work and the memory of the check. Specialization by enum variant partitions the rows once, so
+/// a flat match over any admitted enum costs a few units per arm and per variant; wide or nested patterns multiply the
+/// cells, which this bounds. Exhausting the budget rejects the match (`E0054`); an incomplete check never counts as
+/// exhaustive.
 pub const MAX_EXHAUSTIVENESS_WORK: u64 = 1 << 22;
+
+/// The deepest the exhaustiveness check of one `match` may recurse: one level per pattern column it specializes.
+/// Deeper checks are rejected with [`codes::EXHAUSTIVENESS_LIMIT`] (never assumed exhaustive), so the check's native
+/// stack use stays bounded whatever the patterns' width and nesting. Measured with a 2 MiB thread stack (the smallest
+/// supported): a debug build overflows between 768 and 1,024 levels, so the limit keeps a margin of 1.5× below the
+/// depth that still passed.
+pub const MAX_EXHAUSTIVENESS_DEPTH: usize = 512;
 
 /// Resource limits of closure analysis: the captures of one closure (L14), the lexical nesting of closure literals
 /// (L17) and the aggregate capture-analysis work of one compilation (L18). Each is checked before the guarded work;
@@ -559,10 +568,15 @@ struct DeferredOpenAppBound {
 /// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
 /// `Opaque` — a specific but non-enumerable value that can never complete a type's signature (so a match
 /// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed).
+///
+/// Sub-patterns are shared (`Rc<[NPat]>`), so copying a cell into a specialized matrix is a reference-count increment,
+/// never a copy of the pattern tree below it: the cells the exhaustiveness budget charges are the memory a matrix
+/// allocates. A normalized pattern is a tree built once from the syntax tree (no cycles), so dropping one recurses at
+/// most as deep as the pattern's syntactic nesting.
 #[derive(Clone, Debug)]
 enum NPat {
     Wild,
-    Variant(u16, Vec<NPat>),
+    Variant(u16, std::rc::Rc<[NPat]>),
     Bool(bool),
     Opaque,
 }
@@ -609,7 +623,9 @@ fn specialize_variant_rows(
                 out.push(r);
             }
             NPat::Variant(t, subs) if *t == tag => {
-                let mut r = subs.clone();
+                // Shallow: each sub-pattern cell is a reference-count increment.
+                let mut r = Vec::with_capacity(subs.len() + row.len() - 1);
+                r.extend_from_slice(subs);
                 r.extend_from_slice(&row[1..]);
                 out.push(r);
             }
@@ -1450,9 +1466,13 @@ struct ClosureFrame {
 
 /// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
 struct Analyzer {
-    /// Work spent by the current `match`'s exhaustiveness check, and whether it exceeded `MAX_EXHAUSTIVENESS_WORK`.
+    /// Work spent by the current `match`'s exhaustiveness check, and whether the check stopped (work or depth limit).
     exhaust_work: u64,
     exhaust_exceeded: bool,
+    exhaust_depth_exceeded: bool,
+    exhaust_depth: usize,
+    /// The depth limit in force: [`MAX_EXHAUSTIVENESS_DEPTH`] (tests lower it to exercise its exact boundary cheaply).
+    exhaust_depth_limit: usize,
     /// Variant positions by name, per enum (`false`, id) and per generic enum (`true`, id), built once on first use so
     /// a pattern or construction finds its variant without scanning every variant name.
     variant_positions: HashMap<(bool, u32), HashMap<String, usize>>,
@@ -1836,6 +1856,9 @@ impl Analyzer {
         let mut a = Analyzer {
             exhaust_work: 0,
             exhaust_exceeded: false,
+            exhaust_depth_exceeded: false,
+            exhaust_depth: 0,
+            exhaust_depth_limit: MAX_EXHAUSTIVENESS_DEPTH,
             variant_positions: HashMap::new(),
             closure_limits: ClosureLimits::DEFAULT,
             closure_frames: Vec::new(),
@@ -8176,14 +8199,19 @@ impl Analyzer {
         // Exhaustiveness is only meaningful once the scrutinee type is known.
         let covered = sty == Ty::Error || self.match_is_exhaustive(&npats, sty);
         if sty != Ty::Error && self.exhaust_exceeded {
-            self.error(
-                codes::EXHAUSTIVENESS_LIMIT,
+            let msg = if self.exhaust_depth_exceeded {
+                format!(
+                    "this match is too deep to check for exhaustiveness (more than {} nested pattern columns); \
+                     split it or add a `_` arm",
+                    self.exhaust_depth_limit
+                )
+            } else {
                 format!(
                     "this match is too large to check for exhaustiveness (more than {MAX_EXHAUSTIVENESS_WORK} \
-                     pattern rows); split it or add a `_` arm"
-                ),
-                span,
-            );
+                     work units); split it or add a `_` arm"
+                )
+            };
+            self.error(codes::EXHAUSTIVENESS_LIMIT, msg, span);
         } else if !covered {
             self.error(
                 codes::MATCH_NOT_EXHAUSTIVE,
@@ -8272,7 +8300,7 @@ impl Analyzer {
                 return NPat::Wild;
             };
             self.model.pattern_variants.insert(ident.id, tag);
-            return NPat::Variant(tag, Vec::new());
+            return NPat::Variant(tag, std::rc::Rc::from(Vec::new()));
         }
         // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param. A pure
         // lookup: a binding pattern that shadows an outer `let` references nothing.
@@ -8384,7 +8412,7 @@ impl Analyzer {
             return NPat::Wild;
         };
         self.model.pattern_variants.insert(id, tag);
-        NPat::Variant(tag, subs)
+        NPat::Variant(tag, std::rc::Rc::from(subs))
     }
 
     /// Whether the arms (as normalized patterns over the scrutinee type) cover every possible value. Uses
@@ -8392,6 +8420,12 @@ impl Analyzer {
     fn match_is_exhaustive(&mut self, arms: &[NPat], sty: Ty) -> bool {
         self.exhaust_work = 0;
         self.exhaust_exceeded = false;
+        self.exhaust_depth_exceeded = false;
+        self.exhaust_depth = 0;
+        // The initial matrix holds one cell per arm, charged before it is built.
+        if !self.charge_exhaust(arms.len().max(1)) {
+            return false;
+        }
         let matrix: Vec<Vec<NPat>> = arms.iter().map(|p| vec![p.clone()]).collect();
         // An exceeded budget makes the check report "not exhaustive" (fail closed); the caller reports the budget.
         !self.matrix_non_exhaustive(&matrix, &[sty])
@@ -8416,14 +8450,88 @@ impl Analyzer {
     /// checked constructor-by-constructor via specialization; any other type (infinite literals, records,
     /// `Unit`) can only be covered by a wildcard, so it reduces to the default matrix (fail-closed).
     fn matrix_non_exhaustive(&mut self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
-        // Every level examines its rows once; charged before the work (an exceeded budget answers "not exhaustive").
-        if !self.charge_exhaust(matrix.len()) {
+        // Accounting: every matrix is charged for its cells (rows × columns, at least one unit) before it is built, so
+        // the work and the memory of the whole check are bounded by the budget; the recursion depth is bounded by
+        // `MAX_EXHAUSTIVENESS_DEPTH`. An exceeded budget or depth answers "not exhaustive" (fail closed) and the
+        // caller reports the limit.
+        //
+        // No row left: no value of the remaining columns is matched. (Continuing column by column would reach the
+        // same answer; stopping here keeps empty levels from recursing.)
+        if matrix.is_empty() {
             return true;
         }
+        // A row of wildcards matches every value of the remaining columns (the same answer the column-by-column
+        // analysis reaches, without one level per column).
+        if matrix
+            .iter()
+            .any(|row| row.iter().all(|p| matches!(p, NPat::Wild)))
+        {
+            return false;
+        }
         let Some((&ty0, rest)) = tys.split_first() else {
-            // No columns left: a value is uncovered iff no row remains to match it.
-            return matrix.is_empty();
+            // Unreachable for well-formed matrices (a row of no columns is a row of wildcards); fail closed.
+            return true;
         };
+        if self.exhaust_depth >= self.exhaust_depth_limit {
+            // Fail closed: the check stops everywhere (the shared "exceeded" state), and the depth is the reason.
+            self.exhaust_exceeded = true;
+            self.exhaust_depth_exceeded = true;
+            return true;
+        }
+        self.exhaust_depth += 1;
+        let uncovered = self.column_non_exhaustive(matrix, ty0, rest);
+        self.exhaust_depth -= 1;
+        uncovered
+    }
+
+    /// Charges a matrix of `rows` rows and `width` columns before it is built: one unit per cell and one per row
+    /// (at least one unit).
+    fn charge_matrix(&mut self, rows: usize, width: usize) -> bool {
+        self.charge_exhaust(rows.saturating_mul(width).saturating_add(rows).max(1))
+    }
+
+    /// The work of materializing the variant view of an enum type: one unit per variant, per byte of its name and per
+    /// payload type, counted without allocating; `None` if `ety` is not an enum type.
+    fn enum_view_cost(&self, ety: Ty) -> Option<usize> {
+        let sum = |it: &mut dyn Iterator<Item = (usize, usize)>| {
+            it.fold(0usize, |acc, (name, pls)| {
+                acc.saturating_add(1)
+                    .saturating_add(name)
+                    .saturating_add(pls)
+            })
+        };
+        match ety {
+            Ty::Enum(e) => {
+                let vs = &self.enums.get(e as usize)?.variants;
+                Some(sum(&mut vs
+                    .iter()
+                    .map(|v| (v.name.len(), v.payloads.len()))))
+            }
+            Ty::Instance(id) => {
+                let GenericBase::Enum(ge) = self.instances.get(id as usize)?.base else {
+                    return None;
+                };
+                let vs = &self.generic_enums.get(ge as usize)?.variants;
+                Some(sum(&mut vs.iter().map(|(n, pls)| (n.len(), pls.len()))))
+            }
+            Ty::OpenApp(j) => {
+                let GenericBase::Enum(ge) = self.open_apps.get(j as usize)?.base else {
+                    return None;
+                };
+                let vs = &self.generic_enums.get(ge as usize)?.variants;
+                Some(sum(&mut vs.iter().map(|(n, pls)| (n.len(), pls.len()))))
+            }
+            _ => None,
+        }
+    }
+
+    /// One level of [`Analyzer::matrix_non_exhaustive`]: the first column has type `ty0`, the others `rest`.
+    fn column_non_exhaustive(&mut self, matrix: &[Vec<NPat>], ty0: Ty, rest: &[Ty]) -> bool {
+        let width = rest.len();
+        let wild_count = matrix
+            .iter()
+            .filter(|row| matches!(row[0], NPat::Wild))
+            .count();
         match ty0 {
             Ty::Bool => {
                 let mut has_t = false;
@@ -8438,19 +8546,43 @@ impl Analyzer {
                     }
                 }
                 if has_t && has_f {
-                    [true, false]
-                        .into_iter()
-                        .any(|b| self.matrix_non_exhaustive(&specialize_bool(matrix, b), rest))
+                    [true, false].into_iter().any(|b| {
+                        let kept = matrix
+                            .iter()
+                            .filter(|row| match row[0] {
+                                NPat::Wild => true,
+                                NPat::Bool(bb) => bb == b,
+                                _ => false,
+                            })
+                            .count();
+                        if !self.charge_matrix(kept, width) {
+                            return true;
+                        }
+                        self.matrix_non_exhaustive(&specialize_bool(matrix, b), rest)
+                    })
                 } else {
+                    if !self.charge_matrix(wild_count, width) {
+                        return true;
+                    }
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
             Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_) if self.is_enum_type(ty0) => {
-                let variants = self.enum_view(ty0).expect("enum view");
-                let nv = variants.len();
-                if !self.charge_exhaust(nv) {
+                // The view (every variant's name and payload types) is charged before it is built; only the payload
+                // types are kept while the specializations below run.
+                let Some(view_cost) = self.enum_view_cost(ty0) else {
+                    return true;
+                };
+                if !self.charge_exhaust(view_cost.max(1)) {
                     return true;
                 }
+                let variants: Vec<Vec<Ty>> = self
+                    .enum_view(ty0)
+                    .expect("enum view")
+                    .into_iter()
+                    .map(|(_, payloads)| payloads)
+                    .collect();
+                let nv = variants.len();
                 // Partition the rows once: the rows headed by each variant, and the wildcard rows (every variant's
                 // specialization keeps them). Specializing a variant then examines only its own rows plus the
                 // wildcards, instead of the whole matrix once per variant.
@@ -8474,11 +8606,17 @@ impl Analyzer {
                         let Ok(tag16) = u16::try_from(tag) else {
                             return true;
                         };
-                        if !self.charge_exhaust(by_tag[tag].len() + wild_rows.len()) {
+                        let arity = variants[tag].len();
+                        let kept = by_tag[tag].len() + wild_rows.len();
+                        // The specialized matrix (`kept` rows of `arity + width` cells), its row index and the copied
+                        // payload types, charged before any of them is built.
+                        let cells = kept.saturating_mul(arity.saturating_add(width));
+                        if !self
+                            .charge_exhaust(cells.saturating_add(kept).saturating_add(arity).max(1))
+                        {
                             return true;
                         }
-                        let payloads = variants[tag].1.clone();
-                        let arity = payloads.len();
+                        let payloads = variants[tag].clone();
                         let mut sub_tys = payloads;
                         sub_tys.extend_from_slice(rest);
                         let mut rows = by_tag[tag].clone();
@@ -8490,10 +8628,18 @@ impl Analyzer {
                         )
                     })
                 } else {
+                    if !self.charge_matrix(wild_count, width) {
+                        return true;
+                    }
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
-            _ => self.matrix_non_exhaustive(&default_matrix(matrix), rest),
+            _ => {
+                if !self.charge_matrix(wild_count, width) {
+                    return true;
+                }
+                self.matrix_non_exhaustive(&default_matrix(matrix), rest)
+            }
         }
     }
 
@@ -11854,6 +12000,59 @@ mod tests {
             analysis.model.is_some(),
             "a warning must not suppress the model"
         );
+    }
+}
+
+#[cfg(test)]
+mod exhaustiveness_depth_tests {
+    use super::*;
+
+    /// Analyzes `src` with the exhaustiveness depth limit set to `limit`; returns the diagnostics' codes and messages.
+    fn check(src: &str, limit: usize) -> Vec<(String, String)> {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.exhaust_depth_limit = limit;
+        a.run(&p.program);
+        a.diags
+            .items()
+            .iter()
+            .map(|d| (d.code.to_string(), d.message.clone()))
+            .collect()
+    }
+
+    /// `A(Bool × n)` matched by every combination of the first `n` literals is exhaustive and its check recurses
+    /// exactly `n + 1` levels deep (the enum, then one level per Bool column), with work `O(2^n)` — tiny for small `n`.
+    fn all_combinations(n: usize) -> String {
+        let mut arms = String::new();
+        for bits in 0..(1u32 << n) {
+            let row: Vec<&str> = (0..n)
+                .map(|i| if bits >> i & 1 == 1 { "true" } else { "false" })
+                .collect();
+            arms.push_str(&format!("        A({}) => 1,\n", row.join(", ")));
+        }
+        format!(
+            "enum E {{ A({}) }}\nfn pick(x: E) -> Int {{\n    return match x {{\n{arms}    }}\n}}\nfn main() {{\n    print(1)\n}}\n",
+            vec!["Bool"; n].join(", ")
+        )
+    }
+
+    #[test]
+    fn the_depth_limit_is_exact_and_reported_as_depth() {
+        // Five Bool columns: the check needs 6 levels.
+        let src = all_combinations(5);
+        assert!(check(&src, 6).is_empty(), "{:?}", check(&src, 6));
+        let over = check(&src, 5);
+        assert_eq!(over.len(), 1, "{over:?}");
+        assert_eq!(over[0].0, codes::EXHAUSTIVENESS_LIMIT);
+        assert!(over[0].1.contains("too deep"), "{over:?}");
+        assert!(over[0].1.contains("more than 5 nested"), "{over:?}");
+        // The same match with the production limit compiles; its work (64 rows) is far below the work budget, so the
+        // rejection above is the depth limit alone.
+        assert!(check(&src, MAX_EXHAUSTIVENESS_DEPTH).is_empty());
     }
 }
 
