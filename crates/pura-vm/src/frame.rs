@@ -121,7 +121,9 @@ impl Frame {
     }
 
     /// Writes (materializes / substitutes) a value into a register. Any previous value in the slot is
-    /// dropped (its `Rc` released) deterministically.
+    /// dropped (its `Rc` released) deterministically. Inlined into the interpreter loop: it runs on almost every
+    /// instruction.
+    #[inline]
     pub fn write(&mut self, reg: Reg, value: Value) {
         if let Some(slot) = self.registers.get_mut(reg.0 as usize) {
             *slot = Slot::Value(value);
