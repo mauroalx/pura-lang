@@ -195,12 +195,13 @@ def wrapped(cmd, cpu, mem):
 GNU_TIME = "/usr/bin/time"
 
 
-def run_cli(pura, wdir, cpu, mem, out_path):
-    """One end-to-end run; returns the sample dict."""
+def run_cli(pura, wdir, cpu, mem, out_path, extra=()):
+    """One end-to-end run (`pura run main.pr` plus `extra` options); returns the sample dict."""
     tfile = out_path + ".time"
     with open(out_path, "wb") as out, open(out_path + ".err", "wb") as err:
         t0 = time.perf_counter_ns()
-        p = subprocess.Popen([GNU_TIME, "-f", "%M %x", "-o", tfile, "--"] + wrapped([pura, "run", "main.pr"], cpu, mem),
+        p = subprocess.Popen([GNU_TIME, "-f", "%M %x", "-o", tfile, "--"] +
+                             wrapped([pura, "run", "main.pr", *extra], cpu, mem),
                              cwd=wdir, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
         _, status, ru = os.wait4(p.pid, 0)
         t1 = time.perf_counter_ns()
@@ -390,9 +391,18 @@ def cmd_interleave(a):
     os.makedirs(os.path.join(out, "raw"))
     cands = []
     for spec in a.candidates.split(","):
-        label, _, commit = spec.partition("=")
+        # `label=commit` or `label=commit+steps=N`: the latter runs `pura run --max-steps N` (a finite step budget,
+        # for candidates that support the option), so one candidate can be measured in both execution modes.
+        label, _, rest = spec.partition("=")
+        commit, _, opt = rest.partition("+")
+        extra = []
+        if opt:
+            key, _, val = opt.partition("=")
+            if key != "steps" or not val.isdigit():
+                raise SystemExit(f"bad candidate option: {spec}")
+            extra = ["--max-steps", val]
         stamp, pura, timer = build(commit, cache)
-        cands.append({"label": label, "stamp": stamp, "pura": pura, "timer": timer})
+        cands.append({"label": label, "stamp": stamp, "pura": pura, "timer": timer, "extra": extra})
     wroot = os.path.join(cache, "workloads", cands[0]["stamp"]["harness"][:16])
     if not os.path.isdir(wroot):
         sh([sys.executable, os.path.join(HARNESS_DIR, "gen_workloads.py"), wroot])
@@ -401,7 +411,7 @@ def cmd_interleave(a):
     evs = ["cpu_core/instructions/u", "cpu_core/cycles/u"] if a.cpu is not None and str(a.cpu) in expand(
         read("/sys/devices/cpu_core/cpus")) else ["instructions:u", "cycles:u"]
     summary = {"methodology_version": METHODOLOGY_VERSION, "kind": "interleaved", "label": a.label,
-               "candidates": [{"label": c["label"], "build": c["stamp"]} for c in cands],
+               "candidates": [{"label": c["label"], "build": c["stamp"], "run_options": c["extra"]} for c in cands],
                "environment_before": environment(a.cpu), "rounds": a.rounds, "warmup_rounds": a.warmup_rounds,
                "events": evs, "workloads": {}}
     for w in selected:
@@ -412,11 +422,11 @@ def cmd_interleave(a):
             order = cands[r % len(cands):] + cands[:r % len(cands)]
             for c in order:
                 op = os.path.join(out, "raw", f"{w}.{c['label']}.out")
-                s = run_cli(c["pura"], wdir, a.cpu, a.mem, op)
+                s = run_cli(c["pura"], wdir, a.cpu, a.mem, op, c["extra"])
                 s["output_correct"] = open(op, "rb").read() == expected
                 pf = op + ".perf"
                 pr = subprocess.run(wrapped(["perf", "stat", "-x", ",", "-o", pf, "-e", ",".join(evs), "--",
-                                             c["pura"], "run", "main.pr"], a.cpu, a.mem),
+                                             c["pura"], "run", "main.pr", *c["extra"]], a.cpu, a.mem),
                                     cwd=wdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 cnt = {}
                 for line in open(pf).read().splitlines():
