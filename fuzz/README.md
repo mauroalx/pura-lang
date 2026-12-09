@@ -150,8 +150,8 @@ prohibited-growth module and the generic entry-point module) plus `eq_record`, `
 
 All three runs exited `0` (`DONE`); the artifact directories contain no files. The same scope limits as
 the initial campaign apply: this is a bounded single-machine campaign, not evidence of the absence of
-defects. The `exec` target uses deliberately small runtime limits (`max_steps` 20,000, call depth 64), so
-it explores many short executions rather than long-running ones.
+defects. The `exec` target uses deliberately small runtime limits (a finite step budget of 20,000, call depth
+64), so it explores many short executions rather than long-running ones.
 
 ## Campaign — 2026-12-05 (source targets, after the type-application depth guard)
 

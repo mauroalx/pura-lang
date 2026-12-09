@@ -585,7 +585,7 @@ fn execute_mode<const METERED: bool>(
                     }
                     // A generic callee: resolve the call's type arguments in the caller's activation
                     // environment — the callee's environment — and its declared parameter types under it. One
-                    // resolution site (L13), every unit also charged to the global step budget, all before the
+                    // resolution site (L13), every unit also charged to a finite step budget, all before the
                     // callee frame exists.
                     let mut callee_tenv: Vec<ClosedArg> = Vec::new();
                     let mut generic_params: Option<Vec<ValTy>> = None;
@@ -633,7 +633,7 @@ fn execute_mode<const METERED: bool>(
                     // equals `argc` (arity verified; signature/arity consistency verified).
                     // A non-generic callee's concrete parameter types were resolved once by verification in the
                     // frozen universe: each argument check is a constant-time comparison, with no per-call
-                    // resolution work (the argument window itself is charged to the step budget above).
+                    // resolution work (the argument window itself is charged to a finite step budget above).
                     let closed_params = match &generic_params {
                         Some(_) => None,
                         None => Some(
@@ -742,7 +742,7 @@ fn execute_mode<const METERED: bool>(
                         .get(func_id as usize)
                         .ok_or(VmError::NoEntryPoint)?;
                     // A generic function's declared return type is resolved under this activation's
-                    // environment (its own L13 site, charged to the global step budget too) and always checked.
+                    // environment (its own L13 site, charged to a finite step budget too) and always checked.
                     let generic_ret = if this_fn.is_generic() {
                         let ExecState { stack, steps, .. } = &mut state;
                         let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
@@ -1032,7 +1032,7 @@ fn execute_mode<const METERED: bool>(
                         })?;
                         (sig, None)
                     } else {
-                        // One resolution site (L13, also charged to the global step budget): the type arguments in
+                        // One resolution site (L13, also charged to a finite step budget): the type arguments in
                         // the current environment — the value's identity carries them, and they may mention the
                         // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
                         // executable instance was interned by verification and is only looked up here (hashing at
@@ -1792,7 +1792,7 @@ fn invoke_cleanup_closure(
 
 /// The `TypeInstanceId` a construction operand names: a frozen instance directly, or the lookup of the
 /// function's open expression under the current activation's environment (one L13 site, also charged to
-/// the global step budget). The result must be a composite instance.
+/// a finite step budget). The result must be a composite instance.
 #[allow(clippy::too_many_arguments)]
 fn construction_type(
     module: &pura_bytecode::BytecodeModule,
@@ -1961,7 +1961,7 @@ fn build_closure(
         });
     }
     // A generic closure body's type arguments are resolved once, at creation, in the current environment
-    // (L13, charged to the global step budget); they become the closure's stored environment, shared by
+    // (L13, charged to a finite step budget); they become the closure's stored environment, shared by
     // every activation of the instance. Its signature identity `Sig(b, σ)` was interned by verification
     // and is only looked up (an absent identity fails closed).
     let (sig, tenv) = if targs.is_empty() {

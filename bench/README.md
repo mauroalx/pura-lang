@@ -44,5 +44,7 @@ to the VM, nor a VM difference to end-to-end performance: compare the stage that
 separately. A difference smaller than the measured dispersion of either side is not a difference. Timings depend on
 the machine, its frequency scaling and its background load, which the summary records but does not control.
 
-The `int_loop_1b` workload needs a step budget above the VM's default and runs only through the stage timer with an
-explicit finite budget (`--workloads int_loop_1b`); it is excluded from the default selection.
+The `int_loop_1b` workload (and the historical `hist_loop_100m` and `hist_loop_1b`) exceeds the step budget that the
+VM imposed by default before ordinary execution existed; it runs only through the stage timer with an explicit finite
+budget (`--workloads int_loop_1b`), so old and new candidates can be compared, and is excluded from the default
+selection.
