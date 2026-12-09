@@ -38,9 +38,9 @@ use crate::value::{
 };
 
 /// Meters **one** runtime type-resolution site execution (L13). Every unit — a type-expression node
-/// substituted, or a frozen-table lookup — is charged to this site's budget **and** to the global step
-/// budget, both checked **before** the unit of work is done. A new meter is created for each site
-/// execution (the per-site scope of L13); the global step counter is never reset.
+/// substituted, or a frozen-table lookup — is charged to this site's budget **and**, under a finite step policy, to
+/// the step budget, both checked **before** the unit of work is done. A new meter is created for each site
+/// execution (the per-site scope of L13); the step counter is never reset.
 pub(crate) struct ResolveMeter {
     used: u64,
     func: u32,
@@ -131,7 +131,7 @@ fn arg_ty(a: &ClosedArg, resolver: &TypeResolver, func: u32, pc: u32) -> Result<
         .ok_or(VmError::InstanceNotFound { func, pc })
 }
 
-/// D-CMP: charges the additional global steps of a comparison of `units` work units — `max(1, ceil(units / 64))`
+/// D-CMP: under a finite step policy, charges the additional steps of a comparison of `units` work units — `max(1, ceil(units / 64))`
 /// steps in total, the instruction's base step (already charged) included — **before** the comparison.
 fn charge_comparison(steps: &mut u64, limits: &Limits, units: u64) -> Result<(), VmError> {
     if let Some(room) = step_room(*steps, limits) {
@@ -151,8 +151,8 @@ fn string_pair_units(a: &str, b: &str) -> u64 {
     1u64.saturating_add(a.len().min(b.len()) as u64)
 }
 
-/// Structural equality through the single engine, with the per-operation budget and the global step
-/// meter (D-CMP); the additional steps are added to `steps` on completion.
+/// Structural equality through the single engine, with the per-operation budget and, under a finite step policy,
+/// the step meter (D-CMP); the additional steps are added to `steps` on completion.
 fn metered_structural_eq(
     av: &Value,
     bv: &Value,
@@ -400,7 +400,7 @@ fn execute_mode<const METERED: bool>(
 
     // The limits were validated in `execute`, before any of the work above.
     let mut state = ExecState::with_handle_slots(limits.max_handle_slots);
-    let mut frame0 = Frame::new(entry, entry_fn.num_registers, Reg(0), limits)?;
+    let mut frame0 = admitted_frame(&state, entry, entry_fn.num_registers, Reg(0), limits)?;
     for (i, v) in args.iter().enumerate() {
         frame0.write(Reg(i as u32), v.clone());
     }
@@ -676,8 +676,9 @@ fn execute_mode<const METERED: bool>(
                     }
                     // The caller resumes after the call; advance its pc before entering the callee.
                     top(&mut state).pc = pc + 1;
-                    // Validate the callee frame size before allocation; `dst` is where its result lands.
-                    let mut callee_frame = Frame::new(func, callee.num_registers, dst, limits)?;
+                    // Admit the callee frame (size, depth, aggregate) before allocating it; `dst` is where its result lands.
+                    let mut callee_frame =
+                        admitted_frame(&state, func, callee.num_registers, dst, limits)?;
                     if !callee_tenv.is_empty() {
                         callee_frame.tenv = Some(Rc::new(callee_tenv));
                     }
@@ -1140,8 +1141,13 @@ fn execute_mode<const METERED: bool>(
                         }
                     }
                     top(&mut state).pc = pc + 1;
-                    let mut callee_frame =
-                        Frame::new(FuncIdx(fv.func), target.num_registers, base, limits)?;
+                    let mut callee_frame = admitted_frame(
+                        &state,
+                        FuncIdx(fv.func),
+                        target.num_registers,
+                        base,
+                        limits,
+                    )?;
                     // The value's closed type environment becomes the activation's, shared (charged above as `n_targs`).
                     callee_frame.tenv = fv.targs.clone();
                     for (i, v) in argvals.into_iter().enumerate() {
@@ -1725,6 +1731,19 @@ fn drive_unwind(
 /// Charges `n` execution steps under the run's step policy, before the work they account for. Finite mode: checked
 /// addition — a charge that would pass the budget (or overflow the counter) is `StepBudgetExceeded`; never a saturated
 /// or renewed budget. Ordinary mode: nothing is counted. Every step charge of the VM goes through this function.
+/// Builds a frame only after admitting it: frame size, call depth and the aggregate of active registers are checked
+/// before the frame's registers are allocated (every frame of a run is built here).
+fn admitted_frame(
+    state: &ExecState,
+    func: FuncIdx,
+    num_registers: u32,
+    return_dst: Reg,
+    limits: &Limits,
+) -> Result<Frame, VmError> {
+    state.admit_frame(func, num_registers, limits)?;
+    Frame::new(func, num_registers, return_dst, limits)
+}
+
 #[inline]
 pub(crate) fn charge_steps(steps: &mut u64, limits: &Limits, n: u64) -> Result<(), VmError> {
     if let StepPolicy::Finite(budget) = limits.steps {
@@ -1783,7 +1802,7 @@ fn invoke_cleanup_closure(
             pc: pcu,
             what: "cleanup entry is not a zero-parameter closure body",
         })?;
-    let mut frame = Frame::new(FuncIdx(fv.func), target.num_registers, dst, limits)?;
+    let mut frame = admitted_frame(state, FuncIdx(fv.func), target.num_registers, dst, limits)?;
     frame.tenv = fv.targs.clone();
     frame.callee = Some(fv);
     frame.kind = kind;
@@ -1831,7 +1850,7 @@ fn construction_type(
     }
 }
 
-/// The running frame and the global step counter, borrowed together (same invariant as [`top`]).
+/// The running frame and the step counter (used under a finite step policy), borrowed together (same invariant as [`top`]).
 /// Calls native `idx` with `args` through the host, in a context carrying the native's return type resolved for this
 /// module, the run's handle table, the limits and the step counter (v6). A missing implementation or an unresolved
 /// return type is a controlled error, never a silent success.

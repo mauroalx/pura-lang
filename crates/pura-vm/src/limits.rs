@@ -93,14 +93,15 @@ pub struct Limits {
     /// Maximum work units one structural-equality comparison (`CompositeEq` or `ValueEq`) may spend
     /// (A1.2). Bounds both comparison work and the equality worklist (auxiliary memory). Exceeding it is
     /// a controlled `VmError::EqLimitExceeded` for both `==` and `!=`. Per-comparison (reset for each
-    /// comparison); the same units are also charged to `max_steps`, which is whole-execution.
+    /// comparison); under a finite step policy the same units are also charged to the step budget, which is
+    /// whole-execution.
     pub max_eq_work: u64,
     /// **L13** — maximum work of a **single** runtime type-resolution site execution (a generic `Call`
     /// resolving its type arguments and parameter types, an open `NewRecord`/`NewEnum` construction, or the
     /// return-type check of a generic function): one unit per type-expression node substituted and one per
     /// frozen-table lookup. Exceeding it is the controlled `ResolveLimitExceeded`. It bounds one site
-    /// execution, not how often a site runs: every unit is **also** charged to the global step budget
-    /// (`max_steps`), which is never reset. Ratified initial Alpha default `1 << 20`.
+    /// execution, not how often a site runs: under a finite step policy every unit is **also** charged to the step
+    /// budget, which is never reset. Ratified initial Alpha default `1 << 20`.
     pub max_resolve_work: u64,
     /// Live cleanup entries across all frames — registered, detached while unwinding, or being run (v6). Checked
     /// **before** a registration allocates; exceeding it is a resource-limit termination. `0..=1,048,576`.
@@ -276,8 +277,8 @@ mod tests {
             max_resolve_work: MAX_SUPPORTED_OPERATION_WORK + 1,
             ..d
         }));
-        // A frame may not be larger than the aggregate register budget (a frame is allocated before the aggregate
-        // check, so this keeps that allocation within the aggregate bound).
+        // A frame may not be larger than the aggregate register budget (a frame that could never be admitted is a
+        // configuration error, not a run-time failure).
         assert!(ok(Limits {
             max_frame_registers: 64,
             max_total_registers: 64,

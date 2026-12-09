@@ -933,7 +933,7 @@ fn value_cmp_semantics() {
     }
 }
 
-// ---- L13 and the global step budget -----------------------------------------------------------------
+// ---- L13 and the finite step budget -----------------------------------------------------------------
 
 /// `entry() -> Box<Int>` calling `mk::<Int>(7)` `calls` times, returning the last result.
 fn mk_calls(calls: usize) -> BytecodeModule {
@@ -998,7 +998,7 @@ fn resolution_work_is_charged_to_the_global_step_budget() {
     // resolution unit):
     //   entry LoadConst 1; Call 1 + argc 1 + resolution 2; mk NewRecord 1 + 3; mk Return 1 + 3;
     //   entry Return 1 (non-generic: its return type is the verified signature's) = 14
-    // Without resolution charging it would be 6; so max_steps = 13 failing proves the 8 units are charged.
+    // Without resolution charging it would be 6; so a finite budget of 13 failing proves the 8 units are charged.
     let lim = |n: u64| Limits {
         steps: crate::StepPolicy::finite(n).expect("supported step budget"),
         ..Limits::default()
@@ -1350,7 +1350,7 @@ fn repeated_value_eq_resets_the_per_operation_budget_and_is_bounded_by_steps() {
         exec_with(&m, 0, &[], &lim(l as u64, 1_000)).0,
         Err(VmError::EqLimitExceeded { func: 0, pc: 7 })
     );
-    // Repetition is bounded by the global step budget, which now also carries the comparison work (D-CMP):
+    // Under a finite policy, repetition is bounded by the step budget, which also carries the comparison work (D-CMP):
     // each comparison of 1001 units costs ceil(1001 / 64) = 16 steps, so a loop iteration costs
     // 4 + 16 = 20 and the run 5 + 3·20 + 3 = 68 steps.
     assert!(exec_with(&m, 0, &[], &lim(l as u64 + 1, 68)).0.is_ok());
@@ -1365,7 +1365,7 @@ fn loop_steps(n: u64, c: u64) -> u64 {
     5 + n * (4 + c) + 3
 }
 
-/// Runs `m` with `max_steps = exact` (must succeed) and `exact - 1` (must be the step-budget error).
+/// Runs `m` with a finite step budget of `exact` (must succeed) and `exact - 1` (must be the step-budget error).
 fn assert_exact_steps(m: &BytecodeModule, exact: u64, what: &str) {
     let lim = |steps: u64| Limits {
         steps: crate::StepPolicy::finite(steps).expect("supported step budget"),

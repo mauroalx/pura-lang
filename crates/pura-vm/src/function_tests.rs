@@ -592,7 +592,7 @@ fn call_indirect_charges_its_argument_window_and_environment_copy_exactly() {
 }
 
 #[test]
-fn call_indirect_charges_its_arguments_before_allocating_the_callee_frame() {
+fn call_indirect_charges_its_arguments_before_admitting_the_callee_frame() {
     // The callee needs 3 registers and fits the frame limit (3), but the run allows 4 active registers in all, so
     // pushing its frame on top of `main`'s 2 would fail. With a step budget that covers the call's base step but not
     // its argument, the budget is exceeded first: the charge precedes the callee's frame. main { r0 := f; r1 := 5; r1 := r0(r1); return r1 }: MakeFunc 1 + LoadConst 1 +

@@ -61,8 +61,8 @@ pub enum NativeFailure {
 }
 
 /// The execution context of one native call (v6): the module's type tables, the output sink, the native's return
-/// type resolved for this module, the run's handle table, the limits and the global step counter (for natives with
-/// data-dependent work, which they precharge).
+/// type resolved for this module, the run's handle table, the limits and the step counter (natives with
+/// data-dependent work precharge it under a finite step policy).
 pub struct NativeCtx<'a> {
     pub type_defs: &'a [TypeDef],
     pub instances: &'a [ClosedEntry],

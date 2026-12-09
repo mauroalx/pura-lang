@@ -166,9 +166,9 @@ impl Frame {
     }
 }
 
-/// The VM execution state: the call stack, the **aggregate** active-register count, and the
-/// global instruction-step counter. Batch 1 held only the entry frame; Batch 2 pushes/pops
-/// callee frames, keeping `active_registers` consistent across every push and pop.
+/// The VM execution state: the call stack, the **aggregate** active-register count, the cleanup and handle
+/// tables, and the instruction-step counter (counted only under a finite step policy). Frames are admitted before
+/// they are built and pushed and popped with `active_registers` kept consistent across every push and pop.
 #[derive(Debug)]
 pub struct ExecState {
     pub stack: Vec<Frame>,
@@ -214,6 +214,40 @@ impl ExecState {
         }
     }
 
+    /// Admits a new frame of `num_registers` registers for `func`, **before** its registers are allocated: the frame
+    /// size (`max_frame_registers`), then the call depth, then the aggregate of active registers, with checked
+    /// arithmetic. The interpreter admits every frame this way before building it, so a rejected call never allocates
+    /// a frame beyond the configured limits; [`ExecState::push`] repeats the depth and aggregate checks.
+    ///
+    /// # Errors
+    /// [`VmError::FrameTooLarge`], [`VmError::CallDepthExceeded`] or [`VmError::TotalFrameRegistersExceeded`].
+    pub fn admit_frame(
+        &self,
+        func: FuncIdx,
+        num_registers: u32,
+        limits: &Limits,
+    ) -> Result<(), VmError> {
+        if num_registers > limits.max_frame_registers {
+            return Err(VmError::FrameTooLarge {
+                func: func.0,
+                requested: num_registers,
+                max: limits.max_frame_registers,
+            });
+        }
+        if self.stack.len() as u64 >= u64::from(limits.max_call_depth) {
+            return Err(VmError::CallDepthExceeded {
+                max: limits.max_call_depth,
+            });
+        }
+        self.active_registers
+            .checked_add(u64::from(num_registers))
+            .filter(|t| *t <= limits.max_total_registers)
+            .map(|_| ())
+            .ok_or(VmError::TotalFrameRegistersExceeded {
+                max: limits.max_total_registers,
+            })
+    }
+
     /// Pushes a frame, enforcing the call-depth limit **and** the aggregate-register limit, with
     /// checked arithmetic — both are validated **before** the frame joins the stack.
     ///
@@ -254,6 +288,62 @@ impl ExecState {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn frames_are_admitted_at_their_exact_limits_before_allocation() {
+        let limits = Limits {
+            max_frame_registers: 8,
+            max_total_registers: 10,
+            max_call_depth: 2,
+            ..Limits::default()
+        };
+        let f = FuncIdx(0);
+        let mut state = ExecState::with_handle_slots(0);
+        // Empty stack: a frame of exactly the frame limit fits; one register more is too large.
+        assert_eq!(state.admit_frame(f, 8, &limits), Ok(()));
+        assert!(matches!(
+            state.admit_frame(f, 9, &limits),
+            Err(VmError::FrameTooLarge {
+                requested: 9,
+                max: 8,
+                ..
+            })
+        ));
+        state
+            .push(Frame::new(f, 8, Reg(0), &limits).unwrap(), &limits)
+            .unwrap();
+        // Aggregate: 8 active, so 2 more is exactly the limit and 3 is one over.
+        assert_eq!(state.admit_frame(f, 2, &limits), Ok(()));
+        assert_eq!(
+            state.admit_frame(f, 3, &limits),
+            Err(VmError::TotalFrameRegistersExceeded { max: 10 })
+        );
+        state
+            .push(Frame::new(f, 2, Reg(0), &limits).unwrap(), &limits)
+            .unwrap();
+        // Depth: two frames is the limit, so a third is refused even with no registers; size is checked first.
+        assert_eq!(
+            state.admit_frame(f, 0, &limits),
+            Err(VmError::CallDepthExceeded { max: 2 })
+        );
+        assert!(matches!(
+            state.admit_frame(f, 9, &limits),
+            Err(VmError::FrameTooLarge { .. })
+        ));
+        // Overflow of the aggregate count is a refusal, never a wrap.
+        let wide = Limits {
+            max_frame_registers: 8,
+            max_total_registers: u64::MAX,
+            max_call_depth: 10,
+            ..Limits::default()
+        };
+        let mut s2 = ExecState::with_handle_slots(0);
+        s2.active_registers = u64::MAX - 1;
+        assert_eq!(
+            s2.admit_frame(f, 2, &wide),
+            Err(VmError::TotalFrameRegistersExceeded { max: u64::MAX })
+        );
+    }
 
     #[test]
     fn frame_size_validated_before_allocation() {
