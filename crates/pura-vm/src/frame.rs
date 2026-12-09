@@ -109,6 +109,7 @@ impl Frame {
     /// # Errors
     /// [`VmError::UninitializedRegister`] if the slot is uninitialized (the verifier forbids this on
     /// reachable paths; checked anyway).
+    #[inline]
     pub fn read(&self, reg: Reg, pc: u32) -> Result<&Value, VmError> {
         match self.registers.get(reg.0 as usize) {
             Some(Slot::Value(v)) => Ok(v),
@@ -131,26 +132,31 @@ impl Frame {
     }
 
     // ---- Typed reads: the runtime tag check that discharges the verifier's type obligations. ----
+    // Inlined into the interpreter loop (the tag check stays on every read); the error path is kept out of line.
 
     /// Reads an `Int`, or a controlled [`VmError::TypeError`] if the tag is not `Int`.
+    #[inline]
     pub fn read_int(&self, reg: Reg, pc: u32) -> Result<i64, VmError> {
         let v = self.read(reg, pc)?;
         v.as_int()
             .ok_or_else(|| self.type_error(pc, ValTy::Int, v.ty()))
     }
     /// Reads a `Float`, or a controlled [`VmError::TypeError`].
+    #[inline]
     pub fn read_float(&self, reg: Reg, pc: u32) -> Result<f64, VmError> {
         let v = self.read(reg, pc)?;
         v.as_float()
             .ok_or_else(|| self.type_error(pc, ValTy::Float, v.ty()))
     }
     /// Reads a `Bool`, or a controlled [`VmError::TypeError`].
+    #[inline]
     pub fn read_bool(&self, reg: Reg, pc: u32) -> Result<bool, VmError> {
         let v = self.read(reg, pc)?;
         v.as_bool()
             .ok_or_else(|| self.type_error(pc, ValTy::Bool, v.ty()))
     }
     /// Reads a `Str` (cloning the cheap `Rc`), or a controlled [`VmError::TypeError`].
+    #[inline]
     pub fn read_str(&self, reg: Reg, pc: u32) -> Result<Rc<str>, VmError> {
         let v = self.read(reg, pc)?;
         v.as_str()
@@ -158,6 +164,8 @@ impl Frame {
             .ok_or_else(|| self.type_error(pc, ValTy::Str, v.ty()))
     }
 
+    #[cold]
+    #[inline(never)]
     fn type_error(&self, pc: u32, expected: ValTy, found: ValTy) -> VmError {
         VmError::TypeError {
             func: self.func.0,
