@@ -165,6 +165,24 @@ pub mod codes {
 /// [`codes::FUNCTION_LIMIT`] before its components are resolved.
 pub const MAX_FUNCTION_TYPE_PARAMS: usize = 255;
 
+/// The program-wide name of a declaration of a non-entry module: `<canonical module name>.<name>`, byte for byte.
+///
+/// The string is built with exactly the capacity it needs (one request for the known length) instead of growing while
+/// it is formatted. The bytes it holds are charged against the declaration-name budget before any declaration is
+/// registered; this only avoids requesting more than those bytes. The allocator may still round the request up.
+#[must_use]
+pub fn qualified_decl_name(canonical: &str, name: &str) -> String {
+    let len = canonical.len().saturating_add(1).saturating_add(name.len());
+    let mut s = String::new();
+    // A failed exact reservation (only possible for lengths the declaration-name budget already rejects) leaves the
+    // string to grow as it is filled.
+    let _ = s.try_reserve_exact(len);
+    s.push_str(canonical);
+    s.push('.');
+    s.push_str(name);
+    s
+}
+
 /// The most members one declaration may have: enum variants, payloads of one variant, record fields, function or
 /// closure parameters. The bytecode format stores each of these counts in a 16-bit field, so 65,535 is the largest
 /// count that still encodes and decodes; member indices (variant tags, field and payload slots) are then at most
@@ -2394,7 +2412,7 @@ impl Analyzer {
         {
             name.to_string()
         } else {
-            format!("{}.{name}", self.unit_names[self.cur_unit])
+            qualified_decl_name(&self.unit_names[self.cur_unit], name)
         }
     }
 
@@ -11836,6 +11854,27 @@ mod tests {
             analysis.model.is_some(),
             "a warning must not suppress the model"
         );
+    }
+}
+
+#[cfg(test)]
+mod qualified_name_tests {
+    use super::qualified_decl_name;
+
+    #[test]
+    fn qualified_names_are_byte_identical_to_the_formatted_name() {
+        let deep = "$app:".to_string() + &"segment".repeat(64);
+        for (canonical, name) in [
+            ("$app:a", "f"),
+            ("lib#d:x.y", "Value"),
+            ("$app:é", "ñame"),
+            ("", ""),
+            (deep.as_str(), "g"),
+        ] {
+            let q = qualified_decl_name(canonical, name);
+            assert_eq!(q, format!("{canonical}.{name}"));
+            assert!(q.capacity() >= q.len());
+        }
     }
 }
 

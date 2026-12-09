@@ -45,7 +45,7 @@ impl<'a> CompileUnit<'a> {
         if self.is_entry {
             name.to_string()
         } else {
-            format!("{}.{name}", self.canonical)
+            pura_sema::qualified_decl_name(self.canonical, name)
         }
     }
 }
