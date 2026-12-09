@@ -124,9 +124,13 @@ The per-instruction dataflow states are **persistent**: a state is a short chain
 sorted base, flattened into a new base every 32 changes, and cloning one is a reference-count bump. A straight-line
 instruction's state therefore shares its predecessor's instead of copying it, and a join materializes both sides and
 intersects them exactly as a plain map would. The contents of every state, the order of the analysis, the work charged
-and therefore every verdict are unchanged; only the memory retained for the states shrinks — on straight-line code from
-quadratic in the function's length to roughly linear. The states remain keyed by the registers actually written,
-never by `num_registers`.
+and therefore every verdict are unchanged; only the memory retained for the states shrinks — on straight-line code by
+about the flattening interval. It stays quadratic in the function's length: every flattening copies all the registers
+written so far, and every instruction's state is kept until the function is verified, so straight-line code writing `N`
+registers retains about `N²/64` entries (measured: about 15 MB at 4,000 writes, 60 MB at 8,000, four times more at each
+doubling). The work budget is what bounds it: its charge counts the full state at every visit, which over-counts the
+work on straight-line code but stays close to the retained entries, and it refuses straight-line functions writing more
+than about 8,200 registers. The states remain keyed by the registers actually written, never by `num_registers`.
 
 ## Native-contract binding and the execution boundary
 

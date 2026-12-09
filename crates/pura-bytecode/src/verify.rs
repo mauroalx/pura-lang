@@ -1110,8 +1110,10 @@ fn value_reads(instr: &Instr) -> Vec<u32> {
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
 /// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): the state of a
-/// straight-line instruction shares its predecessor's instead of copying it, so retained states grow with the
-/// changes made, not with their accumulated size. Its contents are those of a plain map; joins go through [`meet_into`].
+/// straight-line instruction shares its predecessor's instead of copying it. Each flattening still copies every
+/// register written so far and every instruction's state is kept, so on straight-line code writing `N` registers the
+/// retained states hold about `N²/64` entries; the fixpoint work budget is what bounds them. Its contents are those of a
+/// plain map; joins go through [`meet_into`].
 type FrameMap = crate::regmap::RegMap<AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
