@@ -259,6 +259,11 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
     // execution, so they are visible whatever the run's outcome; they change neither the exit status nor stdout.
     render_compile_diagnostics(&diags, &graph.sources, err);
 
+    // Only the sources are needed from here on (to render a runtime error); the parsed modules, the resolver's
+    // tables and the diagnostics are released before verification and execution, not when the program ends.
+    let sources = into_sources(graph);
+    drop(diags);
+
     // Verification + execution. The host is the single source of native contracts.
     let host = if options.conformance_catalog {
         NativeHost::conformance()
@@ -290,10 +295,16 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
             exit::SUCCESS
         }
         Err(e) => {
-            render_runtime_error(&e, &low.source_map, &graph.sources, err);
+            render_runtime_error(&e, &low.source_map, &sources, err);
             exit::RUNTIME_ERROR
         }
     }
+}
+
+/// Keeps a module graph's sources and releases everything else it holds (every module's syntax tree, the resolver's
+/// indices and diagnostics).
+fn into_sources(graph: pura_modules::ModuleGraph) -> SourceSet {
+    graph.sources
 }
 
 /// How `pura run` finds a program on disk.
