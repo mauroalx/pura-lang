@@ -72,6 +72,9 @@ fn the_largest_budget_is_accepted_and_anything_else_is_a_usage_error() {
         vec!["--max-steps", "1e9"],
         vec!["--max-steps", ""],
         vec!["--max-steps", "5", "--max-steps", "5"],
+        vec!["--max-steps", "+3"],
+        vec!["--max-steps", " 3"],
+        vec!["--max-steps", "0x10"],
         vec!["--max-steps"],
     ] {
         let o = pura(&bad, &file);
@@ -83,4 +86,24 @@ fn the_largest_budget_is_accepted_and_anything_else_is_a_usage_error() {
         );
     }
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn a_repeated_max_steps_is_a_usage_error_even_without_an_entry_file() {
+    // The second `--max-steps` must not be taken as the entry path (which would be an input error, exit status 66).
+    for args in [
+        &["--max-steps", "3", "--max-steps"][..],
+        &["--max-steps", "3", "--max-steps", "4"][..],
+    ] {
+        let o = Command::new(env!("CARGO_BIN_EXE_pura"))
+            .arg("run")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(64), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).starts_with("usage:"),
+            "{args:?}"
+        );
+    }
 }

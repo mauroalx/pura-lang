@@ -939,6 +939,43 @@ fn render_located<S: Locate + ?Sized>(
 }
 
 #[cfg(test)]
+mod incompleteness_gate_tests {
+    use super::*;
+    use pura_diagnostics::{Category, Diagnostic};
+
+    /// Compiles a valid program that prints, then marks its aggregate diagnostic budget exhausted while its lowered code
+    /// is still present. Through the pipeline this state does not arise (only errors exhaust the budget, and errors
+    /// already prevent lowering), so the gate in `run_compiled` is defense in depth; this exercises it directly.
+    #[test]
+    fn an_incomplete_compilation_is_never_verified_or_run() {
+        let mut c = compile_input(
+            memory_input("g.pr", "fn main() {\n    print(42)\n}\n"),
+            "g.pr",
+            RunOptions::default(),
+        );
+        assert!(c.low.is_some() && !c.diags.has_errors());
+        while !c.diags.budget_exhausted() {
+            c.diags.push(Diagnostic::error(
+                Category::Semantic,
+                "E0001",
+                "x",
+                pura_span::Span::new(0, 0),
+            ));
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_compiled(c, &mut out, &mut err, RunOptions::default());
+        assert_eq!(code, exit::COMPILE_ERROR);
+        assert!(
+            out.is_empty(),
+            "nothing runs: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(String::from_utf8_lossy(&err).contains(pura_diagnostics::BUDGET_EXHAUSTED_CODE));
+    }
+}
+
+#[cfg(test)]
 mod report_tests {
     use super::*;
     use pura_vm::resources::ErrorObj;

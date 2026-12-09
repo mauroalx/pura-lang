@@ -94,7 +94,9 @@ fn budget_exhaustion_blocks_execution_and_produces_no_output() {
     // A compilation whose aggregate diagnostic budget is exhausted is INCOMPLETE and must not run: budget
     // exhaustion never yields successful execution or program output. Only errors exhaust the budget (warnings are
     // presentation, counted when not shown; see `warning_budget.rs`), so the flood here is one of errors in a
-    // program whose `main` would otherwise print.
+    // program whose `main` would otherwise print. Through the pipeline, those errors already stop compilation before
+    // the explicit incompleteness gate of `run_compiled` is reached; that gate is tested directly in the driver's own
+    // unit tests (`incompleteness_gate_tests`).
     let mut src = String::from("fn main() {\n  print(1)\n}\n");
     for i in 0..DEFAULT_DIAGNOSTIC_BUDGET + 50 {
         src.push_str(&format!("fn g{i}() {{\n  print(undefined_name_{i})\n}}\n"));

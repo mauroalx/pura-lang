@@ -46,9 +46,13 @@ fn parse_args(args: &[std::ffi::OsString]) -> Option<(RunArgs, RunOptions)> {
         match a.to_str() {
             Some("--package-root") => out.package_root = Some(rest.next()?.into()),
             Some("--root") => out.roots.push(root_spec(rest.next()?)?),
-            // A finite step budget (decimal, `0 ..= MAX_STEP_BUDGET`); given twice, or out of range, is a usage error.
-            Some("--max-steps") if options.steps == StepPolicy::Ordinary => {
-                options.steps = StepPolicy::finite(rest.next()?.to_str()?.parse().ok()?)?;
+            // A finite step budget: decimal digits only, `0 ..= MAX_STEP_BUDGET`. Out of range, malformed or given
+            // twice (whether or not an entry file follows) is a usage error.
+            Some("--max-steps") => {
+                if options.steps != StepPolicy::Ordinary {
+                    return None;
+                }
+                options.steps = StepPolicy::finite(decimal_u64(rest.next()?.to_str()?)?)?;
             }
             _ if path.is_none() => path = Some(a.into()),
             _ => return None,
@@ -56,6 +60,14 @@ fn parse_args(args: &[std::ffi::OsString]) -> Option<(RunArgs, RunOptions)> {
     }
     out.path = path?;
     Some((out, options))
+}
+
+/// A non-empty string of ASCII decimal digits as a `u64` (no sign, no spaces); `None` otherwise or on overflow.
+fn decimal_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// `ALIAS=DIR`: the alias is the UTF-8 text before the first `=`, the directory is the rest, taken as given.
