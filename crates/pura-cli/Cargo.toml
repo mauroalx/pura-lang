@@ -23,5 +23,9 @@ pura-vm = { path = "../pura-vm" }
 pura-modules = { path = "../pura-modules" }
 pura-source-linux = { path = "../pura-source-linux" }
 
+[dev-dependencies]
+# Engineering tools under examples/ (the benchmark stage timer) lex sources on their own.
+pura-lexer = { path = "../pura-lexer" }
+
 [lints]
 workspace = true
