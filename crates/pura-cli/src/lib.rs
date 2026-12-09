@@ -27,6 +27,8 @@ use pura_source_linux::{AcquireError, LinuxSources};
 use pura_span::{SourceFile, SourceSet};
 use pura_vm::native::{render_error_for_report, ReportBudget};
 use pura_vm::{run, Limits, NativeHost, PanicReport, Secondary, VmError};
+/// The execution-step policy of `RunOptions::steps` (re-exported for embedders and the command line).
+pub use pura_vm::{StepBudget, StepPolicy, MAX_STEP_BUDGET};
 
 /// Exit codes (stable within M0). `0` = success; every failure is non-zero.
 pub mod exit {
@@ -62,6 +64,9 @@ pub struct RunOptions {
     /// Compile and run against the conformance native catalog (the language natives plus test-only resource natives
     /// and handle types) instead of the language catalog. Used by the conformance suite; `pura run` never sets it.
     pub conformance_catalog: bool,
+    /// The execution-step policy: ordinary (no cumulative instruction ceiling, the default) or a finite budget
+    /// (`pura run --max-steps N`).
+    pub steps: StepPolicy,
 }
 
 /// Compiles and runs `src` (named `name` for diagnostics), writing program output to `out` and
@@ -269,7 +274,11 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
         }
     };
 
-    match run(&verified, &host, out, &Limits::default()) {
+    let limits = Limits {
+        steps: options.steps,
+        ..Limits::default()
+    };
+    match run(&verified, &host, out, &limits) {
         Ok(_) => {
             // Output finalization: the CLI owns the final flush of program output. A detectable
             // flush failure is NOT a silent success — it is reported and yields a non-zero exit.
@@ -685,7 +694,11 @@ fn render_runtime_error<S: Locate + ?Sized>(
 ) {
     let mut locs = LocationCache::default();
     let VmError::Panicked(r) = e else {
-        let _ = render_located("error", e, source_map, sf, &mut locs, err);
+        let prefix = match runtime_code(e) {
+            Some(code) => format!("error[{code}] (runtime)"),
+            None => "error".to_string(),
+        };
+        let _ = render_located(&prefix, e, source_map, sf, &mut locs, err);
         return;
     };
     let _ = render_report(r, source_map, sf, &mut locs, err);
@@ -867,6 +880,14 @@ fn source_excerpt_in(
 /// Renders one failure as `<prefix>: <failure>`, adding the source location **only** when the source map provides one
 /// — never fabricating a location. The location (`file:line:col`) is exact; the source line is shown as a bounded
 /// excerpt ([`source_excerpt`]).
+/// The stable code of a runtime termination, where one is defined: `R0001`, a finite step budget exhausted.
+fn runtime_code(e: &VmError) -> Option<&'static str> {
+    match e {
+        VmError::StepBudgetExceeded { .. } => Some("R0001"),
+        _ => None,
+    }
+}
+
 fn render_located<S: Locate + ?Sized>(
     prefix: &str,
     e: &VmError,

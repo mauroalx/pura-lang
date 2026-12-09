@@ -1000,7 +1000,7 @@ fn resolution_work_is_charged_to_the_global_step_budget() {
     //   entry Return 1 (non-generic: its return type is the verified signature's) = 14
     // Without resolution charging it would be 6; so max_steps = 13 failing proves the 8 units are charged.
     let lim = |n: u64| Limits {
-        max_steps: n,
+        steps: crate::StepPolicy::finite(n).expect("supported step budget"),
         ..Limits::default()
     };
     let one = mk_calls(1);
@@ -1038,7 +1038,11 @@ fn runtime_resolution_never_expands_the_universe() {
         base: 0,
         args: vec![ClosedArg::Prim(PrimTy::Int)],
     };
-    let limits = Limits::default();
+    // Finite accounting: the units charged below are counted on the global step counter (ordinary mode counts none).
+    let limits = Limits {
+        steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+        ..Limits::default()
+    };
     let mut steps = 0u64;
     for _ in 0..2 {
         let mut meter = ResolveMeter::new(0, 0);
@@ -1336,7 +1340,7 @@ fn repeated_value_eq_resets_the_per_operation_budget_and_is_bounded_by_steps() {
     let m = compare_loop(s.clone(), s, 3, value_eq_op());
     let lim = |eq: u64, steps: u64| Limits {
         max_eq_work: eq,
-        max_steps: steps,
+        steps: crate::StepPolicy::finite(steps).expect("supported step budget"),
         ..Limits::default()
     };
     // Per operation: L + 1 suffices for every one of the 3 comparisons (3·(L+1) in total — the budget is
@@ -1364,7 +1368,7 @@ fn loop_steps(n: u64, c: u64) -> u64 {
 /// Runs `m` with `max_steps = exact` (must succeed) and `exact - 1` (must be the step-budget error).
 fn assert_exact_steps(m: &BytecodeModule, exact: u64, what: &str) {
     let lim = |steps: u64| Limits {
-        max_steps: steps,
+        steps: crate::StepPolicy::finite(steps).expect("supported step budget"),
         ..Limits::default()
     };
     assert!(
@@ -1595,7 +1599,7 @@ fn equality_budget_is_checked_before_the_step_budget() {
     let m = compare_loop(s.clone(), s, 1, value_eq_op());
     let lim = |eq: u64, steps: u64| Limits {
         max_eq_work: eq,
-        max_steps: steps,
+        steps: crate::StepPolicy::finite(steps).expect("supported step budget"),
         ..Limits::default()
     };
     assert_eq!(
@@ -1940,7 +1944,7 @@ fn step_room_stops_a_structural_comparison_before_the_equality_budget() {
     let through_base = 1000 + 5 + 3; // prefix + IntCmp + JumpIfFalse + the comparison's base step
     let lim = Limits {
         max_eq_work: 1000,
-        max_steps: through_base,
+        steps: crate::StepPolicy::finite(through_base).expect("supported step budget"),
         ..Limits::default()
     };
     assert_eq!(
@@ -2036,7 +2040,7 @@ fn non_generic_call_cost_does_not_grow_with_signature_size() {
     let host = NativeHost::new();
     let reg = host.registry();
     let lim = Limits {
-        max_steps: 100_000,
+        steps: crate::StepPolicy::finite(100_000).expect("supported step budget"),
         ..Limits::default()
     };
     let time = |k: u32| {

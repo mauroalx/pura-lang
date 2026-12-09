@@ -29,7 +29,7 @@ use pura_bytecode::{
 use crate::error::{PanicReport, Secondary, TerminationClass, VmError};
 use crate::frame::{CleanupEntry, ExecState, Frame, FrameKind};
 use crate::heap::Obj;
-use crate::limits::Limits;
+use crate::limits::{Limits, StepPolicy};
 use crate::native::{NativeCtx, NativeFailure, NativeHost};
 use crate::resources::ErrorObj;
 use crate::value::{
@@ -61,13 +61,7 @@ impl ResolveMeter {
                 max: limits.max_resolve_work,
             });
         }
-        *steps = steps.saturating_add(1);
-        if *steps > limits.max_steps {
-            return Err(VmError::StepBudgetExceeded {
-                max: limits.max_steps,
-            });
-        }
-        Ok(())
+        charge_steps(steps, limits, 1)
     }
 
     fn not_found(&self) -> VmError {
@@ -140,21 +134,15 @@ fn arg_ty(a: &ClosedArg, resolver: &TypeResolver, func: u32, pc: u32) -> Result<
 /// D-CMP: charges the additional global steps of a comparison of `units` work units — `max(1, ceil(units / 64))`
 /// steps in total, the instruction's base step (already charged) included — **before** the comparison.
 fn charge_comparison(steps: &mut u64, limits: &Limits, units: u64) -> Result<(), VmError> {
-    let room = limits.max_steps.saturating_sub(*steps);
-    if units > max_units_for_room(room) {
-        return Err(VmError::StepBudgetExceeded {
-            max: limits.max_steps,
-        });
+    if let Some(room) = step_room(*steps, limits) {
+        if units > max_units_for_room(room) {
+            return Err(VmError::StepBudgetExceeded {
+                max: step_budget_max(limits),
+            });
+        }
     }
-    *steps += extra_steps(units); // `extra <= room`: cannot pass the budget or overflow
-    if *steps > limits.max_steps {
-        // Release-enforced invariant (not a debug assertion): a comparison never leaves the global step
-        // counter above the budget. Unreachable while the pre-work caps hold; fails closed otherwise.
-        return Err(VmError::StepBudgetExceeded {
-            max: limits.max_steps,
-        });
-    }
-    Ok(())
+    // `extra <= room` in finite mode: cannot pass the budget; the checked charge fails closed otherwise.
+    charge_steps(steps, limits, extra_steps(units))
 }
 
 /// Work units of comparing two strings (D-CMP): the pair visit plus `min(len_a, len_b)` bytes, as in the
@@ -173,21 +161,17 @@ fn metered_structural_eq(
     func: u32,
     pc: u32,
 ) -> Result<bool, VmError> {
-    let mut budget = CmpBudget::new(limits.max_eq_work, limits.max_steps.saturating_sub(*steps));
+    let mut budget = CmpBudget::new(limits.max_eq_work, step_room(*steps, limits));
     match structural_eq_metered(av, bv, &mut budget) {
         Ok(equal) => {
-            *steps += extra_steps(budget.consumed()); // within the room the budget was capped to
-            if *steps > limits.max_steps {
-                // Release-enforced invariant (see `charge_comparison`).
-                return Err(VmError::StepBudgetExceeded {
-                    max: limits.max_steps,
-                });
-            }
+            // Within the room the budget was capped to (finite mode); the checked charge fails closed otherwise.
+            charge_steps(steps, limits, extra_steps(budget.consumed()))?;
             Ok(equal)
         }
         Err(CmpFail::EqWork) => Err(VmError::EqLimitExceeded { func, pc }),
+        // Only a finite step room can stop a comparison (ordinary mode caps it by `max_eq_work` alone).
         Err(CmpFail::Steps) => Err(VmError::StepBudgetExceeded {
-            max: limits.max_steps,
+            max: step_budget_max(limits),
         }),
     }
 }
@@ -215,7 +199,7 @@ fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
     }
 }
 
-fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32, max_steps: u64) -> VmError {
+fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32, limits: &Limits) -> VmError {
     match e {
         NativeFailure::OutputWrite => VmError::OutputWriteFailed { func, pc },
         NativeFailure::NotPrintable { found } => VmError::NotPrintable { func, pc, found },
@@ -226,7 +210,9 @@ fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32, max_steps: u64) -> Vm
             found,
         },
         NativeFailure::FormatLimitExceeded => VmError::FormatLimitExceeded { func, pc },
-        NativeFailure::StepBudget => VmError::StepBudgetExceeded { max: max_steps },
+        NativeFailure::StepBudget => VmError::StepBudgetExceeded {
+            max: step_budget_max(limits),
+        },
         NativeFailure::ArgumentContract => VmError::NativeArgumentContract { func, pc },
         NativeFailure::ResourceTableExhausted => VmError::ResourceTableExhausted { func, pc },
         NativeFailure::AcquisitionFailed => VmError::AcquisitionFailed { func, pc },
@@ -316,6 +302,24 @@ pub(crate) fn execute(
     out: &mut dyn Write,
     limits: &Limits,
 ) -> Result<Value, VmError> {
+    // One interpreter, compiled once per step policy: finite execution counts every dispatched instruction;
+    // ordinary execution has no per-instruction accounting at all. Instruction semantics are shared (the same body).
+    match limits.steps {
+        StepPolicy::Ordinary => execute_mode::<false>(verified, host, entry, args, out, limits),
+        StepPolicy::Finite(_) => execute_mode::<true>(verified, host, entry, args, out, limits),
+    }
+}
+
+/// The interpreter body. `METERED` is `true` exactly under a finite step policy.
+#[allow(clippy::too_many_arguments)]
+fn execute_mode<const METERED: bool>(
+    verified: &Verified,
+    host: &NativeHost,
+    entry: FuncIdx,
+    args: &[Value],
+    out: &mut dyn Write,
+    limits: &Limits,
+) -> Result<Value, VmError> {
     let module = verified.module();
     // One lookup-only resolver over the **verified frozen universe** taken from the same witness (the
     // serialized table plus the closure-generated instances): it resolves closed types at the call/return/
@@ -395,11 +399,8 @@ pub(crate) fn execute(
         // One instruction. Its failure is classified below: a controlled panic unwinds (running the registered
         // cleanups); a resource-limit or integrity failure ends the run at once.
         let flow = (|| -> Result<Flow, VmError> {
-            state.steps += 1;
-            if state.steps > limits.max_steps {
-                return Err(VmError::StepBudgetExceeded {
-                    max: limits.max_steps,
-                });
+            if METERED {
+                charge_steps(&mut state.steps, limits, 1)?;
             }
             let (func_id, pc) = {
                 let f = state.stack.last().expect("non-empty stack while running");
@@ -557,12 +558,7 @@ pub(crate) fn execute(
                     // BC-04: account for the argument-window work of this call, and CHECK the
                     // budget **before** processing the arguments — an over-budget call is rejected before
                     // doing the work, not on the next dispatch iteration.
-                    state.steps = state.steps.saturating_add(u64::from(argc));
-                    if state.steps > limits.max_steps {
-                        return Err(VmError::StepBudgetExceeded {
-                            max: limits.max_steps,
-                        });
-                    }
+                    charge_steps(&mut state.steps, limits, u64::from(argc))?;
                     // Evaluate arguments left to right from the caller's window [base, base+argc).
                     let mut argvals = Vec::with_capacity(argc as usize);
                     {
@@ -684,12 +680,7 @@ pub(crate) fn execute(
                     // BC-04: account for the native call's argument-window work and CHECK the
                     // budget **before** evaluating arguments and **before invoking the host**, so an
                     // over-budget native call produces no external effects (no host call, no output).
-                    state.steps = state.steps.saturating_add(u64::from(argc));
-                    if state.steps > limits.max_steps {
-                        return Err(VmError::StepBudgetExceeded {
-                            max: limits.max_steps,
-                        });
-                    }
+                    charge_steps(&mut state.steps, limits, u64::from(argc))?;
                     // Evaluate arguments left to right from the caller's window [base, base+argc).
                     let mut argvals = Vec::with_capacity(argc as usize);
                     {
@@ -1001,12 +992,7 @@ pub(crate) fn execute(
                 // ---- Functions (v5) ------------------------------------------------------------------
                 Instr::MakeFunc { dst, func, targs } => {
                     // `1 + n_targs` steps (the base step is already charged), checked before any work.
-                    state.steps = state.steps.saturating_add(targs.len() as u64);
-                    if state.steps > limits.max_steps {
-                        return Err(VmError::StepBudgetExceeded {
-                            max: limits.max_steps,
-                        });
-                    }
+                    charge_steps(&mut state.steps, limits, targs.len() as u64)?;
                     let callee = module
                         .functions
                         .get(func.0 as usize)
@@ -1080,15 +1066,11 @@ pub(crate) fn execute(
                     };
                     // As `Call`: the argument window, plus the callee environment copied into the new frame, are
                     // charged before any argument is read.
-                    state.steps = state
-                        .steps
-                        .saturating_add(u64::from(argc))
-                        .saturating_add(fv.n_targs() as u64);
-                    if state.steps > limits.max_steps {
-                        return Err(VmError::StepBudgetExceeded {
-                            max: limits.max_steps,
-                        });
-                    }
+                    charge_steps(
+                        &mut state.steps,
+                        limits,
+                        u64::from(argc) + fv.n_targs() as u64,
+                    )?;
                     // A plain function value calls a plain function; a closure instance runs its closure body.
                     let want = if fv.env.is_some() {
                         FunctionKind::ClosureBody
@@ -1326,12 +1308,7 @@ pub(crate) fn execute(
                     };
                     let (p, c) = (Rc::clone(p), Rc::clone(c));
                     // `1 + s` steps (the secondaries copied), charged before the allocation.
-                    state.steps = state.steps.saturating_add(p.copy_cost());
-                    if state.steps > limits.max_steps {
-                        return Err(VmError::StepBudgetExceeded {
-                            max: limits.max_steps,
-                        });
-                    }
+                    charge_steps(&mut state.steps, limits, p.copy_cost())?;
                     let v = crate::resources::ErrorObj::append(
                         &p,
                         &c,
@@ -1652,7 +1629,7 @@ fn drive_unwind(
             None
         };
         if let Some((entry, func, pc)) = next {
-            charge_steps(state, 1, limits)?;
+            charge_steps(&mut state.steps, limits, 1)?;
             match entry {
                 CleanupEntry::Closure(fv) => {
                     invoke_cleanup_closure(
@@ -1698,7 +1675,7 @@ fn drive_unwind(
         if let Some(top) = state.stack.len().checked_sub(1).filter(|&t| t >= floor) {
             let base = state.stack[top].cleanup_base;
             let n = state.cleanups.len().saturating_sub(base);
-            charge_steps(state, n as u64, limits)?;
+            charge_steps(&mut state.steps, limits, n as u64)?;
             let popped = state.pop().expect("the top frame exists");
             if !matches!(popped.kind, FrameKind::Ordinary) {
                 // The cleanup whose body was running when the panic happened has completed (failed).
@@ -1721,15 +1698,41 @@ fn drive_unwind(
     }
 }
 
-/// Charges `n` execution steps, failing before any further work when the budget is exhausted.
-fn charge_steps(state: &mut ExecState, n: u64, limits: &Limits) -> Result<(), VmError> {
-    state.steps = state.steps.saturating_add(n);
-    if state.steps > limits.max_steps {
-        return Err(VmError::StepBudgetExceeded {
-            max: limits.max_steps,
-        });
+/// Charges `n` execution steps under the run's step policy, before the work they account for. Finite mode: checked
+/// addition — a charge that would pass the budget (or overflow the counter) is `StepBudgetExceeded`; never a saturated
+/// or renewed budget. Ordinary mode: nothing is counted. Every step charge of the VM goes through this function.
+#[inline]
+pub(crate) fn charge_steps(steps: &mut u64, limits: &Limits, n: u64) -> Result<(), VmError> {
+    if let StepPolicy::Finite(budget) = limits.steps {
+        let max = budget.get();
+        match steps.checked_add(n) {
+            Some(total) => {
+                *steps = total;
+                if total > max {
+                    return Err(VmError::StepBudgetExceeded { max });
+                }
+            }
+            None => return Err(VmError::StepBudgetExceeded { max }),
+        }
     }
     Ok(())
+}
+
+/// The steps a finite budget still allows (`None` in ordinary mode, where no step budget caps any work).
+fn step_room(steps: u64, limits: &Limits) -> Option<u64> {
+    match limits.steps {
+        StepPolicy::Ordinary => None,
+        StepPolicy::Finite(budget) => Some(budget.get().saturating_sub(steps)),
+    }
+}
+
+/// The finite budget, for reporting its exhaustion. Only finite charges can exhaust it; in ordinary mode no step
+/// charge fails, so the `0` returned there is never reported.
+fn step_budget_max(limits: &Limits) -> u64 {
+    match limits.steps {
+        StepPolicy::Ordinary => 0,
+        StepPolicy::Finite(budget) => budget.get(),
+    }
 }
 
 /// Invokes a removed cleanup closure entry: a zero-argument call of its instance (the type arguments it was created
@@ -1746,7 +1749,7 @@ fn invoke_cleanup_closure(
     pcu: u32,
     limits: &Limits,
 ) -> Result<(), VmError> {
-    charge_steps(state, fv.n_targs() as u64, limits)?;
+    charge_steps(&mut state.steps, limits, fv.n_targs() as u64)?;
     let target = module
         .functions
         .get(fv.func as usize)
@@ -1847,7 +1850,7 @@ fn call_native(
             pc: pcu,
             native: idx,
         }),
-        Some(Err(fail)) => Err(native_fail_to_vm(fail, func_id, pcu, limits.max_steps)),
+        Some(Err(fail)) => Err(native_fail_to_vm(fail, func_id, pcu, limits)),
         Some(Ok(v)) => Ok(v),
     }
 }
@@ -1917,15 +1920,11 @@ fn build_closure(
     limits: &Limits,
 ) -> Result<FuncValue, VmError> {
     // `1 + n_caps + n_targs` steps (the base step is already charged), checked before any work.
-    state.steps = state
-        .steps
-        .saturating_add(caps.len() as u64)
-        .saturating_add(targs.len() as u64);
-    if state.steps > limits.max_steps {
-        return Err(VmError::StepBudgetExceeded {
-            max: limits.max_steps,
-        });
-    }
+    charge_steps(
+        &mut state.steps,
+        limits,
+        caps.len() as u64 + targs.len() as u64,
+    )?;
     let body = module
         .functions
         .get(func.0 as usize)
@@ -2277,7 +2276,7 @@ mod tests {
         let v = verify(&m, &reg).expect("verifies");
         let mut out = std::io::sink();
         let limits = Limits {
-            max_steps: 1000,
+            steps: crate::StepPolicy::finite(1000).expect("supported step budget"),
             ..Limits::default()
         };
         assert_eq!(
@@ -2928,7 +2927,7 @@ mod tests {
         // Budget admits K loads + the call instruction + return (K + 3), but not the +K arg-window
         // charge; without that charge this would run to completion.
         let limits = Limits {
-            max_steps: u64::from(K) + 3,
+            steps: crate::StepPolicy::finite(u64::from(K) + 3).expect("supported step budget"),
             ..Limits::default()
         };
         let mut out = std::io::sink();
@@ -2940,7 +2939,7 @@ mod tests {
         );
         // The same program runs to completion under a budget that includes the arg-window work.
         let ok_limits = Limits {
-            max_steps: 1_000,
+            steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
             ..Limits::default()
         };
         let mut out2 = std::io::sink();
@@ -2995,7 +2994,7 @@ mod tests {
         let v = verify(&m, &reg).expect("verifies");
         // Admits the K loads + the call instruction's base step, but not the +K arg-window charge.
         let limits = Limits {
-            max_steps: u64::from(K) + 1,
+            steps: crate::StepPolicy::finite(u64::from(K) + 1).expect("supported step budget"),
             ..Limits::default()
         };
         let mut out: Vec<u8> = Vec::new();

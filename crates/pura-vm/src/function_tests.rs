@@ -105,7 +105,7 @@ fn exec(m: &BytecodeModule, entry: u32) -> Result<Value, VmError> {
 
 fn steps(n: u64) -> Limits {
     Limits {
-        max_steps: n,
+        steps: crate::StepPolicy::finite(n).expect("supported step budget"),
         ..Limits::default()
     }
 }
@@ -617,7 +617,7 @@ fn call_indirect_charges_its_arguments_before_allocating_the_callee_frame() {
         vec![Const::Int(5)],
     );
     let limits = |max_steps: u64| Limits {
-        max_steps,
+        steps: crate::StepPolicy::finite(max_steps).expect("supported step budget"),
         max_frame_registers: 2,
         ..Limits::default()
     };
@@ -943,7 +943,7 @@ fn a_deep_chain_of_closures_is_released_iteratively_on_a_small_stack() {
     // the native stack (a recursive release needs far more than the 1 MiB given here, in debug and release).
     let m = closure_chain(100_000);
     let limits = Limits {
-        max_steps: 10_000_000,
+        steps: crate::StepPolicy::finite(10_000_000).expect("supported step budget"),
         ..Limits::default()
     };
     let r = std::thread::Builder::new()

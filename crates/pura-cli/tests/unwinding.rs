@@ -15,6 +15,9 @@ fn run(src: &str) -> (i32, String, String) {
         &mut err,
         RunOptions {
             conformance_catalog: true,
+            // These tests were written for finite execution (the earlier default budget of 10^8 steps); one of them
+            // relies on it to stop an infinite loop inside a cleanup. Ordinary execution would run that loop forever.
+            steps: pura_cli::StepPolicy::finite(100_000_000).expect("supported step budget"),
         },
     );
     (

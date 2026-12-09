@@ -38,6 +38,15 @@ METHODOLOGY_VERSION = 3  # v3: interleaved paired comparison (`interleave`); v2:
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HARNESS_DIR)
 TIMER_REL = "crates/pura-cli/examples/bench_stages/main.rs"
+# For candidates whose VM `Limits` predates the execution-step policy (a plain `max_steps` field), the timer's
+# step-policy block is replaced by this equivalent, so one timer source measures old and new candidates alike.
+LEGACY_STEP_API = """fn set_step_budget(limits: &mut Limits, steps: Option<u64>) -> String {
+    if let Some(s) = steps {
+        limits.max_steps = s;
+    }
+    format!("finite:{}", limits.max_steps)
+}
+"""
 DEV_DEP_LINE = 'pura-lexer = { path = "../pura-lexer" }'
 
 
@@ -147,7 +156,13 @@ def build(candidate, cache):
     os.makedirs(ov)
     subprocess.run(f"git -C '{REPO_DIR}' archive '{commit}' | tar -x -C '{ov}'", shell=True, check=True)
     os.makedirs(os.path.dirname(os.path.join(ov, TIMER_REL)), exist_ok=True)
-    shutil.copyfile(os.path.join(REPO_DIR, TIMER_REL), os.path.join(ov, TIMER_REL))
+    timer_src = open(os.path.join(REPO_DIR, TIMER_REL)).read()
+    legacy_api = "pub max_steps" in open(os.path.join(ov, "crates/pura-vm/src/limits.rs")).read()
+    if legacy_api:
+        a = timer_src.index("// BEGIN STEP-POLICY API")
+        b = timer_src.index("// END STEP-POLICY API")
+        timer_src = timer_src[:a] + "// LEGACY STEP API (candidate predates StepPolicy)\n" + LEGACY_STEP_API + timer_src[b:]
+    open(os.path.join(ov, TIMER_REL), "w").write(timer_src)
     manifest = os.path.join(ov, "crates/pura-cli/Cargo.toml")
     text = open(manifest).read()
     overlaid_manifest = DEV_DEP_LINE not in text
@@ -160,7 +175,8 @@ def build(candidate, cache):
         "profile": "release", "cargo_incremental": "0", "rustflags": env.get("RUSTFLAGS", ""),
         "cargo_lock_sha256": sha256_file(os.path.join(src, "Cargo.lock")),
         "pura_sha256": sha256_file(pura), "bench_stages_sha256": sha256_file(timer),
-        "timer_overlay": {"source": TIMER_REL, "manifest_line_added": overlaid_manifest},
+        "timer_overlay": {"source": TIMER_REL, "manifest_line_added": overlaid_manifest,
+                          "legacy_step_api": legacy_api},
         "built_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "reused": False,
     }
     json.dump(stamp, open(stamp_p, "w"), indent=1)

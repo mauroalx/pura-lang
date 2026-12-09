@@ -1198,7 +1198,7 @@ fn error_aggregation_steps_are_charged_exactly() {
         &["p", "s"],
     );
     let steps = |n: u64| Limits {
-        max_steps: n,
+        steps: crate::StepPolicy::finite(n).expect("supported step budget"),
         ..Limits::default()
     };
     match exec_with(&m, 0, &steps(2152)).0 {
@@ -1464,7 +1464,7 @@ fn printing_charges_the_weight_of_nested_errors() {
     code.shrink_to_fit();
     let m = module_with_ints(vec![func("main", unit(), 9, code)], &["p", "s"], &[0]);
     let steps = |n: u64| Limits {
-        max_steps: n,
+        steps: crate::StepPolicy::finite(n).expect("supported step budget"),
         ..Limits::default()
     };
     let (res, out) = exec_with(&m, 0, &steps(17));

@@ -421,7 +421,7 @@ fn step_budget_bounds_a_non_terminating_loop() {
     let reg = host.registry();
     let v = verify(&m, &reg).expect("verifies");
     let limits = Limits {
-        max_steps: 1000,
+        steps: crate::StepPolicy::finite(1000).expect("supported step budget"),
         ..Limits::default()
     };
     let mut out = std::io::sink();
@@ -429,6 +429,102 @@ fn step_budget_bounds_a_non_terminating_loop() {
         crate::run(&v, &host, &mut out, &limits).unwrap_err(),
         VmError::StepBudgetExceeded { max: 1000 }
     );
+}
+
+/// Runs `src` under `limits`, returning the result and the program output.
+fn run_with(src: &str, limits: &Limits) -> (Result<Value, VmError>, String) {
+    let m = compile(src);
+    let host = host_for(&m);
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let mut out = Vec::new();
+    let r = crate::run(&v, &host, &mut out, limits);
+    (r, String::from_utf8(out).expect("utf-8 output"))
+}
+
+fn finite(steps: u64) -> Limits {
+    Limits {
+        steps: crate::StepPolicy::finite(steps).expect("supported step budget"),
+        ..Limits::default()
+    }
+}
+
+#[test]
+fn ordinary_execution_has_no_cumulative_instruction_ceiling() {
+    // About 600,000 dispatched instructions: under a finite budget of 100,000 the run stops; under the default
+    // (ordinary) policy the same program completes with its output. Ordinary mode counts nothing.
+    let src = "fn main() {\n  var i = 0\n  var s = 0\n  while i < 100000 {\n    s = s + i\n    i = i + 1\n  }\n  print(s)\n}";
+    let (r, out) = run_with(src, &finite(100_000));
+    assert_eq!(r.unwrap_err(), VmError::StepBudgetExceeded { max: 100_000 });
+    assert_eq!(out, "");
+    assert_eq!(Limits::default().steps, crate::StepPolicy::Ordinary);
+    let (r, out) = run_with(src, &Limits::default());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(out, "4999950000\n");
+}
+
+#[test]
+fn a_zero_step_budget_stops_before_the_first_instruction() {
+    let (r, out) = run_with("fn main() {\n  print(1)\n}", &finite(0));
+    assert_eq!(r.unwrap_err(), VmError::StepBudgetExceeded { max: 0 });
+    assert_eq!(out, "");
+    // One step more than the program needs runs it; the exact need fails one below it.
+    let src = "fn main() {\n  print(1)\n}";
+    let need = (1..64)
+        .find(|&n| run_with(src, &finite(n)).0.is_ok())
+        .expect("a small program fits a small budget");
+    assert_eq!(
+        run_with(src, &finite(need - 1)).0.unwrap_err(),
+        VmError::StepBudgetExceeded { max: need - 1 }
+    );
+    assert_eq!(run_with(src, &finite(need)).1, "1\n");
+}
+
+#[test]
+fn finite_step_budgets_are_valid_by_construction() {
+    use crate::{StepBudget, MAX_STEP_BUDGET};
+    assert_eq!(StepBudget::new(0).map(StepBudget::get), Some(0));
+    assert_eq!(StepBudget::new(1).map(StepBudget::get), Some(1));
+    assert_eq!(
+        StepBudget::new(MAX_STEP_BUDGET).map(StepBudget::get),
+        Some(MAX_STEP_BUDGET)
+    );
+    assert_eq!(StepBudget::new(MAX_STEP_BUDGET + 1), None);
+    assert_eq!(StepBudget::new(u64::MAX), None);
+    // The largest budget runs an ordinary program to completion (no wrap, no early exhaustion).
+    let (r, out) = run_with("fn main() {\n  print(7)\n}", &finite(MAX_STEP_BUDGET));
+    assert!(r.is_ok());
+    assert_eq!(out, "7\n");
+}
+
+#[test]
+fn a_finite_charge_never_wraps_or_renews_the_budget() {
+    use crate::MAX_STEP_BUDGET;
+    // Checked accounting: a charge that would overflow the counter is exhaustion, and the counter is not wrapped.
+    let limits = finite(MAX_STEP_BUDGET);
+    let mut steps = u64::MAX - 1;
+    assert_eq!(
+        crate::exec::charge_steps(&mut steps, &limits, 5),
+        Err(VmError::StepBudgetExceeded {
+            max: MAX_STEP_BUDGET
+        })
+    );
+    assert_eq!(steps, u64::MAX - 1);
+    // Exactly at the budget is allowed; one more is exhaustion.
+    let limits = finite(10);
+    let mut steps = 9;
+    assert_eq!(crate::exec::charge_steps(&mut steps, &limits, 1), Ok(()));
+    assert_eq!(
+        crate::exec::charge_steps(&mut steps, &limits, 1),
+        Err(VmError::StepBudgetExceeded { max: 10 })
+    );
+    // Ordinary mode counts nothing and never fails.
+    let mut steps = 0;
+    assert_eq!(
+        crate::exec::charge_steps(&mut steps, &Limits::default(), u64::MAX),
+        Ok(())
+    );
+    assert_eq!(steps, 0);
 }
 
 #[test]

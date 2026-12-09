@@ -270,9 +270,7 @@ fn main() {
     let src = load(&args.dir).unwrap_or_else(|e| fail("load", &e));
     let peak_reset = reset_peak();
     let mut limits = Limits::default();
-    if let Some(s) = args.max_steps {
-        limits.max_steps = s;
-    }
+    let step_policy = set_step_budget(&mut limits, args.max_steps);
     let host = if args.conformance {
         NativeHost::conformance()
     } else {
@@ -280,11 +278,11 @@ fn main() {
     };
     let registry = host.registry();
     println!(
-        "{{\"type\":\"header\",\"dir\":{:?},\"iters\":{},\"warmup\":{},\"max_steps\":{},\"conformance\":{},\"stages\":\"{}\",\"peak_reset_supported\":{},\"modules\":{},\"source_bytes\":{}}}",
+        "{{\"type\":\"header\",\"dir\":{:?},\"iters\":{},\"warmup\":{},\"step_policy\":\"{}\",\"conformance\":{},\"stages\":\"{}\",\"peak_reset_supported\":{},\"modules\":{},\"source_bytes\":{}}}",
         args.dir.display().to_string(),
         args.iters,
         args.warmup,
-        limits.max_steps,
+        step_policy,
         args.conformance,
         if args.vm_only { "vm" } else { "all" },
         peak_reset,
@@ -469,3 +467,17 @@ fn main() {
         encoded_len
     );
 }
+
+// BEGIN STEP-POLICY API — the benchmark driver replaces this block with `LEGACY_STEP_API` below when it builds a
+// candidate whose `Limits` predates `StepPolicy` (a `max_steps` field, always finite, default 10^8).
+/// Applies `--max-steps` (a finite budget) or keeps the candidate's default; returns the effective policy.
+fn set_step_budget(limits: &mut Limits, steps: Option<u64>) -> String {
+    match steps {
+        Some(s) => {
+            limits.steps = pura_vm::StepPolicy::finite(s).expect("supported step budget");
+            format!("finite:{s}")
+        }
+        None => format!("{:?}", limits.steps).to_lowercase(),
+    }
+}
+// END STEP-POLICY API

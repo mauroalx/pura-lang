@@ -134,7 +134,7 @@ fuzz_target!(|data: &[u8]| {
             let reg = host.registry();
             let v = pura_bytecode::verify(&low.module, &reg).expect("compiler output verifies");
             let limits = pura_vm::Limits {
-                max_steps: 20_000,
+                steps: pura_vm::StepPolicy::finite(20_000).expect("supported step budget"),
                 max_call_depth: 64,
                 max_frame_registers: 4096,
                 max_total_registers: 65_536,

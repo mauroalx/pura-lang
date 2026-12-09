@@ -126,7 +126,7 @@ impl EqBudget {
 /// worklist length is ≤ the budget spent, bounding auxiliary memory.
 pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool, EqError> {
     // No global step meter here (unbounded room): only the per-operation budget can fail.
-    let mut cmp = CmpBudget::new(budget.remaining, u64::MAX);
+    let mut cmp = CmpBudget::new(budget.remaining, None);
     let r = structural_eq_metered(a, b, &mut cmp).map_err(|_| EqError::LimitExceeded);
     budget.remaining = budget.remaining.saturating_sub(cmp.consumed());
     r
@@ -170,8 +170,9 @@ pub(crate) struct CmpBudget {
 }
 
 impl CmpBudget {
-    pub(crate) fn new(eq_max: u64, step_room: u64) -> Self {
-        let initial = eq_max.min(max_units_for_room(step_room));
+    /// `step_room` is the finite step budget still available (`None` in ordinary mode: the equality budget alone).
+    pub(crate) fn new(eq_max: u64, step_room: Option<u64>) -> Self {
+        let initial = step_room.map_or(eq_max, |room| eq_max.min(max_units_for_room(room)));
         Self {
             remaining: initial,
             initial,
@@ -428,16 +429,16 @@ mod tests {
     #[test]
     fn metered_budget_attributes_exhaustion_by_priority() {
         // Equality budget 10, step room 0 (cap 64 units): the equality budget binds first.
-        let mut b = CmpBudget::new(10, 0);
+        let mut b = CmpBudget::new(10, Some(0));
         assert_eq!(b.charge(10), Ok(()));
         assert_eq!(b.charge(1), Err(CmpFail::EqWork));
         // Equality budget 1000, step room 0 (cap 64): the step room binds at unit 65.
-        let mut b = CmpBudget::new(1000, 0);
+        let mut b = CmpBudget::new(1000, Some(0));
         assert_eq!(b.charge(64), Ok(()));
         assert_eq!(b.consumed(), 64);
         assert_eq!(b.charge(1), Err(CmpFail::Steps));
         // One charge exceeding both: the equality budget is reported.
-        let mut b = CmpBudget::new(100, 0);
+        let mut b = CmpBudget::new(100, Some(0));
         assert_eq!(b.charge(101), Err(CmpFail::EqWork));
     }
     use pura_bytecode::FloatBits;

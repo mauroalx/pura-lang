@@ -1,35 +1,83 @@
-//! Runtime resource limits (M0.4 Batch 1, step 1 — initial policy).
+//! Runtime resource limits and the execution-step policy.
 //!
-//! `Limits` is the VM's **layer-4** resource budget (runtime execution), **distinct** from the
-//! decoder's load limits and the verifier's budget. It bounds memory and CPU so
-//! a (valid but hostile or runaway) module cannot exhaust the host, failing with a **controlled**
-//! `VmError` — it is **not** a security sandbox.
+//! `Limits` is the VM's **layer-4** resource budget (runtime execution), **distinct** from the decoder's load limits
+//! and the verifier's budget. Its structural and per-operation limits (frame and aggregate registers, call depth,
+//! comparison and type-resolution work, cleanup entries, error and report sizes, handle slots) apply in every
+//! execution mode and make a valid but hostile or runaway module fail with a **controlled** `VmError` instead of
+//! exhausting the host through them. It is **not** a security sandbox, not a wall-clock bound and not a memory bound.
 //!
-//! **Provisional defaults (pending ratification).** The values below are conservative-but-generous
-//! for the M0 subset and are an autonomous, **reversible** engineering decision reported in the batch
-//! report; they are **not** normative and do not change any approved contract. They must be comfortably
-//! above any realistic M0 program yet prevent unbounded allocation / non-termination.
+//! **Execution-step policy** ([`StepPolicy`]). Ordinary execution ([`StepPolicy::Ordinary`], the default) imposes no
+//! cumulative instruction ceiling: a program runs until it ends, for as long as its own logic and the host allow.
+//! A host that needs a bound asks for **finite** execution ([`StepPolicy::Finite`]) with a [`StepBudget`]: every
+//! dispatched instruction counts one step, across the whole execution (never reset per frame), together with call
+//! argument windows, runtime type-resolution work (L13 units) and comparison work (a comparison of `U` work units
+//! costs `max(1, ceil(U / 64))` steps in total); exceeding the budget is `VmError::StepBudgetExceeded`, a
+//! resource-limit termination. Finite accounting uses checked arithmetic: an overflowing charge is exhaustion, never a
+//! renewed or disabled budget. Program code cannot read, renew, extend or disable the host's budget. A finite budget
+//! bounds instructions, not CPU time, wall-clock time or memory.
 //!
-//! - `max_frame_registers = 4096` — a single frame already far exceeds any M0 function's needs
-//!   (accepted provisionally for M0; not a permanent language restriction).
-//! - `max_total_registers = 1_048_576` — the **aggregate** register count across **all active frames**
-//!   — **independent** of the individual caps: it is **less** than `max_frame_registers ×
-//!   max_call_depth` (4096 × 1024 = 4,194,304), so it bounds total frame memory beyond their
-//!   combination (≈ 1,048,576 × 24 B ≈ 24 MiB of register slots).
-//! - `max_call_depth = 1024` — bounds recursion without relying on the host stack.
-//! - `max_steps = 100_000_000` — bounds non-terminating execution under a budget (a valid infinite
-//!   loop stops with `StepBudgetExceeded`, by resource policy, not by a correctness claim).
-//!
-//! **Execution budget.** `max_steps` counts **every** dispatched instruction across the whole
-//! execution, **including** instructions inside calls and recursion; it is **never** reset per frame.
-//! It also carries call argument windows, runtime type-resolution work (L13 units) and comparison work
-//! (a comparison of `U` work units costs `max(1, ceil(U / 64))` steps in total). It is **distinct** from
-//! memory (the register caps) and from **wall-clock time** (which it does **not** bound): it is **not** a
-//! sandbox and **not** a maximum-runtime guarantee.
-//!
-//! Size computations that derive from these (a frame, an argument window, the aggregate register
-//! total) use **checked / 64-bit** arithmetic so they cannot overflow, and limits are checked
-//! **before** allocation.
+//! **Validation.** [`Limits::validate`] checks every limit against its supported range before anything executes
+//! (out of range is `VmError::UnsupportedLimit`, never clamped). The supported ceilings are admission ceilings,
+//! derived from the memory each unit can hold (a register slot is 32 bytes, a frame record 104 bytes on 64-bit
+//! targets); the defaults are provisional admission defaults, revisable with evidence.
+
+/// The largest finite step budget. Every single step charge is at most 2^32 (argument windows, type arguments,
+/// captures, `ceil(units / 64)` of a comparison bounded by `max_eq_work`, an error's weight), so with budgets at most
+/// 2^62 a charge can never overflow the counter before exhausting the budget; overflow is still checked.
+pub const MAX_STEP_BUDGET: u64 = 1 << 62;
+
+/// A finite execution-step budget, valid by construction (`0 ..= MAX_STEP_BUDGET`). A budget of 0 stops execution
+/// before the first instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StepBudget(u64);
+
+impl StepBudget {
+    /// A budget of `steps`, or `None` above [`MAX_STEP_BUDGET`].
+    #[must_use]
+    pub const fn new(steps: u64) -> Option<Self> {
+        if steps <= MAX_STEP_BUDGET {
+            Some(StepBudget(steps))
+        } else {
+            None
+        }
+    }
+
+    /// The number of steps.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// How a run counts execution steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StepPolicy {
+    /// No cumulative instruction ceiling and no step accounting (the default).
+    #[default]
+    Ordinary,
+    /// Execution stops with `VmError::StepBudgetExceeded` when the steps would exceed the budget.
+    Finite(StepBudget),
+}
+
+impl StepPolicy {
+    /// Finite execution with a budget of `steps`, or `None` above [`MAX_STEP_BUDGET`].
+    #[must_use]
+    pub const fn finite(steps: u64) -> Option<Self> {
+        match StepBudget::new(steps) {
+            Some(b) => Some(StepPolicy::Finite(b)),
+            None => None,
+        }
+    }
+}
+
+/// Supported ceiling of `max_total_registers`: 2^27 register slots (4 GiB at 32 bytes per slot).
+pub const MAX_SUPPORTED_TOTAL_REGISTERS: u64 = 1 << 27;
+/// Supported ceiling of `max_call_depth`: 2^22 frames (about 416 MiB of frame records at 104 bytes each; their
+/// registers are bounded separately by `max_total_registers`).
+pub const MAX_SUPPORTED_CALL_DEPTH: u32 = 1 << 22;
+/// Supported ceiling of `max_eq_work` and `max_resolve_work`: 2^26 work units per operation (an equality worklist
+/// entry is 16 bytes, so at most 1 GiB of auxiliary memory per comparison).
+pub const MAX_SUPPORTED_OPERATION_WORK: u64 = 1 << 26;
 
 /// The VM's runtime resource budget. Configurable; defaults are provisional (see module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +88,8 @@ pub struct Limits {
     pub max_total_registers: u64,
     /// Maximum call-stack depth.
     pub max_call_depth: u32,
-    /// Maximum number of steps across the whole execution (never reset per frame): dispatched
-    /// instructions plus argument windows, resolution work and comparison work (see the module docs).
-    pub max_steps: u64,
+    /// The execution-step policy: ordinary (no cumulative ceiling, the default) or finite (see the module docs).
+    pub steps: StepPolicy,
     /// Maximum work units one structural-equality comparison (`CompositeEq` or `ValueEq`) may spend
     /// (A1.2). Bounds both comparison work and the equality worklist (auxiliary memory). Exceeding it is
     /// a controlled `VmError::EqLimitExceeded` for both `==` and `!=`. Per-comparison (reset for each
@@ -78,15 +125,14 @@ pub const MAX_SUPPORTED_HANDLE_SLOTS: u32 = 1 << 20;
 
 impl Default for Limits {
     fn default() -> Self {
-        // Provisional (initial proposal; awaiting final ratification). `max_total_registers = 1,048,576`
-        // is now an **independent** bound — less than `max_frame_registers × max_call_depth`
-        // (4096 × 1024 = 4,194,304) — so it constrains aggregate frame memory beyond what the
-        // individual caps imply. Not a permanent limit for long-running desktop applications.
+        // Provisional admission defaults. `max_total_registers = 1,048,576` (32 MiB of register slots) is an
+        // **independent** bound — less than `max_frame_registers × max_call_depth` (4096 × 1024 = 4,194,304) — so it
+        // constrains aggregate frame memory beyond what the individual caps imply.
         Limits {
             max_frame_registers: 4096,
             max_total_registers: 1_048_576,
             max_call_depth: 1024,
-            max_steps: 100_000_000,
+            steps: StepPolicy::Ordinary,
             // Default: 1 << 20 work units per structural-equality comparison, mirroring
             // `MAX_PRINT_WORK`. Bounds time and the equality worklist (aux memory ≤ ~16 MiB worst case).
             max_eq_work: crate::value::MAX_EQ_WORK,
@@ -101,12 +147,43 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Validates the v6 limits against their supported ranges, before any execution.
+    /// Validates every limit against its supported range (and `max_frame_registers <= max_total_registers`), before
+    /// any execution.
     ///
     /// # Errors
     /// [`crate::VmError::UnsupportedLimit`] naming the first out-of-range limit.
     pub fn validate(&self) -> Result<(), crate::VmError> {
-        let checks: [(&'static str, u64, u64, u64); 5] = [
+        let checks: [(&'static str, u64, u64, u64); 10] = [
+            (
+                "max_frame_registers",
+                u64::from(self.max_frame_registers),
+                0,
+                self.max_total_registers.min(MAX_SUPPORTED_TOTAL_REGISTERS),
+            ),
+            (
+                "max_total_registers",
+                self.max_total_registers,
+                0,
+                MAX_SUPPORTED_TOTAL_REGISTERS,
+            ),
+            (
+                "max_call_depth",
+                u64::from(self.max_call_depth),
+                0,
+                u64::from(MAX_SUPPORTED_CALL_DEPTH),
+            ),
+            (
+                "max_eq_work",
+                self.max_eq_work,
+                0,
+                MAX_SUPPORTED_OPERATION_WORK,
+            ),
+            (
+                "max_resolve_work",
+                self.max_resolve_work,
+                0,
+                MAX_SUPPORTED_OPERATION_WORK,
+            ),
             (
                 "max_cleanup_entries",
                 u64::from(self.max_cleanup_entries),
@@ -162,9 +239,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_limit_is_validated_at_its_ceiling_and_one_above() {
+        let ok = |l: Limits| l.validate().is_ok();
+        let d = Limits::default();
+        assert!(ok(Limits {
+            max_total_registers: MAX_SUPPORTED_TOTAL_REGISTERS,
+            ..d
+        }));
+        assert!(!ok(Limits {
+            max_total_registers: MAX_SUPPORTED_TOTAL_REGISTERS + 1,
+            ..d
+        }));
+        assert!(ok(Limits {
+            max_call_depth: MAX_SUPPORTED_CALL_DEPTH,
+            ..d
+        }));
+        assert!(!ok(Limits {
+            max_call_depth: MAX_SUPPORTED_CALL_DEPTH + 1,
+            ..d
+        }));
+        for (eq, resolve) in [
+            (MAX_SUPPORTED_OPERATION_WORK, 1),
+            (1, MAX_SUPPORTED_OPERATION_WORK),
+        ] {
+            assert!(ok(Limits {
+                max_eq_work: eq,
+                max_resolve_work: resolve,
+                ..d
+            }));
+        }
+        assert!(!ok(Limits {
+            max_eq_work: MAX_SUPPORTED_OPERATION_WORK + 1,
+            ..d
+        }));
+        assert!(!ok(Limits {
+            max_resolve_work: MAX_SUPPORTED_OPERATION_WORK + 1,
+            ..d
+        }));
+        // A frame may not be larger than the aggregate register budget (a frame is allocated before the aggregate
+        // check, so this keeps that allocation within the aggregate bound).
+        assert!(ok(Limits {
+            max_frame_registers: 64,
+            max_total_registers: 64,
+            ..d
+        }));
+        assert!(!ok(Limits {
+            max_frame_registers: 65,
+            max_total_registers: 64,
+            ..d
+        }));
+        // Zero stays a supported (degenerate) configuration for every limit that accepted it.
+        assert!(ok(Limits {
+            max_frame_registers: 0,
+            max_total_registers: 0,
+            max_call_depth: 0,
+            max_eq_work: 0,
+            max_resolve_work: 0,
+            ..d
+        }));
+    }
+
+    #[test]
     fn defaults_are_positive_and_configurable() {
         let d = Limits::default();
-        assert!(d.max_frame_registers > 0 && d.max_call_depth > 0 && d.max_steps > 0);
+        assert!(d.max_frame_registers > 0 && d.max_call_depth > 0);
+        assert_eq!(d.steps, StepPolicy::Ordinary);
+        assert!(d.validate().is_ok());
         let custom = Limits {
             max_frame_registers: 16,
             ..Limits::default()
