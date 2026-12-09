@@ -1348,59 +1348,48 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The declared field names of a record type (non-generic, or a generic record's instance/application),
-    /// in declaration order.
-    fn record_fields(&self, ty: Ty) -> Option<Vec<String>> {
+    /// The number of fields and the position of the field named `name` of a record type (non-generic, or a
+    /// generic record's instance/application). Looked up in the declaration's member index: nothing is copied.
+    fn record_field(&self, ty: Ty, name: &str) -> Option<(usize, Option<usize>)> {
         match ty {
-            Ty::Record(k) => Some(
-                self.model
-                    .record_defs()
-                    .get(k as usize)?
-                    .fields
-                    .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect(),
-            ),
+            Ty::Record(k) => {
+                let def = self.model.record_defs().get(k as usize)?;
+                Some((def.fields.len(), def.field_position(name)))
+            }
             _ => match self.generic_base(ty)? {
-                GenericBase::Record(g) => Some(
-                    self.model
-                        .generic_records()
-                        .get(g as usize)?
-                        .fields
-                        .iter()
-                        .map(|(n, _)| n.clone())
-                        .collect(),
-                ),
+                GenericBase::Record(g) => {
+                    let def = self.model.generic_records().get(g as usize)?;
+                    Some((def.fields.len(), def.field_position(name)))
+                }
                 GenericBase::Enum(_) => None,
             },
         }
     }
 
-    /// The declared variant names of an enum type (non-generic, or a generic enum's instance/application).
-    fn enum_variants(&self, ty: Ty) -> Option<Vec<String>> {
-        match ty {
-            Ty::Enum(e) => Some(
-                self.model
-                    .enum_defs()
-                    .get(e as usize)?
-                    .variants
-                    .iter()
-                    .map(|v| v.name.clone())
-                    .collect(),
-            ),
+    /// The slot of the field named `name` of a record type, as a field index.
+    fn field_slot(&self, ty: Ty, name: &str) -> Option<u16> {
+        u16::try_from(self.record_field(ty, name)?.1?).ok()
+    }
+
+    /// The tag of the variant named `name` of an enum type (non-generic, or a generic enum's
+    /// instance/application). Looked up in the declaration's member index: nothing is copied.
+    fn variant_tag(&self, ty: Ty, name: &str) -> Option<u16> {
+        let position = match ty {
+            Ty::Enum(e) => self
+                .model
+                .enum_defs()
+                .get(e as usize)?
+                .variant_position(name),
             _ => match self.generic_base(ty)? {
-                GenericBase::Enum(g) => Some(
-                    self.model
-                        .generic_enums()
-                        .get(g as usize)?
-                        .variants
-                        .iter()
-                        .map(|(n, _)| n.clone())
-                        .collect(),
-                ),
+                GenericBase::Enum(g) => self
+                    .model
+                    .generic_enums()
+                    .get(g as usize)?
+                    .variant_position(name),
                 GenericBase::Record(_) => None,
             },
-        }
+        }?;
+        u16::try_from(position).ok()
     }
 
     /// The construction operand of a composite type: its canonical instance when closed, or this function's
@@ -2175,11 +2164,7 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Option<Reg> {
         let ty = self.model.expr_type(id)?;
-        let variant_tag = self
-            .enum_variants(ty)?
-            .iter()
-            .position(|v| v == &variant.name)
-            .and_then(|i| u16::try_from(i).ok())?;
+        let variant_tag = self.variant_tag(ty, &variant.name)?;
         // A closed enum names its canonical instance; an open application (inside a generic function) names
         // this function's open-table entry, resolved against the activation's type environment at runtime.
         let type_ref = self.construct_ref(ty)?;
@@ -2208,20 +2193,14 @@ impl<'a> Lowerer<'a> {
     fn lower_try(&mut self, id: pura_ast::NodeId, inner: &Expr, span: Span) -> Option<Reg> {
         let op_ty = self.model.expr_type(inner.id())?;
         let ret_ty = self.model.try_return(id)?;
-        let op_variants = self.enum_variants(op_ty)?;
-        let (ok_name, fail_name) = if op_variants.iter().any(|v| v == "Ok") {
+        let (ok_name, fail_name) = if self.variant_tag(op_ty, "Ok").is_some() {
             ("Ok", "Err")
         } else {
             ("Some", "None")
         };
-        let ok_tag = u16::try_from(op_variants.iter().position(|v| v == ok_name)?).ok()?;
-        let fail_tag = u16::try_from(op_variants.iter().position(|v| v == fail_name)?).ok()?;
-        let ret_fail_tag = u16::try_from(
-            self.enum_variants(ret_ty)?
-                .iter()
-                .position(|v| v == fail_name)?,
-        )
-        .ok()?;
+        let ok_tag = self.variant_tag(op_ty, ok_name)?;
+        let fail_tag = self.variant_tag(op_ty, fail_name)?;
+        let ret_fail_tag = self.variant_tag(ret_ty, fail_name)?;
         let ret_ref = self.construct_ref(ret_ty)?;
         let v0 = self.lower_expr(inner)?;
         let v = self.alloc_local();
@@ -2598,7 +2577,8 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Option<Reg> {
         let ty = self.model.expr_type(id)?;
-        let decl_order = self.record_fields(ty)?;
+        // Only the field count is used here (no field is named by the empty string).
+        let field_count = self.record_field(ty, "")?.0;
         let type_ref = self.construct_ref(ty)?;
         // (1) Evaluate each field value in SOURCE order, capturing name → register.
         let mut evaluated: Vec<(String, Reg)> = Vec::with_capacity(fields.len());
@@ -2607,14 +2587,15 @@ impl<'a> Lowerer<'a> {
             evaluated.push((fi.name.name.clone(), r));
         }
         // (2) Arrange the registers into DECLARATION order for the record's slots.
-        let mut field_regs = Vec::with_capacity(decl_order.len());
-        for dname in &decl_order {
-            let r = evaluated
-                .iter()
-                .find(|(n, _)| n == dname)
-                .map(|(_, r)| *r)?;
-            field_regs.push(r);
+        // The first value given for a field is the one used; every field needs one. (Analysis has rejected
+        // unknown, repeated and missing fields; a literal it did not accept is not lowered.)
+        let mut slots: Vec<Option<Reg>> = vec![None; field_count];
+        for (name, r) in &evaluated {
+            if let Some(Some(slot)) = self.record_field(ty, name)?.1.map(|i| slots.get_mut(i)) {
+                slot.get_or_insert(*r);
+            }
         }
+        let field_regs = slots.into_iter().collect::<Option<Vec<Reg>>>()?;
         let dst = self.alloc_temp();
         self.emit(
             Instr::NewRecord {
@@ -2677,11 +2658,7 @@ impl<'a> Lowerer<'a> {
                 }
                 Expr::Field { base, field, .. } => {
                     let base_reg = self.lower_expr(base)?;
-                    let slot = self
-                        .record_fields(self.model.expr_type(base.id())?)?
-                        .iter()
-                        .position(|n| n == &field.name)
-                        .and_then(|i| u16::try_from(i).ok())?;
+                    let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
                     self.emit(
                         Instr::SetField {
                             target: base_reg,
@@ -2776,16 +2753,13 @@ impl<'a> Lowerer<'a> {
     /// Lowers field access to `GetField` on the already-lowered base in `src`, resolving the field name to its
     /// declared slot index.
     fn lower_field(&mut self, base: &Expr, src: Reg, field: &Ident, span: Span) -> Option<Reg> {
-        let slot = self
-            .record_fields(self.model.expr_type(base.id())?)?
-            .iter()
-            .position(|n| n == &field.name)?;
+        let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
         let dst = self.alloc_temp();
         self.emit(
             Instr::GetField {
                 dst,
                 src,
-                field_idx: u16::try_from(slot).ok()?,
+                field_idx: slot,
             },
             span,
         );

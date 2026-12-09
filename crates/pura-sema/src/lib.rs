@@ -37,6 +37,8 @@ use pura_span::{SourceFile, Span};
 mod ff;
 pub mod generics;
 pub mod identity;
+#[cfg(test)]
+mod member_index_tests;
 /// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
 pub mod modules;
 mod names;
@@ -412,12 +414,52 @@ impl Ty {
     }
 }
 
+/// The positions of a declaration's members (fields or variants) sorted by member name, equal names in declaration
+/// order. A member is found by name with a binary search and without allocating; the first declared member of a name
+/// is the one found, as with a scan in declaration order. Built whenever the members are set, so it always describes
+/// them.
+#[derive(Clone, Debug, Default)]
+pub struct MemberIndex(Box<[usize]>);
+
+impl MemberIndex {
+    fn new<T>(members: &[T], name: impl Fn(&T) -> &str) -> Self {
+        let mut order: Vec<usize> = (0..members.len()).collect();
+        // A stable sort: equal names keep declaration order.
+        order.sort_by(|&a, &b| name(&members[a]).cmp(name(&members[b])));
+        MemberIndex(order.into_boxed_slice())
+    }
+
+    fn position<T>(&self, members: &[T], name: impl Fn(&T) -> &str, wanted: &str) -> Option<usize> {
+        debug_assert_eq!(self.0.len(), members.len());
+        let at = self
+            .0
+            .partition_point(|&k| members.get(k).is_some_and(|m| name(m) < wanted));
+        let k = *self.0.get(at)?;
+        (name(members.get(k)?) == wanted).then_some(k)
+    }
+}
+
 /// A resolved record type definition (A1.1): the declaration name and its ordered `(field, type)`
 /// pairs. Consumed by lowering to build the bytecode type-definition section.
 #[derive(Clone, Debug)]
 pub struct RecordDef {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
+    field_index: MemberIndex,
+}
+
+impl RecordDef {
+    /// The position of the field named `name`, if the record has one.
+    #[must_use]
+    pub fn field_position(&self, name: &str) -> Option<usize> {
+        self.field_index
+            .position(&self.fields, |f| f.0.as_str(), name)
+    }
+
+    fn set_fields(&mut self, fields: Vec<(String, Ty)>) {
+        self.field_index = MemberIndex::new(&fields, |f| f.0.as_str());
+        self.fields = fields;
+    }
 }
 
 /// A resolved enum type definition (A1.2): the declaration name and its ordered variants. Consumed by
@@ -426,6 +468,21 @@ pub struct RecordDef {
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<EnumVariantDef>,
+    variant_index: MemberIndex,
+}
+
+impl EnumDef {
+    /// The position (tag) of the variant named `name`, if the enum has one.
+    #[must_use]
+    pub fn variant_position(&self, name: &str) -> Option<usize> {
+        self.variant_index
+            .position(&self.variants, |v| v.name.as_str(), name)
+    }
+
+    fn set_variants(&mut self, variants: Vec<EnumVariantDef>) {
+        self.variant_index = MemberIndex::new(&variants, |v| v.name.as_str());
+        self.variants = variants;
+    }
 }
 
 /// One variant of an enum: its name and its ordered positional payload types (empty for a nullary variant).
@@ -464,6 +521,21 @@ pub struct GenericRecordDef {
     pub name: String,
     pub params: Vec<crate::identity::CapabilitySet>,
     pub fields: Vec<(String, FieldTy)>,
+    field_index: MemberIndex,
+}
+
+impl GenericRecordDef {
+    /// The position of the field named `name`, if the record has one.
+    #[must_use]
+    pub fn field_position(&self, name: &str) -> Option<usize> {
+        self.field_index
+            .position(&self.fields, |f| f.0.as_str(), name)
+    }
+
+    fn set_fields(&mut self, fields: Vec<(String, FieldTy)>) {
+        self.field_index = MemberIndex::new(&fields, |f| f.0.as_str());
+        self.fields = fields;
+    }
 }
 
 /// A generic enum definition (A1.3): the declaration name, the ordered parameter bounds, and its ordered
@@ -473,6 +545,21 @@ pub struct GenericEnumDef {
     pub name: String,
     pub params: Vec<crate::identity::CapabilitySet>,
     pub variants: Vec<(String, Vec<FieldTy>)>,
+    variant_index: MemberIndex,
+}
+
+impl GenericEnumDef {
+    /// The position (tag) of the variant named `name`, if the enum has one.
+    #[must_use]
+    pub fn variant_position(&self, name: &str) -> Option<usize> {
+        self.variant_index
+            .position(&self.variants, |v| v.0.as_str(), name)
+    }
+
+    fn set_variants(&mut self, variants: Vec<(String, Vec<FieldTy>)>) {
+        self.variant_index = MemberIndex::new(&variants, |v| v.0.as_str());
+        self.variants = variants;
+    }
 }
 
 /// A generic function definition (A1.3): the declaration name, the ordered parameter bounds, the open
@@ -1478,7 +1565,6 @@ struct Analyzer {
     exhaust_work_limit: u64,
     /// Variant positions by name, per enum (`false`, id) and per generic enum (`true`, id), built once on first use so
     /// a pattern or construction finds its variant without scanning every variant name.
-    variant_positions: HashMap<(bool, u32), HashMap<String, usize>>,
     closure_limits: ClosureLimits,
     /// The closure literals enclosing the code being checked, outermost first.
     closure_frames: Vec<ClosureFrame>,
@@ -1863,7 +1949,6 @@ impl Analyzer {
             exhaust_depth: 0,
             exhaust_depth_limit: MAX_EXHAUSTIVENESS_DEPTH,
             exhaust_work_limit: MAX_EXHAUSTIVENESS_WORK,
-            variant_positions: HashMap::new(),
             closure_limits: ClosureLimits::DEFAULT,
             closure_frames: Vec::new(),
             capture_work: 0,
@@ -2360,14 +2445,19 @@ impl Analyzer {
                 continue;
             }
             let geid = self.generic_enums.len() as u32;
-            self.generic_enums.push(GenericEnumDef {
+            let mut def = GenericEnumDef {
                 name: name.to_string(),
                 params: vec![crate::identity::CapabilitySet::EMPTY; nparams],
-                variants: variants
+                variants: Vec::new(),
+                variant_index: MemberIndex::default(),
+            };
+            def.set_variants(
+                variants
                     .iter()
                     .map(|(v, p)| ((*v).to_string(), p.clone()))
                     .collect(),
-            });
+            );
+            self.generic_enums.push(def);
             self.generic_enum_spans.push(Span::point(0));
             self.generic_enum_emitted.push(false);
             self.generic_enum_owner.push((u32::MAX, true));
@@ -3279,7 +3369,7 @@ impl Analyzer {
                 None => *self.generic_enum_index.get(&enum_name)?,
             };
             let def = self.generic_enums.get(g as usize)?;
-            let (_, payloads) = def.variants.iter().find(|(n, _)| n == variant)?;
+            let (_, payloads) = &def.variants[def.variant_position(variant)?];
             if payloads.len() != args.len() {
                 return Some(false);
             }
@@ -3331,6 +3421,7 @@ impl Analyzer {
                         self.records.push(RecordDef {
                             name: self.decl_name(&r.name.name),
                             fields: Vec::new(), // filled by resolve_composite_members
+                            field_index: MemberIndex::default(),
                         });
                         self.record_spans.push(r.name.span);
                         self.record_owner.push(self.owner(r.vis));
@@ -3345,6 +3436,7 @@ impl Analyzer {
                             name: self.decl_name(&r.name.name),
                             params,
                             fields: Vec::new(), // filled by resolve_composite_members
+                            field_index: MemberIndex::default(),
                         });
                         self.generic_record_spans.push(r.name.span);
                         self.generic_record_owner.push(self.owner(r.vis));
@@ -3385,6 +3477,7 @@ impl Analyzer {
                         self.enums.push(EnumDef {
                             name: self.decl_name(&e.name.name),
                             variants: Vec::new(), // filled by resolve_composite_members
+                            variant_index: MemberIndex::default(),
                         });
                         self.enum_spans.push(e.name.span);
                         self.enum_owner.push(self.owner(e.vis));
@@ -3398,6 +3491,7 @@ impl Analyzer {
                             name: self.decl_name(&e.name.name),
                             params,
                             variants: Vec::new(), // filled by resolve_composite_members
+                            variant_index: MemberIndex::default(),
                         });
                         self.generic_enum_spans.push(e.name.span);
                         self.generic_enum_emitted.push(true);
@@ -3525,7 +3619,7 @@ impl Analyzer {
                         seen.insert(fd.name.name.as_str());
                         fields.push((fd.name.name.clone(), fty));
                     }
-                    self.records[idx as usize].fields = fields;
+                    self.records[idx as usize].set_fields(fields);
                 }
                 Item::Record(r) => {
                     // Generic record (A1.3): resolve each field to an open field type (`Param(k)` or a
@@ -3562,7 +3656,7 @@ impl Analyzer {
                         seen.insert(fd.name.name.as_str());
                         fields.push((fd.name.name.clone(), fty));
                     }
-                    self.generic_records[gid as usize].fields = fields;
+                    self.generic_records[gid as usize].set_fields(fields);
                 }
                 Item::Enum(e) if e.generic_params.is_empty() => {
                     let Some(&idx) = self.enum_index.get(&e.name.name) else {
@@ -3595,7 +3689,7 @@ impl Analyzer {
                             payloads,
                         });
                     }
-                    self.enums[idx as usize].variants = variants;
+                    self.enums[idx as usize].set_variants(variants);
                 }
                 Item::Enum(e) => {
                     // Generic enum (A1.3): resolve each variant's payloads to open field types.
@@ -3636,7 +3730,7 @@ impl Analyzer {
                         seen.insert(v.name.name.as_str());
                         variants.push((v.name.name.clone(), payloads));
                     }
-                    self.generic_enums[geid as usize].variants = variants;
+                    self.generic_enums[geid as usize].set_variants(variants);
                 }
                 _ => {}
             }
@@ -5743,35 +5837,11 @@ impl Analyzer {
     /// variants: `None` when `ety` is not an enum type, `Some(None)` when it has no such variant. Payloads are
     /// substituted exactly as `enum_view` substitutes them (charged and interned the same way), for this variant only.
     fn variant_position(&mut self, generic: bool, id: u32, name: &str) -> Option<usize> {
-        // Variants are filled after an enum is registered: an index built earlier (with fewer variants) is rebuilt.
-        let current = if generic {
-            self.generic_enums[id as usize].variants.len()
+        if generic {
+            self.generic_enums[id as usize].variant_position(name)
         } else {
-            self.enums[id as usize].variants.len()
-        };
-        if self
-            .variant_positions
-            .get(&(generic, id))
-            .is_none_or(|names| names.len() != current)
-        {
-            let names: HashMap<String, usize> = if generic {
-                self.generic_enums[id as usize]
-                    .variants
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (n, _))| (n.clone(), i))
-                    .collect()
-            } else {
-                self.enums[id as usize]
-                    .variants
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| (v.name.clone(), i))
-                    .collect()
-            };
-            self.variant_positions.insert((generic, id), names);
+            self.enums[id as usize].variant_position(name)
         }
-        self.variant_positions[&(generic, id)].get(name).copied()
     }
 
     fn enum_variant_named(&mut self, ety: Ty, name: &str) -> Option<Option<(usize, Vec<Ty>)>> {
@@ -7093,23 +7163,31 @@ impl Analyzer {
             }
             return Ty::Error;
         };
-        // Clone the declared fields to avoid borrowing `self` across the diagnostic calls below.
-        let declared: Vec<(String, Ty)> = self.records[idx as usize].fields.clone();
-        // Duplicate initializers.
-        for i in 0..value_tys.len() {
-            for j in (i + 1)..value_tys.len() {
-                if value_tys[i].0 == value_tys[j].0 {
-                    self.error(
-                        codes::RECORD_SHAPE,
-                        format!("duplicate field `{}` in record literal", value_tys[j].0),
-                        value_tys[j].2,
-                    );
+        // Every check below is linear in the literal and the declaration (no pairwise scan), and reports what a
+        // pairwise scan reports, in the same order.
+        //
+        // Duplicate initializers: each initializer is reported once for every earlier initializer of its name.
+        // Once the diagnostic budget is exhausted every further diagnostic is dropped, so the scan stops there.
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (j, (n, _, _)) in value_tys.iter().enumerate() {
+            positions.entry(n.as_str()).or_default().push(j);
+        }
+        'dups: for (i, (n, _, _)) in value_tys.iter().enumerate() {
+            let same = &positions[n.as_str()];
+            for &j in &same[same.partition_point(|&k| k <= i)..] {
+                if self.diags.budget_exhausted() {
+                    break 'dups;
                 }
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("duplicate field `{}` in record literal", value_tys[j].0),
+                    value_tys[j].2,
+                );
             }
         }
         // Unknown fields.
         for (fname, _, fspan) in &value_tys {
-            if !declared.iter().any(|(n, _)| n == fname) {
+            if self.records[idx as usize].field_position(fname).is_none() {
                 self.error(
                     codes::RECORD_SHAPE,
                     format!("record `{}` has no field `{}`", type_name.name, fname),
@@ -7117,30 +7195,32 @@ impl Analyzer {
                 );
             }
         }
-        // Missing fields + type mismatches (each declared field must appear exactly once, right type).
-        for (dname, dty) in &declared {
-            match value_tys.iter().find(|(n, _, _)| n == dname) {
-                None => self.error(
-                    codes::RECORD_SHAPE,
-                    format!(
+        // Missing fields + type mismatches (each declared field must appear exactly once, right type); a field
+        // given more than once is checked against its first initializer.
+        for k in 0..self.records[idx as usize].fields.len() {
+            let (dname, dty) = &self.records[idx as usize].fields[k];
+            let dty = *dty;
+            match positions
+                .get(dname.as_str())
+                .map(|same| &value_tys[same[0]])
+            {
+                None => {
+                    let msg = format!(
                         "missing field `{}` for record `{}`",
                         presented(dname),
                         type_name.name
-                    ),
-                    span,
-                ),
+                    );
+                    self.error(codes::RECORD_SHAPE, msg, span);
+                }
                 Some((_, vty, vspan)) => {
-                    if *vty != Ty::Error && *dty != Ty::Error && vty != dty {
-                        self.error(
-                            codes::RECORD_SHAPE,
-                            format!(
-                                "field `{}` expects `{}`, found `{}`",
-                                presented(dname),
-                                self.ty_display(*dty),
-                                self.ty_display(*vty)
-                            ),
-                            *vspan,
+                    if *vty != Ty::Error && dty != Ty::Error && *vty != dty {
+                        let msg = format!(
+                            "field `{}` expects `{}`, found `{}`",
+                            presented(dname),
+                            self.ty_display(dty),
+                            self.ty_display(*vty)
                         );
+                        self.error(codes::RECORD_SHAPE, msg, *vspan);
                     }
                 }
             }
@@ -7409,12 +7489,9 @@ impl Analyzer {
     fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
         match base_ty {
             Ty::Record(idx) => {
-                match self.records[idx as usize]
-                    .fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                {
-                    Some((_, fty)) => *fty,
+                let def = &self.records[idx as usize];
+                match def.field_position(&field.name).map(|i| def.fields[i].1) {
+                    Some(fty) => fty,
                     None => {
                         let rname = self.records[idx as usize].name.clone();
                         self.error(
@@ -7444,11 +7521,10 @@ impl Analyzer {
                     );
                     return Ty::Error;
                 };
-                let fty = self.generic_records[r as usize]
-                    .fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                    .map(|(_, t)| t.clone());
+                let def = &self.generic_records[r as usize];
+                let fty = def
+                    .field_position(&field.name)
+                    .map(|i| def.fields[i].1.clone());
                 match fty {
                     Some(ft) => self.subst_field(&ft, &inst.args, span),
                     None => {
@@ -7482,11 +7558,10 @@ impl Analyzer {
                     );
                     return Ty::Error;
                 };
-                let fty = self.generic_records[r as usize]
-                    .fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                    .map(|(_, t)| t.clone());
+                let def = &self.generic_records[r as usize];
+                let fty = def
+                    .field_position(&field.name)
+                    .map(|i| def.fields[i].1.clone());
                 match fty {
                     Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
                     None => {
@@ -7573,12 +7648,8 @@ impl Analyzer {
             return None;
         }
         let idx = *self.record_index.get(&type_name.name)?;
-        self.records
-            .get(idx as usize)?
-            .fields
-            .iter()
-            .find(|(n, _)| n == field)
-            .map(|(_, t)| *t)
+        let def = self.records.get(idx as usize)?;
+        Some(def.fields[def.field_position(field)?].1)
     }
 
     /// The declared type of payload `i` of variant `variant` of the non-generic enum `enum_name`, when `value` is a
