@@ -386,7 +386,10 @@ impl<'a> Parser<'a> {
             }
             self.force_progress_if_stuck(before);
         }
-        Program { imports, items }
+        Program {
+            imports: exact(imports),
+            items: exact(items),
+        }
     }
 
     /// Parses an import declaration starting at `import` or `from` (A4). `pub_span` is set for `pub from … import …`.
@@ -466,7 +469,7 @@ impl<'a> Parser<'a> {
                 ImportDecl {
                     id,
                     path,
-                    kind: ImportKind::Selective(items_list),
+                    kind: ImportKind::Selective(exact(items_list)),
                     reexport: pub_span.is_some(),
                     span: start.to(end),
                 }
@@ -575,7 +578,7 @@ impl<'a> Parser<'a> {
         }
         Some(ModulePath {
             root,
-            segments,
+            segments: exact(segments),
             span,
         })
     }
@@ -671,7 +674,10 @@ impl<'a> Parser<'a> {
         Some(TypeRef {
             name: "fn".to_string(),
             args: Vec::new(),
-            func: Some(Box::new(FnTypeRef { params, ret })),
+            func: Some(Box::new(FnTypeRef {
+                params: exact(params),
+                ret,
+            })),
             span,
         })
     }
@@ -701,7 +707,7 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::Gt, "S0003", ">") {
             return None;
         }
-        Some((args, close))
+        Some((exact(args), close))
     }
 
     /// Parses an optional generic-parameter list `< ident [: bound (+ bound)*] (, …)* >` after a
@@ -742,7 +748,11 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            params.push(GenericParam { name, bounds, span });
+            params.push(GenericParam {
+                name,
+                bounds: exact(bounds),
+                span,
+            });
             if self.eat(&TokenKind::Comma) {
                 if matches!(self.peek(), TokenKind::Gt) {
                     break; // trailing comma
@@ -754,7 +764,7 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::Gt, "S0003", ">") {
             return None;
         }
-        Some(params)
+        Some(exact(params))
     }
 
     fn parse_func(&mut self) -> Option<FuncDecl> {
@@ -812,7 +822,7 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::RParen, "S0003", ")") {
             return None;
         }
-        Some(params)
+        Some(exact(params))
     }
 
     /// A statement starting with `fn`: nested function items are not supported (a local function is a binding of
@@ -952,7 +962,7 @@ impl<'a> Parser<'a> {
             name,
             vis: Visibility::Private,
             generic_params,
-            fields,
+            fields: exact(fields),
             span: start.to(end),
         })
     }
@@ -1003,7 +1013,7 @@ impl<'a> Parser<'a> {
                 let v_span = v_name.span.to(v_end);
                 variants.push(VariantDecl {
                     name: v_name,
-                    payloads,
+                    payloads: exact(payloads),
                     span: v_span,
                 });
                 if self.eat(&TokenKind::Comma) {
@@ -1023,7 +1033,7 @@ impl<'a> Parser<'a> {
             name,
             vis: Visibility::Private,
             generic_params,
-            variants,
+            variants: exact(variants),
             span: start.to(end),
         })
     }
@@ -1056,7 +1066,7 @@ impl<'a> Parser<'a> {
         let end = self.peek_span();
         self.expect(&TokenKind::RBrace, "S0003", "}");
         Some(Block {
-            stmts,
+            stmts: exact(stmts),
             span: start.to(end),
         })
     }
@@ -1637,7 +1647,7 @@ impl<'a> Parser<'a> {
         self.restrict_record_lit = saved;
         let end = self.peek_span();
         self.expect(&TokenKind::RParen, "S0003", ")");
-        Some((args, end))
+        Some((exact(args), end))
     }
 
     /// Parses `Variant` or `Variant(args)` of an enum constructor after the enum name and the `::` have
@@ -1681,7 +1691,7 @@ impl<'a> Parser<'a> {
             enum_name,
             type_args,
             variant,
-            args,
+            args: exact(args),
             span,
         })
     }
@@ -1716,7 +1726,7 @@ impl<'a> Parser<'a> {
         Some(Expr::Match {
             id,
             scrutinee: Box::new(scrutinee),
-            arms,
+            arms: exact(arms),
             span: start.to(end),
         })
     }
@@ -1793,7 +1803,7 @@ impl<'a> Parser<'a> {
                     Some(Pattern::Variant {
                         id: vid,
                         name: ident,
-                        subpatterns,
+                        subpatterns: exact(subpatterns),
                         span: span.to(end),
                     })
                 } else {
@@ -1914,10 +1924,18 @@ impl<'a> Parser<'a> {
             id,
             type_name: type_name.clone(),
             type_args,
-            fields,
+            fields: exact(fields),
             span: type_name.span.to(end),
         })
     }
+}
+
+/// A finished AST list, its spare capacity returned to the allocator. Lists are built by pushing, which leaves
+/// capacity for at least four elements (and up to twice the length): kept for the program's whole compilation, that
+/// spare capacity would otherwise make up a large part of the syntax tree's memory.
+fn exact<T>(mut v: Vec<T>) -> Vec<T> {
+    v.shrink_to_fit();
+    v
 }
 
 fn stmt_span(s: &Stmt) -> Span {
@@ -2717,3 +2735,5 @@ mod tests {
 
 #[cfg(test)]
 mod a4_tests;
+#[cfg(test)]
+mod capacity_tests;
