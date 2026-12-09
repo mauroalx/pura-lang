@@ -622,6 +622,30 @@ mod tests {
     }
 
     #[test]
+    fn an_insertion_that_would_shift_more_than_the_flattening_interval_is_chained() {
+        let mut m: RegMap<u8> = RegMap::new();
+        let base = 100;
+        for r in base..base + FLATTEN_AFTER {
+            m.insert(r, 1);
+        }
+        // Exactly FLATTEN_AFTER entries move: still in place, and charged for them.
+        assert_eq!(m.insert_cost(base - 1), 1 + u64::from(FLATTEN_AFTER));
+        m.insert(base - 1, 1);
+        assert!(matches!(m.node.as_deref(), Some(super::Node::Base(_))));
+        // One more would move FLATTEN_AFTER + 1 entries: chained instead, for 1.
+        assert_eq!(m.insert_cost(base - 2), 1);
+        m.insert(base - 2, 1);
+        assert!(matches!(
+            m.node.as_deref(),
+            Some(super::Node::Delta { depth: 1, .. })
+        ));
+        assert_eq!(
+            (m.len(), m.get(base - 2), m.get(base + 5)),
+            (FLATTEN_AFTER as usize + 2, Some(1), Some(1))
+        );
+    }
+
+    #[test]
     fn insert_costs_are_known_before_the_insertion() {
         let mut m: RegMap<u8> = RegMap::new();
         assert_eq!(m.insert_cost(5), 1);
