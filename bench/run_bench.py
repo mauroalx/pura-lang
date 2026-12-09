@@ -27,7 +27,6 @@ import json
 import os
 import platform
 import random
-import resource
 import shutil
 import statistics
 import subprocess
@@ -35,7 +34,7 @@ import sys
 import tempfile
 import time
 
-METHODOLOGY_VERSION = 1
+METHODOLOGY_VERSION = 2  # v2: peak RSS of end-to-end runs from GNU time (v1 read a value inherited from the driver)
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HARNESS_DIR)
 TIMER_REL = "crates/pura-cli/examples/bench_stages/main.rs"
@@ -101,6 +100,7 @@ def environment(cpu):
                                    if l.startswith("MemAvailable:")), None),
         "perf_event_paranoid": read("/proc/sys/kernel/perf_event_paranoid"),
         "python": sys.version.split()[0],
+        "gnu_time": subprocess.run([GNU_TIME, "--version"], capture_output=True, text=True).stdout.splitlines()[:1],
         "rustflags": os.environ.get("RUSTFLAGS", ""),
     }
     env.update(toolchain())
@@ -165,27 +165,32 @@ def build(candidate, cache):
     return stamp, pura, timer
 
 
-def limit_child(mem_bytes):
-    def f():
-        resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
-    return f
+def wrapped(cmd, cpu, mem):
+    """`cmd` under an address-space limit (prlimit) and CPU pinning (taskset); both exec in place."""
+    pin = ["taskset", "-c", str(cpu)] if cpu is not None else []
+    return ["prlimit", f"--as={mem}", "--"] + pin + cmd
 
 
-def pinned(cmd, cpu):
-    return (["taskset", "-c", str(cpu)] + cmd) if cpu is not None else cmd
+# On Linux a process's peak RSS (`ru_maxrss`) includes the peak of the image it replaced at exec, so a process
+# spawned by this driver would report at least the driver's own resident size. Peak RSS is therefore read from GNU
+# time, which forks the measured process from its own small image (its floor, about 2 MiB, is recorded per run).
+GNU_TIME = "/usr/bin/time"
 
 
 def run_cli(pura, wdir, cpu, mem, out_path):
     """One end-to-end run; returns the sample dict."""
+    tfile = out_path + ".time"
     with open(out_path, "wb") as out, open(out_path + ".err", "wb") as err:
         t0 = time.perf_counter_ns()
-        p = subprocess.Popen(pinned([pura, "run", "main.pr"], cpu), cwd=wdir, stdout=out, stderr=err,
-                             stdin=subprocess.DEVNULL, preexec_fn=limit_child(mem))
+        p = subprocess.Popen([GNU_TIME, "-f", "%M %x", "-o", tfile, "--"] + wrapped([pura, "run", "main.pr"], cpu, mem),
+                             cwd=wdir, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
         _, status, ru = os.wait4(p.pid, 0)
         t1 = time.perf_counter_ns()
         p.returncode = os.waitstatus_to_exitcode(status)
-    return {"wall_ns": t1 - t0, "user_s": ru.ru_utime, "sys_s": ru.ru_stime, "maxrss_kib": ru.ru_maxrss,
-            "exit": p.returncode}
+    fields = open(tfile).read().split()
+    os.remove(tfile)
+    return {"wall_ns": t1 - t0, "user_s": ru.ru_utime, "sys_s": ru.ru_stime, "maxrss_kib": int(fields[-2]),
+            "exit": int(fields[-1]), "wrapper_exit": p.returncode}
 
 
 PERF_EVENTS = ["instructions", "cycles", "branches", "branch-misses", "cache-misses", "page-faults"]
@@ -200,9 +205,8 @@ def perf_events(cpu):
 def run_perf(pura, wdir, cpu, mem, out_path):
     evs = perf_events(cpu)
     with open(out_path, "wb") as out:
-        r = subprocess.run(["perf", "stat", "-x", ",", "-e", ",".join(evs), "--"] + pinned([pura, "run", "main.pr"], cpu),
-                           cwd=wdir, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                           preexec_fn=limit_child(mem), text=True)
+        r = subprocess.run(wrapped(["perf", "stat", "-x", ",", "-e", ",".join(evs), "--", pura, "run", "main.pr"], cpu, mem),
+                           cwd=wdir, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
     counters = {}
     for line in r.stderr.splitlines():
         f = line.split(",")
@@ -259,7 +263,7 @@ def cmd_run(a):
             if m["conformance"]:
                 cmd += ["--conformance"]
             t0 = time.time()
-            r = subprocess.run(pinned(cmd, a.cpu), capture_output=True, text=True, preexec_fn=limit_child(a.mem))
+            r = subprocess.run(wrapped(cmd, a.cpu, a.mem), capture_output=True, text=True)
             order.append(["stages", w, t0])
             open(os.path.join(out, "raw", f"{w}.stages.jsonl"), "w").write(r.stdout)
             recs = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]

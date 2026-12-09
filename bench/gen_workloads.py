@@ -15,7 +15,7 @@ import os
 import shutil
 import sys
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 WORKLOADS = {}
 
 
@@ -68,6 +68,30 @@ def fib(n):
 workload("fib30_recursive", 1, "vm-calls", "Naive recursive Fibonacci(30): 1,664,079 calls.",
          {"main.pr": "fn fib(n: Int) -> Int {\n    if n < 2 { return n }\n    return fib(n - 1) + fib(n - 2)\n}\n"
                      "fn main() {\n    print(fib(30))\n}\n"}, lines(fib(30)), iters=10, warmup=2, tags=["historical"])
+
+# --- the historical programs, byte for byte (an informal 2026-12-07 investigation on the A2 release) ------------------
+# Their text is reproduced exactly; `historical_sha256` is the SHA-256 of the original file. The published timings of
+# that investigation were single informal runs and are not comparable with these measurements.
+def hist_loop(n):
+    return ("fn main() {\n    var i = 1\n    var total = 0\n\n"
+            f"    while i <= {n} {{\n        total = total + i\n        i = i + 1\n    }}\n\n    print(total)\n}}\n")
+
+
+HIST_FIB = ("fn fibonacci(n: Int) -> Int {\n    if n <= 1 {\n        return n\n    }\n\n"
+            "    return fibonacci(n - 1) + fibonacci(n - 2)\n}\n\nfn main() {\n    print(fibonacci(30))\n}\n")
+workload("hist_loop_10m", 1, "historical", "The historical 10,000,000-iteration loop (`bench.pr`), byte for byte.",
+         {"main.pr": hist_loop(10_000_000)}, lines(10_000_000 * 10_000_001 // 2), iters=7, warmup=1,
+         tags=["historical-exact", "sha256:5d479dd041d205b9"])
+workload("hist_loop_100m", 1, "historical",
+         "The historical 100,000,000-iteration loop (`bench_100m.pr`), byte for byte; above the default step budget.",
+         {"main.pr": hist_loop(100_000_000)}, lines(100_000_000 * 100_000_001 // 2), iters=5, warmup=0,
+         max_steps=10_000_000_000, cli=False, stages="vm", tags=["historical-exact", "sha256:7a922200a883e62b", "long"])
+workload("hist_loop_1b", 1, "historical",
+         "The historical 1,000,000,000-iteration loop (`bench_1b.pr`), byte for byte; above the default step budget.",
+         {"main.pr": hist_loop(1_000_000_000)}, lines(1_000_000_000 * 1_000_000_001 // 2), iters=3, warmup=0,
+         max_steps=10_000_000_000, cli=False, stages="vm", tags=["historical-exact", "sha256:e56b840c2b6ba54c", "long"])
+workload("hist_fib30", 1, "historical", "The historical recursive Fibonacci(30) (`fib.pr`), byte for byte.",
+         {"main.pr": HIST_FIB}, lines(fib(30)), iters=10, warmup=2, tags=["historical-exact", "sha256:6a6b75f093f4cada"])
 
 # --- arithmetic and control flow --------------------------------------------------------------------------------------
 N = 2_000_000
