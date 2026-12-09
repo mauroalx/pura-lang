@@ -34,6 +34,12 @@
   done (block visits, transfers, joins, and every register entry copied, shifted or compared) and the new
   `VerifyLimits::max_state_entries` bounds the retained states of one function (default and supported ceiling
   4,194,304 entries).
+- **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
+  a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
+  of every character of the source. Rare large syntax-tree payloads are boxed (an expression is 80 bytes instead of
+  144, a statement 136 instead of 296), and identifier and type names share one copy of their text per distinct name
+  in a file. Together with the list changes below, the peak memory of `pura run` drops by 30-50% for most source
+  shapes and by up to 71% for large record literals.
 - **Smaller syntax trees.** Every list in the syntax tree (statements, parameters, arguments, fields, arms, patterns
   and the others) gives back its spare capacity when parsing finishes, so a program's tree no longer keeps room for
   elements it does not have. For code made of many small functions, the compiler's peak memory drops by about 30%.

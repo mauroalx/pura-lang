@@ -17,10 +17,12 @@ deliberate, documented trade-off, not a performance claim.
 
 ### Internals
 
-- Input is pre-indexed into `(byte_offset, char)` pairs; `offset()` gives the current byte offset.
-- `lex(src) -> Lexed { tokens, diagnostics }`; the stream always ends with `Eof`.
+- The lexer walks the source with a byte cursor kept at character boundaries; `offset()` is that cursor.
+- `lex(src) -> Lexed { tokens, strings, diagnostics }`; the stream always ends with `Eof`.
 - Token kinds (`TokenKind`): keywords (`fn/let/var/const/if/else/while/return/true/false`),
-  `Ident`, `Int(i64)`, `IntMinMag`, `Float(f64)`, `Str`, punctuation/operators, `Eof`.
+  `Ident`, `Int(i64)`, `IntMinMag`, `Float(f64)`, `Str(index)`, punctuation/operators, `Eof`. Tokens are small and
+  copyable: an identifier's text is the source text at its span, and a string literal's decoded value (escapes
+  resolved) is `Lexed::strings[index]`, which the parser moves into the syntax tree.
 - **Integer literals are parsed by magnitude (`u64`)**: a value `== i64::MAX + 1` becomes the
   special `IntMinMag` token, so `-9223372036854775808` (`i64::MIN`) is representable while the bare
   positive literal is a range error. Sign folding is the parser's job (T-B/T-C).
@@ -81,7 +83,10 @@ body's block, like any other block-bodied construct inside an expression.
 
 ## Data structures
 
-- `Token { kind, span }`, `Lexed { tokens, diagnostics }`.
+- `Token { kind, span }`, `Lexed { tokens, strings, diagnostics }`.
+- Identifier and type names in the syntax tree are a shared `Name`: the parser interns them per file, so every
+  occurrence of a name points to one copy of its text. Finished lists are boxed slices or exactly sized vectors, and
+  rare large expression and statement payloads are boxed, so the common nodes stay small.
 - `Parsed { program, diagnostics }`; `parse_source(name, src) -> (SourceFile, Parsed)`.
 
 ## Invariants

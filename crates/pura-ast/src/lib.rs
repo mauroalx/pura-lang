@@ -1298,17 +1298,17 @@ mod node_size_tests {
     #[test]
     fn common_nodes_stay_small() {
         assert!(
-            std::mem::size_of::<Expr>() <= 88,
+            std::mem::size_of::<Expr>() <= 80,
             "Expr: {}",
             std::mem::size_of::<Expr>()
         );
         assert!(
-            std::mem::size_of::<Stmt>() <= 152,
+            std::mem::size_of::<Stmt>() <= 136,
             "Stmt: {}",
             std::mem::size_of::<Stmt>()
         );
         assert!(
-            std::mem::size_of::<Pattern>() <= 72,
+            std::mem::size_of::<Pattern>() <= 64,
             "Pattern: {}",
             std::mem::size_of::<Pattern>()
         );
