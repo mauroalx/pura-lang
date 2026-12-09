@@ -1302,7 +1302,7 @@ impl<'a> Lowerer<'a> {
         };
         let chunk = FunctionChunk {
             name,
-            arity: f.params.len() as u16,
+            arity: u16::try_from(f.params.len()).ok()?,
             num_registers: self.max_reg,
             kind: FunctionKind::Plain,
             generic_params,
@@ -2178,7 +2178,8 @@ impl<'a> Lowerer<'a> {
         let variant_tag = self
             .enum_variants(ty)?
             .iter()
-            .position(|v| v == &variant.name)? as u16;
+            .position(|v| v == &variant.name)
+            .and_then(|i| u16::try_from(i).ok())?;
         // A closed enum names its canonical instance; an open application (inside a generic function) names
         // this function's open-table entry, resolved against the activation's type environment at runtime.
         let type_ref = self.construct_ref(ty)?;
@@ -2213,12 +2214,14 @@ impl<'a> Lowerer<'a> {
         } else {
             ("Some", "None")
         };
-        let ok_tag = op_variants.iter().position(|v| v == ok_name)? as u16;
-        let fail_tag = op_variants.iter().position(|v| v == fail_name)? as u16;
-        let ret_fail_tag = self
-            .enum_variants(ret_ty)?
-            .iter()
-            .position(|v| v == fail_name)? as u16;
+        let ok_tag = u16::try_from(op_variants.iter().position(|v| v == ok_name)?).ok()?;
+        let fail_tag = u16::try_from(op_variants.iter().position(|v| v == fail_name)?).ok()?;
+        let ret_fail_tag = u16::try_from(
+            self.enum_variants(ret_ty)?
+                .iter()
+                .position(|v| v == fail_name)?,
+        )
+        .ok()?;
         let ret_ref = self.construct_ref(ret_ty)?;
         let v0 = self.lower_expr(inner)?;
         let v = self.alloc_local();
@@ -2487,7 +2490,7 @@ impl<'a> Lowerer<'a> {
                     dst: pay,
                     src: val,
                     variant: tag,
-                    slot: i as u16,
+                    slot: u16::try_from(i).ok()?,
                 },
                 span,
             );
@@ -2677,7 +2680,8 @@ impl<'a> Lowerer<'a> {
                     let slot = self
                         .record_fields(self.model.expr_type(base.id())?)?
                         .iter()
-                        .position(|n| n == &field.name)? as u16;
+                        .position(|n| n == &field.name)
+                        .and_then(|i| u16::try_from(i).ok())?;
                     self.emit(
                         Instr::SetField {
                             target: base_reg,
@@ -2781,7 +2785,7 @@ impl<'a> Lowerer<'a> {
             Instr::GetField {
                 dst,
                 src,
-                field_idx: slot as u16,
+                field_idx: u16::try_from(slot).ok()?,
             },
             span,
         );
@@ -2894,21 +2898,21 @@ impl<'a> Lowerer<'a> {
             CallTarget::Func(f) => Instr::Call {
                 func: FuncIdx(f),
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 dst,
                 targs: Vec::new(),
             },
             CallTarget::Generic(f, targs) => Instr::Call {
                 func: FuncIdx(f),
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 dst,
                 targs,
             },
             CallTarget::Native(n) => Instr::CallNative {
                 native: NativeIdx(n),
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 dst,
             },
         };
@@ -2975,7 +2979,7 @@ impl<'a> Lowerer<'a> {
         self.emit(
             Instr::CallIndirect {
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 callee,
             },
             span,
