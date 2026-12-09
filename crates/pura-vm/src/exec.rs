@@ -421,9 +421,11 @@ fn execute_mode<const METERED: bool>(
                 (f.func.0, f.pc)
             };
             let pcu = pc as u32;
-            let instr = module.functions[func_id as usize].code[pc].clone(); // `Instr` is no longer Copy (v3)
+            // The instruction is borrowed from the verified module, which is immutable for the whole run: `Copy`
+            // operands are copied out by the patterns and vector operands are read in place (no per-dispatch clone).
+            let instr = &module.functions[func_id as usize].code[pc];
 
-            match instr {
+            match *instr {
                 Instr::LoadConst { dst, k } => {
                     // Verified: `k` is in range. Clone the pre-materialized value (Rc bump / Copy).
                     let v = consts[k.0 as usize].clone();
@@ -563,7 +565,7 @@ fn execute_mode<const METERED: bool>(
                     base,
                     argc,
                     dst,
-                    targs,
+                    ref targs,
                 } => {
                     let callee = module
                         .functions
@@ -596,7 +598,7 @@ fn execute_mode<const METERED: bool>(
                         // proportional to its type-parameter count) alongside the step counter.
                         let ExecState { stack, steps, .. } = &mut state;
                         let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                        for t in &targs {
+                        for t in targs {
                             callee_tenv.push(resolve_arg(
                                 t,
                                 caller_tenv,
@@ -818,7 +820,7 @@ fn execute_mode<const METERED: bool>(
                 Instr::NewRecord {
                     dst,
                     ty,
-                    field_regs,
+                    ref field_regs,
                 } => {
                     // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
                     // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
@@ -826,7 +828,7 @@ fn execute_mode<const METERED: bool>(
                         construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
                     let f = top(&mut state);
                     let mut fields = Vec::with_capacity(field_regs.len());
-                    for r in &field_regs {
+                    for r in field_regs {
                         fields.push(f.read(*r, pcu)?.clone());
                     }
                     let obj = Obj::new(fields);
@@ -914,13 +916,13 @@ fn execute_mode<const METERED: bool>(
                     dst,
                     ty,
                     variant,
-                    arg_regs,
+                    ref arg_regs,
                 } => {
                     let type_idx =
                         construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
                     let f = top(&mut state);
                     let mut payload = Vec::with_capacity(arg_regs.len());
-                    for r in &arg_regs {
+                    for r in arg_regs {
                         payload.push(f.read(*r, pcu)?.clone());
                     }
                     let obj = Obj::new(payload);
@@ -983,7 +985,7 @@ fn execute_mode<const METERED: bool>(
                 }
                 Instr::MatchDispatch {
                     scrutinee,
-                    arms,
+                    ref arms,
                     default,
                 } => {
                     let f = top(&mut state);
@@ -1004,7 +1006,11 @@ fn execute_mode<const METERED: bool>(
                     f.pc = target as usize;
                 }
                 // ---- Functions (v5) ------------------------------------------------------------------
-                Instr::MakeFunc { dst, func, targs } => {
+                Instr::MakeFunc {
+                    dst,
+                    func,
+                    ref targs,
+                } => {
                     // `1 + n_targs` steps (the base step is already charged), checked before any work.
                     charge_steps(&mut state.steps, limits, targs.len() as u64)?;
                     let callee = module
@@ -1036,7 +1042,7 @@ fn execute_mode<const METERED: bool>(
                         let ExecState { stack, steps, .. } = &mut state;
                         let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
                         let mut env = Vec::with_capacity(targs.len());
-                        for t in &targs {
+                        for t in targs {
                             env.push(resolve_arg(
                                 t,
                                 caller_tenv,
@@ -1192,11 +1198,11 @@ fn execute_mode<const METERED: bool>(
                 Instr::MakeClosure {
                     dst,
                     func,
-                    targs,
-                    caps,
+                    ref targs,
+                    ref caps,
                 } => {
                     let fv = build_closure(
-                        verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
+                        verified, module, &resolver, &mut state, func, targs, caps, func_id, pcu,
                         limits,
                     )?;
                     let f = top(&mut state);
@@ -1204,13 +1210,17 @@ fn execute_mode<const METERED: bool>(
                     f.pc += 1;
                 }
                 // ---- Cleanup and errors (v6) -------------------------------------------------------------
-                Instr::CleanupPushClosure { func, targs, caps } => {
+                Instr::CleanupPushClosure {
+                    func,
+                    ref targs,
+                    ref caps,
+                } => {
                     // `max_cleanup_entries` is checked before the closure instance is allocated. The instance is then built
                     // exactly as by `MakeClosure` (same charges, environment and signature identity) and stored in the
                     // frame's new cleanup entry — never in a register.
                     check_cleanup_capacity(&state, limits)?;
                     let fv = build_closure(
-                        verified, module, &resolver, &mut state, func, &targs, &caps, func_id, pcu,
+                        verified, module, &resolver, &mut state, func, targs, caps, func_id, pcu,
                         limits,
                     )?;
                     register_cleanup(&mut state, CleanupEntry::Closure(fv), limits)?;
