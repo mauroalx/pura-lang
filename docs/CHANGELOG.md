@@ -6,6 +6,36 @@
 
 ## [Unreleased]
 
+### Changed (A8 performance and resource limits)
+
+- **Execution policy.** Programs run in **ordinary** execution by default: there is no longer a cumulative limit on
+  the number of instructions (it was 100,000,000 steps), so long-running programs run to completion. Every other VM
+  limit still applies. A finite budget is requested with `pura run --max-steps N` (0 to 2^62); exhausting it stops
+  the program with exit status 1 and the first stable runtime code, `error[R0001] (runtime): instruction budget of N
+  exhausted`. An invalid or repeated `--max-steps` is a usage error (exit status 64). In the VM library, `Limits`
+  replaces `max_steps` with `steps: StepPolicy` (`Ordinary` by default, or `Finite(StepBudget)`).
+- **Warnings no longer stop a program.** A valid program with more than 100 warnings used to be refused
+  (`E0098`, incomplete compilation). Now at most 50 warnings are shown and the rest are counted
+  (`note: N more warnings not shown`); warnings never take the room errors need.
+- **Frame limits are checked before execution.** A function whose register window exceeds the run's frame limit is
+  refused before the first instruction (`FrameTooLarge`, exit status 1), not when it is first called.
+- **Limits are validated.** The VM's frame, register, call-depth and per-operation work limits are checked against
+  supported ceilings before execution (`UnsupportedLimit`); the decoder checks its generic aggregate limits against
+  the verifier's ceilings; the closure analysis limits have supported ceilings.
+- **Faster dispatch.** The VM no longer copies each instruction before executing it, and ordinary execution does no
+  step accounting.
+
+### Fixed (A8)
+
+- An enum with more than 65,536 variants compiled and ran with variant tags truncated to 16 bits, so two different
+  variants could compare equal and a `match` could take the wrong arm. Declarations whose member counts the bytecode
+  cannot represent (more than 65,535 variants, payloads, fields or parameters) are now rejected with
+  `semantic:E0053`, and every member index is converted with a checked conversion.
+- Checking the exhaustiveness of a `match` took time proportional to the arms times the variants, without a limit (a
+  match over 16,000 variants took several seconds). The check is now proportional to the arms plus the variants for
+  ordinary matches, and a check over its work budget is rejected with `semantic:E0054` instead of being assumed
+  exhaustive. Duplicate field and variant names are detected in linear time.
+
 ### Added (A4 modules — EXPERIMENTAL Alpha)
 
 - **Modules and imports.** A program can span several `.pr` files, resolved at compile time and compiled together into
@@ -48,6 +78,9 @@ Compatibility for existing single-file programs:
 - The VM refuses a bytecode module with two plain `main` functions (ambiguous entry) instead of running the first.
 - A symbolic-link entry file is rejected (exit status 66); run the file it points to by its own path. A directory given
   as entry file reads `source file rejected: directory` (exit status 66).
+- An entry that is not a regular file — a FIFO, a socket, a device, `/dev/stdin`, `/dev/fd/N` or a process
+  substitution `<(…)` — is rejected without being read or waited on (exit status 66). Such entries used to be read;
+  for example `pura run /dev/null` exited with status 2 (no `main`) and now exits with status 66.
 - On systems without a source provider (anything other than Linux on x86-64 or 64-bit ARM, for example macOS or
   Windows), `pura run` refuses to load source files (exit status 66, `no safe source access on this system`) instead of
   reading them unconfined. The compiler and VM libraries do not require Linux.

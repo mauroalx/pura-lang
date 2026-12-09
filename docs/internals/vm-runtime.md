@@ -110,19 +110,47 @@ updated consistently on push/pop, including rejected pushes.
 ## Resource limits (layer 4)
 
 `Limits` bounds the VM's own memory/CPU — **distinct** from the decoder's load limits and
-the verifier's budget, and **not** a security sandbox. Fields and provisional defaults:
-`max_frame_registers = 4096`, `max_total_registers = 1_048_576`, `max_call_depth = 1024`,
-`max_steps = 100_000_000`, `max_eq_work = 1 << 20` (per comparison) and `max_resolve_work = 1 << 20` (L13, per
-runtime type-resolution site). **Note:** the aggregate register default is **independent** of the
-per-frame and depth caps (it is smaller than their product, 4,194,304), bounding total register memory at about
-1,048,576 × 24-byte slots; ratified provisionally (revisable per milestone). Sizes are computed with
-checked / 64-bit arithmetic and validated **before** allocation. The step budget counts **every**
-dispatched instruction across the whole execution (including calls/recursion) and is never reset per
-frame. Comparisons also charge their work to it: a `StrEq`, `ValueCmp`, `ValueEq` or `CompositeEq` of `U`
-work units costs `max(1, ceil(U / 64))` steps in total, its own dispatch included, where a unit is one visited value
-pair plus `min(len_a, len_b)` per string pair (the same unit the per-comparison `max_eq_work` budget counts).
-Comparisons of at most 64 units therefore cost one step, and the extra steps are charged before the work they
-cover. The budget bounds instructions and comparison work, not wall-clock time.
+the verifier's budget, and **not** a security sandbox. Fields, provisional defaults and supported ceilings:
+
+| Field | Default | Supported range |
+|---|---|---|
+| `max_frame_registers` | 4,096 | 0 … `min(max_total_registers, 2^27)` |
+| `max_total_registers` | 1,048,576 | 0 … 2^27 |
+| `max_call_depth` | 1,024 | 0 … 2^22 |
+| `steps` | `StepPolicy::Ordinary` | `Ordinary`, or `Finite(StepBudget)` with a budget of 0 … 2^62 |
+| `max_eq_work` (per comparison) | 2^20 | 0 … 2^26 |
+| `max_resolve_work` (L13, per runtime type-resolution site) | 2^20 | 0 … 2^26 |
+
+plus the cleanup, error, report and handle limits of v6. Every limit is validated before the run does any other work;
+a value outside its range is `UnsupportedLimit`, never clamped. The aggregate register default is **independent** of
+the per-frame and depth caps (it is smaller than their product, 4,194,304), bounding total register memory at
+1,048,576 × 32-byte slots (32 MiB); ratified provisionally (revisable per milestone). A frame may not be larger than
+the aggregate, because a frame is allocated before the aggregate check of the call that pushes it. Sizes are computed
+with checked / 64-bit arithmetic and validated **before** allocation.
+
+**Frame admission.** Before the first instruction, every function's register window is checked against the run's
+`max_frame_registers` (the default, or the host's own configuration): a program with a function that cannot run under
+it is refused with `FrameTooLarge` before anything executes, whether or not that function would be called. The check
+is repeated when each frame is allocated (defense in depth).
+
+**Step policy.** `StepPolicy::Ordinary` (the default, and `pura run` without `--max-steps`) has no cumulative
+instruction ceiling and does no step accounting: a program runs until it finishes, fails or is stopped, under every
+other limit. `StepPolicy::Finite(budget)` (explicitly requested by a host, or `pura run --max-steps N`) counts **every**
+dispatched instruction across the whole execution (including calls/recursion), never reset per frame, and
+`StepBudgetExceeded` ends the run when a charge would take the count past the budget. A `StepBudget` is valid by
+construction (`StepBudget::new` refuses values above 2^62), and every charge uses checked arithmetic: an overflowing
+charge is exhaustion, so the budget can never wrap, renew or be disabled. A budget of 0 stops before the first
+instruction. The interpreter is compiled once per policy from one body, so both modes execute the same instruction
+semantics; only the per-instruction charge differs.
+
+Under a finite budget, operations whose work is proportional to an operand also charge that work, before it is
+performed: argument windows of calls, type arguments, closure captures, runtime type resolution, error aggregation,
+the cleanups unwinding runs or discards, the weight of a printed error, and comparisons. A `StrEq`, `ValueCmp`,
+`ValueEq` or `CompositeEq` of `U` work units costs `max(1, ceil(U / 64))` steps in total, its own dispatch included,
+where a unit is one visited value pair plus `min(len_a, len_b)` per string pair (the same unit the per-comparison
+`max_eq_work` budget counts). Comparisons of at most 64 units therefore cost one step. In ordinary execution the same
+operations are bounded by their per-operation limits (`max_eq_work`, `max_resolve_work`, the cleanup, error and
+formatting limits). A step budget bounds instructions and comparison work, not wall-clock time.
 
 ## CLI (`pura run file.pr`)
 

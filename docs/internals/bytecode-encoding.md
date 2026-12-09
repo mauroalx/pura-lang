@@ -220,15 +220,19 @@ are **ratified provisionally for M0** (revisable per milestone), and nothing her
    consumed and allocation grows — and **must not** rely solely on a post-decode check, since the
    allocation happens while the `Vec`s are built. The implemented shape is a `DecodeLimits` policy with
    **individual** caps (max input length; max constants; max functions; max code length per
-   function; max string-constant bytes) **and cumulative** caps (total instructions, total bytes
-   across the module), with **conservative defaults** and an opt-in `decode_with_limits` for
-   embedders to tune. Thresholds ratified provisionally for M0 (revisable per milestone). **(Implemented; thresholds provisional for M0.)**
+   function, 2^20 instructions by default; max string-constant bytes) and one **cumulative** cap on the
+   string bytes of the whole module, with **conservative defaults** and an opt-in `decode_with_limits` for
+   embedders to tune. The decoder has **no** cap on the total instructions of a module: that total is bounded
+   while decoding by the input length (every instruction occupies at least one byte) and by the functions and
+   per-function code caps, and it is limited by the verifier (`max_total_instructions`, 2^22 by default), which
+   runs before any execution. Thresholds ratified provisionally for M0 (revisable per milestone). **(Implemented; thresholds provisional for M0.)**
 3. **Verifier admissibility limits — step 7.** Semantic bounds that decide whether an already-loaded,
    well-formed module may *execute*: registers referenced below `num_registers`, arity against the
    callee's signature, control-flow validity, the native registry. Distinct from load limits.
    **(Implemented at step 7; resource thresholds provisional for M0.)**
 4. **VM execution limits — M0.4.** Runtime budgets bounding *execution*, not loading: call/stack
-   depth, allocation during execution, and any step/time budget. **(Implemented in M0.4; thresholds provisional for M0.)**
+   depth, allocation during execution, and the optional finite step budget (ordinary execution has no cumulative
+   instruction limit; see [vm-runtime.md](vm-runtime.md)). **(Implemented in M0.4; thresholds provisional for M0.)**
 
 **Responsibility map:** encoder → layer 1; decoder → layer 1 (symmetric) + layer 2; verifier → layer
 3; VM → layer 4. A successful `decode` means *structurally sound and within load limits*, **not**

@@ -5,7 +5,7 @@
 ## `pura run`
 
 ```
-pura run <file.pr> [--package-root DIR] [--root ALIAS=DIR]...
+pura run <file.pr> [--package-root DIR] [--root ALIAS=DIR]... [--max-steps N]
 ```
 
 Compiles the program whose **entry file** is `<file.pr>` — together with every module it imports — to verified
@@ -17,6 +17,7 @@ bytecode and runs it. There is no separate compile step. Program output goes to 
 | `<file.pr>` | the entry file. Its name is not restricted (`Teste.pr`, `hello-world.pr`); it must contain `fn main()` |
 | `--package-root DIR` | the application package root, against which absolute imports (`geo.shapes`) resolve. Default: the entry file's directory. The entry file must be inside it |
 | `--root ALIAS=DIR` | adds a library package rooted at `DIR`, imported from the application as `@ALIAS.path`. `ALIAS` is lowercase (`[a-z][a-z0-9_]*`, at most 64 bytes) and not `std`; may be repeated with different aliases |
+| `--max-steps N` | runs the program under a **finite step budget** of `N` execution steps (decimal, `0` to `4611686018427387904` = 2^62); see *Execution policy* below. At most once. Without it there is no limit on the number of instructions |
 
 Options may appear before or after the entry file. Paths are taken as given (they need not be valid UTF-8); an alias
 must be valid UTF-8.
@@ -32,14 +33,43 @@ pura run app/main.pr --root mathlib=vendor/mathlib  # `import @mathlib.stats` re
 See [language reference §16](language-reference.md#16-modules-and-imports-alpha-a4--experimental) for module paths
 and imports.
 
+## Execution policy
+
+By default a program runs in **ordinary** execution: there is no cumulative limit on the number of instructions it
+executes, so a long-running program (or a program that never ends, such as an event loop) runs until it finishes or
+is stopped. Every other limit stays in force: frame size and active registers, call depth, the work of one comparison
+or type resolution, cleanup entries, error and report sizes, resources and the formatting work of one printed value.
+
+`--max-steps N` selects **finite** execution: every dispatched instruction counts one step, and some operations
+count more (calls count their arguments and type arguments, closures their captures, comparisons one step per 64
+units of work, runtime type resolution its work, unwinding the cleanups it runs or discards, aggregating errors the
+errors copied, and printing an error its size). The count is checked before the work it pays for. When the
+next step would exceed `N`, the program stops with exit status 1 and
+
+```
+error[R0001] (runtime): instruction budget of N exhausted
+```
+
+`--max-steps 0` stops before the first instruction. A value that is not a decimal number from 0 to 2^62, or a
+repeated `--max-steps`, is a usage error (exit status 64). A step budget bounds instructions and comparison work, not
+wall-clock time or memory.
+
+## Warnings
+
+Warnings never prevent a program from running. At most 50 warnings (half of the compilation's diagnostic budget of
+100) are shown; any others are counted and reported as `note: N more warnings not shown`. Errors use the rest of
+the budget, so warnings never hide them; when a compilation has more errors than fit, the last line shown is
+`error[E0098] (semantic): diagnostic budget of 100 exhausted; compilation is incomplete`, and the program does not
+run.
+
 ## Exit status
 
 | Status | Meaning |
 |---|---|
 | `0` | success |
-| `1` | runtime failure (a panic or a resource-limit termination in the VM) |
+| `1` | runtime failure: a panic, a resource-limit termination in the VM, or an exhausted `--max-steps` budget (`R0001`) |
 | `2` | compile failure: lexical, syntax, module resolution (`module:M…`), semantic, constant evaluation, lowering or verification |
-| `64` | usage error (wrong arguments, malformed `--root`) |
+| `64` | usage error (wrong arguments, malformed `--root`, invalid or repeated `--max-steps`) |
 | `66` | input error: the entry file or a root could not be read (see below) |
 | `74` | program output could not be written (flush failure) |
 

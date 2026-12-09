@@ -234,8 +234,8 @@ pre-pass; encoding, cloning or dropping such a host-built value recurses and is 
 (`Verified::frozen_instances`, `Verified::type_resolver`). The VM resolves every type against that universe,
 never against the serialized table alone, and never adds an instance to it. Each activation carries its own
 type environment, resolved by its caller. A resolution that finds no instance is the controlled
-`InstanceNotFound`. Each resolution site is bounded by `max_resolve_work` (L13), and its work is also charged
-to the global step budget. A generic **entry point** is refused (`UnsupportedGenerics`): it has no caller to
+`InstanceNotFound`. Each resolution site is bounded by `max_resolve_work` (L13), and under a finite step policy its
+work is also charged to the step budget. A generic **entry point** is refused (`UnsupportedGenerics`): it has no caller to
 supply type arguments. The VM executes everything else the verifier accepts, including modules relying on
 closure-generated instances.
 

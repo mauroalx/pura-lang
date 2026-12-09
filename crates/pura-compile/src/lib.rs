@@ -17,8 +17,14 @@ mod lower;
 mod source_map;
 pub use lower::{lower_module, lower_module_with_budget, lower_program_with_budget, LowerResult};
 
-/// One module of a whole program (A4), as compilation consumes it: the modules come in canonical order (dependencies
+/// One module of a whole program, as compilation consumes it: the modules come in canonical order (dependencies
 /// first, the entry module last), exactly as semantic analysis received them.
+///
+/// **Caller precondition.** Lowering trusts its caller: the units must be the same modules, with the same canonical
+/// names and in the same order, that produced the semantic model passed alongside them. Lowering does not re-check
+/// that correspondence, and this API is not a boundary for untrusted input. A caller that passes other names (for
+/// example, longer ones) can get an internal lowering error, after transient work that the declaration-name budget
+/// of analysis did not account for. The command line always passes the units analysis received.
 #[derive(Clone, Copy)]
 pub struct CompileUnit<'a> {
     /// The canonical module name (`$entry`, `$app:a.b`, `lib#d:a.b`).

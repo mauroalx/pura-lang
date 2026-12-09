@@ -133,6 +133,10 @@ propagates it with `?` (§14); the prelude `Error` type describes a failure (§1
 unused in an expression statement is reported (warning `E0036`). A controlled panic runs the registered cleanups
 before the run ends (§15.5). Errors are never silently discarded. (MILESTONE_0 §10; RFC-0013.)
 
+A compilation reports at most 100 diagnostics. Warnings never stop a program from compiling and running: at most 50
+are shown, and any others are counted (`note: N more warnings not shown`). If the errors do not fit, the last one
+shown is `semantic:E0098` (the diagnostic budget is exhausted and the compilation is incomplete) and nothing runs.
+
 ## 10. Execution model (summary)
 
 Programs compile to a **register-based bytecode** that a validator checks before execution. The M0
@@ -145,6 +149,11 @@ normative and tested guarantee, **not** a universal proof of defect absence (see
 engineering detail, see the
 [internals documentation](internals/README.md); for the bytecode type-contract scope, see
 [ADR-0023](adr/0023-m0-bytecode-type-contract-clarification.md). (MILESTONE_0 §7, §11; RFC-0002.)
+
+A program runs until it finishes, fails or is stopped: by default there is no limit on the number of instructions it
+executes. A finite step budget can be requested (`pura run --max-steps N`); exhausting it stops the program with the
+runtime code `R0001`. Memory and per-operation work stay bounded by the VM's limits in both cases. See
+[cli-reference.md](cli-reference.md#execution-policy).
 
 ## 11. Composite types — records, enums, pattern matching (Alpha A1.1–A1.2)
 
@@ -248,6 +257,10 @@ fn code(s: Status) -> Int {
 - `match` **deferred** in this batch: guard clauses, or-patterns, range patterns, `@`-bindings,
   named-field (record) destructuring, binding-mutability modifiers.
 - Hashing of composites is not yet a surface feature (no map/set types in Alpha).
+- **Sizes:** an enum has at most 65,535 variants, a variant at most 65,535 payloads and a record at most 65,535
+  fields (the same limit applies to the parameters of a function or closure); a larger declaration is rejected with
+  `semantic:E0053`, because the bytecode stores these counts in 16 bits. A `match` whose exhaustiveness check would
+  exceed its work budget (2^22 units) is rejected with `semantic:E0054`, never assumed exhaustive.
 
 ## 12. Generics — minimal subset (Alpha A1.3)
 
@@ -958,8 +971,9 @@ unchanged.
 | resolution work (paths, lookups, graph, lookups of ambiguous names) | 4,194,304 |
 
 An entry file over the per-file limit is an input error (exit status 66); an imported file over it is
-`module:M0008`. The compilation-wide limit of 100 diagnostics covers the whole program. See RFC-0007 for the
-supported ceilings.
+`module:M0008`. The compilation-wide limit of 100 diagnostics covers the whole program (§9). See RFC-0007 for the
+supported ceilings. The import binding work limit bounds two phases separately (finding the imports and binding their
+names), so the work a program's imports may cost is at most twice the value shown.
 
 ### 16.9 Reading source files
 

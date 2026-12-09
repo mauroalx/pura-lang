@@ -45,7 +45,12 @@ current model therefore assumes:
   reported, not silently wrapped.
 - **Resource limits:** the decoder, verifier, and VM each apply **configurable** limits whose default
   thresholds are **ratified as provisional for the M0 scope** (configurable and revisable for future
-  milestones) — provisional values, not permanent contracts.
+  milestones) — provisional values, not permanent contracts. Every VM limit is validated against a supported ceiling
+  before execution.
+- **Execution time is not limited by default.** Ordinary execution has no cumulative instruction limit: a program
+  that never ends runs until it is stopped. Memory and per-operation work stay bounded by the VM's limits. A finite
+  step budget is opt-in (`pura run --max-steps N`, or a host's `StepPolicy::Finite`); a host running untrusted
+  programs should use one, or an external time limit.
 
 ## 4. Explicit current limitations (do not over-rely)
 
@@ -58,8 +63,8 @@ current model therefore assumes:
   user running it.
 - **No cryptography is implemented.** Cryptographic capabilities are deferred; when added they will
   reuse audited libraries (no custom cryptography). Encoding (e.g. Base64) is **not** cryptography.
-- **Diagnostic resource policy** (a compilation-wide diagnostic budget) has a **ratified shape** with a
-  provisional default, but its detailed contract is **unresolved** and it is **not implemented**.
+- **Diagnostic resource policy:** a compilation stores at most 100 diagnostics (a provisional default). Errors beyond
+  it make the compilation incomplete (nothing runs); warnings beyond their share are counted, not stored.
 
 ## 5. Planned security direction (not yet implemented)
 
