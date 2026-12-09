@@ -332,7 +332,6 @@ impl Value {
 
     // Typed extractors (used by the dispatcher in Batch 2; the tag is the guard).
     #[must_use]
-    #[inline]
     pub fn as_int(&self) -> Option<i64> {
         if let Value::Int(v) = self {
             Some(*v)
@@ -341,7 +340,6 @@ impl Value {
         }
     }
     #[must_use]
-    #[inline]
     pub fn as_float(&self) -> Option<f64> {
         if let Value::Float(v) = self {
             Some(*v)
@@ -350,7 +348,6 @@ impl Value {
         }
     }
     #[must_use]
-    #[inline]
     pub fn as_bool(&self) -> Option<bool> {
         if let Value::Bool(v) = self {
             Some(*v)
@@ -359,7 +356,6 @@ impl Value {
         }
     }
     #[must_use]
-    #[inline]
     pub fn as_str(&self) -> Option<&Rc<str>> {
         if let Value::Str(s) = self {
             Some(s)
