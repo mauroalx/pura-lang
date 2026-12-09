@@ -1563,8 +1563,6 @@ struct Analyzer {
     exhaust_depth_limit: usize,
     /// The work limit in force: [`MAX_EXHAUSTIVENESS_WORK`] (tests lower it to exercise its exact boundary cheaply).
     exhaust_work_limit: u64,
-    /// Variant positions by name, per enum (`false`, id) and per generic enum (`true`, id), built once on first use so
-    /// a pattern or construction finds its variant without scanning every variant name.
     closure_limits: ClosureLimits,
     /// The closure literals enclosing the code being checked, outermost first.
     closure_frames: Vec<ClosureFrame>,

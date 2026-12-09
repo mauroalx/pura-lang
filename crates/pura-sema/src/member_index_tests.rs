@@ -112,3 +112,36 @@ fn field_and_variant_lookups_resolve_through_wide_declarations() {
         ]
     );
 }
+
+#[test]
+fn repeated_initializers_past_the_diagnostic_budget_report_the_same_prefix() {
+    // Six initializers of one field give 15 pairs, more than a budget of 10: the diagnostics kept are the first ones a
+    // pairwise scan reports, in its order, followed by the budget's terminal diagnostic.
+    let k = 6;
+    let inits: Vec<String> = (0..k).map(|i| format!("a: {i}")).collect();
+    let src = format!(
+        "record R {{ a: Int }}\nfn main() {{ let r = R {{ {} }} }}\n",
+        inits.join(", ")
+    );
+    let starts: Vec<u32> = (0..k)
+        .map(|i| u32::try_from(src.find(&format!("a: {i}")).unwrap()).unwrap())
+        .collect();
+    let mut pairwise = Vec::new();
+    for i in 0..k {
+        pairwise.extend(&starts[i + 1..]);
+    }
+    let (_, parsed) = pura_parser::parse_source("t.pr", src.as_str());
+    assert!(!parsed.diagnostics.has_errors());
+    let budget = 10;
+    let analysis = analyze_with_budget(&parsed.program, budget);
+    let items = analysis.diagnostics.items();
+    let (last, kept) = items.split_last().unwrap();
+    assert_eq!(last.code, pura_diagnostics::BUDGET_EXHAUSTED_CODE);
+    assert!(!kept.is_empty() && kept.len() < pairwise.len());
+    for (d, &at) in kept.iter().zip(&pairwise) {
+        assert_eq!(
+            (d.message.as_str(), d.span.lo),
+            ("duplicate field `a` in record literal", at)
+        );
+    }
+}
