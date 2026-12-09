@@ -17,6 +17,9 @@ use pura_span::Span;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
+/// A name. A qualified name `m.x` (A4), where `m` is a module alias bound by an import of the same unit, is one `Ident`
+/// whose `name` is `m.x` and whose span covers both parts: the parser joins it only after an alias, so `.` never
+/// appears in any other name.
 #[derive(Clone, Debug)]
 pub struct Ident {
     pub id: NodeId,
@@ -89,7 +92,66 @@ pub struct GenericParam {
 
 #[derive(Clone, Debug)]
 pub struct Program {
+    /// Import declarations (A4), in source order. They all precede `items` in the source.
+    pub imports: Vec<ImportDecl>,
     pub items: Vec<Item>,
+}
+
+/// Visibility of a top-level declaration (A4): module-private unless marked `pub`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Visibility {
+    Private,
+    Public,
+}
+
+/// How a module path starts (A4).
+#[derive(Clone, Debug)]
+pub enum PathRoot {
+    /// No root: absolute from the importing module's own package root (`geo.shapes`).
+    Absolute,
+    /// `dots` leading dots (≥ 1): relative to the importing module's logical directory (`.shapes`, `..util.x`).
+    Relative { dots: u32 },
+    /// `@alias.`: a package the importer refers to by `alias` (`@lib.stats`).
+    Alias(Ident),
+}
+
+/// A logical module path in an import (A4): a root and at least one segment. Segment validity (lowercase ASCII,
+/// length, reserved device names) is checked by the module resolver, not the parser.
+#[derive(Clone, Debug)]
+pub struct ModulePath {
+    pub root: PathRoot,
+    pub segments: Vec<Ident>,
+    pub span: Span,
+}
+
+/// One `name [as alias]` of a selective import or re-export (A4).
+#[derive(Clone, Debug)]
+pub struct ImportItem {
+    pub name: Ident,
+    pub alias: Option<Ident>,
+    pub span: Span,
+}
+
+/// What an import declaration binds (A4).
+#[derive(Clone, Debug)]
+pub enum ImportKind {
+    /// `import path [as alias]`: binds the module itself (its last segment, or `alias`).
+    Whole { alias: Option<Ident> },
+    /// `from path import a, b as c`: binds the named public items.
+    Selective(Vec<ImportItem>),
+    /// `from path import *`: binds every public item of the module as a wildcard (weak) name. `star` is the `*` span.
+    Wildcard { star: Span },
+}
+
+/// An import declaration (A4). `reexport` is true for `pub from … import …` (only the selective form may be re-exported;
+/// the parser rejects the others).
+#[derive(Clone, Debug)]
+pub struct ImportDecl {
+    pub id: NodeId,
+    pub path: ModulePath,
+    pub kind: ImportKind,
+    pub reexport: bool,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +167,8 @@ pub enum Item {
 #[derive(Clone, Debug)]
 pub struct RecordDecl {
     pub name: Ident,
+    /// Visibility (A4); `Private` unless declared `pub`.
+    pub vis: Visibility,
     /// Generic type parameters (A1.3). Empty ⇒ non-generic record.
     pub generic_params: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
@@ -124,6 +188,8 @@ pub struct FieldDecl {
 #[derive(Clone, Debug)]
 pub struct EnumDecl {
     pub name: Ident,
+    /// Visibility (A4); `Private` unless declared `pub`.
+    pub vis: Visibility,
     /// Generic type parameters (A1.3). Empty ⇒ non-generic enum.
     pub generic_params: Vec<GenericParam>,
     pub variants: Vec<VariantDecl>,
@@ -141,6 +207,8 @@ pub struct VariantDecl {
 #[derive(Clone, Debug)]
 pub struct FuncDecl {
     pub name: Ident,
+    /// Visibility (A4); `Private` unless declared `pub`.
+    pub vis: Visibility,
     /// Generic type parameters (A1.3). Empty ⇒ non-generic function.
     pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
@@ -159,6 +227,8 @@ pub struct Param {
 #[derive(Clone, Debug)]
 pub struct ConstDecl {
     pub name: Ident,
+    /// Visibility (A4); `Private` unless declared `pub`.
+    pub vis: Visibility,
     pub ty: Option<TypeRef>,
     pub init: Expr,
     pub span: Span,
@@ -655,12 +725,81 @@ impl BinOp {
 pub fn to_sexpr(program: &Program) -> String {
     let mut s = String::new();
     s.push_str("(program");
+    for import in &program.imports {
+        s.push(' ');
+        import_sexpr(import, &mut s);
+    }
     for item in &program.items {
         s.push(' ');
-        item_sexpr(item, &mut s);
+        let public = matches!(
+            item,
+            Item::Func(FuncDecl {
+                vis: Visibility::Public,
+                ..
+            }) | Item::Const(ConstDecl {
+                vis: Visibility::Public,
+                ..
+            }) | Item::Record(RecordDecl {
+                vis: Visibility::Public,
+                ..
+            }) | Item::Enum(EnumDecl {
+                vis: Visibility::Public,
+                ..
+            })
+        );
+        if public {
+            s.push_str("(pub ");
+            item_sexpr(item, &mut s);
+            s.push(')');
+        } else {
+            item_sexpr(item, &mut s);
+        }
     }
     s.push(')');
     s
+}
+
+/// S-expr form of an import (A4); absent from programs without imports, so older golden output is unchanged.
+fn import_sexpr(import: &ImportDecl, s: &mut String) {
+    let path = {
+        let segs: Vec<&str> = import
+            .path
+            .segments
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        let prefix = match &import.path.root {
+            PathRoot::Absolute => String::new(),
+            PathRoot::Relative { dots } => ".".repeat(*dots as usize),
+            PathRoot::Alias(a) => format!("@{}.", a.name),
+        };
+        format!("{prefix}{}", segs.join("."))
+    };
+    match &import.kind {
+        ImportKind::Whole { alias } => {
+            s.push_str(&format!("(import {path}"));
+            if let Some(a) = alias {
+                s.push_str(&format!(" as {}", a.name));
+            }
+            s.push(')');
+        }
+        ImportKind::Wildcard { .. } => s.push_str(&format!("(from {path} *)")),
+        ImportKind::Selective(items) => {
+            s.push_str(if import.reexport {
+                "(pub-from "
+            } else {
+                "(from "
+            });
+            s.push_str(&path);
+            for it in items {
+                s.push_str(&format!(" {}", it.name.name));
+                if let Some(a) = &it.alias {
+                    s.push_str(&format!(":{}", a.name));
+                }
+            }
+            s.push(')');
+        }
+    }
 }
 
 /// Renders a generic-parameter list for the S-expr form, or `""` when there are none (so non-generic

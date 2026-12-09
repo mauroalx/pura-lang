@@ -1,0 +1,8 @@
+// The valid control: a constant and a generic function with distinct names.
+const seven: Int = 7
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    print(id(1))
+    print(id::<Int>(seven))
+    print(seven)
+}

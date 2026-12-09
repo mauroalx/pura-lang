@@ -694,6 +694,51 @@ pub(crate) fn lower_module_with_budgets(
     budget: usize,
     limits: LowerBudgets,
 ) -> (LowerResult, u64) {
+    lower_units_with_budgets(
+        &[crate::CompileUnit::entry(program)],
+        model,
+        consts,
+        source,
+        budget,
+        limits,
+    )
+}
+
+/// Lowers a whole program of one or more modules (A4) into one bytecode module (format v6): the modules in canonical
+/// order (dependencies first, the entry module last), as semantic analysis received them.
+#[must_use]
+pub fn lower_program_with_budget(
+    units: &[crate::CompileUnit<'_>],
+    model: &SemanticModel,
+    consts: &ConstValues,
+    source: &str,
+    budget: usize,
+) -> LowerResult {
+    lower_units_with_budgets(
+        units,
+        model,
+        consts,
+        source,
+        budget,
+        LowerBudgets {
+            max_type_expr_nodes: u64::from(
+                pura_sema::generics::GenericsLimits::DEFAULT.max_type_expr_nodes,
+            ),
+            l7: l7_remaining(model),
+            max_instructions: default_max_instructions(),
+        },
+    )
+    .0
+}
+
+pub(crate) fn lower_units_with_budgets(
+    units: &[crate::CompileUnit<'_>],
+    model: &SemanticModel,
+    consts: &ConstValues,
+    source: &str,
+    budget: usize,
+    limits: LowerBudgets,
+) -> (LowerResult, u64) {
     let LowerBudgets {
         max_type_expr_nodes,
         l7,
@@ -875,17 +920,24 @@ pub(crate) fn lower_module_with_budgets(
 
     // Functions: non-generic functions in `FuncId` order (source order), then each generic function once, as
     // a single shared body, in `GenericFuncId` order (declaration order).
-    let generic_decls: Vec<&FuncDecl> = program
-        .items
+    // Across modules, in canonical order: semantic analysis assigned function and generic-function identities in
+    // exactly this order. Each generic declaration is paired with its program-wide name.
+    let generic_decls: Vec<(&FuncDecl, String)> = units
         .iter()
-        .filter_map(|it| match it {
-            Item::Func(f) if !f.generic_params.is_empty() => Some(f),
-            _ => None,
+        .flat_map(|u| {
+            u.program.items.iter().filter_map(move |it| match it {
+                Item::Func(f) if !f.generic_params.is_empty() => {
+                    Some((f, u.decl_name(&f.name.name)))
+                }
+                _ => None,
+            })
         })
         .collect();
-    let nongeneric_decls = program.items.iter().filter_map(|it| match it {
-        Item::Func(f) if f.generic_params.is_empty() => Some(f),
-        _ => None,
+    let nongeneric_decls = units.iter().flat_map(|u| {
+        u.program.items.iter().filter_map(|it| match it {
+            Item::Func(f) if f.generic_params.is_empty() => Some(f),
+            _ => None,
+        })
     });
     let mut jobs: Vec<(&FuncDecl, Option<&GenericFuncDef>)> =
         nongeneric_decls.map(|f| (f, None)).collect();
@@ -894,8 +946,8 @@ pub(crate) fn lower_module_with_budgets(
             "internal: generic function declarations do not match the resolved model".to_string(),
         ));
     } else {
-        for (f, def) in generic_decls.into_iter().zip(model.generic_funcs()) {
-            if def.name != f.name.name {
+        for ((f, expected), def) in generic_decls.into_iter().zip(model.generic_funcs()) {
+            if def.name != expected {
                 diagnostics.push(internal(format!(
                     "internal: generic function `{}` does not match the resolved model",
                     presented(&f.name.name)
@@ -1239,8 +1291,17 @@ impl<'a> Lowerer<'a> {
         if params_ty.len() != f.params.len() {
             return None;
         }
+        // The program-wide name: the bare name in the entry module, `<module>.<name>` elsewhere.
+        let name = match self.generic {
+            Some(def) => def.name.clone(),
+            None => self
+                .model
+                .function(self.model.func_decl(f.name.id)?)
+                .name
+                .clone(),
+        };
         let chunk = FunctionChunk {
-            name: f.name.name.clone(),
+            name,
             arity: f.params.len() as u16,
             num_registers: self.max_reg,
             kind: FunctionKind::Plain,

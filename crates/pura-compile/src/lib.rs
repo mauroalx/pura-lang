@@ -15,7 +15,40 @@
 
 mod lower;
 mod source_map;
-pub use lower::{lower_module, lower_module_with_budget, LowerResult};
+pub use lower::{lower_module, lower_module_with_budget, lower_program_with_budget, LowerResult};
+
+/// One module of a whole program (A4), as compilation consumes it: the modules come in canonical order (dependencies
+/// first, the entry module last), exactly as semantic analysis received them.
+#[derive(Clone, Copy)]
+pub struct CompileUnit<'a> {
+    /// The canonical module name (`$entry`, `$app:a.b`, `lib#d:a.b`).
+    pub canonical: &'a str,
+    pub is_entry: bool,
+    pub program: &'a Program,
+}
+
+impl<'a> CompileUnit<'a> {
+    /// The entry module of a single-file program.
+    #[must_use]
+    pub fn entry(program: &'a Program) -> Self {
+        CompileUnit {
+            canonical: "$entry",
+            is_entry: true,
+            program,
+        }
+    }
+
+    /// The program-wide name of a declaration of this module: bare in the entry module, otherwise
+    /// `<canonical module name>.<name>`. It matches the names semantic analysis gives.
+    #[must_use]
+    pub fn decl_name(&self, name: &str) -> String {
+        if self.is_entry {
+            name.to_string()
+        } else {
+            format!("{}.{name}", self.canonical)
+        }
+    }
+}
 pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
 
 /// The bytecode native registry of the semantic native catalog (the language natives, plus the conformance-only
@@ -139,19 +172,34 @@ pub fn evaluate_consts_with_budget(
     model: &SemanticModel,
     budget: usize,
 ) -> ConstValues {
+    evaluate_program_consts_with_budget(&[CompileUnit::entry(program)], model, budget)
+}
+
+/// Evaluates the constants of a whole program of one or more modules (A4), in canonical order.
+#[must_use]
+pub fn evaluate_program_consts_with_budget(
+    units: &[CompileUnit<'_>],
+    model: &SemanticModel,
+    budget: usize,
+) -> ConstValues {
     let mut ev = Evaluator {
         model,
         values: HashMap::new(),
         diags: Diagnostics::with_budget(budget),
     };
-    for item in &program.items {
-        if let Item::Const(c) = item {
-            ev.eval_const_decl(c);
+    // Modules in canonical order: a module's constants may name its dependencies' constants, evaluated first.
+    for u in units {
+        for item in &u.program.items {
+            if let Item::Const(c) = item {
+                ev.eval_const_decl(c);
+            }
         }
     }
-    for item in &program.items {
-        if let Item::Func(f) = item {
-            ev.eval_block_consts(&f.body);
+    for u in units {
+        for item in &u.program.items {
+            if let Item::Func(f) = item {
+                ev.eval_block_consts(&f.body);
+            }
         }
     }
     ConstValues {

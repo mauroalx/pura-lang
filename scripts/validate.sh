@@ -17,6 +17,9 @@ cargo check --workspace --locked
 echo "== clippy =="
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
+echo "== dependency gate =="
+bash scripts/check-deps.sh
+
 echo "== test (debug) =="
 cargo test --workspace --locked
 

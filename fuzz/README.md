@@ -77,16 +77,21 @@ for f in fuzz/seeds/v4-rejection/*.hex; do xxd -r -p "$f" > "fuzz/corpus/v4-reje
 
 ## Reproduction
 
+The fuzzing toolchain is pinned in `fuzz/rust-toolchain.toml` to `nightly-2026-11-12`
+(`rustc 1.102.0-nightly (3ef0c22cd 2026-11-11)`), validated with `cargo-fuzz 0.13.2`. Run the commands from the `fuzz/`
+directory so that the pin applies; from the repository root, the stable production toolchain would be selected.
+
 ```
-# one-time: isolated nightly + pinned tool
-rustup toolchain install nightly
+# one-time: the pinned nightly + pinned tool
+rustup toolchain install nightly-2026-11-12 --profile minimal
 cargo install cargo-fuzz --version 0.13.2 --locked
 
-# build (nightly + ASan + SanitizerCoverage)
-cargo +nightly fuzz build
+# build (pinned nightly + ASan + SanitizerCoverage)
+cd fuzz
+cargo fuzz build
 
 # run a target (seed the corpus from seeds/ first, or pass seeds/ as an extra corpus dir)
-cargo +nightly fuzz run <lex|parse|decode|verify|exec> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
+cargo fuzz run <lex|parse|decode|verify|exec|modules> -- -max_total_time=20 -max_len=16384 -rss_limit_mb=2048
 ```
 
 ## Campaign — 2026-11-28 (initial, bounded)
@@ -124,7 +129,7 @@ These are **initial, bounded** campaigns (seconds, single machine). Per policy, 
 sole evidence of quality, and **no universal absence of defects is claimed**. The result is: no crash,
 hang, UB, OOM, or unbounded growth was observed at the four untrusted-input boundaries under this corpus
 and budget. Longer campaigns, a larger corpus, and regression of any future finding (with a reproducible
-test) are future continuous-fuzzing work. Any crash would be minimized (`cargo +nightly fuzz tmin`), added as
+test) are future continuous-fuzzing work. Any crash would be minimized (`cargo fuzz tmin`, from `fuzz/`), added as
 a regression, and — if it required a normative/architectural change — escalated for an architectural decision.
 
 ## Campaign — 2026-12-05 (generic bytecode v4, bounded)

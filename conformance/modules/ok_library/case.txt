@@ -1,0 +1,7 @@
+# Bare paths in a library resolve in the library, not the application.
+entry: main.pr
+lib: stats
+order: $app:math
+order: stats:internal.math
+order: stats:api
+order: $entry

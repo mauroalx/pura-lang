@@ -1,0 +1,3 @@
+import broken
+
+fn main() {}

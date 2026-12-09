@@ -1,0 +1,5 @@
+entry: main.pr
+order: $app:base
+order: $app:left
+order: $app:right
+order: $entry

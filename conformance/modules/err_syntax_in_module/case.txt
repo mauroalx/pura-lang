@@ -1,0 +1,3 @@
+# A syntax error in an imported module is reported against that module.
+entry: main.pr
+expect: syntax:S0002

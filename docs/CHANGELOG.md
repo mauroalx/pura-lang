@@ -6,6 +6,84 @@
 
 ## [Unreleased]
 
+### Added (A4 modules — EXPERIMENTAL Alpha)
+
+- **Modules and imports.** A program can span several `.pr` files, resolved at compile time and compiled together into
+  one bytecode module (no module initialization at run time). Module paths use `.`: absolute (`geo.shapes`, from the
+  package root), relative (`.shapes`, `..geo.shapes`) and rooted in a library package (`@mathlib.stats`); `@std` is
+  reserved. Import forms: `import P`, `import P as a`, `from P import x, y as z`, `from P import *`. Qualified access
+  `m.f`, `m.K`, `m.T`, `m.T<A>`, `m.T { … }`, `m.E::V(…)` and the constant pattern `m.K`. See the language reference §16
+  and the RFC-0007 Alpha subset (ADR-0026).
+- **Visibility.** Declarations are private to their module unless marked `pub`; named re-exports
+  `pub from P import x [as y]`. New diagnostics: `E0043` (private), `E0044` (no such public item), `E0045` (private type
+  in a public signature), `E0046` (duplicate binding or import), `E0047` (ambiguous name at use), `E0048` (module alias
+  shadowed), `E0050` (intrinsic prelude value in a shadowing module), warning `E0051` (wildcard name hidden).
+- **Name resolution.** Explicit names prevail over wildcard names; conflicting wildcard names are an error only where
+  they are used; prelude shadowing is per module.
+- **Module resolution** with logical identity (package + path), cycle rejection (`M0007`), deterministic compilation
+  order and byte-identical output for identical inputs, and resolution limits charged before the work (`M0008`;
+  provisional defaults listed in the language reference §16.8). Diagnostic codes `module:M0001`–`M0008`,
+  `M0010`–`M0014`; syntax `S0016` (import after a declaration) and `S0017` (malformed module path, `pub import`,
+  wildcard re-export).
+- **`pura run` options** `--package-root DIR` (application root) and `--root ALIAS=DIR` (library package imported as
+  `@ALIAS`). See [cli-reference.md](cli-reference.md).
+- **Linux source provider.** Every source file is read beneath its package root with kernel-enforced confinement
+  (`openat2`: no symbolic links, no escape, no mount crossing), regular files only, bounded reads; it fails closed
+  without kernel support. Uses the external crate `rustix` (exact version, isolated in `crates/pura-source-linux`). See
+  `docs/internals/source-provider.md`.
+- **VM entry admission.** Only a plain, non-generic `fn main() -> Unit` is admitted; two or more plain `main`
+  functions are refused (`AmbiguousEntryPoint`).
+
+### Changed (A4 modules)
+
+Compatibility for existing single-file programs:
+
+- `import`, `from`, `as` and `pub` are reserved words.
+- An entry file larger than 16 MiB is rejected (exit status 66; the message names `module:M0008`).
+- A `record` or `enum` named `Int`, `Float`, `Bool`, `String` or `Unit` is an error (`E0021`).
+- A `const` named like a generic function is an error (`E0005`).
+- A generic `main` is an error (`E0003`), and the VM refuses a generic entry point.
+- Prelude-shadowing messages (`E0041` and the related native messages) say "module" instead of "program"; codes are
+  unchanged.
+- The VM refuses a bytecode module with two plain `main` functions (ambiguous entry) instead of running the first.
+- A symbolic-link entry file is rejected (exit status 66); run the file it points to by its own path. A directory given
+  as entry file reads `source file rejected: directory` (exit status 66).
+- On systems without a source provider (anything other than Linux on x86-64 or 64-bit ARM, for example macOS or
+  Windows), `pura run` refuses to load source files (exit status 66, `no safe source access on this system`) instead of
+  reading them unconfined. The compiler and VM libraries do not require Linux.
+
+### Fixed (A4 modules)
+
+- `pura run` panicked when an argument was not valid UTF-8; paths are now taken as the operating system gives them (a
+  `--root` alias must still be valid UTF-8, since it is a module name).
+- With `--package-root`, a symbolic link or `..` beneath the root in the entry's spelling is refused instead of being
+  resolved away, and an entry spelled relative to a root above the working directory (`--package-root ..`) is found.
+- Whitespace around a dot inside a module path is reported as `syntax:S0017` in every position.
+- An import whose path is rejected as malformed is dropped: nothing is resolved or read for it, and the rest of its line
+  is not parsed as another declaration.
+- Name binding no longer copies imported names into every importing module: names and function signatures are shared,
+  and qualified access `m.x` goes through one export table per module. A new resolution limit, **name-binding bytes**
+  (default 64 MiB, ceiling 1 GiB), bounds the work of propagating long names into many modules (`module:M0008`).
+- A wildcard-imported type named `Option` or `Result` no longer removes the prelude constructor shorthands
+  (`Some`, `None`, `Ok`, `Err`) of the importing module; the type name itself stays ambiguous where it is written.
+- An entry file whose name is not a module file name (for example `main`, without `.pr`) has no importable location,
+  so `import main` names the module file `main.pr`.
+- `--root` aliases that the resolver rejects are reported (`module:M0010`) without opening their directories.
+- An entry spelling that requires a directory (`main.pr/`, `main.pr/.`, `.`, `..`) or is empty is an input error
+  (exit status 66); a symbolic-link entry is refused without advising to follow it.
+- A declaration of a module other than the entry is named `<module>.<name>` throughout compilation; a long module
+  path times many declarations could make that cost far more memory than the source. A new resolution limit,
+  **declaration-name bytes** (default 64 MiB, ceiling 1 GiB), is checked before analysis starts (`module:M0008`).
+- The tool that produces encoded bytecode checks that the module it produced loads under the decoder's limits, and
+  reports it otherwise instead of returning bytecode that could not be loaded.
+- Limits passed directly to the multi-module analysis are validated like the resolver's (`module:M0010` outside
+  `[1, ceiling]`).
+- `--root` configurations are validated as a whole (aliases, duplicates, counts) before any library root is opened.
+- The inference error for a prelude constructor no longer suggests `Option::<…>::None` (or `Result::<…>::Err`) where
+  that type name cannot be written in the module.
+- When the source provider cannot start, the error names the operation that failed (opening, inspecting or probing
+  `/proc`, `openat2`, the descriptor-table probe) and keeps the operating system's errno wording.
+
 ### Added (A3 optional and fallible values, in progress — EXPERIMENTAL Alpha)
 
 - **Prelude `Option` and `Result`.** `Option<T> { None, Some(T) }` and `Result<T, E> { Ok(T), Err(E) }` are available

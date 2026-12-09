@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use pura_span::{SourceFile, Span};
+use pura_span::{SourceFile, SourceSet, Span};
 
 /// The most UTF-8 bytes a diagnostic message spends on one presented piece of program text that is not written at the
 /// diagnostic's location — a rendered type, or a name copied from its declaration — the elision marker included.
@@ -51,6 +51,8 @@ pub enum Category {
     Syntax,
     /// Semantic error (name resolution, type checking — M0.2).
     Semantic,
+    /// Module-resolution error (A4): resolver input, module paths, source access, the import graph.
+    Module,
 }
 
 impl Category {
@@ -60,6 +62,7 @@ impl Category {
             Category::Lexical => "lexical",
             Category::Syntax => "syntax",
             Category::Semantic => "semantic",
+            Category::Module => "module",
         }
     }
 }
@@ -130,6 +133,31 @@ impl Diagnostic {
     #[must_use]
     pub fn semantic_id(&self) -> String {
         format!("{}:{}", self.category.as_str(), self.code)
+    }
+
+    /// Human-readable rendering for a diagnostic whose span lies in the global offset space of `set` (A4): the file is
+    /// found from the span's start, and the span is made file-local before rendering exactly as [`Diagnostic::render`]
+    /// does for a single file. For a set holding one file at base 0 the output is identical to `render`.
+    #[must_use]
+    pub fn render_in(&self, set: &SourceSet) -> String {
+        match set.locate(self.span.lo) {
+            Some((id, sf, lo)) => {
+                let base = set.base(id).unwrap_or(0);
+                let hi = self.span.hi.saturating_sub(base).max(lo);
+                let local = Diagnostic {
+                    span: Span::new(lo, hi),
+                    ..self.clone()
+                };
+                local.render(sf)
+            }
+            None => format!(
+                "{sev}[{code}] ({cat}): {msg}",
+                sev = self.severity.as_str(),
+                code = self.code,
+                cat = self.category.as_str(),
+                msg = self.message,
+            ),
+        }
     }
 
     /// Human-readable rendering with `file:line:column` + the source line + a caret.
@@ -389,6 +417,35 @@ impl Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_in_locates_the_file_of_the_span() {
+        let mut set = SourceSet::new();
+        let (_, a) = set.add(SourceFile::new("a.pr", "fn f() {}\n")).unwrap();
+        let (_, b) = set
+            .add(SourceFile::new("lib/b.pr", "x\n  bad here\n"))
+            .unwrap();
+        let d = Diagnostic::error(
+            Category::Module,
+            "M0001",
+            "module not found",
+            Span::new(b + 4, b + 7),
+        );
+        let r = d.render_in(&set);
+        assert!(
+            r.starts_with("error[M0001] (module): module not found"),
+            "{r}"
+        );
+        assert!(r.contains("--> lib/b.pr:2:3"), "{r}");
+        assert!(r.contains("|   ^^^"), "{r}");
+        // A single file at base 0 renders exactly as `render`.
+        let single = Diagnostic::error(Category::Syntax, "S0001", "m", Span::new(a + 3, a + 4));
+        assert_eq!(
+            single.render_in(&set),
+            single.render(set.file(pura_span::FileId(0)).unwrap())
+        );
+        assert_eq!(d.semantic_id(), "module:M0001");
+    }
 
     #[test]
     fn semantic_id_and_errors() {

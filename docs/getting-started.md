@@ -7,7 +7,9 @@
 ## Prerequisites
 
 - A recent **stable Rust toolchain** (the exact version is pinned in `rust-toolchain.toml`).
-- A Unix-like environment (Linux is the primary target).
+- To **run** programs: Linux 5.6 or later with procfs at `/proc`, on x86-64 or 64-bit ARM. `pura run` reads source
+  files only through a confined Linux source provider and refuses to load them on other systems; Linux x86-64 (glibc)
+  is the tested platform. See [Platform requirements](cli-reference.md#platform-requirements).
 
 ## Build the toolchain
 
@@ -35,6 +37,19 @@ Run it:
 ```sh
 target/release/pura run hello.pr
 ```
+
+A program can span several files (modules, EXPERIMENTAL; see [language reference §16](language-reference.md#16-modules-and-imports-alpha-a4--experimental)).
+`pura run main.pr` treats the entry file's directory as the application root; `--package-root DIR` names another root,
+and `--root ALIAS=DIR` adds a library package imported as `@ALIAS`:
+
+```sh
+target/release/pura run app/main.pr --package-root .
+target/release/pura run app/main.pr --root mathlib=vendor/mathlib
+```
+
+Sources are read only beneath their root and never through a symbolic link: if the entry file is itself a symbolic
+link and its target is a regular source file, run the target by its own path. The full command
+line, exit codes and platform requirements are in the [CLI reference](cli-reference.md).
 
 ## What the language supports today
 
@@ -64,8 +79,8 @@ before publication.
 
 ## What is not available yet
 
-Strings beyond literals, collections, modules, a standard library (including resources such as files), the Desktop
-SDK, concurrency, and persistence are **specified but not implemented**; see the
+Strings beyond literals, collections, a standard library (including resources such as files and `@std` modules), a
+package manager, the Desktop SDK, concurrency, and persistence are **specified but not implemented**; see the
 [feature matrix](feature-matrix.md) for what is available. If a
 program uses an unsupported construct, you get an explicit diagnostic — never silently wrong behavior.
 

@@ -14,5 +14,8 @@ pura-diagnostics = { path = "../pura-diagnostics" }
 pura-ast = { path = "../pura-ast" }
 pura-parser = { path = "../pura-parser" }
 
+[dev-dependencies]
+pura-modules = { path = "../pura-modules" }
+
 [lints]
 workspace = true

@@ -40,6 +40,8 @@ RFC/ADR, and will be written as it is implemented (no anticipation).
 | Bytecode Encoding and Decoding | IMPLEMENTED (M0.3 step 6) | [bytecode-encoding.md](bytecode-encoding.md) | `pura-bytecode` (`encode`) | MILESTONE_0 §7/§11 |
 | Bytecode Verification | IMPLEMENTED (M0.3 step 7) | [bytecode-verification.md](bytecode-verification.md) | `pura-bytecode` (`verify`) | MILESTONE_0 §7/§11, RFC-0002 |
 | Source Mapping | IMPLEMENTED (M0.3 step 8) | [source-mapping.md](source-mapping.md) | `pura-compile` (`source_map`) | MILESTONE_0 §6, RFC-0002 |
+| Modules: Resolution and Name Binding | IMPLEMENTED (A4; resolution, analysis and lowering; run by `pura run`) | [modules.md](modules.md) | `pura-modules`, `pura-sema` (`modules`) | RFC-0007 (modules) |
+| Linux Source Provider | IMPLEMENTED (A4; reads every source of `pura run` on Linux x86-64/aarch64) | [source-provider.md](source-provider.md) | `pura-source-linux` | RFC-0007 (modules) |
 | Virtual Machine / Instruction Dispatch | IMPLEMENTED (M0.4 Batches 1–4: boundary, engine, native/print/diagnostics/CLI, runtime conformance & final checkpoint) | [vm-runtime.md](vm-runtime.md), [vm-type-safety.md](vm-type-safety.md) | `pura-vm`, `pura-cli` | MILESTONE_0 §7/§9/§10, RFC-0002 |
 | Lowering and Register Allocation | IMPLEMENTED (M0.3 steps 4–5: expr/stmt, control flow, calls) | [lowering-and-registers.md](lowering-and-registers.md) | `pura-compile` | MILESTONE_0 §7 |
 | Register Allocation and Call Frames | IMPLEMENTED (compiler regalloc + calling convention) | [lowering-and-registers.md](lowering-and-registers.md) | `pura-compile` | MILESTONE_0 §7 |

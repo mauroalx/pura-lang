@@ -1,0 +1,2 @@
+import internal.math
+pub fn mean() {}

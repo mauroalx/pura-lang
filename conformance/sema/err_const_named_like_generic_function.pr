@@ -1,0 +1,8 @@
+// A top-level constant may not share its name with a function, generic or not: the name would denote the constant
+// as a value and the function in call position.
+const id: Int = 7
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    print(id(1))
+    print(id)
+}

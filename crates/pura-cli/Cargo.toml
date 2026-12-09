@@ -20,6 +20,8 @@ pura-sema = { path = "../pura-sema" }
 pura-compile = { path = "../pura-compile" }
 pura-bytecode = { path = "../pura-bytecode" }
 pura-vm = { path = "../pura-vm" }
+pura-modules = { path = "../pura-modules" }
+pura-source-linux = { path = "../pura-source-linux" }
 
 [lints]
 workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "pura-modules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Platform-independent module resolution for Pura-Lang: resolver input, logical paths, discovery, the import graph and its resource budgets."
+
+[dependencies]
+pura-span = { path = "../pura-span" }
+pura-diagnostics = { path = "../pura-diagnostics" }
+pura-ast = { path = "../pura-ast" }
+pura-parser = { path = "../pura-parser" }
+
+[lints]
+workspace = true

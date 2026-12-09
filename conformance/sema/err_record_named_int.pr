@@ -1,0 +1,3 @@
+// A record may not take the name of the built-in type `Int`.
+record Int { x: Int }
+fn main() {}

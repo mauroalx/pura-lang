@@ -10,11 +10,12 @@
 
 use pura_ast::{
     BinOp, Block, ClosureLit, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit,
-    FnTypeRef, FuncDecl, GenericParam, Ident, Item, MatchArm, MatchBody, NodeId, Param, Pattern,
-    Program, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl,
+    FnTypeRef, FuncDecl, GenericParam, Ident, ImportDecl, ImportItem, ImportKind, Item, MatchArm,
+    MatchBody, ModulePath, NodeId, Param, PathRoot, Pattern, Program, RecordDecl, Stmt, TypeRef,
+    UnOp, VariantDecl, Visibility,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_lexer::{lex_with_budget, Token, TokenKind};
+use pura_lexer::{lex_with_base, lex_with_budget, Token, TokenKind};
 use pura_span::{SourceFile, Span};
 
 /// Result of parsing.
@@ -53,6 +54,35 @@ pub fn parse_source_with_budget(
     )
 }
 
+/// One parsed file of a multi-file compilation (A4).
+pub struct ParsedUnit {
+    pub parsed: Parsed,
+    /// The `NodeId` to give the next unit, so `NodeId`s stay unique across every file of the compilation.
+    pub next_node_id: u32,
+}
+
+/// Lexes and parses `sf` as one file of a multi-file compilation (A4). Spans are global: `base` is the file's base in
+/// the shared offset space and MUST come from `pura_span::SourceSet::add` (which guarantees `base + len` fits in
+/// `u32`). `NodeId`s start at `first_node_id`. With `base == 0` and `first_node_id == 0` the program and diagnostics
+/// are exactly those of [`parse_source_with_budget`].
+#[must_use]
+pub fn parse_unit(sf: &SourceFile, base: u32, first_node_id: u32, budget: usize) -> ParsedUnit {
+    let lexed = lex_with_base(&sf.src, budget, base);
+    let mut diags = lexed.diagnostics;
+    let mut parser = Parser::new(sf, lexed.tokens, &mut diags);
+    parser.base = base;
+    parser.next_node_id = first_node_id;
+    let program = parser.parse_program();
+    let next_node_id = parser.next_node_id;
+    ParsedUnit {
+        parsed: Parsed {
+            program,
+            diagnostics: diags,
+        },
+        next_node_id,
+    }
+}
+
 /// Maximum syntactic nesting depth (T-O / MILESTONE_0 §11): guards the recursive parser
 /// against stack overflow on malformed input (e.g. `((((((...`).
 const MAX_SYNTAX_DEPTH: u32 = 256;
@@ -74,6 +104,11 @@ struct Parser<'a> {
     /// an `if`/`while` head, where `{` opens the block; reset inside parentheses / call args / a record
     /// literal's own field values, so `(TypeName { … })` and `f(TypeName { … })` still work.
     restrict_record_lit: bool,
+    /// Base of this file in the global offset space (A4); token spans are global, the `SourceFile` is file-local.
+    base: u32,
+    /// The module aliases this unit's whole-module imports bind (A4). A use `m.x` where `m` is one of them is a
+    /// qualified name, parsed as one identifier `m.x`; module aliases cannot be shadowed, so this is decided here.
+    aliases: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -88,7 +123,15 @@ impl<'a> Parser<'a> {
             next_node_id: 0,
             node_overflow: false,
             restrict_record_lit: false,
+            base: 0,
+            aliases: Vec::new(),
         }
+    }
+
+    /// Whether global offsets `a` and `b` are on different lines of this file (statement termination, T-A/§6).
+    fn lines_differ(&self, a: u32, b: u32) -> bool {
+        self.sf
+            .different_lines(a.saturating_sub(self.base), b.saturating_sub(self.base))
     }
 
     /// Allocates a fresh, unique `NodeId`. Assignment is deterministic (driven only by the
@@ -172,7 +215,7 @@ impl<'a> Parser<'a> {
     /// End (byte hi) of the last consumed token.
     fn prev_hi(&self) -> u32 {
         if self.pos == 0 {
-            0
+            self.base
         } else {
             self.toks[self.pos - 1].span.hi
         }
@@ -206,6 +249,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Skips the rest of a rejected import declaration: every token on the line it ends on (up to a `;`). Its tail
+    /// (for example `import x` after a malformed `from` path) is never parsed as a declaration of its own.
+    fn skip_rest_of_declaration(&mut self) {
+        while !self.at_eof() && !self.lines_differ(self.prev_hi(), self.peek_span().lo) {
+            if self.eat(&TokenKind::Semi) {
+                return;
+            }
+            self.bump();
+        }
+    }
+
     fn synchronize(&mut self) {
         while !self.at_eof() {
             match self.peek() {
@@ -222,7 +276,10 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwWhile
                 | TokenKind::KwReturn
                 | TokenKind::KwUsing
-                | TokenKind::KwDefer => return,
+                | TokenKind::KwDefer
+                | TokenKind::KwImport
+                | TokenKind::KwFrom
+                | TokenKind::KwPub => return,
                 _ => {
                     self.bump();
                 }
@@ -254,33 +311,65 @@ impl<'a> Parser<'a> {
     // ---- programa / itens -------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
+        let mut imports = Vec::new();
         let mut items = Vec::new();
         while !self.at_eof() {
             let before = self.pos;
+            // `pub` (A4): a visibility modifier on the following item, or the start of a re-export.
+            let pub_span = if matches!(self.peek(), TokenKind::KwPub) {
+                Some(self.bump().span)
+            } else {
+                None
+            };
             match self.peek() {
+                TokenKind::KwImport | TokenKind::KwFrom => {
+                    if !items.is_empty() {
+                        let span = pub_span.unwrap_or_else(|| self.peek_span());
+                        self.error(
+                            "S0016",
+                            "import declarations must precede every declaration in a module",
+                            span,
+                        );
+                    }
+                    if let Some(decl) = self.parse_import(pub_span) {
+                        if let ImportKind::Whole { alias } = &decl.kind {
+                            let bound = alias.as_ref().or(decl.path.segments.last());
+                            if let Some(a) = bound {
+                                self.aliases.push(a.name.clone());
+                            }
+                        }
+                        imports.push(decl);
+                    } else {
+                        self.synchronize();
+                    }
+                }
                 TokenKind::KwFn => {
-                    if let Some(f) = self.parse_func() {
+                    if let Some(mut f) = self.parse_func() {
+                        f.vis = visibility(pub_span);
                         items.push(Item::Func(f));
                     } else {
                         self.synchronize();
                     }
                 }
                 TokenKind::KwConst => {
-                    if let Some(c) = self.parse_const() {
+                    if let Some(mut c) = self.parse_const() {
+                        c.vis = visibility(pub_span);
                         items.push(Item::Const(c));
                     } else {
                         self.synchronize();
                     }
                 }
                 TokenKind::KwRecord => {
-                    if let Some(r) = self.parse_record() {
+                    if let Some(mut r) = self.parse_record() {
+                        r.vis = visibility(pub_span);
                         items.push(Item::Record(r));
                     } else {
                         self.synchronize();
                     }
                 }
                 TokenKind::KwEnum => {
-                    if let Some(e) = self.parse_enum() {
+                    if let Some(mut e) = self.parse_enum() {
+                        e.vis = visibility(pub_span);
                         items.push(Item::Enum(e));
                     } else {
                         self.synchronize();
@@ -297,7 +386,198 @@ impl<'a> Parser<'a> {
             }
             self.force_progress_if_stuck(before);
         }
-        Program { items }
+        Program { imports, items }
+    }
+
+    /// Parses an import declaration starting at `import` or `from` (A4). `pub_span` is set for `pub from … import …`.
+    fn parse_import(&mut self, pub_span: Option<Span>) -> Option<ImportDecl> {
+        let kw = self.bump();
+        let start = pub_span.unwrap_or(kw.span);
+        let id = self.fresh();
+        let decl = if kw.kind == TokenKind::KwImport {
+            let Some(path) = self.parse_module_path() else {
+                self.skip_rest_of_declaration();
+                return None;
+            };
+            let alias = if self.eat(&TokenKind::KwAs) {
+                Some(self.expect_ident("S0002")?)
+            } else {
+                None
+            };
+            let end = alias.as_ref().map_or(path.span, |a| a.span);
+            if let Some(p) = pub_span {
+                self.error(
+                    "S0017",
+                    "only a selective import can be re-exported: write `pub from <module> import <names>`",
+                    p.to(end),
+                );
+            }
+            ImportDecl {
+                id,
+                path,
+                kind: ImportKind::Whole { alias },
+                reexport: false,
+                span: start.to(end),
+            }
+        } else {
+            let Some(path) = self.parse_module_path() else {
+                self.skip_rest_of_declaration();
+                return None;
+            };
+            if !self.expect(&TokenKind::KwImport, "S0003", "import") {
+                return None;
+            }
+            if matches!(self.peek(), TokenKind::Star) {
+                let star = self.bump().span;
+                if let Some(p) = pub_span {
+                    self.error(
+                        "S0017",
+                        "wildcard re-exports are not supported: re-export names explicitly",
+                        p.to(star),
+                    );
+                }
+                ImportDecl {
+                    id,
+                    path,
+                    kind: ImportKind::Wildcard { star },
+                    reexport: false,
+                    span: start.to(star),
+                }
+            } else {
+                let mut items_list = Vec::new();
+                loop {
+                    let name = self.expect_ident("S0002")?;
+                    let alias = if self.eat(&TokenKind::KwAs) {
+                        Some(self.expect_ident("S0002")?)
+                    } else {
+                        None
+                    };
+                    let span = name.span.to(alias.as_ref().map_or(name.span, |a| a.span));
+                    items_list.push(ImportItem { name, alias, span });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    // A trailing comma ends the list.
+                    if !matches!(self.peek(), TokenKind::Ident(_)) {
+                        break;
+                    }
+                }
+                let end = items_list.last().map_or(path.span, |i| i.span);
+                ImportDecl {
+                    id,
+                    path,
+                    kind: ImportKind::Selective(items_list),
+                    reexport: pub_span.is_some(),
+                    span: start.to(end),
+                }
+            }
+        };
+        self.terminate_stmt();
+        Some(decl)
+    }
+
+    /// Parses a logical module path (A4): `[@alias.] seg {. seg}` or `.{.} seg {. seg}`. Every token of the path must be
+    /// contiguous with the previous one (no whitespace or comments inside a path, `S0017`); a path needs at least one
+    /// segment. Segment *validity* (lowercase ASCII, length, reserved names) is the resolver's check.
+    fn parse_module_path(&mut self) -> Option<ModulePath> {
+        let start = self.peek_span();
+        let mut last_hi = start.hi;
+        let mut contiguous = true;
+        let root = match self.peek().clone() {
+            TokenKind::At => {
+                self.bump();
+                let alias_span = self.peek_span();
+                if alias_span.lo != last_hi {
+                    contiguous = false;
+                }
+                let alias = self.expect_ident("S0017")?;
+                last_hi = alias.span.hi;
+                let dot = self.peek_span();
+                if !matches!(self.peek(), TokenKind::Dot) {
+                    self.error(
+                        "S0017",
+                        "a rooted module path needs a module after its root: `@alias.module`",
+                        dot,
+                    );
+                    return None;
+                }
+                if dot.lo != last_hi {
+                    contiguous = false;
+                }
+                self.bump();
+                last_hi = dot.hi;
+                PathRoot::Alias(alias)
+            }
+            TokenKind::Dot => {
+                let mut dots: u32 = 0;
+                while matches!(self.peek(), TokenKind::Dot) {
+                    let d = self.peek_span();
+                    if dots > 0 && d.lo != last_hi {
+                        contiguous = false;
+                    }
+                    self.bump();
+                    last_hi = d.hi;
+                    dots = dots.saturating_add(1);
+                }
+                PathRoot::Relative { dots }
+            }
+            TokenKind::Ident(_) => PathRoot::Absolute,
+            _ => {
+                self.error(
+                    "S0017",
+                    "a module path is expected: `module.path`, `.relative.path` or `@alias.module`",
+                    self.peek_span(),
+                );
+                return None;
+            }
+        };
+        let mut segments = Vec::new();
+        loop {
+            let seg_span = self.peek_span();
+            if !matches!(self.peek(), TokenKind::Ident(_)) {
+                self.error(
+                    "S0017",
+                    "a module path segment (an identifier) is expected",
+                    seg_span,
+                );
+                return None;
+            }
+            if (!segments.is_empty() || !matches!(root, PathRoot::Absolute))
+                && seg_span.lo != last_hi
+            {
+                contiguous = false;
+            }
+            let seg = self.expect_ident("S0017")?;
+            last_hi = seg.span.hi;
+            segments.push(seg);
+            // A `.` after a segment always continues the path (nothing else may follow a segment with a dot); one that is
+            // not glued to the segment makes the path non-contiguous (`a . b`, `a .b`: `S0017`), never a silent join.
+            if matches!(self.peek(), TokenKind::Dot) {
+                let d = self.bump().span;
+                if d.lo != last_hi {
+                    contiguous = false;
+                }
+                last_hi = d.hi;
+            } else {
+                break;
+            }
+        }
+        let span = Span::new(start.lo, last_hi);
+        if !contiguous {
+            self.error(
+                "S0017",
+                "a module path is written without spaces: `@alias.a.b`, `.a.b` or `a.b`",
+                span,
+            );
+            // The rejected path is not a module path: the import declaration is dropped, so nothing ever resolves or
+            // reads the segments as if they had been written joined.
+            return None;
+        }
+        Some(ModulePath {
+            root,
+            segments,
+            span,
+        })
     }
 
     /// Parses a type reference. Type applications nest (`Box<Box<Int>>`, also inside a turbofish), so the
@@ -312,6 +592,24 @@ impl<'a> Parser<'a> {
         r
     }
 
+    /// Joins a qualified name `m.x` (A4) when `name` is a module alias of this unit and `.` followed by an identifier
+    /// comes next. Returns the (possibly joined) name and span.
+    fn qualified(&mut self, name: String, span: Span) -> (String, Span) {
+        if !matches!(self.peek(), TokenKind::Dot) || !self.aliases.contains(&name) {
+            return (name, span);
+        }
+        let Some(Token {
+            kind: TokenKind::Ident(member),
+            span: mspan,
+        }) = self.toks.get(self.pos + 1).cloned()
+        else {
+            return (name, span);
+        };
+        self.bump(); // .
+        self.bump(); // member
+        (format!("{name}.{member}"), span.to(mspan))
+    }
+
     fn parse_type_inner(&mut self) -> Option<TypeRef> {
         if matches!(self.peek(), TokenKind::KwFn) {
             return self.parse_fn_type();
@@ -319,6 +617,7 @@ impl<'a> Parser<'a> {
         if let TokenKind::Ident(name) = self.peek().clone() {
             let start = self.peek_span();
             self.bump();
+            let (name, start) = self.qualified(name, start);
             // Type-position generic application `Name<T, U>` (A1.3). Angle brackets in type position are
             // unambiguous (there is no comparison here). `?` is not in the grammar (optionals are A3).
             let (args, span) = if matches!(self.peek(), TokenKind::Lt) {
@@ -473,6 +772,7 @@ impl<'a> Parser<'a> {
         let span = start.to(body.span);
         Some(FuncDecl {
             name,
+            vis: Visibility::Private,
             generic_params,
             params,
             ret,
@@ -538,7 +838,7 @@ impl<'a> Parser<'a> {
     fn parse_closure_atom(&mut self) -> Option<Expr> {
         let c = self.parse_closure()?;
         if matches!(self.peek(), TokenKind::LParen)
-            && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+            && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
         {
             self.error(
                 "S0012",
@@ -606,6 +906,7 @@ impl<'a> Parser<'a> {
         self.terminate_stmt();
         Some(ConstDecl {
             name,
+            vis: Visibility::Private,
             ty,
             init,
             span,
@@ -649,6 +950,7 @@ impl<'a> Parser<'a> {
         }
         Some(RecordDecl {
             name,
+            vis: Visibility::Private,
             generic_params,
             fields,
             span: start.to(end),
@@ -719,6 +1021,7 @@ impl<'a> Parser<'a> {
         }
         Some(EnumDecl {
             name,
+            vis: Visibility::Private,
             generic_params,
             variants,
             span: start.to(end),
@@ -768,7 +1071,7 @@ impl<'a> Parser<'a> {
         }
         let prev = self.prev_hi();
         let next = self.peek_span().lo;
-        if self.sf.different_lines(prev, next) {
+        if self.lines_differ(prev, next) {
             return;
         }
         self.error(
@@ -891,7 +1194,7 @@ impl<'a> Parser<'a> {
         let has_value = !matches!(
             self.peek(),
             TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-        ) && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo);
+        ) && !self.lines_differ(self.prev_hi(), self.peek_span().lo);
         let value = if has_value {
             Some(self.parse_expr()?)
         } else {
@@ -909,7 +1212,7 @@ impl<'a> Parser<'a> {
         if matches!(
             self.peek(),
             TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-        ) || self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+        ) || self.lines_differ(self.prev_hi(), self.peek_span().lo)
         {
             self.error(
                 "S0015",
@@ -1120,7 +1423,7 @@ impl<'a> Parser<'a> {
                     span,
                 };
             } else if matches!(self.peek(), TokenKind::LParen)
-                && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+                && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
             {
                 if !self.enter() {
                     return None;
@@ -1144,7 +1447,7 @@ impl<'a> Parser<'a> {
                     span,
                 };
             } else if matches!(self.peek(), TokenKind::Question)
-                && !self.sf.different_lines(self.prev_hi(), self.peek_span().lo)
+                && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
             {
                 // `expr?` — error propagation; on the same line as its operand, like a call suffix, and one
                 // syntax-depth level per operator (released by the caller with the call suffixes).
@@ -1227,6 +1530,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
                 if matches!(self.peek(), TokenKind::ColonColon) {
@@ -1465,6 +1769,7 @@ impl<'a> Parser<'a> {
                 if name == "_" {
                     return Some(Pattern::Wildcard { span });
                 }
+                let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
                 let ident = Ident { id, name, span };
                 if matches!(self.peek(), TokenKind::LParen) {
@@ -1649,6 +1954,15 @@ fn bin_op(k: &TokenKind) -> Option<(BinOp, u8)> {
         _ => return None,
     };
     Some(r)
+}
+
+/// The visibility given by an optional leading `pub` (A4).
+fn visibility(pub_span: Option<Span>) -> Visibility {
+    if pub_span.is_some() {
+        Visibility::Public
+    } else {
+        Visibility::Private
+    }
 }
 
 #[cfg(test)]
@@ -2400,3 +2714,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod a4_tests;

@@ -1,0 +1,5 @@
+# The entry name is not a logical name; relative imports use its directory `bin`.
+entry: bin/Main-Program.pr
+order: $app:geo.shapes
+order: $app:bin.tools
+order: $entry

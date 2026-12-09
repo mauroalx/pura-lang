@@ -35,6 +35,14 @@ pub enum TokenKind {
     KwUsing,
     /// `defer` (A3, reserved with bytecode v6): a cleanup registration.
     KwDefer,
+    /// `import` (A4): a module import.
+    KwImport,
+    /// `from` (A4): a selective, wildcard or re-export import.
+    KwFrom,
+    /// `as` (A4): an import alias.
+    KwAs,
+    /// `pub` (A4): public visibility.
+    KwPub,
     // Literals and names.
     Ident(String),
     Int(i64),
@@ -72,6 +80,9 @@ pub enum TokenKind {
     PipePipe, // ||
     Bang,     // !
     Question, // ? (error propagation)
+    /// `@` (A4): the start of a rooted module path. Produced only immediately after `import` or `from`; anywhere else
+    /// `@` stays the lexical error `L0001`.
+    At,
     Eof,
 }
 
@@ -93,6 +104,11 @@ struct Lexer<'a> {
     chars: Vec<(u32, char)>,
     i: usize,
     diags: Diagnostics,
+    /// Base of this file in a shared global offset space (A4). Every produced span is `base + local offset`; the
+    /// caller guarantees `base + src.len()` fits in `u32` (`pura_span::SourceSet::add`). Zero for a single file.
+    base: u32,
+    /// True when the previous token is `import` or `from`: only there may `@` start a rooted module path.
+    at_allowed: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -101,13 +117,28 @@ impl<'a> Lexer<'a> {
     }
 
     fn with_budget(src: &'a str, budget: usize) -> Self {
+        Self::with_base(src, budget, 0)
+    }
+
+    fn with_base(src: &'a str, budget: usize, base: u32) -> Self {
         let chars = src.char_indices().map(|(o, c)| (o as u32, c)).collect();
         Lexer {
             src,
             chars,
             i: 0,
             diags: Diagnostics::with_budget(budget),
+            base,
+            at_allowed: false,
         }
+    }
+
+    /// A file-local span shifted into the global offset space (saturating: the caller's offset-space check makes
+    /// saturation unreachable, and it can never wrap).
+    fn global(&self, span: Span) -> Span {
+        Span::new(
+            self.base.saturating_add(span.lo),
+            self.base.saturating_add(span.hi),
+        )
     }
 
     fn peek(&self) -> Option<char> {
@@ -134,6 +165,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        let span = self.global(span);
         self.diags
             .push(Diagnostic::error(Category::Lexical, code, msg, span));
     }
@@ -144,9 +176,10 @@ impl<'a> Lexer<'a> {
             self.skip_trivia();
             let start = self.offset();
             let Some(c) = self.peek() else {
+                let eof = self.global(Span::point(self.src.len() as u32));
                 tokens.push(Token {
                     kind: TokenKind::Eof,
-                    span: Span::point(self.src.len() as u32),
+                    span: eof,
                 });
                 break;
             };
@@ -160,10 +193,9 @@ impl<'a> Lexer<'a> {
                 self.lex_symbol()
             };
             if let Some(kind) = tok {
-                tokens.push(Token {
-                    kind,
-                    span: Span::new(start, self.offset()),
-                });
+                self.at_allowed = matches!(kind, TokenKind::KwImport | TokenKind::KwFrom);
+                let span = self.global(Span::new(start, self.offset()));
+                tokens.push(Token { kind, span });
             }
             // On error, lex_* has already consumed at least 1 char and returned None; continue.
         }
@@ -273,6 +305,10 @@ impl<'a> Lexer<'a> {
             "match" => TokenKind::KwMatch,
             "using" => TokenKind::KwUsing,
             "defer" => TokenKind::KwDefer,
+            "import" => TokenKind::KwImport,
+            "from" => TokenKind::KwFrom,
+            "as" => TokenKind::KwAs,
+            "pub" => TokenKind::KwPub,
             _ => TokenKind::Ident(text.to_string()),
         };
         Some(kind)
@@ -417,6 +453,7 @@ impl<'a> Lexer<'a> {
                     '%' => TokenKind::Percent,
                     '!' => TokenKind::Bang,
                     '?' => TokenKind::Question,
+                    '@' if self.at_allowed => TokenKind::At,
                     '&' => {
                         self.error(
                             "L0005",
@@ -464,9 +501,63 @@ pub fn lex_with_budget(src: &str, budget: usize) -> Lexed {
     Lexer::with_budget(src, budget).run()
 }
 
+/// Tokenizes `src` as one file of a multi-file compilation (A4): every token and diagnostic span is shifted by `base`
+/// into the shared global offset space (`pura_span::SourceSet`). `base` MUST come from `SourceSet::add`, which
+/// guarantees `base + src.len()` fits in `u32`. With `base == 0` this is exactly [`lex_with_budget`].
+#[must_use]
+pub fn lex_with_base(src: &str, budget: usize, base: u32) -> Lexed {
+    Lexer::with_base(src, budget, base).run()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a4_keywords_are_tokens_and_at_is_contextual() {
+        assert_eq!(
+            kinds("import from as pub"),
+            vec![
+                TokenKind::KwImport,
+                TokenKind::KwFrom,
+                TokenKind::KwAs,
+                TokenKind::KwPub,
+                TokenKind::Eof
+            ]
+        );
+        // `@` right after `import`/`from` (whitespace allowed between them) is the root marker.
+        assert_eq!(
+            kinds("import @lib")[..3],
+            [
+                TokenKind::KwImport,
+                TokenKind::At,
+                TokenKind::Ident("lib".into())
+            ]
+        );
+        assert_eq!(kinds("from  @x")[1], TokenKind::At);
+        // Anywhere else it stays L0001 (and produces no token).
+        let l = lex("let x = @");
+        assert_eq!(l.diagnostics.semantic_ids(), vec!["lexical:L0001"]);
+        let l = lex("import a @b");
+        assert_eq!(l.diagnostics.semantic_ids(), vec!["lexical:L0001"]);
+    }
+
+    #[test]
+    fn a4_base_shifts_every_span_and_diagnostic() {
+        let base = 1000;
+        let l = lex_with_base("import a\n@", 100, base);
+        let spans: Vec<(u32, u32)> = l.tokens.iter().map(|t| (t.span.lo, t.span.hi)).collect();
+        assert_eq!(spans, vec![(1000, 1006), (1007, 1008), (1010, 1010)]);
+        let d = &l.diagnostics.items()[0];
+        assert_eq!((d.code, d.span.lo, d.span.hi), ("L0001", 1009, 1010));
+        // Base 0 is the single-file lexer.
+        let a = lex_with_base("fn f() {}", 100, 0);
+        let b = lex("fn f() {}");
+        assert_eq!(
+            a.tokens.iter().map(|t| t.span).collect::<Vec<_>>(),
+            b.tokens.iter().map(|t| t.span).collect::<Vec<_>>()
+        );
+    }
 
     fn kinds(src: &str) -> Vec<TokenKind> {
         lex(src).tokens.into_iter().map(|t| t.kind).collect()

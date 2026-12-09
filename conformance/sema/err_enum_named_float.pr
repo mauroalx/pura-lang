@@ -1,0 +1,3 @@
+// A enum may not take the name of the built-in type `Float`.
+enum Float { A }
+fn main() {}
