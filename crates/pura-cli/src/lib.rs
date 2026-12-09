@@ -654,6 +654,16 @@ fn render_compile_diagnostics(diags: &Diagnostics, sources: &SourceSet, err: &mu
     for d in diags.items() {
         let _ = writeln!(err, "{}", d.render_in(sources));
     }
+    // Warnings beyond the presentation budget are counted, not shown; they never affect the outcome.
+    match diags.omitted_warnings() {
+        0 => {}
+        1 => {
+            let _ = writeln!(err, "note: 1 more warning not shown");
+        }
+        n => {
+            let _ = writeln!(err, "note: {n} more warnings not shown");
+        }
+    }
 }
 
 /// The `(func, pc)` a runtime error is attributed to, when it maps to a specific instruction.
@@ -674,6 +684,8 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
         | E::ResourceStale { func, pc }
         | E::ResourceTableExhausted { func, pc }
         | E::NotYetImplemented { func, pc, .. } => Some((func, pc)),
+        // A frame too large for the run's limit is attributed to the start of the function that needs it.
+        E::FrameTooLarge { func, .. } => Some((func, 0)),
         // Frame/aggregate/depth/budget/entry/registry errors are not tied to one instruction span.
         _ => None,
     }
@@ -1343,8 +1355,14 @@ mod loadable_tests {
             .map(|f| f.name.len())
             .max()
             .unwrap_or(0) as u32;
+        let longest_code = module
+            .functions
+            .iter()
+            .map(|f| f.code.len())
+            .max()
+            .unwrap_or(0) as u32;
         let d = pura_bytecode::DecodeLimits::default;
-        let over: [(&str, pura_bytecode::DecodeLimits); 4] = [
+        let over: [(&str, pura_bytecode::DecodeLimits); 5] = [
             (
                 "input",
                 pura_bytecode::DecodeLimits {
@@ -1367,6 +1385,13 @@ mod loadable_tests {
                 },
             ),
             (
+                "code length of one function",
+                pura_bytecode::DecodeLimits {
+                    max_code_len: longest_code - 1,
+                    ..d()
+                },
+            ),
+            (
                 "aggregate strings",
                 pura_bytecode::DecodeLimits {
                     max_total_string_bytes: names - 1,
@@ -1385,6 +1410,10 @@ mod loadable_tests {
             },
             pura_bytecode::DecodeLimits {
                 max_functions: module.functions.len() as u32,
+                ..d()
+            },
+            pura_bytecode::DecodeLimits {
+                max_code_len: longest_code,
                 ..d()
             },
         ] {

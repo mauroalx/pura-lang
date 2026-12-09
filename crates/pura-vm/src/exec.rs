@@ -302,6 +302,21 @@ pub(crate) fn execute(
     out: &mut dyn Write,
     limits: &Limits,
 ) -> Result<Value, VmError> {
+    // The limits are validated before anything else (never clamped).
+    limits.validate()?;
+    // Frame admission: every function's register window must fit the frame limit in force for this run (the
+    // default, or the host's own configuration), so a program that cannot run under it is refused before any
+    // instruction executes, not when the function is first called. The same check guards each frame's
+    // allocation at call time (defense in depth).
+    for (i, f) in verified.module().functions.iter().enumerate() {
+        if f.num_registers > limits.max_frame_registers {
+            return Err(VmError::FrameTooLarge {
+                func: u32::try_from(i).unwrap_or(u32::MAX),
+                requested: f.num_registers,
+                max: limits.max_frame_registers,
+            });
+        }
+    }
     // One interpreter, compiled once per step policy: finite execution counts every dispatched instruction;
     // ordinary execution has no per-instruction accounting at all. Instruction semantics are shared (the same body).
     match limits.steps {
@@ -383,8 +398,7 @@ fn execute_mode<const METERED: bool>(
         }
     }
 
-    // The v6 limits are validated before anything executes (never clamped).
-    limits.validate()?;
+    // The limits were validated in `execute`, before any of the work above.
     let mut state = ExecState::with_handle_slots(limits.max_handle_slots);
     let mut frame0 = Frame::new(entry, entry_fn.num_registers, Reg(0), limits)?;
     for (i, v) in args.iter().enumerate() {

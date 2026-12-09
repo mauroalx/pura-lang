@@ -562,8 +562,8 @@ impl Default for VerifyLimits {
             max_substitution_work: MAX_SUPPORTED_SUBSTITUTION_WORK, // L7
             max_capability_derivation_work: MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, // L9
             max_generic_metadata_bytes: MAX_SUPPORTED_GENERIC_METADATA_BYTES, // L10
-            max_captures_per_closure: 256, // L14
-            max_function_type_params: 255, // L15
+            max_captures_per_closure: crate::DEFAULT_CAPTURES_PER_CLOSURE, // L14
+            max_function_type_params: crate::DEFAULT_FUNCTION_TYPE_PARAMS, // L15
             max_cleanup_depth: 256,       // v6, cleanup entries registered per frame
         }
     }

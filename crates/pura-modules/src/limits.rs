@@ -23,6 +23,12 @@ pub struct ResolutionLimits {
     /// Distinct module lookups that failed.
     pub max_failed_lookups: u64,
     /// Name associations made by imports (selective items, re-exports, aliases, wildcard expansion).
+    ///
+    /// The value bounds two phases, each with its own counter: the resolver charges the associations an import
+    /// declares when it is discovered (before semantic analysis exists), and semantic name binding charges the
+    /// binding sets it builds, including wildcard expansion and re-export propagation, which the resolver never
+    /// performs. Neither phase's charge covers the other's work, so the total binding work of a compilation is at
+    /// most twice this value.
     pub max_binding_work: u64,
     /// Logical bytes of names propagated between modules by name binding: every time an imported name is hashed,
     /// compared or bound in another module's scope, its length is charged before the operation. Bounds the time
@@ -34,7 +40,9 @@ pub struct ResolutionLimits {
     /// analysis, the published model, lowering and the bytecode names). Charged by a preflight before any declaration is
     /// registered. Bounds the product of declaration count and canonical-name length; not a process memory bound.
     pub max_declaration_name_bytes: u64,
-    /// Resolution work: path normalization, lookups, edges, graph traversal and diagnostic preparation.
+    /// Resolution work: path normalization, lookups, edges, graph traversal and diagnostic preparation. The command
+    /// line also uses this value as the bound of semantic analysis's ambiguous-name lookup work (a separate counter,
+    /// for work the resolver does not perform).
     pub max_resolution_work: u64,
 }
 

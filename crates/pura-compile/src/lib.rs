@@ -51,6 +51,22 @@ impl<'a> CompileUnit<'a> {
 }
 pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
 
+// The compiler's admission limits and the bytecode's default admission limits are defined once in each layer; these
+// compile-time checks keep them equal, so the compiler never produces a module its own loader rejects by default.
+const _: () = {
+    assert!(
+        pura_sema::ClosureLimits::DEFAULT.max_captures_per_closure
+            == pura_bytecode::DEFAULT_CAPTURES_PER_CLOSURE as usize
+    );
+    assert!(
+        pura_sema::MAX_FUNCTION_TYPE_PARAMS == pura_bytecode::DEFAULT_FUNCTION_TYPE_PARAMS as usize
+    );
+    assert!(
+        pura_sema::ClosureLimits::SUPPORTED.max_captures_per_closure
+            == pura_bytecode::MAX_SUPPORTED_CAPTURES_PER_CLOSURE as usize
+    );
+};
+
 /// The bytecode native registry of the semantic native catalog (the language natives, plus the conformance-only
 /// resource natives and handle types when `conformance` is set): the compiler's statement of the contracts its
 /// modules are verified against. The VM host must provide exactly this registry (checked by the cross-layer

@@ -464,6 +464,45 @@ fn ordinary_execution_has_no_cumulative_instruction_ceiling() {
 }
 
 #[test]
+fn frame_admission_uses_the_limit_in_force_before_any_instruction() {
+    // `wide` needs more registers than `main` and is never called. Under a frame limit between the two, the program is
+    // refused before `main` prints anything (formerly it would have run, failing only if `wide` were called); under
+    // the default limit, or any limit the host raises to fit, it runs.
+    let src = "fn wide(a: Int) -> Int {\n  return a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a\n}\nfn main() {\n  print(1)\n}";
+    let m = compile(src);
+    let need = |name: &str| {
+        m.functions
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.num_registers)
+            .expect("compiled function")
+    };
+    let (wide, main) = (need("wide"), need("main"));
+    assert!(wide > main, "wide={wide} main={main}");
+    let host_limit = |max_frame_registers: u32| Limits {
+        max_frame_registers,
+        ..Limits::default()
+    };
+    let (r, out) = run_with(src, &host_limit(wide - 1));
+    let wide_idx = m.functions.iter().position(|f| f.name == "wide").unwrap() as u32;
+    assert_eq!(
+        r.unwrap_err(),
+        VmError::FrameTooLarge {
+            func: wide_idx,
+            requested: wide,
+            max: wide - 1
+        }
+    );
+    assert_eq!(out, "", "nothing ran");
+    let (r, out) = run_with(src, &host_limit(wide));
+    assert!(r.is_ok());
+    assert_eq!(out, "1\n");
+    let (r, out) = run_with(src, &Limits::default());
+    assert!(r.is_ok());
+    assert_eq!(out, "1\n");
+}
+
+#[test]
 fn a_zero_step_budget_stops_before_the_first_instruction() {
     let (r, out) = run_with("fn main() {\n  print(1)\n}", &finite(0));
     assert_eq!(r.unwrap_err(), VmError::StepBudgetExceeded { max: 0 });

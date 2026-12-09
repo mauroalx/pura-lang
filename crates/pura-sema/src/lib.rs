@@ -193,12 +193,52 @@ pub struct ClosureLimits {
 }
 
 impl ClosureLimits {
-    /// The default limits: 256 captures, 64 nesting levels, 2^20 work units.
+    /// The default limits: 256 captures, 64 nesting levels, 2^20 work units. The capture default is the one the
+    /// bytecode decoder and verifier apply by default, so compiler output is always admitted.
     pub const DEFAULT: ClosureLimits = ClosureLimits {
         max_captures_per_closure: 256,
         max_closure_nesting: 64,
         max_capture_analysis_work: 1 << 20,
     };
+
+    /// The supported ceilings: 4,096 captures (the bytecode's own ceiling), 256 nesting levels (the parser's syntax
+    /// depth) and 2^24 work units.
+    pub const SUPPORTED: ClosureLimits = ClosureLimits {
+        max_captures_per_closure: 4096,
+        max_closure_nesting: 256,
+        max_capture_analysis_work: 1 << 24,
+    };
+
+    /// Checks every limit against its supported ceiling ([`ClosureLimits::SUPPORTED`]); zero is accepted (it
+    /// rejects every closure that needs the resource).
+    ///
+    /// # Errors
+    /// The first limit above its ceiling, as `(name, configured, ceiling)`.
+    pub fn validate(&self) -> Result<(), (&'static str, u64, u64)> {
+        let max = Self::SUPPORTED;
+        for (what, configured, ceiling) in [
+            (
+                "max_captures_per_closure",
+                self.max_captures_per_closure as u64,
+                max.max_captures_per_closure as u64,
+            ),
+            (
+                "max_closure_nesting",
+                self.max_closure_nesting as u64,
+                max.max_closure_nesting as u64,
+            ),
+            (
+                "max_capture_analysis_work",
+                self.max_capture_analysis_work,
+                max.max_capture_analysis_work,
+            ),
+        ] {
+            if configured > ceiling {
+                return Err((what, configured, ceiling));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How a closure value leaves the place where it was created (escape metadata, recorded for later analyses).
@@ -11803,6 +11843,43 @@ mod tests {
 mod closure_tests {
     use super::*;
 
+    #[test]
+    fn closure_limits_are_validated_against_their_ratified_ceilings() {
+        assert_eq!(ClosureLimits::DEFAULT.validate(), Ok(()));
+        assert_eq!(ClosureLimits::SUPPORTED.validate(), Ok(()));
+        let zero = ClosureLimits {
+            max_captures_per_closure: 0,
+            max_closure_nesting: 0,
+            max_capture_analysis_work: 0,
+        };
+        assert_eq!(zero.validate(), Ok(()));
+        let s = ClosureLimits::SUPPORTED;
+        assert_eq!(
+            ClosureLimits {
+                max_captures_per_closure: 4097,
+                ..s
+            }
+            .validate(),
+            Err(("max_captures_per_closure", 4097, 4096))
+        );
+        assert_eq!(
+            ClosureLimits {
+                max_closure_nesting: 257,
+                ..s
+            }
+            .validate(),
+            Err(("max_closure_nesting", 257, 256))
+        );
+        assert_eq!(
+            ClosureLimits {
+                max_capture_analysis_work: (1 << 24) + 1,
+                ..s
+            }
+            .validate(),
+            Err(("max_capture_analysis_work", (1 << 24) + 1, 1 << 24))
+        );
+    }
+
     fn analyze_with(src: &str, limits: ClosureLimits) -> Analysis {
         let (_, p) = pura_parser::parse_source("t.pr", src);
         assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
@@ -11810,6 +11887,8 @@ mod closure_tests {
             pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
             crate::generics::GenericsLimits::DEFAULT,
         );
+        // The limits a test configures must be supported ones (the analyzer's only configuration path).
+        limits.validate().expect("supported closure limits");
         a.closure_limits = limits;
         a.run(&p.program);
         let model = if a.diags.has_errors() {

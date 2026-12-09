@@ -52,6 +52,14 @@ pub const MAX_SUPPORTED_INSTANTIATION_DEPTH: u32 = 256;
 /// is processed (or, by the verifier, before any module-dependent work); it is never clamped.
 pub const MAX_SUPPORTED_TYPE_PARAMS_PER_DECL: u16 = 16;
 
+/// The default capture-slot limit (L14) of [`DecodeLimits`] and [`VerifyLimits`](crate::VerifyLimits): the single
+/// definition both use, equal to the compiler's own default so compiler output is always admitted.
+pub const DEFAULT_CAPTURES_PER_CLOSURE: u16 = 256;
+
+/// The default function-type parameter limit (L15) of [`DecodeLimits`] and [`VerifyLimits`](crate::VerifyLimits):
+/// the single definition both use, equal to the compiler's own limit so compiler output is always admitted.
+pub const DEFAULT_FUNCTION_TYPE_PARAMS: u16 = 255;
+
 /// The hard ceiling of the configurable capture-slot limit (L14) of [`DecodeLimits`] and
 /// [`VerifyLimits`](crate::VerifyLimits). A configuration above it is rejected before any input is processed.
 pub const MAX_SUPPORTED_CAPTURES_PER_CLOSURE: u16 = 4096;
@@ -249,13 +257,13 @@ impl Default for DecodeLimits {
             max_variant_payloads: u16::MAX, // bounded by the u16 payload-count width
             // v4 generics — ratified initial Alpha defaults. Configurable,
             // evidence-subject, not benchmark-proven optimal.
-            max_type_params_per_decl: 16,         // L1
-            max_distinct_instantiations: 4096,    // L3
-            max_instantiation_depth: 32,          // L4
-            max_type_expr_nodes: 65536,           // L5
-            max_generic_metadata_bytes: 16 << 20, // L10 (16 MiB)
-            max_captures_per_closure: 256,        // L14
-            max_function_type_params: 255,        // L15
+            max_type_params_per_decl: 16,                           // L1
+            max_distinct_instantiations: 4096,                      // L3
+            max_instantiation_depth: 32,                            // L4
+            max_type_expr_nodes: 65536,                             // L5
+            max_generic_metadata_bytes: 16 << 20,                   // L10 (16 MiB)
+            max_captures_per_closure: DEFAULT_CAPTURES_PER_CLOSURE, // L14
+            max_function_type_params: DEFAULT_FUNCTION_TYPE_PARAMS, // L15
         }
     }
 }
@@ -1237,6 +1245,33 @@ pub fn decode_with_limits(
             configured: u64::from(limits.max_type_params_per_decl),
             supported_max: u64::from(MAX_SUPPORTED_TYPE_PARAMS_PER_DECL),
         });
+    }
+    // The generic aggregate limits share the verifier's supported ceilings (one validation rule per limit, whichever
+    // consumer is configured).
+    for (what, configured, supported_max) in [
+        (
+            "max_distinct_instantiations",
+            u64::from(limits.max_distinct_instantiations),
+            u64::from(crate::MAX_SUPPORTED_DISTINCT_INSTANTIATIONS),
+        ),
+        (
+            "max_type_expr_nodes",
+            limits.max_type_expr_nodes,
+            crate::MAX_SUPPORTED_TYPE_EXPR_NODES,
+        ),
+        (
+            "max_generic_metadata_bytes",
+            limits.max_generic_metadata_bytes,
+            crate::MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+        ),
+    ] {
+        if configured > supported_max {
+            return Err(DecodeError::UnsupportedLimit {
+                what,
+                configured,
+                supported_max,
+            });
+        }
     }
     if limits.max_captures_per_closure > MAX_SUPPORTED_CAPTURES_PER_CLOSURE {
         return Err(DecodeError::UnsupportedLimit {
@@ -3805,11 +3840,22 @@ mod tests {
             DecodeError::UnexpectedEof,
             "L5 does not bound the declared count"
         );
-        assert_eq!(
+        // A budget above the supported ceiling is a configuration error before any input is read; at the ceiling,
+        // the largest declared count is charged (without overflow) before any entry is read, and does not fit.
+        assert!(matches!(
             decode_with(&header_only(u32::MAX), |l| l.max_generic_metadata_bytes =
                 u64::MAX)
             .unwrap_err(),
-            DecodeError::UnexpectedEof,
+            DecodeError::UnsupportedLimit {
+                what: "max_generic_metadata_bytes",
+                ..
+            }
+        ));
+        assert_eq!(
+            decode_with(&header_only(u32::MAX), |l| l.max_generic_metadata_bytes =
+                crate::MAX_SUPPORTED_GENERIC_METADATA_BYTES)
+            .unwrap_err(),
+            DecodeError::MetadataBudget,
             "the remaining-budget bound does not overflow"
         );
         assert_eq!(

@@ -593,9 +593,9 @@ fn call_indirect_charges_its_argument_window_and_environment_copy_exactly() {
 
 #[test]
 fn call_indirect_charges_its_arguments_before_allocating_the_callee_frame() {
-    // The callee needs 3 registers but the run allows frames of 2, so creating its frame would fail. With a step
-    // budget that covers the call's base step but not its argument, the budget is exceeded first: the charge
-    // precedes the callee's frame. main { r0 := f; r1 := 5; r1 := r0(r1); return r1 }: MakeFunc 1 + LoadConst 1 +
+    // The callee needs 3 registers and fits the frame limit (3), but the run allows 4 active registers in all, so
+    // pushing its frame on top of `main`'s 2 would fail. With a step budget that covers the call's base step but not
+    // its argument, the budget is exceeded first: the charge precedes the callee's frame. main { r0 := f; r1 := 5; r1 := r0(r1); return r1 }: MakeFunc 1 + LoadConst 1 +
     // CallIndirect base 1 = 3 steps, then its argument 1.
     let f = func("f", vec![int()], int(), 3, vec![ret(0)]);
     let m = module(
@@ -618,22 +618,19 @@ fn call_indirect_charges_its_arguments_before_allocating_the_callee_frame() {
     );
     let limits = |max_steps: u64| Limits {
         steps: crate::StepPolicy::finite(max_steps).expect("supported step budget"),
-        max_frame_registers: 2,
+        max_frame_registers: 3,
+        max_total_registers: 4,
         ..Limits::default()
     };
     assert_eq!(
         exec_with(&m, 0, &[], &limits(3)).0.unwrap_err(),
         VmError::StepBudgetExceeded { max: 3 }
     );
-    // With the argument paid for, the frame limit is what fails.
-    assert!(matches!(
+    // With the argument paid for, the register limit is what fails.
+    assert_eq!(
         exec_with(&m, 0, &[], &limits(4)).0.unwrap_err(),
-        VmError::FrameTooLarge {
-            requested: 3,
-            max: 2,
-            ..
-        }
-    ));
+        VmError::TotalFrameRegistersExceeded { max: 4 }
+    );
 }
 
 // ---- Closures (immutable captures) ----------------------------------------------------------------------------
