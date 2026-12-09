@@ -1,9 +1,8 @@
 //! Finished syntax-tree lists hold no spare capacity: lists are built by pushing, and the tree is kept for the whole
 //! compilation, so spare capacity would be retained memory proportional to the program.
 //!
-//! The check is exact (capacity equal to length): `Vec::shrink_to_fit` makes it so with the global allocator this
-//! workspace uses, although the standard library only promises a capacity "as close as possible" to the length. If a
-//! toolchain ever keeps more, this test fails and says which list.
+//! The check is exact (capacity equal to length): each list is finished by converting it to a boxed slice, which has no
+//! spare capacity, and back to a vector, whose capacity is then its length.
 
 use super::*;
 use pura_ast::{ElseBranch, FnTypeRef, ImportKind, MatchBody};

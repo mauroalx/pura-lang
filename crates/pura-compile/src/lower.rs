@@ -759,8 +759,8 @@ pub(crate) fn lower_units_with_budgets(
     // Type-definition section (see `TypeMap` for the order): non-generic records, non-generic enums, then
     // the generic records and generic enums with their parameter bounds and open slot types.
     for rd in model.record_defs() {
-        let mut fields = Vec::with_capacity(rd.fields.len());
-        for (fname, fty) in &rd.fields {
+        let mut fields = Vec::with_capacity(rd.fields().len());
+        for (fname, fty) in rd.fields() {
             match tm.ty_expr(*fty, Open::NONE) {
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
@@ -778,8 +778,8 @@ pub(crate) fn lower_units_with_budgets(
         });
     }
     for ed in model.enum_defs() {
-        let mut variants = Vec::with_capacity(ed.variants.len());
-        for v in &ed.variants {
+        let mut variants = Vec::with_capacity(ed.variants().len());
+        for v in ed.variants() {
             let mut payloads = Vec::with_capacity(v.payloads.len());
             for pty in &v.payloads {
                 match tm.ty_expr(*pty, Open::NONE) {
@@ -805,8 +805,8 @@ pub(crate) fn lower_units_with_budgets(
         });
     }
     for gr in model.generic_records() {
-        let mut fields = Vec::with_capacity(gr.fields.len());
-        for (fname, ft) in &gr.fields {
+        let mut fields = Vec::with_capacity(gr.fields().len());
+        for (fname, ft) in gr.fields() {
             match tm.field_expr(ft) {
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
@@ -827,8 +827,8 @@ pub(crate) fn lower_units_with_budgets(
         if !model.generic_enum_emitted(g as u32) {
             continue; // an unused prelude enum (A3 demand materialization)
         }
-        let mut variants = Vec::with_capacity(ge.variants.len());
-        for (vname, pts) in &ge.variants {
+        let mut variants = Vec::with_capacity(ge.variants().len());
+        for (vname, pts) in ge.variants() {
             let mut payloads = Vec::with_capacity(pts.len());
             for ft in pts {
                 match tm.field_expr(ft) {
@@ -1354,12 +1354,12 @@ impl<'a> Lowerer<'a> {
         match ty {
             Ty::Record(k) => {
                 let def = self.model.record_defs().get(k as usize)?;
-                Some((def.fields.len(), def.field_position(name)))
+                Some((def.fields().len(), def.field_position(name)))
             }
             _ => match self.generic_base(ty)? {
                 GenericBase::Record(g) => {
                     let def = self.model.generic_records().get(g as usize)?;
-                    Some((def.fields.len(), def.field_position(name)))
+                    Some((def.fields().len(), def.field_position(name)))
                 }
                 GenericBase::Enum(_) => None,
             },
@@ -1445,7 +1445,7 @@ impl<'a> Lowerer<'a> {
                 self.model
                     .enum_defs()
                     .get(e as usize)?
-                    .variants
+                    .variants()
                     .get(tag as usize)?
                     .payloads
                     .clone(),
@@ -1460,7 +1460,7 @@ impl<'a> Lowerer<'a> {
                     .model
                     .generic_enums()
                     .get(g as usize)?
-                    .variants
+                    .variants()
                     .get(tag as usize)?;
                 let mut out = Vec::with_capacity(slots.len());
                 for s in slots {

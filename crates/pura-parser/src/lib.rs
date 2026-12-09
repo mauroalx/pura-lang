@@ -1933,9 +1933,10 @@ impl<'a> Parser<'a> {
 /// A finished AST list, its spare capacity returned to the allocator. Lists are built by pushing, which leaves
 /// capacity for at least four elements (and up to twice the length): kept for the program's whole compilation, that
 /// spare capacity would otherwise make up a large part of the syntax tree's memory.
-fn exact<T>(mut v: Vec<T>) -> Vec<T> {
-    v.shrink_to_fit();
-    v
+fn exact<T>(v: Vec<T>) -> Vec<T> {
+    // A boxed slice has exactly its length (converting discards the spare capacity), and a vector built from one has
+    // a capacity equal to its length.
+    v.into_boxed_slice().into_vec()
 }
 
 fn stmt_span(s: &Stmt) -> Span {

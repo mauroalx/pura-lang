@@ -34,8 +34,10 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+mod defs;
 mod ff;
 pub mod generics;
+pub use defs::{EnumDef, GenericEnumDef, GenericRecordDef, MemberIndex, RecordDef};
 pub mod identity;
 #[cfg(test)]
 mod member_index_tests;
@@ -414,77 +416,6 @@ impl Ty {
     }
 }
 
-/// The positions of a declaration's members (fields or variants) sorted by member name, equal names in declaration
-/// order. A member is found by name with a binary search and without allocating; the first declared member of a name
-/// is the one found, as with a scan in declaration order. Built whenever the members are set, so it always describes
-/// them.
-#[derive(Clone, Debug, Default)]
-pub struct MemberIndex(Box<[usize]>);
-
-impl MemberIndex {
-    fn new<T>(members: &[T], name: impl Fn(&T) -> &str) -> Self {
-        let mut order: Vec<usize> = (0..members.len()).collect();
-        // A stable sort: equal names keep declaration order.
-        order.sort_by(|&a, &b| name(&members[a]).cmp(name(&members[b])));
-        MemberIndex(order.into_boxed_slice())
-    }
-
-    fn position<T>(&self, members: &[T], name: impl Fn(&T) -> &str, wanted: &str) -> Option<usize> {
-        debug_assert_eq!(self.0.len(), members.len());
-        let at = self
-            .0
-            .partition_point(|&k| members.get(k).is_some_and(|m| name(m) < wanted));
-        let k = *self.0.get(at)?;
-        (name(members.get(k)?) == wanted).then_some(k)
-    }
-}
-
-/// A resolved record type definition (A1.1): the declaration name and its ordered `(field, type)`
-/// pairs. Consumed by lowering to build the bytecode type-definition section.
-#[derive(Clone, Debug)]
-pub struct RecordDef {
-    pub name: String,
-    pub fields: Vec<(String, Ty)>,
-    field_index: MemberIndex,
-}
-
-impl RecordDef {
-    /// The position of the field named `name`, if the record has one.
-    #[must_use]
-    pub fn field_position(&self, name: &str) -> Option<usize> {
-        self.field_index
-            .position(&self.fields, |f| f.0.as_str(), name)
-    }
-
-    fn set_fields(&mut self, fields: Vec<(String, Ty)>) {
-        self.field_index = MemberIndex::new(&fields, |f| f.0.as_str());
-        self.fields = fields;
-    }
-}
-
-/// A resolved enum type definition (A1.2): the declaration name and its ordered variants. Consumed by
-/// lowering to build the bytecode type-definition section. Nominal identity, value semantics.
-#[derive(Clone, Debug)]
-pub struct EnumDef {
-    pub name: String,
-    pub variants: Vec<EnumVariantDef>,
-    variant_index: MemberIndex,
-}
-
-impl EnumDef {
-    /// The position (tag) of the variant named `name`, if the enum has one.
-    #[must_use]
-    pub fn variant_position(&self, name: &str) -> Option<usize> {
-        self.variant_index
-            .position(&self.variants, |v| v.name.as_str(), name)
-    }
-
-    fn set_variants(&mut self, variants: Vec<EnumVariantDef>) {
-        self.variant_index = MemberIndex::new(&variants, |v| v.name.as_str());
-        self.variants = variants;
-    }
-}
-
 /// One variant of an enum: its name and its ordered positional payload types (empty for a nullary variant).
 #[derive(Clone, Debug)]
 pub struct EnumVariantDef {
@@ -511,55 +442,6 @@ pub enum FieldTy {
     App(GenericBase, Vec<FieldTy>),
     /// An **open** function type `fn(params…) -> ret` where at least one component mentions a parameter.
     Func(Vec<FieldTy>, Box<FieldTy>),
-}
-
-/// A generic record definition (A1.3): the declaration name, the ordered bounds of its type parameters,
-/// and its fields as open field types. Instantiated to concrete field types by substituting concrete
-/// type arguments for the parameters (see [`Analyzer::subst_field`]).
-#[derive(Clone, Debug)]
-pub struct GenericRecordDef {
-    pub name: String,
-    pub params: Vec<crate::identity::CapabilitySet>,
-    pub fields: Vec<(String, FieldTy)>,
-    field_index: MemberIndex,
-}
-
-impl GenericRecordDef {
-    /// The position of the field named `name`, if the record has one.
-    #[must_use]
-    pub fn field_position(&self, name: &str) -> Option<usize> {
-        self.field_index
-            .position(&self.fields, |f| f.0.as_str(), name)
-    }
-
-    fn set_fields(&mut self, fields: Vec<(String, FieldTy)>) {
-        self.field_index = MemberIndex::new(&fields, |f| f.0.as_str());
-        self.fields = fields;
-    }
-}
-
-/// A generic enum definition (A1.3): the declaration name, the ordered parameter bounds, and its ordered
-/// variants as `(name, open payload types)`. Instantiated by substituting concrete type arguments.
-#[derive(Clone, Debug)]
-pub struct GenericEnumDef {
-    pub name: String,
-    pub params: Vec<crate::identity::CapabilitySet>,
-    pub variants: Vec<(String, Vec<FieldTy>)>,
-    variant_index: MemberIndex,
-}
-
-impl GenericEnumDef {
-    /// The position (tag) of the variant named `name`, if the enum has one.
-    #[must_use]
-    pub fn variant_position(&self, name: &str) -> Option<usize> {
-        self.variant_index
-            .position(&self.variants, |v| v.0.as_str(), name)
-    }
-
-    fn set_variants(&mut self, variants: Vec<(String, Vec<FieldTy>)>) {
-        self.variant_index = MemberIndex::new(&variants, |v| v.0.as_str());
-        self.variants = variants;
-    }
 }
 
 /// A generic function definition (A1.3): the declaration name, the ordered parameter bounds, the open
@@ -2443,12 +2325,10 @@ impl Analyzer {
                 continue;
             }
             let geid = self.generic_enums.len() as u32;
-            let mut def = GenericEnumDef {
-                name: name.to_string(),
-                params: vec![crate::identity::CapabilitySet::EMPTY; nparams],
-                variants: Vec::new(),
-                variant_index: MemberIndex::default(),
-            };
+            let mut def = GenericEnumDef::new(
+                name.to_string(),
+                vec![crate::identity::CapabilitySet::EMPTY; nparams],
+            );
             def.set_variants(
                 variants
                     .iter()
@@ -3044,23 +2924,23 @@ impl Analyzer {
                 let mut fields: Vec<FieldTy> = Vec::new();
                 match target {
                     DeclTarget::Record(r) => {
-                        tys.extend(self.records[r as usize].fields.iter().map(|f| f.1))
+                        tys.extend(self.records[r as usize].fields().iter().map(|f| f.1))
                     }
                     DeclTarget::Enum(e) => {
-                        for v in &self.enums[e as usize].variants {
+                        for v in self.enums[e as usize].variants() {
                             tys.extend(v.payloads.iter().copied());
                         }
                     }
                     DeclTarget::GenericRecord(g) => {
                         fields.extend(
                             self.generic_records[g as usize]
-                                .fields
+                                .fields()
                                 .iter()
                                 .map(|f| f.1.clone()),
                         );
                     }
                     DeclTarget::GenericEnum(g) => {
-                        for (_, ps) in &self.generic_enums[g as usize].variants {
+                        for (_, ps) in self.generic_enums[g as usize].variants() {
                             fields.extend(ps.iter().cloned());
                         }
                     }
@@ -3367,7 +3247,7 @@ impl Analyzer {
                 None => *self.generic_enum_index.get(&enum_name)?,
             };
             let def = self.generic_enums.get(g as usize)?;
-            let (_, payloads) = &def.variants[def.variant_position(variant)?];
+            let (_, payloads) = &def.variants()[def.variant_position(variant)?];
             if payloads.len() != args.len() {
                 return Some(false);
             }
@@ -3416,11 +3296,8 @@ impl Analyzer {
                     if r.generic_params.is_empty() {
                         let idx = self.records.len() as u32;
                         self.record_index.insert(r.name.name.clone(), idx);
-                        self.records.push(RecordDef {
-                            name: self.decl_name(&r.name.name),
-                            fields: Vec::new(), // filled by resolve_composite_members
-                            field_index: MemberIndex::default(),
-                        });
+                        self.records
+                            .push(RecordDef::new(self.decl_name(&r.name.name)));
                         self.record_spans.push(r.name.span);
                         self.record_owner.push(self.owner(r.vis));
                         self.note_decl(item_ix, DeclTarget::Record(idx));
@@ -3430,12 +3307,8 @@ impl Analyzer {
                         let params = self.resolve_param_bounds(&r.generic_params);
                         let gid = self.generic_records.len() as u32;
                         self.generic_record_index.insert(r.name.name.clone(), gid);
-                        self.generic_records.push(GenericRecordDef {
-                            name: self.decl_name(&r.name.name),
-                            params,
-                            fields: Vec::new(), // filled by resolve_composite_members
-                            field_index: MemberIndex::default(),
-                        });
+                        self.generic_records
+                            .push(GenericRecordDef::new(self.decl_name(&r.name.name), params));
                         self.generic_record_spans.push(r.name.span);
                         self.generic_record_owner.push(self.owner(r.vis));
                         self.note_decl(item_ix, DeclTarget::GenericRecord(gid));
@@ -3472,11 +3345,7 @@ impl Analyzer {
                     if e.generic_params.is_empty() {
                         let idx = self.enums.len() as u32;
                         self.enum_index.insert(e.name.name.clone(), idx);
-                        self.enums.push(EnumDef {
-                            name: self.decl_name(&e.name.name),
-                            variants: Vec::new(), // filled by resolve_composite_members
-                            variant_index: MemberIndex::default(),
-                        });
+                        self.enums.push(EnumDef::new(self.decl_name(&e.name.name)));
                         self.enum_spans.push(e.name.span);
                         self.enum_owner.push(self.owner(e.vis));
                         self.note_decl(item_ix, DeclTarget::Enum(idx));
@@ -3485,12 +3354,8 @@ impl Analyzer {
                         let params = self.resolve_param_bounds(&e.generic_params);
                         let geid = self.generic_enums.len() as u32;
                         self.generic_enum_index.insert(e.name.name.clone(), geid);
-                        self.generic_enums.push(GenericEnumDef {
-                            name: self.decl_name(&e.name.name),
-                            params,
-                            variants: Vec::new(), // filled by resolve_composite_members
-                            variant_index: MemberIndex::default(),
-                        });
+                        self.generic_enums
+                            .push(GenericEnumDef::new(self.decl_name(&e.name.name), params));
                         self.generic_enum_spans.push(e.name.span);
                         self.generic_enum_emitted.push(true);
                         self.generic_enum_owner.push(self.owner(e.vis));
@@ -3791,11 +3656,11 @@ impl Analyzer {
         };
         let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
         for r in &self.records {
-            adj.push(r.fields.iter().filter_map(|(_, t)| ty_node(t)).collect());
+            adj.push(r.fields().iter().filter_map(|(_, t)| ty_node(t)).collect());
         }
         for e in &self.enums {
             adj.push(
-                e.variants
+                e.variants()
                     .iter()
                     .flat_map(|v| v.payloads.iter())
                     .filter_map(ty_node)
@@ -3803,11 +3668,11 @@ impl Analyzer {
             );
         }
         for g in &self.generic_records {
-            adj.push(field_edges(&mut g.fields.iter().map(|(_, f)| f)));
+            adj.push(field_edges(&mut g.fields().iter().map(|(_, f)| f)));
         }
         for g in &self.generic_enums {
             adj.push(field_edges(
-                &mut g.variants.iter().flat_map(|(_, ps)| ps.iter()),
+                &mut g.variants().iter().flat_map(|(_, ps)| ps.iter()),
             ));
         }
         for inst in &self.instances {
@@ -5176,12 +5041,12 @@ impl Analyzer {
     fn structural_components(&mut self, ty: Ty) -> Vec<Ty> {
         match ty {
             Ty::Record(i) => self.records[i as usize]
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, t)| *t)
                 .collect(),
             Ty::Enum(i) => self.enums[i as usize]
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|v| v.payloads.iter().copied())
                 .collect(),
@@ -5199,12 +5064,12 @@ impl Analyzer {
         let args = self.open_apps[id as usize].args.clone();
         let slots: Vec<FieldTy> = match base {
             GenericBase::Record(r) => self.generic_records[r as usize]
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, f)| f.clone())
                 .collect(),
             GenericBase::Enum(e) => self.generic_enums[e as usize]
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|(_, payloads)| payloads.iter().cloned())
                 .collect(),
@@ -5462,8 +5327,8 @@ impl Analyzer {
             .enums
             .iter()
             .map(|e| {
-                e.variants.len() as u64
-                    + e.variants
+                e.variants().len() as u64
+                    + e.variants()
                         .iter()
                         .map(|v| v.payloads.len() as u64)
                         .sum::<u64>()
@@ -5473,8 +5338,11 @@ impl Analyzer {
             .generic_enums
             .iter()
             .map(|e| {
-                e.variants.len() as u64
-                    + e.variants.iter().map(|(_, p)| p.len() as u64).sum::<u64>()
+                e.variants().len() as u64
+                    + e.variants()
+                        .iter()
+                        .map(|(_, p)| p.len() as u64)
+                        .sum::<u64>()
             })
             .collect();
     }
@@ -5484,8 +5352,8 @@ impl Analyzer {
             .generic_records
             .iter()
             .map(|d| {
-                (d.params.len() + d.fields.len()) as u64
-                    + d.fields
+                (d.params.len() + d.fields().len()) as u64
+                    + d.fields()
                         .iter()
                         .map(|(_, f)| Self::field_ty_nodes(f))
                         .sum::<u64>()
@@ -5495,8 +5363,8 @@ impl Analyzer {
             .generic_enums
             .iter()
             .map(|d| {
-                (d.params.len() + d.variants.len()) as u64
-                    + d.variants
+                (d.params.len() + d.variants().len()) as u64
+                    + d.variants()
                         .iter()
                         .flat_map(|(_, payloads)| payloads.iter())
                         .map(Self::field_ty_nodes)
@@ -5527,10 +5395,10 @@ impl Analyzer {
         match ty {
             // Records: field count is O(1). Enums: the precomputed occurs cost (variants + total payloads),
             // so the variant traversal is not repeated and payload-free variants are still accounted.
-            Ty::Record(i) => self.records[i as usize].fields.len() as u64,
+            Ty::Record(i) => self.records[i as usize].fields().len() as u64,
             Ty::Enum(i) => self.enum_occurs_cost[i as usize],
             Ty::Instance(id) => match self.instances[id as usize].base {
-                GenericBase::Record(r) => self.generic_records[r as usize].fields.len() as u64,
+                GenericBase::Record(r) => self.generic_records[r as usize].fields().len() as u64,
                 GenericBase::Enum(e) => self.generic_enum_occurs_cost[e as usize],
             },
             _ => 0,
@@ -5680,12 +5548,12 @@ impl Analyzer {
         // substitution needs `&mut self` to intern nested closed applications.
         let slots: Vec<FieldTy> = match base {
             GenericBase::Record(r) => self.generic_records[r as usize]
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, f)| f.clone())
                 .collect(),
             GenericBase::Enum(e) => self.generic_enums[e as usize]
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|(_, payloads)| payloads.iter().cloned())
                 .collect(),
@@ -5846,7 +5714,7 @@ impl Analyzer {
         match ety {
             Ty::Enum(e) => {
                 let found = self.variant_position(false, e, name);
-                Some(found.map(|i| (i, self.enums[e as usize].variants[i].payloads.clone())))
+                Some(found.map(|i| (i, self.enums[e as usize].variants()[i].payloads.clone())))
             }
             Ty::Instance(id) => {
                 let base = self.instances[id as usize].base;
@@ -5857,7 +5725,7 @@ impl Analyzer {
                     return Some(None);
                 };
                 let args = self.instances[id as usize].args.clone();
-                let pls = self.generic_enums[ge as usize].variants[i].1.clone();
+                let pls = self.generic_enums[ge as usize].variants()[i].1.clone();
                 let tys = pls
                     .iter()
                     .map(|p| self.subst_field(p, &args, Span::point(0)))
@@ -5875,7 +5743,7 @@ impl Analyzer {
                 let Some(i) = self.variant_position(true, ge, name) else {
                     return Some(None);
                 };
-                let pls = self.generic_enums[ge as usize].variants[i].1.clone();
+                let pls = self.generic_enums[ge as usize].variants()[i].1.clone();
                 let tys = pls
                     .iter()
                     .map(|p| self.subst_field_open(p, &args, Span::point(0)))
@@ -6828,7 +6696,7 @@ impl Analyzer {
         // Clone the variant's payload types to avoid borrowing `self` across the diagnostic calls below.
         let Some(payloads) = self
             .variant_position(false, idx, &variant.name)
-            .map(|i| self.enums[idx as usize].variants[i].payloads.clone())
+            .map(|i| self.enums[idx as usize].variants()[i].payloads.clone())
         else {
             self.error(
                 codes::ENUM_SHAPE,
@@ -6917,7 +6785,7 @@ impl Analyzer {
         };
         let payloads: Option<Vec<FieldTy>> = self
             .variant_position(true, geid, &variant.name)
-            .map(|i| self.generic_enums[geid as usize].variants[i].1.clone());
+            .map(|i| self.generic_enums[geid as usize].variants()[i].1.clone());
         let arg_tys: Vec<(Ty, Span)> = args
             .iter()
             .enumerate()
@@ -6968,7 +6836,7 @@ impl Analyzer {
         let nparams = params.len();
         let Some(open_payloads) = self
             .variant_position(true, geid, &variant.name)
-            .map(|i| self.generic_enums[geid as usize].variants[i].1.clone())
+            .map(|i| self.generic_enums[geid as usize].variants()[i].1.clone())
         else {
             self.error(
                 codes::ENUM_SHAPE,
@@ -7195,8 +7063,8 @@ impl Analyzer {
         }
         // Missing fields + type mismatches (each declared field must appear exactly once, right type); a field
         // given more than once is checked against its first initializer.
-        for k in 0..self.records[idx as usize].fields.len() {
-            let (dname, dty) = &self.records[idx as usize].fields[k];
+        for k in 0..self.records[idx as usize].fields().len() {
+            let (dname, dty) = &self.records[idx as usize].fields()[k];
             let dty = *dty;
             match positions
                 .get(dname.as_str())
@@ -7267,12 +7135,12 @@ impl Analyzer {
             }
         }
         // Declared field names, for the O(1) unknown-field check.
-        let declared_names: HashSet<&str> = def.fields.iter().map(|(n, _)| n.as_str()).collect();
+        let declared_names: HashSet<&str> = def.fields().iter().map(|(n, _)| n.as_str()).collect();
 
         // Concrete type arguments: turbofish when given, else inferred from the field values.
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
-            for (fname, fty) in &def.fields {
+            for (fname, fty) in def.fields() {
                 let FieldTy::Param(k) = fty else { continue };
                 if let Some(&(vty, vspan)) = value_index.get(fname.as_str()) {
                     match inferred[*k as usize] {
@@ -7360,7 +7228,7 @@ impl Analyzer {
                 );
             }
         }
-        for (dname, dfty) in &def.fields {
+        for (dname, dfty) in def.fields() {
             let expected = self.subst_field(dfty, &args, Span::point(0));
             match value_index.get(dname.as_str()) {
                 None => self.error(
@@ -7488,7 +7356,7 @@ impl Analyzer {
         match base_ty {
             Ty::Record(idx) => {
                 let def = &self.records[idx as usize];
-                match def.field_position(&field.name).map(|i| def.fields[i].1) {
+                match def.field_position(&field.name).map(|i| def.fields()[i].1) {
                     Some(fty) => fty,
                     None => {
                         let rname = self.records[idx as usize].name.clone();
@@ -7522,7 +7390,7 @@ impl Analyzer {
                 let def = &self.generic_records[r as usize];
                 let fty = def
                     .field_position(&field.name)
-                    .map(|i| def.fields[i].1.clone());
+                    .map(|i| def.fields()[i].1.clone());
                 match fty {
                     Some(ft) => self.subst_field(&ft, &inst.args, span),
                     None => {
@@ -7559,7 +7427,7 @@ impl Analyzer {
                 let def = &self.generic_records[r as usize];
                 let fty = def
                     .field_position(&field.name)
-                    .map(|i| def.fields[i].1.clone());
+                    .map(|i| def.fields()[i].1.clone());
                 match fty {
                     Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
                     None => {
@@ -7647,7 +7515,7 @@ impl Analyzer {
         }
         let idx = *self.record_index.get(&type_name.name)?;
         let def = self.records.get(idx as usize)?;
-        Some(def.fields[def.field_position(field)?].1)
+        Some(def.fields()[def.field_position(field)?].1)
     }
 
     /// The declared type of payload `i` of variant `variant` of the non-generic enum `enum_name`, when `value` is a
@@ -7665,7 +7533,7 @@ impl Analyzer {
         let idx = *self.enum_index.get(&enum_name.name)?;
         self.enums
             .get(idx as usize)?
-            .variants
+            .variants()
             .iter()
             .find(|v| v.name == variant.name)?
             .payloads
@@ -8505,21 +8373,21 @@ impl Analyzer {
         };
         match ety {
             Ty::Enum(e) => {
-                let vs = &self.enums.get(e as usize)?.variants;
+                let vs = &self.enums.get(e as usize)?.variants();
                 Some(count(&mut vs.iter().map(|v| v.payloads.len())))
             }
             Ty::Instance(id) => {
                 let GenericBase::Enum(ge) = self.instances.get(id as usize)?.base else {
                     return None;
                 };
-                let vs = &self.generic_enums.get(ge as usize)?.variants;
+                let vs = &self.generic_enums.get(ge as usize)?.variants();
                 Some(count(&mut vs.iter().map(|(_, pls)| pls.len())))
             }
             Ty::OpenApp(j) => {
                 let GenericBase::Enum(ge) = self.open_apps.get(j as usize)?.base else {
                     return None;
                 };
-                let vs = &self.generic_enums.get(ge as usize)?.variants;
+                let vs = &self.generic_enums.get(ge as usize)?.variants();
                 Some(count(&mut vs.iter().map(|(_, pls)| pls.len())))
             }
             _ => None,
@@ -8533,7 +8401,7 @@ impl Analyzer {
         match ety {
             Ty::Enum(e) => Some(
                 self.enums[e as usize]
-                    .variants
+                    .variants()
                     .iter()
                     .map(|v| v.payloads.clone())
                     .collect(),
@@ -8545,7 +8413,7 @@ impl Analyzer {
                     return None;
                 };
                 let slots: Vec<Vec<FieldTy>> = self.generic_enums[ge as usize]
-                    .variants
+                    .variants()
                     .iter()
                     .map(|(_, pls)| pls.clone())
                     .collect();
@@ -8569,7 +8437,7 @@ impl Analyzer {
                     return None;
                 };
                 let slots: Vec<Vec<FieldTy>> = self.generic_enums[ge as usize]
-                    .variants
+                    .variants()
                     .iter()
                     .map(|(_, pls)| pls.clone())
                     .collect();
