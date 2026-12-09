@@ -12,13 +12,16 @@
   the number of instructions (it was 100,000,000 steps), so long-running programs run to completion. Every other VM
   limit still applies. A finite budget is requested with `pura run --max-steps N` (0 to 2^62); exhausting it stops
   the program with exit status 1 and the first stable runtime code, `error[R0001] (runtime): instruction budget of N
-  exhausted`. An invalid or repeated `--max-steps` is a usage error (exit status 64). In the VM library, `Limits`
-  replaces `max_steps` with `steps: StepPolicy` (`Ordinary` by default, or `Finite(StepBudget)`).
+  exhausted`. The value is decimal digits only; an invalid or repeated `--max-steps` is a usage error (exit status
+  64). In the VM library, `Limits` replaces `max_steps` with `steps: StepPolicy` (`Ordinary` by default, or
+  `Finite(StepBudget)`).
 - **Warnings no longer stop a program.** A valid program with more than 100 warnings used to be refused
   (`E0098`, incomplete compilation). Now at most 50 warnings are shown and the rest are counted
   (`note: N more warnings not shown`); warnings never take the room errors need.
 - **Frame limits are checked before execution.** A function whose register window exceeds the run's frame limit is
-  refused before the first instruction (`FrameTooLarge`, exit status 1), not when it is first called.
+  refused before the first instruction (`FrameTooLarge`, exit status 1), not when it is first called. Every frame is
+  also admitted (frame size, call depth, active registers) before its registers are allocated, so a refused call no
+  longer allocates its frame first.
 - **Limits are validated.** The VM's frame, register, call-depth and per-operation work limits are checked against
   supported ceilings before execution (`UnsupportedLimit`); the decoder checks its generic aggregate limits against
   the verifier's ceilings; the closure analysis limits have supported ceilings.
@@ -31,10 +34,14 @@
   variants could compare equal and a `match` could take the wrong arm. Declarations whose member counts the bytecode
   cannot represent (more than 65,535 variants, payloads, fields or parameters) are now rejected with
   `semantic:E0053`, and every member index is converted with a checked conversion.
-- Checking the exhaustiveness of a `match` took time proportional to the arms times the variants, without a limit (a
-  match over 16,000 variants took several seconds). The check is now proportional to the arms plus the variants for
-  ordinary matches, and a check over its work budget is rejected with `semantic:E0054` instead of being assumed
-  exhaustive. Duplicate field and variant names are detected in linear time.
+- Checking the exhaustiveness of a `match` took time proportional to the arms times the variants (a match over 16,000
+  variants took about 6 s, one over 65,535 variants about 110 s), and its memory and recursion were not bounded: a
+  90 KB program with a 10,000-payload variant pattern exhausted memory, and some wide patterns overflowed the
+  compiler's stack. The check now partitions rows by variant (16,000 variants: 0.05 s), shares nested sub-patterns
+  instead of copying them, stops early on catch-all rows and on empty matrices, charges every matrix it builds to a
+  work budget before building it, and limits its depth to 512 pattern columns. A check over either limit is rejected
+  with `semantic:E0054` (the message says which), never assumed exhaustive. Duplicate field and variant names are
+  detected in linear time.
 
 ### Added (A4 modules — EXPERIMENTAL Alpha)
 

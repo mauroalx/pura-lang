@@ -6,7 +6,7 @@
 //! and is produced by lowering alongside the [`BytecodeModule`](pura_bytecode::BytecodeModule). It is
 //! **not** part of the bytecode model and is **not** serialized into the v1 binary format (the
 //! encoder/decoder are unchanged). Its absence therefore **cannot change program semantics**, and it
-//! is **never** an authority for executing the bytecode — the verifier and the future VM decide
+//! is **never** an authority for executing the bytecode — the verifier and the VM decide
 //! admissibility and execution from the bytecode alone (MILESTONE_0 §7; this step's contract).
 //!
 //! **Source identity.** The map carries the **logical source name** the front end assigned (what was

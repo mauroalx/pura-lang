@@ -6,7 +6,7 @@
 //! optimization that is *not* implemented here and is deliberately deferred).
 //!
 //! Semantic equivalence (MILESTONE_0 §3): the evaluator reuses the shared scalar semantics in
-//! [`pura_bytecode::ops`], so compile-time evaluation and the future VM compute the same results
+//! [`pura_bytecode::ops`], so compile-time evaluation and the VM compute the same results
 //! and raise the same kinds of error (checked integer overflow, division/remainder by zero,
 //! IEEE-754 floats including `NaN`/`-0.0`), with no silent coercion. `&&`/`||` short-circuit and
 //! left-to-right evaluation are honored. The evaluator assumes a **valid** semantic model (one is

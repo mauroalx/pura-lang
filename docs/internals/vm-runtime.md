@@ -17,11 +17,14 @@ Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 ## Execution model
 
 A register machine over the VM's own **frame stack** (an iterative dispatch loop — recursion does
-**not** use the native Rust stack). State: a `Frame { registers: Vec<Slot>, pc, return_dst }` per
-activation; a call stack; an aggregate register counter; and a global step counter. `Slot` is
-`Uninitialized | Value`; `Value` is `Int(i64) | Float(f64) | Bool | Str(Rc<str>) | Unit`
-(`size_of::<Value>() = size_of::<Slot>() = 24` bytes on x86-64). `Move` is a copy / `Rc` share, not an
-ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-eval and runtime share
+**not** use the native Rust stack). State: one `Frame` per activation (its function, `registers: Vec<Slot>`, `pc`,
+return register, type environment, callee value for closures, cleanup base and kind); the call stack; an aggregate
+register counter; the cleanup and handle tables; and a step counter that is used only under a finite step policy
+(ordinary execution does no step accounting, see *Resource limits*). `Slot` is `Uninitialized | Value`; `Value` is
+`Int(i64) | Float(f64) | Bool | Str(Rc<str>) | Unit | Composite | Func | Cell | Error | Handle` (composites, cells and
+errors are reference-counted). Sizes measured on x86-64 (64-bit pointers): `Value` and `Slot` are 32 bytes, a `Frame`
+record 104 bytes; other targets may differ, and the limits below are expressed in registers and frames, not bytes.
+`Move` is a copy / `Rc` share, not an ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-eval and runtime share
 one semantics. Typed operands are checked against the value's intrinsic tag at use
 (`vm-type-safety.md`); a mismatch is a controlled `TypeError`.
 
@@ -124,14 +127,16 @@ the verifier's budget, and **not** a security sandbox. Fields, provisional defau
 plus the cleanup, error, report and handle limits of v6. Every limit is validated before the run does any other work;
 a value outside its range is `UnsupportedLimit`, never clamped. The aggregate register default is **independent** of
 the per-frame and depth caps (it is smaller than their product, 4,194,304), bounding total register memory at
-1,048,576 × 32-byte slots (32 MiB); ratified provisionally (revisable per milestone). A frame may not be larger than
-the aggregate, because a frame is allocated before the aggregate check of the call that pushes it. Sizes are computed
+1,048,576 × 32-byte slots (32 MiB on x86-64); ratified provisionally (revisable per milestone). A frame may not be
+larger than the aggregate. Every frame (the entry frame, direct, indirect and generic calls, closures and cleanup
+closures run while unwinding) is **admitted before its registers are allocated**: frame size, call depth, then the
+aggregate of active registers, so a refused call allocates nothing beyond the limits. Sizes are computed
 with checked / 64-bit arithmetic and validated **before** allocation.
 
 **Frame admission.** Before the first instruction, every function's register window is checked against the run's
 `max_frame_registers` (the default, or the host's own configuration): a program with a function that cannot run under
 it is refused with `FrameTooLarge` before anything executes, whether or not that function would be called. The check
-is repeated when each frame is allocated (defense in depth).
+is repeated when each frame is admitted (defense in depth).
 
 **Step policy.** `StepPolicy::Ordinary` (the default, and `pura run` without `--max-steps`) has no cumulative
 instruction ceiling and does no step accounting: a program runs until it finishes, fails or is stopped, under every
@@ -159,9 +164,9 @@ numerical derivation was recorded for them; the absence of one does not mean a l
 
 | Limit | Default | Purpose | Evidence | Review |
 |---|---|---|---|---|
-| `max_frame_registers` | 4,096 | bounds one frame's allocation before it is made | a frame costs 32 bytes per register plus about 100 bytes; long expressions use one register per operand, so about 2,000 operands fit | at the next register-allocation change (register reuse) |
+| `max_frame_registers` | 4,096 | bounds one frame's allocation before it is made | a frame costs 32 bytes per register plus about 100 bytes (x86-64); long expressions use one register per operand, so about 2,000 operands fit | at the next register-allocation change (register reuse) |
 | `max_total_registers` | 1,048,576 | bounds the memory of all active frames (32 MiB) | measured: frames of about 1,000 registers cost about 31 KB each | with the call-depth review |
-| `max_call_depth` | 1,024 | bounds the frame stack | measured: narrow frames cost little at this depth, and the aggregate register limit already bounds register memory, so this limit restricts recursive programs more than it protects memory | before Alpha final homologation |
+| `max_call_depth` | 1,024 | bounds the frame stack: frame records (104 bytes each on x86-64), per-frame state and the work of unwinding grow with depth independently of registers | measured: narrow frames cost little at this depth; register memory is also bounded by the aggregate register limit, which does not bound frame records or unwinding work; the limit is binding for deeply recursive programs | kept for this phase; reassessed at Alpha final homologation with deep-recursion and unwinding measurements |
 | `max_eq_work`, `max_resolve_work` | 2^20 per operation | bound the work of one comparison or one runtime type resolution | the same unit as the print work limit; none of the benchmark workloads reaches it | when collections are introduced |
 | step budget | none (ordinary); explicit when finite | bounds total instructions when a host asks for it | the previous default of 10^8 steps stopped ordinary programs after about a second of simple loops | — |
 | diagnostic budget | 100 per compilation | bounds stored diagnostics | warnings beyond half of it are counted, not stored | with diagnostic localization |
@@ -281,7 +286,7 @@ column is counted once. So a report is at most about `(max_report_secondaries + 
 (plus the file name), the expanded errors (under 2 MiB) and one bounded line per other entry.
 
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
-failed acquisition, a stale use), a **resource-limit** termination (step budget, call depth, frame registers,
+failed acquisition, a stale use), a **resource-limit** termination (a finite step budget, call depth, frame registers,
 resolution work, live cleanup entries, an exhausted handle table) or an **integrity** failure (a verified contract
 found violated, or execution could not start).
 

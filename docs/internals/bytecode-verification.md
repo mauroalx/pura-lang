@@ -139,7 +139,7 @@ native registry** immutably for `'a`. Consequences:
   exposed only as a shared slice, so a consumer cannot remove or alter them. Two `compile_fail`
   doctests pin this (a forged literal and a mutate-while-borrowed both fail to compile).
 - **Single source of native contracts.** The witness carries the exact registry it was verified
-  against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The future VM must execute
+  against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The VM must execute
   against a registry **equal** to that one — same `NativeIdx` identity/ordering, arity, and return
   types — so the native contracts used at execution match those used at verification. The compiler,
   verifier, and VM thus share one registry contract (owned by `pura-bytecode`, injected by the caller).

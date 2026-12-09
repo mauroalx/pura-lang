@@ -260,7 +260,8 @@ fn code(s: Status) -> Int {
 - **Sizes:** an enum has at most 65,535 variants, a variant at most 65,535 payloads and a record at most 65,535
   fields (the same limit applies to the parameters of a function or closure); a larger declaration is rejected with
   `semantic:E0053`, because the bytecode stores these counts in 16 bits. A `match` whose exhaustiveness check would
-  exceed its work budget (2^22 units) is rejected with `semantic:E0054`, never assumed exhaustive.
+  exceed its work budget (2^22 units) or its depth limit (512 nested pattern columns) is rejected with
+  `semantic:E0054`, never assumed exhaustive.
 
 ## 12. Generics — minimal subset (Alpha A1.3)
 
@@ -691,7 +692,7 @@ still run. The run then ends with exit status 1 and a report on stderr: the pani
 error that was being handled if a cleanup on an exit path panicked, and the cleanup failures recorded while unwinding
 (at most `max_report_secondaries`; the rest are counted).
 
-**Not guaranteed:** no cleanup runs after a **resource-limit** termination (step budget, call depth, memory limits, the
+**Not guaranteed:** no cleanup runs after a **resource-limit** termination (a finite step budget, call depth, memory limits, the
 cleanup-entry limit, an exhausted resource table) or an internal integrity failure, and nothing runs if the process
 is killed or crashes; unwinding stops if a limit is exhausted while a cleanup runs. Output already written is not
 rolled back. Resources still held when a run ends are released by the runtime without running Pura code.

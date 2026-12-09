@@ -16,7 +16,7 @@ expression is a performance choice.
 
 ## Semantic equivalence (NORMATIVE, §3)
 
-Compile-time evaluation and the future VM must compute the **same** results and raise the **same**
+Compile-time evaluation and the VM must compute the **same** results and raise the **same**
 kinds of error. This is achieved by **sharing one implementation** of the scalar semantics:
 `pura-bytecode::ops` holds the checked integer arithmetic, the IEEE-754 float arithmetic, and the
 comparisons. The constant evaluator calls `ops`; the VM (M0.4) will call the same `ops`. There is no
@@ -58,7 +58,7 @@ intern into the module's constant pool.
 
 ## Invariants
 
-- One implementation of scalar semantics, shared with the future VM.
+- One implementation of scalar semantics, shared with the VM.
 - `const` evaluation is mandatory; folding of ordinary expressions is not done here.
 - Failures surface as diagnostics at compile time, never as a compiler panic or silent wrong value.
 
