@@ -2637,3 +2637,45 @@ fn the_type_parameter_ceiling_is_checked_before_module_work() {
         );
     }
 }
+
+#[test]
+fn in_memory_composites_are_admitted_up_to_65535_members() {
+    // A module built directly in memory gets the same member bound as one the decoder produces.
+    let module_with = |def: TypeDef| {
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(def);
+        m.closed.push(ClosedEntry::from(InstanceEntry {
+            base: 0,
+            args: vec![],
+        }));
+        m
+    };
+    let variants = |n: usize, payloads: usize| TypeDef::Enum {
+        name: "E".into(),
+        params: vec![],
+        variants: (0..n)
+            .map(|i| EnumVariant {
+                name: format!("V{i}"),
+                payloads: vec![int(); payloads],
+            })
+            .collect(),
+        intrinsic: None,
+    };
+    let record = |n: usize| TypeDef::Record {
+        name: "R".into(),
+        params: vec![],
+        fields: (0..n).map(|i| (format!("f{i}"), int())).collect(),
+    };
+    let over = VerifyError::TypeDefMalformed {
+        what: "composite with more than 65,535 members",
+    };
+    for def in [variants(65_535, 0), variants(1, 65_535), record(65_535)] {
+        assert_eq!(run(&module_with(def), &VerifyLimits::default()).0, Ok(()));
+    }
+    for def in [variants(65_536, 0), variants(1, 65_536), record(65_536)] {
+        assert_eq!(
+            run(&module_with(def), &VerifyLimits::default()).0,
+            Err(over.clone())
+        );
+    }
+}

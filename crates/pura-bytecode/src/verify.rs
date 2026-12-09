@@ -167,7 +167,7 @@ pub struct HandleTypeSig {
 /// The registry of native-function contracts, indexed by [`NativeIdx`](crate::NativeIdx). Injected
 /// into [`verify`]; the verifier validates `CallNative` against it without knowing any native's
 /// name or implementation.
-/// `PartialEq`/`Eq` let a future VM assert that its execution registry is **identical** to the one a
+/// `PartialEq`/`Eq` let the VM assert that its execution registry is **identical** to the one a
 /// module was verified against (same `NativeIdx` identity, ordering, arity, and return types) — the
 /// single-source-of-native-contracts requirement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -786,7 +786,7 @@ impl std::error::Error for VerifyError {}
 
 // ---- VM obligations (not errors): checks the v1 format cannot settle statically ----------
 
-/// A check the verifier could **not** establish statically and that the future VM (M0.4) **must**
+/// A check the verifier could **not** establish statically and that the VM **must**
 /// perform at runtime. Recorded explicitly so no gap is left to silent assumption; it is never a
 /// reason to interpret a value unsafely (definite initialization is still guaranteed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -845,7 +845,7 @@ type VerifiedParts = (
 /// witness can only be produced by [`verify`]; it cannot be forged, and its obligations cannot be
 /// removed or altered by a consumer (they are exposed only as a shared slice).
 ///
-/// A future VM must (a) require a `Verified` to execute, (b) execute against a registry **equal** to
+/// The VM must (a) require a `Verified` to execute, (b) execute against a registry **equal** to
 /// [`Verified::natives`] (compare with `==`), and (c) discharge every [`Verified::obligations`]
 /// entry. An undischarged obligation is **not** a guarantee of safe execution (see the execution-boundary contract).
 ///
@@ -1435,6 +1435,7 @@ fn verify_generic_and_functions(
     check_intrinsics(defs)?;
     // (2) Definition well-formedness: an acyclic definition graph (nested bases included), then the universal
     // bound-entailment rule on every application in every slot, with the definition's own bounds as Γ.
+    check_member_counts(defs)?;
     check_def_graph(defs)?;
     // Cell element types are function-free (on the acyclic definition graph), for every cell capture slot and every
     // `CellNew`, reachable or not, charged to L9.
@@ -1603,6 +1604,28 @@ fn verify_generic_and_functions(
     let entries = gen.uni.frozen.entries;
     let inst_sigs = gen.uni.frozen.inst_sigs;
     res.map(|()| (entries, nongen, sig_ids, func_types, inst_sigs, native_rets))
+}
+
+/// Every composite has at most 65,535 members (fields, variants, payloads of one variant): the counts the format stores
+/// in 16 bits and the widest member index an instruction can name. The decoder can only produce such definitions; this
+/// applies the same bound to a module built directly in memory.
+fn check_member_counts(defs: &[TypeDef]) -> Result<(), VerifyError> {
+    const MAX_MEMBERS: usize = u16::MAX as usize;
+    for d in defs {
+        let over = match d {
+            TypeDef::Record { fields, .. } => fields.len() > MAX_MEMBERS,
+            TypeDef::Enum { variants, .. } => {
+                variants.len() > MAX_MEMBERS
+                    || variants.iter().any(|v| v.payloads.len() > MAX_MEMBERS)
+            }
+        };
+        if over {
+            return Err(VerifyError::TypeDefMalformed {
+                what: "composite with more than 65,535 members",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Whether a module uses any **generic** construct: a generic type definition or function, an open or

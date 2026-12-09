@@ -3,7 +3,7 @@
 //! This is **M0.3 step 2**: the in-memory representation of a compiled module — the instruction
 //! set, the constant pool, and the versioned-format identity — together with the contracts each
 //! carries. It defines *what a module is*, not how it is produced (lowering = step 4/5), encoded
-//! (step 6), verified (step 7), or executed (the VM = M0.4, **not implemented**).
+//! (step 6), verified (step 7), or executed (the VM, crate `pura-vm`).
 //!
 //! Design (MILESTONE_0 §7). Classification: **[C]** normative contract · **[EI]** initial
 //! strategy · **[OF]** future optimization.
