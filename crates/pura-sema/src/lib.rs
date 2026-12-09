@@ -190,7 +190,8 @@ pub fn qualified_decl_name(canonical: &str, name: &str) -> String {
 pub const MAX_COMPOSITE_MEMBERS: usize = u16::MAX as usize;
 
 /// Work budget of one `match`'s exhaustiveness check: the pattern cells (rows × columns, at least one unit per
-/// matrix) of every matrix the check builds, plus the variants of each enum it splits, charged before they are built,
+/// matrix) of every matrix the check builds, plus the variants and payload types of each enum it splits, charged before
+/// they are built,
 /// so it bounds both the work and the memory of the check. Specialization by enum variant partitions the rows once, so
 /// a flat match over any admitted enum costs a few units per arm and per variant; wide or nested patterns multiply the
 /// cells, which this bounds. Exhausting the budget rejects the match (`E0054`); an incomplete check never counts as
@@ -1473,6 +1474,8 @@ struct Analyzer {
     exhaust_depth: usize,
     /// The depth limit in force: [`MAX_EXHAUSTIVENESS_DEPTH`] (tests lower it to exercise its exact boundary cheaply).
     exhaust_depth_limit: usize,
+    /// The work limit in force: [`MAX_EXHAUSTIVENESS_WORK`] (tests lower it to exercise its exact boundary cheaply).
+    exhaust_work_limit: u64,
     /// Variant positions by name, per enum (`false`, id) and per generic enum (`true`, id), built once on first use so
     /// a pattern or construction finds its variant without scanning every variant name.
     variant_positions: HashMap<(bool, u32), HashMap<String, usize>>,
@@ -1859,6 +1862,7 @@ impl Analyzer {
             exhaust_depth_exceeded: false,
             exhaust_depth: 0,
             exhaust_depth_limit: MAX_EXHAUSTIVENESS_DEPTH,
+            exhaust_work_limit: MAX_EXHAUSTIVENESS_WORK,
             variant_positions: HashMap::new(),
             closure_limits: ClosureLimits::DEFAULT,
             closure_frames: Vec::new(),
@@ -5828,73 +5832,6 @@ impl Analyzer {
         }
     }
 
-    fn enum_view(&mut self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
-        match ety {
-            Ty::Enum(e) => Some(
-                self.enums[e as usize]
-                    .variants
-                    .iter()
-                    .map(|v| (v.name.clone(), v.payloads.clone()))
-                    .collect(),
-            ),
-            Ty::Instance(id) => {
-                let base = self.instances[id as usize].base;
-                let args = self.instances[id as usize].args.clone();
-                let GenericBase::Enum(ge) = base else {
-                    return None;
-                };
-                // Clone the variant slots out first, then substitute (needs `&mut self` to intern).
-                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
-                    .variants
-                    .iter()
-                    .map(|(n, pls)| (n.clone(), pls.clone()))
-                    .collect();
-                Some(
-                    variants
-                        .into_iter()
-                        .map(|(n, pls)| {
-                            let tys = pls
-                                .iter()
-                                .map(|p| self.subst_field(p, &args, Span::point(0)))
-                                .collect();
-                            (n, tys)
-                        })
-                        .collect(),
-                )
-            }
-            // An open application of a generic enum (inside a generic body, e.g. `Option<T>`): the declaration's
-            // variants, with payload types substituted symbolically by the open arguments. Each substitution is
-            // charged to the substitution budget (L7) and interned (L5) by `subst_field_open`, which fails closed.
-            Ty::OpenApp(j) => {
-                let (base, args) = {
-                    let d = self.open_apps.get(j as usize)?;
-                    (d.base, d.args.clone())
-                };
-                let GenericBase::Enum(ge) = base else {
-                    return None;
-                };
-                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
-                    .variants
-                    .iter()
-                    .map(|(n, pls)| (n.clone(), pls.clone()))
-                    .collect();
-                Some(
-                    variants
-                        .into_iter()
-                        .map(|(n, pls)| {
-                            let tys = pls
-                                .iter()
-                                .map(|p| self.subst_field_open(p, &args, Span::point(0)))
-                                .collect();
-                            (n, tys)
-                        })
-                        .collect(),
-                )
-            }
-            _ => None,
-        }
-    }
-
     /// Structurally interns a concrete generic instantiation, returning its [`Ty::Instance`] index. Equal
     /// `(base, args)` reuse one index (so `Pair<Int,String>` is one type; swapped args are distinct).
     /// Enforces the aggregate distinct-instantiation limit (L3) fail-closed. On exceeding the limit it
@@ -8207,8 +8144,9 @@ impl Analyzer {
                 )
             } else {
                 format!(
-                    "this match is too large to check for exhaustiveness (more than {MAX_EXHAUSTIVENESS_WORK} \
-                     work units); split it or add a `_` arm"
+                    "this match is too large to check for exhaustiveness (more than {} work units); split it or \
+                     add a `_` arm",
+                    self.exhaust_work_limit
                 )
             };
             self.error(codes::EXHAUSTIVENESS_LIMIT, msg, span);
@@ -8438,7 +8376,7 @@ impl Analyzer {
             return false;
         }
         self.exhaust_work = self.exhaust_work.saturating_add(units as u64);
-        if self.exhaust_work > MAX_EXHAUSTIVENESS_WORK {
+        if self.exhaust_work > self.exhaust_work_limit {
             self.exhaust_exceeded = true;
             return false;
         }
@@ -8490,36 +8428,92 @@ impl Analyzer {
         self.charge_exhaust(rows.saturating_mul(width).saturating_add(rows).max(1))
     }
 
-    /// The work of materializing the variant view of an enum type: one unit per variant, per byte of its name and per
-    /// payload type, counted without allocating; `None` if `ety` is not an enum type.
-    fn enum_view_cost(&self, ety: Ty) -> Option<usize> {
-        let sum = |it: &mut dyn Iterator<Item = (usize, usize)>| {
-            it.fold(0usize, |acc, (name, pls)| {
-                acc.saturating_add(1)
-                    .saturating_add(name)
-                    .saturating_add(pls)
-            })
+    /// The work of materializing the payload view of an enum type ([`Analyzer::enum_payload_view`]): one unit per
+    /// variant and per payload type, counted without allocating; `None` if `ety` is not an enum type.
+    fn enum_payload_view_cost(&self, ety: Ty) -> Option<usize> {
+        let count = |it: &mut dyn Iterator<Item = usize>| {
+            it.fold(0usize, |acc, pls| acc.saturating_add(1).saturating_add(pls))
         };
         match ety {
             Ty::Enum(e) => {
                 let vs = &self.enums.get(e as usize)?.variants;
-                Some(sum(&mut vs
-                    .iter()
-                    .map(|v| (v.name.len(), v.payloads.len()))))
+                Some(count(&mut vs.iter().map(|v| v.payloads.len())))
             }
             Ty::Instance(id) => {
                 let GenericBase::Enum(ge) = self.instances.get(id as usize)?.base else {
                     return None;
                 };
                 let vs = &self.generic_enums.get(ge as usize)?.variants;
-                Some(sum(&mut vs.iter().map(|(n, pls)| (n.len(), pls.len()))))
+                Some(count(&mut vs.iter().map(|(_, pls)| pls.len())))
             }
             Ty::OpenApp(j) => {
                 let GenericBase::Enum(ge) = self.open_apps.get(j as usize)?.base else {
                     return None;
                 };
                 let vs = &self.generic_enums.get(ge as usize)?.variants;
-                Some(sum(&mut vs.iter().map(|(n, pls)| (n.len(), pls.len()))))
+                Some(count(&mut vs.iter().map(|(_, pls)| pls.len())))
+            }
+            _ => None,
+        }
+    }
+
+    /// The payload types of every variant of an enum type, in variant order (the variants' names are not copied), with
+    /// the type arguments of an instance or open application substituted (closed arguments interned; open ones
+    /// substituted symbolically and charged to L7, failing closed).
+    fn enum_payload_view(&mut self, ety: Ty) -> Option<Vec<Vec<Ty>>> {
+        match ety {
+            Ty::Enum(e) => Some(
+                self.enums[e as usize]
+                    .variants
+                    .iter()
+                    .map(|v| v.payloads.clone())
+                    .collect(),
+            ),
+            Ty::Instance(id) => {
+                let base = self.instances[id as usize].base;
+                let args = self.instances[id as usize].args.clone();
+                let GenericBase::Enum(ge) = base else {
+                    return None;
+                };
+                let slots: Vec<Vec<FieldTy>> = self.generic_enums[ge as usize]
+                    .variants
+                    .iter()
+                    .map(|(_, pls)| pls.clone())
+                    .collect();
+                Some(
+                    slots
+                        .into_iter()
+                        .map(|pls| {
+                            pls.iter()
+                                .map(|p| self.subst_field(p, &args, Span::point(0)))
+                                .collect()
+                        })
+                        .collect(),
+                )
+            }
+            Ty::OpenApp(j) => {
+                let (base, args) = {
+                    let d = self.open_apps.get(j as usize)?;
+                    (d.base, d.args.clone())
+                };
+                let GenericBase::Enum(ge) = base else {
+                    return None;
+                };
+                let slots: Vec<Vec<FieldTy>> = self.generic_enums[ge as usize]
+                    .variants
+                    .iter()
+                    .map(|(_, pls)| pls.clone())
+                    .collect();
+                Some(
+                    slots
+                        .into_iter()
+                        .map(|pls| {
+                            pls.iter()
+                                .map(|p| self.subst_field_open(p, &args, Span::point(0)))
+                                .collect()
+                        })
+                        .collect(),
+                )
             }
             _ => None,
         }
@@ -8568,20 +8562,16 @@ impl Analyzer {
                 }
             }
             Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_) if self.is_enum_type(ty0) => {
-                // The view (every variant's name and payload types) is charged before it is built; only the payload
-                // types are kept while the specializations below run.
-                let Some(view_cost) = self.enum_view_cost(ty0) else {
+                // The payload view (every variant's payload types; names are not copied) is charged before it is built.
+                let Some(view_cost) = self.enum_payload_view_cost(ty0) else {
                     return true;
                 };
                 if !self.charge_exhaust(view_cost.max(1)) {
                     return true;
                 }
-                let variants: Vec<Vec<Ty>> = self
-                    .enum_view(ty0)
-                    .expect("enum view")
-                    .into_iter()
-                    .map(|(_, payloads)| payloads)
-                    .collect();
+                let Some(variants) = self.enum_payload_view(ty0) else {
+                    return true;
+                };
                 let nv = variants.len();
                 // Partition the rows once: the rows headed by each variant, and the wildcard rows (every variant's
                 // specialization keeps them). Specializing a variant then examines only its own rows plus the
@@ -12040,38 +12030,62 @@ mod exhaustiveness_depth_tests {
         )
     }
 
-    #[test]
-    fn splitting_an_enum_charges_its_variant_view_before_building_it() {
-        // 64 variants with 200-byte names, every one matched: the check splits the enum once, and its work includes
-        // one unit per variant, per name byte and per payload of the view it materializes (here at least 64 × 201).
-        let name = |i: usize| format!("V{i:0>199}");
-        let variants: Vec<String> = (0..64).map(name).collect();
-        let arms: String = (0..64)
-            .map(|i| format!("        {} => {i},\n", name(i)))
+    /// 64 variants, each with 200 `Int` payloads and a name `name_len` bytes long, every one matched by `V(_, …)`.
+    fn wide_variants(name_len: usize) -> String {
+        let name = |i: usize| format!("V{i:0>width$}", width = name_len.max(2) - 1);
+        let payloads = vec!["Int"; 200].join(", ");
+        let wild = vec!["_"; 200].join(", ");
+        let variants: Vec<String> = (0..64)
+            .map(|i| format!("{}({payloads})", name(i)))
             .collect();
-        let src = format!(
+        let arms: String = (0..64)
+            .map(|i| format!("        {}({wild}) => {i},\n", name(i)))
+            .collect();
+        format!(
             "enum E {{ {} }}\nfn pick(x: E) -> Int {{\n    return match x {{\n{arms}    }}\n}}\nfn main() {{\n    print(1)\n}}\n",
             variants.join(", ")
-        );
-        let (_, p) = pura_parser::parse_source("t.pr", &src);
+        )
+    }
+
+    /// Runs the analyzer on `src` with the given exhaustiveness work limit; returns the work charged by the (only)
+    /// `match` and its diagnostics' codes and messages.
+    fn work_of(src: &str, work_limit: u64) -> (u64, Vec<(String, String)>) {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
         assert!(!p.diagnostics.has_errors());
         let mut a = Analyzer::new(
             pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
             crate::generics::GenericsLimits::DEFAULT,
         );
+        a.exhaust_work_limit = work_limit;
         a.run(&p.program);
-        assert!(!a.diags.has_errors(), "{:?}", a.diags.items());
-        assert!(
-            a.exhaust_work >= 64 * 201,
-            "work charged: {}",
-            a.exhaust_work
-        );
-        // Without the view, the same check costs a few units per arm.
-        assert!(
-            a.exhaust_work < 64 * 201 + 64 * 8,
-            "work charged: {}",
-            a.exhaust_work
-        );
+        let diags = a
+            .diags
+            .items()
+            .iter()
+            .map(|d| (d.code.to_string(), d.message.clone()))
+            .collect();
+        (a.exhaust_work, diags)
+    }
+
+    #[test]
+    fn the_work_charged_is_exact_and_independent_of_variant_name_length() {
+        // The initial matrix (64 cells), the payload view (64 variants + 12,800 payload types) and 64 specializations
+        // of 401 units each (200 cells, 1 row, 200 payload types): 64 + 12,864 + 25,664.
+        const EXPECTED: u64 = 38_592;
+        let (work, diags) = work_of(&wide_variants(2), MAX_EXHAUSTIVENESS_WORK);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(work, EXPECTED);
+        // Variant names are not copied by the check, so their length costs nothing.
+        let (work, diags) = work_of(&wide_variants(2_000), MAX_EXHAUSTIVENESS_WORK);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(work, EXPECTED);
+        // The work limit is exact: the same check fits a limit of exactly its work and is refused one unit below.
+        let (_, diags) = work_of(&wide_variants(2), EXPECTED);
+        assert!(diags.is_empty(), "{diags:?}");
+        let (_, diags) = work_of(&wide_variants(2), EXPECTED - 1);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].0, codes::EXHAUSTIVENESS_LIMIT);
+        assert!(diags[0].1.contains("work units"), "{diags:?}");
     }
 
     #[test]
