@@ -1728,9 +1728,6 @@ fn drive_unwind(
     }
 }
 
-/// Charges `n` execution steps under the run's step policy, before the work they account for. Finite mode: checked
-/// addition — a charge that would pass the budget (or overflow the counter) is `StepBudgetExceeded`; never a saturated
-/// or renewed budget. Ordinary mode: nothing is counted. Every step charge of the VM goes through this function.
 /// Builds a frame only after admitting it: frame size, call depth and the aggregate of active registers are checked
 /// before the frame's registers are allocated (every frame of a run is built here).
 fn admitted_frame(
@@ -1744,6 +1741,9 @@ fn admitted_frame(
     Frame::new(func, num_registers, return_dst, limits)
 }
 
+/// Charges `n` execution steps under the run's step policy, before the work they account for. Finite mode: checked
+/// addition — a charge that would pass the budget (or overflow the counter) is `StepBudgetExceeded`; never a saturated
+/// or renewed budget. Ordinary mode: nothing is counted. Every step charge of the VM goes through this function.
 #[inline]
 pub(crate) fn charge_steps(steps: &mut u64, limits: &Limits, n: u64) -> Result<(), VmError> {
     if let StepPolicy::Finite(budget) = limits.steps {
