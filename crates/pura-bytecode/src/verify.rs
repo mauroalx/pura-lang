@@ -462,6 +462,10 @@ pub const MAX_SUPPORTED_CLEANUP_DEPTH: u32 = 4096;
 /// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
 pub const MAX_SUPPORTED_FIXPOINT_WORK: u64 = 1 << 26;
 
+/// The supported ceiling of [`VerifyLimits::max_state_entries`] (equal to its default): a larger configured value is
+/// [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
+pub const MAX_SUPPORTED_STATE_ENTRIES: u64 = 1 << 22;
+
 /// The supported ceiling of [`VerifyLimits::max_total_instructions`] (equal to its default): a larger configured value
 /// is [`VerifyError::UnsupportedLimit`] before any work that depends on the module.
 pub const MAX_SUPPORTED_TOTAL_INSTRUCTIONS: u64 = 1 << 22;
@@ -502,9 +506,17 @@ pub struct VerifyLimits {
     /// Maximum total instructions across all functions. At most [`MAX_SUPPORTED_TOTAL_INSTRUCTIONS`] (the default);
     /// a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_total_instructions: u64,
-    /// Maximum fixpoint work units (worklist node visits) across all functions. At most
-    /// [`MAX_SUPPORTED_FIXPOINT_WORK`] (the default); a larger value is [`VerifyError::UnsupportedLimit`].
+    /// Maximum dataflow work units across all functions: one per block visit, instruction transfer (in the fixpoint
+    /// and the read/type pass), edge and worklist insertion, plus every register entry a state operation copies,
+    /// shifts, materializes or compares, each charged before it is done. At most [`MAX_SUPPORTED_FIXPOINT_WORK`] (the
+    /// default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_fixpoint_work: u64,
+    /// Maximum register entries of retained dataflow state per function: the block entry states (what a block wrote
+    /// when its exit state is first adopted, the size of every state a join stores), charged before they are stored
+    /// and never decremented while the function is verified; the states are released, and the count starts again,
+    /// with the next function. At most [`MAX_SUPPORTED_STATE_ENTRIES`] (the default); a larger value is
+    /// [`VerifyError::UnsupportedLimit`].
+    pub max_state_entries: u64,
 
     // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
     // Each is a controlled, charge-before-work aggregate. The decoder enforces the decode side of
@@ -548,11 +560,13 @@ pub struct VerifyLimits {
 
 impl Default for VerifyLimits {
     fn default() -> Self {
-        // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` is in
-        // **effective-work units** (1 + entries×successors per visit), not raw iterations.
+        // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` counts dataflow work
+        // (visits, transfers, edges, and the register entries each state operation touches);
+        // `max_state_entries` bounds the retained block entry states of one function.
         VerifyLimits {
             max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS, // 4,194,304
-            max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK, // 67,108,864 effective-work units
+            max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK,           // 67,108,864 work units
+            max_state_entries: MAX_SUPPORTED_STATE_ENTRIES, // 4,194,304 register entries per function
             // v4 generics — ratified initial Alpha defaults, matching the decoder and sema.
             max_type_params_per_decl: 16, // L1
             max_distinct_instantiations: MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, // L3
@@ -1186,12 +1200,14 @@ fn meet_into(
     incoming: &FrameMap,
     params: &[VTy],
     bearing: &dyn Fn(VTy) -> bool,
-) -> (bool, usize) {
+    meter: &mut Meter<'_>,
+) -> Result<(bool, usize), VerifyError> {
     FrameMap::meet_into(
         slot,
         incoming,
         |a, b| absty_meet(a, b, bearing),
         |r| params.get(r as usize).map(|t| AbsTy::Ty(*t)),
+        |entries| meter.store(entries as u64),
     )
 }
 
@@ -1294,6 +1310,13 @@ pub(crate) fn verify_impl<'a>(
             what: "max_fixpoint_work",
             configured: limits.max_fixpoint_work,
             supported_max: MAX_SUPPORTED_FIXPOINT_WORK,
+        });
+    }
+    if limits.max_state_entries > MAX_SUPPORTED_STATE_ENTRIES {
+        return Err(VerifyError::UnsupportedLimit {
+            what: "max_state_entries",
+            configured: limits.max_state_entries,
+            supported_max: MAX_SUPPORTED_STATE_ENTRIES,
         });
     }
     if limits.max_total_instructions > MAX_SUPPORTED_TOTAL_INSTRUCTIONS {
@@ -2084,15 +2107,23 @@ fn verify_function<'m>(
         };
         ft.cleanup_run_tys.insert(pc, t);
     }
-    let in_states = init_fixpoint(st, gen, &mut ft, &reachable, &limits, work)?;
+    let blocks = Blocks::new(&func.code, reachable);
+    let mut meter = Meter {
+        work,
+        max_work: limits.max_fixpoint_work,
+        work_what: "fixpoint work",
+        stored: 0,
+        max_stored: limits.max_state_entries,
+    };
+    let in_states = init_fixpoint(st, gen, &mut ft, &blocks, &mut meter)?;
+    meter.work_what = "read/type analysis work";
     check_reads_and_types(
         st,
         gen,
         &mut ft,
-        &reachable,
+        &blocks,
         &in_states,
-        &limits,
-        work,
+        &mut meter,
         obligations,
     )?;
     Ok(())
@@ -2752,6 +2783,92 @@ fn analyze_reachability(func: &FunctionChunk, fi: u32) -> Result<Vec<bool>, Veri
 
 // ---- (3) Definite-initialization fixpoint -----------------------------------------------
 
+/// The basic blocks of a function, derived from [`successors`] (the complete control-flow relation: there are no other
+/// in-function edges). A leader is the entry, every successor of an instruction that does not simply fall through
+/// (a jump, a conditional jump, a match dispatch, a return) and the instruction after it. Every other instruction has
+/// exactly one predecessor, the instruction before it, which falls through to it.
+struct Blocks {
+    /// Whether each instruction starts a block.
+    leader: Vec<bool>,
+    /// Whether each instruction is reachable from the entry.
+    reachable: Vec<bool>,
+}
+
+impl Blocks {
+    fn new(code: &[Instr], reachable: Vec<bool>) -> Self {
+        let n = code.len();
+        let mut leader = vec![false; n];
+        if n > 0 {
+            leader[0] = true;
+        }
+        for (pc, instr) in code.iter().enumerate() {
+            let succ = successors(instr, pc);
+            if succ.as_slice() != [pc + 1] {
+                for s in succ {
+                    if s < n {
+                        leader[s] = true;
+                    }
+                }
+                if pc + 1 < n {
+                    leader[pc + 1] = true;
+                }
+            }
+        }
+        Blocks { leader, reachable }
+    }
+
+    /// The last instruction of the block that starts at `leader`.
+    fn last(&self, leader: usize) -> usize {
+        let mut pc = leader;
+        while pc + 1 < self.leader.len() && !self.leader[pc + 1] {
+            pc += 1;
+        }
+        pc
+    }
+}
+
+/// The resources of one function's dataflow analysis, charged **before** the work or the storage they pay for.
+///
+/// - **Work** (module-wide, `max_fixpoint_work`): one unit per block visit, per instruction transferred (in the fixpoint
+///   and in the read/type pass), per edge and per worklist insertion, plus every register entry a state operation
+///   copies, shifts, materializes or compares.
+/// - **Retained state** (per function, `max_state_entries`): the register entries of the block entry states, counted
+///   when a state is stored — what a block wrote, when its exit state is first adopted by a successor (later adoptions
+///   share it), and the size of every state a join stores. A state that is replaced
+///   stays counted (the count never decreases), so it bounds the entries held at any time. The states are released
+///   when the function is verified, so the count starts again with the next function.
+struct Meter<'a> {
+    work: &'a mut u64,
+    max_work: u64,
+    work_what: &'static str,
+    stored: u64,
+    max_stored: u64,
+}
+
+impl Meter<'_> {
+    fn work(&mut self, n: u64) -> Result<(), VerifyError> {
+        let exceeded = VerifyError::ResourceLimitExceeded {
+            what: self.work_what,
+        };
+        *self.work = self.work.checked_add(n).ok_or(exceeded.clone())?;
+        if *self.work > self.max_work {
+            return Err(exceeded);
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, n: u64) -> Result<(), VerifyError> {
+        let exceeded = VerifyError::ResourceLimitExceeded {
+            what: "retained dataflow state",
+        };
+        self.stored = self.stored.checked_add(n).ok_or(exceeded.clone())?;
+        if self.stored > self.max_stored {
+            return Err(exceeded);
+        }
+        Ok(())
+    }
+}
+
 /// Computes, for every reachable instruction, the frame on entry, as the meet ([`meet_into`]) of the out-states of its
 /// reachable predecessors over **effective** states. A non-parameter register is present only if it is initialized on
 /// every reachable path (an intersection), with the meet of its abstract types. A parameter register is always
@@ -2765,57 +2882,65 @@ fn init_fixpoint<'m>(
     st: &FnStatic<'m>,
     gen: &mut Gen<'m, '_>,
     ft: &mut FnTypes<'m>,
-    reachable: &[bool],
-    limits: &VerifyLimits,
-    work: &mut u64,
+    blocks: &Blocks,
+    meter: &mut Meter<'_>,
 ) -> Result<Vec<Option<FrameMap>>, VerifyError> {
     let func = st.func;
     let n = func.code.len();
-
-    // in_states[0] = entry (empty: only the parameter baseline, which is implicit). Other reachable
-    // nodes start at `None` (top/unreached) so their first meet adopts a predecessor's out-state.
+    // Entry states, at block leaders only: `None` = not reached yet. The entry block starts from the bare parameter
+    // baseline; every other block's first meet adopts a predecessor's exit state.
     let mut in_states: Vec<Option<FrameMap>> = vec![None; n];
     in_states[0] = Some(FrameMap::new());
-
     let mut queue: VecDeque<usize> = VecDeque::new();
     queue.push_back(0);
     let mut in_queue = vec![false; n];
     in_queue[0] = true;
-
-    while let Some(pc) = queue.pop_front() {
-        in_queue[pc] = false;
-        let in_map = match &in_states[pc] {
-            Some(m) => m.clone(),
-            None => continue, // not yet reached in the fixpoint
+    while let Some(leader) = queue.pop_front() {
+        in_queue[leader] = false;
+        meter.work(1)?;
+        let Some(entry) = &in_states[leader] else {
+            continue; // not reached yet
         };
-        // Budget **effective work**, not just iterations: a visit's cost is the transfer plus a
-        // meet over each successor, each proportional to the frame-map size. Charge `1 + entries`
-        // per successor meet so the budget tracks real analysis work (clones/intersections), not the
-        // visit count alone.
-        let out = transfer(st, gen, ft, pc, &func.code[pc], &in_map)?;
-        let visit_cost = 1 + (out.len() as u64) * (successors(&func.code[pc], pc).len() as u64);
-        *work = work.saturating_add(visit_cost.max(1));
-        if *work > limits.max_fixpoint_work {
-            return Err(VerifyError::ResourceLimitExceeded {
-                what: "fixpoint work",
-            });
+        // The working state: the entry state's structure is shared, never modified; what the block writes is new.
+        let mut state = entry.clone();
+        let last = blocks.last(leader);
+        for pc in leader..=last {
+            meter.work(1)?;
+            let write = transfer_write(st, gen, ft, pc, &func.code[pc], &state)?;
+            if let Some((r, v)) = write {
+                meter.work(state.insert_cost(r))?;
+                state.insert(r, v);
+            }
         }
-        for s in successors(&func.code[pc], pc) {
-            if s >= n || !reachable[s] {
+        // Propagate the exit state. What the block allocated is newly retained by the first successor that adopts it
+        // (later adoptions share it); a join that changes a successor's state is charged by the size it stores.
+        let mut fresh = state.take_fresh() as u64;
+        for s in successors(&func.code[last], last) {
+            if s >= n || !blocks.reachable[s] {
                 continue;
             }
-            let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
-            let (changed, one_sided) = meet_into(&mut in_states[s], &out, &ft.params, &|t| {
-                vty_handle_bearing(entries, t)
-            });
-            // Each parameter register met with its baseline on one side is one more unit of join work.
-            *work = work.saturating_add(one_sided as u64);
-            if *work > limits.max_fixpoint_work {
-                return Err(VerifyError::ResourceLimitExceeded {
-                    what: "fixpoint work",
-                });
+            match &in_states[s] {
+                None => {
+                    meter.work(1)?;
+                    meter.store(fresh)?;
+                    fresh = 0;
+                }
+                Some(cur) => {
+                    meter.work(1 + 2 * cur.materialize_cost() + state.materialize_cost())?;
+                }
             }
+            let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
+            let (changed, one_sided) = meet_into(
+                &mut in_states[s],
+                &state,
+                &ft.params,
+                &|t| vty_handle_bearing(entries, t),
+                meter,
+            )?;
+            // Each parameter register met with its baseline on one side is one more unit of join work.
+            meter.work(one_sided as u64)?;
             if changed && !in_queue[s] {
+                meter.work(1)?;
                 in_queue[s] = true;
                 queue.push_back(s);
             }
@@ -2824,19 +2949,19 @@ fn init_fixpoint<'m>(
     Ok(in_states)
 }
 
-/// The out-state of an instruction: its in-state with the destination register (if any) recorded as
-/// initialized with the instruction's result type. (Read legality is checked separately, after the
-/// fixpoint.) A call result takes the callee's declared return type — substituted with the call's type
+/// The write an instruction makes to the frame state: its destination register (if any) and the result type it is
+/// recorded as initialized with; the out-state is the in-state with that write. (Read legality is checked separately,
+/// after the fixpoint.) A call result takes the callee's declared return type — substituted with the call's type
 /// arguments for a generic callee — and a component read takes the substituted component type.
-fn transfer<'m>(
+fn transfer_write<'m>(
     st: &FnStatic<'m>,
     gen: &mut Gen<'m, '_>,
     ft: &mut FnTypes<'m>,
     pc: usize,
     instr: &Instr,
     in_map: &FrameMap,
-) -> Result<FrameMap, VerifyError> {
-    let mut out = in_map.clone();
+) -> Result<Option<(u32, AbsTy)>, VerifyError> {
+    let mut write: Option<(u32, AbsTy)> = None;
     let known = |t: VTy| AbsTy::Ty(t);
     match *instr {
         Instr::LoadConst { dst, k } => {
@@ -2846,19 +2971,19 @@ fn transfer<'m>(
                 .const_types
                 .get(k.0 as usize)
                 .map_or(AbsTy::Unknown, |t| known(VTy::C(*t)));
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::Move { dst, src } => {
             // Propagate the source's exact type: a body write (in the map) or the typed parameter
             // baseline; an uninitialized source yields `Unknown` here but is rejected in the read pass.
-            let ty = classify(&out, src.0, &ft.params).unwrap_or(AbsTy::Unknown);
-            out.insert(dst.0, ty);
+            let ty = classify(in_map, src.0, &ft.params).unwrap_or(AbsTy::Unknown);
+            write = Some((dst.0, ty));
         }
         Instr::IntArith { dst, .. } | Instr::NegInt { dst, .. } => {
-            out.insert(dst.0, known(VTy::C(ValTy::Int)));
+            write = Some((dst.0, known(VTy::C(ValTy::Int))));
         }
         Instr::FloatArith { dst, .. } | Instr::NegFloat { dst, .. } => {
-            out.insert(dst.0, known(VTy::C(ValTy::Float)));
+            write = Some((dst.0, known(VTy::C(ValTy::Float))));
         }
         Instr::Not { dst, .. }
         | Instr::IntCmp { dst, .. }
@@ -2869,7 +2994,7 @@ fn transfer<'m>(
         | Instr::ValueEq { dst, .. }
         | Instr::ValueCmp { dst, .. } => {
             // All comparison/equality ops produce a `Bool`.
-            out.insert(dst.0, known(VTy::C(ValTy::Bool)));
+            write = Some((dst.0, known(VTy::C(ValTy::Bool))));
         }
         Instr::Call { dst, func, .. } => {
             // The callee's declared return type is authoritative (the VM enforces it at the return
@@ -2882,7 +3007,7 @@ fn transfer<'m>(
                     .and_then(|s| s.as_ref())
                     .map_or(AbsTy::Unknown, |(_, r)| known(VTy::C(*r))),
             };
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::CallNative { dst, native, .. } => {
             // The native's declared return type (from the injected registry, resolved against this module for an
@@ -2894,7 +3019,7 @@ fn transfer<'m>(
                 .copied()
                 .flatten()
                 .map_or(AbsTy::Unknown, |v| known(VTy::C(v)));
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::CleanupRun { dst, .. } => {
             // `Unit` for an infallible entry, the intrinsic `Result<Unit, Error>` for a fallible one (by the frame's
@@ -2903,10 +3028,10 @@ fn transfer<'m>(
                 .cleanup_run_tys
                 .get(&pc)
                 .map_or(AbsTy::Unknown, |t| known(*t));
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::ErrAppend { dst, .. } => {
-            out.insert(dst.0, known(VTy::C(ValTy::Error)));
+            write = Some((dst.0, known(VTy::C(ValTy::Error))));
         }
         Instr::CleanupPushClosure { .. } | Instr::CleanupPushDispose { .. } => {}
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
@@ -2915,10 +3040,10 @@ fn transfer<'m>(
                 TypeRef::Instance(i) => known(VTy::C(ValTy::Composite(i))),
                 TypeRef::Open(e) => ft.open_tys.get(&e).map_or(AbsTy::Unknown, |t| known(*t)),
             };
-            out.insert(dst.0, abs);
+            write = Some((dst.0, abs));
         }
         Instr::GetTag { dst, .. } => {
-            out.insert(dst.0, known(VTy::C(ValTy::Int)));
+            write = Some((dst.0, known(VTy::C(ValTy::Int))));
         }
         Instr::GetField {
             dst,
@@ -2927,13 +3052,13 @@ fn transfer<'m>(
         } => {
             // Result = the source's field type (substituted for a symbolic source); otherwise `Unknown`
             // (the read/type pass reports the contract violation).
-            let ty = match classify(&out, src.0, &ft.params) {
+            let ty = match classify(in_map, src.0, &ft.params) {
                 Some(AbsTy::Ty(t)) => gen
                     .component(&mut ft.sc, t, u32::MAX, u32::from(field_idx))?
                     .map_or(AbsTy::Unknown, known),
                 _ => AbsTy::Unknown,
             };
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::GetPayload {
             dst,
@@ -2941,18 +3066,18 @@ fn transfer<'m>(
             variant,
             slot,
         } => {
-            let ty = match classify(&out, src.0, &ft.params) {
+            let ty = match classify(in_map, src.0, &ft.params) {
                 Some(AbsTy::Ty(t)) => gen
                     .component(&mut ft.sc, t, u32::from(variant), u32::from(slot))?
                     .map_or(AbsTy::Unknown, known),
                 _ => AbsTy::Unknown,
             };
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::SetField { .. } | Instr::MatchDispatch { .. } => {}
         Instr::MakeFunc { dst, .. } | Instr::MakeClosure { dst, .. } => {
             let ty = ft.fval_tys.get(&pc).map_or(AbsTy::Unknown, |t| known(*t));
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::GetCapture { dst, idx } => {
             // A value slot yields a copy of its value; a cell slot yields the cell.
@@ -2971,21 +3096,21 @@ fn transfer<'m>(
                         known(*t)
                     }
                 });
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::CellNew { dst, ty, .. } => {
             let elem = match ty {
                 TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
                 TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
             };
-            out.insert(dst.0, elem.map_or(AbsTy::CellConflict, AbsTy::Cell));
+            write = Some((dst.0, elem.map_or(AbsTy::CellConflict, AbsTy::Cell)));
         }
         Instr::CellGet { dst, cell } => {
-            let ty = match classify(&out, cell.0, &ft.params) {
+            let ty = match classify(in_map, cell.0, &ft.params) {
                 Some(AbsTy::Cell(t)) => known(t),
                 _ => AbsTy::Unknown, // rejected in the read pass
             };
-            out.insert(dst.0, ty);
+            write = Some((dst.0, ty));
         }
         Instr::CellSet { .. } => {}
         Instr::CallIndirect { base, callee, .. } => {
@@ -2997,15 +3122,15 @@ fn transfer<'m>(
                     .map_or(AbsTy::Unknown, |(_, r)| known(r)),
                 _ => AbsTy::Unknown,
             };
-            out.insert(base.0, ty);
+            write = Some((base.0, ty));
         }
         Instr::LoadSelf { dst } => {
             // The active callee — the function's own plain function value, or the closure instance that was called —
             // is typed by the function's signature (`Sig(f, ∅)`, or over the abstract parameters when generic).
-            out.insert(dst.0, ft.self_ty.map_or(AbsTy::Unknown, known));
+            write = Some((dst.0, ft.self_ty.map_or(AbsTy::Unknown, known)));
         }
     }
-    Ok(out)
+    Ok(write)
 }
 
 // ---- (3)+(4) Read legality and static type checks ---------------------------------------
@@ -3237,14 +3362,18 @@ fn check_reads_and_types<'m>(
     st: &FnStatic<'m>,
     gen: &mut Gen<'m, '_>,
     ft: &mut FnTypes<'m>,
-    reachable: &[bool],
+    blocks: &Blocks,
     in_states: &[Option<FrameMap>],
-    limits: &VerifyLimits,
-    work: &mut u64,
+    meter: &mut Meter<'_>,
     obligations: &mut Vec<VmObligation>,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
+    let reachable = &blocks.reachable;
+    // The in-state of the instruction being checked: a block's entry state, then, for each following instruction of
+    // the block, the previous instruction's transfer applied to it (the same states the fixpoint computed, rebuilt
+    // one block at a time instead of being kept for every instruction).
+    let mut working: Option<FrameMap> = None;
     for (pc, instr) in func.code.iter().enumerate() {
         if !reachable[pc] {
             continue; // unreachable code: structurally valid already, no dataflow meaning
@@ -3263,13 +3392,30 @@ fn check_reads_and_types<'m>(
             }
             _ => 0,
         };
-        *work = work.saturating_add(instr_cost);
-        if *work > limits.max_fixpoint_work {
-            return Err(VerifyError::ResourceLimitExceeded {
-                what: "read/type analysis work",
-            });
+        meter.work(instr_cost)?;
+        if blocks.leader[pc] {
+            working = Some(reachable_in_state(in_states, fi, pc)?.clone());
+        } else {
+            // A reachable instruction that does not start a block is reached only from the instruction before it,
+            // which is reachable, in the same block, and was checked in the previous iteration.
+            let prev = pc - 1;
+            let incomplete = VerifyError::IncompleteAnalysis {
+                func: fi,
+                pc: pc as u32,
+            };
+            let before = working.as_ref().ok_or(incomplete.clone())?;
+            meter.work(1)?;
+            let write = transfer_write(st, gen, ft, prev, &func.code[prev], before)?;
+            if let Some((r, v)) = write {
+                let w = working.as_mut().ok_or(incomplete)?;
+                meter.work(w.insert_cost(r))?;
+                w.insert(r, v);
+            }
         }
-        let state = reachable_in_state(in_states, fi, pc)?;
+        let state = working.as_ref().ok_or(VerifyError::IncompleteAnalysis {
+            func: fi,
+            pc: pc as u32,
+        })?;
         let pcu = pc as u32;
         let generic = ft.generic();
         // A cell is an internal reference: no instruction may read one as a value (one central check, before every
@@ -4112,6 +4258,10 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         } => vec![dst.0, primary.0, secondary.0],
     }
 }
+
+#[cfg(test)]
+#[path = "verify_block_tests.rs"]
+mod block_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5093,8 +5243,10 @@ mod tests {
 
     #[test]
     fn verifier_work_and_instruction_totals_are_exact() {
-        // `r0 := 1; return`: the fixpoint charges 1 + 1 register × 1 successor = 2 at pc 0 and 1 at the return (3); the
-        // read pass charges 1 per instruction (2): 5 units in all. The module has 2 instructions.
+        // `r0 := 1; return` is one block. The fixpoint charges 1 for the block visit, 1 per instruction transferred (2) and
+        // 1 for the insertion of r0 into the empty state: 4. The read/type pass charges 1 per instruction (2), then
+        // replays pc 0 to rebuild the state of pc 1: 1 for the transfer and 1 for the insertion (2): 4. 8 units in all.
+        // The module has 2 instructions.
         let m = int_const_module(
             vec![
                 Instr::LoadConst {
@@ -5111,7 +5263,14 @@ mod tests {
             ..VerifyLimits::default()
         };
         let reg = empty_registry();
-        assert!(verify_with_limits(&m, &reg, &lim(5, 2)).is_ok());
+        assert!(verify_with_limits(&m, &reg, &lim(8, 2)).is_ok());
+        assert_eq!(
+            verify_with_limits(&m, &reg, &lim(7, 2)).unwrap_err(),
+            VerifyError::ResourceLimitExceeded {
+                what: "read/type analysis work"
+            }
+        );
+        // 4 is exactly the fixpoint's work: it completes, and the read/type pass exceeds the budget.
         assert_eq!(
             verify_with_limits(&m, &reg, &lim(4, 2)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
@@ -5119,13 +5278,13 @@ mod tests {
             }
         );
         assert_eq!(
-            verify_with_limits(&m, &reg, &lim(2, 2)).unwrap_err(),
+            verify_with_limits(&m, &reg, &lim(3, 2)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "fixpoint work"
             }
         );
         assert_eq!(
-            verify_with_limits(&m, &reg, &lim(5, 1)).unwrap_err(),
+            verify_with_limits(&m, &reg, &lim(8, 1)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "total instructions"
             }

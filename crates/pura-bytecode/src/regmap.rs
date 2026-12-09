@@ -34,23 +34,74 @@ enum Node<V> {
 pub(crate) struct RegMap<V> {
     node: Option<Rc<Node<V>>>,
     len: usize,
+    /// Entries this map has allocated since it was created, cloned or last asked ([`RegMap::take_fresh`]): what storing
+    /// it would newly retain beyond the state it was cloned from.
+    fresh: usize,
 }
 
 impl<V> Clone for RegMap<V> {
+    /// Shares the state; the clone has allocated nothing yet.
     fn clone(&self) -> Self {
         RegMap {
             node: self.node.clone(),
             len: self.len,
+            fresh: 0,
         }
     }
 }
 
 impl<V: Copy + PartialEq> RegMap<V> {
     pub(crate) fn new() -> Self {
-        RegMap { node: None, len: 0 }
+        RegMap {
+            node: None,
+            len: 0,
+            fresh: 0,
+        }
+    }
+
+    /// The number of changes chained over the base (0 for a base or an empty map).
+    fn depth(&self) -> u32 {
+        match self.node.as_deref() {
+            Some(Node::Delta { depth, .. }) => *depth,
+            _ => 0,
+        }
+    }
+
+    /// The entries allocated since the last call (or since creation or cloning), and restarts the count.
+    pub(crate) fn take_fresh(&mut self) -> usize {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// The entries a [`RegMap::materialize_cost`]-style traversal of this map visits: its base plus its chain.
+    pub(crate) fn materialize_cost(&self) -> u64 {
+        self.len as u64 + u64::from(self.depth())
+    }
+
+    /// The work [`RegMap::insert`] of register `r` will do, known before it is done: 1, plus every entry it copies (a
+    /// flattening) or shifts (an in-place insertion into a uniquely owned base).
+    pub(crate) fn insert_cost(&self, r: u32) -> u64 {
+        match self.node.as_ref() {
+            None => 1,
+            Some(rc) => match &**rc {
+                Node::Base(entries) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
+                    match entries.binary_search_by_key(&r, |e| e.0) {
+                        Ok(_) => 1,
+                        Err(i) if entries.len() - i <= FLATTEN_AFTER as usize => {
+                            1 + (entries.len() - i) as u64
+                        }
+                        // Chained (see `insert`): a base has no chain, so this change does not flatten.
+                        Err(_) => 1,
+                    }
+                }
+                _ if self.depth() + 1 < FLATTEN_AFTER => 1,
+                // A flattening copies the base and the chain, then inserts (at most every entry shifts once more).
+                _ => 1 + 2 * self.materialize_cost(),
+            },
+        }
     }
 
     /// The number of registers present.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -80,25 +131,51 @@ impl<V: Copy + PartialEq> RegMap<V> {
 
     /// Sets register `r` to `v`.
     pub(crate) fn insert(&mut self, r: u32, v: V) {
+        // A uniquely owned base is updated in place: no state shares it, so no earlier version needs to survive. An
+        // insertion that would shift more than `FLATTEN_AFTER` entries is chained instead (one copy every
+        // `FLATTEN_AFTER` changes costs less than a shift every change), so the cost does not depend on the order in
+        // which registers are first written.
+        if let Some(Node::Base(entries)) = self.node.as_mut().and_then(Rc::get_mut) {
+            match entries.binary_search_by_key(&r, |e| e.0) {
+                Ok(i) => {
+                    entries[i].1 = v;
+                    return;
+                }
+                Err(i) if entries.len() - i <= FLATTEN_AFTER as usize => {
+                    entries.insert(i, (r, v));
+                    self.len += 1;
+                    self.fresh += 1;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
         let present = self.get(r).is_some();
         let depth = match self.node.as_deref() {
             Some(Node::Delta { depth, .. }) => *depth,
             _ => 0,
         };
         let next = match self.node.take() {
-            None => Node::Base(vec![(r, v)]),
-            Some(parent) if depth + 1 < FLATTEN_AFTER => Node::Delta {
-                reg: r,
-                val: v,
-                parent,
-                depth: depth + 1,
-            },
+            None => {
+                self.fresh += 1;
+                Node::Base(vec![(r, v)])
+            }
+            Some(parent) if depth + 1 < FLATTEN_AFTER => {
+                self.fresh += 1;
+                Node::Delta {
+                    reg: r,
+                    val: v,
+                    parent,
+                    depth: depth + 1,
+                }
+            }
             Some(parent) => {
                 let mut entries = materialize(&parent);
                 match entries.binary_search_by_key(&r, |e| e.0) {
                     Ok(i) => entries[i].1 = v,
                     Err(i) => entries.insert(i, (r, v)),
                 }
+                self.fresh += entries.len();
                 Node::Base(entries)
             }
         };
@@ -122,19 +199,23 @@ impl<V: Copy + PartialEq> RegMap<V> {
     /// representation, which may hold baseline-equal entries written by the code). `None` (not yet reached) adopts
     /// `incoming`. Returns whether `slot` changed and how many one-sided baseline registers were met (extra work, which
     /// the caller charges); the result never holds more entries than both sides together.
-    pub(crate) fn meet_into(
+    ///
+    /// `admit` is called with the number of entries of a new state before it is stored (a state that is not stored
+    /// is only temporary); an error from it leaves `slot` unchanged and is returned.
+    pub(crate) fn meet_into<E>(
         slot: &mut Option<Self>,
         incoming: &Self,
         meet: impl Fn(V, V) -> V,
         base: impl Fn(u32) -> Option<V>,
-    ) -> (bool, usize) {
+        admit: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<(bool, usize), E> {
         let Some(cur) = slot else {
             *slot = Some(incoming.clone());
-            return (true, 0);
+            return Ok((true, 0));
         };
         if let (Some(a), Some(b)) = (&cur.node, &incoming.node) {
             if Rc::ptr_eq(a, b) {
-                return (false, 0); // the same state
+                return Ok((false, 0)); // the same state
             }
         }
         let mine = cur.entries();
@@ -184,20 +265,22 @@ impl<V: Copy + PartialEq> RegMap<V> {
             .filter(|&(r, v)| base(r) != Some(v))
             .collect();
         if out == canonical_mine {
-            return (false, one_sided);
+            return Ok((false, one_sided));
         }
+        admit(out.len())?;
         cur.len = out.len();
         cur.node = if out.is_empty() {
             None
         } else {
             Some(Rc::new(Node::Base(out)))
         };
-        (true, one_sided)
+        Ok((true, one_sided))
     }
 }
 
 /// The complete sorted entries of `node`: its base, with the chain's changes applied oldest first.
 fn materialize<V: Copy>(node: &Node<V>) -> Vec<(u32, V)> {
+    // The chain's changes, newest first; the first change of a register (the newest) wins.
     let mut changes: Vec<(u32, V)> = Vec::new();
     let mut cur = node;
     let base = loop {
@@ -211,11 +294,32 @@ fn materialize<V: Copy>(node: &Node<V>) -> Vec<(u32, V)> {
             Node::Base(entries) => break entries,
         }
     };
-    let mut entries = base.clone();
-    for &(r, v) in changes.iter().rev() {
-        match entries.binary_search_by_key(&r, |e| e.0) {
-            Ok(i) => entries[i].1 = v,
-            Err(i) => entries.insert(i, (r, v)),
+    // A stable sort keeps the newest change of each register first; the others are dropped.
+    changes.sort_by_key(|c| c.0);
+    changes.dedup_by_key(|c| c.0);
+    // One merge of two sorted lists: linear in the base plus the chain.
+    let mut entries = Vec::with_capacity(base.len() + changes.len());
+    let (mut i, mut j) = (0, 0);
+    while i < base.len() || j < changes.len() {
+        match (base.get(i), changes.get(j)) {
+            (Some(&(rb, _)), Some(&(rc, vc))) if rb == rc => {
+                entries.push((rc, vc));
+                i += 1;
+                j += 1;
+            }
+            (Some(&(rb, vb)), Some(&(rc, _))) if rb < rc => {
+                entries.push((rb, vb));
+                i += 1;
+            }
+            (Some(&e), None) => {
+                entries.push(e);
+                i += 1;
+            }
+            (_, Some(&e)) => {
+                entries.push(e);
+                j += 1;
+            }
+            (None, None) => break,
         }
     }
     entries
@@ -331,13 +435,18 @@ mod tests {
             let (b, hb) = build(&mut rng);
             let mut slot = if rng.below(5) == 0 { None } else { Some(a) };
             let mut hslot = if slot.is_none() { None } else { Some(ha) };
-            let (changed, _) = RegMap::meet_into(&mut slot, &b, meet, |_| None);
+            let (changed, _) =
+                RegMap::meet_into(&mut slot, &b, meet, |_| None, |_| Ok::<(), ()>(())).unwrap();
             let hchanged = model_meet(&mut hslot, &hb);
             assert_eq!(changed, hchanged);
             same(slot.as_ref().unwrap(), hslot.as_ref().unwrap(), &regs);
             // Meeting the same state again changes nothing.
             let again = slot.clone().unwrap();
-            assert!(!RegMap::meet_into(&mut slot, &again, meet, |_| None).0);
+            assert!(
+                !RegMap::meet_into(&mut slot, &again, meet, |_| None, |_| Ok::<(), ()>(()))
+                    .unwrap()
+                    .0
+            );
         }
     }
 
@@ -384,7 +493,8 @@ mod tests {
             );
             // a ⊓ b
             let mut ab = Some(a.clone());
-            let (changed, _) = RegMap::meet_into(&mut ab, &b, meet, &base);
+            let (changed, _) =
+                RegMap::meet_into(&mut ab, &b, meet, &base, |_| Ok::<(), ()>(())).unwrap();
             let ab = ab.unwrap();
             assert_eq!(
                 effective(&ab, N, &base),
@@ -401,18 +511,23 @@ mod tests {
             assert!(ab.len() <= a.len() + b.len());
             // Commutative.
             let mut ba = Some(b.clone());
-            let _ = RegMap::meet_into(&mut ba, &a, meet, &base);
+            let _ = RegMap::meet_into(&mut ba, &a, meet, &base, |_| Ok::<(), ()>(())).unwrap();
             assert_eq!(effective(&ba.unwrap(), N, &base), effective(&ab, N, &base));
             // Idempotent: meeting the result (or its effective equal) again changes nothing.
             let mut again = Some(ab.clone());
-            assert!(!RegMap::meet_into(&mut again, &ab, meet, &base).0);
+            assert!(
+                !RegMap::meet_into(&mut again, &ab, meet, &base, |_| Ok::<(), ()>(()))
+                    .unwrap()
+                    .0
+            );
             // Associative: (a ⊓ b) ⊓ c = a ⊓ (b ⊓ c).
             let mut left = Some(ab.clone());
-            let _ = RegMap::meet_into(&mut left, &c, meet, &base);
+            let _ = RegMap::meet_into(&mut left, &c, meet, &base, |_| Ok::<(), ()>(())).unwrap();
             let mut bc = Some(b.clone());
-            let _ = RegMap::meet_into(&mut bc, &c, meet, &base);
+            let _ = RegMap::meet_into(&mut bc, &c, meet, &base, |_| Ok::<(), ()>(())).unwrap();
             let mut right = Some(a.clone());
-            let _ = RegMap::meet_into(&mut right, &bc.unwrap(), meet, &base);
+            let _ = RegMap::meet_into(&mut right, &bc.unwrap(), meet, &base, |_| Ok::<(), ()>(()))
+                .unwrap();
             assert_eq!(
                 effective(&left.unwrap(), N, &base),
                 effective(&right.unwrap(), N, &base)
@@ -420,7 +535,11 @@ mod tests {
             assert_eq!(effective(&ab, N, &base).len(), ec.len());
             // The first meet into an unreached slot adopts the incoming state.
             let mut fresh = None;
-            assert!(RegMap::meet_into(&mut fresh, &c, meet, &base).0);
+            assert!(
+                RegMap::meet_into(&mut fresh, &c, meet, &base, |_| Ok::<(), ()>(()))
+                    .unwrap()
+                    .0
+            );
             assert_eq!(effective(&fresh.unwrap(), N, &base), ec);
         }
     }
@@ -438,7 +557,8 @@ mod tests {
             (RegMap::new(), written.clone()),
         ] {
             let mut slot = Some(first);
-            let (changed, one_sided) = RegMap::meet_into(&mut slot, &second, meet, base);
+            let (changed, one_sided) =
+                RegMap::meet_into(&mut slot, &second, meet, base, |_| Ok::<(), ()>(())).unwrap();
             let slot = slot.unwrap();
             assert_eq!(slot.get(0), Some(0), "the join is not the baseline");
             assert_eq!(one_sided, 1);
@@ -448,7 +568,8 @@ mod tests {
         let mut w5 = RegMap::new();
         w5.insert(5, 2);
         let mut slot = Some(w5);
-        let (_, one_sided) = RegMap::meet_into(&mut slot, &RegMap::new(), meet, base);
+        let (_, one_sided) =
+            RegMap::meet_into(&mut slot, &RegMap::new(), meet, base, |_| Ok::<(), ()>(())).unwrap();
         assert_eq!(slot.unwrap().get(5), None);
         assert_eq!(one_sided, 0);
     }
@@ -457,6 +578,7 @@ mod tests {
     fn a_chain_is_flattened_exactly_at_the_limit() {
         let mut m: RegMap<u8> = RegMap::new();
         m.insert(0, 1); // a base
+        let shared = m.clone(); // shared: changes are chained, not made in place
         for i in 1..FLATTEN_AFTER {
             m.insert(i, 1);
             assert!(
@@ -469,6 +591,63 @@ mod tests {
             matches!(m.node.as_deref(), Some(super::Node::Base(e)) if e.len() == FLATTEN_AFTER as usize + 1)
         );
         assert_eq!(m.len(), FLATTEN_AFTER as usize + 1);
+        assert_eq!((shared.len(), shared.get(1)), (1, None));
+    }
+
+    #[test]
+    fn a_uniquely_owned_base_is_updated_in_place_and_shared_states_never_change() {
+        let mut m: RegMap<u8> = RegMap::new();
+        for r in [10, 2, 30, 2, 20] {
+            m.insert(r, 1);
+        }
+        // Unique all along: one base, no chain, updated where it is; four registers allocated.
+        let base = |m: &RegMap<u8>| match m.node.as_deref() {
+            Some(super::Node::Base(e)) => e.as_ptr(),
+            _ => panic!("not a base"),
+        };
+        assert_eq!(m.entries(), vec![(2, 1), (10, 1), (20, 1), (30, 1)]);
+        assert_eq!(m.take_fresh(), 4);
+        let before = base(&m);
+        m.insert(10, 7);
+        assert_eq!((base(&m), m.take_fresh()), (before, 0));
+        // Shared: the change is chained over the shared base, which keeps its contents.
+        let snapshot = m.clone();
+        m.insert(25, 3);
+        assert!(matches!(m.node.as_deref(), Some(super::Node::Delta { .. })));
+        assert_eq!(
+            (m.get(25), snapshot.get(25), snapshot.get(10)),
+            (Some(3), None, Some(7))
+        );
+        assert_eq!((m.take_fresh(), snapshot.len()), (1, 4));
+    }
+
+    #[test]
+    fn insert_costs_are_known_before_the_insertion() {
+        let mut m: RegMap<u8> = RegMap::new();
+        assert_eq!(m.insert_cost(5), 1);
+        for r in [5, 7, 9] {
+            m.insert(r, 1);
+        }
+        // Unique base: replacing costs 1, inserting shifts every later entry.
+        assert_eq!(
+            (
+                m.insert_cost(7),
+                m.insert_cost(1),
+                m.insert_cost(8),
+                m.insert_cost(99)
+            ),
+            (1, 4, 2, 1)
+        );
+        let _shared = m.clone();
+        // Shared: a chained change costs 1 until the change that flattens, which copies base and chain.
+        for i in 0..(FLATTEN_AFTER - 1) {
+            assert_eq!(m.insert_cost(100 + i), 1);
+            m.insert(100 + i, 1);
+        }
+        assert_eq!(
+            m.insert_cost(500),
+            1 + 2 * (m.len() as u64 + u64::from(FLATTEN_AFTER - 1))
+        );
     }
 
     #[test]
