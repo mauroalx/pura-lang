@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 
-METHODOLOGY_VERSION = 2  # v2: peak RSS of end-to-end runs from GNU time (v1 read a value inherited from the driver)
+METHODOLOGY_VERSION = 3  # v3: interleaved paired comparison (`interleave`); v2: peak RSS from GNU time
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HARNESS_DIR)
 TIMER_REL = "crates/pura-cli/examples/bench_stages/main.rs"
@@ -119,7 +119,9 @@ def build(candidate, cache):
     tree = sh(["git", "-C", REPO_DIR, "rev-parse", f"{candidate}^{{tree}}"]).strip()
     commit = sh(["git", "-C", REPO_DIR, "rev-parse", f"{candidate}^{{commit}}"]).strip()
     tc = toolchain()
-    key = hashlib.sha256(json.dumps([tree, tc, harness_identity()], sort_keys=True).encode()).hexdigest()[:20]
+    # The build depends on the tree, the toolchain and the stage timer's source only (not on the driver or generator).
+    timer_sha = sha256_file(os.path.join(REPO_DIR, TIMER_REL))
+    key = hashlib.sha256(json.dumps([tree, tc, timer_sha], sort_keys=True).encode()).hexdigest()[:20]
     bdir = os.path.join(cache, "builds", f"{tree[:12]}-{key}")
     stamp_p = os.path.join(bdir, "stamp.json")
     pura = os.path.join(bdir, "pristine", "target", "release", "pura")
@@ -363,6 +365,103 @@ def write_report(s, path):
     open(path, "w").write("\n".join(lines))
 
 
+def cmd_interleave(a):
+    """Paired comparison: every round runs each candidate once (rotating the order), end to end, timed and counted."""
+    cache = os.path.abspath(a.cache)
+    out = os.path.abspath(a.out)
+    if os.path.exists(out):
+        raise SystemExit(f"results directory exists: {out}")
+    os.makedirs(os.path.join(out, "raw"))
+    cands = []
+    for spec in a.candidates.split(","):
+        label, _, commit = spec.partition("=")
+        stamp, pura, timer = build(commit, cache)
+        cands.append({"label": label, "stamp": stamp, "pura": pura, "timer": timer})
+    wroot = os.path.join(cache, "workloads", cands[0]["stamp"]["harness"][:16])
+    if not os.path.isdir(wroot):
+        sh([sys.executable, os.path.join(HARNESS_DIR, "gen_workloads.py"), wroot])
+    metas = {d: json.load(open(os.path.join(wroot, d, "workload.json"))) for d in sorted(os.listdir(wroot))}
+    selected = a.workloads.split(",") if a.workloads else [w for w, m in metas.items() if m["cli"] and "long" not in m["tags"]]
+    evs = ["cpu_core/instructions/u", "cpu_core/cycles/u"] if a.cpu is not None and str(a.cpu) in expand(
+        read("/sys/devices/cpu_core/cpus")) else ["instructions:u", "cycles:u"]
+    summary = {"methodology_version": METHODOLOGY_VERSION, "kind": "interleaved", "label": a.label,
+               "candidates": [{"label": c["label"], "build": c["stamp"]} for c in cands],
+               "environment_before": environment(a.cpu), "rounds": a.rounds, "warmup_rounds": a.warmup_rounds,
+               "events": evs, "workloads": {}}
+    for w in selected:
+        wdir = os.path.join(wroot, w)
+        expected = open(os.path.join(wdir, "expected.out"), "rb").read()
+        rec = {c["label"]: [] for c in cands}
+        for r in range(a.warmup_rounds + a.rounds):
+            order = cands[r % len(cands):] + cands[:r % len(cands)]
+            for c in order:
+                op = os.path.join(out, "raw", f"{w}.{c['label']}.out")
+                s = run_cli(c["pura"], wdir, a.cpu, a.mem, op)
+                s["output_correct"] = open(op, "rb").read() == expected
+                pf = op + ".perf"
+                pr = subprocess.run(wrapped(["perf", "stat", "-x", ",", "-o", pf, "-e", ",".join(evs), "--",
+                                             c["pura"], "run", "main.pr"], a.cpu, a.mem),
+                                    cwd=wdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                cnt = {}
+                for line in open(pf).read().splitlines():
+                    f = line.split(",")
+                    if len(f) >= 3 and f[2] and not line.startswith("#"):
+                        try:
+                            cnt["instructions" if "instructions" in f[2] else "cycles"] = float(f[0])
+                        except ValueError:
+                            pass
+                s.update(cnt)
+                s["perf_exit"] = pr.returncode
+                s["round"] = r
+                s["warmup"] = r < a.warmup_rounds
+                rec[c["label"]].append(s)
+                for x in (op, op + ".err", pf):
+                    if os.path.exists(x):
+                        os.remove(x)
+        with open(os.path.join(out, "raw", f"{w}.jsonl"), "w") as f:
+            for lab, ss in rec.items():
+                for s in ss:
+                    f.write(json.dumps(dict(s, candidate=lab)) + "\n")
+        base = cands[0]["label"]
+        res = {"meta": metas[w], "correct": all(s["output_correct"] and s["exit"] == 0 for ss in rec.values() for s in ss),
+               "candidates": {}}
+        for c in cands:
+            ss = [s for s in rec[c["label"]] if not s["warmup"]]
+            bb = [s for s in rec[base] if not s["warmup"]]
+            entry = {"wall_ns": stats([s["wall_ns"] for s in ss]), "user_s": stats([s["user_s"] for s in ss]),
+                     "maxrss_kib": stats([s["maxrss_kib"] for s in ss])}
+            for k in ("instructions", "cycles"):
+                if all(k in s for s in ss):
+                    entry[k] = stats([s[k] for s in ss])
+            if c["label"] != base:
+                entry["paired_ratio"] = {}
+                for k in ("wall_ns", "user_s", "instructions", "cycles", "maxrss_kib"):
+                    pairs = [(x[k], y[k]) for x, y in zip(ss, bb) if k in x and k in y and y[k]]
+                    if pairs:
+                        entry["paired_ratio"][k] = stats([x / y for x, y in pairs])
+            res["candidates"][c["label"]] = entry
+        summary["workloads"][w] = res
+    summary["environment_after"] = environment(a.cpu)
+    json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=1)
+    lines = [f"# Interleaved comparison — {a.label}", "",
+             f"Candidates: " + ", ".join(f"{c['label']} = `{c['stamp']['candidate'][:12]}`" for c in cands) +
+             f"; base = {cands[0]['label']}; rounds {a.rounds} (+{a.warmup_rounds} warm-up), order rotated per round.", "",
+             "| workload | candidate | wall ratio (median of paired) | p10–p90 | instructions ratio | cycles ratio | RSS ratio |",
+             "|---|---|---|---|---|---|---|"]
+    for w, r in summary["workloads"].items():
+        for lab, e in r["candidates"].items():
+            pr = e.get("paired_ratio")
+            if not pr:
+                continue
+            g = lambda k: f"{pr[k]['median']:.3f}" if k in pr else "-"
+            lines.append(f"| {w} | {lab} | {g('wall_ns')} | {pr['wall_ns']['p10']:.3f}–{pr['wall_ns']['p90']:.3f} | "
+                         f"{g('instructions')} | {g('cycles')} | {g('maxrss_kib')} |")
+    open(os.path.join(out, "report.md"), "w").write("\n".join(lines) + "\n")
+    bad = [w for w, r in summary["workloads"].items() if not r["correct"]]
+    print(f"results: {out}" + (f"; INCORRECT OR FAILED: {', '.join(bad)}" if bad else "; all outputs correct"))
+    return 1 if bad else 0
+
+
 def cmd_compare(a):
     A = json.load(open(os.path.join(a.base, "summary.json")))
     B = json.load(open(os.path.join(a.candidate, "summary.json")))
@@ -410,10 +509,24 @@ def main():
     r.add_argument("--cpu", type=int, default=4, help="CPU to pin to (taskset); -1 disables pinning")
     r.add_argument("--mem", type=int, default=4 << 30, help="address-space limit per measured process, bytes")
     r.add_argument("--seed", type=int, default=0)
+    i = sp.add_parser("interleave", help="paired, interleaved end-to-end comparison of several candidates")
+    i.add_argument("--candidates", required=True, help="label=commit,label=commit,... (the first is the base)")
+    i.add_argument("--label", required=True)
+    i.add_argument("--out", required=True)
+    i.add_argument("--cache", default=os.path.join(os.path.expanduser("~"), ".cache", "pura-bench"))
+    i.add_argument("--workloads", default="")
+    i.add_argument("--rounds", type=int, default=9)
+    i.add_argument("--warmup-rounds", type=int, default=1)
+    i.add_argument("--cpu", type=int, default=4)
+    i.add_argument("--mem", type=int, default=4 << 30)
     c = sp.add_parser("compare")
     c.add_argument("base")
     c.add_argument("candidate")
     a = p.parse_args()
+    if a.cmd == "interleave":
+        if a.cpu is not None and a.cpu < 0:
+            a.cpu = None
+        sys.exit(cmd_interleave(a))
     if a.cmd == "run":
         if a.cpu is not None and a.cpu < 0:
             a.cpu = None
