@@ -917,7 +917,7 @@ impl<'a> Parser<'a> {
         Some(ConstDecl {
             name,
             vis: Visibility::Private,
-            ty,
+            ty: ty.map(Box::new),
             init,
             span,
         })
@@ -1096,7 +1096,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwLet | TokenKind::KwVar => self.parse_binding(),
             TokenKind::KwConst => {
                 let c = self.parse_const()?;
-                Some(Stmt::Const(c))
+                Some(Stmt::Const(Box::new(c)))
             }
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwWhile => self.parse_while(),
@@ -1127,7 +1127,7 @@ impl<'a> Parser<'a> {
         Some(Stmt::Binding {
             mutable,
             name,
-            ty,
+            ty: ty.map(Box::new),
             init,
             span,
         })
@@ -1296,7 +1296,7 @@ impl<'a> Parser<'a> {
                     span,
                 }),
                 Expr::Field { .. } => Some(Stmt::SetField {
-                    target: e,
+                    target: Box::new(e),
                     value,
                     span,
                 }),
@@ -1568,7 +1568,7 @@ impl<'a> Parser<'a> {
                             Some(Expr::GenericName {
                                 id,
                                 name: ident,
-                                type_args,
+                                type_args: type_args.into_boxed_slice(),
                                 span,
                             })
                         }
@@ -1612,8 +1612,8 @@ impl<'a> Parser<'a> {
         Some(Expr::Call {
             id,
             callee: callee.clone(),
-            type_args,
-            args,
+            type_args: type_args.into_boxed_slice(),
+            args: args.into_boxed_slice(),
             span: callee.span.to(end),
         })
     }
@@ -1688,10 +1688,10 @@ impl<'a> Parser<'a> {
         let span = enum_name.span.to(end);
         Some(Expr::EnumCtor {
             id,
-            enum_name,
-            type_args,
-            variant,
-            args: exact(args),
+            enum_name: Box::new(enum_name),
+            type_args: type_args.into_boxed_slice(),
+            variant: Box::new(variant),
+            args: args.into_boxed_slice(),
             span,
         })
     }
@@ -1803,7 +1803,7 @@ impl<'a> Parser<'a> {
                     Some(Pattern::Variant {
                         id: vid,
                         name: ident,
-                        subpatterns: exact(subpatterns),
+                        subpatterns: subpatterns.into_boxed_slice(),
                         span: span.to(end),
                     })
                 } else {
@@ -1923,8 +1923,8 @@ impl<'a> Parser<'a> {
         Some(Expr::RecordLit {
             id,
             type_name: type_name.clone(),
-            type_args,
-            fields: exact(fields),
+            type_args: type_args.into_boxed_slice(),
+            fields: fields.into_boxed_slice(),
             span: type_name.span.to(end),
         })
     }

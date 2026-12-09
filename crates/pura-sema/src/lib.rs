@@ -5847,7 +5847,7 @@ impl Analyzer {
         self.const_depth += 1;
         let init_ty = self.infer_expr(&c.init);
         self.const_depth -= 1;
-        self.apply_annotation(c.ty.as_ref(), init_ty)
+        self.apply_annotation(c.ty.as_deref(), init_ty)
     }
 
     /// Resolves the declared type (if annotated) and reports a mismatch against the inferred
@@ -5917,7 +5917,7 @@ impl Analyzer {
                     }
                     _ => {
                         let init_ty = self.infer_expr(init);
-                        self.apply_annotation(ty.as_ref(), init_ty)
+                        self.apply_annotation(ty.as_deref(), init_ty)
                     }
                 };
                 if let Some(t) = ty.as_ref() {

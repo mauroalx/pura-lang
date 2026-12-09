@@ -35,7 +35,7 @@ fn check_block(b: &Block) {
 fn check_stmt(s: &Stmt) {
     match s {
         Stmt::Binding { ty, init, .. } => {
-            ty.iter().for_each(check_type);
+            ty.iter().for_each(|t| check_type(t));
             check_expr(init);
         }
         Stmt::Return { value, .. } => value.iter().for_each(check_expr),
@@ -64,7 +64,7 @@ fn check_stmt(s: &Stmt) {
 
 fn check_pattern(p: &Pattern) {
     if let Pattern::Variant { subpatterns, .. } = p {
-        exact("subpatterns", subpatterns, subpatterns.capacity());
+        // Subpatterns are a boxed slice: exact by construction.
         subpatterns.iter().for_each(check_pattern);
     }
 }
@@ -74,23 +74,17 @@ fn check_expr(e: &Expr) {
         Expr::Call {
             type_args, args, ..
         } => {
-            exact("call type arguments", type_args, type_args.capacity());
-            exact("call arguments", args, args.capacity());
+            // Type arguments and arguments are boxed slices: exact by construction.
+            type_args.iter().for_each(check_type);
             args.iter().for_each(check_expr);
         }
         Expr::EnumCtor {
             type_args, args, ..
         } => {
-            exact(
-                "constructor type arguments",
-                type_args,
-                type_args.capacity(),
-            );
-            exact("constructor arguments", args, args.capacity());
+            type_args.iter().for_each(check_type);
             args.iter().for_each(check_expr);
         }
         Expr::RecordLit { fields, .. } => {
-            exact("field initializers", fields, fields.capacity());
             fields.iter().for_each(|f| check_expr(&f.value));
         }
         Expr::Match {

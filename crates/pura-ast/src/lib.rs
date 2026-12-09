@@ -229,7 +229,7 @@ pub struct ConstDecl {
     pub name: Ident,
     /// Visibility (A4); `Private` unless declared `pub`.
     pub vis: Visibility,
-    pub ty: Option<TypeRef>,
+    pub ty: Option<Box<TypeRef>>,
     pub init: Expr,
     pub span: Span,
 }
@@ -246,11 +246,11 @@ pub enum Stmt {
     Binding {
         mutable: bool,
         name: Ident,
-        ty: Option<TypeRef>,
+        ty: Option<Box<TypeRef>>,
         init: Expr,
         span: Span,
     },
-    Const(ConstDecl),
+    Const(Box<ConstDecl>),
     /// Assignment to an existing variable (`ident = expr`), only for `var` (checked in M0.2).
     Assign {
         target: Ident,
@@ -260,7 +260,7 @@ pub enum Stmt {
     /// Field assignment `lvalue.field = expr` (A1.1). `target` is a field-access lvalue; the root binding
     /// must be `var`. Lowered with copy-on-write write-back so value semantics are preserved.
     SetField {
-        target: Expr,
+        target: Box<Expr>,
         value: Expr,
         span: Span,
     },
@@ -361,8 +361,8 @@ pub enum Expr {
         id: NodeId,
         callee: Ident,
         /// Turbofish type arguments `callee::<…>(args)` (A1.3). Empty ⇒ inferred / non-generic.
-        type_args: Vec<TypeRef>,
-        args: Vec<Expr>,
+        type_args: Box<[TypeRef]>,
+        args: Box<[Expr]>,
         span: Span,
     },
     /// A call whose callee is an arbitrary postfix expression (A2): the result of a call, a field
@@ -380,7 +380,7 @@ pub enum Expr {
     GenericName {
         id: NodeId,
         name: Ident,
-        type_args: Vec<TypeRef>,
+        type_args: Box<[TypeRef]>,
         span: Span,
     },
     /// A record literal `TypeName { field: expr, … }` (A1.1), optionally `TypeName::<…> { … }` (A1.3).
@@ -388,8 +388,8 @@ pub enum Expr {
         id: NodeId,
         type_name: Ident,
         /// Turbofish type arguments (A1.3). Empty ⇒ inferred / non-generic.
-        type_args: Vec<TypeRef>,
-        fields: Vec<FieldInit>,
+        type_args: Box<[TypeRef]>,
+        fields: Box<[FieldInit]>,
         span: Span,
     },
     /// Field access `base.field` (A1.1).
@@ -403,11 +403,11 @@ pub enum Expr {
     /// written as `EnumName::Variant`. Payload arity and types are checked in semantic analysis.
     EnumCtor {
         id: NodeId,
-        enum_name: Ident,
+        enum_name: Box<Ident>,
         /// Turbofish type arguments `EnumName::<…>::Variant(args)` (A1.3). Empty ⇒ inferred / non-generic.
-        type_args: Vec<TypeRef>,
-        variant: Ident,
-        args: Vec<Expr>,
+        type_args: Box<[TypeRef]>,
+        variant: Box<Ident>,
+        args: Box<[Expr]>,
         span: Span,
     },
     /// A `match scrutinee { pattern => body, … }` expression (A1.2). First-match semantics, arm order
@@ -477,7 +477,7 @@ pub enum Pattern {
     Variant {
         id: NodeId,
         name: Ident,
-        subpatterns: Vec<Pattern>,
+        subpatterns: Box<[Pattern]>,
         span: Span,
     },
     /// Literal patterns, matched by value equality against the scrutinee / payload.
@@ -1199,6 +1199,32 @@ mod layout_tests {
             std::mem::size_of::<super::Stmt>() <= 296,
             "{}",
             std::mem::size_of::<super::Stmt>()
+        );
+    }
+}
+
+/// Every node of a kind takes the size of the kind's largest variant, and the syntax tree is kept for the whole
+/// compilation: a new large variant would grow every expression or statement. Large, rare payloads are boxed.
+#[cfg(all(test, target_pointer_width = "64"))]
+mod node_size_tests {
+    use super::*;
+
+    #[test]
+    fn common_nodes_stay_small() {
+        assert!(
+            std::mem::size_of::<Expr>() <= 88,
+            "Expr: {}",
+            std::mem::size_of::<Expr>()
+        );
+        assert!(
+            std::mem::size_of::<Stmt>() <= 152,
+            "Stmt: {}",
+            std::mem::size_of::<Stmt>()
+        );
+        assert!(
+            std::mem::size_of::<Pattern>() <= 72,
+            "Pattern: {}",
+            std::mem::size_of::<Pattern>()
         );
     }
 }
