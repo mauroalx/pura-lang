@@ -102,35 +102,42 @@ sized to `num_registers` or to a register-index magnitude** — a module that de
 `num_registers` (possible for a directly-constructed module) therefore cannot make the verifier
 allocate a huge frame. Per function with `I` instructions and `W` body-written registers
 (`W ≤ I`, and `W ≪ I` in practice): structural pass `O(I)`; CFG/reachability `O(I)` (successors ≤ 2);
-the fixpoint stores one map of ≤ `W` entries per instruction (`O(I·W)` space — **not** linear: the
-aggregate of the fixpoint states is `I × W`) and converges in `O(I·W)` meets, each `O(W)`, so time is
-`O(I·W²) ≤ O(I³)` worst case, **independent of `num_registers` and of how large any register index is**. All structures are **proportional to the code** (already in
+the fixpoint works on **basic blocks** and keeps a state only at each block's entry (`B` blocks: at most `B × W` entries
+retained, bounded by the retained-state budget below), processes each block on one working state, and meets block exit
+states into their successors; the read/type pass rebuilds each instruction's state by replaying its block. Time is
+`O(I)` per pass over straight-line code and `O(B·W)` per iteration over branching code, bounded by the work budget,
+**independent of `num_registers` and of how large any register index is**. All structures are **proportional to the code** (already in
 memory). Checked `base + argc` uses 64-bit arithmetic. This is the verifier's own **resource safety**,
 a *separate* concern from decoder **load limits** (see *Limit layers*). An explicit **verifier budget**
-(max instructions / fixpoint work, with a controlled `VerifyError` on exceed) is **implemented** as a
+(max instructions / fixpoint work / retained dataflow state, with a controlled `VerifyError` on exceed) is
+**implemented** as a
 configurable admissibility budget; its default thresholds are **ratified provisionally for M0**
-(revisable per milestone), **not** hard-coded here. Both have a **supported ceiling equal to the default**
-(`MAX_SUPPORTED_TOTAL_INSTRUCTIONS` = 4,194,304, `MAX_SUPPORTED_FIXPOINT_WORK` = 67,108,864): a configuration may lower
+(revisable per milestone), **not** hard-coded here. All three have a **supported ceiling equal to the default**
+(`MAX_SUPPORTED_TOTAL_INSTRUCTIONS` = 4,194,304, `MAX_SUPPORTED_FIXPOINT_WORK` = 67,108,864,
+`MAX_SUPPORTED_STATE_ENTRIES` = 4,194,304): a configuration may lower
 them, but a value above the ceiling is `VerifyError::UnsupportedLimit` before any module is examined — never clamped.
 The generic and metadata budgets L3, L5, L6, L7, L9 and L10 have supported ceilings equal to their defaults too
 (`MAX_SUPPORTED_DISTINCT_INSTANTIATIONS`, `MAX_SUPPORTED_TYPE_EXPR_NODES`, `MAX_SUPPORTED_FUNCTION_INSTANTIATIONS`,
 `MAX_SUPPORTED_SUBSTITUTION_WORK`, `MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK`, `MAX_SUPPORTED_GENERIC_METADATA_BYTES`),
 checked the same way. The VM's frame-register limit is a separate, run-time admission policy: the verifier does not
 restrict module validity by it.
-The ceilings bound the configuration, not the verifier's memory as such: retained analysis state grows with the work
-actually performed, up to the work budget.
+**Two dataflow budgets, each charged before what it pays for.** *Work* (`max_fixpoint_work`, module-wide): one unit per
+block visit, per instruction transferred (in the fixpoint and in the read/type pass), per edge and per worklist insertion,
+plus every register entry a state operation copies, shifts, materializes or compares. *Retained state*
+(`max_state_entries`, per function): the register entries of the block entry states — what a block wrote, when its exit
+state is first adopted by a successor (later adoptions share it), and the size of every state a join stores. The count
+never decreases while a function is verified, so it bounds the entries held at any time; the states are released when the
+function's verification ends. Temporary memory (one working state, the two sides of a join, the block tables) is
+proportional to the code and to the largest state, and its copies are charged as work.
 
-The per-instruction dataflow states are **persistent**: a state is a short chain of single-register changes over a
-sorted base, flattened into a new base every 32 changes, and cloning one is a reference-count bump. A straight-line
-instruction's state therefore shares its predecessor's instead of copying it, and a join materializes both sides and
-intersects them exactly as a plain map would. The contents of every state, the order of the analysis, the work charged
-and therefore every verdict are unchanged; only the memory retained for the states shrinks — on straight-line code by
-about the flattening interval. It stays quadratic in the function's length: every flattening copies all the registers
-written so far, and every instruction's state is kept until the function is verified, so straight-line code writing `N`
-registers retains about `N²/64` entries (measured: about 15 MB at 4,000 writes, 60 MB at 8,000, four times more at each
-doubling). The work budget is what bounds it: its charge counts the full state at every visit, which over-counts the
-work on straight-line code but stays close to the retained entries, and it refuses straight-line functions writing more
-than about 8,200 registers. The states remain keyed by the registers actually written, never by `num_registers`.
+The dataflow states are **persistent**: a state is a short chain of single-register changes over a sorted base,
+flattened into a new base every 32 changes, and cloning one is a reference-count bump. A block entry state shares its
+predecessor's exit state; a working state that no other state shares is updated in place (an insertion that would move
+more than 32 entries is chained instead, so the cost does not depend on the order in which registers are first written).
+Straight-line code therefore retains no state beyond its block entries and verifies in linear time and memory (measured:
+64,000 register writes in about 35 ms and a few megabytes). Branching code retains a state per block entry that a join
+changes or a flattening rebuilds, bounded by the retained-state budget. The states remain keyed by the registers
+actually written, never by `num_registers`.
 
 ## Native-contract binding and the execution boundary
 

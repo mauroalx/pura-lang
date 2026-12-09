@@ -27,6 +27,13 @@
   the verifier's ceilings; the closure analysis limits have supported ceilings.
 - **Faster dispatch.** The VM no longer copies each instruction before executing it, and ordinary execution does no
   step accounting.
+- **Bytecode verification by basic blocks.** The verifier keeps a dataflow state only at the entry of each basic block
+  and rebuilds the others by replaying the block, so the memory it holds no longer grows with the square of a
+  function's length: long straight-line functions, refused before (about 8,200 register writes), now verify in linear
+  time and memory. Its budgets are separate and charged before the work: `max_fixpoint_work` counts the work actually
+  done (block visits, transfers, joins, and every register entry copied, shifted or compared) and the new
+  `VerifyLimits::max_state_entries` bounds the retained states of one function (default and supported ceiling
+  4,194,304 entries).
 - **Smaller syntax trees.** Every list in the syntax tree (statements, parameters, arguments, fields, arms, patterns
   and the others) gives back its spare capacity when parsing finishes, so a program's tree no longer keeps room for
   elements it does not have. For code made of many small functions, the compiler's peak memory drops by about 30%.
