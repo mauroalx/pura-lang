@@ -23,8 +23,94 @@ pub struct NodeId(pub u32);
 #[derive(Clone, Debug)]
 pub struct Ident {
     pub id: NodeId,
-    pub name: String,
+    pub name: Name,
     pub span: Span,
+}
+
+/// The text of an identifier, shared by every occurrence of the same name in a file (the parser interns it), so an
+/// occurrence costs a pointer, not a copy of the text. It reads as a `str`.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Name(std::rc::Rc<str>);
+
+impl Name {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for Name {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Name {
+    fn from(s: &str) -> Self {
+        Name(std::rc::Rc::from(s))
+    }
+}
+
+impl From<String> for Name {
+    fn from(s: String) -> Self {
+        Name(std::rc::Rc::from(s))
+    }
+}
+
+impl From<Name> for std::rc::Rc<str> {
+    /// The shared text itself: no copy.
+    fn from(n: Name) -> std::rc::Rc<str> {
+        n.0
+    }
+}
+
+impl From<Name> for String {
+    fn from(n: Name) -> String {
+        n.0.to_string()
+    }
+}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Name {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Name {
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
 }
 
 /// Reference to a named type. Semantic validation is a later phase; the parser only records the name
@@ -33,7 +119,7 @@ pub struct Ident {
 /// (`Pair<Int, Opt<Bool>>`). Nested applications recurse through `args`.
 #[derive(Clone, Debug)]
 pub struct TypeRef {
-    pub name: String,
+    pub name: Name,
     /// Type arguments in type position (A1.3). Empty ⇒ non-generic. A bare type parameter use (`T`) is
     /// a `TypeRef` with `name = "T"` and no args; sema resolves it against the enclosing generic scope.
     pub args: Vec<TypeRef>,
@@ -66,7 +152,7 @@ impl TypeRef {
             return format!("fn({}) -> {}", ps, f.ret.render());
         }
         if self.args.is_empty() {
-            self.name.clone()
+            self.name.to_string()
         } else {
             let inner = self
                 .args

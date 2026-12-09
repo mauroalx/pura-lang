@@ -57,9 +57,9 @@ pub fn normalize(
     let mut segments = Vec::with_capacity(path.segments.len());
     for s in &path.segments {
         if !is_valid_segment(&s.name) {
-            return Err(PathError::InvalidSegment(s.name.clone()));
+            return Err(PathError::InvalidSegment(s.name.to_string()));
         }
-        segments.push(s.name.clone());
+        segments.push(s.name.to_string());
     }
     let importer_package = importer.package();
     let (package, full) = match &path.root {
@@ -69,13 +69,13 @@ pub fn normalize(
                 return Err(PathError::StdUnavailable);
             }
             if !is_valid_segment(&alias.name) {
-                return Err(PathError::InvalidSegment(alias.name.clone()));
+                return Err(PathError::InvalidSegment(alias.name.to_string()));
             }
             let target = input
                 .aliases
                 .get(&importer_package)
-                .and_then(|m| m.get(&alias.name))
-                .ok_or_else(|| PathError::UnknownAlias(alias.name.clone()))?;
+                .and_then(|m| m.get(alias.name.as_str()))
+                .ok_or_else(|| PathError::UnknownAlias(alias.name.to_string()))?;
             (target.clone(), segments)
         }
         PathRoot::Relative { dots } => {

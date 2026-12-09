@@ -98,6 +98,8 @@ struct Parser<'a> {
     toks: Vec<Token>,
     /// The decoded string literals ([`TokenKind::Str`] indexes them); each is moved out when its token is parsed.
     strings: Vec<String>,
+    /// Identifier texts already seen in this file, shared by every occurrence.
+    names: std::collections::HashSet<pura_ast::Name>,
     pos: usize,
     diags: &'a mut Diagnostics,
     /// Current nesting depth (recursive expressions/blocks).
@@ -130,6 +132,7 @@ impl<'a> Parser<'a> {
             sf,
             toks,
             strings,
+            names: std::collections::HashSet::new(),
             pos: 0,
             diags,
             depth: 0,
@@ -310,6 +313,16 @@ impl<'a> Parser<'a> {
         self.sf.src.get(lo..hi).unwrap_or_default().to_string()
     }
 
+    /// The shared text of identifier `name`: one allocation per distinct name in the file.
+    fn intern(&mut self, name: &str) -> pura_ast::Name {
+        if let Some(r) = self.names.get(name) {
+            return r.clone();
+        }
+        let r = pura_ast::Name::from(name);
+        self.names.insert(r.clone());
+        r
+    }
+
     /// The decoded value of string literal `index`, moved out (the parser reads each token once, in order).
     fn take_string(&mut self, index: u32) -> String {
         let slot = self.strings.get_mut(index as usize);
@@ -323,7 +336,11 @@ impl<'a> Parser<'a> {
             let name = self.ident_text(span);
             self.bump();
             let id = self.fresh();
-            Some(Ident { id, name, span })
+            Some(Ident {
+                id,
+                name: self.intern(&name),
+                span,
+            })
         } else {
             self.error(code, "identifier expected", self.peek_span());
             None
@@ -366,7 +383,7 @@ impl<'a> Parser<'a> {
                         if let ImportKind::Whole { alias } = &decl.kind {
                             let bound = alias.as_ref().or(decl.path.segments.last());
                             if let Some(a) = bound {
-                                self.aliases.push(a.name.clone());
+                                self.aliases.push(a.name.to_string());
                             }
                         }
                         imports.push(decl);
@@ -663,7 +680,7 @@ impl<'a> Parser<'a> {
                 (Vec::new(), start)
             };
             Some(TypeRef {
-                name,
+                name: self.intern(&name),
                 args,
                 func: None,
                 span,
@@ -705,7 +722,7 @@ impl<'a> Parser<'a> {
         let ret = self.parse_type()?;
         let span = start.to(ret.span);
         Some(TypeRef {
-            name: "fn".to_string(),
+            name: self.intern("fn"),
             args: Vec::new(),
             func: Some(Box::new(FnTypeRef {
                 params: exact(params),
@@ -1479,7 +1496,7 @@ impl<'a> Parser<'a> {
                     e,
                     Expr::Name(Ident {
                         id,
-                        name: String::new(),
+                        name: self.intern(""),
                         span,
                     }),
                 );
@@ -1506,7 +1523,7 @@ impl<'a> Parser<'a> {
                     e,
                     Expr::Name(Ident {
                         id,
-                        name: String::new(),
+                        name: self.intern(""),
                         span,
                     }),
                 );
@@ -1577,7 +1594,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
-                let ident = Ident { id, name, span };
+                let ident = Ident {
+                    id,
+                    name: self.intern(&name),
+                    span,
+                };
                 if matches!(self.peek(), TokenKind::ColonColon) {
                     self.bump(); // ::
                     if matches!(self.peek(), TokenKind::Lt) {
@@ -1817,7 +1838,11 @@ impl<'a> Parser<'a> {
                 }
                 let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
-                let ident = Ident { id, name, span };
+                let ident = Ident {
+                    id,
+                    name: self.intern(&name),
+                    span,
+                };
                 if matches!(self.peek(), TokenKind::LParen) {
                     self.bump(); // (
                     let mut subpatterns = Vec::new();

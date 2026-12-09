@@ -2155,7 +2155,7 @@ impl Analyzer {
                 u.program
                     .items
                     .iter()
-                    .map(|it| (modules::item_name(it).name.clone(), item_is_pub(it)))
+                    .map(|it| (modules::item_name(it).name.to_string(), item_is_pub(it)))
                     .collect()
             })
             .collect();
@@ -3178,7 +3178,7 @@ impl Analyzer {
         self.model.prelude_ctors.insert(id);
         let enum_name = Ident {
             id: variant.id,
-            name: self.generic_enums[geid as usize].name.clone(),
+            name: self.generic_enums[geid as usize].name.clone().into(),
             span: variant.span,
         };
         // The shorthand denotes the prelude enum by identity: the constructor path resolves this synthesized name
@@ -3213,9 +3213,12 @@ impl Analyzer {
                 variant,
                 args,
                 ..
-            } if type_args.is_empty() => {
-                (None, enum_name.name.clone(), variant.name.as_str(), args)
-            }
+            } if type_args.is_empty() => (
+                None,
+                enum_name.name.to_string(),
+                variant.name.as_str(),
+                args,
+            ),
             Expr::Call {
                 callee,
                 type_args,
@@ -3480,7 +3483,7 @@ impl Analyzer {
                         let fty = self.resolve_type(&fd.ty);
                         self.check_resource_position(fty, "a record field type", fd.ty.span);
                         seen.insert(fd.name.name.as_str());
-                        fields.push((fd.name.name.clone(), fty));
+                        fields.push((fd.name.name.to_string(), fty));
                     }
                     self.records[idx as usize].set_fields(fields);
                 }
@@ -3494,7 +3497,7 @@ impl Analyzer {
                         .generic_params
                         .iter()
                         .enumerate()
-                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .map(|(k, p)| (p.name.name.to_string(), k as u32))
                         .collect();
                     let encl_bounds = self.generic_records[gid as usize].params.clone();
                     let mut fields: Vec<(String, FieldTy)> = Vec::new();
@@ -3517,7 +3520,7 @@ impl Analyzer {
                             self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
                         self.check_field_resource_position(&fty, "a record field type", fd.ty.span);
                         seen.insert(fd.name.name.as_str());
-                        fields.push((fd.name.name.clone(), fty));
+                        fields.push((fd.name.name.to_string(), fty));
                     }
                     self.generic_records[gid as usize].set_fields(fields);
                 }
@@ -3548,7 +3551,7 @@ impl Analyzer {
                         }
                         seen.insert(v.name.name.as_str());
                         variants.push(EnumVariantDef {
-                            name: v.name.name.clone(),
+                            name: v.name.name.to_string(),
                             payloads,
                         });
                     }
@@ -3563,7 +3566,7 @@ impl Analyzer {
                         .generic_params
                         .iter()
                         .enumerate()
-                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .map(|(k, p)| (p.name.name.to_string(), k as u32))
                         .collect();
                     let encl_bounds = self.generic_enums[geid as usize].params.clone();
                     let mut variants: Vec<(String, Vec<FieldTy>)> = Vec::new();
@@ -3591,7 +3594,7 @@ impl Analyzer {
                             self.check_field_resource_position(t, "an enum payload type", p.span);
                         }
                         seen.insert(v.name.name.as_str());
-                        variants.push((v.name.name.clone(), payloads));
+                        variants.push((v.name.name.to_string(), payloads));
                     }
                     self.generic_enums[geid as usize].set_variants(variants);
                 }
@@ -3852,7 +3855,7 @@ impl Analyzer {
                     .generic_params
                     .iter()
                     .enumerate()
-                    .map(|(k, p)| (p.name.name.clone(), k as u32))
+                    .map(|(k, p)| (p.name.name.to_string(), k as u32))
                     .collect();
                 let param_types: Vec<FieldTy> = f
                     .params
@@ -3949,7 +3952,7 @@ impl Analyzer {
             let sym = self.fresh_symbol();
             self.model.symbols.push(SymbolInfo {
                 id: sym,
-                name: c.name.name.clone(),
+                name: c.name.name.to_string(),
                 ty,
                 kind: SymbolKind::Const,
                 scope: ScopeId(0),
@@ -4023,7 +4026,7 @@ impl Analyzer {
         self.current_generic_names = f
             .generic_params
             .iter()
-            .map(|p| p.name.name.clone())
+            .map(|p| p.name.name.to_string())
             .collect();
         // Open applications are body-scoped: start this body with a fresh open-application arena so
         // `Ty::OpenApp` indices (and their `Param(k)`) are scoped to this function's parameters.
@@ -4141,7 +4144,7 @@ impl Analyzer {
         if self
             .scopes
             .last()
-            .is_some_and(|s| s.bindings.contains_key(&ident.name))
+            .is_some_and(|s| s.bindings.contains_key(ident.name.as_str()))
         {
             self.error(
                 codes::REDECLARATION,
@@ -4153,7 +4156,7 @@ impl Analyzer {
         let sym = self.fresh_symbol();
         self.model.symbols.push(SymbolInfo {
             id: sym,
-            name: ident.name.clone(),
+            name: ident.name.to_string(),
             ty,
             kind,
             scope: scope_id,
@@ -4162,7 +4165,7 @@ impl Analyzer {
         });
         self.model.decls.insert(ident.id, sym);
         self.scopes.last_mut().expect("scope").bindings.insert(
-            ident.name.clone(),
+            ident.name.to_string(),
             Binding {
                 ty,
                 kind,
@@ -4833,7 +4836,7 @@ impl Analyzer {
             return FieldTy::Func(params, Box::new(ret));
         }
         if t.args.is_empty() {
-            if let Some(&k) = param_map.get(&t.name) {
+            if let Some(&k) = param_map.get(t.name.as_str()) {
                 return FieldTy::Param(k);
             }
             return FieldTy::Closed(self.resolve_type(t));
@@ -4943,7 +4946,7 @@ impl Analyzer {
                 arg: arg.clone(),
                 encl_bounds: encl_bounds.to_vec(),
                 span: t.args[i].span,
-                base_name: t.name.clone(),
+                base_name: t.name.to_string(),
                 position: i,
             });
         }
@@ -5020,7 +5023,7 @@ impl Analyzer {
                 .chain(std::iter::once(&f.ret))
                 .any(|a| Self::type_ref_mentions_param(a, param_map));
         }
-        (t.args.is_empty() && param_map.contains_key(&t.name))
+        (t.args.is_empty() && param_map.contains_key(t.name.as_str()))
             || t.args
                 .iter()
                 .any(|a| Self::type_ref_mentions_param(a, param_map))
@@ -6999,7 +7002,7 @@ impl Analyzer {
                     Some(t) => self.infer_expr_expecting(&fi.value, t),
                     None => self.infer_expr(&fi.value),
                 };
-                (fi.name.name.clone(), ty, fi.span)
+                (fi.name.name.to_string(), ty, fi.span)
             })
             .collect();
         // A1.3: a generic record literal (`Pair { … }` inferred, or `Pair::<Int,String> { … }` turbofish).
@@ -7535,7 +7538,7 @@ impl Analyzer {
             .get(idx as usize)?
             .variants()
             .iter()
-            .find(|v| v.name == variant.name)?
+            .find(|v| *v.name == *variant.name)?
             .payloads
             .get(i)
             .copied()
@@ -8792,7 +8795,7 @@ impl Analyzer {
                 return Ty::Error;
             }
             self.check_native_call(&callee.name, &sig, args, &arg_tys);
-            let nid = self.native_ids[&callee.name];
+            let nid = self.native_ids[callee.name.as_str()];
             self.model.calls.insert(call_id, Callable::Native(nid));
             self.model.calls.insert(callee.id, Callable::Native(nid));
             return self.native_ret_ty(&callee.name, sig.ret, callee.span);

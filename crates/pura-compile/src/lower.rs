@@ -2136,7 +2136,7 @@ impl<'a> Lowerer<'a> {
             });
         }
         let chunk = FunctionChunk {
-            name: name.map_or_else(|| "closure".to_string(), |n| n.name.clone()),
+            name: name.map_or_else(|| "closure".to_string(), |n| n.name.to_string()),
             arity: u16::try_from(params.len()).ok()?,
             num_registers: self.max_reg,
             kind: FunctionKind::ClosureBody,
@@ -2584,7 +2584,7 @@ impl<'a> Lowerer<'a> {
         let mut evaluated: Vec<(String, Reg)> = Vec::with_capacity(fields.len());
         for fi in fields {
             let r = self.lower_expr(&fi.value)?;
-            evaluated.push((fi.name.name.clone(), r));
+            evaluated.push((fi.name.name.to_string(), r));
         }
         // (2) Arrange the registers into DECLARATION order for the record's slots.
         // The first value given for a field is the one used; every field needs one. (Analysis has rejected
