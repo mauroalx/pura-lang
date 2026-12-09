@@ -27,6 +27,9 @@
   the verifier's ceilings; the closure analysis limits have supported ceilings.
 - **Faster dispatch.** The VM no longer copies each instruction before executing it, and ordinary execution does no
   step accounting.
+- **Smaller syntax trees.** Every list in the syntax tree (statements, parameters, arguments, fields, arms, patterns
+  and the others) gives back its spare capacity when parsing finishes, so a program's tree no longer keeps room for
+  elements it does not have. For code made of many small functions, the compiler's peak memory drops by about 30%.
 
 ### Fixed (A8)
 
@@ -42,6 +45,12 @@
   work budget before building it, and limits its depth to 512 pattern columns. A check over either limit is rejected
   with `semantic:E0054` (the message says which), never assumed exhaustive. Duplicate field and variant names are
   detected in linear time.
+- Fields and variants were found by name with a scan of the declaration, and code generation copied every field or
+  variant name of the declaration for each field access, record literal, enum constructor and `?`; checking a
+  non-generic record literal compared every initializer with every other one and with every declared field. Over wide
+  declarations this was quadratic: a literal of a 65,535-field record took about 11 s to check and 4 s to compile.
+  Each declaration now keeps its member names sorted, a lookup is a binary search that allocates nothing, and the
+  literal check is linear (about 0.04 s and 0.02 s for that record), with the same diagnostics in the same order.
 
 ### Added (A4 modules — EXPERIMENTAL Alpha)
 
