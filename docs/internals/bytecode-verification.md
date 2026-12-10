@@ -102,8 +102,8 @@ sized to `num_registers` or to a register-index magnitude** — a module that de
 `num_registers` (possible for a directly-constructed module) therefore cannot make the verifier
 allocate a huge frame. Per function with `I` instructions and `W` body-written registers
 (`W ≤ I`, and `W ≪ I` in practice): structural pass `O(I)`; CFG/reachability `O(I)` (successors ≤ 2);
-the fixpoint works on **basic blocks** and keeps a state only at each block's entry (`B` blocks: at most `B × W` entries
-retained, bounded by the retained-state budget below), processes each block on one working state, and meets block exit
+the fixpoint works on **basic blocks** and keeps a state only at each block's entry (`B` blocks: at most `B × W` entries,
+bounded by the state budget below), processes each block on one working state, and meets block exit
 states into their successors; the read/type pass rebuilds each instruction's state by replaying its block. Time is
 `O(I)` per pass over straight-line code and `O(B·W)` per iteration over branching code, bounded by the work budget,
 **independent of `num_registers` and of how large any register index is**. All structures are **proportional to the code** (already in
@@ -121,30 +121,48 @@ The generic and metadata budgets L3, L5, L6, L7, L9 and L10 have supported ceili
 `MAX_SUPPORTED_SUBSTITUTION_WORK`, `MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK`, `MAX_SUPPORTED_GENERIC_METADATA_BYTES`),
 checked the same way. The VM's frame-register limit is a separate, run-time admission policy: the verifier does not
 restrict module validity by it.
-**Two dataflow budgets, each charged before what it pays for.** *Work* (`max_fixpoint_work`, module-wide): one unit per
-block visit, per instruction transferred (in the fixpoint and in the read/type pass), per edge and per worklist insertion,
-plus every register entry a state operation copies, shifts, materializes, reallocates or compares. *Retained state*
-(`max_state_entries`, per function), counted in units of one register entry's size (16 bytes on 64-bit targets) and by
-**allocated** storage, not by logical entries: first the function's block tables (per instruction a state slot, three
-flags and a worklist position, 43 bytes on 64-bit targets, charged before any of them is allocated), then the storage of the block
-entry states — the capacity and nodes a block allocated, when its exit state is first adopted by a successor (later
-adoptions share it), and every state a join stores (stored with exactly its entries, however large its inputs). The
-count never decreases while a function is verified, so it bounds the storage held at any time; the states are released
-when the function's verification ends. Temporary memory (the working state, the two sides of a join being compared and
-its result before it is stored) is proportional to the largest state, and its copies are charged as work.
+**Two dataflow budgets, each charged before what it pays for.**
+
+- *Work* (`max_fixpoint_work`, module-wide) bounds time: one unit per block visit, per instruction transferred (in the
+  fixpoint and in the read/type pass), per edge and per worklist insertion, plus every register entry a state operation
+  copies, shifts, materializes, reallocates or compares. A join is charged before it starts for materializing both
+  states and walking their merge twice (once to count and compare its result, once to build it), and each parameter
+  register met with its declared type on one side costs one more unit, charged before the state is replaced.
+- *State storage* (`max_state_entries`, per function) bounds the storage of the dataflow states and block tables, in a
+  fixed accounting unit: one register entry (16 bytes on 64-bit targets), counted by **allocated capacity**, not by the
+  number of registers present.
+  - **Retained**, cumulatively: first the function's block tables (per instruction a state slot, three flags and a
+    worklist position, 43 bytes on 64-bit targets, charged before any of them is allocated); then the storage a block's
+    working state holds when its exit state is first adopted by a successor (later adoptions share it); then every state
+    a join stores, with exactly its entries. A replaced state stays counted, so the retained count is an upper bound of
+    the storage retained at any moment, not a measure of what is live.
+  - **Temporary**, checked on top of the retained count before it is allocated, and not added to it: a block's working
+    state (what it holds, plus what the next insertion allocates while it runs, including a grown buffer that coexists
+    with the old one); and, for a join, the working state not yet adopted, both states materialized, and the result
+    before it is allocated (counted first, then allocated with exactly its entries: no growth and no shrinking copy).
+
+  So the retained count plus the temporaries of the operation in progress never exceed the budget. It is an accounting
+  of the dataflow states and tables, not a limit on the process's memory: allocator overhead, the module itself and the
+  verifier's other structures (proportional to the code and bounded by `max_total_instructions`) are not counted, and
+  the work budget is not relied on to bound memory. Measured (64-bit Linux, glibc): for the stress shapes tried
+  (straight-line code, writes in decreasing register order, joins of large states with empty intersections, hundreds of
+  predecessors meeting one block), the verifier's live allocation peak stayed below 16 bytes per admitted unit.
 
 **Admission limits that follow** (default budgets): a single function of more than about 1.56 million instructions is
-refused by its block tables alone; a straight-line function otherwise needs only its tables; branching code that keeps
-producing new large states at its joins is refused when its retained storage reaches 4,194,304 units (64 MiB of entries);
-joins whose comparisons cost more than the work budget (for example thousands of joins each over thousands of live
-registers) are refused by the work charged before each join.
+refused by its block tables alone; a straight-line function needs its tables plus its working state (one entry per
+register it writes, with up to half again of spare capacity), so a function writing a million distinct registers is
+refused; branching code that keeps producing new large states at its joins is refused when its retained storage
+reaches 4,194,304 units (64 MiB of entries); joins whose comparisons cost more than the work budget (for example
+thousands of joins each over thousands of live registers) are refused by the work charged before each join. Compiled
+programs use at most a few thousand registers per function, so for them the tables are the binding limit.
 
 The dataflow states are **persistent**: a state is a short chain of single-register changes over a sorted base,
 flattened into a new base every 32 changes, and cloning one is a reference-count bump. A block entry state shares its
 predecessor's exit state; a working state that no other state shares is updated in place (an insertion that would move
 more than 32 entries is chained instead, so the cost does not depend on the order in which registers are first written).
-Straight-line code therefore retains no state beyond its block entries and verifies in linear time and memory (measured:
-64,000 register writes in about 35 ms and a few megabytes). Branching code retains a state per block entry that a join
+A flattening frees the chain it replaces when no other state shares it, so a working state holds about one base, however
+many flattenings it went through. Straight-line code therefore retains no state beyond its block entries and verifies in
+linear time and memory (measured: 64,000 register writes in about 35 ms and a few megabytes). Branching code retains a state per block entry that a join
 changes or a flattening rebuilds; flattenings along chains of short blocks over many live registers retain about one
 base per 32 writes, all charged to the retained-state budget. The states remain keyed by the registers
 actually written, never by `num_registers`.

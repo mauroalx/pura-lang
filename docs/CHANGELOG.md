@@ -32,9 +32,12 @@
   function's length: long straight-line functions, refused before (about 8,200 register writes), now verify in linear
   time and memory. Its budgets are separate and charged before the work: `max_fixpoint_work` counts the work actually
   done (block visits, transfers, joins, and every register entry copied, shifted or compared) and the new
-  `VerifyLimits::max_state_entries` bounds the retained storage of one function — its block tables and the allocated
-  capacity of its block entry states, in units of one register entry (default and supported ceiling 4,194,304, 64 MiB);
-  a join stores its result with exactly its entries. `MAX_SUPPORTED_STATE_ENTRIES` is exported with the other
+  `VerifyLimits::max_state_entries` bounds the storage of one function's dataflow states and block tables, by allocated
+  capacity, in units of one register entry (default and supported ceiling 4,194,304, 64 MiB of entries): what is
+  retained (the tables, the block entry states) counted cumulatively, plus the temporaries of the operation in progress
+  (the working state of a block, the states a join compares and its result), each checked before it is allocated. A
+  join counts its result before allocating it and stores it with exactly its entries. This is an accounting of the
+  verifier's states, not a limit on the process's memory. `MAX_SUPPORTED_STATE_ENTRIES` is exported with the other
   ceilings.
 - **Fewer registers and instructions.** A field-path assignment loads and writes back each prefix of its path once
   (a 300-link path needed 45,152 registers and now 601), chains of operators and field accesses reuse their
