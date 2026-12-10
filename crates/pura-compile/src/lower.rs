@@ -5005,6 +5005,101 @@ mod tests {
         }
     }
 
+    /// The smallest type-expression node budget (`nodes`) or L7 work budget (otherwise) `src` lowers within.
+    fn least_budget(src: &str, nodes: bool) -> u64 {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        let full_nodes =
+            u64::from(pura_sema::generics::GenericsLimits::DEFAULT.max_type_expr_nodes);
+        let fits = |b: u64| {
+            !lower_module_with_budgets(
+                &parsed.program,
+                &model,
+                &consts,
+                "t.pr",
+                DEFAULT_DIAGNOSTIC_BUDGET,
+                LowerBudgets {
+                    max_type_expr_nodes: if nodes { b } else { full_nodes },
+                    l7: if nodes { l7_remaining(&model) } else { b },
+                    max_instructions: 1 << 22,
+                },
+            )
+            .0
+            .diagnostics
+            .has_errors()
+        };
+        let (mut lo, mut hi) = (
+            0u64,
+            if nodes {
+                full_nodes
+            } else {
+                l7_remaining(&model)
+            },
+        );
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if fits(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn nested_closures_in_a_nest_lowered_again_are_charged_once() {
+        // Two levels of closures, each calling generic functions on nested records, inside a loop of a function past
+        // the guard (lowered twice); and the same program with its loop constants replaced by a variable (lowered
+        // once). Their type-expression node and L7 work needs must be equal.
+        let program = |constants: bool| {
+            let k = |c: i64| {
+                if constants {
+                    c.to_string()
+                } else {
+                    "one".to_string()
+                }
+            };
+            let mut s = String::from(
+                "record Box<T> { v: T }\nfn id<T>(x: T) -> T { return x }\nfn main() {\n    var x = 0\n    var i = 0\n    var one = 1\n",
+            );
+            for n in 0..300 {
+                s += &format!("    let v{n} = {n}\n");
+            }
+            s += "    while i < one {\n";
+            s += "        let outer = fn(a: Int) -> Int {\n";
+            s += "            let inner = fn(b: Int) -> Box<Box<Int>> { return id::<Box<Box<Int>>>(Box::<Box<Int>> { v: Box::<Int> { v: b } }) }\n";
+            s += "            return id::<Box<Int>>(inner(a).v).v\n        }\n";
+            s += "        x = x + id::<Box<Box<Int>>>(Box::<Box<Int>> { v: Box::<Int> { v: one } }).v.v\n";
+            for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+                s += &format!("        x = outer(x) + {}\n", k(c));
+            }
+            s += "        i = i + one\n    }\n    print(x + v299)\n}\n";
+            s
+        };
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        let relowered = lower(&program(true));
+        assert!(
+            !relowered.diagnostics.has_errors(),
+            "{:?}",
+            relowered.diagnostics
+        );
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 1);
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        assert!(!lower(&program(false)).diagnostics.has_errors());
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 0);
+        for nodes in [true, false] {
+            let (a, b) = (
+                least_budget(&program(true), nodes),
+                least_budget(&program(false), nodes),
+            );
+            assert!(a > 0, "nodes={nodes}: {a} {b}");
+            assert_eq!(a, b, "nodes={nodes}");
+        }
+    }
+
     /// The smallest type-expression node budget `src` lowers within.
     fn least_node_budget(src: &str) -> u64 {
         let (_, parsed) = pura_parser::parse_source("t.pr", src);
