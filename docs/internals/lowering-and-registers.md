@@ -86,8 +86,11 @@ A frame-relative stack allocator, without liveness analysis:
   outermost loop of a nest this way makes the function need more registers than it needed before the
   nest and more than 256, the nest is lowered again without loading constants before its loops. So a
   function never needs more than `max(256, the registers it needs without loop constants)`, and a frame
-  limit of at least 256 registers never refuses a function because of them (each nest is lowered at
-  most twice; the second lowering discards the first one's code, closures and instruction charges).
+  limit of at least 256 registers never refuses a function because of them. Only a nest that loaded
+  constants is lowered again, and only once: the second lowering discards the first one's code, type
+  entries and charges (instructions, type-expression nodes, type-analysis work) and reuses the closure
+  bodies the first one lowered, so every closure body is lowered once and the work stays linear in the
+  program's size however deeply closures and loops nest.
 - `num_registers` is the high-water mark — the register-window size the VM will reserve per frame.
 - Liveness-based reuse of locals / coloring is a **future optimization `[OF]`**; other constants are
   deduplicated by the pool and loaded at each use.

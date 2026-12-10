@@ -26,7 +26,8 @@
 //! ([`RegMap::fresh`], [`RegMap::take_fresh`]): the capacity of every base and every node it created, in units of one
 //! entry, less what a flattening frees (the chain it replaces, when no other state shares it). It never
 //! underestimates what the map holds, provided the state it was cloned from stays alive while it is changed (the
-//! verifier keeps every block entry state until the function is verified). The map is keyed by the register numbers actually written, never by a register count or magnitude, so its size stays
+//! verifier changes a working state only while the block entry state it was cloned from is held, unchanged, by the
+//! table of entry states: joins replace entry states only after the block's last insertion). The map is keyed by the register numbers actually written, never by a register count or magnitude, so its size stays
 //! proportional to the code.
 
 use std::rc::Rc;

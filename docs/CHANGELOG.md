@@ -45,8 +45,9 @@
   into its local directly instead of being copied (no copy for `let x = 1` or `i = i + 1`). Programs that ran before
   produce the same output; programs refused before for their frame size may now run. A `while` loop loads its
   scalar constants once before it instead of at every iteration (a nested loop reuses its enclosing loops'
-  constants; a loop nest whose function would need more than 256 registers because of them, and more than without
-  them, is compiled without). Under `--max-steps` a program usually executes
+  constants; a loop nest that would raise its function's register count past both 256 and what the function needed before
+  the nest is compiled again without them, so a function never needs more than the larger of 256 and what it needs
+  without them). Under `--max-steps` a program usually executes
   fewer instructions and so takes fewer steps; a loop that runs zero times takes up to 8 more (its constant loads).
 - **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
   a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy

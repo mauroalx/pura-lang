@@ -508,8 +508,9 @@ pub struct VerifyLimits {
     pub max_total_instructions: u64,
     /// Maximum dataflow work units across all functions: one per block visit, instruction transfer (in the fixpoint
     /// and the read/type pass), edge and worklist insertion, plus every register entry a state operation copies,
-    /// shifts, materializes or compares, and one per parameter register a join meets with its declared type, each
-    /// charged before it is done. At most [`MAX_SUPPORTED_FIXPOINT_WORK`] (the
+    /// shifts, materializes or compares, each charged before it is done, and one per parameter register a join meets
+    /// with its declared type, charged after the join's counting walk (paid for in advance) and before the join
+    /// replaces any state or allocates its result. At most [`MAX_SUPPORTED_FIXPOINT_WORK`] (the
     /// default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_fixpoint_work: u64,
     /// Maximum dataflow state storage per function, in units of one register entry's size (16 bytes on 64-bit
@@ -2913,8 +2914,8 @@ fn block_table_entries(n: usize) -> u64 {
 ///     state a join stores (its node and exactly its entries). A state that is replaced stays counted (the count never
 ///     decreases), so the count is an upper bound of the storage retained at any time, not the storage live now;
 ///   - **temporary**, checked on top of the retained count before it is allocated and not added to it: a block's
-///     working state (what it has allocated so far, a cumulative count, plus what the next insertion allocates while it
-///     runs), and a join's materialized sides and result.
+///     working state (the storage it allocated and still holds, plus what the next insertion allocates while it runs),
+///     and a join's materialized sides and result. A failure of either is `ResourceLimitExceeded` with the same label.
 ///
 ///   So the retained count plus the temporaries of the operation in progress never exceed `max_state_entries`. This
 ///   is an accounting of the dataflow states and block tables in fixed units; it is not a limit on the process's

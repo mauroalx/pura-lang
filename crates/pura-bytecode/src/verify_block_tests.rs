@@ -260,8 +260,8 @@ fn tables(n: u64) -> u64 {
 
 /// The contract's growth of a working state that appends `n` registers from empty: a first write creates a one-entry
 /// base (a node and 1 entry); a full base grows by half again, at least 4, and while it grows its old and new buffers
-/// coexist. Returns (the largest storage held at once, counting every buffer allocated so far as the contract's
-/// cumulative count does, plus the new buffer; the final capacity).
+/// coexist. Returns (the largest storage held at once: the node and the current capacity, plus the new buffer while it
+/// is being grown; the final capacity).
 fn appended_peak(n: u64) -> (u64, u64) {
     let node = crate::regmap::node_entries::<AbsTy>() as u64;
     let (mut len, mut cap, mut fresh) = (1u64, 1u64, node + 1);

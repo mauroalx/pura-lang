@@ -155,7 +155,10 @@ register it writes, with up to half again of spare capacity), so a function writ
 refused; branching code that keeps producing new large states at its joins is refused when its retained storage
 reaches 4,194,304 units (64 MiB of entries); joins whose comparisons cost more than the work budget (for example
 thousands of joins each over thousands of live registers) are refused by the work charged before each join. Compiled
-programs use at most a few thousand registers per function, so for them the tables are the binding limit.
+programs use at most a few thousand registers per function, which keeps each state small; a long function whose
+branches keep changing the types of many live registers can still reach the state budget before its tables do (for
+example about a thousand live registers and a few thousand joins that each store a new state). Storage failures,
+retained or temporary, are reported as `ResourceLimitExceeded { what: "retained dataflow state" }`.
 
 The dataflow states are **persistent**: a state is a short chain of single-register changes over a sorted base,
 flattened into a new base every 32 changes, and cloning one is a reference-count bump. A block entry state shares its
