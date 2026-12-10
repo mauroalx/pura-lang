@@ -4826,6 +4826,16 @@ mod tests {
         // Past the guard: the nest was lowered a second time, without loop constants.
         let main = &full.module.functions[0];
         assert!(main.num_registers > HOIST_FRAME_GUARD);
+        // Exactly `main` and the one closure: the first lowering's closure body was discarded with its code, and the
+        // closure kept is the one the kept code creates.
+        assert_eq!(full.module.functions.len(), 2);
+        assert!(main.code.iter().any(|i| matches!(
+            i,
+            pura_bytecode::Instr::MakeClosure {
+                func: pura_bytecode::FuncIdx(1),
+                ..
+            }
+        )));
         let n = total_instructions(&full.module);
         let fits = lower_instr_budget(&src, n);
         assert!(!fits.diagnostics.has_errors(), "{:?}", fits.diagnostics);
