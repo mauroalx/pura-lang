@@ -124,3 +124,13 @@ fn cleanups_and_failures_keep_their_order_and_leave_bindings_unchanged() {
         "{err}"
     );
 }
+
+#[test]
+fn a_nested_loops_constants_are_forgotten_when_it_ends() {
+    // The inner loop's constants (`1`, `5`) are loaded before it into registers released when it ends; `a` and `b`
+    // then take those registers. The `5` used afterwards must be the outer loop's own, not the released register.
+    assert_eq!(
+        ok("fn main() {\n    var i = 0\n    var t = 0\n    while i < 2 {\n        var j = 0\n        while j < 1 {\n            j = j + 5\n        }\n        let a = 100\n        let b = 200\n        t = t + a + b + 5\n        i = i + 1\n    }\n    print(t)\n}\n"),
+        "610\n"
+    );
+}

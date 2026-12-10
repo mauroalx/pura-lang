@@ -499,8 +499,7 @@ fn writes_that_would_shift_the_state_are_charged_for_what_they_do() {
 
 #[test]
 fn every_join_is_charged_for_the_states_it_compares() {
-    // The same 30 diamonds over 40 or 80 live registers: each join compares both incoming states, so 40 more live
-    // registers cost at least 30 joins x 40 entries more work (the loads that initialize them cost only 40 x 3).
+    // The same 30 diamonds over 40 or 80 live registers (the loads that initialize them cost only a few units each).
     let need = |m: &BytecodeModule| {
         let mut lo = 0u64;
         let mut hi = 1u64 << 24;
@@ -522,6 +521,8 @@ fn every_join_is_charged_for_the_states_it_compares() {
         }
         lo
     };
+    // Each join materializes both incoming states and builds and compares this side's canonical form: 40 more live
+    // registers cost at least 2 x (40 + 40) more work per join.
     let (small, large) = (need(&diamonds(40, 30)), need(&diamonds(80, 30)));
-    assert!(large - small >= 30 * 40, "{small} -> {large}");
+    assert!(large - small >= 30 * 2 * (40 + 40), "{small} -> {large}");
 }
