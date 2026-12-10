@@ -36,6 +36,12 @@
   capacity of its block entry states, in units of one register entry (default and supported ceiling 4,194,304, 64 MiB);
   a join stores its result with exactly its entries. `MAX_SUPPORTED_STATE_ENTRIES` is exported with the other
   ceilings.
+- **Fewer registers and instructions.** A field-path assignment loads and writes back each prefix of its path once
+  (a 300-link path needed 45,152 registers and now 601), chains of operators and field accesses reuse their
+  temporaries (a 200-operand sum needs 3 registers instead of 200), and a value computed by one instruction is written
+  into its local directly instead of being copied (no copy for `let x = 1` or `i = i + 1`). Programs that ran before
+  produce the same output; programs refused before for their frame size may now run, and a program under
+  `--max-steps` executes fewer instructions and so takes fewer steps.
 - **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
   a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
   of every character of the source. Rare large syntax-tree payloads are boxed (an expression is 80 bytes instead of
