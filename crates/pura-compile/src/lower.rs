@@ -1098,6 +1098,8 @@ struct Lowerer<'a> {
     end_label: Option<usize>,
     /// The last position taken as a jump target by [`Lowerer::here`] (a loop header, for a backward jump).
     label_at: std::cell::Cell<Option<usize>>,
+    /// Scalar constants of the enclosing loops, each loaded once before its loop into a register reserved for it.
+    hoisted: Vec<(Const, Reg)>,
     /// The cleanup entries registered in the scopes being lowered (outermost scope first), each entry's fallibility —
     /// the static mirror of the verifier's cleanup shape.
     cleanup: Vec<Vec<bool>>,
@@ -1143,6 +1145,7 @@ impl<'a> Lowerer<'a> {
             diags: Diagnostics::new(),
             end_label: None,
             label_at: std::cell::Cell::new(None),
+            hoisted: Vec::new(),
             cleanup: Vec::new(),
             fn_ret: None,
         }
@@ -1891,6 +1894,16 @@ impl<'a> Lowerer<'a> {
                 Some(())
             }
             Stmt::While { cond, body, span } => {
+                // The scalar constants the loop uses are loaded once, before it, into registers reserved until the
+                // enclosing block ends; inside the loop they are read from there instead of being loaded at every
+                // iteration (loading a scalar constant cannot fail and its value cannot change).
+                let mark = self.hoisted.len();
+                for c in loop_constants(cond, body) {
+                    let r = self.alloc_local();
+                    let k = self.pool.intern(c.clone());
+                    self.emit(Instr::LoadConst { dst: r, k }, *span);
+                    self.hoisted.push((c, r));
+                }
                 let loop_start = self.here();
                 let rc = self.lower_expr(cond)?;
                 let jf = self.emit_jump_if_false(rc, *span);
@@ -1899,6 +1912,7 @@ impl<'a> Lowerer<'a> {
                 self.emit(Instr::Jump { target: loop_start }, *span);
                 let end = self.here();
                 self.patch(jf, end);
+                self.hoisted.truncate(mark);
                 Some(())
             }
         }
@@ -3038,6 +3052,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn load_const(&mut self, c: Const, span: Span) -> Option<Reg> {
+        if let Some(&(_, r)) = self.hoisted.iter().rev().find(|(h, _)| *h == c) {
+            return Some(r);
+        }
         let k = self.pool.intern(c);
         let dst = self.alloc_temp();
         self.emit(Instr::LoadConst { dst, k }, span);
@@ -3092,6 +3109,103 @@ impl<'a> Lowerer<'a> {
         };
         Some(instr)
     }
+}
+
+/// The most constants loaded before one loop.
+const MAX_LOOP_CONSTANTS: usize = 8;
+
+/// The distinct scalar constants (`Int`, `Float`, `Bool` literals) a `while` loop's condition and body use, in order of
+/// first use, at most [`MAX_LOOP_CONSTANTS`]. Nested loops are not searched (they load their own) and neither are
+/// closures (their bodies are other functions). The walk uses an explicit stack: expressions may be deeply nested.
+fn loop_constants(cond: &Expr, body: &Block) -> Vec<Const> {
+    enum Node<'a> {
+        E(&'a Expr),
+        S(&'a Stmt),
+        B(&'a Block),
+    }
+    let mut found: Vec<Const> = Vec::new();
+    let mut stack = vec![Node::B(body), Node::E(cond)];
+    while let Some(n) = stack.pop() {
+        if found.len() == MAX_LOOP_CONSTANTS {
+            break;
+        }
+        match n {
+            Node::B(b) => stack.extend(b.stmts.iter().rev().map(Node::S)),
+            Node::S(st) => match st {
+                Stmt::Binding { init, .. } => stack.push(Node::E(init)),
+                Stmt::Assign { value, .. } => stack.push(Node::E(value)),
+                Stmt::SetField { target, value, .. } => {
+                    stack.push(Node::E(value));
+                    stack.push(Node::E(target));
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } => {
+                    if let Some(e) = else_branch {
+                        match &**e {
+                            pura_ast::ElseBranch::Block(b) => stack.push(Node::B(b)),
+                            pura_ast::ElseBranch::If(s) => stack.push(Node::S(s)),
+                        }
+                    }
+                    stack.push(Node::B(then_block));
+                    stack.push(Node::E(cond));
+                }
+                Stmt::Return { value: Some(v), .. } => stack.push(Node::E(v)),
+                Stmt::Expr(e) => stack.push(Node::E(e)),
+                // Nested loops load their own constants; the others hold no expression evaluated here.
+                _ => {}
+            },
+            Node::E(e) => {
+                let c = match e {
+                    Expr::Int { value, .. } => Some(Const::Int(*value)),
+                    Expr::Float { value, .. } => Some(Const::Float(FloatBits::from_f64(*value))),
+                    Expr::Bool { value, .. } => Some(Const::Bool(*value)),
+                    _ => None,
+                };
+                if let Some(c) = c {
+                    if !found.contains(&c) {
+                        found.push(c);
+                    }
+                    continue;
+                }
+                match e {
+                    Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(Node::E(expr)),
+                    Expr::Binary { lhs, rhs, .. } => {
+                        stack.push(Node::E(rhs));
+                        stack.push(Node::E(lhs));
+                    }
+                    Expr::Field { base, .. } => stack.push(Node::E(base)),
+                    Expr::Call { args, .. } | Expr::EnumCtor { args, .. } => {
+                        stack.extend(args.iter().rev().map(Node::E));
+                    }
+                    Expr::Apply { callee, args, .. } => {
+                        stack.extend(args.iter().rev().map(Node::E));
+                        stack.push(Node::E(callee));
+                    }
+                    Expr::RecordLit { fields, .. } => {
+                        stack.extend(fields.iter().rev().map(|f| Node::E(&f.value)));
+                    }
+                    Expr::Match {
+                        scrutinee, arms, ..
+                    } => {
+                        for a in arms.iter().rev() {
+                            match &a.body {
+                                pura_ast::MatchBody::Expr(x) => stack.push(Node::E(x)),
+                                pura_ast::MatchBody::Block(b) => stack.push(Node::B(b)),
+                            }
+                        }
+                        stack.push(Node::E(scrutinee));
+                    }
+                    // Closures are other functions; names, strings and generic names are not scalar literals.
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Whether the copy of `src` into `dst` at position `here` may be replaced by redirecting the previous instruction's
@@ -3527,6 +3641,37 @@ mod tests {
             !f.code.iter().any(|i| matches!(i, Instr::Move { .. })),
             "code: {:?}",
             f.code
+        );
+    }
+
+    #[test]
+    fn a_loop_loads_its_scalar_constants_once_before_it() {
+        // The loop body (from the loop's condition to its back edge) loads no constant: `3`, `7` and `1` are loaded
+        // before the loop. With ten distinct constants (`2`, `10` … `80`, `1`, in order of first use), the first eight
+        // are loaded before the loop and `80` and `1` stay in the body.
+        let body_loads = |src: &str| {
+            let r = lower(src);
+            assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+            let code = &r.module.function(FuncIdx(0)).unwrap().code;
+            let back = code
+                .iter()
+                .rposition(|i| matches!(i, Instr::Jump { .. }))
+                .expect("a back edge");
+            let Instr::Jump { target } = code[back] else {
+                unreachable!()
+            };
+            code[target.0 as usize..back]
+                .iter()
+                .filter(|i| matches!(i, Instr::LoadConst { .. }))
+                .count()
+        };
+        assert_eq!(
+            body_loads("fn main() {\n  var i = 0\n  var s = 0\n  while i < 3 {\n    s = s + i % 7\n    i = i + 1\n  }\n  print(s)\n}"),
+            0
+        );
+        assert_eq!(
+            body_loads("fn main() {\n  var i = 0\n  var s = 0\n  while i < 2 {\n    s = s + 10 + 20 + 30 + 40 + 50 + 60 + 70 + 80\n    i = i + 1\n  }\n  print(s)\n}"),
+            2
         );
     }
 
