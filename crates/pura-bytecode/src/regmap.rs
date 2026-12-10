@@ -1,22 +1,51 @@
 //! A persistent sparse map from register indices to abstract values, for the verifier's dataflow states.
 //!
-//! The verifier keeps one abstract frame state per reachable instruction for the whole analysis of a function. On
-//! straight-line code, each state is its predecessor's plus one register, so storing every state as an independent
-//! map retains memory quadratic in the function's length. A [`RegMap`] shares structure instead: a state is a chain
-//! of single-register changes (`Delta` nodes) over a sorted base vector, and a clone is a reference-count bump. A
-//! chain is flattened into a new base after [`FLATTEN_AFTER`] changes, which bounds both the length of a lookup and the
-//! depth of a chain (so dropping one never recurses deeply). Every flattening copies all the registers written so far,
-//! so the retained memory stays quadratic in the length of straight-line code, smaller by about [`FLATTEN_AFTER`] / 2. A join ([`RegMap::meet_into`]) materializes both sides and
-//! meets them over effective states: a register absent from a map stands for its baseline value if it has one (for the
-//! verifier, a parameter register and its declared type), and for "absent" otherwise. So a register without a baseline
-//! that is present on one side only is dropped (an intersection), while a register with a baseline that is present on
-//! one side only is met with that baseline. The map is keyed by the register numbers actually written, never by a
-//! register count or magnitude, so its size stays proportional to the code.
+//! The verifier analyzes a function by basic blocks: it keeps a state only at the entry of each block, processes the
+//! instructions of a block on one transient working state, and stores exit states into the entries of the successor
+//! blocks (the read/type pass rebuilds the state of every instruction by replaying its block). A [`RegMap`] is that
+//! state: a chain of single-register changes (`Delta` nodes) over a sorted base vector; a clone is a reference-count
+//! bump, so a block's entry state and its working state share their structure.
+//!
+//! - A **uniquely owned** base (the working state, once it no longer shares anything) is updated in place, growing by
+//!   an explicit policy (half again, at least 4 entries) when full; an insertion that would move more than
+//!   [`FLATTEN_AFTER`] entries is chained instead, so the cost does not depend on the order of the writes.
+//! - A **shared** state is changed by chaining; after [`FLATTEN_AFTER`] changes the chain is flattened into a new,
+//!   uniquely owned base (one copy, with room for the change that caused it). This bounds a lookup's length and a
+//!   chain's depth (dropping one never recurses deeply).
+//! - A **join** ([`RegMap::meet_into`]) materializes both sides and meets them over effective states: a register absent
+//!   from a map stands for its baseline value if it has one (for the verifier, a parameter register and its declared
+//!   type), and for "absent" otherwise; a register without a baseline present on one side only is dropped (an
+//!   intersection). A changed result is stored with exactly its entries, however large the inputs were.
+//!
+//! Every cost is known before the operation ([`RegMap::insert_cost`], [`RegMap::meet_cost`]), and the storage a map
+//! allocates is counted as it is allocated ([`RegMap::take_fresh`]): the capacity of every base and every node, in
+//! units of one entry, so what a stored state retains is what is charged for it. Straight-line code keeps one
+//! growing working state and retains nothing beyond its block entries; branching code retains the states of its block
+//! entries, including bases rebuilt by flattenings along chains of blocks, all charged. The map is keyed by the
+//! register numbers actually written, never by a register count or magnitude, so its size stays proportional to the
+//! code.
 
 use std::rc::Rc;
 
 /// The most changes a chain holds before it is flattened into a new base vector.
 pub(crate) const FLATTEN_AFTER: u32 = 32;
+
+/// The size of one register entry: the unit in which retained state is counted.
+pub(crate) fn entry_bytes<V>() -> usize {
+    std::mem::size_of::<(u32, V)>().max(1)
+}
+
+/// One allocated node (its reference counts and the node itself), in entries (rounded up): what a delta costs, and
+/// what a base costs on top of its entries.
+pub(crate) fn node_entries<V>() -> usize {
+    (2 * std::mem::size_of::<usize>() + std::mem::size_of::<Node<V>>()).div_ceil(entry_bytes::<V>())
+}
+
+/// The capacity a full base grows to: half again, at least four entries (an explicit policy, so the growth is known
+/// before it happens).
+pub(crate) fn grown(capacity: usize) -> usize {
+    capacity + (capacity / 2).max(4)
+}
 
 enum Node<V> {
     /// A complete state: entries sorted by register, each register once.
@@ -34,8 +63,9 @@ enum Node<V> {
 pub(crate) struct RegMap<V> {
     node: Option<Rc<Node<V>>>,
     len: usize,
-    /// Entries this map has allocated since it was created, cloned or last asked ([`RegMap::take_fresh`]): what storing
-    /// it would newly retain beyond the state it was cloned from.
+    /// Storage this map has allocated since it was created, cloned or last asked ([`RegMap::take_fresh`]), in entries:
+    /// the allocated capacity of new bases and every new node, what storing it would newly retain beyond the state it
+    /// was cloned from.
     fresh: usize,
 }
 
@@ -87,7 +117,13 @@ impl<V: Copy + PartialEq> RegMap<V> {
                     match entries.binary_search_by_key(&r, |e| e.0) {
                         Ok(_) => 1,
                         Err(i) if entries.len() - i <= FLATTEN_AFTER as usize => {
-                            1 + (entries.len() - i) as u64
+                            // A full base is reallocated first: every entry is copied once.
+                            let regrow = if entries.len() == entries.capacity() {
+                                entries.len() as u64
+                            } else {
+                                0
+                            };
+                            1 + (entries.len() - i) as u64 + regrow
                         }
                         // Chained (see `insert`): a base has no chain, so this change does not flatten.
                         Err(_) => 1,
@@ -142,9 +178,13 @@ impl<V: Copy + PartialEq> RegMap<V> {
                     return;
                 }
                 Err(i) if entries.len() - i <= FLATTEN_AFTER as usize => {
+                    if entries.len() == entries.capacity() {
+                        let before = entries.capacity();
+                        entries.reserve_exact(grown(before) - entries.len());
+                        self.fresh += entries.capacity() - before;
+                    }
                     entries.insert(i, (r, v));
                     self.len += 1;
-                    self.fresh += 1;
                     return;
                 }
                 Err(_) => {}
@@ -157,11 +197,12 @@ impl<V: Copy + PartialEq> RegMap<V> {
         };
         let next = match self.node.take() {
             None => {
-                self.fresh += 1;
-                Node::Base(vec![(r, v)])
+                let entries = vec![(r, v)];
+                self.fresh += node_entries::<V>() + entries.capacity();
+                Node::Base(entries)
             }
             Some(parent) if depth + 1 < FLATTEN_AFTER => {
-                self.fresh += 1;
+                self.fresh += node_entries::<V>();
                 Node::Delta {
                     reg: r,
                     val: v,
@@ -170,12 +211,13 @@ impl<V: Copy + PartialEq> RegMap<V> {
                 }
             }
             Some(parent) => {
-                let mut entries = materialize(&parent);
+                // Room for this change is reserved with the copy, so the insertion never reallocates it.
+                let mut entries = materialize(&parent, 1);
                 match entries.binary_search_by_key(&r, |e| e.0) {
                     Ok(i) => entries[i].1 = v,
                     Err(i) => entries.insert(i, (r, v)),
                 }
-                self.fresh += entries.len();
+                self.fresh += node_entries::<V>() + entries.capacity();
                 Node::Base(entries)
             }
         };
@@ -187,7 +229,15 @@ impl<V: Copy + PartialEq> RegMap<V> {
 
     /// The entries, sorted by register.
     fn entries(&self) -> Vec<(u32, V)> {
-        self.node.as_deref().map_or_else(Vec::new, materialize)
+        self.node
+            .as_deref()
+            .map_or_else(Vec::new, |n| materialize(n, 0))
+    }
+
+    /// The work [`RegMap::meet_into`] of `incoming` into a state `self` may do, known before it is done: both sides
+    /// materialized, the result built from them, and this side's canonical form built and compared.
+    pub(crate) fn meet_cost(&self, incoming: &Self) -> u64 {
+        1 + 2 * (self.materialize_cost() + incoming.materialize_cost()) + self.len as u64
     }
 
     /// Meets `incoming` into `slot` over **effective** states. A register absent from a map stands for its implicit
@@ -200,8 +250,9 @@ impl<V: Copy + PartialEq> RegMap<V> {
     /// `incoming`. Returns whether `slot` changed and how many one-sided baseline registers were met (extra work, which
     /// the caller charges); the result never holds more entries than both sides together.
     ///
-    /// `admit` is called with the number of entries of a new state before it is stored (a state that is not stored
-    /// is only temporary); an error from it leaves `slot` unchanged and is returned.
+    /// `admit` is called with the storage of a new state, in entries (its node and exactly its entries: the result is
+    /// stored without spare capacity), before it is stored (a state that is not stored is only temporary); an error
+    /// from it leaves `slot` unchanged and is returned.
     pub(crate) fn meet_into<E>(
         slot: &mut Option<Self>,
         incoming: &Self,
@@ -267,19 +318,22 @@ impl<V: Copy + PartialEq> RegMap<V> {
         if out == canonical_mine {
             return Ok((false, one_sided));
         }
-        admit(out.len())?;
+        if out.is_empty() {
+            cur.len = 0;
+            cur.node = None;
+            return Ok((true, one_sided));
+        }
+        admit(node_entries::<V>() + out.len())?;
+        // Stored exactly: the result may be much smaller than the states it was built from.
+        let out = out.into_boxed_slice().into_vec();
         cur.len = out.len();
-        cur.node = if out.is_empty() {
-            None
-        } else {
-            Some(Rc::new(Node::Base(out)))
-        };
+        cur.node = Some(Rc::new(Node::Base(out)));
         Ok((true, one_sided))
     }
 }
 
 /// The complete sorted entries of `node`: its base, with the chain's changes applied oldest first.
-fn materialize<V: Copy>(node: &Node<V>) -> Vec<(u32, V)> {
+fn materialize<V: Copy>(node: &Node<V>, spare: usize) -> Vec<(u32, V)> {
     // The chain's changes, newest first; the first change of a register (the newest) wins.
     let mut changes: Vec<(u32, V)> = Vec::new();
     let mut cur = node;
@@ -298,7 +352,7 @@ fn materialize<V: Copy>(node: &Node<V>) -> Vec<(u32, V)> {
     changes.sort_by_key(|c| c.0);
     changes.dedup_by_key(|c| c.0);
     // One merge of two sorted lists: linear in the base plus the chain.
-    let mut entries = Vec::with_capacity(base.len() + changes.len());
+    let mut entries = Vec::with_capacity(base.len() + changes.len() + spare);
     let (mut i, mut j) = (0, 0);
     while i < base.len() || j < changes.len() {
         match (base.get(i), changes.get(j)) {
@@ -600,13 +654,14 @@ mod tests {
         for r in [10, 2, 30, 2, 20] {
             m.insert(r, 1);
         }
-        // Unique all along: one base, no chain, updated where it is; four registers allocated.
+        // Unique all along: one base, no chain, updated where it is. Allocated: the node and the base's capacity (1,
+        // then grown once to 1 + 4 when the second register arrived).
         let base = |m: &RegMap<u8>| match m.node.as_deref() {
             Some(super::Node::Base(e)) => e.as_ptr(),
             _ => panic!("not a base"),
         };
         assert_eq!(m.entries(), vec![(2, 1), (10, 1), (20, 1), (30, 1)]);
-        assert_eq!(m.take_fresh(), 4);
+        assert_eq!(m.take_fresh(), super::node_entries::<u8>() + 5);
         let before = base(&m);
         m.insert(10, 7);
         assert_eq!((base(&m), m.take_fresh()), (before, 0));
@@ -618,7 +673,10 @@ mod tests {
             (m.get(25), snapshot.get(25), snapshot.get(10)),
             (Some(3), None, Some(7))
         );
-        assert_eq!((m.take_fresh(), snapshot.len()), (1, 4));
+        assert_eq!(
+            (m.take_fresh(), snapshot.len()),
+            (super::node_entries::<u8>(), 4)
+        );
     }
 
     #[test]
@@ -643,6 +701,40 @@ mod tests {
             (m.len(), m.get(base - 2), m.get(base + 5)),
             (FLATTEN_AFTER as usize + 2, Some(1), Some(1))
         );
+    }
+
+    #[test]
+    fn a_join_stores_exactly_its_entries_and_is_charged_for_what_it_keeps() {
+        // A large shared state met with a small one: the result is the small intersection. It must be stored without
+        // the capacity of the states it was built from, and admitted for exactly what it keeps.
+        let mut big: RegMap<u8> = RegMap::new();
+        for r in 0..1000 {
+            big.insert(r, 1);
+        }
+        let mut slot = Some(big.clone());
+        let mut small: RegMap<u8> = RegMap::new();
+        small.insert(0, 1);
+        let mut admitted = None;
+        let (changed, _) = RegMap::meet_into(
+            &mut slot,
+            &small,
+            meet,
+            |_| None,
+            |n| {
+                admitted = Some(n);
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        let stored = slot.expect("a state");
+        match stored.node.as_deref() {
+            Some(super::Node::Base(e)) => assert_eq!((e.len(), e.capacity()), (1, 1)),
+            _ => panic!("a base"),
+        }
+        assert_eq!(admitted, Some(super::node_entries::<u8>() + 1));
+        // The large state is untouched.
+        assert_eq!((big.len(), big.get(999)), (1000, Some(1)));
     }
 
     #[test]

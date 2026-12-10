@@ -58,6 +58,53 @@ fn uninit(pc: u32, reg: u32) -> Result<(), VerifyError> {
     Err(VerifyError::UseOfUninitializedRegister { func: 0, pc, reg })
 }
 
+/// The state-operation cost rules of the contract, applied to a working state independently of the implementation:
+/// a first write creates a one-entry base (1); a uniquely owned base takes a write in place (1 + entries moved, plus
+/// every entry when it is full and grows by half again, at least 4) when at most 32 entries move, and otherwise chains
+/// it (1); a shared state chains (1); the change that would make a chain 32 long flattens it (1 + 2 x (entries +
+/// chain)) into a uniquely owned base with room for that change. Writes are of new registers; `moved(len)` gives how
+/// many entries each one moves. Returns the total cost and the state's (entries, capacity, chain).
+fn model_writes(
+    n: u64,
+    shared_start: Option<u64>,
+    moved: impl Fn(u64) -> u64,
+) -> (u64, u64, u64, u64) {
+    // (entries, capacity, chain, unique base?)
+    let (mut len, mut cap, mut depth, mut unique) = match shared_start {
+        None => (0u64, 0u64, 0u64, false),
+        Some(l) => (l, l, 0, false),
+    };
+    let mut cost = 0;
+    for _ in 0..n {
+        if len == 0 && shared_start.is_none() && cap == 0 {
+            cost += 1;
+            (len, cap, unique) = (1, 1, true);
+            continue;
+        }
+        let shift = moved(len);
+        if unique && depth == 0 && shift <= 32 {
+            if len == cap {
+                cost += len;
+                cap += (cap / 2).max(4);
+            }
+            cost += 1 + shift;
+            len += 1;
+        } else if depth + 1 < 32 {
+            cost += 1;
+            depth += 1;
+            len += 1;
+            unique = false;
+        } else {
+            cost += 1 + 2 * (len + depth);
+            len += 1;
+            cap = len;
+            depth = 0;
+            unique = true;
+        }
+    }
+    (cost, len, cap, depth)
+}
+
 #[test]
 fn blocks_start_at_the_entry_at_every_target_and_after_every_branch() {
     let code = vec![
@@ -202,22 +249,47 @@ fn straight(n: u32) -> BytecodeModule {
     module(code, n)
 }
 
+/// The block tables of a function of `n` instructions, in entries of retained state (the contract: per instruction a
+/// state slot, three flags and a worklist position).
+fn tables(n: u64) -> u64 {
+    let per_instruction =
+        std::mem::size_of::<Option<FrameMap>>() as u64 + 3 + std::mem::size_of::<usize>() as u64;
+    (n * per_instruction).div_ceil(std::mem::size_of::<(u32, AbsTy)>() as u64)
+}
+
 #[test]
-fn a_straight_line_function_retains_no_dataflow_state() {
-    // One block: its writes stay in the working state and are never stored, so no retained-state budget is needed.
-    let limits = VerifyLimits {
-        max_state_entries: 0,
-        ..VerifyLimits::default()
+fn a_straight_line_function_retains_only_its_block_tables() {
+    // One block: its writes stay in the working state and are never stored, so the function needs exactly its block
+    // tables of retained state, however many registers it writes.
+    let m = straight(20_000);
+    let at = |s: u64| {
+        check(
+            &m,
+            &VerifyLimits {
+                max_state_entries: s,
+                ..VerifyLimits::default()
+            },
+        )
     };
-    assert_eq!(check(&straight(20_000), &limits), Ok(()));
+    let need = tables(20_001);
+    assert_eq!(at(need), Ok(()));
+    assert_eq!(
+        at(need - 1),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "retained dataflow state"
+        })
+    );
 }
 
 #[test]
 fn straight_line_work_is_linear_in_the_function_length() {
-    // Fixpoint: 1 visit + per instruction 1 transfer, + 1 per insertion (appending to a uniquely owned state shifts
-    // nothing). Read/type pass: 1 per instruction + per non-leader instruction a replayed transfer and insertion.
-    // For n loads and a return: (1 + (n + 1) + n) + ((n + 1) + 2n) = 5n + 3.
+    // Fixpoint: 1 visit + (n + 1) transfers + the n insertions; read/type pass: (n + 1) instructions + n replayed
+    // transfers + the same insertions (each pass grows its own working state from empty).
     let n: u64 = 3000;
+    let (insertions, ..) = model_writes(n, None, |_| 0);
+    let total = 1 + (n + 1) + insertions + (n + 1) + n + insertions;
+    // Linear: appending never moves entries, and the growth copies add up to a constant factor of n.
+    assert!(insertions < 5 * n, "{insertions}");
     let m = straight(n as u32);
     let at = |w: u64| {
         check(
@@ -228,9 +300,9 @@ fn straight_line_work_is_linear_in_the_function_length() {
             },
         )
     };
-    assert_eq!(at(5 * n + 3), Ok(()));
+    assert_eq!(at(total), Ok(()));
     assert_eq!(
-        at(5 * n + 2),
+        at(total - 1),
         Err(VerifyError::ResourceLimitExceeded {
             what: "read/type analysis work"
         })
@@ -260,9 +332,9 @@ fn a_join_that_changes_a_state_is_charged_for_the_state_it_stores() {
     //   L+2: t := 1               L+3: goto L+5
     //   L+4: rc := true (falls through into the join)
     //   L+5: return
-    // Stored, in order: the entry block's L + 1 writes, adopted by the then-block (the else-block's adoption shares
-    // them); the then-block's write of t, adopted by the join; then the join meets the else-block's exit: t is
-    // initialized on one path only, so the state changes and the join stores its L + 1 entries. 2L + 3 in all.
+    // Stored, in order: the entry block's state, adopted by the then-block (the else-block's adoption shares it); the
+    // then-block's write of t, adopted by the join; then the join meets the else-block's exit: t is initialized on one
+    // path only, so the state changes and the join stores its L + 1 entries.
     let l: u32 = 10;
     let (c, t) = (l, l + 1);
     let mut code: Vec<Instr> = (0..l).map(|r| load(r, INT)).collect();
@@ -284,7 +356,13 @@ fn a_join_that_changes_a_state_is_charged_for_the_state_it_stores() {
             },
         )
     };
-    let expected = 2 * u64::from(l) + 3;
+    // In entries of retained storage (node and capacity, the contract's unit): the entry block's state (a node and the
+    // capacity its L + 1 appended writes grew to), adopted by the then-block; the then-block's write of t (a chained
+    // node), adopted by the join; the join's new state, stored exactly (a node and L + 1 entries).
+    let node = crate::regmap::node_entries::<AbsTy>() as u64;
+    let (_, _, entry_capacity, _) = model_writes(u64::from(l) + 1, None, |_| 0);
+    let expected =
+        tables(u64::from(l) + 6) + (node + entry_capacity) + node + (node + u64::from(l) + 1);
     assert_eq!(store(expected), Ok(()));
     assert_eq!(
         store(expected - 1),
@@ -297,20 +375,20 @@ fn a_join_that_changes_a_state_is_charged_for_the_state_it_stores() {
 #[test]
 fn a_block_that_starts_from_a_shared_state_pays_for_its_flattening() {
     // Block A writes L registers and jumps over an unreachable return to block B, which writes 40 more registers into
-    // the state it shares with its entry: 31 chained changes cost 1 each, the 32nd flattens (1 + 2 x (L + 31 + 31)),
-    // the last 8 append in place (1 each).
-    //   fixpoint  A: 1 visit + L transfers + L insertions + 1 (jump) + 1 edge + 1 queue  = 2L + 4
-    //             B: 1 visit + 41 transfers + 31 + (1 + 2(L + 62)) + 8                  = 2L + 206
-    //   read pass: 1 per reachable instruction (L + 1 + 41), A replays L transfers + L insertions,
-    //              B replays 40 transfers + 31 + (1 + 2(L + 62)) + 8                    = 5L + 246
-    // In all 9L + 456 (546 for L = 10).
-    let l: u32 = 10;
-    let mut code: Vec<Instr> = (0..l).map(|r| load(r, INT)).collect();
-    code.push(jump(l + 2));
+    // the state it shares with its entry: chained changes, one flattening, then appends in place.
+    //   fixpoint  A: 1 visit + (L + 1) transfers + A's insertions + 1 edge + 1 queue
+    //             B: 1 visit + 41 transfers + B's insertions
+    //   read pass: (L + 1) + 41 instructions, A replays L transfers + A's insertions, B replays 40 + B's insertions
+    let l: u64 = 10;
+    let (a, ..) = model_writes(l, None, |_| 0);
+    let (b, ..) = model_writes(40, Some(l), |_| 0);
+    let expected = (1 + (l + 1) + a + 2) + (1 + 41 + b) + ((l + 1) + 41 + l + a + 40 + b);
+    let mut code: Vec<Instr> = (0..l as u32).map(|r| load(r, INT)).collect();
+    code.push(jump(l as u32 + 2));
     code.push(RET); // unreachable
-    code.extend((l..l + 40).map(|r| load(r, INT)));
+    code.extend((l as u32..l as u32 + 40).map(|r| load(r, INT)));
     code.push(RET);
-    let m = module(code, l + 40);
+    let m = module(code, l as u32 + 40);
     let at = |w: u64| {
         check(
             &m,
@@ -320,7 +398,6 @@ fn a_block_that_starts_from_a_shared_state_pays_for_its_flattening() {
             },
         )
     };
-    let expected = 9 * u64::from(l) + 456;
     assert_eq!(at(expected), Ok(()));
     assert!(at(expected - 1).is_err());
 }
@@ -396,29 +473,13 @@ fn the_retained_state_limit_has_a_supported_ceiling() {
 
 #[test]
 fn writes_that_would_shift_the_state_are_charged_for_what_they_do() {
-    // Registers written in decreasing order: each new register goes before every register already in the state. The
-    // cost rules (the contract): a uniquely owned base inserts in place when at most 32 entries shift (1 + shifted);
-    // otherwise the change is chained (1), and every 32nd chained change flattens (1 + 2 x (entries + chain)).
-    // Fixpoint: 1 visit + (n + 1) transfers + the insertions; read/type pass: (n + 1) instructions + n replayed
-    // transfers + the same insertions.
+    // Registers written in decreasing order: each new register goes before every register already in the state, so it
+    // moves all of them; past 32 the writes are chained and flattened instead. Fixpoint: 1 visit + (n + 1) transfers +
+    // the insertions; read/type pass: (n + 1) instructions + n replayed transfers + the same insertions.
     let n: u64 = 2000;
-    let (mut len, mut depth, mut insertions) = (0u64, 0u64, 0u64);
-    for _ in 0..n {
-        if len == 0 {
-            insertions += 1;
-        } else if depth == 0 && len <= 32 {
-            insertions += 1 + len;
-        } else if depth + 1 < 32 {
-            insertions += 1;
-            depth += 1;
-        } else {
-            insertions += 1 + 2 * (len + depth);
-            depth = 0;
-        }
-        len += 1;
-    }
+    let (insertions, ..) = model_writes(n, None, |len| len);
     let total = 1 + (n + 1) + insertions + (n + 1) + n + insertions;
-    // Far below the quadratic cost of shifting every entry at every write.
+    // Far below the quadratic cost of moving every entry at every write.
     assert!(insertions < n * (n - 1) / 2 / 8, "{insertions}");
     let mut code: Vec<Instr> = (0..n as u32).rev().map(|r| load(r, INT)).collect();
     code.push(RET);

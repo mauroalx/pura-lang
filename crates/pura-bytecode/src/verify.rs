@@ -511,11 +511,12 @@ pub struct VerifyLimits {
     /// shifts, materializes or compares, each charged before it is done. At most [`MAX_SUPPORTED_FIXPOINT_WORK`] (the
     /// default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_fixpoint_work: u64,
-    /// Maximum register entries of retained dataflow state per function: the block entry states (what a block wrote
-    /// when its exit state is first adopted, the size of every state a join stores), charged before they are stored
-    /// and never decremented while the function is verified; the states are released, and the count starts again,
-    /// with the next function. At most [`MAX_SUPPORTED_STATE_ENTRIES`] (the default); a larger value is
-    /// [`VerifyError::UnsupportedLimit`].
+    /// Maximum retained dataflow state per function, in units of one register entry's size: the function's block
+    /// tables (per instruction a state slot, three flags and a worklist position), and the block entry states — the
+    /// allocated capacity of their bases and every node, charged when a block's exit state is first adopted or a join
+    /// stores a state — charged before they are allocated or stored and never decremented while the function is
+    /// verified; the states are released, and the count starts again, with the next function. At most
+    /// [`MAX_SUPPORTED_STATE_ENTRIES`] (the default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_state_entries: u64,
 
     // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
@@ -562,7 +563,8 @@ impl Default for VerifyLimits {
     fn default() -> Self {
         // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` counts dataflow work
         // (visits, transfers, edges, and the register entries each state operation touches);
-        // `max_state_entries` bounds the retained block entry states of one function.
+        // `max_state_entries` bounds the retained storage of one function (block tables and block entry states, by
+        // allocated capacity), in units of one register entry's size.
         VerifyLimits {
             max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS, // 4,194,304
             max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK,           // 67,108,864 work units
@@ -1123,11 +1125,10 @@ fn value_reads(instr: &Instr) -> Vec<u32> {
 /// baseline (`r < arity` ⇒ initialized with its declared type), resolved by [`classify`]. This keeps every analysis
 /// structure proportional to the **code**, never to `num_registers` or a register index magnitude, so
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
-/// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): the state of a
-/// straight-line instruction shares its predecessor's instead of copying it. Each flattening still copies every
-/// register written so far and every instruction's state is kept, so on straight-line code writing `N` registers the
-/// retained states hold about `N²/64` entries; the fixpoint work budget is what bounds them. Its contents are those of a
-/// plain map; joins go through [`meet_into`].
+/// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): states are kept only at
+/// block entries, a block is processed on one working state that shares its entry state's structure, and what the
+/// states retain is charged to the retained-state budget (see [`Meter`]). Its contents are those of a plain map; joins
+/// go through [`meet_into`].
 type FrameMap = crate::regmap::RegMap<AbsTy>;
 
 /// Classifies register `r` in a frame: `Some(ty)` if definitely initialized, `None` if uninitialized.
@@ -2075,6 +2076,15 @@ fn verify_function<'m>(
         )?;
     }
 
+    // The block tables of the dataflow (reachability and leader flags, one state slot per instruction, the worklist
+    // and its flags) are retained state of this function: charged before any of them is allocated.
+    let tables = block_table_entries(n);
+    if tables > gen.budget.limits().max_state_entries {
+        return Err(VerifyError::ResourceLimitExceeded {
+            what: "retained dataflow state",
+        });
+    }
+
     // (2) Control flow: reachability + no invalid fallthrough past the code.
     let reachable = analyze_reachability(func, fi)?;
 
@@ -2112,7 +2122,7 @@ fn verify_function<'m>(
         work,
         max_work: limits.max_fixpoint_work,
         work_what: "fixpoint work",
-        stored: 0,
+        stored: tables,
         max_stored: limits.max_state_entries,
     };
     let in_states = init_fixpoint(st, gen, &mut ft, &blocks, &mut meter)?;
@@ -2827,16 +2837,26 @@ impl Blocks {
     }
 }
 
+/// The storage of a function's block tables for `n` instructions, in entries of retained state: per instruction a
+/// state slot, three flags (reachable, leader, queued) and a worklist position.
+fn block_table_entries(n: usize) -> u64 {
+    let per_instruction =
+        std::mem::size_of::<Option<FrameMap>>() + 3 + std::mem::size_of::<usize>();
+    (n as u64)
+        .saturating_mul(per_instruction as u64)
+        .div_ceil(crate::regmap::entry_bytes::<AbsTy>() as u64)
+}
+
 /// The resources of one function's dataflow analysis, charged **before** the work or the storage they pay for.
 ///
 /// - **Work** (module-wide, `max_fixpoint_work`): one unit per block visit, per instruction transferred (in the fixpoint
 ///   and in the read/type pass), per edge and per worklist insertion, plus every register entry a state operation
-///   copies, shifts, materializes or compares.
-/// - **Retained state** (per function, `max_state_entries`): the register entries of the block entry states, counted
-///   when a state is stored — what a block wrote, when its exit state is first adopted by a successor (later adoptions
-///   share it), and the size of every state a join stores. A state that is replaced
-///   stays counted (the count never decreases), so it bounds the entries held at any time. The states are released
-///   when the function is verified, so the count starts again with the next function.
+///   copies, shifts, materializes, reallocates or compares.
+/// - **Retained state** (per function, `max_state_entries`), in units of one register entry's size: the function's
+///   block tables (charged first), the storage a block allocated (capacity and nodes) when its exit state is first
+///   adopted by a successor (later adoptions share it), and every state a join stores (its node and exactly its
+///   entries). A state that is replaced stays counted (the count never decreases), so it bounds the storage held at
+///   any time. The states are released when the function is verified, so the count starts again with the next one.
 struct Meter<'a> {
     work: &'a mut u64,
     max_work: u64,
@@ -2926,7 +2946,7 @@ fn init_fixpoint<'m>(
                     fresh = 0;
                 }
                 Some(cur) => {
-                    meter.work(1 + 2 * cur.materialize_cost() + state.materialize_cost())?;
+                    meter.work(cur.meet_cost(&state))?;
                 }
             }
             let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
