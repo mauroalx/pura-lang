@@ -150,6 +150,44 @@ struct TypeMap<'a> {
     /// The lowered closure bodies, by index after `closure_base` (an index is reserved when the literal is met,
     /// before its body — and the bodies nested in it — are lowered; `None` until then, or if lowering failed).
     closure_chunks: RefCell<Vec<Option<LoweredFunction>>>,
+    /// The index (after `closure_base`) of each closure literal or `defer` body already lowered, by its node: a loop
+    /// nest lowered a second time reuses the bodies its first lowering produced instead of lowering them again.
+    closure_slots: RefCell<HashMap<pura_ast::NodeId, usize>>,
+}
+
+/// The budget charges of lowering a piece of code: instructions, type-expression nodes and L7 work.
+#[derive(Clone, Copy, Default)]
+struct Charges {
+    instrs: u64,
+    nodes: u64,
+    work: u64,
+}
+
+impl Charges {
+    fn of(tm: &TypeMap<'_>) -> Self {
+        Charges {
+            instrs: tm.remaining_instrs.get(),
+            nodes: tm.remaining_nodes.get(),
+            work: tm.remaining_work.get(),
+        }
+    }
+
+    /// What was charged between `self` (taken before) and `after`.
+    fn spent_until(self, after: Charges) -> Charges {
+        Charges {
+            instrs: self.instrs.saturating_sub(after.instrs),
+            nodes: self.nodes.saturating_sub(after.nodes),
+            work: self.work.saturating_sub(after.work),
+        }
+    }
+
+    fn plus(self, o: Charges) -> Charges {
+        Charges {
+            instrs: self.instrs.saturating_add(o.instrs),
+            nodes: self.nodes.saturating_add(o.nodes),
+            work: self.work.saturating_add(o.work),
+        }
+    }
 }
 
 impl<'a> TypeMap<'a> {
@@ -219,6 +257,7 @@ impl<'a> TypeMap<'a> {
             work_exceeded: Cell::new(false),
             closure_base: Cell::new(0),
             closure_chunks: RefCell::new(Vec::new()),
+            closure_slots: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1104,6 +1143,10 @@ struct Lowerer<'a> {
     hoist: bool,
     /// Whether a loop being lowered encloses this point (the outermost loop of a nest decides for the whole nest).
     in_loop_nest: bool,
+    /// Whether a loop of the nest being lowered loaded a constant before it.
+    nest_loaded_constants: bool,
+    /// What the closure bodies this lowerer lowered were charged (they are kept when a loop nest is lowered again).
+    closure_charges: Charges,
     /// The cleanup entries registered in the scopes being lowered (outermost scope first), each entry's fallibility —
     /// the static mirror of the verifier's cleanup shape.
     cleanup: Vec<Vec<bool>>,
@@ -1152,6 +1195,8 @@ impl<'a> Lowerer<'a> {
             hoisted: Vec::new(),
             hoist: true,
             in_loop_nest: false,
+            nest_loaded_constants: false,
+            closure_charges: Charges::default(),
             cleanup: Vec::new(),
             fn_ret: None,
         }
@@ -1909,15 +1954,21 @@ impl<'a> Lowerer<'a> {
                 // towards the frame limit). Each nest is lowered at most twice.
                 let before = LoweringMark::take(self);
                 self.in_loop_nest = true;
+                self.nest_loaded_constants = false;
                 let hoisted = self.lower_while(cond, body, *span);
                 self.in_loop_nest = false;
                 let over = self.max_reg > before.max_reg.max(HOIST_FRAME_GUARD);
                 if hoisted.is_some()
+                    && self.nest_loaded_constants
                     && over
                     && self.diags.len() == before.diags
                     && !self.over_budget()
+                    && !self.tm.node_budget_exceeded()
+                    && !self.tm.work_exceeded()
                 {
                     before.restore(self);
+                    #[cfg(test)]
+                    NESTS_LOWERED_AGAIN.with(|c| c.set(c.get() + 1));
                     self.hoist = false;
                     let plain = self.lower_while(cond, body, *span);
                     self.hoist = true;
@@ -1943,6 +1994,7 @@ impl<'a> Lowerer<'a> {
                 let k = self.pool.intern(c.clone());
                 self.emit(Instr::LoadConst { dst: r, k }, span);
                 self.hoisted.push((c, r));
+                self.nest_loaded_constants = true;
             }
         }
         let loop_start = self.here();
@@ -2099,10 +2151,25 @@ impl<'a> Lowerer<'a> {
         for s in &info.captures {
             caps.push(*self.reg_of.get(s)?);
         }
-        let slot = {
-            let mut chunks = self.tm.closure_chunks.borrow_mut();
-            chunks.push(None);
-            chunks.len() - 1
+        // A body already lowered (by the first lowering of a loop nest lowered again) is reused as it is.
+        let reused = self
+            .tm
+            .closure_slots
+            .borrow()
+            .get(&id)
+            .copied()
+            .filter(|&k| matches!(self.tm.closure_chunks.borrow().get(k), Some(Some(_))));
+        let slot = match reused {
+            Some(k) => k,
+            None => {
+                let mut chunks = self.tm.closure_chunks.borrow_mut();
+                chunks.push(None);
+                self.tm
+                    .closure_slots
+                    .borrow_mut()
+                    .insert(id, chunks.len() - 1);
+                chunks.len() - 1
+            }
         };
         let func = self
             .tm
@@ -2112,23 +2179,31 @@ impl<'a> Lowerer<'a> {
         // A closure in a generic function is generic over all of the enclosing function's type parameters (with
         // their bounds): its body is lowered once, in the enclosing scope's open tables, and each creation passes
         // the enclosing parameters through as its type arguments.
-        let lowered = {
-            let mut lw = Lowerer::new(
-                self.model,
-                self.tm,
-                self.consts,
-                &mut *self.pool,
-                self.generic,
-            );
-            let r = lw.lower_closure_body(&info, name, params, body, span);
-            for d in lw.diags.items() {
-                self.diags.push(d.clone());
+        if reused.is_none() {
+            #[cfg(test)]
+            CLOSURE_BODIES_LOWERED.with(|c| c.set(c.get() + 1));
+            let before = Charges::of(self.tm);
+            let lowered = {
+                let mut lw = Lowerer::new(
+                    self.model,
+                    self.tm,
+                    self.consts,
+                    &mut *self.pool,
+                    self.generic,
+                );
+                let r = lw.lower_closure_body(&info, name, params, body, span);
+                for d in lw.diags.items() {
+                    self.diags.push(d.clone());
+                }
+                r
+            };
+            self.closure_charges = self
+                .closure_charges
+                .plus(before.spent_until(Charges::of(self.tm)));
+            let (chunk, spans) = lowered?;
+            if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
+                *c = Some((chunk, spans));
             }
-            r
-        };
-        let (chunk, spans) = lowered?;
-        if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
-            *c = Some((chunk, spans));
         }
         let n_targs = self.generic.map_or(0, |d| d.params.len());
         let mut targs = Vec::with_capacity(n_targs);
@@ -3153,6 +3228,14 @@ impl<'a> Lowerer<'a> {
 /// The most constants loaded before one loop.
 const MAX_LOOP_CONSTANTS: usize = 8;
 
+#[cfg(test)]
+thread_local! {
+    /// How many closure (and `defer`) bodies were lowered (tests check that none is lowered twice).
+    static CLOSURE_BODIES_LOWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many loop nests were lowered a second time.
+    static NESTS_LOWERED_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The register count up to which a loop nest may need more registers because of its loaded constants: a nest that
 /// would push the function's register count past both this and what the function needed before it is lowered again
 /// without them. So loading constants never makes a function need more than `max(HOIST_FRAME_GUARD, the registers it
@@ -3170,8 +3253,10 @@ struct LoweringMark {
     max_reg: u32,
     hoisted: usize,
     diags: usize,
-    closures: usize,
-    remaining_instrs: u64,
+    type_exprs: usize,
+    charges: Charges,
+    work_used: u64,
+    closure_charges: Charges,
 }
 
 impl LoweringMark {
@@ -3185,14 +3270,24 @@ impl LoweringMark {
             max_reg: lw.max_reg,
             hoisted: lw.hoisted.len(),
             diags: lw.diags.len(),
-            closures: lw.tm.closure_chunks.borrow().len(),
-            remaining_instrs: lw.tm.remaining_instrs.get(),
+            type_exprs: lw.type_exprs.len(),
+            charges: Charges::of(lw.tm),
+            work_used: lw.tm.work_used.get(),
+            closure_charges: lw.closure_charges,
         }
     }
 
-    /// Discards everything lowered since the mark was taken: the code and its spans, the closures numbered since
-    /// (their bodies are lowered again, identically, with the nest), and the instructions charged for them.
+    /// Discards everything this function's lowering did since the mark was taken — its code and spans, its
+    /// registers, the open and cell type entries it added, and the instructions, type-expression nodes and L7 work
+    /// they were charged — so the second lowering is charged exactly as a first one. The closure bodies lowered since
+    /// are kept, with their charges: the second lowering reuses them (each body is lowered once).
     fn restore(self, lw: &mut Lowerer<'_>) {
+        let kept = lw.closure_charges;
+        let kept = Charges {
+            instrs: kept.instrs.saturating_sub(self.closure_charges.instrs),
+            nodes: kept.nodes.saturating_sub(self.closure_charges.nodes),
+            work: kept.work.saturating_sub(self.closure_charges.work),
+        };
         lw.code.truncate(self.code);
         lw.spans.truncate(self.code);
         lw.end_label = self.end_label;
@@ -3201,8 +3296,22 @@ impl LoweringMark {
         lw.temp_top = self.temp_top;
         lw.max_reg = self.max_reg;
         lw.hoisted.truncate(self.hoisted);
-        lw.tm.closure_chunks.borrow_mut().truncate(self.closures);
-        lw.tm.remaining_instrs.set(self.remaining_instrs);
+        lw.type_exprs.truncate(self.type_exprs);
+        let entries = u32::try_from(self.type_exprs).unwrap_or(u32::MAX);
+        lw.open_slots.retain(|_, e| *e < entries);
+        lw.cell_slots.retain(|_, e| *e < entries);
+        lw.tm
+            .remaining_instrs
+            .set(self.charges.instrs.saturating_sub(kept.instrs));
+        lw.tm
+            .remaining_nodes
+            .set(self.charges.nodes.saturating_sub(kept.nodes));
+        lw.tm
+            .remaining_work
+            .set(self.charges.work.saturating_sub(kept.work));
+        lw.tm
+            .work_used
+            .set(self.work_used.saturating_add(kept.work));
     }
 }
 
@@ -4847,6 +4956,132 @@ mod tests {
             lower_instr_budget(&src, n - 1).diagnostics.semantic_ids(),
             vec!["semantic:E0026".to_string()]
         );
+    }
+
+    /// A function past the loop-constant guard whose loop holds a closure whose body is itself past the guard with a
+    /// loop holding a closure, `depth` levels deep: every nest is lowered twice.
+    fn nested_closures_in_loops(depth: usize) -> String {
+        fn body(d: usize, ind: &str, out: &mut String) {
+            for k in 0..300 {
+                out.push_str(&format!("{ind}let v{k} = {k}\n"));
+            }
+            out.push_str(&format!(
+                "{ind}var x = 0\n{ind}var i = 0\n{ind}while i < 1 {{\n"
+            ));
+            if d > 0 {
+                out.push_str(&format!("{ind}    let f = fn(a: Int) -> Int {{\n"));
+                body(d - 1, &format!("{ind}        "), out);
+                out.push_str(&format!(
+                    "{ind}        return a + x + v299\n{ind}    }}\n{ind}    x = f(x)\n"
+                ));
+            }
+            for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+                out.push_str(&format!("{ind}    x = x + {c}\n"));
+            }
+            out.push_str(&format!("{ind}    i = i + 1\n{ind}}}\n"));
+        }
+        let mut s = String::from("fn main() {\n");
+        body(depth, "    ", &mut s);
+        s.push_str("    print(x)\n}\n");
+        s
+    }
+
+    #[test]
+    fn a_closure_body_is_lowered_once_however_many_loop_nests_are_lowered_again() {
+        // Each of the 10 nested closures sits in a loop nest that is lowered a second time; its body is lowered once
+        // and reused, so the work stays linear in the nesting (lowering it again at each level would be 2^10 times).
+        for depth in [1usize, 4, 10] {
+            CLOSURE_BODIES_LOWERED.with(|c| c.set(0));
+            let r = lower(&nested_closures_in_loops(depth));
+            assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+            assert_eq!(CLOSURE_BODIES_LOWERED.with(|c| c.get()), depth as u64);
+            assert_eq!(r.module.functions.len(), depth + 1);
+            // Every nest was lowered again: no function keeps loop constants past the guard.
+            assert!(r
+                .module
+                .functions
+                .iter()
+                .all(|f| f.num_registers > HOIST_FRAME_GUARD));
+        }
+    }
+
+    /// The smallest type-expression node budget `src` lowers within.
+    fn least_node_budget(src: &str) -> u64 {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        let fits = |nodes: u64| {
+            !lower_module_with_budgets(
+                &parsed.program,
+                &model,
+                &consts,
+                "t.pr",
+                DEFAULT_DIAGNOSTIC_BUDGET,
+                LowerBudgets {
+                    max_type_expr_nodes: nodes,
+                    l7: l7_remaining(&model),
+                    max_instructions: 1 << 22,
+                },
+            )
+            .0
+            .diagnostics
+            .has_errors()
+        };
+        let (mut lo, mut hi) = (0u64, 1u64 << 16);
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if fits(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn a_loop_nest_lowered_again_is_charged_its_type_expressions_once() {
+        // Generic calls, a record literal and closures inside a loop of a function past the guard (lowered twice), and
+        // the same loop with its constants replaced by variables (nothing to load before it, lowered once): the same
+        // type expressions, so the same least node budget.
+        let program = |constants: bool| {
+            let mut s = String::from(
+                "record Box<T> { v: T }\nfn id<T>(x: T) -> T { return x }\nfn main() {\n    var x = 0\n    var i = 0\n    var one = 1\n",
+            );
+            for k in 0..300 {
+                s += &format!("    let v{k} = {k}\n");
+            }
+            s += "    while i < one {\n        let b = id::<Box<Box<Int>>>(Box::<Box<Int>> { v: Box::<Int> { v: x } })\n        let f = fn(a: Int) -> Box<Int> { return id::<Box<Int>>(Box::<Int> { v: a }) }\n        x = f(b.v.v).v\n";
+            for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+                if constants {
+                    s += &format!("        x = x + {c}\n");
+                } else {
+                    s += "        x = x + one\n";
+                }
+            }
+            s += "        i = i + one\n    }\n    print(x + v299)\n}\n";
+            s
+        };
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        let relowered = lower(&program(true));
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 1);
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        let plain = lower(&program(false));
+        assert!(!plain.diagnostics.has_errors(), "{:?}", plain.diagnostics);
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 0);
+        assert!(
+            !relowered.diagnostics.has_errors(),
+            "{:?}",
+            relowered.diagnostics
+        );
+        assert!(relowered.module.functions[0].num_registers > HOIST_FRAME_GUARD);
+        let (a, b) = (
+            least_node_budget(&program(true)),
+            least_node_budget(&program(false)),
+        );
+        assert!(a > 0, "{a} {b}");
+        assert_eq!(a, b, "{a} {b}");
     }
 
     #[test]
