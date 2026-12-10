@@ -4809,6 +4809,37 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_nest_lowered_again_is_charged_once_for_the_code_it_keeps() {
+        // 300 bindings put `main` past the loop-constant guard, so its loop (with a closure inside) is lowered twice;
+        // only the kept lowering's instructions count: the module's exact instruction count fits, one less does not.
+        let mut src = String::from("fn main() {\n    var x = 0\n    var i = 0\n");
+        for k in 0..300 {
+            src += &format!("    let v{k} = {k}\n");
+        }
+        src += "    while i < 2 {\n        let f = fn(v: Int) -> Int { return v + 1 }\n";
+        for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+            src += &format!("        x = x + {c}\n");
+        }
+        src += "        x = f(x)\n        i = i + 1\n    }\n    print(x + v299)\n}\n";
+        let full = lower(&src);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        // Past the guard: the nest was lowered a second time, without loop constants.
+        let main = &full.module.functions[0];
+        assert!(main.num_registers > HOIST_FRAME_GUARD);
+        let n = total_instructions(&full.module);
+        let fits = lower_instr_budget(&src, n);
+        assert!(!fits.diagnostics.has_errors(), "{:?}", fits.diagnostics);
+        assert_eq!(
+            pura_bytecode::encode(&fits.module).unwrap(),
+            pura_bytecode::encode(&full.module).unwrap()
+        );
+        assert_eq!(
+            lower_instr_budget(&src, n - 1).diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+    }
+
+    #[test]
     fn write_back_code_is_charged_before_it_is_stored() {
         // A 60-link write-back: its exact code size fits, one instruction less does not.
         let src60 = format!("{}fn main() {{\n    wA()\n}}\n", write_back_fn(60, "A"));
