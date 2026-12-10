@@ -508,15 +508,19 @@ pub struct VerifyLimits {
     pub max_total_instructions: u64,
     /// Maximum dataflow work units across all functions: one per block visit, instruction transfer (in the fixpoint
     /// and the read/type pass), edge and worklist insertion, plus every register entry a state operation copies,
-    /// shifts, materializes or compares, each charged before it is done. At most [`MAX_SUPPORTED_FIXPOINT_WORK`] (the
+    /// shifts, materializes or compares, and one per parameter register a join meets with its declared type, each
+    /// charged before it is done. At most [`MAX_SUPPORTED_FIXPOINT_WORK`] (the
     /// default); a larger value is [`VerifyError::UnsupportedLimit`].
     pub max_fixpoint_work: u64,
-    /// Maximum retained dataflow state per function, in units of one register entry's size: the function's block
-    /// tables (per instruction a state slot, three flags and a worklist position), and the block entry states — the
-    /// allocated capacity of their bases and every node, charged when a block's exit state is first adopted or a join
-    /// stores a state — charged before they are allocated or stored and never decremented while the function is
-    /// verified; the states are released, and the count starts again, with the next function. At most
-    /// [`MAX_SUPPORTED_STATE_ENTRIES`] (the default); a larger value is [`VerifyError::UnsupportedLimit`].
+    /// Maximum dataflow state storage per function, in units of one register entry's size (16 bytes on 64-bit
+    /// targets), by allocated capacity. Retained storage is counted cumulatively (never decremented while the function
+    /// is verified): the function's block tables (per instruction a state slot, three flags and a worklist position)
+    /// and the block entry states (the storage a block's working state holds when its exit state is first adopted,
+    /// and every state a join stores, with exactly its entries). Temporaries are checked on top of it before they are
+    /// allocated: a block's working state and the next insertion's allocation, and a join's materialized states and
+    /// result. The states are released, and the count starts again, with the next function. An accounting of the
+    /// verifier's states, not a limit on process memory. At most [`MAX_SUPPORTED_STATE_ENTRIES`] (the default); a
+    /// larger value is [`VerifyError::UnsupportedLimit`].
     pub max_state_entries: u64,
 
     // ---- v4 generics verify-time budgets (A1.3; ratified initial Alpha defaults) ----------------
@@ -563,8 +567,8 @@ impl Default for VerifyLimits {
     fn default() -> Self {
         // Provisional (initial proposal; awaiting final ratification). `max_fixpoint_work` counts dataflow work
         // (visits, transfers, edges, and the register entries each state operation touches);
-        // `max_state_entries` bounds the retained storage of one function (block tables and block entry states, by
-        // allocated capacity), in units of one register entry's size.
+        // `max_state_entries` bounds the dataflow state storage of one function (block tables and block entry states,
+        // cumulatively, plus the temporaries in progress, by allocated capacity), in units of one register entry's size.
         VerifyLimits {
             max_total_instructions: MAX_SUPPORTED_TOTAL_INSTRUCTIONS, // 4,194,304
             max_fixpoint_work: MAX_SUPPORTED_FIXPOINT_WORK,           // 67,108,864 work units
@@ -1196,20 +1200,70 @@ fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<
 /// only one side is dropped if it is not a parameter (uninitialized on the other path), but a parameter register
 /// written on one path only is met with its declared type on the other — a body write to a parameter is never lost at
 /// a join, and never silently replaced by the declared type.
+///
+/// Every resource is charged before it is used. Adopting `incoming` (an unreached `slot`) retains the storage its
+/// block allocated, `pending` (charged and then cleared, so later adoptions share it). A join is charged its work
+/// ([`FrameMap::meet_cost`]) and checked for its temporaries (`pending`, still held by the working state, and both
+/// sides materialized, [`FrameMap::meet_temp_bound`]) before it materializes anything, and for its result (on top of
+/// those temporaries) before the result is allocated; the result is then retained. The parameter registers met with
+/// their baseline on one side are charged one more unit each, before the state is replaced or a result is built.
 fn meet_into(
     slot: &mut Option<FrameMap>,
     incoming: &FrameMap,
+    pending: &mut u64,
     params: &[VTy],
     bearing: &dyn Fn(VTy) -> bool,
     meter: &mut Meter<'_>,
 ) -> Result<(bool, usize), VerifyError> {
+    let temps = match slot {
+        None => {
+            meter.work(1)?;
+            meter.store(*pending)?;
+            *pending = 0;
+            0
+        }
+        Some(cur) => {
+            meter.work(cur.meet_cost(incoming))?;
+            let temps = pending.checked_add(cur.meet_temp_bound(incoming)).ok_or(
+                VerifyError::ResourceLimitExceeded {
+                    what: "retained dataflow state",
+                },
+            )?;
+            meter.transient(temps)?;
+            temps
+        }
+    };
     FrameMap::meet_into(
         slot,
         incoming,
         |a, b| absty_meet(a, b, bearing),
         |r| params.get(r as usize).map(|t| AbsTy::Ty(*t)),
-        |entries| meter.store(entries as u64),
+        |c| match c {
+            // Each parameter register met with its baseline on one side is one more unit of join work, charged before
+            // the state is replaced or a result is built (the counting walk that found them is within `meet_cost`).
+            crate::regmap::JoinCharge::BaselineMet(one_sided) => meter.work(one_sided as u64),
+            crate::regmap::JoinCharge::Result(entries) => {
+                meter.transient(temps.saturating_add(entries as u64))?;
+                meter.store(entries as u64)
+            }
+        },
     )
+}
+
+/// Writes `v` into register `r` of a block's working state, charging first: the work of the insertion
+/// ([`FrameMap::insert_cost`]), and the storage the working state has allocated (not yet retained by any block entry)
+/// plus what this insertion allocates while it runs ([`FrameMap::insert_alloc_bound`]), on top of the retained state.
+/// A rejected insertion changes nothing.
+fn charged_insert(
+    state: &mut FrameMap,
+    r: u32,
+    v: AbsTy,
+    meter: &mut Meter<'_>,
+) -> Result<(), VerifyError> {
+    meter.work(state.insert_cost(r))?;
+    meter.transient((state.fresh() as u64).saturating_add(state.insert_alloc_bound(r) as u64))?;
+    state.insert(r, v);
+    Ok(())
 }
 
 /// Whether a known value type is handle-bearing (v6): a handle, or a closed instance with a handle argument (an
@@ -2852,11 +2906,21 @@ fn block_table_entries(n: usize) -> u64 {
 /// - **Work** (module-wide, `max_fixpoint_work`): one unit per block visit, per instruction transferred (in the fixpoint
 ///   and in the read/type pass), per edge and per worklist insertion, plus every register entry a state operation
 ///   copies, shifts, materializes, reallocates or compares.
-/// - **Retained state** (per function, `max_state_entries`), in units of one register entry's size: the function's
-///   block tables (charged first), the storage a block allocated (capacity and nodes) when its exit state is first
-///   adopted by a successor (later adoptions share it), and every state a join stores (its node and exactly its
-///   entries). A state that is replaced stays counted (the count never decreases), so it bounds the storage held at
-///   any time. The states are released when the function is verified, so the count starts again with the next one.
+/// - **State storage** (per function, `max_state_entries`), in units of one register entry's size (16 bytes), counted
+///   by allocated capacity, not by the number of registers present:
+///   - **retained**, cumulatively: the function's block tables (charged first), the storage a block allocated
+///     (capacity and nodes) when its exit state is first adopted by a successor (later adoptions share it), and every
+///     state a join stores (its node and exactly its entries). A state that is replaced stays counted (the count never
+///     decreases), so the count is an upper bound of the storage retained at any time, not the storage live now;
+///   - **temporary**, checked on top of the retained count before it is allocated and not added to it: a block's
+///     working state (what it has allocated so far, a cumulative count, plus what the next insertion allocates while it
+///     runs), and a join's materialized sides and result.
+///
+///   So the retained count plus the temporaries of the operation in progress never exceed `max_state_entries`. This
+///   is an accounting of the dataflow states and block tables in fixed units; it is not a limit on the process's
+///   memory (allocator overhead, the module itself and the other structures of verification are not counted). Work
+///   bounds time; it is not relied on to bound memory. The states are released when the function is verified, so the
+///   count starts again with the next one.
 struct Meter<'a> {
     work: &'a mut u64,
     max_work: u64,
@@ -2872,6 +2936,19 @@ impl Meter<'_> {
         };
         *self.work = self.work.checked_add(n).ok_or(exceeded.clone())?;
         if *self.work > self.max_work {
+            return Err(exceeded);
+        }
+        Ok(())
+    }
+
+    /// Checks that `n` entries of temporary storage fit on top of the retained state, without retaining them: the
+    /// storage of an operation in progress, released (or retained through [`Meter::store`]) when it ends.
+    fn transient(&self, n: u64) -> Result<(), VerifyError> {
+        let exceeded = VerifyError::ResourceLimitExceeded {
+            what: "retained dataflow state",
+        };
+        let peak = self.stored.checked_add(n).ok_or(exceeded.clone())?;
+        if peak > self.max_stored {
             return Err(exceeded);
         }
         Ok(())
@@ -2928,37 +3005,26 @@ fn init_fixpoint<'m>(
             meter.work(1)?;
             let write = transfer_write(st, gen, ft, pc, &func.code[pc], &state)?;
             if let Some((r, v)) = write {
-                meter.work(state.insert_cost(r))?;
-                state.insert(r, v);
+                charged_insert(&mut state, r, v, meter)?;
             }
         }
         // Propagate the exit state. What the block allocated is newly retained by the first successor that adopts it
-        // (later adoptions share it); a join that changes a successor's state is charged by the size it stores.
+        // (later adoptions share it); until then it is a temporary of every join it takes part in. A join that changes
+        // a successor's state is charged by the size it stores (see `meet_into`).
         let mut fresh = state.take_fresh() as u64;
         for s in successors(&func.code[last], last) {
             if s >= n || !blocks.reachable[s] {
                 continue;
             }
-            match &in_states[s] {
-                None => {
-                    meter.work(1)?;
-                    meter.store(fresh)?;
-                    fresh = 0;
-                }
-                Some(cur) => {
-                    meter.work(cur.meet_cost(&state))?;
-                }
-            }
             let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
-            let (changed, one_sided) = meet_into(
+            let (changed, _) = meet_into(
                 &mut in_states[s],
                 &state,
+                &mut fresh,
                 &ft.params,
                 &|t| vty_handle_bearing(entries, t),
                 meter,
             )?;
-            // Each parameter register met with its baseline on one side is one more unit of join work.
-            meter.work(one_sided as u64)?;
             if changed && !in_queue[s] {
                 meter.work(1)?;
                 in_queue[s] = true;
@@ -3428,8 +3494,7 @@ fn check_reads_and_types<'m>(
             let write = transfer_write(st, gen, ft, prev, &func.code[prev], before)?;
             if let Some((r, v)) = write {
                 let w = working.as_mut().ok_or(incomplete)?;
-                meter.work(w.insert_cost(r))?;
-                w.insert(r, v);
+                charged_insert(w, r, v, meter)?;
             }
         }
         let state = working.as_ref().ok_or(VerifyError::IncompleteAnalysis {

@@ -258,11 +258,33 @@ fn tables(n: u64) -> u64 {
     (n * per_instruction).div_ceil(std::mem::size_of::<(u32, AbsTy)>() as u64)
 }
 
+/// The contract's growth of a working state that appends `n` registers from empty: a first write creates a one-entry
+/// base (a node and 1 entry); a full base grows by half again, at least 4, and while it grows its old and new buffers
+/// coexist. Returns (the largest storage held at once, counting every buffer allocated so far as the contract's
+/// cumulative count does, plus the new buffer; the final capacity).
+fn appended_peak(n: u64) -> (u64, u64) {
+    let node = crate::regmap::node_entries::<AbsTy>() as u64;
+    let (mut len, mut cap, mut fresh) = (1u64, 1u64, node + 1);
+    let mut peak = fresh;
+    while len < n {
+        if len == cap {
+            let grown = cap + (cap / 2).max(4);
+            peak = peak.max(fresh + grown);
+            fresh += grown - cap;
+            cap = grown;
+        }
+        len += 1;
+    }
+    (peak, cap)
+}
+
 #[test]
-fn a_straight_line_function_retains_only_its_block_tables() {
-    // One block: its writes stay in the working state and are never stored, so the function needs exactly its block
-    // tables of retained state, however many registers it writes.
-    let m = straight(20_000);
+fn a_straight_line_function_needs_its_block_tables_and_its_working_state() {
+    // One block: its writes stay in the working state and are never retained, but the working state is temporary
+    // storage held while the block is analyzed, so it must fit on top of the block tables (in both passes, each of
+    // which grows its own working state from empty).
+    let n = 20_000u32;
+    let m = straight(n);
     let at = |s: u64| {
         check(
             &m,
@@ -272,7 +294,8 @@ fn a_straight_line_function_retains_only_its_block_tables() {
             },
         )
     };
-    let need = tables(20_001);
+    let (peak, _) = appended_peak(u64::from(n));
+    let need = tables(u64::from(n) + 1) + peak;
     assert_eq!(at(need), Ok(()));
     assert_eq!(
         at(need - 1),
@@ -280,6 +303,8 @@ fn a_straight_line_function_retains_only_its_block_tables() {
             what: "retained dataflow state"
         })
     );
+    // The working state alone, without the tables, is not enough either: both are counted.
+    assert!(at(tables(u64::from(n) + 1)).is_err());
 }
 
 #[test]
@@ -357,13 +382,18 @@ fn a_join_that_changes_a_state_is_charged_for_the_state_it_stores() {
             },
         )
     };
-    // In entries of retained storage (node and capacity, the contract's unit): the entry block's state (a node and the
-    // capacity its L + 1 appended writes grew to), adopted by the then-block; the then-block's write of t (a chained
-    // node), adopted by the join; the join's new state, stored exactly (a node and L + 1 entries).
+    // In entries (node and capacity, the contract's unit). Retained before the join: the block tables, the entry
+    // block's state (a node and the capacity its L + 1 appended writes grew to), adopted by the then-block, and the
+    // then-block's write of t (a chained node), adopted by the join. The join is the largest moment: on top of that,
+    // the else-block's write of rc (a chained node, not adopted by anyone), both sides materialized (each its entries
+    // plus its chain, and the list of its chain's changes: (L + 2 + 1) + 1 for the then-side, (L + 1 + 1) + 1 for the
+    // else-side), and the result it stores (a node and exactly its L + 1 entries).
     let node = crate::regmap::node_entries::<AbsTy>() as u64;
-    let (_, _, entry_capacity, _) = model_writes(u64::from(l) + 1, None, |_| 0);
-    let expected =
-        tables(u64::from(l) + 6) + (node + entry_capacity) + node + (node + u64::from(l) + 1);
+    let l64 = u64::from(l);
+    let (_, entry_capacity) = appended_peak(l64 + 1);
+    let retained = tables(l64 + 6) + (node + entry_capacity) + node;
+    let temporaries = node + ((l64 + 3) + 1) + ((l64 + 2) + 1);
+    let expected = retained + temporaries + (node + l64 + 1);
     assert_eq!(store(expected), Ok(()));
     assert_eq!(
         store(expected - 1),
@@ -522,8 +552,241 @@ fn every_join_is_charged_for_the_states_it_compares() {
         }
         lo
     };
-    // Each join materializes both incoming states and builds and compares this side's canonical form: 40 more live
-    // registers cost at least 2 x (40 + 40) more work per join.
+    // Each join materializes both incoming states, walks their merge to count and compare the result (walking this
+    // side once more) and walks it again to build the result: 40 more live registers on each side cost at least
+    // 3 x (40 + 40) + 40 more work per join.
     let (small, large) = (need(&diamonds(40, 30)), need(&diamonds(80, 30)));
-    assert!(large - small >= 30 * 2 * (40 + 40), "{small} -> {large}");
+    assert!(
+        large - small >= 30 * (3 * (40 + 40) + 40),
+        "{small} -> {large}"
+    );
+}
+
+/// A state of `n` registers (`from`, `from + 1`, ...), shared with a clone the caller keeps (so it is chained), or
+/// uniquely owned.
+fn state(from: u32, n: u32) -> FrameMap {
+    let mut m = FrameMap::new();
+    for r in from..from + n {
+        m.insert(r, AbsTy::Unknown);
+    }
+    m
+}
+
+fn meter(work: &mut u64, max_work: u64, stored: u64, max_stored: u64) -> Meter<'_> {
+    Meter {
+        work,
+        max_work,
+        work_what: "fixpoint work",
+        stored,
+        max_stored,
+    }
+}
+
+const NO_HANDLES: &dyn Fn(VTy) -> bool = &|_| false;
+
+fn materialized() -> u64 {
+    crate::regmap::MATERIALIZED.with(|c| c.get())
+}
+
+#[test]
+fn a_join_is_charged_and_checked_before_it_materializes_or_allocates_anything() {
+    // A large state met with a small one sharing only register 0: a small intersection.
+    let big = state(0, 1000);
+    let small = state(0, 1).clone();
+    let cost = big.meet_cost(&small);
+    let temps = big.meet_temp_bound(&small);
+    let node = crate::regmap::node_entries::<AbsTy>() as u64;
+    let result = node + 1;
+    let run = |max_work: u64, max_stored: u64| {
+        let mut slot = Some(big.clone());
+        let mut work = 0u64;
+        let mut m = meter(&mut work, max_work, 100, max_stored);
+        let before = materialized();
+        let mut pending = 0u64;
+        let r = meet_into(&mut slot, &small, &mut pending, &[], NO_HANDLES, &mut m);
+        let stored = m.stored;
+        let kept_big = slot.as_ref().is_some_and(|s| s.get(999).is_some());
+        (r, materialized() - before, stored, kept_big)
+    };
+    let fixpoint = |what| Err(VerifyError::ResourceLimitExceeded { what });
+    // Work one unit short: nothing materialized, nothing changed.
+    assert_eq!(
+        run(cost - 1, u64::MAX),
+        (fixpoint("fixpoint work"), 0, 100, true)
+    );
+    // Temporaries one entry short: nothing materialized.
+    assert_eq!(
+        run(cost, 100 + temps - 1),
+        (fixpoint("retained dataflow state"), 0, 100, true)
+    );
+    // The result one entry short (on top of the temporaries): the sides were materialized, but the state is unchanged
+    // and nothing more is retained.
+    assert_eq!(
+        run(cost, 100 + temps + result - 1),
+        (fixpoint("retained dataflow state"), 2, 100, true)
+    );
+    // Exactly enough: the result is retained, exactly.
+    assert_eq!(
+        run(cost, 100 + temps + result),
+        (Ok((true, 0)), 2, 100 + result, false)
+    );
+}
+
+#[test]
+fn a_join_of_disjoint_states_allocates_no_result() {
+    // Two states with no register in common (none a parameter): the join's result is empty. It is counted and
+    // compared without allocating, so nothing is retained for it.
+    let a = state(0, 500);
+    let b = state(500, 500);
+    let mut slot = Some(a.clone());
+    let mut work = 0u64;
+    let temps = a.meet_temp_bound(&b);
+    let mut m = meter(&mut work, u64::MAX, 7, 7 + temps);
+    let mut pending = 0u64;
+    assert_eq!(
+        meet_into(&mut slot, &b, &mut pending, &[], NO_HANDLES, &mut m),
+        Ok((true, 0))
+    );
+    assert_eq!(m.stored, 7);
+    assert!(slot.is_some_and(|s| s.get(0).is_none() && s.get(500).is_none()));
+}
+
+#[test]
+fn an_adopted_state_retains_its_block_storage_once() {
+    // The first adoption retains what the block allocated (charged before), and clears it; a second adoption of the
+    // same exit state shares it and retains nothing more.
+    let mut working = state(0, 10);
+    let mut pending = working.take_fresh() as u64;
+    assert!(pending > 0);
+    let mut work = 0u64;
+    let mut m = meter(&mut work, u64::MAX, 0, pending - 1);
+    let mut first = None;
+    let mut p = pending;
+    assert!(meet_into(&mut first, &working, &mut p, &[], NO_HANDLES, &mut m).is_err());
+    assert!(first.is_none()); // rejected: not adopted (the failed verification is abandoned)
+    let mut m = meter(&mut work, u64::MAX, 0, pending);
+    assert_eq!(
+        meet_into(&mut first, &working, &mut pending, &[], NO_HANDLES, &mut m),
+        Ok((true, 0))
+    );
+    let mut second = None;
+    assert_eq!(
+        meet_into(&mut second, &working, &mut pending, &[], NO_HANDLES, &mut m),
+        Ok((true, 0))
+    );
+    assert_eq!(
+        (pending, m.stored),
+        (0, crate::regmap::node_entries::<AbsTy>() as u64 + 13)
+    );
+    working.insert(99, AbsTy::Unknown);
+}
+
+#[test]
+fn parameter_join_work_is_charged_before_the_state_changes() {
+    // Two states that each write a different half of 8 parameters: every parameter register is present on one side
+    // only and is met with its declared type. One unit each, charged before the state is replaced.
+    let params = [VTy::C(ValTy::Int); 8];
+    let a = state(0, 4);
+    let b = state(4, 4);
+    let cost = a.meet_cost(&b);
+    let run = |max_work: u64| {
+        let mut slot = Some(a.clone());
+        let mut work = 0u64;
+        let mut m = meter(&mut work, max_work, 0, u64::MAX);
+        let mut pending = 0u64;
+        let r = meet_into(&mut slot, &b, &mut pending, &params, NO_HANDLES, &mut m);
+        let stored = m.stored;
+        (
+            r,
+            stored,
+            slot.is_some_and(|s| s.get(0).is_some() && s.get(4).is_none()),
+        )
+    };
+    assert_eq!(
+        run(cost + 8 - 1),
+        (
+            Err(VerifyError::ResourceLimitExceeded {
+                what: "fixpoint work"
+            }),
+            0,
+            true
+        )
+    );
+    let (r, stored, unchanged) = run(cost + 8);
+    assert_eq!((r, unchanged), (Ok((true, 8)), false));
+    assert!(stored > 0);
+}
+
+#[test]
+fn an_insertion_is_checked_for_what_it_allocates_before_it_allocates() {
+    // A uniquely owned full base: the next new register grows it, and while it grows the old and new buffers coexist.
+    let mut w = state(0, 5); // capacities 1, then 5: full
+    let alloc = w.insert_alloc_bound(5) as u64;
+    let held = w.fresh() as u64;
+    assert_eq!(alloc, 5 + 4); // the whole new buffer: half again, at least 4
+    let mut work = 0u64;
+    let mut m = meter(&mut work, u64::MAX, 10, 10 + held + alloc - 1);
+    assert_eq!(
+        charged_insert(&mut w, 5, AbsTy::Unknown, &mut m),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "retained dataflow state"
+        })
+    );
+    assert_eq!((w.get(5), w.fresh() as u64), (None, held));
+    let mut m = meter(&mut work, u64::MAX, 10, 10 + held + alloc);
+    assert_eq!(charged_insert(&mut w, 5, AbsTy::Unknown, &mut m), Ok(()));
+    assert_eq!((w.get(5).is_some(), m.stored), (true, 10)); // checked, not retained
+}
+
+#[test]
+fn many_predecessors_meeting_one_block_need_storage_linear_in_their_number() {
+    // m blocks, each writing the same k registers and one of its own, all jumping to one block: each join is a
+    // temporary and the join's state shrinks to the common registers, so the storage needed grows with the tables
+    // (linearly in m), never with m times the state.
+    let fan = |k: u32, m: u32| {
+        let mut code = vec![load(0, BOOL)];
+        let mut jumps = vec![];
+        for i in 0..m {
+            let at = code.len();
+            code.push(RET);
+            code.extend((1..=k).map(|r| load(r, INT)));
+            code.push(load(k + 1 + i, INT));
+            jumps.push(code.len());
+            code.push(RET);
+            let next = code.len() as u32;
+            code[at] = jif(0, next);
+        }
+        let j = code.len() as u32;
+        code.push(RET);
+        for p in jumps {
+            code[p] = jump(j);
+        }
+        module(code, k + m + 1)
+    };
+    let need = |m: &BytecodeModule| {
+        let (mut lo, mut hi) = (0u64, MAX_SUPPORTED_STATE_ENTRIES);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let fits = check(
+                m,
+                &VerifyLimits {
+                    max_state_entries: mid,
+                    ..VerifyLimits::default()
+                },
+            )
+            .is_ok();
+            if fits {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    let (a, b, c) = (need(&fan(60, 20)), need(&fan(60, 40)), need(&fan(60, 80)));
+    // Doubling the predecessors doubles the increment, up to the rounding of the tables.
+    assert!((c - b).abs_diff(2 * (b - a)) <= 4, "{a} {b} {c}");
+    // And the increment is about the tables of the added blocks, not their states.
+    let per_block = tables((60 + 3) * 20);
+    assert!((b - a) < per_block + 4 * 60, "{a} {b} {per_block}");
 }

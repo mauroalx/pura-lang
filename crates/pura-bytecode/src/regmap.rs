@@ -15,15 +15,19 @@
 //! - A **join** ([`RegMap::meet_into`]) materializes both sides and meets them over effective states: a register absent
 //!   from a map stands for its baseline value if it has one (for the verifier, a parameter register and its declared
 //!   type), and for "absent" otherwise; a register without a baseline present on one side only is dropped (an
-//!   intersection). A changed result is stored with exactly its entries, however large the inputs were.
+//!   intersection). The merge is walked twice: once to count the result and compare it with the current state (no
+//!   allocation), and, only if the state changes, once more into a vector allocated with exactly the counted length,
+//!   which is stored as it is (no growth, no shrinking copy).
 //!
-//! Every cost is known before the operation ([`RegMap::insert_cost`], [`RegMap::meet_cost`]), and the storage a map
-//! allocates is counted as it is allocated ([`RegMap::take_fresh`]): the capacity of every base and every node, in
-//! units of one entry, so what a stored state retains is what is charged for it. Straight-line code keeps one
-//! growing working state and retains nothing beyond its block entries; branching code retains the states of its block
-//! entries, including bases rebuilt by flattenings along chains of blocks, all charged. The map is keyed by the
-//! register numbers actually written, never by a register count or magnitude, so its size stays proportional to the
-//! code.
+//! Every cost and every allocation is known before the operation: the work ([`RegMap::insert_cost`],
+//! [`RegMap::meet_cost`]), the storage an insertion allocates while it runs ([`RegMap::insert_alloc_bound`]), the
+//! temporaries a join materializes ([`RegMap::meet_temp_bound`]) and the size of the state it stores (passed to the
+//! caller before the allocation). The storage a map has allocated and still holds is counted as it changes
+//! ([`RegMap::fresh`], [`RegMap::take_fresh`]): the capacity of every base and every node it created, in units of one
+//! entry, less what a flattening frees (the chain it replaces, when no other state shares it). It never
+//! underestimates what the map holds, provided the state it was cloned from stays alive while it is changed (the
+//! verifier keeps every block entry state until the function is verified). The map is keyed by the register numbers actually written, never by a register count or magnitude, so its size stays
+//! proportional to the code.
 
 use std::rc::Rc;
 
@@ -63,9 +67,9 @@ enum Node<V> {
 pub(crate) struct RegMap<V> {
     node: Option<Rc<Node<V>>>,
     len: usize,
-    /// Storage this map has allocated since it was created, cloned or last asked ([`RegMap::take_fresh`]), in entries:
-    /// the allocated capacity of new bases and every new node, what storing it would newly retain beyond the state it
-    /// was cloned from.
+    /// Storage this map has allocated since it was created, cloned or last asked ([`RegMap::take_fresh`]) and still
+    /// holds, in entries: the allocated capacity of its bases and its nodes, what storing it would newly retain beyond
+    /// the state it was cloned from. A flattening subtracts the chain it frees.
     fresh: usize,
 }
 
@@ -97,9 +101,45 @@ impl<V: Copy + PartialEq> RegMap<V> {
         }
     }
 
-    /// The entries allocated since the last call (or since creation or cloning), and restarts the count.
+    /// The entries allocated since the last call (or since creation or cloning) and still held, and restarts the count.
     pub(crate) fn take_fresh(&mut self) -> usize {
         std::mem::take(&mut self.fresh)
+    }
+
+    /// The entries allocated since the last [`RegMap::take_fresh`] (or since creation or cloning) and still held, without
+    /// restarting.
+    pub(crate) fn fresh(&self) -> usize {
+        self.fresh
+    }
+
+    /// The most storage [`RegMap::insert`] of register `r` allocates while it runs, in entries, known before it is done:
+    /// a new node; a grown base (its whole new buffer, which coexists with the old one while the entries are copied);
+    /// or a flattening (a node, the new base with room for the change, and the list of the chain's changes, which
+    /// coexists with it). Nothing when a uniquely owned base takes the write in place without growing.
+    pub(crate) fn insert_alloc_bound(&self, r: u32) -> usize {
+        let node = node_entries::<V>();
+        match self.node.as_ref() {
+            None => node + 1,
+            Some(rc) => match &**rc {
+                Node::Base(entries) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
+                    match entries.binary_search_by_key(&r, |e| e.0) {
+                        Ok(_) => 0,
+                        Err(i) if entries.len() - i <= FLATTEN_AFTER as usize => {
+                            if entries.len() == entries.capacity() {
+                                grown(entries.capacity())
+                            } else {
+                                0
+                            }
+                        }
+                        // Chained (see `insert`): one node.
+                        Err(_) => node,
+                    }
+                }
+                _ if self.depth() + 1 < FLATTEN_AFTER => node,
+                // A flattening: the base and the chain copied, with room for this change, and the chain's changes.
+                _ => node + self.len + self.depth() as usize + 1 + self.depth() as usize,
+            },
+        }
     }
 
     /// The entries a [`RegMap::materialize_cost`]-style traversal of this map visits: its base plus its chain.
@@ -217,7 +257,11 @@ impl<V: Copy + PartialEq> RegMap<V> {
                     Ok(i) => entries[i].1 = v,
                     Err(i) => entries.insert(i, (r, v)),
                 }
-                self.fresh += node_entries::<V>() + entries.capacity();
+                // The replaced chain is freed (below) as far as no other state shares it: what this map created since
+                // it was cloned is on top of the chain, so the storage freed is at most what it counted.
+                let freed = unshared_storage(&parent);
+                self.fresh =
+                    self.fresh.saturating_sub(freed) + node_entries::<V>() + entries.capacity();
                 Node::Base(entries)
             }
         };
@@ -235,9 +279,19 @@ impl<V: Copy + PartialEq> RegMap<V> {
     }
 
     /// The work [`RegMap::meet_into`] of `incoming` into a state `self` may do, known before it is done: both sides
-    /// materialized, the result built from them, and this side's canonical form built and compared.
+    /// materialized, the merge walked to count the result and compare it with this side's canonical form (which walks
+    /// this side once more), and walked again to build the result. Each step of a walk does at most one meet (with the
+    /// other side's value or with a register's baseline), so a register met with its baseline costs no more than any
+    /// other.
     pub(crate) fn meet_cost(&self, incoming: &Self) -> u64 {
-        1 + 2 * (self.materialize_cost() + incoming.materialize_cost()) + self.len as u64
+        1 + 3 * (self.materialize_cost() + incoming.materialize_cost()) + self.len as u64
+    }
+
+    /// The most temporary storage [`RegMap::meet_into`] of `incoming` into `self` allocates before the result, in
+    /// entries: each side materialized (at most its entries plus its chain) and the list of its chain's changes.
+    pub(crate) fn meet_temp_bound(&self, incoming: &Self) -> u64 {
+        let side = |m: &Self| m.materialize_cost() + u64::from(m.depth());
+        side(self) + side(incoming)
     }
 
     /// Meets `incoming` into `slot` over **effective** states. A register absent from a map stands for its implicit
@@ -247,18 +301,19 @@ impl<V: Copy + PartialEq> RegMap<V> {
     /// absent (its baseline, unchanged). A state built by a join stores no entry equal to its baseline, and `slot` is
     /// replaced only if its effective state changes (comparing canonical forms; an unchanged slot keeps its
     /// representation, which may hold baseline-equal entries written by the code). `None` (not yet reached) adopts
-    /// `incoming`. Returns whether `slot` changed and how many one-sided baseline registers were met (extra work, which
-    /// the caller charges); the result never holds more entries than both sides together.
+    /// `incoming`. Returns whether `slot` changed and how many one-sided baseline registers were met; the result never
+    /// holds more entries than both sides together.
     ///
-    /// `admit` is called with the storage of a new state, in entries (its node and exactly its entries: the result is
-    /// stored without spare capacity), before it is stored (a state that is not stored is only temporary); an error
-    /// from it leaves `slot` unchanged and is returned.
+    /// `charge` is called before anything beyond the materialized sides (bounded by [`RegMap::meet_temp_bound`]) is
+    /// done, and an error from it leaves `slot` unchanged and is returned: with [`JoinCharge::BaselineMet`] after the
+    /// counting walk, before the state is replaced or a result built, and with [`JoinCharge::Result`] before the
+    /// result's storage is allocated.
     pub(crate) fn meet_into<E>(
         slot: &mut Option<Self>,
         incoming: &Self,
         meet: impl Fn(V, V) -> V,
         base: impl Fn(u32) -> Option<V>,
-        admit: impl FnOnce(usize) -> Result<(), E>,
+        mut charge: impl FnMut(JoinCharge) -> Result<(), E>,
     ) -> Result<(bool, usize), E> {
         let Some(cur) = slot else {
             *slot = Some(incoming.clone());
@@ -271,71 +326,133 @@ impl<V: Copy + PartialEq> RegMap<V> {
         }
         let mine = cur.entries();
         let theirs = incoming.entries();
-        let mut out = Vec::with_capacity(mine.len().max(theirs.len()));
-        let mut one_sided = 0usize;
-        let (mut i, mut j) = (0, 0);
-        while i < mine.len() || j < theirs.len() {
-            let (r, a, b) = match (mine.get(i), theirs.get(j)) {
-                (Some(&(ra, va)), Some(&(rb, vb))) if ra == rb => {
-                    i += 1;
-                    j += 1;
-                    (ra, Some(va), Some(vb))
-                }
-                (Some(&(ra, va)), Some(&(rb, _))) if ra < rb => {
-                    i += 1;
-                    (ra, Some(va), None)
-                }
-                (Some(&(ra, va)), None) => {
-                    i += 1;
-                    (ra, Some(va), None)
-                }
-                (_, Some(&(rb, vb))) => {
-                    j += 1;
-                    (rb, None, Some(vb))
-                }
-                (None, None) => break,
-            };
-            let baseline = base(r);
-            let met = match (a, b) {
-                (Some(x), Some(y)) => Some(meet(x, y)),
-                (Some(x), None) | (None, Some(x)) => baseline.map(|bv| {
-                    one_sided += 1;
-                    meet(x, bv)
-                }),
-                (None, None) => None,
-            };
-            if let Some(v) = met {
-                if baseline != Some(v) {
-                    out.push((r, v));
-                }
+        // First walk: count the result and compare it with this side's canonical form, allocating nothing.
+        let mut canonical = mine.iter().copied().filter(|&(r, v)| base(r) != Some(v));
+        let mut count = 0usize;
+        let mut same = true;
+        let one_sided = merge(&mine, &theirs, &meet, &base, |e| {
+            count += 1;
+            if same && canonical.next() != Some(e) {
+                same = false;
             }
-        }
-        let canonical_mine: Vec<(u32, V)> = mine
-            .iter()
-            .copied()
-            .filter(|&(r, v)| base(r) != Some(v))
-            .collect();
-        if out == canonical_mine {
+        });
+        charge(JoinCharge::BaselineMet(one_sided))?;
+        if same && canonical.next().is_none() {
             return Ok((false, one_sided));
         }
-        if out.is_empty() {
+        if count == 0 {
             cur.len = 0;
             cur.node = None;
             return Ok((true, one_sided));
         }
-        admit(node_entries::<V>() + out.len())?;
-        // Stored exactly: the result may be much smaller than the states it was built from.
-        let out = out.into_boxed_slice().into_vec();
+        // Admitted before it is allocated, then built with exactly its entries: the result may be much smaller than
+        // the states it was built from, and it is stored without spare capacity.
+        charge(JoinCharge::Result(node_entries::<V>() + count))?;
+        let mut out = Vec::with_capacity(count);
+        merge(&mine, &theirs, &meet, &base, |e| out.push(e));
+        debug_assert_eq!((out.len(), out.capacity()), (count, count));
         cur.len = out.len();
         cur.node = Some(Rc::new(Node::Base(out)));
         Ok((true, one_sided))
     }
 }
 
+/// The storage, in entries, that dropping `top` frees: its nodes from the top down for as long as nothing else holds
+/// them (each one only by the node above it), including a base reached that way.
+fn unshared_storage<V>(top: &Rc<Node<V>>) -> usize {
+    let mut freed = 0usize;
+    let mut cur = top;
+    while Rc::strong_count(cur) == 1 && Rc::weak_count(cur) == 0 {
+        match &**cur {
+            Node::Delta { parent, .. } => {
+                freed += node_entries::<V>();
+                cur = parent;
+            }
+            Node::Base(entries) => {
+                freed += node_entries::<V>() + entries.capacity();
+                break;
+            }
+        }
+    }
+    freed
+}
+
+/// What a join asks its caller to charge, before doing it (see [`RegMap::meet_into`]).
+pub(crate) enum JoinCharge {
+    /// The number of registers present on one side only that were met with their baseline.
+    BaselineMet(usize),
+    /// The storage of the state the join stores, in entries: its node and exactly its entries.
+    Result(usize),
+}
+
+/// Walks the merge of two sorted entry lists over effective states (see [`RegMap::meet_into`]), passing each entry of
+/// the result to `emit` in register order, and returns how many registers present on one side only were met with
+/// their baseline.
+fn merge<V: Copy + PartialEq>(
+    mine: &[(u32, V)],
+    theirs: &[(u32, V)],
+    meet: &impl Fn(V, V) -> V,
+    base: &impl Fn(u32) -> Option<V>,
+    mut emit: impl FnMut((u32, V)),
+) -> usize {
+    let mut one_sided = 0usize;
+    let (mut i, mut j) = (0, 0);
+    while i < mine.len() || j < theirs.len() {
+        let (r, a, b) = match (mine.get(i), theirs.get(j)) {
+            (Some(&(ra, va)), Some(&(rb, vb))) if ra == rb => {
+                i += 1;
+                j += 1;
+                (ra, Some(va), Some(vb))
+            }
+            (Some(&(ra, va)), Some(&(rb, _))) if ra < rb => {
+                i += 1;
+                (ra, Some(va), None)
+            }
+            (Some(&(ra, va)), None) => {
+                i += 1;
+                (ra, Some(va), None)
+            }
+            (_, Some(&(rb, vb))) => {
+                j += 1;
+                (rb, None, Some(vb))
+            }
+            (None, None) => break,
+        };
+        let baseline = base(r);
+        let met = match (a, b) {
+            (Some(x), Some(y)) => Some(meet(x, y)),
+            (Some(x), None) | (None, Some(x)) => baseline.map(|bv| {
+                one_sided += 1;
+                meet(x, bv)
+            }),
+            (None, None) => None,
+        };
+        if let Some(v) = met {
+            if baseline != Some(v) {
+                emit((r, v));
+            }
+        }
+    }
+    one_sided
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a state was materialized (tests observe that a rejected operation materialized nothing).
+    pub(crate) static MATERIALIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The complete sorted entries of `node`: its base, with the chain's changes applied oldest first.
 fn materialize<V: Copy>(node: &Node<V>, spare: usize) -> Vec<(u32, V)> {
-    // The chain's changes, newest first; the first change of a register (the newest) wins.
-    let mut changes: Vec<(u32, V)> = Vec::new();
+    #[cfg(test)]
+    MATERIALIZED.with(|c| c.set(c.get() + 1));
+    // The chain's changes, newest first; the first change of a register (the newest) wins. Allocated once, with room
+    // for the whole chain.
+    let depth = match node {
+        Node::Delta { depth, .. } => *depth as usize,
+        Node::Base(_) => 0,
+    };
+    let mut changes: Vec<(u32, V)> = Vec::with_capacity(depth);
     let mut cur = node;
     let base = loop {
         match cur {
@@ -497,7 +614,7 @@ mod tests {
             // Meeting the same state again changes nothing.
             let again = slot.clone().unwrap();
             assert!(
-                !RegMap::meet_into(&mut slot, &again, meet, |_| None, |_| Ok::<(), ()>(()))
+                !RegMap::meet_into(&mut slot, &again, meet, |_| None, |_| Ok::<(), ()>(()),)
                     .unwrap()
                     .0
             );
@@ -570,7 +687,7 @@ mod tests {
             // Idempotent: meeting the result (or its effective equal) again changes nothing.
             let mut again = Some(ab.clone());
             assert!(
-                !RegMap::meet_into(&mut again, &ab, meet, &base, |_| Ok::<(), ()>(()))
+                !RegMap::meet_into(&mut again, &ab, meet, &base, |_| Ok::<(), ()>(()),)
                     .unwrap()
                     .0
             );
@@ -590,7 +707,7 @@ mod tests {
             // The first meet into an unreached slot adopts the incoming state.
             let mut fresh = None;
             assert!(
-                RegMap::meet_into(&mut fresh, &c, meet, &base, |_| Ok::<(), ()>(()))
+                RegMap::meet_into(&mut fresh, &c, meet, &base, |_| Ok::<(), ()>(()),)
                     .unwrap()
                     .0
             );
@@ -720,8 +837,10 @@ mod tests {
             &small,
             meet,
             |_| None,
-            |n| {
-                admitted = Some(n);
+            |c| {
+                if let super::JoinCharge::Result(n) = c {
+                    admitted = Some(n);
+                }
                 Ok::<(), ()>(())
             },
         )
@@ -764,6 +883,69 @@ mod tests {
             m.insert_cost(500),
             1 + 2 * (m.len() as u64 + u64::from(FLATTEN_AFTER - 1))
         );
+    }
+
+    #[test]
+    fn allocation_bounds_are_known_before_and_never_underestimate() {
+        // Random writes, with the map sometimes shared: what an insertion adds to the allocation count never exceeds
+        // its bound, and equals it except for a flattening (whose bound also covers the temporary list of changes) and
+        // a growth (whose bound is the whole new buffer, coexisting with the old one). A join's temporaries (both
+        // sides materialized, plus the lists of their changes) never exceed `meet_temp_bound`.
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..200 {
+            let mut m: RegMap<u8> = RegMap::new();
+            let mut keep = Vec::new();
+            for _ in 0..(4 * FLATTEN_AFTER) {
+                let r = rng.below(300) as u32;
+                let bound = m.insert_alloc_bound(r);
+                let before = m.fresh();
+                m.insert(r, 1);
+                // What is held after the insertion never exceeds what was held plus the bound (a flattening may
+                // free more than it allocates).
+                assert!(
+                    m.fresh() <= before + bound,
+                    "{} > {before} + {bound}",
+                    m.fresh()
+                );
+                if rng.below(5) == 0 {
+                    keep.push(m.clone());
+                }
+            }
+            for k in &keep {
+                let side = |x: &RegMap<u8>| x.entries().capacity() as u64 + u64::from(x.depth());
+                assert!(side(&m) + side(k) <= m.meet_temp_bound(k));
+            }
+        }
+    }
+
+    #[test]
+    fn a_flattening_frees_the_chain_no_other_state_shares() {
+        // A uniquely owned base written in decreasing order: each write is chained, and every 32 changes the chain is
+        // flattened. Unshared, the old chain and base are freed, so what the map holds stays about one base, not one
+        // base per flattening.
+        let mut m: RegMap<u8> = RegMap::new();
+        for r in (0..2000u32).rev() {
+            m.insert(r, 1);
+        }
+        let node = super::node_entries::<u8>();
+        let held = m.fresh();
+        assert!(
+            held <= node * FLATTEN_AFTER as usize + node + 2 * 2000,
+            "{held}"
+        );
+        // Shared with a clone, the base is kept alive by it: the flattening frees only the changes chained over it
+        // (31 nodes, held by this map alone), so the count keeps the shared base and adds the new one.
+        let keep = m.clone();
+        let before = m.fresh();
+        for r in 5000..5000 + FLATTEN_AFTER {
+            m.insert(r, 1);
+        }
+        let new_base = match m.node.as_deref() {
+            Some(super::Node::Base(e)) => e.capacity(),
+            _ => panic!("flattened into a base"),
+        };
+        assert_eq!(m.fresh(), before + node + new_base);
+        assert_eq!(keep.get(5000), None);
     }
 
     #[test]
