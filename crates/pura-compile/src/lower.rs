@@ -1894,9 +1894,10 @@ impl<'a> Lowerer<'a> {
                 Some(())
             }
             Stmt::While { cond, body, span } => {
-                // The scalar constants the loop uses are loaded once, before it, into registers reserved until the
-                // enclosing block ends; inside the loop they are read from there instead of being loaded at every
-                // iteration (loading a scalar constant cannot fail and its value cannot change).
+                // The scalar constants the loop uses are loaded once, before it, into registers reserved while the
+                // loop statement runs (the block releases them when the statement ends); inside the loop they are read
+                // from there instead of being loaded at every iteration (loading a scalar constant cannot fail and
+                // its value cannot change).
                 let mark = self.hoisted.len();
                 for c in loop_constants(cond, body) {
                     let r = self.alloc_local();

@@ -41,8 +41,9 @@ fn chain_temporaries_never_overwrite_a_value_still_needed() {
 
 #[test]
 fn a_constant_loaded_before_a_loop_is_never_overwritten_by_the_loop() {
-    // `x = 5` copies the loop's constant; `x = x + 1` then writes x only. If the constant's register were written, the
-    // next iteration would start from 6.
+    // `x = 5` copies the loop's constant; `x = x + 1` then writes x only. If anything wrote the constant's register,
+    // the next iteration would start from 6. (That `x = 5` never redirects a write into the constant's register is
+    // guarded by the redirect rule's unit test: the constant's register is not a temporary.)
     assert_eq!(
         ok("fn main() {\n    var i = 0\n    var x = 0\n    var t = 0\n    while i < 3 {\n        x = 5\n        x = x + 1\n        t = t + x\n        i = i + 1\n    }\n    print(x)\n    print(t)\n}\n"),
         "6\n18\n"

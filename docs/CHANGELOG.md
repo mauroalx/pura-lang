@@ -40,8 +40,9 @@
   (a 300-link path needed 45,152 registers and now 601), chains of operators and field accesses reuse their
   temporaries (a 200-operand sum needs 3 registers instead of 200), and a value computed by one instruction is written
   into its local directly instead of being copied (no copy for `let x = 1` or `i = i + 1`). Programs that ran before
-  produce the same output; programs refused before for their frame size may now run, and a program under
-  `--max-steps` executes fewer instructions and so takes fewer steps.
+  produce the same output; programs refused before for their frame size may now run. A `while` loop loads its
+  scalar constants once before it instead of at every iteration. Under `--max-steps` a program usually executes
+  fewer instructions and so takes fewer steps; a loop that runs zero times takes up to 8 more (its constant loads).
 - **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
   a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
   of every character of the source. Rare large syntax-tree payloads are boxed (an expression is 80 bytes instead of

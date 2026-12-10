@@ -82,6 +82,7 @@ fn model_writes(
             continue;
         }
         let shift = moved(len);
+        // In place only when at most 32 entries move (the flattening interval); otherwise chained.
         if unique && depth == 0 && shift <= 32 {
             if len == cap {
                 cost += len;
