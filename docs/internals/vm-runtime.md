@@ -155,7 +155,10 @@ the cleanups unwinding runs or discards, the weight of a printed error, and comp
 where a unit is one visited value pair plus `min(len_a, len_b)` per string pair (the same unit the per-comparison
 `max_eq_work` budget counts). Comparisons of at most 64 units therefore cost one step. In ordinary execution the same
 operations are bounded by their per-operation limits (`max_eq_work`, `max_resolve_work`, the cleanup, error and
-formatting limits). A step budget bounds instructions and comparison work, not wall-clock time.
+formatting limits). A step budget bounds instructions and comparison work, not wall-clock time. The number of steps a
+source program takes is a property of the bytecode the compiler generates for it, not a guarantee about its source: it
+changes when code generation changes (register reuse, direct writes and loop constants made most programs take fewer
+steps; a loop that runs zero times takes up to 8 more, its constant loads).
 
 ### Provenance of the defaults
 

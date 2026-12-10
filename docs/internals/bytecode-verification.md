@@ -104,7 +104,8 @@ allocate a huge frame. Per function with `I` instructions and `W` body-written r
 (`W ≤ I`, and `W ≪ I` in practice): structural pass `O(I)`; CFG/reachability `O(I)` (successors ≤ 2);
 the fixpoint works on **basic blocks** and keeps a state only at each block's entry (`B` blocks: at most `B × W` entries,
 bounded by the state budget below), processes each block on one working state, and meets block exit
-states into their successors; the read/type pass rebuilds each instruction's state by replaying its block. Time is
+states into their successors; the read/type pass rebuilds the state before each instruction by replaying its block
+from the block's entry state (no state is kept per instruction). Time is
 `O(I)` per pass over straight-line code and `O(B·W)` per iteration over branching code, bounded by the work budget,
 **independent of `num_registers` and of how large any register index is**. All structures are **proportional to the code** (already in
 memory). Checked `base + argc` uses 64-bit arithmetic. This is the verifier's own **resource safety**,
@@ -164,7 +165,7 @@ A flattening frees the chain it replaces when no other state shares it, so a wor
 many flattenings it went through. Straight-line code therefore retains no state beyond its block entries and verifies in
 linear time and memory (measured: 64,000 register writes in about 35 ms and a few megabytes). Branching code retains a state per block entry that a join
 changes or a flattening rebuilds; flattenings along chains of short blocks over many live registers retain about one
-base per 32 writes, all charged to the retained-state budget. The states remain keyed by the registers
+base per 32 writes, all charged to the state budget. The states remain keyed by the registers
 actually written, never by `num_registers`.
 
 ## Native-contract binding and the execution boundary

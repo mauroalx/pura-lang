@@ -1131,7 +1131,7 @@ fn value_reads(instr: &Instr) -> Vec<u32> {
 /// a module declaring a huge `num_registers` (possible for a directly-constructed module) cannot make
 /// the verifier allocate a huge frame. The map is persistent ([`crate::regmap::RegMap`]): states are kept only at
 /// block entries, a block is processed on one working state that shares its entry state's structure, and what the
-/// states retain is charged to the retained-state budget (see [`Meter`]). Its contents are those of a plain map; joins
+/// states hold is charged to the state budget (see [`Meter`]). Its contents are those of a plain map; joins
 /// go through [`meet_into`].
 type FrameMap = crate::regmap::RegMap<AbsTy>;
 
@@ -2966,8 +2966,9 @@ impl Meter<'_> {
     }
 }
 
-/// Computes, for every reachable instruction, the frame on entry, as the meet ([`meet_into`]) of the out-states of its
-/// reachable predecessors over **effective** states. A non-parameter register is present only if it is initialized on
+/// Computes, for every reachable block (the entries of `blocks`), the frame on entry, as the meet ([`meet_into`]) of the
+/// exit states of its reachable predecessor blocks over **effective** states; the state before any other instruction is
+/// rebuilt by replaying its block (no state is kept per instruction). A non-parameter register is present only if it is initialized on
 /// every reachable path (an intersection), with the meet of its abstract types. A parameter register is always
 /// initialized: on each path its value is the body's last write, or its declared type if the path never wrote it, and
 /// the join meets those values (a write on one path is met with the declared type from the other, never dropped). The
@@ -3424,9 +3425,10 @@ fn check_value_op<'m>(
     Ok(())
 }
 
-/// The computed in-state of the reachable instruction `pc`. Reachability and the fixpoint follow the same successor
-/// relation from the same entry, and the fixpoint seeds the entry and meets every reachable successor of each visited
-/// instruction, so every reachable instruction gets a state (or the fixpoint returns an error first). A missing state
+/// The computed entry state of the reachable block that starts at `pc`. Reachability and the fixpoint follow the same
+/// successor relation from the same entry, and the fixpoint seeds the entry block and meets the exit state of each
+/// visited block into every reachable successor, so every reachable block entry gets a state (or the fixpoint returns
+/// an error first). A missing state
 /// would mean the analysis did not cover the instruction: it is rejected, never read as a default state (an empty map
 /// would stand for the bare parameter baseline, the least constrained state for parameter registers).
 fn reachable_in_state(
@@ -4355,8 +4357,8 @@ mod tests {
 
     #[test]
     fn a_reachable_instruction_without_a_computed_state_is_rejected() {
-        // The read/type pass looks every reachable instruction's state up through `reachable_in_state`. A missing
-        // state (not produced by the verifier's own analysis, which covers every reachable instruction) is rejected
+        // The read/type pass looks every reachable block's entry state up through `reachable_in_state`. A missing
+        // state (not produced by the verifier's own analysis, which covers every reachable block) is rejected
         // with a controlled error naming the instruction, never read as the empty map, which would stand for the bare
         // parameter baseline. An index past the states is rejected the same way.
         let mut written = FrameMap::new();
