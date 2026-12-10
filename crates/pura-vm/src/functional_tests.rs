@@ -468,7 +468,8 @@ fn frame_admission_uses_the_limit_in_force_before_any_instruction() {
     // `wide` needs more registers than `main` and is never called. Under a frame limit between the two, the program is
     // refused before `main` prints anything (formerly it would have run, failing only if `wide` were called); under
     // the default limit, or any limit the host raises to fit, it runs.
-    let src = "fn wide(a: Int) -> Int {\n  return a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a\n}\nfn main() {\n  print(1)\n}";
+    // `wide`'s call passes 16 arguments in one contiguous register window, so it genuinely needs more registers.
+    let src = "fn sum16(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int, k: Int, l: Int, m: Int, n: Int, o: Int, p: Int) -> Int {\n  return a\n}\nfn wide(a: Int) -> Int {\n  return sum16(a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a)\n}\nfn main() {\n  print(1)\n}";
     let m = compile(src);
     let need = |name: &str| {
         m.functions

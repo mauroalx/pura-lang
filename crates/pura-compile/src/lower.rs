@@ -1096,6 +1096,8 @@ struct Lowerer<'a> {
     /// The code offset a forward jump was last patched to, when that offset was the end of the code at the time: the
     /// code emitted so far then falls through there even if its last instruction is a `Return`.
     end_label: Option<usize>,
+    /// The last position taken as a jump target by [`Lowerer::here`] (a loop header, for a backward jump).
+    label_at: std::cell::Cell<Option<usize>>,
     /// The cleanup entries registered in the scopes being lowered (outermost scope first), each entry's fallibility —
     /// the static mirror of the verifier's cleanup shape.
     cleanup: Vec<Vec<bool>>,
@@ -1140,6 +1142,7 @@ impl<'a> Lowerer<'a> {
             spans: Vec::new(),
             diags: Diagnostics::new(),
             end_label: None,
+            label_at: std::cell::Cell::new(None),
             cleanup: Vec::new(),
             fn_ret: None,
         }
@@ -1158,7 +1161,36 @@ impl<'a> Lowerer<'a> {
 
     /// Current instruction index (a jump target).
     fn here(&self) -> CodeOffset {
+        self.label_at.set(Some(self.code.len()));
         CodeOffset(self.code.len() as u32)
+    }
+
+    /// Writes the temporary `src` into the local register `dst`. When the instruction just emitted wrote `src`, and no
+    /// jump can reach the current position, that instruction writes `dst` directly instead of the copy: each such
+    /// instruction reads all its operands before it writes its result and writes nothing when it fails, so `dst` may
+    /// be one of its operands, and a failure leaves `dst` unchanged as the copy would have.
+    fn move_into_local(&mut self, dst: Reg, src: Reg, span: Span) {
+        let here = self.code.len();
+        if may_redirect(
+            src,
+            dst,
+            self.num_locals,
+            here,
+            self.end_label,
+            self.label_at.get(),
+        ) {
+            if let Some(last) = self.code.last_mut() {
+                if let Some(written) = retargetable_dst(last) {
+                    if *written == src {
+                        *written = dst;
+                        return;
+                    }
+                }
+            }
+        }
+        if src != dst {
+            self.emit(Instr::Move { dst, src }, span);
+        }
     }
 
     /// Emits an instruction with its source span, keeping `code` and `spans` in lockstep. Returns
@@ -1246,6 +1278,14 @@ impl<'a> Lowerer<'a> {
 
     fn reset_temps(&mut self) {
         self.temp_top = self.num_locals;
+    }
+
+    /// Releases every temporary allocated since `mark` (when given): their values are no longer needed. Never below
+    /// the locals (a local reserved inside the expression, by a `match` or a `?`, stays reserved).
+    fn release_temps_to(&mut self, mark: Option<u32>) {
+        if let Some(mark) = mark {
+            self.temp_top = mark.max(self.num_locals);
+        }
     }
 
     fn lower_function(&mut self, f: &FuncDecl) -> Option<(FunctionChunk, Vec<Span>)> {
@@ -1719,7 +1759,7 @@ impl<'a> Lowerer<'a> {
                         *span,
                     );
                 } else {
-                    self.emit(Instr::Move { dst: local, src: r }, *span);
+                    self.move_into_local(local, r, *span);
                 }
                 Some(())
             }
@@ -1737,7 +1777,7 @@ impl<'a> Lowerer<'a> {
                 if self.model.is_cell(sym) {
                     self.emit(Instr::CellSet { cell: dst, src: r }, *span);
                 } else {
-                    self.emit(Instr::Move { dst, src: r }, *span);
+                    self.move_into_local(dst, r, *span);
                 }
                 Some(())
             }
@@ -2629,49 +2669,68 @@ impl<'a> Lowerer<'a> {
     ///   copy-on-write on that register), then recurses to write the possibly-new base back into
     ///   ITS lvalue. Recursion terminates at the leaf `Name`.
     fn assign_into_lvalue(&mut self, target: &Expr, value_reg: Reg, span: Span) -> Option<()> {
-        // The write-back walks the field path with a loop (the path may be arbitrarily long).
-        let (mut target, mut value_reg) = (target, value_reg);
-        loop {
-            match target {
-                Expr::Name(ident) => {
-                    let sym = self.model.use_symbol(ident.id)?;
-                    let dst = *self.reg_of.get(&sym)?;
-                    if self.model.is_cell(sym) {
-                        // The new value of a celled binding (its updated copy, for a field path) is stored back.
-                        self.emit(
-                            Instr::CellSet {
-                                cell: dst,
-                                src: value_reg,
-                            },
-                            span,
-                        );
-                    } else if dst != value_reg {
-                        self.emit(
-                            Instr::Move {
-                                dst,
-                                src: value_reg,
-                            },
-                            span,
-                        );
-                    }
-                    return Some(());
-                }
-                Expr::Field { base, field, .. } => {
-                    let base_reg = self.lower_expr(base)?;
-                    let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
-                    self.emit(
-                        Instr::SetField {
-                            target: base_reg,
-                            field_idx: slot,
-                            value: value_reg,
-                        },
-                        span,
-                    );
-                    (target, value_reg) = (base, base_reg);
-                }
-                _ => return None,
-            }
+        // The field path, from the outermost link to the innermost (the path may be arbitrarily long).
+        let mut links: Vec<(&Expr, &Ident, Span)> = Vec::new();
+        let mut root = target;
+        while let Expr::Field {
+            base, field, span, ..
+        } = root
+        {
+            links.push((base, field, *span));
+            root = base;
         }
+        links.reverse();
+        let Expr::Name(ident) = root else {
+            return None;
+        };
+        // Each prefix of the path is loaded once, outermost first, into its own register (`bases[i]` holds the value
+        // the `i`-th link reads its field from). The prefixes are only read before any of them is written: the writes
+        // below go to these registers (copy-on-write) and reach the variable only at the end.
+        let mut bases: Vec<Reg> = Vec::with_capacity(links.len());
+        if let Some(&(first, ..)) = links.first() {
+            bases.push(self.lower_expr(first)?);
+        }
+        for k in 1..links.len() {
+            let (base, field, link_span) = links[k - 1];
+            let src = bases[k - 1];
+            bases.push(self.lower_field(base, src, field, link_span, None)?);
+        }
+        // Written back innermost first: each link's field takes the (possibly new) value below it.
+        let mut value_reg = value_reg;
+        for (k, &(base, field, _)) in links.iter().enumerate().rev() {
+            let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
+            self.emit(
+                Instr::SetField {
+                    target: bases[k],
+                    field_idx: slot,
+                    value: value_reg,
+                },
+                span,
+            );
+            value_reg = bases[k];
+        }
+        // The (possibly new) root value goes back into the variable.
+        let sym = self.model.use_symbol(ident.id)?;
+        let dst = *self.reg_of.get(&sym)?;
+        if self.model.is_cell(sym) {
+            // The new value of a celled binding (its updated copy, for a field path) is stored back.
+            self.emit(
+                Instr::CellSet {
+                    cell: dst,
+                    src: value_reg,
+                },
+                span,
+            );
+        } else if dst != value_reg {
+            self.emit(
+                Instr::Move {
+                    dst,
+                    src: value_reg,
+                },
+                span,
+            );
+        }
+        Some(())
     }
 
     /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
@@ -2697,6 +2756,13 @@ impl<'a> Lowerer<'a> {
                 _ => break,
             }
         }
+        // In a spine without `&&`/`||` (whose result registers are reserved while descending), each link's result
+        // reuses the first temporary of the spine: once a link has its operands, every temporary allocated for them is
+        // dead, and its instruction reads its operands before it writes its result.
+        let reuse = spine
+            .iter()
+            .all(|(_, d)| d.is_none())
+            .then_some(self.temp_top);
         let mut reg = self.lower_expr(cur)?;
         for &(node, dst) in spine.iter().rev() {
             if self.over_budget() {
@@ -2711,13 +2777,13 @@ impl<'a> Lowerer<'a> {
                         op, lhs, rhs, span, ..
                     },
                     None,
-                ) => self.lower_binary(*op, lhs, reg, rhs, *span)?,
+                ) => self.lower_binary(*op, lhs, reg, rhs, *span, reuse)?,
                 (
                     Expr::Field {
                         base, field, span, ..
                     },
                     _,
-                ) => self.lower_field(base, reg, field, *span)?,
+                ) => self.lower_field(base, reg, field, *span, reuse)?,
                 _ => unreachable!("only binary and field links are collected"),
             };
         }
@@ -2733,8 +2799,10 @@ impl<'a> Lowerer<'a> {
         a: Reg,
         rhs: &Expr,
         span: Span,
+        reuse: Option<u32>,
     ) -> Option<Reg> {
         let b = self.lower_expr(rhs)?;
+        self.release_temps_to(reuse);
         let lty = self.model.expr_type(lhs.id())?;
         // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
         // above, preserving evaluation order and side effects; the single `Unit` value makes the
@@ -2752,8 +2820,16 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers field access to `GetField` on the already-lowered base in `src`, resolving the field name to its
     /// declared slot index.
-    fn lower_field(&mut self, base: &Expr, src: Reg, field: &Ident, span: Span) -> Option<Reg> {
+    fn lower_field(
+        &mut self,
+        base: &Expr,
+        src: Reg,
+        field: &Ident,
+        span: Span,
+        reuse: Option<u32>,
+    ) -> Option<Reg> {
         let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
+        self.release_temps_to(reuse);
         let dst = self.alloc_temp();
         self.emit(
             Instr::GetField {
@@ -3015,6 +3091,46 @@ impl<'a> Lowerer<'a> {
             BinOp::And | BinOp::Or => return None,
         };
         Some(instr)
+    }
+}
+
+/// Whether the copy of `src` into `dst` at position `here` may be replaced by redirecting the previous instruction's
+/// result: `src` must be a temporary (not a local, whose value may be needed again), and no jump may reach `here` —
+/// neither a forward jump patched to it (`end_label`) nor a backward target taken at it (`label_at`) — or the value
+/// would also come from another path that the redirection would skip. (The lowering does not currently produce a
+/// redirectable write followed by such a join; the check keeps the rewrite sound whatever the surrounding code.)
+fn may_redirect(
+    src: Reg,
+    dst: Reg,
+    num_locals: u32,
+    here: usize,
+    end_label: Option<usize>,
+    label_at: Option<usize>,
+) -> bool {
+    src != dst && src.0 >= num_locals && end_label != Some(here) && label_at != Some(here)
+}
+
+/// The result register of an instruction whose result may be redirected to another register: it writes exactly that
+/// register, only when it succeeds, after reading all its operands (so the new destination may be one of them).
+fn retargetable_dst(instr: &mut Instr) -> Option<&mut Reg> {
+    match instr {
+        Instr::LoadConst { dst, .. }
+        | Instr::IntArith { dst, .. }
+        | Instr::FloatArith { dst, .. }
+        | Instr::NegInt { dst, .. }
+        | Instr::NegFloat { dst, .. }
+        | Instr::Not { dst, .. }
+        | Instr::IntCmp { dst, .. }
+        | Instr::FloatCmp { dst, .. }
+        | Instr::BoolEq { dst, .. }
+        | Instr::StrEq { dst, .. }
+        | Instr::ValueEq { dst, .. }
+        | Instr::ValueCmp { dst, .. }
+        | Instr::CompositeEq { dst, .. }
+        | Instr::GetField { dst, .. }
+        | Instr::GetTag { dst, .. }
+        | Instr::GetPayload { dst, .. } => Some(dst),
+        _ => None,
     }
 }
 
@@ -3393,17 +3509,56 @@ mod tests {
     }
 
     #[test]
-    fn var_assignment_moves_into_binding_register() {
+    fn a_value_computed_by_one_instruction_is_written_into_the_binding_directly() {
+        // `var a = 1; a = 2`: each constant is loaded straight into `a`'s register; no copy is needed.
         let r = lower("fn main() {\n  var a = 1\n  a = 2\n}");
         assert!(!r.diagnostics.has_errors());
         let f = r.module.function(FuncIdx(0)).unwrap();
-        // At least two Moves: init and reassignment.
-        let moves = f
+        let loads: Vec<Reg> = f
             .code
             .iter()
-            .filter(|i| matches!(i, Instr::Move { .. }))
-            .count();
-        assert!(moves >= 2, "code: {:?}", f.code);
+            .filter_map(|i| match i {
+                Instr::LoadConst { dst, .. } => Some(*dst),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, vec![Reg(0), Reg(0)], "code: {:?}", f.code);
+        assert!(
+            !f.code.iter().any(|i| matches!(i, Instr::Move { .. })),
+            "code: {:?}",
+            f.code
+        );
+    }
+
+    #[test]
+    fn a_copy_is_redirected_only_from_a_temporary_at_a_point_no_jump_reaches() {
+        let (t, x) = (Reg(5), Reg(1));
+        assert!(may_redirect(t, x, 3, 10, None, None));
+        assert!(may_redirect(t, x, 3, 10, Some(9), Some(4)));
+        // A forward jump patched to this point, or a backward target taken here: the value also comes from elsewhere.
+        assert!(!may_redirect(t, x, 3, 10, Some(10), None));
+        assert!(!may_redirect(t, x, 3, 10, None, Some(10)));
+        // A local (its value may be read again) or a self-copy.
+        assert!(!may_redirect(Reg(2), x, 3, 10, None, None));
+        assert!(!may_redirect(x, x, 3, 10, None, None));
+        // The first temporary is a temporary.
+        assert!(may_redirect(Reg(3), x, 3, 10, None, None));
+    }
+
+    #[test]
+    fn a_value_reaching_the_assignment_from_several_paths_is_still_copied() {
+        // `b = b && c`: the result is written on two paths that join just before the assignment, so the copy stays
+        // (redirecting one path's write would skip the other).
+        let r = lower("fn main() {\n  var b = true\n  let c = false\n  b = b && c\n  print(b)\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.code
+                .iter()
+                .any(|i| matches!(i, Instr::Move { dst: Reg(0), .. })),
+            "code: {:?}",
+            f.code
+        );
     }
 
     #[test]
@@ -4417,26 +4572,22 @@ mod tests {
     }
 
     #[test]
-    fn quadratic_write_back_is_charged_before_its_code_is_stored() {
+    fn write_back_code_is_charged_before_it_is_stored() {
         // A 60-link write-back: its exact code size fits, one instruction less does not.
         let src60 = format!("{}fn main() {{\n    wA()\n}}\n", write_back_fn(60, "A"));
         let full = lower(&src60);
         assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
         let n = total_instructions(&full.module);
-        assert!(
-            n > 60 * 60 / 2,
-            "the write-back is quadratic: {n} instructions"
-        );
         assert!(!lower_instr_budget(&src60, n).diagnostics.has_errors());
         let over = lower_instr_budget(&src60, n - 1);
         assert_eq!(
             over.diagnostics.semantic_ids(),
             vec!["semantic:E0026".to_string()]
         );
-        // A 400-link write-back (about 80,000 instructions) under a 10,000-instruction budget: rejected once the
+        // A 4,000-link write-back (about 20,000 instructions) under a 10,000-instruction budget: rejected once the
         // budget is spent; no stored code exceeds it.
-        let src400 = format!("{}fn main() {{\n    wB()\n}}\n", write_back_fn(400, "B"));
-        let big = lower_instr_budget(&src400, 10_000);
+        let src4000 = format!("{}fn main() {{\n    wB()\n}}\n", write_back_fn(4000, "B"));
+        let big = lower_instr_budget(&src4000, 10_000);
         assert_eq!(
             big.diagnostics.semantic_ids(),
             vec!["semantic:E0026".to_string()]
@@ -4470,22 +4621,30 @@ mod tests {
     }
 
     #[test]
-    fn a_write_back_beyond_the_verifier_limit_is_rejected_while_lowering() {
-        // Through the public entry point and the default limit (the verifier's 4,194,304 instructions): a 3,000-link
-        // write-back needs about 4.5 million instructions. It is rejected with one diagnostic located at the
-        // assignment, and no function's code is stored beyond the limit.
-        let src = format!("{}fn main() {{\n    wE()\n}}\n", write_back_fn(3000, "E"));
+    fn a_write_back_is_linear_in_its_path_length() {
+        // Each prefix of the path is loaded once and written back once: a 3,000-link write-back takes a few
+        // instructions and one register per link (formerly about 4.5 million instructions, beyond the default limit).
+        // The rejection of code beyond the instruction limit while lowering is covered by the budgeted tests above,
+        // which take the same path with a smaller limit.
+        let n = 3000;
+        let src = format!("{}fn main() {{\n    wE()\n}}\n", write_back_fn(n, "E"));
         let r = lower(&src);
-        assert_eq!(
-            r.diagnostics.semantic_ids(),
-            vec!["semantic:E0026".to_string()]
-        );
-        assert!(total_instructions(&r.module) <= default_max_instructions());
-        let d = &r.diagnostics.items()[0];
-        let at = &src[d.span.lo as usize..d.span.hi as usize];
         assert!(
-            at.starts_with("r0.a"),
-            "located at the write-back: {at:.40}"
+            !r.diagnostics.has_errors(),
+            "{:?}",
+            r.diagnostics.semantic_ids()
+        );
+        let f = r
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == "wE")
+            .expect("wE");
+        assert!(f.code.len() < 6 * n, "{} instructions", f.code.len());
+        assert!(
+            (f.num_registers as usize) < 3 * n,
+            "{} registers",
+            f.num_registers
         );
     }
 }
