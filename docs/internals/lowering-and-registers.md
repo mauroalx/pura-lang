@@ -79,9 +79,15 @@ A frame-relative stack allocator, without liveness analysis:
   into the variable: linear in the path length.
 - **Loop constants:** the distinct scalar literals (`Int`, `Float`, `Bool`; at most 8, in order of first
   use) of a `while` loop's condition and body are loaded once before the loop into registers reserved
-  for the loop statement; inside the loop they are read from there. Nested loops load their own;
-  closure bodies are lowered separately. A loop that runs zero times still loads them (up to 8 more
-  instructions executed).
+  for the loop statement; inside the loop they are read from there. A nested loop reads the constants
+  its enclosing loops already hold and loads only its own new ones; closure bodies are lowered
+  separately. A loop that runs zero times still loads them (up to 8 more instructions executed).
+  The reserved registers must not be what pushes a function towards the frame limit: if lowering the
+  outermost loop of a nest this way makes the function need more registers than it needed before the
+  nest and more than 256, the nest is lowered again without loading constants before its loops. So a
+  function never needs more than `max(256, the registers it needs without loop constants)`, and a frame
+  limit of at least 256 registers never refuses a function because of them (each nest is lowered at
+  most twice; the second lowering discards the first one's code, closures and instruction charges).
 - `num_registers` is the high-water mark — the register-window size the VM will reserve per frame.
 - Liveness-based reuse of locals / coloring is a **future optimization `[OF]`**; other constants are
   deduplicated by the pool and loaded at each use.

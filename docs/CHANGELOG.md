@@ -44,7 +44,9 @@
   temporaries (a 200-operand sum needs 3 registers instead of 200), and a value computed by one instruction is written
   into its local directly instead of being copied (no copy for `let x = 1` or `i = i + 1`). Programs that ran before
   produce the same output; programs refused before for their frame size may now run. A `while` loop loads its
-  scalar constants once before it instead of at every iteration. Under `--max-steps` a program usually executes
+  scalar constants once before it instead of at every iteration (a nested loop reuses its enclosing loops'
+  constants; a loop nest whose function would need more than 256 registers because of them, and more than without
+  them, is compiled without). Under `--max-steps` a program usually executes
   fewer instructions and so takes fewer steps; a loop that runs zero times takes up to 8 more (its constant loads).
 - **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
   a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
