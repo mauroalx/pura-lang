@@ -32,8 +32,10 @@
   function's length: long straight-line functions, refused before (about 8,200 register writes), now verify in linear
   time and memory. Its budgets are separate and charged before the work: `max_fixpoint_work` counts the work actually
   done (block visits, transfers, joins, and every register entry copied, shifted or compared) and the new
-  `VerifyLimits::max_state_entries` bounds the retained states of one function (default and supported ceiling
-  4,194,304 entries).
+  `VerifyLimits::max_state_entries` bounds the retained storage of one function — its block tables and the allocated
+  capacity of its block entry states, in units of one register entry (default and supported ceiling 4,194,304, 64 MiB);
+  a join stores its result with exactly its entries. `MAX_SUPPORTED_STATE_ENTRIES` is exported with the other
+  ceilings.
 - **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
   a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
   of every character of the source. Rare large syntax-tree payloads are boxed (an expression is 80 bytes instead of
