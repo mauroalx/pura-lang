@@ -1100,6 +1100,10 @@ struct Lowerer<'a> {
     label_at: std::cell::Cell<Option<usize>>,
     /// Scalar constants of the enclosing loops, each loaded once before its loop into a register reserved for it.
     hoisted: Vec<(Const, Reg)>,
+    /// Whether loops may load their constants before them (false while a loop nest is lowered again without).
+    hoist: bool,
+    /// Whether a loop being lowered encloses this point (the outermost loop of a nest decides for the whole nest).
+    in_loop_nest: bool,
     /// The cleanup entries registered in the scopes being lowered (outermost scope first), each entry's fallibility —
     /// the static mirror of the verifier's cleanup shape.
     cleanup: Vec<Vec<bool>>,
@@ -1146,6 +1150,8 @@ impl<'a> Lowerer<'a> {
             end_label: None,
             label_at: std::cell::Cell::new(None),
             hoisted: Vec::new(),
+            hoist: true,
+            in_loop_nest: false,
             cleanup: Vec::new(),
             fn_ret: None,
         }
@@ -1894,29 +1900,61 @@ impl<'a> Lowerer<'a> {
                 Some(())
             }
             Stmt::While { cond, body, span } => {
-                // The scalar constants the loop uses are loaded once, before it, into registers reserved while the
-                // loop statement runs (the block releases them when the statement ends); inside the loop they are read
-                // from there instead of being loaded at every iteration (loading a scalar constant cannot fail and
-                // its value cannot change).
-                let mark = self.hoisted.len();
-                for c in loop_constants(cond, body) {
-                    let r = self.alloc_local();
-                    let k = self.pool.intern(c.clone());
-                    self.emit(Instr::LoadConst { dst: r, k }, *span);
-                    self.hoisted.push((c, r));
+                if self.in_loop_nest || !self.hoist {
+                    return self.lower_while(cond, body, *span);
                 }
-                let loop_start = self.here();
-                let rc = self.lower_expr(cond)?;
-                let jf = self.emit_jump_if_false(rc, *span);
-                self.lower_block(body)?;
-                // The back edge is a synthetic jump: attribute it to the `while` statement.
-                self.emit(Instr::Jump { target: loop_start }, *span);
-                let end = self.here();
-                self.patch(jf, end);
-                self.hoisted.truncate(mark);
-                Some(())
+                // The outermost loop of a nest: lowered with its constants loaded before the loops; if that made the
+                // nest need more registers than the function needed before it and more than `HOIST_FRAME_GUARD`, the
+                // nest is lowered again without (the reserved constant registers must not be what pushes a function
+                // towards the frame limit). Each nest is lowered at most twice.
+                let before = LoweringMark::take(self);
+                self.in_loop_nest = true;
+                let hoisted = self.lower_while(cond, body, *span);
+                self.in_loop_nest = false;
+                let over = self.max_reg > before.max_reg.max(HOIST_FRAME_GUARD);
+                if hoisted.is_some()
+                    && over
+                    && self.diags.len() == before.diags
+                    && !self.over_budget()
+                {
+                    before.restore(self);
+                    self.hoist = false;
+                    let plain = self.lower_while(cond, body, *span);
+                    self.hoist = true;
+                    return plain;
+                }
+                hoisted
             }
         }
+    }
+
+    /// Lowers a `while` loop. The scalar constants the loop uses (when hoisting is on) are loaded once, before it,
+    /// into registers reserved while the loop statement runs (the block releases them when the statement ends); inside
+    /// the loop they are read from there instead of being loaded at every iteration (loading a scalar constant cannot
+    /// fail and its value cannot change). A constant an enclosing loop already holds is read from that loop's register.
+    fn lower_while(&mut self, cond: &Expr, body: &Block, span: Span) -> Option<()> {
+        let mark = self.hoisted.len();
+        if self.hoist {
+            for c in loop_constants(cond, body) {
+                if self.hoisted.iter().any(|(h, _)| *h == c) {
+                    continue;
+                }
+                let r = self.alloc_local();
+                let k = self.pool.intern(c.clone());
+                self.emit(Instr::LoadConst { dst: r, k }, span);
+                self.hoisted.push((c, r));
+            }
+        }
+        let loop_start = self.here();
+        let rc = self.lower_expr(cond)?;
+        let jf = self.emit_jump_if_false(rc, span);
+        self.lower_block(body)?;
+        // The back edge is a synthetic jump: attribute it to the `while` statement.
+        self.emit(Instr::Jump { target: loop_start }, span);
+        let end = self.here();
+        self.patch(jf, end);
+        self.hoisted.truncate(mark);
+        Some(())
     }
 
     /// Lowers `e` into a register holding its value, or `None` if it uses a step-5 construct.
@@ -3114,6 +3152,59 @@ impl<'a> Lowerer<'a> {
 
 /// The most constants loaded before one loop.
 const MAX_LOOP_CONSTANTS: usize = 8;
+
+/// The register count up to which a loop nest may need more registers because of its loaded constants: a nest that
+/// would push the function's register count past both this and what the function needed before it is lowered again
+/// without them. So loading constants never makes a function need more than `max(HOIST_FRAME_GUARD, the registers it
+/// needs without them)`: a frame limit of at least this many registers never refuses a function because of it.
+const HOIST_FRAME_GUARD: u32 = 256;
+
+/// The lowering state a loop nest may be lowered again from: everything the nest's lowering changes, except the
+/// caches it fills (constant pool, type tables), which the second lowering finds filled with the same entries.
+struct LoweringMark {
+    code: usize,
+    end_label: Option<usize>,
+    label_at: Option<usize>,
+    num_locals: u32,
+    temp_top: u32,
+    max_reg: u32,
+    hoisted: usize,
+    diags: usize,
+    closures: usize,
+    remaining_instrs: u64,
+}
+
+impl LoweringMark {
+    fn take(lw: &Lowerer<'_>) -> Self {
+        LoweringMark {
+            code: lw.code.len(),
+            end_label: lw.end_label,
+            label_at: lw.label_at.get(),
+            num_locals: lw.num_locals,
+            temp_top: lw.temp_top,
+            max_reg: lw.max_reg,
+            hoisted: lw.hoisted.len(),
+            diags: lw.diags.len(),
+            closures: lw.tm.closure_chunks.borrow().len(),
+            remaining_instrs: lw.tm.remaining_instrs.get(),
+        }
+    }
+
+    /// Discards everything lowered since the mark was taken: the code and its spans, the closures numbered since
+    /// (their bodies are lowered again, identically, with the nest), and the instructions charged for them.
+    fn restore(self, lw: &mut Lowerer<'_>) {
+        lw.code.truncate(self.code);
+        lw.spans.truncate(self.code);
+        lw.end_label = self.end_label;
+        lw.label_at.set(self.label_at);
+        lw.num_locals = self.num_locals;
+        lw.temp_top = self.temp_top;
+        lw.max_reg = self.max_reg;
+        lw.hoisted.truncate(self.hoisted);
+        lw.tm.closure_chunks.borrow_mut().truncate(self.closures);
+        lw.tm.remaining_instrs.set(self.remaining_instrs);
+    }
+}
 
 /// The distinct scalar constants (`Int`, `Float`, `Bool` literals) a `while` loop's condition and body use, in order of
 /// first use, at most [`MAX_LOOP_CONSTANTS`]. Nested loops are not searched (they load their own) and neither are
