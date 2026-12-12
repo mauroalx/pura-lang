@@ -27,6 +27,8 @@ use pura_source_linux::{AcquireError, LinuxSources};
 use pura_span::{SourceFile, SourceSet};
 use pura_vm::native::{render_error_for_report, ReportBudget};
 use pura_vm::{run, Limits, NativeHost, PanicReport, Secondary, VmError};
+/// The execution-step policy of `RunOptions::steps` (re-exported for embedders and the command line).
+pub use pura_vm::{StepBudget, StepPolicy, MAX_STEP_BUDGET};
 
 /// Exit codes (stable within M0). `0` = success; every failure is non-zero.
 pub mod exit {
@@ -62,6 +64,9 @@ pub struct RunOptions {
     /// Compile and run against the conformance native catalog (the language natives plus test-only resource natives
     /// and handle types) instead of the language catalog. Used by the conformance suite; `pura run` never sets it.
     pub conformance_catalog: bool,
+    /// The execution-step policy: ordinary (no cumulative instruction ceiling, the default) or a finite budget
+    /// (`pura run --max-steps N`).
+    pub steps: StepPolicy,
 }
 
 /// Compiles and runs `src` (named `name` for diagnostics), writing program output to `out` and
@@ -254,6 +259,11 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
     // execution, so they are visible whatever the run's outcome; they change neither the exit status nor stdout.
     render_compile_diagnostics(&diags, &graph.sources, err);
 
+    // Only the sources are needed from here on (to render a runtime error); the parsed modules, the resolver's
+    // tables and the diagnostics are released before verification and execution, not when the program ends.
+    let sources = into_sources(graph);
+    drop(diags);
+
     // Verification + execution. The host is the single source of native contracts.
     let host = if options.conformance_catalog {
         NativeHost::conformance()
@@ -269,7 +279,11 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
         }
     };
 
-    match run(&verified, &host, out, &Limits::default()) {
+    let limits = Limits {
+        steps: options.steps,
+        ..Limits::default()
+    };
+    match run(&verified, &host, out, &limits) {
         Ok(_) => {
             // Output finalization: the CLI owns the final flush of program output. A detectable
             // flush failure is NOT a silent success — it is reported and yields a non-zero exit.
@@ -281,10 +295,16 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
             exit::SUCCESS
         }
         Err(e) => {
-            render_runtime_error(&e, &low.source_map, &graph.sources, err);
+            render_runtime_error(&e, &low.source_map, &sources, err);
             exit::RUNTIME_ERROR
         }
     }
+}
+
+/// Keeps a module graph's sources and releases everything else it holds (every module's syntax tree, the resolver's
+/// indices and diagnostics).
+fn into_sources(graph: pura_modules::ModuleGraph) -> SourceSet {
+    graph.sources
 }
 
 /// How `pura run` finds a program on disk.
@@ -645,6 +665,16 @@ fn render_compile_diagnostics(diags: &Diagnostics, sources: &SourceSet, err: &mu
     for d in diags.items() {
         let _ = writeln!(err, "{}", d.render_in(sources));
     }
+    // Warnings beyond the presentation budget are counted, not shown; they never affect the outcome.
+    match diags.omitted_warnings() {
+        0 => {}
+        1 => {
+            let _ = writeln!(err, "note: 1 more warning not shown");
+        }
+        n => {
+            let _ = writeln!(err, "note: {n} more warnings not shown");
+        }
+    }
 }
 
 /// The `(func, pc)` a runtime error is attributed to, when it maps to a specific instruction.
@@ -665,6 +695,8 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
         | E::ResourceStale { func, pc }
         | E::ResourceTableExhausted { func, pc }
         | E::NotYetImplemented { func, pc, .. } => Some((func, pc)),
+        // A frame too large for the run's limit is attributed to the start of the function that needs it.
+        E::FrameTooLarge { func, .. } => Some((func, 0)),
         // Frame/aggregate/depth/budget/entry/registry errors are not tied to one instruction span.
         _ => None,
     }
@@ -685,7 +717,11 @@ fn render_runtime_error<S: Locate + ?Sized>(
 ) {
     let mut locs = LocationCache::default();
     let VmError::Panicked(r) = e else {
-        let _ = render_located("error", e, source_map, sf, &mut locs, err);
+        let prefix = match runtime_code(e) {
+            Some(code) => format!("error[{code}] (runtime)"),
+            None => "error".to_string(),
+        };
+        let _ = render_located(&prefix, e, source_map, sf, &mut locs, err);
         return;
     };
     let _ = render_report(r, source_map, sf, &mut locs, err);
@@ -867,6 +903,14 @@ fn source_excerpt_in(
 /// Renders one failure as `<prefix>: <failure>`, adding the source location **only** when the source map provides one
 /// — never fabricating a location. The location (`file:line:col`) is exact; the source line is shown as a bounded
 /// excerpt ([`source_excerpt`]).
+/// The stable code of a runtime termination, where one is defined: `R0001`, a finite step budget exhausted.
+fn runtime_code(e: &VmError) -> Option<&'static str> {
+    match e {
+        VmError::StepBudgetExceeded { .. } => Some("R0001"),
+        _ => None,
+    }
+}
+
 fn render_located<S: Locate + ?Sized>(
     prefix: &str,
     e: &VmError,
@@ -892,6 +936,43 @@ fn render_located<S: Locate + ?Sized>(
     }
     // No source location available (e.g. a resource limit, or no mapping) — do not fabricate one.
     writeln!(err, "{prefix}: {e}")
+}
+
+#[cfg(test)]
+mod incompleteness_gate_tests {
+    use super::*;
+    use pura_diagnostics::{Category, Diagnostic};
+
+    /// Compiles a valid program that prints, then marks its aggregate diagnostic budget exhausted while its lowered code
+    /// is still present. Through the pipeline this state does not arise (only errors exhaust the budget, and errors
+    /// already prevent lowering), so the gate in `run_compiled` is defense in depth; this exercises it directly.
+    #[test]
+    fn an_incomplete_compilation_is_never_verified_or_run() {
+        let mut c = compile_input(
+            memory_input("g.pr", "fn main() {\n    print(42)\n}\n"),
+            "g.pr",
+            RunOptions::default(),
+        );
+        assert!(c.low.is_some() && !c.diags.has_errors());
+        while !c.diags.budget_exhausted() {
+            c.diags.push(Diagnostic::error(
+                Category::Semantic,
+                "E0001",
+                "x",
+                pura_span::Span::new(0, 0),
+            ));
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_compiled(c, &mut out, &mut err, RunOptions::default());
+        assert_eq!(code, exit::COMPILE_ERROR);
+        assert!(
+            out.is_empty(),
+            "nothing runs: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(String::from_utf8_lossy(&err).contains(pura_diagnostics::BUDGET_EXHAUSTED_CODE));
+    }
 }
 
 #[cfg(test)]
@@ -1322,8 +1403,14 @@ mod loadable_tests {
             .map(|f| f.name.len())
             .max()
             .unwrap_or(0) as u32;
+        let longest_code = module
+            .functions
+            .iter()
+            .map(|f| f.code.len())
+            .max()
+            .unwrap_or(0) as u32;
         let d = pura_bytecode::DecodeLimits::default;
-        let over: [(&str, pura_bytecode::DecodeLimits); 4] = [
+        let over: [(&str, pura_bytecode::DecodeLimits); 5] = [
             (
                 "input",
                 pura_bytecode::DecodeLimits {
@@ -1346,6 +1433,13 @@ mod loadable_tests {
                 },
             ),
             (
+                "code length of one function",
+                pura_bytecode::DecodeLimits {
+                    max_code_len: longest_code - 1,
+                    ..d()
+                },
+            ),
+            (
                 "aggregate strings",
                 pura_bytecode::DecodeLimits {
                     max_total_string_bytes: names - 1,
@@ -1364,6 +1458,10 @@ mod loadable_tests {
             },
             pura_bytecode::DecodeLimits {
                 max_functions: module.functions.len() as u32,
+                ..d()
+            },
+            pura_bytecode::DecodeLimits {
+                max_code_len: longest_code,
                 ..d()
             },
         ] {

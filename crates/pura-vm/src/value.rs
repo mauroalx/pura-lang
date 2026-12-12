@@ -125,8 +125,8 @@ impl EqBudget {
 /// charged again on pop, so nothing is double-counted. Because every push is preceded by a charge, the
 /// worklist length is ≤ the budget spent, bounding auxiliary memory.
 pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool, EqError> {
-    // No global step meter here (unbounded room): only the per-operation budget can fail.
-    let mut cmp = CmpBudget::new(budget.remaining, u64::MAX);
+    // No step meter here (no step room, as in ordinary execution): only the per-operation budget can fail.
+    let mut cmp = CmpBudget::new(budget.remaining, None);
     let r = structural_eq_metered(a, b, &mut cmp).map_err(|_| EqError::LimitExceeded);
     budget.remaining = budget.remaining.saturating_sub(cmp.consumed());
     r
@@ -138,12 +138,12 @@ pub fn structural_eq(a: &Value, b: &Value, budget: &mut EqBudget) -> Result<bool
 pub(crate) const CMP_UNITS_PER_STEP: u64 = 64;
 
 /// The largest unit total `U` of one comparison whose additional steps `floor((U - 1) / 64)` fit in
-/// `room` global steps: exactly `U <= 64 * (room + 1)` (saturating, so a huge room never wraps).
+/// `room` steps of a finite step budget: exactly `U <= 64 * (room + 1)` (saturating, so a huge room never wraps).
 pub(crate) fn max_units_for_room(room: u64) -> u64 {
     room.saturating_add(1).saturating_mul(CMP_UNITS_PER_STEP)
 }
 
-/// Additional global steps of a comparison of `units` work units: `max(1, ceil(U / 64)) - 1`, i.e.
+/// Additional steps of a comparison (charged under a finite step policy) of `units` work units: `max(1, ceil(U / 64)) - 1`, i.e.
 /// `floor((U - 1) / 64)` for `U >= 1` and 0 for `U = 0`.
 pub(crate) fn extra_steps(units: u64) -> u64 {
     units.saturating_sub(1) / CMP_UNITS_PER_STEP
@@ -154,12 +154,12 @@ pub(crate) fn extra_steps(units: u64) -> u64 {
 pub(crate) enum CmpFail {
     /// The per-operation equality budget (`max_eq_work`) was exhausted.
     EqWork,
-    /// The global step budget could not cover the work.
+    /// The finite step budget could not cover the work.
     Steps,
 }
 
 /// The per-operation budget of one metered structural comparison (D-CMP): a single countdown of
-/// `min(max_eq_work, units the global step room allows)`, charged before the work it accounts for (one
+/// `min(max_eq_work, units the step room allows)` (the step room exists only under a finite step policy), charged before the work it accounts for (one
 /// checked subtraction per charge, as the equality budget alone). A failing charge is attributed to the
 /// equality budget whenever it alone would have failed (the per-operation limit is checked first),
 /// otherwise to the step budget.
@@ -170,8 +170,9 @@ pub(crate) struct CmpBudget {
 }
 
 impl CmpBudget {
-    pub(crate) fn new(eq_max: u64, step_room: u64) -> Self {
-        let initial = eq_max.min(max_units_for_room(step_room));
+    /// `step_room` is the finite step budget still available (`None` in ordinary mode: the equality budget alone).
+    pub(crate) fn new(eq_max: u64, step_room: Option<u64>) -> Self {
+        let initial = step_room.map_or(eq_max, |room| eq_max.min(max_units_for_room(room)));
         Self {
             remaining: initial,
             initial,
@@ -197,7 +198,7 @@ impl CmpBudget {
     }
 }
 
-/// [`structural_eq`] with every work unit also charged to the global step room (D-CMP).
+/// [`structural_eq`] with every work unit also charged to the step room of a finite step policy (D-CMP).
 pub(crate) fn structural_eq_metered(
     a: &Value,
     b: &Value,
@@ -428,16 +429,16 @@ mod tests {
     #[test]
     fn metered_budget_attributes_exhaustion_by_priority() {
         // Equality budget 10, step room 0 (cap 64 units): the equality budget binds first.
-        let mut b = CmpBudget::new(10, 0);
+        let mut b = CmpBudget::new(10, Some(0));
         assert_eq!(b.charge(10), Ok(()));
         assert_eq!(b.charge(1), Err(CmpFail::EqWork));
         // Equality budget 1000, step room 0 (cap 64): the step room binds at unit 65.
-        let mut b = CmpBudget::new(1000, 0);
+        let mut b = CmpBudget::new(1000, Some(0));
         assert_eq!(b.charge(64), Ok(()));
         assert_eq!(b.consumed(), 64);
         assert_eq!(b.charge(1), Err(CmpFail::Steps));
         // One charge exceeding both: the equality budget is reported.
-        let mut b = CmpBudget::new(100, 0);
+        let mut b = CmpBudget::new(100, Some(0));
         assert_eq!(b.charge(101), Err(CmpFail::EqWork));
     }
     use pura_bytecode::FloatBits;
@@ -765,7 +766,7 @@ mod tests {
         // pointer (16 bytes) + discriminant; `Slot` adds at most a niche-free discriminant.
         let v = std::mem::size_of::<Value>();
         let s = std::mem::size_of::<Slot>();
-        // Documented observation (x86-64): Value = 24 bytes, Slot = 24 bytes.
+        // Observed on x86-64: Value = 32 bytes, Slot = 32 bytes (the larger variants added since the first VM).
         assert!(v <= 32, "size_of::<Value>() = {v}");
         assert!(s <= 32, "size_of::<Slot>() = {s}");
     }

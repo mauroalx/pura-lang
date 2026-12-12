@@ -34,9 +34,13 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+mod defs;
 mod ff;
 pub mod generics;
+pub use defs::{EnumDef, GenericEnumDef, GenericRecordDef, MemberIndex, RecordDef};
 pub mod identity;
+#[cfg(test)]
+mod member_index_tests;
 /// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
 pub mod modules;
 mod names;
@@ -152,12 +156,58 @@ pub mod codes {
     /// An import declaration reached single-unit analysis, which has no module resolver (A4): imports are only
     /// meaningful in a multi-module compilation.
     pub const IMPORT_WITHOUT_RESOLVER: &str = "E0052";
+    /// A declaration has more members (enum variants, variant payloads, record fields, parameters) than the bytecode
+    /// can represent: member counts are 16-bit fields of the bytecode format.
+    pub const REPRESENTATION_LIMIT: &str = "E0053";
+    /// Checking a `match` for exhaustiveness exceeded its work budget (`MAX_EXHAUSTIVENESS_WORK`); the match is
+    /// rejected, never assumed exhaustive.
+    pub const EXHAUSTIVENESS_LIMIT: &str = "E0054";
 }
 
 /// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
 /// default the bytecode decoder and verifier apply. A function type above it is rejected with
 /// [`codes::FUNCTION_LIMIT`] before its components are resolved.
 pub const MAX_FUNCTION_TYPE_PARAMS: usize = 255;
+
+/// The program-wide name of a declaration of a non-entry module: `<canonical module name>.<name>`, byte for byte.
+///
+/// The string is built with exactly the capacity it needs (one request for the known length) instead of growing while
+/// it is formatted. The bytes it holds are charged against the declaration-name budget before any declaration is
+/// registered; this only avoids requesting more than those bytes. The allocator may still round the request up.
+#[must_use]
+pub fn qualified_decl_name(canonical: &str, name: &str) -> String {
+    let len = canonical.len().saturating_add(1).saturating_add(name.len());
+    let mut s = String::new();
+    // A failed exact reservation (only possible for lengths the declaration-name budget already rejects) leaves the
+    // string to grow as it is filled.
+    let _ = s.try_reserve_exact(len);
+    s.push_str(canonical);
+    s.push('.');
+    s.push_str(name);
+    s
+}
+
+/// The most members one declaration may have: enum variants, payloads of one variant, record fields, function or
+/// closure parameters. The bytecode format stores each of these counts in a 16-bit field, so 65,535 is the largest
+/// count that still encodes and decodes; member indices (variant tags, field and payload slots) are then at most
+/// 65,534 and fit their 16-bit operands. Checked when a declaration is registered, before its members are resolved.
+pub const MAX_COMPOSITE_MEMBERS: usize = u16::MAX as usize;
+
+/// Work budget of one `match`'s exhaustiveness check: the pattern cells (rows × columns, at least one unit per
+/// matrix) of every matrix the check builds, plus the variants and payload types of each enum it splits, charged before
+/// they are built,
+/// so it bounds both the work and the memory of the check. Specialization by enum variant partitions the rows once, so
+/// a flat match over any admitted enum costs a few units per arm and per variant; wide or nested patterns multiply the
+/// cells, which this bounds. Exhausting the budget rejects the match (`E0054`); an incomplete check never counts as
+/// exhaustive.
+pub const MAX_EXHAUSTIVENESS_WORK: u64 = 1 << 22;
+
+/// The deepest the exhaustiveness check of one `match` may recurse: one level per pattern column it specializes.
+/// Deeper checks are rejected with [`codes::EXHAUSTIVENESS_LIMIT`] (never assumed exhaustive), so the check's native
+/// stack use stays bounded whatever the patterns' width and nesting. Measured with a 2 MiB thread stack (the smallest
+/// supported): a debug build overflows between 768 and 1,024 levels, so the limit keeps a margin of 1.5× below the
+/// depth that still passed.
+pub const MAX_EXHAUSTIVENESS_DEPTH: usize = 512;
 
 /// Resource limits of closure analysis: the captures of one closure (L14), the lexical nesting of closure literals
 /// (L17) and the aggregate capture-analysis work of one compilation (L18). Each is checked before the guarded work;
@@ -175,12 +225,52 @@ pub struct ClosureLimits {
 }
 
 impl ClosureLimits {
-    /// The default limits: 256 captures, 64 nesting levels, 2^20 work units.
+    /// The default limits: 256 captures, 64 nesting levels, 2^20 work units. The capture default is the one the
+    /// bytecode decoder and verifier apply by default, so compiler output is always admitted.
     pub const DEFAULT: ClosureLimits = ClosureLimits {
         max_captures_per_closure: 256,
         max_closure_nesting: 64,
         max_capture_analysis_work: 1 << 20,
     };
+
+    /// The supported ceilings: 4,096 captures (the bytecode's own ceiling), 256 nesting levels (the parser's syntax
+    /// depth) and 2^24 work units.
+    pub const SUPPORTED: ClosureLimits = ClosureLimits {
+        max_captures_per_closure: 4096,
+        max_closure_nesting: 256,
+        max_capture_analysis_work: 1 << 24,
+    };
+
+    /// Checks every limit against its supported ceiling ([`ClosureLimits::SUPPORTED`]); zero is accepted (it
+    /// rejects every closure that needs the resource).
+    ///
+    /// # Errors
+    /// The first limit above its ceiling, as `(name, configured, ceiling)`.
+    pub fn validate(&self) -> Result<(), (&'static str, u64, u64)> {
+        let max = Self::SUPPORTED;
+        for (what, configured, ceiling) in [
+            (
+                "max_captures_per_closure",
+                self.max_captures_per_closure as u64,
+                max.max_captures_per_closure as u64,
+            ),
+            (
+                "max_closure_nesting",
+                self.max_closure_nesting as u64,
+                max.max_closure_nesting as u64,
+            ),
+            (
+                "max_capture_analysis_work",
+                self.max_capture_analysis_work,
+                max.max_capture_analysis_work,
+            ),
+        ] {
+            if configured > ceiling {
+                return Err((what, configured, ceiling));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How a closure value leaves the place where it was created (escape metadata, recorded for later analyses).
@@ -326,22 +416,6 @@ impl Ty {
     }
 }
 
-/// A resolved record type definition (A1.1): the declaration name and its ordered `(field, type)`
-/// pairs. Consumed by lowering to build the bytecode type-definition section.
-#[derive(Clone, Debug)]
-pub struct RecordDef {
-    pub name: String,
-    pub fields: Vec<(String, Ty)>,
-}
-
-/// A resolved enum type definition (A1.2): the declaration name and its ordered variants. Consumed by
-/// lowering to build the bytecode type-definition section. Nominal identity, value semantics.
-#[derive(Clone, Debug)]
-pub struct EnumDef {
-    pub name: String,
-    pub variants: Vec<EnumVariantDef>,
-}
-
 /// One variant of an enum: its name and its ordered positional payload types (empty for a nullary variant).
 #[derive(Clone, Debug)]
 pub struct EnumVariantDef {
@@ -368,25 +442,6 @@ pub enum FieldTy {
     App(GenericBase, Vec<FieldTy>),
     /// An **open** function type `fn(params…) -> ret` where at least one component mentions a parameter.
     Func(Vec<FieldTy>, Box<FieldTy>),
-}
-
-/// A generic record definition (A1.3): the declaration name, the ordered bounds of its type parameters,
-/// and its fields as open field types. Instantiated to concrete field types by substituting concrete
-/// type arguments for the parameters (see [`Analyzer::subst_field`]).
-#[derive(Clone, Debug)]
-pub struct GenericRecordDef {
-    pub name: String,
-    pub params: Vec<crate::identity::CapabilitySet>,
-    pub fields: Vec<(String, FieldTy)>,
-}
-
-/// A generic enum definition (A1.3): the declaration name, the ordered parameter bounds, and its ordered
-/// variants as `(name, open payload types)`. Instantiated by substituting concrete type arguments.
-#[derive(Clone, Debug)]
-pub struct GenericEnumDef {
-    pub name: String,
-    pub params: Vec<crate::identity::CapabilitySet>,
-    pub variants: Vec<(String, Vec<FieldTy>)>,
 }
 
 /// A generic function definition (A1.3): the declaration name, the ordered parameter bounds, the open
@@ -483,10 +538,15 @@ struct DeferredOpenAppBound {
 /// distinct (the Bool type has the finite signature `{true, false}`); every other literal/constant is
 /// `Opaque` — a specific but non-enumerable value that can never complete a type's signature (so a match
 /// over `Int`/`Float`/`String`/record/`Unit` needs a wildcard to be exhaustive — fail-closed).
+///
+/// Sub-patterns are shared (`Rc<[NPat]>`), so copying a cell into a specialized matrix is a reference-count increment,
+/// never a copy of the pattern tree below it: the cells the exhaustiveness budget charges are the memory a matrix
+/// allocates. A normalized pattern is a tree built once from the syntax tree (no cycles), so dropping one recurses at
+/// most as deep as the pattern's syntactic nesting.
 #[derive(Clone, Debug)]
 enum NPat {
     Wild,
-    Variant(u16, Vec<NPat>),
+    Variant(u16, std::rc::Rc<[NPat]>),
     Bool(bool),
     Opaque,
 }
@@ -518,9 +578,14 @@ fn specialize_bool(matrix: &[Vec<NPat>], b: bool) -> Vec<Vec<NPat>> {
 /// Specializes the matrix for an enum variant constructor `tag` of the given payload `arity`: a matching
 /// variant row contributes its sub-patterns; a wildcard row contributes `arity` wildcards; both prepend to
 /// the remaining columns. Rows headed by a different constructor are dropped.
-fn specialize_variant(matrix: &[Vec<NPat>], tag: u16, arity: usize) -> Vec<Vec<NPat>> {
-    let mut out = Vec::new();
-    for row in matrix {
+fn specialize_variant_rows(
+    matrix: &[Vec<NPat>],
+    rows: &[usize],
+    tag: u16,
+    arity: usize,
+) -> Vec<Vec<NPat>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows.iter().map(|&i| &matrix[i]) {
         match &row[0] {
             NPat::Wild => {
                 let mut r = vec![NPat::Wild; arity];
@@ -528,7 +593,9 @@ fn specialize_variant(matrix: &[Vec<NPat>], tag: u16, arity: usize) -> Vec<Vec<N
                 out.push(r);
             }
             NPat::Variant(t, subs) if *t == tag => {
-                let mut r = subs.clone();
+                // Shallow: each sub-pattern cell is a reference-count increment.
+                let mut r = Vec::with_capacity(subs.len() + row.len() - 1);
+                r.extend_from_slice(subs);
                 r.extend_from_slice(&row[1..]);
                 out.push(r);
             }
@@ -1369,6 +1436,15 @@ struct ClosureFrame {
 
 /// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
 struct Analyzer {
+    /// Work spent by the current `match`'s exhaustiveness check, and whether the check stopped (work or depth limit).
+    exhaust_work: u64,
+    exhaust_exceeded: bool,
+    exhaust_depth_exceeded: bool,
+    exhaust_depth: usize,
+    /// The depth limit in force: [`MAX_EXHAUSTIVENESS_DEPTH`] (tests lower it to exercise its exact boundary cheaply).
+    exhaust_depth_limit: usize,
+    /// The work limit in force: [`MAX_EXHAUSTIVENESS_WORK`] (tests lower it to exercise its exact boundary cheaply).
+    exhaust_work_limit: u64,
     closure_limits: ClosureLimits,
     /// The closure literals enclosing the code being checked, outermost first.
     closure_frames: Vec<ClosureFrame>,
@@ -1747,6 +1823,12 @@ impl Analyzer {
     /// (production always uses [`crate::generics::GenericsLimits::DEFAULT`]).
     fn new(budget: usize, generics_limits: crate::generics::GenericsLimits) -> Self {
         let mut a = Analyzer {
+            exhaust_work: 0,
+            exhaust_exceeded: false,
+            exhaust_depth_exceeded: false,
+            exhaust_depth: 0,
+            exhaust_depth_limit: MAX_EXHAUSTIVENESS_DEPTH,
+            exhaust_work_limit: MAX_EXHAUSTIVENESS_WORK,
             closure_limits: ClosureLimits::DEFAULT,
             closure_frames: Vec::new(),
             capture_work: 0,
@@ -2073,7 +2155,7 @@ impl Analyzer {
                 u.program
                     .items
                     .iter()
-                    .map(|it| (modules::item_name(it).name.clone(), item_is_pub(it)))
+                    .map(|it| (modules::item_name(it).name.to_string(), item_is_pub(it)))
                     .collect()
             })
             .collect();
@@ -2243,14 +2325,17 @@ impl Analyzer {
                 continue;
             }
             let geid = self.generic_enums.len() as u32;
-            self.generic_enums.push(GenericEnumDef {
-                name: name.to_string(),
-                params: vec![crate::identity::CapabilitySet::EMPTY; nparams],
-                variants: variants
+            let mut def = GenericEnumDef::new(
+                name.to_string(),
+                vec![crate::identity::CapabilitySet::EMPTY; nparams],
+            );
+            def.set_variants(
+                variants
                     .iter()
                     .map(|(v, p)| ((*v).to_string(), p.clone()))
                     .collect(),
-            });
+            );
+            self.generic_enums.push(def);
             self.generic_enum_spans.push(Span::point(0));
             self.generic_enum_emitted.push(false);
             self.generic_enum_owner.push((u32::MAX, true));
@@ -2322,7 +2407,7 @@ impl Analyzer {
         {
             name.to_string()
         } else {
-            format!("{}.{name}", self.unit_names[self.cur_unit])
+            qualified_decl_name(&self.unit_names[self.cur_unit], name)
         }
     }
 
@@ -2839,23 +2924,23 @@ impl Analyzer {
                 let mut fields: Vec<FieldTy> = Vec::new();
                 match target {
                     DeclTarget::Record(r) => {
-                        tys.extend(self.records[r as usize].fields.iter().map(|f| f.1))
+                        tys.extend(self.records[r as usize].fields().iter().map(|f| f.1))
                     }
                     DeclTarget::Enum(e) => {
-                        for v in &self.enums[e as usize].variants {
+                        for v in self.enums[e as usize].variants() {
                             tys.extend(v.payloads.iter().copied());
                         }
                     }
                     DeclTarget::GenericRecord(g) => {
                         fields.extend(
                             self.generic_records[g as usize]
-                                .fields
+                                .fields()
                                 .iter()
                                 .map(|f| f.1.clone()),
                         );
                     }
                     DeclTarget::GenericEnum(g) => {
-                        for (_, ps) in &self.generic_enums[g as usize].variants {
+                        for (_, ps) in self.generic_enums[g as usize].variants() {
                             fields.extend(ps.iter().cloned());
                         }
                     }
@@ -3093,7 +3178,7 @@ impl Analyzer {
         self.model.prelude_ctors.insert(id);
         let enum_name = Ident {
             id: variant.id,
-            name: self.generic_enums[geid as usize].name.clone(),
+            name: self.generic_enums[geid as usize].name.clone().into(),
             span: variant.span,
         };
         // The shorthand denotes the prelude enum by identity: the constructor path resolves this synthesized name
@@ -3128,9 +3213,12 @@ impl Analyzer {
                 variant,
                 args,
                 ..
-            } if type_args.is_empty() => {
-                (None, enum_name.name.clone(), variant.name.as_str(), args)
-            }
+            } if type_args.is_empty() => (
+                None,
+                enum_name.name.to_string(),
+                variant.name.as_str(),
+                args,
+            ),
             Expr::Call {
                 callee,
                 type_args,
@@ -3162,7 +3250,7 @@ impl Analyzer {
                 None => *self.generic_enum_index.get(&enum_name)?,
             };
             let def = self.generic_enums.get(g as usize)?;
-            let (_, payloads) = def.variants.iter().find(|(n, _)| n == variant)?;
+            let (_, payloads) = &def.variants()[def.variant_position(variant)?];
             if payloads.len() != args.len() {
                 return Some(false);
             }
@@ -3197,6 +3285,9 @@ impl Analyzer {
                         );
                         continue;
                     }
+                    if !self.members_fit(r.fields.len(), "fields", &r.name) {
+                        continue;
+                    }
                     if self.is_composite_name(&r.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -3208,10 +3299,8 @@ impl Analyzer {
                     if r.generic_params.is_empty() {
                         let idx = self.records.len() as u32;
                         self.record_index.insert(r.name.name.clone(), idx);
-                        self.records.push(RecordDef {
-                            name: self.decl_name(&r.name.name),
-                            fields: Vec::new(), // filled by resolve_composite_members
-                        });
+                        self.records
+                            .push(RecordDef::new(self.decl_name(&r.name.name)));
                         self.record_spans.push(r.name.span);
                         self.record_owner.push(self.owner(r.vis));
                         self.note_decl(item_ix, DeclTarget::Record(idx));
@@ -3221,11 +3310,8 @@ impl Analyzer {
                         let params = self.resolve_param_bounds(&r.generic_params);
                         let gid = self.generic_records.len() as u32;
                         self.generic_record_index.insert(r.name.name.clone(), gid);
-                        self.generic_records.push(GenericRecordDef {
-                            name: self.decl_name(&r.name.name),
-                            params,
-                            fields: Vec::new(), // filled by resolve_composite_members
-                        });
+                        self.generic_records
+                            .push(GenericRecordDef::new(self.decl_name(&r.name.name), params));
                         self.generic_record_spans.push(r.name.span);
                         self.generic_record_owner.push(self.owner(r.vis));
                         self.note_decl(item_ix, DeclTarget::GenericRecord(gid));
@@ -3243,6 +3329,14 @@ impl Analyzer {
                         );
                         continue;
                     }
+                    if !self.members_fit(e.variants.len(), "variants", &e.name)
+                        || !e
+                            .variants
+                            .iter()
+                            .all(|v| self.members_fit(v.payloads.len(), "payloads", &v.name))
+                    {
+                        continue;
+                    }
                     if self.is_composite_name(&e.name.name) {
                         self.error(
                             codes::REDECLARATION,
@@ -3254,10 +3348,7 @@ impl Analyzer {
                     if e.generic_params.is_empty() {
                         let idx = self.enums.len() as u32;
                         self.enum_index.insert(e.name.name.clone(), idx);
-                        self.enums.push(EnumDef {
-                            name: self.decl_name(&e.name.name),
-                            variants: Vec::new(), // filled by resolve_composite_members
-                        });
+                        self.enums.push(EnumDef::new(self.decl_name(&e.name.name)));
                         self.enum_spans.push(e.name.span);
                         self.enum_owner.push(self.owner(e.vis));
                         self.note_decl(item_ix, DeclTarget::Enum(idx));
@@ -3266,11 +3357,8 @@ impl Analyzer {
                         let params = self.resolve_param_bounds(&e.generic_params);
                         let geid = self.generic_enums.len() as u32;
                         self.generic_enum_index.insert(e.name.name.clone(), geid);
-                        self.generic_enums.push(GenericEnumDef {
-                            name: self.decl_name(&e.name.name),
-                            params,
-                            variants: Vec::new(), // filled by resolve_composite_members
-                        });
+                        self.generic_enums
+                            .push(GenericEnumDef::new(self.decl_name(&e.name.name), params));
                         self.generic_enum_spans.push(e.name.span);
                         self.generic_enum_emitted.push(true);
                         self.generic_enum_owner.push(self.owner(e.vis));
@@ -3377,8 +3465,10 @@ impl Analyzer {
                         continue; // a duplicate-name record was skipped above
                     };
                     let mut fields: Vec<(String, Ty)> = Vec::new();
+                    // Names seen so far (a set: duplicate detection is linear in the member count).
+                    let mut seen: HashSet<&str> = HashSet::new();
                     for fd in &r.fields {
-                        if fields.iter().any(|(n, _)| n == &fd.name.name) {
+                        if seen.contains(fd.name.name.as_str()) {
                             self.error(
                                 codes::REDECLARATION,
                                 format!(
@@ -3392,9 +3482,10 @@ impl Analyzer {
                         }
                         let fty = self.resolve_type(&fd.ty);
                         self.check_resource_position(fty, "a record field type", fd.ty.span);
-                        fields.push((fd.name.name.clone(), fty));
+                        seen.insert(fd.name.name.as_str());
+                        fields.push((fd.name.name.to_string(), fty));
                     }
-                    self.records[idx as usize].fields = fields;
+                    self.records[idx as usize].set_fields(fields);
                 }
                 Item::Record(r) => {
                     // Generic record (A1.3): resolve each field to an open field type (`Param(k)` or a
@@ -3406,12 +3497,14 @@ impl Analyzer {
                         .generic_params
                         .iter()
                         .enumerate()
-                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .map(|(k, p)| (p.name.name.to_string(), k as u32))
                         .collect();
                     let encl_bounds = self.generic_records[gid as usize].params.clone();
                     let mut fields: Vec<(String, FieldTy)> = Vec::new();
+                    // Names seen so far (a set: duplicate detection is linear in the member count).
+                    let mut seen: HashSet<&str> = HashSet::new();
                     for fd in &r.fields {
-                        if fields.iter().any(|(n, _)| n == &fd.name.name) {
+                        if seen.contains(fd.name.name.as_str()) {
                             self.error(
                                 codes::REDECLARATION,
                                 format!(
@@ -3426,17 +3519,20 @@ impl Analyzer {
                         let fty =
                             self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
                         self.check_field_resource_position(&fty, "a record field type", fd.ty.span);
-                        fields.push((fd.name.name.clone(), fty));
+                        seen.insert(fd.name.name.as_str());
+                        fields.push((fd.name.name.to_string(), fty));
                     }
-                    self.generic_records[gid as usize].fields = fields;
+                    self.generic_records[gid as usize].set_fields(fields);
                 }
                 Item::Enum(e) if e.generic_params.is_empty() => {
                     let Some(&idx) = self.enum_index.get(&e.name.name) else {
                         continue; // a duplicate-name enum was skipped above
                     };
                     let mut variants: Vec<EnumVariantDef> = Vec::new();
+                    // Names seen so far (a set: duplicate detection is linear in the member count).
+                    let mut seen: HashSet<&str> = HashSet::new();
                     for v in &e.variants {
-                        if variants.iter().any(|vd| vd.name == v.name.name) {
+                        if seen.contains(v.name.name.as_str()) {
                             self.error(
                                 codes::REDECLARATION,
                                 format!(
@@ -3453,12 +3549,13 @@ impl Analyzer {
                         for (t, p) in payloads.iter().zip(&v.payloads) {
                             self.check_resource_position(*t, "an enum payload type", p.span);
                         }
+                        seen.insert(v.name.name.as_str());
                         variants.push(EnumVariantDef {
-                            name: v.name.name.clone(),
+                            name: v.name.name.to_string(),
                             payloads,
                         });
                     }
-                    self.enums[idx as usize].variants = variants;
+                    self.enums[idx as usize].set_variants(variants);
                 }
                 Item::Enum(e) => {
                     // Generic enum (A1.3): resolve each variant's payloads to open field types.
@@ -3469,12 +3566,14 @@ impl Analyzer {
                         .generic_params
                         .iter()
                         .enumerate()
-                        .map(|(k, p)| (p.name.name.clone(), k as u32))
+                        .map(|(k, p)| (p.name.name.to_string(), k as u32))
                         .collect();
                     let encl_bounds = self.generic_enums[geid as usize].params.clone();
                     let mut variants: Vec<(String, Vec<FieldTy>)> = Vec::new();
+                    // Names seen so far (a set: duplicate detection is linear in the member count).
+                    let mut seen: HashSet<&str> = HashSet::new();
                     for v in &e.variants {
-                        if variants.iter().any(|(n, _)| n == &v.name.name) {
+                        if seen.contains(v.name.name.as_str()) {
                             self.error(
                                 codes::REDECLARATION,
                                 format!(
@@ -3494,9 +3593,10 @@ impl Analyzer {
                         for (t, p) in payloads.iter().zip(&v.payloads) {
                             self.check_field_resource_position(t, "an enum payload type", p.span);
                         }
-                        variants.push((v.name.name.clone(), payloads));
+                        seen.insert(v.name.name.as_str());
+                        variants.push((v.name.name.to_string(), payloads));
                     }
-                    self.generic_enums[geid as usize].variants = variants;
+                    self.generic_enums[geid as usize].set_variants(variants);
                 }
                 _ => {}
             }
@@ -3559,11 +3659,11 @@ impl Analyzer {
         };
         let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
         for r in &self.records {
-            adj.push(r.fields.iter().filter_map(|(_, t)| ty_node(t)).collect());
+            adj.push(r.fields().iter().filter_map(|(_, t)| ty_node(t)).collect());
         }
         for e in &self.enums {
             adj.push(
-                e.variants
+                e.variants()
                     .iter()
                     .flat_map(|v| v.payloads.iter())
                     .filter_map(ty_node)
@@ -3571,11 +3671,11 @@ impl Analyzer {
             );
         }
         for g in &self.generic_records {
-            adj.push(field_edges(&mut g.fields.iter().map(|(_, f)| f)));
+            adj.push(field_edges(&mut g.fields().iter().map(|(_, f)| f)));
         }
         for g in &self.generic_enums {
             adj.push(field_edges(
-                &mut g.variants.iter().flat_map(|(_, ps)| ps.iter()),
+                &mut g.variants().iter().flat_map(|(_, ps)| ps.iter()),
             ));
         }
         for inst in &self.instances {
@@ -3688,11 +3788,49 @@ impl Analyzer {
         );
     }
 
+    /// Reports a declaration with more members than the bytecode can count (`MAX_COMPOSITE_MEMBERS`); `true` when the
+    /// count is within the limit.
+    fn members_fit(&mut self, count: usize, what: &str, owner: &Ident) -> bool {
+        if count <= MAX_COMPOSITE_MEMBERS {
+            return true;
+        }
+        self.error(
+            codes::REPRESENTATION_LIMIT,
+            format!(
+                "`{}` has {count} {what}; at most {MAX_COMPOSITE_MEMBERS} are supported (the bytecode stores the \
+                 count in 16 bits)",
+                owner.name
+            ),
+            owner.span,
+        );
+        false
+    }
+
+    /// A member index (variant tag, field or payload slot) as its 16-bit bytecode operand. Admission keeps every
+    /// declaration within `MAX_COMPOSITE_MEMBERS`, so this cannot fail for an admitted program; if it ever did, the
+    /// program is rejected — never silently truncated.
+    fn member_index(&mut self, index: usize, span: Span) -> Option<u16> {
+        let narrowed = u16::try_from(index)
+            .ok()
+            .filter(|&i| usize::from(i) < MAX_COMPOSITE_MEMBERS);
+        if narrowed.is_none() {
+            self.error(
+                codes::REPRESENTATION_LIMIT,
+                format!("member index {index} does not fit the bytecode's 16-bit member operands"),
+                span,
+            );
+        }
+        narrowed
+    }
+
     // ---- pass 1: function signatures (forward references) ------------------------------
 
     fn collect_functions(&mut self, program: &Program) {
         for (item_ix, item) in program.items.iter().enumerate() {
             let Item::Func(f) = item else { continue };
+            if !self.members_fit(f.params.len(), "parameters", &f.name) {
+                continue;
+            }
             if !f.generic_params.is_empty() {
                 if self.native_def(&f.name.name).is_some() {
                     self.error(
@@ -3717,7 +3855,7 @@ impl Analyzer {
                     .generic_params
                     .iter()
                     .enumerate()
-                    .map(|(k, p)| (p.name.name.clone(), k as u32))
+                    .map(|(k, p)| (p.name.name.to_string(), k as u32))
                     .collect();
                 let param_types: Vec<FieldTy> = f
                     .params
@@ -3814,7 +3952,7 @@ impl Analyzer {
             let sym = self.fresh_symbol();
             self.model.symbols.push(SymbolInfo {
                 id: sym,
-                name: c.name.name.clone(),
+                name: c.name.name.to_string(),
                 ty,
                 kind: SymbolKind::Const,
                 scope: ScopeId(0),
@@ -3888,7 +4026,7 @@ impl Analyzer {
         self.current_generic_names = f
             .generic_params
             .iter()
-            .map(|p| p.name.name.clone())
+            .map(|p| p.name.name.to_string())
             .collect();
         // Open applications are body-scoped: start this body with a fresh open-application arena so
         // `Ty::OpenApp` indices (and their `Param(k)`) are scoped to this function's parameters.
@@ -4006,7 +4144,7 @@ impl Analyzer {
         if self
             .scopes
             .last()
-            .is_some_and(|s| s.bindings.contains_key(&ident.name))
+            .is_some_and(|s| s.bindings.contains_key(ident.name.as_str()))
         {
             self.error(
                 codes::REDECLARATION,
@@ -4018,7 +4156,7 @@ impl Analyzer {
         let sym = self.fresh_symbol();
         self.model.symbols.push(SymbolInfo {
             id: sym,
-            name: ident.name.clone(),
+            name: ident.name.to_string(),
             ty,
             kind,
             scope: scope_id,
@@ -4027,7 +4165,7 @@ impl Analyzer {
         });
         self.model.decls.insert(ident.id, sym);
         self.scopes.last_mut().expect("scope").bindings.insert(
-            ident.name.clone(),
+            ident.name.to_string(),
             Binding {
                 ty,
                 kind,
@@ -4698,7 +4836,7 @@ impl Analyzer {
             return FieldTy::Func(params, Box::new(ret));
         }
         if t.args.is_empty() {
-            if let Some(&k) = param_map.get(&t.name) {
+            if let Some(&k) = param_map.get(t.name.as_str()) {
                 return FieldTy::Param(k);
             }
             return FieldTy::Closed(self.resolve_type(t));
@@ -4808,7 +4946,7 @@ impl Analyzer {
                 arg: arg.clone(),
                 encl_bounds: encl_bounds.to_vec(),
                 span: t.args[i].span,
-                base_name: t.name.clone(),
+                base_name: t.name.to_string(),
                 position: i,
             });
         }
@@ -4885,7 +5023,7 @@ impl Analyzer {
                 .chain(std::iter::once(&f.ret))
                 .any(|a| Self::type_ref_mentions_param(a, param_map));
         }
-        (t.args.is_empty() && param_map.contains_key(&t.name))
+        (t.args.is_empty() && param_map.contains_key(t.name.as_str()))
             || t.args
                 .iter()
                 .any(|a| Self::type_ref_mentions_param(a, param_map))
@@ -4906,12 +5044,12 @@ impl Analyzer {
     fn structural_components(&mut self, ty: Ty) -> Vec<Ty> {
         match ty {
             Ty::Record(i) => self.records[i as usize]
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, t)| *t)
                 .collect(),
             Ty::Enum(i) => self.enums[i as usize]
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|v| v.payloads.iter().copied())
                 .collect(),
@@ -4929,12 +5067,12 @@ impl Analyzer {
         let args = self.open_apps[id as usize].args.clone();
         let slots: Vec<FieldTy> = match base {
             GenericBase::Record(r) => self.generic_records[r as usize]
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, f)| f.clone())
                 .collect(),
             GenericBase::Enum(e) => self.generic_enums[e as usize]
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|(_, payloads)| payloads.iter().cloned())
                 .collect(),
@@ -5192,8 +5330,8 @@ impl Analyzer {
             .enums
             .iter()
             .map(|e| {
-                e.variants.len() as u64
-                    + e.variants
+                e.variants().len() as u64
+                    + e.variants()
                         .iter()
                         .map(|v| v.payloads.len() as u64)
                         .sum::<u64>()
@@ -5203,8 +5341,11 @@ impl Analyzer {
             .generic_enums
             .iter()
             .map(|e| {
-                e.variants.len() as u64
-                    + e.variants.iter().map(|(_, p)| p.len() as u64).sum::<u64>()
+                e.variants().len() as u64
+                    + e.variants()
+                        .iter()
+                        .map(|(_, p)| p.len() as u64)
+                        .sum::<u64>()
             })
             .collect();
     }
@@ -5214,8 +5355,8 @@ impl Analyzer {
             .generic_records
             .iter()
             .map(|d| {
-                (d.params.len() + d.fields.len()) as u64
-                    + d.fields
+                (d.params.len() + d.fields().len()) as u64
+                    + d.fields()
                         .iter()
                         .map(|(_, f)| Self::field_ty_nodes(f))
                         .sum::<u64>()
@@ -5225,8 +5366,8 @@ impl Analyzer {
             .generic_enums
             .iter()
             .map(|d| {
-                (d.params.len() + d.variants.len()) as u64
-                    + d.variants
+                (d.params.len() + d.variants().len()) as u64
+                    + d.variants()
                         .iter()
                         .flat_map(|(_, payloads)| payloads.iter())
                         .map(Self::field_ty_nodes)
@@ -5257,10 +5398,10 @@ impl Analyzer {
         match ty {
             // Records: field count is O(1). Enums: the precomputed occurs cost (variants + total payloads),
             // so the variant traversal is not repeated and payload-free variants are still accounted.
-            Ty::Record(i) => self.records[i as usize].fields.len() as u64,
+            Ty::Record(i) => self.records[i as usize].fields().len() as u64,
             Ty::Enum(i) => self.enum_occurs_cost[i as usize],
             Ty::Instance(id) => match self.instances[id as usize].base {
-                GenericBase::Record(r) => self.generic_records[r as usize].fields.len() as u64,
+                GenericBase::Record(r) => self.generic_records[r as usize].fields().len() as u64,
                 GenericBase::Enum(e) => self.generic_enum_occurs_cost[e as usize],
             },
             _ => 0,
@@ -5410,12 +5551,12 @@ impl Analyzer {
         // substitution needs `&mut self` to intern nested closed applications.
         let slots: Vec<FieldTy> = match base {
             GenericBase::Record(r) => self.generic_records[r as usize]
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, f)| f.clone())
                 .collect(),
             GenericBase::Enum(e) => self.generic_enums[e as usize]
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|(_, payloads)| payloads.iter().cloned())
                 .collect(),
@@ -5561,43 +5702,39 @@ impl Analyzer {
     /// generic-enum open application `Ty::OpenApp` inside a generic body — as ordered `(variant name, substituted
     /// payload types)`. `None` when `ety` is not an enum type. Used by pattern resolution and exhaustiveness so
     /// concrete, generic and open enums share one code path.
-    fn enum_view(&mut self, ety: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
+    /// The position and payload types of the variant `name` of the enum type `ety`, without materializing the other
+    /// variants: `None` when `ety` is not an enum type, `Some(None)` when it has no such variant. Payloads are
+    /// substituted exactly as `enum_view` substitutes them (charged and interned the same way), for this variant only.
+    fn variant_position(&mut self, generic: bool, id: u32, name: &str) -> Option<usize> {
+        if generic {
+            self.generic_enums[id as usize].variant_position(name)
+        } else {
+            self.enums[id as usize].variant_position(name)
+        }
+    }
+
+    fn enum_variant_named(&mut self, ety: Ty, name: &str) -> Option<Option<(usize, Vec<Ty>)>> {
         match ety {
-            Ty::Enum(e) => Some(
-                self.enums[e as usize]
-                    .variants
-                    .iter()
-                    .map(|v| (v.name.clone(), v.payloads.clone()))
-                    .collect(),
-            ),
+            Ty::Enum(e) => {
+                let found = self.variant_position(false, e, name);
+                Some(found.map(|i| (i, self.enums[e as usize].variants()[i].payloads.clone())))
+            }
             Ty::Instance(id) => {
                 let base = self.instances[id as usize].base;
-                let args = self.instances[id as usize].args.clone();
                 let GenericBase::Enum(ge) = base else {
                     return None;
                 };
-                // Clone the variant slots out first, then substitute (needs `&mut self` to intern).
-                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
-                    .variants
+                let Some(i) = self.variant_position(true, ge, name) else {
+                    return Some(None);
+                };
+                let args = self.instances[id as usize].args.clone();
+                let pls = self.generic_enums[ge as usize].variants()[i].1.clone();
+                let tys = pls
                     .iter()
-                    .map(|(n, pls)| (n.clone(), pls.clone()))
+                    .map(|p| self.subst_field(p, &args, Span::point(0)))
                     .collect();
-                Some(
-                    variants
-                        .into_iter()
-                        .map(|(n, pls)| {
-                            let tys = pls
-                                .iter()
-                                .map(|p| self.subst_field(p, &args, Span::point(0)))
-                                .collect();
-                            (n, tys)
-                        })
-                        .collect(),
-                )
+                Some(Some((i, tys)))
             }
-            // An open application of a generic enum (inside a generic body, e.g. `Option<T>`): the declaration's
-            // variants, with payload types substituted symbolically by the open arguments. Each substitution is
-            // charged to the substitution budget (L7) and interned (L5) by `subst_field_open`, which fails closed.
             Ty::OpenApp(j) => {
                 let (base, args) = {
                     let d = self.open_apps.get(j as usize)?;
@@ -5606,25 +5743,31 @@ impl Analyzer {
                 let GenericBase::Enum(ge) = base else {
                     return None;
                 };
-                let variants: Vec<(String, Vec<FieldTy>)> = self.generic_enums[ge as usize]
-                    .variants
+                let Some(i) = self.variant_position(true, ge, name) else {
+                    return Some(None);
+                };
+                let pls = self.generic_enums[ge as usize].variants()[i].1.clone();
+                let tys = pls
                     .iter()
-                    .map(|(n, pls)| (n.clone(), pls.clone()))
+                    .map(|p| self.subst_field_open(p, &args, Span::point(0)))
                     .collect();
-                Some(
-                    variants
-                        .into_iter()
-                        .map(|(n, pls)| {
-                            let tys = pls
-                                .iter()
-                                .map(|p| self.subst_field_open(p, &args, Span::point(0)))
-                                .collect();
-                            (n, tys)
-                        })
-                        .collect(),
-                )
+                Some(Some((i, tys)))
             }
             _ => None,
+        }
+    }
+
+    /// Whether `enum_view(ety)` is `Some`: an enum, an instance of a generic enum, or an open application of one —
+    /// decided without materializing the variants.
+    fn is_enum_type(&self, ety: Ty) -> bool {
+        match ety {
+            Ty::Enum(_) => true,
+            Ty::Instance(id) => matches!(self.instances[id as usize].base, GenericBase::Enum(_)),
+            Ty::OpenApp(j) => self
+                .open_apps
+                .get(j as usize)
+                .is_some_and(|d| matches!(d.base, GenericBase::Enum(_))),
+            _ => false,
         }
     }
 
@@ -5707,7 +5850,7 @@ impl Analyzer {
         self.const_depth += 1;
         let init_ty = self.infer_expr(&c.init);
         self.const_depth -= 1;
-        self.apply_annotation(c.ty.as_ref(), init_ty)
+        self.apply_annotation(c.ty.as_deref(), init_ty)
     }
 
     /// Resolves the declared type (if annotated) and reports a mismatch against the inferred
@@ -5777,7 +5920,7 @@ impl Analyzer {
                     }
                     _ => {
                         let init_ty = self.infer_expr(init);
-                        self.apply_annotation(ty.as_ref(), init_ty)
+                        self.apply_annotation(ty.as_deref(), init_ty)
                     }
                 };
                 if let Some(t) = ty.as_ref() {
@@ -6358,6 +6501,18 @@ impl Analyzer {
             );
             return Ty::Error;
         }
+        if params.len() > MAX_COMPOSITE_MEMBERS {
+            self.error(
+                codes::REPRESENTATION_LIMIT,
+                format!(
+                    "a closure has {} parameters; at most {MAX_COMPOSITE_MEMBERS} are supported (the bytecode stores \
+                     the count in 16 bits)",
+                    params.len()
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
         let nesting = self.closure_limits.max_closure_nesting;
         if self.closure_frames.len() >= nesting {
             self.error(
@@ -6542,11 +6697,9 @@ impl Analyzer {
             return Ty::Error;
         };
         // Clone the variant's payload types to avoid borrowing `self` across the diagnostic calls below.
-        let Some(payloads) = self.enums[idx as usize]
-            .variants
-            .iter()
-            .find(|v| v.name == variant.name)
-            .map(|v| v.payloads.clone())
+        let Some(payloads) = self
+            .variant_position(false, idx, &variant.name)
+            .map(|i| self.enums[idx as usize].variants()[i].payloads.clone())
         else {
             self.error(
                 codes::ENUM_SHAPE,
@@ -6633,11 +6786,9 @@ impl Analyzer {
             Ty::OpenApp(j) => self.open_apps[j as usize].args.clone(),
             _ => return None,
         };
-        let payloads: Option<Vec<FieldTy>> = self.generic_enums[geid as usize]
-            .variants
-            .iter()
-            .find(|(n, _)| n == &variant.name)
-            .map(|(_, p)| p.clone());
+        let payloads: Option<Vec<FieldTy>> = self
+            .variant_position(true, geid, &variant.name)
+            .map(|i| self.generic_enums[geid as usize].variants()[i].1.clone());
         let arg_tys: Vec<(Ty, Span)> = args
             .iter()
             .enumerate()
@@ -6682,13 +6833,13 @@ impl Analyzer {
         if !self.charge_infer_work(infer_cost) {
             return Ty::Error;
         }
-        let def = self.generic_enums[geid as usize].clone();
-        let nparams = def.params.len();
-        let Some((_, open_payloads)) = def
-            .variants
-            .iter()
-            .find(|(n, _)| n == &variant.name)
-            .cloned()
+        // Only the parameters and this variant's payloads are copied (not the whole definition), and the variant is
+        // found through the per-enum name index rather than by scanning every variant.
+        let params = self.generic_enums[geid as usize].params.clone();
+        let nparams = params.len();
+        let Some(open_payloads) = self
+            .variant_position(true, geid, &variant.name)
+            .map(|i| self.generic_enums[geid as usize].variants()[i].1.clone())
         else {
             self.error(
                 codes::ENUM_SHAPE,
@@ -6775,7 +6926,7 @@ impl Analyzer {
 
         // Capability gating.
         let mut ok = !args.contains(&Ty::Error);
-        for (i, (&arg, &need)) in args.iter().zip(def.params.iter()).enumerate() {
+        for (i, (&arg, &need)) in args.iter().zip(params.iter()).enumerate() {
             if arg == Ty::Error {
                 continue;
             }
@@ -6851,7 +7002,7 @@ impl Analyzer {
                     Some(t) => self.infer_expr_expecting(&fi.value, t),
                     None => self.infer_expr(&fi.value),
                 };
-                (fi.name.name.clone(), ty, fi.span)
+                (fi.name.name.to_string(), ty, fi.span)
             })
             .collect();
         // A1.3: a generic record literal (`Pair { … }` inferred, or `Pair::<Int,String> { … }` turbofish).
@@ -6881,23 +7032,31 @@ impl Analyzer {
             }
             return Ty::Error;
         };
-        // Clone the declared fields to avoid borrowing `self` across the diagnostic calls below.
-        let declared: Vec<(String, Ty)> = self.records[idx as usize].fields.clone();
-        // Duplicate initializers.
-        for i in 0..value_tys.len() {
-            for j in (i + 1)..value_tys.len() {
-                if value_tys[i].0 == value_tys[j].0 {
-                    self.error(
-                        codes::RECORD_SHAPE,
-                        format!("duplicate field `{}` in record literal", value_tys[j].0),
-                        value_tys[j].2,
-                    );
+        // Every check below is linear in the literal and the declaration (no pairwise scan), and reports what a
+        // pairwise scan reports, in the same order.
+        //
+        // Duplicate initializers: each initializer is reported once for every earlier initializer of its name.
+        // Once the diagnostic budget is exhausted every further diagnostic is dropped, so the scan stops there.
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (j, (n, _, _)) in value_tys.iter().enumerate() {
+            positions.entry(n.as_str()).or_default().push(j);
+        }
+        'dups: for (i, (n, _, _)) in value_tys.iter().enumerate() {
+            let same = &positions[n.as_str()];
+            for &j in &same[same.partition_point(|&k| k <= i)..] {
+                if self.diags.budget_exhausted() {
+                    break 'dups;
                 }
+                self.error(
+                    codes::RECORD_SHAPE,
+                    format!("duplicate field `{}` in record literal", value_tys[j].0),
+                    value_tys[j].2,
+                );
             }
         }
         // Unknown fields.
         for (fname, _, fspan) in &value_tys {
-            if !declared.iter().any(|(n, _)| n == fname) {
+            if self.records[idx as usize].field_position(fname).is_none() {
                 self.error(
                     codes::RECORD_SHAPE,
                     format!("record `{}` has no field `{}`", type_name.name, fname),
@@ -6905,30 +7064,32 @@ impl Analyzer {
                 );
             }
         }
-        // Missing fields + type mismatches (each declared field must appear exactly once, right type).
-        for (dname, dty) in &declared {
-            match value_tys.iter().find(|(n, _, _)| n == dname) {
-                None => self.error(
-                    codes::RECORD_SHAPE,
-                    format!(
+        // Missing fields + type mismatches (each declared field must appear exactly once, right type); a field
+        // given more than once is checked against its first initializer.
+        for k in 0..self.records[idx as usize].fields().len() {
+            let (dname, dty) = &self.records[idx as usize].fields()[k];
+            let dty = *dty;
+            match positions
+                .get(dname.as_str())
+                .map(|same| &value_tys[same[0]])
+            {
+                None => {
+                    let msg = format!(
                         "missing field `{}` for record `{}`",
                         presented(dname),
                         type_name.name
-                    ),
-                    span,
-                ),
+                    );
+                    self.error(codes::RECORD_SHAPE, msg, span);
+                }
                 Some((_, vty, vspan)) => {
-                    if *vty != Ty::Error && *dty != Ty::Error && vty != dty {
-                        self.error(
-                            codes::RECORD_SHAPE,
-                            format!(
-                                "field `{}` expects `{}`, found `{}`",
-                                presented(dname),
-                                self.ty_display(*dty),
-                                self.ty_display(*vty)
-                            ),
-                            *vspan,
+                    if *vty != Ty::Error && dty != Ty::Error && *vty != dty {
+                        let msg = format!(
+                            "field `{}` expects `{}`, found `{}`",
+                            presented(dname),
+                            self.ty_display(dty),
+                            self.ty_display(*vty)
                         );
+                        self.error(codes::RECORD_SHAPE, msg, *vspan);
                     }
                 }
             }
@@ -6977,12 +7138,12 @@ impl Analyzer {
             }
         }
         // Declared field names, for the O(1) unknown-field check.
-        let declared_names: HashSet<&str> = def.fields.iter().map(|(n, _)| n.as_str()).collect();
+        let declared_names: HashSet<&str> = def.fields().iter().map(|(n, _)| n.as_str()).collect();
 
         // Concrete type arguments: turbofish when given, else inferred from the field values.
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
-            for (fname, fty) in &def.fields {
+            for (fname, fty) in def.fields() {
                 let FieldTy::Param(k) = fty else { continue };
                 if let Some(&(vty, vspan)) = value_index.get(fname.as_str()) {
                     match inferred[*k as usize] {
@@ -7070,7 +7231,7 @@ impl Analyzer {
                 );
             }
         }
-        for (dname, dfty) in &def.fields {
+        for (dname, dfty) in def.fields() {
             let expected = self.subst_field(dfty, &args, Span::point(0));
             match value_index.get(dname.as_str()) {
                 None => self.error(
@@ -7197,12 +7358,9 @@ impl Analyzer {
     fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
         match base_ty {
             Ty::Record(idx) => {
-                match self.records[idx as usize]
-                    .fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                {
-                    Some((_, fty)) => *fty,
+                let def = &self.records[idx as usize];
+                match def.field_position(&field.name).map(|i| def.fields()[i].1) {
+                    Some(fty) => fty,
                     None => {
                         let rname = self.records[idx as usize].name.clone();
                         self.error(
@@ -7232,11 +7390,10 @@ impl Analyzer {
                     );
                     return Ty::Error;
                 };
-                let fty = self.generic_records[r as usize]
-                    .fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                    .map(|(_, t)| t.clone());
+                let def = &self.generic_records[r as usize];
+                let fty = def
+                    .field_position(&field.name)
+                    .map(|i| def.fields()[i].1.clone());
                 match fty {
                     Some(ft) => self.subst_field(&ft, &inst.args, span),
                     None => {
@@ -7270,11 +7427,10 @@ impl Analyzer {
                     );
                     return Ty::Error;
                 };
-                let fty = self.generic_records[r as usize]
-                    .fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                    .map(|(_, t)| t.clone());
+                let def = &self.generic_records[r as usize];
+                let fty = def
+                    .field_position(&field.name)
+                    .map(|i| def.fields()[i].1.clone());
                 match fty {
                     Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
                     None => {
@@ -7361,12 +7517,8 @@ impl Analyzer {
             return None;
         }
         let idx = *self.record_index.get(&type_name.name)?;
-        self.records
-            .get(idx as usize)?
-            .fields
-            .iter()
-            .find(|(n, _)| n == field)
-            .map(|(_, t)| *t)
+        let def = self.records.get(idx as usize)?;
+        Some(def.fields()[def.field_position(field)?].1)
     }
 
     /// The declared type of payload `i` of variant `variant` of the non-generic enum `enum_name`, when `value` is a
@@ -7384,9 +7536,9 @@ impl Analyzer {
         let idx = *self.enum_index.get(&enum_name.name)?;
         self.enums
             .get(idx as usize)?
-            .variants
+            .variants()
             .iter()
-            .find(|v| v.name == variant.name)?
+            .find(|v| *v.name == *variant.name)?
             .payloads
             .get(i)
             .copied()
@@ -7922,7 +8074,23 @@ impl Analyzer {
             }
         }
         // Exhaustiveness is only meaningful once the scrutinee type is known.
-        if sty != Ty::Error && !self.match_is_exhaustive(&npats, sty) {
+        let covered = sty == Ty::Error || self.match_is_exhaustive(&npats, sty);
+        if sty != Ty::Error && self.exhaust_exceeded {
+            let msg = if self.exhaust_depth_exceeded {
+                format!(
+                    "this match is too deep to check for exhaustiveness (more than {} nested pattern columns); \
+                     split it or add a `_` arm",
+                    self.exhaust_depth_limit
+                )
+            } else {
+                format!(
+                    "this match is too large to check for exhaustiveness (more than {} work units); split it or \
+                     add a `_` arm",
+                    self.exhaust_work_limit
+                )
+            };
+            self.error(codes::EXHAUSTIVENESS_LIMIT, msg, span);
+        } else if !covered {
             self.error(
                 codes::MATCH_NOT_EXHAUSTIVE,
                 "non-exhaustive match: some value of the scrutinee type is not covered; \
@@ -7991,25 +8159,26 @@ impl Analyzer {
     /// Resolves a bare identifier pattern by the precedence **variant → constant → binding**.
     fn resolve_ident_pattern(&mut self, ident: &Ident, ety: Ty) -> NPat {
         // (1) A nullary enum variant of the scrutinee's enum type (concrete or generic instance).
-        if let Some(variants) = self.enum_view(ety) {
-            if let Some(tag) = variants.iter().position(|(n, _)| n == &ident.name) {
-                let arity = variants[tag].1.len();
-                if arity != 0 {
-                    self.error(
-                        codes::MATCH_PATTERN,
-                        format!(
-                            "variant `{}::{}` has {arity} payload(s); write `{}(...)`",
-                            self.ty_display(ety),
-                            ident.name,
-                            ident.name
-                        ),
-                        ident.span,
-                    );
-                    return NPat::Wild;
-                }
-                self.model.pattern_variants.insert(ident.id, tag as u16);
-                return NPat::Variant(tag as u16, Vec::new());
+        if let Some(Some((tag, payloads))) = self.enum_variant_named(ety, &ident.name) {
+            let arity = payloads.len();
+            if arity != 0 {
+                self.error(
+                    codes::MATCH_PATTERN,
+                    format!(
+                        "variant `{}::{}` has {arity} payload(s); write `{}(...)`",
+                        self.ty_display(ety),
+                        ident.name,
+                        ident.name
+                    ),
+                    ident.span,
+                );
+                return NPat::Wild;
             }
+            let Some(tag) = self.member_index(tag, ident.span) else {
+                return NPat::Wild;
+            };
+            self.model.pattern_variants.insert(ident.id, tag);
+            return NPat::Variant(tag, std::rc::Rc::from(Vec::new()));
         }
         // (2) A named constant (matched by value). Local/global `const` only — not `let`/`var`/param. A pure
         // lookup: a binding pattern that shadows an outer `let` references nothing.
@@ -8059,7 +8228,7 @@ impl Analyzer {
         span: Span,
         ety: Ty,
     ) -> NPat {
-        let Some(variants) = self.enum_view(ety) else {
+        let Some(found) = self.enum_variant_named(ety, &name.name) else {
             if ety != Ty::Error {
                 self.error(
                     codes::MATCH_PATTERN,
@@ -8075,7 +8244,7 @@ impl Analyzer {
             }
             return NPat::Wild;
         };
-        let Some(tag) = variants.iter().position(|(n, _)| n == &name.name) else {
+        let Some((tag, payloads)) = found else {
             self.error(
                 codes::MATCH_PATTERN,
                 format!(
@@ -8090,7 +8259,6 @@ impl Analyzer {
             }
             return NPat::Wild;
         };
-        let payloads = variants[tag].1.clone();
         if subpatterns.len() != payloads.len() {
             self.error(
                 codes::MATCH_PATTERN,
@@ -8118,15 +8286,41 @@ impl Analyzer {
                 .open_pattern_payloads
                 .insert(id, payloads.clone());
         }
-        self.model.pattern_variants.insert(id, tag as u16);
-        NPat::Variant(tag as u16, subs)
+        let Some(tag) = self.member_index(tag, span) else {
+            return NPat::Wild;
+        };
+        self.model.pattern_variants.insert(id, tag);
+        NPat::Variant(tag, std::rc::Rc::from(subs))
     }
 
     /// Whether the arms (as normalized patterns over the scrutinee type) cover every possible value. Uses
     /// the standard usefulness/exhaustiveness matrix algorithm, specialized to this batch's pattern kinds.
     fn match_is_exhaustive(&mut self, arms: &[NPat], sty: Ty) -> bool {
+        self.exhaust_work = 0;
+        self.exhaust_exceeded = false;
+        self.exhaust_depth_exceeded = false;
+        self.exhaust_depth = 0;
+        // The initial matrix holds one cell per arm, charged before it is built.
+        if !self.charge_exhaust(arms.len().max(1)) {
+            return false;
+        }
         let matrix: Vec<Vec<NPat>> = arms.iter().map(|p| vec![p.clone()]).collect();
+        // An exceeded budget makes the check report "not exhaustive" (fail closed); the caller reports the budget.
         !self.matrix_non_exhaustive(&matrix, &[sty])
+    }
+
+    /// Charges `units` of exhaustiveness work before it is done; `false` (and the check stops, fail-closed) when the
+    /// budget is exceeded.
+    fn charge_exhaust(&mut self, units: usize) -> bool {
+        if self.exhaust_exceeded {
+            return false;
+        }
+        self.exhaust_work = self.exhaust_work.saturating_add(units as u64);
+        if self.exhaust_work > self.exhaust_work_limit {
+            self.exhaust_exceeded = true;
+            return false;
+        }
+        true
     }
 
     /// Returns `true` if the pattern `matrix` (rows = arms, columns = a value tuple of types `tys`) leaves
@@ -8134,10 +8328,144 @@ impl Analyzer {
     /// checked constructor-by-constructor via specialization; any other type (infinite literals, records,
     /// `Unit`) can only be covered by a wildcard, so it reduces to the default matrix (fail-closed).
     fn matrix_non_exhaustive(&mut self, matrix: &[Vec<NPat>], tys: &[Ty]) -> bool {
+        // Accounting: every matrix is charged for its cells (rows × columns, at least one unit) before it is built, so
+        // the work and the memory of the whole check are bounded by the budget; the recursion depth is bounded by
+        // `MAX_EXHAUSTIVENESS_DEPTH`. An exceeded budget or depth answers "not exhaustive" (fail closed) and the
+        // caller reports the limit.
+        //
+        // No row left: no value of the remaining columns is matched. (Continuing column by column would reach the
+        // same answer; stopping here keeps empty levels from recursing.)
+        if matrix.is_empty() {
+            return true;
+        }
+        // A row of wildcards matches every value of the remaining columns (the same answer the column-by-column
+        // analysis reaches, without one level per column).
+        if matrix
+            .iter()
+            .any(|row| row.iter().all(|p| matches!(p, NPat::Wild)))
+        {
+            return false;
+        }
         let Some((&ty0, rest)) = tys.split_first() else {
-            // No columns left: a value is uncovered iff no row remains to match it.
-            return matrix.is_empty();
+            // Unreachable for well-formed matrices (a row of no columns is a row of wildcards); fail closed.
+            return true;
         };
+        if self.exhaust_depth >= self.exhaust_depth_limit {
+            // Fail closed: the check stops everywhere (the shared "exceeded" state), and the depth is the reason.
+            self.exhaust_exceeded = true;
+            self.exhaust_depth_exceeded = true;
+            return true;
+        }
+        self.exhaust_depth += 1;
+        let uncovered = self.column_non_exhaustive(matrix, ty0, rest);
+        self.exhaust_depth -= 1;
+        uncovered
+    }
+
+    /// Charges a matrix of `rows` rows and `width` columns before it is built: one unit per cell and one per row
+    /// (at least one unit).
+    fn charge_matrix(&mut self, rows: usize, width: usize) -> bool {
+        self.charge_exhaust(rows.saturating_mul(width).saturating_add(rows).max(1))
+    }
+
+    /// The work of materializing the payload view of an enum type ([`Analyzer::enum_payload_view`]): one unit per
+    /// variant and per payload type, counted without allocating; `None` if `ety` is not an enum type.
+    fn enum_payload_view_cost(&self, ety: Ty) -> Option<usize> {
+        let count = |it: &mut dyn Iterator<Item = usize>| {
+            it.fold(0usize, |acc, pls| acc.saturating_add(1).saturating_add(pls))
+        };
+        match ety {
+            Ty::Enum(e) => {
+                let vs = &self.enums.get(e as usize)?.variants();
+                Some(count(&mut vs.iter().map(|v| v.payloads.len())))
+            }
+            Ty::Instance(id) => {
+                let GenericBase::Enum(ge) = self.instances.get(id as usize)?.base else {
+                    return None;
+                };
+                let vs = &self.generic_enums.get(ge as usize)?.variants();
+                Some(count(&mut vs.iter().map(|(_, pls)| pls.len())))
+            }
+            Ty::OpenApp(j) => {
+                let GenericBase::Enum(ge) = self.open_apps.get(j as usize)?.base else {
+                    return None;
+                };
+                let vs = &self.generic_enums.get(ge as usize)?.variants();
+                Some(count(&mut vs.iter().map(|(_, pls)| pls.len())))
+            }
+            _ => None,
+        }
+    }
+
+    /// The payload types of every variant of an enum type, in variant order (the variants' names are not copied), with
+    /// the type arguments of an instance or open application substituted (closed arguments interned; open ones
+    /// substituted symbolically and charged to L7, failing closed).
+    fn enum_payload_view(&mut self, ety: Ty) -> Option<Vec<Vec<Ty>>> {
+        match ety {
+            Ty::Enum(e) => Some(
+                self.enums[e as usize]
+                    .variants()
+                    .iter()
+                    .map(|v| v.payloads.clone())
+                    .collect(),
+            ),
+            Ty::Instance(id) => {
+                let base = self.instances[id as usize].base;
+                let args = self.instances[id as usize].args.clone();
+                let GenericBase::Enum(ge) = base else {
+                    return None;
+                };
+                let slots: Vec<Vec<FieldTy>> = self.generic_enums[ge as usize]
+                    .variants()
+                    .iter()
+                    .map(|(_, pls)| pls.clone())
+                    .collect();
+                Some(
+                    slots
+                        .into_iter()
+                        .map(|pls| {
+                            pls.iter()
+                                .map(|p| self.subst_field(p, &args, Span::point(0)))
+                                .collect()
+                        })
+                        .collect(),
+                )
+            }
+            Ty::OpenApp(j) => {
+                let (base, args) = {
+                    let d = self.open_apps.get(j as usize)?;
+                    (d.base, d.args.clone())
+                };
+                let GenericBase::Enum(ge) = base else {
+                    return None;
+                };
+                let slots: Vec<Vec<FieldTy>> = self.generic_enums[ge as usize]
+                    .variants()
+                    .iter()
+                    .map(|(_, pls)| pls.clone())
+                    .collect();
+                Some(
+                    slots
+                        .into_iter()
+                        .map(|pls| {
+                            pls.iter()
+                                .map(|p| self.subst_field_open(p, &args, Span::point(0)))
+                                .collect()
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// One level of [`Analyzer::matrix_non_exhaustive`]: the first column has type `ty0`, the others `rest`.
+    fn column_non_exhaustive(&mut self, matrix: &[Vec<NPat>], ty0: Ty, rest: &[Ty]) -> bool {
+        let width = rest.len();
+        let wild_count = matrix
+            .iter()
+            .filter(|row| matches!(row[0], NPat::Wild))
+            .count();
         match ty0 {
             Ty::Bool => {
                 let mut has_t = false;
@@ -8152,38 +8480,96 @@ impl Analyzer {
                     }
                 }
                 if has_t && has_f {
-                    [true, false]
-                        .into_iter()
-                        .any(|b| self.matrix_non_exhaustive(&specialize_bool(matrix, b), rest))
+                    [true, false].into_iter().any(|b| {
+                        let kept = matrix
+                            .iter()
+                            .filter(|row| match row[0] {
+                                NPat::Wild => true,
+                                NPat::Bool(bb) => bb == b,
+                                _ => false,
+                            })
+                            .count();
+                        if !self.charge_matrix(kept, width) {
+                            return true;
+                        }
+                        self.matrix_non_exhaustive(&specialize_bool(matrix, b), rest)
+                    })
                 } else {
+                    if !self.charge_matrix(wild_count, width) {
+                        return true;
+                    }
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
-            Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_) if self.enum_view(ty0).is_some() => {
-                let variants = self.enum_view(ty0).expect("enum view");
+            Ty::Enum(_) | Ty::Instance(_) | Ty::OpenApp(_) if self.is_enum_type(ty0) => {
+                // The payload view (every variant's payload types; names are not copied) is charged before it is built.
+                let Some(view_cost) = self.enum_payload_view_cost(ty0) else {
+                    return true;
+                };
+                if !self.charge_exhaust(view_cost.max(1)) {
+                    return true;
+                }
+                let Some(variants) = self.enum_payload_view(ty0) else {
+                    return true;
+                };
                 let nv = variants.len();
-                let mut present = vec![false; nv];
-                for row in matrix {
-                    if let NPat::Variant(tag, _) = &row[0] {
-                        present[*tag as usize] = true;
+                // Partition the rows once: the rows headed by each variant, and the wildcard rows (every variant's
+                // specialization keeps them). Specializing a variant then examines only its own rows plus the
+                // wildcards, instead of the whole matrix once per variant.
+                let mut by_tag: Vec<Vec<usize>> = vec![Vec::new(); nv];
+                let mut wild_rows: Vec<usize> = Vec::new();
+                for (i, row) in matrix.iter().enumerate() {
+                    match &row[0] {
+                        NPat::Variant(tag, _) => {
+                            if let Some(rows) = by_tag.get_mut(usize::from(*tag)) {
+                                rows.push(i);
+                            }
+                        }
+                        NPat::Wild => wild_rows.push(i),
+                        _ => {}
                     }
                 }
-                if nv > 0 && present.iter().all(|&p| p) {
+                if nv > 0 && by_tag.iter().all(|rows| !rows.is_empty()) {
                     (0..nv).any(|tag| {
-                        let payloads = variants[tag].1.clone();
-                        let arity = payloads.len();
+                        // Admitted enums have at most `MAX_COMPOSITE_MEMBERS` variants, so every tag fits; a tag
+                        // that did not would be reported as non-exhaustive (fail closed), never truncated.
+                        let Ok(tag16) = u16::try_from(tag) else {
+                            return true;
+                        };
+                        let arity = variants[tag].len();
+                        let kept = by_tag[tag].len() + wild_rows.len();
+                        // The specialized matrix (`kept` rows of `arity + width` cells), its row index and the copied
+                        // payload types, charged before any of them is built.
+                        let cells = kept.saturating_mul(arity.saturating_add(width));
+                        if !self
+                            .charge_exhaust(cells.saturating_add(kept).saturating_add(arity).max(1))
+                        {
+                            return true;
+                        }
+                        let payloads = variants[tag].clone();
                         let mut sub_tys = payloads;
                         sub_tys.extend_from_slice(rest);
+                        let mut rows = by_tag[tag].clone();
+                        rows.extend_from_slice(&wild_rows);
+                        rows.sort_unstable();
                         self.matrix_non_exhaustive(
-                            &specialize_variant(matrix, tag as u16, arity),
+                            &specialize_variant_rows(matrix, &rows, tag16, arity),
                             &sub_tys,
                         )
                     })
                 } else {
+                    if !self.charge_matrix(wild_count, width) {
+                        return true;
+                    }
                     self.matrix_non_exhaustive(&default_matrix(matrix), rest)
                 }
             }
-            _ => self.matrix_non_exhaustive(&default_matrix(matrix), rest),
+            _ => {
+                if !self.charge_matrix(wild_count, width) {
+                    return true;
+                }
+                self.matrix_non_exhaustive(&default_matrix(matrix), rest)
+            }
         }
     }
 
@@ -8409,7 +8795,7 @@ impl Analyzer {
                 return Ty::Error;
             }
             self.check_native_call(&callee.name, &sig, args, &arg_tys);
-            let nid = self.native_ids[&callee.name];
+            let nid = self.native_ids[callee.name.as_str()];
             self.model.calls.insert(call_id, Callable::Native(nid));
             self.model.calls.insert(callee.id, Callable::Native(nid));
             return self.native_ret_ty(&callee.name, sig.ret, callee.span);
@@ -11548,8 +11934,177 @@ mod tests {
 }
 
 #[cfg(test)]
+mod exhaustiveness_depth_tests {
+    use super::*;
+
+    /// Analyzes `src` with the exhaustiveness depth limit set to `limit`; returns the diagnostics' codes and messages.
+    fn check(src: &str, limit: usize) -> Vec<(String, String)> {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors(), "parse errors: {src}");
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.exhaust_depth_limit = limit;
+        a.run(&p.program);
+        a.diags
+            .items()
+            .iter()
+            .map(|d| (d.code.to_string(), d.message.clone()))
+            .collect()
+    }
+
+    /// `A(Bool × n)` matched by every combination of the first `n` literals is exhaustive and its check recurses
+    /// exactly `n + 1` levels deep (the enum, then one level per Bool column), with work `O(2^n)` — tiny for small `n`.
+    fn all_combinations(n: usize) -> String {
+        let mut arms = String::new();
+        for bits in 0..(1u32 << n) {
+            let row: Vec<&str> = (0..n)
+                .map(|i| if bits >> i & 1 == 1 { "true" } else { "false" })
+                .collect();
+            arms.push_str(&format!("        A({}) => 1,\n", row.join(", ")));
+        }
+        format!(
+            "enum E {{ A({}) }}\nfn pick(x: E) -> Int {{\n    return match x {{\n{arms}    }}\n}}\nfn main() {{\n    print(1)\n}}\n",
+            vec!["Bool"; n].join(", ")
+        )
+    }
+
+    /// 64 variants, each with 200 `Int` payloads and a name `name_len` bytes long, every one matched by `V(_, …)`.
+    fn wide_variants(name_len: usize) -> String {
+        let name = |i: usize| format!("V{i:0>width$}", width = name_len.max(2) - 1);
+        let payloads = vec!["Int"; 200].join(", ");
+        let wild = vec!["_"; 200].join(", ");
+        let variants: Vec<String> = (0..64)
+            .map(|i| format!("{}({payloads})", name(i)))
+            .collect();
+        let arms: String = (0..64)
+            .map(|i| format!("        {}({wild}) => {i},\n", name(i)))
+            .collect();
+        format!(
+            "enum E {{ {} }}\nfn pick(x: E) -> Int {{\n    return match x {{\n{arms}    }}\n}}\nfn main() {{\n    print(1)\n}}\n",
+            variants.join(", ")
+        )
+    }
+
+    /// Runs the analyzer on `src` with the given exhaustiveness work limit; returns the work charged by the (only)
+    /// `match` and its diagnostics' codes and messages.
+    fn work_of(src: &str, work_limit: u64) -> (u64, Vec<(String, String)>) {
+        let (_, p) = pura_parser::parse_source("t.pr", src);
+        assert!(!p.diagnostics.has_errors());
+        let mut a = Analyzer::new(
+            pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
+            crate::generics::GenericsLimits::DEFAULT,
+        );
+        a.exhaust_work_limit = work_limit;
+        a.run(&p.program);
+        let diags = a
+            .diags
+            .items()
+            .iter()
+            .map(|d| (d.code.to_string(), d.message.clone()))
+            .collect();
+        (a.exhaust_work, diags)
+    }
+
+    #[test]
+    fn the_work_charged_is_exact_and_independent_of_variant_name_length() {
+        // The initial matrix (64 cells), the payload view (64 variants + 12,800 payload types) and 64 specializations
+        // of 401 units each (200 cells, 1 row, 200 payload types): 64 + 12,864 + 25,664.
+        const EXPECTED: u64 = 38_592;
+        let (work, diags) = work_of(&wide_variants(2), MAX_EXHAUSTIVENESS_WORK);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(work, EXPECTED);
+        // Variant names are not copied by the check, so their length costs nothing.
+        let (work, diags) = work_of(&wide_variants(2_000), MAX_EXHAUSTIVENESS_WORK);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(work, EXPECTED);
+        // The work limit is exact: the same check fits a limit of exactly its work and is refused one unit below.
+        let (_, diags) = work_of(&wide_variants(2), EXPECTED);
+        assert!(diags.is_empty(), "{diags:?}");
+        let (_, diags) = work_of(&wide_variants(2), EXPECTED - 1);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].0, codes::EXHAUSTIVENESS_LIMIT);
+        assert!(diags[0].1.contains("work units"), "{diags:?}");
+    }
+
+    #[test]
+    fn the_depth_limit_is_exact_and_reported_as_depth() {
+        // Five Bool columns: the check needs 6 levels.
+        let src = all_combinations(5);
+        assert!(check(&src, 6).is_empty(), "{:?}", check(&src, 6));
+        let over = check(&src, 5);
+        assert_eq!(over.len(), 1, "{over:?}");
+        assert_eq!(over[0].0, codes::EXHAUSTIVENESS_LIMIT);
+        assert!(over[0].1.contains("too deep"), "{over:?}");
+        assert!(over[0].1.contains("more than 5 nested"), "{over:?}");
+        // The same match with the production limit compiles; its work (64 rows) is far below the work budget, so the
+        // rejection above is the depth limit alone.
+        assert!(check(&src, MAX_EXHAUSTIVENESS_DEPTH).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod qualified_name_tests {
+    use super::qualified_decl_name;
+
+    #[test]
+    fn qualified_names_are_byte_identical_to_the_formatted_name() {
+        let deep = "$app:".to_string() + &"segment".repeat(64);
+        for (canonical, name) in [
+            ("$app:a", "f"),
+            ("lib#d:x.y", "Value"),
+            ("$app:é", "ñame"),
+            ("", ""),
+            (deep.as_str(), "g"),
+        ] {
+            let q = qualified_decl_name(canonical, name);
+            assert_eq!(q, format!("{canonical}.{name}"));
+            assert!(q.capacity() >= q.len());
+        }
+    }
+}
+
+#[cfg(test)]
 mod closure_tests {
     use super::*;
+
+    #[test]
+    fn closure_limits_are_validated_against_their_ratified_ceilings() {
+        assert_eq!(ClosureLimits::DEFAULT.validate(), Ok(()));
+        assert_eq!(ClosureLimits::SUPPORTED.validate(), Ok(()));
+        let zero = ClosureLimits {
+            max_captures_per_closure: 0,
+            max_closure_nesting: 0,
+            max_capture_analysis_work: 0,
+        };
+        assert_eq!(zero.validate(), Ok(()));
+        let s = ClosureLimits::SUPPORTED;
+        assert_eq!(
+            ClosureLimits {
+                max_captures_per_closure: 4097,
+                ..s
+            }
+            .validate(),
+            Err(("max_captures_per_closure", 4097, 4096))
+        );
+        assert_eq!(
+            ClosureLimits {
+                max_closure_nesting: 257,
+                ..s
+            }
+            .validate(),
+            Err(("max_closure_nesting", 257, 256))
+        );
+        assert_eq!(
+            ClosureLimits {
+                max_capture_analysis_work: (1 << 24) + 1,
+                ..s
+            }
+            .validate(),
+            Err(("max_capture_analysis_work", (1 << 24) + 1, 1 << 24))
+        );
+    }
 
     fn analyze_with(src: &str, limits: ClosureLimits) -> Analysis {
         let (_, p) = pura_parser::parse_source("t.pr", src);
@@ -11558,6 +12113,8 @@ mod closure_tests {
             pura_diagnostics::DEFAULT_DIAGNOSTIC_BUDGET,
             crate::generics::GenericsLimits::DEFAULT,
         );
+        // The limits a test configures must be supported ones (the analyzer's only configuration path).
+        limits.validate().expect("supported closure limits");
         a.closure_limits = limits;
         a.run(&p.program);
         let model = if a.diags.has_errors() {

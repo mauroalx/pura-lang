@@ -48,6 +48,7 @@ dependencies = [
  "pura-bytecode",
  "pura-compile",
  "pura-diagnostics",
+ "pura-lexer",
  "pura-modules",
  "pura-parser",
  "pura-sema",

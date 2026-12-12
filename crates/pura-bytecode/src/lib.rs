@@ -3,7 +3,7 @@
 //! This is **M0.3 step 2**: the in-memory representation of a compiled module — the instruction
 //! set, the constant pool, and the versioned-format identity — together with the contracts each
 //! carries. It defines *what a module is*, not how it is produced (lowering = step 4/5), encoded
-//! (step 6), verified (step 7), or executed (the VM = M0.4, **not implemented**).
+//! (step 6), verified (step 7), or executed (the VM, crate `pura-vm`).
 //!
 //! Design (MILESTONE_0 §7). Classification: **[C]** normative contract · **[EI]** initial
 //! strategy · **[OF]** future optimization.
@@ -28,7 +28,8 @@ use std::collections::HashMap;
 
 pub mod encode;
 pub use encode::{
-    decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError, MAX_FORMAT_FIELD,
+    decode, decode_with_limits, encode, DecodeError, DecodeLimits, EncodeError,
+    DEFAULT_CAPTURES_PER_CLOSURE, DEFAULT_FUNCTION_TYPE_PARAMS, MAX_FORMAT_FIELD,
     MAX_SUPPORTED_CAPTURES_PER_CLOSURE, MAX_SUPPORTED_FUNCTION_TYPE_PARAMS,
     MAX_SUPPORTED_INSTANTIATION_DEPTH, MAX_SUPPORTED_TYPE_PARAMS_PER_DECL,
 };
@@ -40,7 +41,7 @@ pub use verify::{
     VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_CLEANUP_DEPTH,
     MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, MAX_SUPPORTED_FIXPOINT_WORK,
     MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, MAX_SUPPORTED_GENERIC_METADATA_BYTES,
-    MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+    MAX_SUPPORTED_STATE_ENTRIES, MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
     MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
 mod function_free;

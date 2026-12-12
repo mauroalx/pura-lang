@@ -91,20 +91,26 @@ fn real_pipeline_under_budget_is_unaffected() {
 
 #[test]
 fn budget_exhaustion_blocks_execution_and_produces_no_output() {
-    // A compilation whose aggregate diagnostic budget is exhausted is INCOMPLETE and must not
-    // run — even though the diagnostics here are nonfatal warnings and `main` would otherwise print.
-    // Budget exhaustion must never yield successful execution or program output.
-    let src = program_with_unreachable_warnings(DEFAULT_DIAGNOSTIC_BUDGET + 50);
+    // A compilation whose aggregate diagnostic budget is exhausted is INCOMPLETE and must not run: budget
+    // exhaustion never yields successful execution or program output. Only errors exhaust the budget (warnings are
+    // presentation, counted when not shown; see `warning_budget.rs`), so the flood here is one of errors in a
+    // program whose `main` would otherwise print. Through the pipeline, those errors already stop compilation before
+    // the explicit incompleteness gate of `run_compiled` is reached; that gate is tested directly in the driver's own
+    // unit tests (`incompleteness_gate_tests`).
+    let mut src = String::from("fn main() {\n  print(1)\n}\n");
+    for i in 0..DEFAULT_DIAGNOSTIC_BUDGET + 50 {
+        src.push_str(&format!("fn g{i}() {{\n  print(undefined_name_{i})\n}}\n"));
+    }
     // Sanity: the compile-stage view confirms the budget is exhausted.
-    let diags = compile_diagnostics("warn_flood.pr", &src);
+    let diags = compile_diagnostics("error_flood.pr", &src);
     assert!(
         diags.budget_exhausted(),
-        "many warnings exhaust the aggregate budget"
+        "many errors exhaust the aggregate budget"
     );
 
     let mut out: Vec<u8> = Vec::new();
     let mut err: Vec<u8> = Vec::new();
-    let code = run_source("warn_flood.pr", &src, &mut out, &mut err);
+    let code = run_source("error_flood.pr", &src, &mut out, &mut err);
     assert_eq!(
         code,
         exit::COMPILE_ERROR,

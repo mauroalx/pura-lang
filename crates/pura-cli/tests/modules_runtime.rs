@@ -844,6 +844,7 @@ fn run_conformance(t: &Tree, entry: &str) -> Run {
         &mut err,
         RunOptions {
             conformance_catalog: true,
+            ..RunOptions::default()
         },
     );
     Run {

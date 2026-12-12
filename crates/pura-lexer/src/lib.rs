@@ -12,7 +12,7 @@
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_span::Span;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokenKind {
     // M0 reserved keywords.
     KwFn,
@@ -44,14 +44,16 @@ pub enum TokenKind {
     /// `pub` (A4): public visibility.
     KwPub,
     // Literals and names.
-    Ident(String),
+    /// An identifier; its text is the source text at the token's span.
+    Ident,
     Int(i64),
     /// Magnitude exactly equal to `i64::MAX + 1` (9223372036854775808): representable
     /// **only** as `-9223372036854775808` (i64::MIN). On its own (positive) it is an error in
     /// the parser. Contract T-B/T-C (separate the unary minus from the literal).
     IntMinMag,
     Float(f64),
-    Str(String),
+    /// A string literal: its decoded value is `Lexed::strings[i]` (escapes resolved, so it is not the source text).
+    Str(u32),
     // Punctuation and operators.
     LParen,
     RParen,
@@ -86,7 +88,7 @@ pub enum TokenKind {
     Eof,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
@@ -95,14 +97,17 @@ pub struct Token {
 /// Result of tokenization: tokens (terminated by `Eof`) + lexical diagnostics.
 pub struct Lexed {
     pub tokens: Vec<Token>,
+    /// The decoded values of the string literals, indexed by [`TokenKind::Str`].
+    pub strings: Vec<String>,
     pub diagnostics: Diagnostics,
 }
 
 struct Lexer<'a> {
     src: &'a str,
-    // (byte offset, character) for each char of the source.
-    chars: Vec<(u32, char)>,
+    /// Byte offset of the current character in `src` (always at a character boundary).
     i: usize,
+    /// The decoded string literals so far.
+    strings: Vec<String>,
     diags: Diagnostics,
     /// Base of this file in a shared global offset space (A4). Every produced span is `base + local offset`; the
     /// caller guarantees `base + src.len()` fits in `u32` (`pura_span::SourceSet::add`). Zero for a single file.
@@ -121,11 +126,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn with_base(src: &'a str, budget: usize, base: u32) -> Self {
-        let chars = src.char_indices().map(|(o, c)| (o as u32, c)).collect();
         Lexer {
             src,
-            chars,
             i: 0,
+            strings: Vec::new(),
             diags: Diagnostics::with_budget(budget),
             base,
             at_allowed: false,
@@ -142,26 +146,25 @@ impl<'a> Lexer<'a> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.i).map(|&(_, c)| c)
+        self.src[self.i..].chars().next()
     }
 
     fn peek2(&self) -> Option<char> {
-        self.chars.get(self.i + 1).map(|&(_, c)| c)
+        let mut rest = self.src[self.i..].chars();
+        rest.next();
+        rest.next()
     }
 
     /// Byte offset of the current char (or end of source).
     fn offset(&self) -> u32 {
-        self.chars
-            .get(self.i)
-            .map_or(self.src.len() as u32, |&(o, _)| o)
+        self.i as u32
     }
 
     fn bump(&mut self) -> Option<(u32, char)> {
-        let r = self.chars.get(self.i).copied();
-        if r.is_some() {
-            self.i += 1;
-        }
-        r
+        let c = self.peek()?;
+        let at = self.i as u32;
+        self.i += c.len_utf8();
+        Some((at, c))
     }
 
     fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
@@ -200,7 +203,9 @@ impl<'a> Lexer<'a> {
             // On error, lex_* has already consumed at least 1 char and returned None; continue.
         }
         Lexed {
-            tokens,
+            // Kept while the file is parsed: no spare capacity.
+            tokens: tokens.into_boxed_slice().into_vec(),
+            strings: self.strings,
             diagnostics: self.diags,
         }
     }
@@ -309,7 +314,7 @@ impl<'a> Lexer<'a> {
             "from" => TokenKind::KwFrom,
             "as" => TokenKind::KwAs,
             "pub" => TokenKind::KwPub,
-            _ => TokenKind::Ident(text.to_string()),
+            _ => TokenKind::Ident,
         };
         Some(kind)
     }
@@ -330,7 +335,11 @@ impl<'a> Lexer<'a> {
                 }
                 Some('"') => {
                     self.bump();
-                    return Some(TokenKind::Str(value));
+                    // A literal takes at least its two quotes and offsets fit in `u32`, so there are fewer than
+                    // 2^31 literals and the index always fits.
+                    let index = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+                    self.strings.push(value);
+                    return Some(TokenKind::Str(index));
                 }
                 Some('\\') => {
                     let esc_start = self.offset();
@@ -528,11 +537,7 @@ mod tests {
         // `@` right after `import`/`from` (whitespace allowed between them) is the root marker.
         assert_eq!(
             kinds("import @lib")[..3],
-            [
-                TokenKind::KwImport,
-                TokenKind::At,
-                TokenKind::Ident("lib".into())
-            ]
+            [TokenKind::KwImport, TokenKind::At, TokenKind::Ident]
         );
         assert_eq!(kinds("from  @x")[1], TokenKind::At);
         // Anywhere else it stays L0001 (and produces no token).
@@ -565,11 +570,16 @@ mod tests {
 
     #[test]
     fn keywords_and_idents() {
-        let k = kinds("fn main let x true");
+        let src = "fn main let x true";
+        let k = kinds(src);
         assert_eq!(k[0], TokenKind::KwFn);
-        assert_eq!(k[1], TokenKind::Ident("main".into()));
+        assert_eq!(k[1], TokenKind::Ident);
         assert_eq!(k[2], TokenKind::KwLet);
-        assert_eq!(k[3], TokenKind::Ident("x".into()));
+        assert_eq!(k[3], TokenKind::Ident);
+        // An identifier's text is the source text at its span.
+        let toks = lex(src).tokens;
+        let text = |t: &Token| &src[t.span.lo as usize..t.span.hi as usize];
+        assert_eq!((text(&toks[1]), text(&toks[3])), ("main", "x"));
         assert_eq!(k[4], TokenKind::KwTrue);
         assert_eq!(k[5], TokenKind::Eof);
     }
@@ -628,7 +638,8 @@ mod tests {
     fn string_escapes() {
         let out = lex(r#""a\nb\"c""#);
         assert!(!out.diagnostics.has_errors());
-        assert_eq!(out.tokens[0].kind, TokenKind::Str("a\nb\"c".into()));
+        assert_eq!(out.tokens[0].kind, TokenKind::Str(0));
+        assert_eq!(out.strings, vec!["a\nb\"c".to_string()]);
     }
 
     #[test]
@@ -662,7 +673,8 @@ mod tests {
         let out = lex("\"á\"");
         assert!(!out.diagnostics.has_errors());
         assert_eq!(out.tokens[0].span, Span::new(0, 4));
-        assert_eq!(out.tokens[0].kind, TokenKind::Str("á".into()));
+        assert_eq!(out.tokens[0].kind, TokenKind::Str(0));
+        assert_eq!(out.strings, vec!["á".to_string()]);
     }
 
     #[test]

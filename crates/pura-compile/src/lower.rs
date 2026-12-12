@@ -150,6 +150,44 @@ struct TypeMap<'a> {
     /// The lowered closure bodies, by index after `closure_base` (an index is reserved when the literal is met,
     /// before its body — and the bodies nested in it — are lowered; `None` until then, or if lowering failed).
     closure_chunks: RefCell<Vec<Option<LoweredFunction>>>,
+    /// The index (after `closure_base`) of each closure literal or `defer` body already lowered, by its node: a loop
+    /// nest lowered a second time reuses the bodies its first lowering produced instead of lowering them again.
+    closure_slots: RefCell<HashMap<pura_ast::NodeId, usize>>,
+}
+
+/// The budget charges of lowering a piece of code: instructions, type-expression nodes and L7 work.
+#[derive(Clone, Copy, Default)]
+struct Charges {
+    instrs: u64,
+    nodes: u64,
+    work: u64,
+}
+
+impl Charges {
+    fn of(tm: &TypeMap<'_>) -> Self {
+        Charges {
+            instrs: tm.remaining_instrs.get(),
+            nodes: tm.remaining_nodes.get(),
+            work: tm.remaining_work.get(),
+        }
+    }
+
+    /// What was charged between `self` (taken before) and `after`.
+    fn spent_until(self, after: Charges) -> Charges {
+        Charges {
+            instrs: self.instrs.saturating_sub(after.instrs),
+            nodes: self.nodes.saturating_sub(after.nodes),
+            work: self.work.saturating_sub(after.work),
+        }
+    }
+
+    fn plus(self, o: Charges) -> Charges {
+        Charges {
+            instrs: self.instrs.saturating_add(o.instrs),
+            nodes: self.nodes.saturating_add(o.nodes),
+            work: self.work.saturating_add(o.work),
+        }
+    }
 }
 
 impl<'a> TypeMap<'a> {
@@ -219,6 +257,7 @@ impl<'a> TypeMap<'a> {
             work_exceeded: Cell::new(false),
             closure_base: Cell::new(0),
             closure_chunks: RefCell::new(Vec::new()),
+            closure_slots: RefCell::new(HashMap::new()),
         }
     }
 
@@ -759,8 +798,8 @@ pub(crate) fn lower_units_with_budgets(
     // Type-definition section (see `TypeMap` for the order): non-generic records, non-generic enums, then
     // the generic records and generic enums with their parameter bounds and open slot types.
     for rd in model.record_defs() {
-        let mut fields = Vec::with_capacity(rd.fields.len());
-        for (fname, fty) in &rd.fields {
+        let mut fields = Vec::with_capacity(rd.fields().len());
+        for (fname, fty) in rd.fields() {
             match tm.ty_expr(*fty, Open::NONE) {
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
@@ -778,8 +817,8 @@ pub(crate) fn lower_units_with_budgets(
         });
     }
     for ed in model.enum_defs() {
-        let mut variants = Vec::with_capacity(ed.variants.len());
-        for v in &ed.variants {
+        let mut variants = Vec::with_capacity(ed.variants().len());
+        for v in ed.variants() {
             let mut payloads = Vec::with_capacity(v.payloads.len());
             for pty in &v.payloads {
                 match tm.ty_expr(*pty, Open::NONE) {
@@ -805,8 +844,8 @@ pub(crate) fn lower_units_with_budgets(
         });
     }
     for gr in model.generic_records() {
-        let mut fields = Vec::with_capacity(gr.fields.len());
-        for (fname, ft) in &gr.fields {
+        let mut fields = Vec::with_capacity(gr.fields().len());
+        for (fname, ft) in gr.fields() {
             match tm.field_expr(ft) {
                 Some(te) => fields.push((fname.clone(), te)),
                 None if tm.node_budget_exceeded() => {}
@@ -827,8 +866,8 @@ pub(crate) fn lower_units_with_budgets(
         if !model.generic_enum_emitted(g as u32) {
             continue; // an unused prelude enum (A3 demand materialization)
         }
-        let mut variants = Vec::with_capacity(ge.variants.len());
-        for (vname, pts) in &ge.variants {
+        let mut variants = Vec::with_capacity(ge.variants().len());
+        for (vname, pts) in ge.variants() {
             let mut payloads = Vec::with_capacity(pts.len());
             for ft in pts {
                 match tm.field_expr(ft) {
@@ -1096,6 +1135,18 @@ struct Lowerer<'a> {
     /// The code offset a forward jump was last patched to, when that offset was the end of the code at the time: the
     /// code emitted so far then falls through there even if its last instruction is a `Return`.
     end_label: Option<usize>,
+    /// The last position taken as a jump target by [`Lowerer::here`] (a loop header, for a backward jump).
+    label_at: std::cell::Cell<Option<usize>>,
+    /// Scalar constants of the enclosing loops, each loaded once before its loop into a register reserved for it.
+    hoisted: Vec<(Const, Reg)>,
+    /// Whether loops may load their constants before them (false while a loop nest is lowered again without).
+    hoist: bool,
+    /// Whether a loop being lowered encloses this point (the outermost loop of a nest decides for the whole nest).
+    in_loop_nest: bool,
+    /// Whether a loop of the nest being lowered loaded a constant before it.
+    nest_loaded_constants: bool,
+    /// What the closure bodies this lowerer lowered were charged (they are kept when a loop nest is lowered again).
+    closure_charges: Charges,
     /// The cleanup entries registered in the scopes being lowered (outermost scope first), each entry's fallibility —
     /// the static mirror of the verifier's cleanup shape.
     cleanup: Vec<Vec<bool>>,
@@ -1140,6 +1191,12 @@ impl<'a> Lowerer<'a> {
             spans: Vec::new(),
             diags: Diagnostics::new(),
             end_label: None,
+            label_at: std::cell::Cell::new(None),
+            hoisted: Vec::new(),
+            hoist: true,
+            in_loop_nest: false,
+            nest_loaded_constants: false,
+            closure_charges: Charges::default(),
             cleanup: Vec::new(),
             fn_ret: None,
         }
@@ -1158,7 +1215,36 @@ impl<'a> Lowerer<'a> {
 
     /// Current instruction index (a jump target).
     fn here(&self) -> CodeOffset {
+        self.label_at.set(Some(self.code.len()));
         CodeOffset(self.code.len() as u32)
+    }
+
+    /// Writes the temporary `src` into the local register `dst`. When the instruction just emitted wrote `src`, and no
+    /// jump can reach the current position, that instruction writes `dst` directly instead of the copy: each such
+    /// instruction reads all its operands before it writes its result and writes nothing when it fails, so `dst` may
+    /// be one of its operands, and a failure leaves `dst` unchanged as the copy would have.
+    fn move_into_local(&mut self, dst: Reg, src: Reg, span: Span) {
+        let here = self.code.len();
+        if may_redirect(
+            src,
+            dst,
+            self.num_locals,
+            here,
+            self.end_label,
+            self.label_at.get(),
+        ) {
+            if let Some(last) = self.code.last_mut() {
+                if let Some(written) = retargetable_dst(last) {
+                    if *written == src {
+                        *written = dst;
+                        return;
+                    }
+                }
+            }
+        }
+        if src != dst {
+            self.emit(Instr::Move { dst, src }, span);
+        }
     }
 
     /// Emits an instruction with its source span, keeping `code` and `spans` in lockstep. Returns
@@ -1248,6 +1334,14 @@ impl<'a> Lowerer<'a> {
         self.temp_top = self.num_locals;
     }
 
+    /// Releases every temporary allocated since `mark` (when given): their values are no longer needed. Never below
+    /// the locals (a local reserved inside the expression, by a `match` or a `?`, stays reserved).
+    fn release_temps_to(&mut self, mark: Option<u32>) {
+        if let Some(mark) = mark {
+            self.temp_top = mark.max(self.num_locals);
+        }
+    }
+
     fn lower_function(&mut self, f: &FuncDecl) -> Option<(FunctionChunk, Vec<Span>)> {
         for (i, p) in f.params.iter().enumerate() {
             let sym = self.model.decl_symbol(p.name.id)?;
@@ -1302,7 +1396,7 @@ impl<'a> Lowerer<'a> {
         };
         let chunk = FunctionChunk {
             name,
-            arity: f.params.len() as u16,
+            arity: u16::try_from(f.params.len()).ok()?,
             num_registers: self.max_reg,
             kind: FunctionKind::Plain,
             generic_params,
@@ -1348,59 +1442,48 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The declared field names of a record type (non-generic, or a generic record's instance/application),
-    /// in declaration order.
-    fn record_fields(&self, ty: Ty) -> Option<Vec<String>> {
+    /// The number of fields and the position of the field named `name` of a record type (non-generic, or a
+    /// generic record's instance/application). Looked up in the declaration's member index: nothing is copied.
+    fn record_field(&self, ty: Ty, name: &str) -> Option<(usize, Option<usize>)> {
         match ty {
-            Ty::Record(k) => Some(
-                self.model
-                    .record_defs()
-                    .get(k as usize)?
-                    .fields
-                    .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect(),
-            ),
+            Ty::Record(k) => {
+                let def = self.model.record_defs().get(k as usize)?;
+                Some((def.fields().len(), def.field_position(name)))
+            }
             _ => match self.generic_base(ty)? {
-                GenericBase::Record(g) => Some(
-                    self.model
-                        .generic_records()
-                        .get(g as usize)?
-                        .fields
-                        .iter()
-                        .map(|(n, _)| n.clone())
-                        .collect(),
-                ),
+                GenericBase::Record(g) => {
+                    let def = self.model.generic_records().get(g as usize)?;
+                    Some((def.fields().len(), def.field_position(name)))
+                }
                 GenericBase::Enum(_) => None,
             },
         }
     }
 
-    /// The declared variant names of an enum type (non-generic, or a generic enum's instance/application).
-    fn enum_variants(&self, ty: Ty) -> Option<Vec<String>> {
-        match ty {
-            Ty::Enum(e) => Some(
-                self.model
-                    .enum_defs()
-                    .get(e as usize)?
-                    .variants
-                    .iter()
-                    .map(|v| v.name.clone())
-                    .collect(),
-            ),
+    /// The slot of the field named `name` of a record type, as a field index.
+    fn field_slot(&self, ty: Ty, name: &str) -> Option<u16> {
+        u16::try_from(self.record_field(ty, name)?.1?).ok()
+    }
+
+    /// The tag of the variant named `name` of an enum type (non-generic, or a generic enum's
+    /// instance/application). Looked up in the declaration's member index: nothing is copied.
+    fn variant_tag(&self, ty: Ty, name: &str) -> Option<u16> {
+        let position = match ty {
+            Ty::Enum(e) => self
+                .model
+                .enum_defs()
+                .get(e as usize)?
+                .variant_position(name),
             _ => match self.generic_base(ty)? {
-                GenericBase::Enum(g) => Some(
-                    self.model
-                        .generic_enums()
-                        .get(g as usize)?
-                        .variants
-                        .iter()
-                        .map(|(n, _)| n.clone())
-                        .collect(),
-                ),
+                GenericBase::Enum(g) => self
+                    .model
+                    .generic_enums()
+                    .get(g as usize)?
+                    .variant_position(name),
                 GenericBase::Record(_) => None,
             },
-        }
+        }?;
+        u16::try_from(position).ok()
     }
 
     /// The construction operand of a composite type: its canonical instance when closed, or this function's
@@ -1456,7 +1539,7 @@ impl<'a> Lowerer<'a> {
                 self.model
                     .enum_defs()
                     .get(e as usize)?
-                    .variants
+                    .variants()
                     .get(tag as usize)?
                     .payloads
                     .clone(),
@@ -1471,7 +1554,7 @@ impl<'a> Lowerer<'a> {
                     .model
                     .generic_enums()
                     .get(g as usize)?
-                    .variants
+                    .variants()
                     .get(tag as usize)?;
                 let mut out = Vec::with_capacity(slots.len());
                 for s in slots {
@@ -1730,7 +1813,7 @@ impl<'a> Lowerer<'a> {
                         *span,
                     );
                 } else {
-                    self.emit(Instr::Move { dst: local, src: r }, *span);
+                    self.move_into_local(local, r, *span);
                 }
                 Some(())
             }
@@ -1748,7 +1831,7 @@ impl<'a> Lowerer<'a> {
                 if self.model.is_cell(sym) {
                     self.emit(Instr::CellSet { cell: dst, src: r }, *span);
                 } else {
-                    self.emit(Instr::Move { dst, src: r }, *span);
+                    self.move_into_local(dst, r, *span);
                 }
                 Some(())
             }
@@ -1862,17 +1945,68 @@ impl<'a> Lowerer<'a> {
                 Some(())
             }
             Stmt::While { cond, body, span } => {
-                let loop_start = self.here();
-                let rc = self.lower_expr(cond)?;
-                let jf = self.emit_jump_if_false(rc, *span);
-                self.lower_block(body)?;
-                // The back edge is a synthetic jump: attribute it to the `while` statement.
-                self.emit(Instr::Jump { target: loop_start }, *span);
-                let end = self.here();
-                self.patch(jf, end);
-                Some(())
+                if self.in_loop_nest || !self.hoist {
+                    return self.lower_while(cond, body, *span);
+                }
+                // The outermost loop of a nest: lowered with its constants loaded before the loops; if that made the
+                // nest need more registers than the function needed before it and more than `HOIST_FRAME_GUARD`, the
+                // nest is lowered again without (the reserved constant registers must not be what pushes a function
+                // towards the frame limit). Each nest is lowered at most twice.
+                let before = LoweringMark::take(self);
+                self.in_loop_nest = true;
+                self.nest_loaded_constants = false;
+                let hoisted = self.lower_while(cond, body, *span);
+                self.in_loop_nest = false;
+                let over = self.max_reg > before.max_reg.max(HOIST_FRAME_GUARD);
+                if hoisted.is_some()
+                    && self.nest_loaded_constants
+                    && over
+                    && self.diags.len() == before.diags
+                    && !self.over_budget()
+                    && !self.tm.node_budget_exceeded()
+                    && !self.tm.work_exceeded()
+                {
+                    before.restore(self);
+                    #[cfg(test)]
+                    NESTS_LOWERED_AGAIN.with(|c| c.set(c.get() + 1));
+                    self.hoist = false;
+                    let plain = self.lower_while(cond, body, *span);
+                    self.hoist = true;
+                    return plain;
+                }
+                hoisted
             }
         }
+    }
+
+    /// Lowers a `while` loop. The scalar constants the loop uses (when hoisting is on) are loaded once, before it,
+    /// into registers reserved while the loop statement runs (the block releases them when the statement ends); inside
+    /// the loop they are read from there instead of being loaded at every iteration (loading a scalar constant cannot
+    /// fail and its value cannot change). A constant an enclosing loop already holds is read from that loop's register.
+    fn lower_while(&mut self, cond: &Expr, body: &Block, span: Span) -> Option<()> {
+        let mark = self.hoisted.len();
+        if self.hoist {
+            for c in loop_constants(cond, body) {
+                if self.hoisted.iter().any(|(h, _)| *h == c) {
+                    continue;
+                }
+                let r = self.alloc_local();
+                let k = self.pool.intern(c.clone());
+                self.emit(Instr::LoadConst { dst: r, k }, span);
+                self.hoisted.push((c, r));
+                self.nest_loaded_constants = true;
+            }
+        }
+        let loop_start = self.here();
+        let rc = self.lower_expr(cond)?;
+        let jf = self.emit_jump_if_false(rc, span);
+        self.lower_block(body)?;
+        // The back edge is a synthetic jump: attribute it to the `while` statement.
+        self.emit(Instr::Jump { target: loop_start }, span);
+        let end = self.here();
+        self.patch(jf, end);
+        self.hoisted.truncate(mark);
+        Some(())
     }
 
     /// Lowers `e` into a register holding its value, or `None` if it uses a step-5 construct.
@@ -2017,10 +2151,25 @@ impl<'a> Lowerer<'a> {
         for s in &info.captures {
             caps.push(*self.reg_of.get(s)?);
         }
-        let slot = {
-            let mut chunks = self.tm.closure_chunks.borrow_mut();
-            chunks.push(None);
-            chunks.len() - 1
+        // A body already lowered (by the first lowering of a loop nest lowered again) is reused as it is.
+        let reused = self
+            .tm
+            .closure_slots
+            .borrow()
+            .get(&id)
+            .copied()
+            .filter(|&k| matches!(self.tm.closure_chunks.borrow().get(k), Some(Some(_))));
+        let slot = match reused {
+            Some(k) => k,
+            None => {
+                let mut chunks = self.tm.closure_chunks.borrow_mut();
+                chunks.push(None);
+                self.tm
+                    .closure_slots
+                    .borrow_mut()
+                    .insert(id, chunks.len() - 1);
+                chunks.len() - 1
+            }
         };
         let func = self
             .tm
@@ -2030,23 +2179,31 @@ impl<'a> Lowerer<'a> {
         // A closure in a generic function is generic over all of the enclosing function's type parameters (with
         // their bounds): its body is lowered once, in the enclosing scope's open tables, and each creation passes
         // the enclosing parameters through as its type arguments.
-        let lowered = {
-            let mut lw = Lowerer::new(
-                self.model,
-                self.tm,
-                self.consts,
-                &mut *self.pool,
-                self.generic,
-            );
-            let r = lw.lower_closure_body(&info, name, params, body, span);
-            for d in lw.diags.items() {
-                self.diags.push(d.clone());
+        if reused.is_none() {
+            #[cfg(test)]
+            CLOSURE_BODIES_LOWERED.with(|c| c.set(c.get() + 1));
+            let before = Charges::of(self.tm);
+            let lowered = {
+                let mut lw = Lowerer::new(
+                    self.model,
+                    self.tm,
+                    self.consts,
+                    &mut *self.pool,
+                    self.generic,
+                );
+                let r = lw.lower_closure_body(&info, name, params, body, span);
+                for d in lw.diags.items() {
+                    self.diags.push(d.clone());
+                }
+                r
+            };
+            self.closure_charges = self
+                .closure_charges
+                .plus(before.spent_until(Charges::of(self.tm)));
+            let (chunk, spans) = lowered?;
+            if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
+                *c = Some((chunk, spans));
             }
-            r
-        };
-        let (chunk, spans) = lowered?;
-        if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
-            *c = Some((chunk, spans));
         }
         let n_targs = self.generic.map_or(0, |d| d.params.len());
         let mut targs = Vec::with_capacity(n_targs);
@@ -2147,7 +2304,7 @@ impl<'a> Lowerer<'a> {
             });
         }
         let chunk = FunctionChunk {
-            name: name.map_or_else(|| "closure".to_string(), |n| n.name.clone()),
+            name: name.map_or_else(|| "closure".to_string(), |n| n.name.to_string()),
             arity: u16::try_from(params.len()).ok()?,
             num_registers: self.max_reg,
             kind: FunctionKind::ClosureBody,
@@ -2175,10 +2332,7 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Option<Reg> {
         let ty = self.model.expr_type(id)?;
-        let variant_tag = self
-            .enum_variants(ty)?
-            .iter()
-            .position(|v| v == &variant.name)? as u16;
+        let variant_tag = self.variant_tag(ty, &variant.name)?;
         // A closed enum names its canonical instance; an open application (inside a generic function) names
         // this function's open-table entry, resolved against the activation's type environment at runtime.
         let type_ref = self.construct_ref(ty)?;
@@ -2207,18 +2361,14 @@ impl<'a> Lowerer<'a> {
     fn lower_try(&mut self, id: pura_ast::NodeId, inner: &Expr, span: Span) -> Option<Reg> {
         let op_ty = self.model.expr_type(inner.id())?;
         let ret_ty = self.model.try_return(id)?;
-        let op_variants = self.enum_variants(op_ty)?;
-        let (ok_name, fail_name) = if op_variants.iter().any(|v| v == "Ok") {
+        let (ok_name, fail_name) = if self.variant_tag(op_ty, "Ok").is_some() {
             ("Ok", "Err")
         } else {
             ("Some", "None")
         };
-        let ok_tag = op_variants.iter().position(|v| v == ok_name)? as u16;
-        let fail_tag = op_variants.iter().position(|v| v == fail_name)? as u16;
-        let ret_fail_tag = self
-            .enum_variants(ret_ty)?
-            .iter()
-            .position(|v| v == fail_name)? as u16;
+        let ok_tag = self.variant_tag(op_ty, ok_name)?;
+        let fail_tag = self.variant_tag(op_ty, fail_name)?;
+        let ret_fail_tag = self.variant_tag(ret_ty, fail_name)?;
         let ret_ref = self.construct_ref(ret_ty)?;
         let v0 = self.lower_expr(inner)?;
         let v = self.alloc_local();
@@ -2487,7 +2637,7 @@ impl<'a> Lowerer<'a> {
                     dst: pay,
                     src: val,
                     variant: tag,
-                    slot: i as u16,
+                    slot: u16::try_from(i).ok()?,
                 },
                 span,
             );
@@ -2595,23 +2745,25 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Option<Reg> {
         let ty = self.model.expr_type(id)?;
-        let decl_order = self.record_fields(ty)?;
+        // Only the field count is used here (no field is named by the empty string).
+        let field_count = self.record_field(ty, "")?.0;
         let type_ref = self.construct_ref(ty)?;
         // (1) Evaluate each field value in SOURCE order, capturing name → register.
         let mut evaluated: Vec<(String, Reg)> = Vec::with_capacity(fields.len());
         for fi in fields {
             let r = self.lower_expr(&fi.value)?;
-            evaluated.push((fi.name.name.clone(), r));
+            evaluated.push((fi.name.name.to_string(), r));
         }
         // (2) Arrange the registers into DECLARATION order for the record's slots.
-        let mut field_regs = Vec::with_capacity(decl_order.len());
-        for dname in &decl_order {
-            let r = evaluated
-                .iter()
-                .find(|(n, _)| n == dname)
-                .map(|(_, r)| *r)?;
-            field_regs.push(r);
+        // The first value given for a field is the one used; every field needs one. (Analysis has rejected
+        // unknown, repeated and missing fields; a literal it did not accept is not lowered.)
+        let mut slots: Vec<Option<Reg>> = vec![None; field_count];
+        for (name, r) in &evaluated {
+            if let Some(Some(slot)) = self.record_field(ty, name)?.1.map(|i| slots.get_mut(i)) {
+                slot.get_or_insert(*r);
+            }
         }
+        let field_regs = slots.into_iter().collect::<Option<Vec<Reg>>>()?;
         let dst = self.alloc_temp();
         self.emit(
             Instr::NewRecord {
@@ -2645,52 +2797,68 @@ impl<'a> Lowerer<'a> {
     ///   copy-on-write on that register), then recurses to write the possibly-new base back into
     ///   ITS lvalue. Recursion terminates at the leaf `Name`.
     fn assign_into_lvalue(&mut self, target: &Expr, value_reg: Reg, span: Span) -> Option<()> {
-        // The write-back walks the field path with a loop (the path may be arbitrarily long).
-        let (mut target, mut value_reg) = (target, value_reg);
-        loop {
-            match target {
-                Expr::Name(ident) => {
-                    let sym = self.model.use_symbol(ident.id)?;
-                    let dst = *self.reg_of.get(&sym)?;
-                    if self.model.is_cell(sym) {
-                        // The new value of a celled binding (its updated copy, for a field path) is stored back.
-                        self.emit(
-                            Instr::CellSet {
-                                cell: dst,
-                                src: value_reg,
-                            },
-                            span,
-                        );
-                    } else if dst != value_reg {
-                        self.emit(
-                            Instr::Move {
-                                dst,
-                                src: value_reg,
-                            },
-                            span,
-                        );
-                    }
-                    return Some(());
-                }
-                Expr::Field { base, field, .. } => {
-                    let base_reg = self.lower_expr(base)?;
-                    let slot = self
-                        .record_fields(self.model.expr_type(base.id())?)?
-                        .iter()
-                        .position(|n| n == &field.name)? as u16;
-                    self.emit(
-                        Instr::SetField {
-                            target: base_reg,
-                            field_idx: slot,
-                            value: value_reg,
-                        },
-                        span,
-                    );
-                    (target, value_reg) = (base, base_reg);
-                }
-                _ => return None,
-            }
+        // The field path, from the outermost link to the innermost (the path may be arbitrarily long).
+        let mut links: Vec<(&Expr, &Ident, Span)> = Vec::new();
+        let mut root = target;
+        while let Expr::Field {
+            base, field, span, ..
+        } = root
+        {
+            links.push((base, field, *span));
+            root = base;
         }
+        links.reverse();
+        let Expr::Name(ident) = root else {
+            return None;
+        };
+        // Each prefix of the path is loaded once, outermost first, into its own register (`bases[i]` holds the value
+        // the `i`-th link reads its field from). The prefixes are only read before any of them is written: the writes
+        // below go to these registers (copy-on-write) and reach the variable only at the end.
+        let mut bases: Vec<Reg> = Vec::with_capacity(links.len());
+        if let Some(&(first, ..)) = links.first() {
+            bases.push(self.lower_expr(first)?);
+        }
+        for k in 1..links.len() {
+            let (base, field, link_span) = links[k - 1];
+            let src = bases[k - 1];
+            bases.push(self.lower_field(base, src, field, link_span, None)?);
+        }
+        // Written back innermost first: each link's field takes the (possibly new) value below it.
+        let mut value_reg = value_reg;
+        for (k, &(base, field, _)) in links.iter().enumerate().rev() {
+            let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
+            self.emit(
+                Instr::SetField {
+                    target: bases[k],
+                    field_idx: slot,
+                    value: value_reg,
+                },
+                span,
+            );
+            value_reg = bases[k];
+        }
+        // The (possibly new) root value goes back into the variable.
+        let sym = self.model.use_symbol(ident.id)?;
+        let dst = *self.reg_of.get(&sym)?;
+        if self.model.is_cell(sym) {
+            // The new value of a celled binding (its updated copy, for a field path) is stored back.
+            self.emit(
+                Instr::CellSet {
+                    cell: dst,
+                    src: value_reg,
+                },
+                span,
+            );
+        } else if dst != value_reg {
+            self.emit(
+                Instr::Move {
+                    dst,
+                    src: value_reg,
+                },
+                span,
+            );
+        }
+        Some(())
     }
 
     /// Lowers field access to `GetField`, resolving the field name to its declared slot index.
@@ -2716,6 +2884,13 @@ impl<'a> Lowerer<'a> {
                 _ => break,
             }
         }
+        // In a spine without `&&`/`||` (whose result registers are reserved while descending), each link's result
+        // reuses the first temporary of the spine: once a link has its operands, every temporary allocated for them is
+        // dead, and its instruction reads its operands before it writes its result.
+        let reuse = spine
+            .iter()
+            .all(|(_, d)| d.is_none())
+            .then_some(self.temp_top);
         let mut reg = self.lower_expr(cur)?;
         for &(node, dst) in spine.iter().rev() {
             if self.over_budget() {
@@ -2730,13 +2905,13 @@ impl<'a> Lowerer<'a> {
                         op, lhs, rhs, span, ..
                     },
                     None,
-                ) => self.lower_binary(*op, lhs, reg, rhs, *span)?,
+                ) => self.lower_binary(*op, lhs, reg, rhs, *span, reuse)?,
                 (
                     Expr::Field {
                         base, field, span, ..
                     },
                     _,
-                ) => self.lower_field(base, reg, field, *span)?,
+                ) => self.lower_field(base, reg, field, *span, reuse)?,
                 _ => unreachable!("only binary and field links are collected"),
             };
         }
@@ -2752,8 +2927,10 @@ impl<'a> Lowerer<'a> {
         a: Reg,
         rhs: &Expr,
         span: Span,
+        reuse: Option<u32>,
     ) -> Option<Reg> {
         let b = self.lower_expr(rhs)?;
+        self.release_temps_to(reuse);
         let lty = self.model.expr_type(lhs.id())?;
         // `Unit` equality (`Unit` is Equatable). Both operands were evaluated
         // above, preserving evaluation order and side effects; the single `Unit` value makes the
@@ -2771,17 +2948,22 @@ impl<'a> Lowerer<'a> {
 
     /// Lowers field access to `GetField` on the already-lowered base in `src`, resolving the field name to its
     /// declared slot index.
-    fn lower_field(&mut self, base: &Expr, src: Reg, field: &Ident, span: Span) -> Option<Reg> {
-        let slot = self
-            .record_fields(self.model.expr_type(base.id())?)?
-            .iter()
-            .position(|n| n == &field.name)?;
+    fn lower_field(
+        &mut self,
+        base: &Expr,
+        src: Reg,
+        field: &Ident,
+        span: Span,
+        reuse: Option<u32>,
+    ) -> Option<Reg> {
+        let slot = self.field_slot(self.model.expr_type(base.id())?, &field.name)?;
+        self.release_temps_to(reuse);
         let dst = self.alloc_temp();
         self.emit(
             Instr::GetField {
                 dst,
                 src,
-                field_idx: slot as u16,
+                field_idx: slot,
             },
             span,
         );
@@ -2894,21 +3076,21 @@ impl<'a> Lowerer<'a> {
             CallTarget::Func(f) => Instr::Call {
                 func: FuncIdx(f),
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 dst,
                 targs: Vec::new(),
             },
             CallTarget::Generic(f, targs) => Instr::Call {
                 func: FuncIdx(f),
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 dst,
                 targs,
             },
             CallTarget::Native(n) => Instr::CallNative {
                 native: NativeIdx(n),
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 dst,
             },
         };
@@ -2975,7 +3157,7 @@ impl<'a> Lowerer<'a> {
         self.emit(
             Instr::CallIndirect {
                 base: Reg(base),
-                argc: argc as u16,
+                argc: u16::try_from(argc).ok()?,
                 callee,
             },
             span,
@@ -2984,6 +3166,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn load_const(&mut self, c: Const, span: Span) -> Option<Reg> {
+        if let Some(&(_, r)) = self.hoisted.iter().rev().find(|(h, _)| *h == c) {
+            return Some(r);
+        }
         let k = self.pool.intern(c);
         let dst = self.alloc_temp();
         self.emit(Instr::LoadConst { dst, k }, span);
@@ -3037,6 +3222,230 @@ impl<'a> Lowerer<'a> {
             BinOp::And | BinOp::Or => return None,
         };
         Some(instr)
+    }
+}
+
+/// The most constants loaded before one loop.
+const MAX_LOOP_CONSTANTS: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// How many closure (and `defer`) bodies were lowered (tests check that none is lowered twice).
+    static CLOSURE_BODIES_LOWERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many loop nests were lowered a second time.
+    static NESTS_LOWERED_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The register count up to which a loop nest may need more registers because of its loaded constants: a nest that
+/// would push the function's register count past both this and what the function needed before it is lowered again
+/// without them. So loading constants never makes a function need more than `max(HOIST_FRAME_GUARD, the registers it
+/// needs without them)`: a frame limit of at least this many registers never refuses a function because of it.
+const HOIST_FRAME_GUARD: u32 = 256;
+
+/// The lowering state a loop nest may be lowered again from: everything the nest's lowering changes, except the
+/// caches it fills (constant pool, type tables), which the second lowering finds filled with the same entries.
+struct LoweringMark {
+    code: usize,
+    end_label: Option<usize>,
+    label_at: Option<usize>,
+    num_locals: u32,
+    temp_top: u32,
+    max_reg: u32,
+    hoisted: usize,
+    diags: usize,
+    type_exprs: usize,
+    charges: Charges,
+    work_used: u64,
+    closure_charges: Charges,
+}
+
+impl LoweringMark {
+    fn take(lw: &Lowerer<'_>) -> Self {
+        LoweringMark {
+            code: lw.code.len(),
+            end_label: lw.end_label,
+            label_at: lw.label_at.get(),
+            num_locals: lw.num_locals,
+            temp_top: lw.temp_top,
+            max_reg: lw.max_reg,
+            hoisted: lw.hoisted.len(),
+            diags: lw.diags.len(),
+            type_exprs: lw.type_exprs.len(),
+            charges: Charges::of(lw.tm),
+            work_used: lw.tm.work_used.get(),
+            closure_charges: lw.closure_charges,
+        }
+    }
+
+    /// Discards everything this function's lowering did since the mark was taken — its code and spans, its
+    /// registers, the open and cell type entries it added, and the instructions, type-expression nodes and L7 work
+    /// they were charged — so the second lowering is charged exactly as a first one. The closure bodies lowered since
+    /// are kept, with their charges: the second lowering reuses them (each body is lowered once).
+    fn restore(self, lw: &mut Lowerer<'_>) {
+        let kept = lw.closure_charges;
+        let kept = Charges {
+            instrs: kept.instrs.saturating_sub(self.closure_charges.instrs),
+            nodes: kept.nodes.saturating_sub(self.closure_charges.nodes),
+            work: kept.work.saturating_sub(self.closure_charges.work),
+        };
+        lw.code.truncate(self.code);
+        lw.spans.truncate(self.code);
+        lw.end_label = self.end_label;
+        lw.label_at.set(self.label_at);
+        lw.num_locals = self.num_locals;
+        lw.temp_top = self.temp_top;
+        lw.max_reg = self.max_reg;
+        lw.hoisted.truncate(self.hoisted);
+        lw.type_exprs.truncate(self.type_exprs);
+        let entries = u32::try_from(self.type_exprs).unwrap_or(u32::MAX);
+        lw.open_slots.retain(|_, e| *e < entries);
+        lw.cell_slots.retain(|_, e| *e < entries);
+        lw.tm
+            .remaining_instrs
+            .set(self.charges.instrs.saturating_sub(kept.instrs));
+        lw.tm
+            .remaining_nodes
+            .set(self.charges.nodes.saturating_sub(kept.nodes));
+        lw.tm
+            .remaining_work
+            .set(self.charges.work.saturating_sub(kept.work));
+        lw.tm
+            .work_used
+            .set(self.work_used.saturating_add(kept.work));
+    }
+}
+
+/// The distinct scalar constants (`Int`, `Float`, `Bool` literals) a `while` loop's condition and body use, in order of
+/// first use, at most [`MAX_LOOP_CONSTANTS`]. Nested loops are not searched (they load their own) and neither are
+/// closures (their bodies are other functions). The walk uses an explicit stack: expressions may be deeply nested.
+fn loop_constants(cond: &Expr, body: &Block) -> Vec<Const> {
+    enum Node<'a> {
+        E(&'a Expr),
+        S(&'a Stmt),
+        B(&'a Block),
+    }
+    let mut found: Vec<Const> = Vec::new();
+    let mut stack = vec![Node::B(body), Node::E(cond)];
+    while let Some(n) = stack.pop() {
+        if found.len() == MAX_LOOP_CONSTANTS {
+            break;
+        }
+        match n {
+            Node::B(b) => stack.extend(b.stmts.iter().rev().map(Node::S)),
+            Node::S(st) => match st {
+                Stmt::Binding { init, .. } => stack.push(Node::E(init)),
+                Stmt::Assign { value, .. } => stack.push(Node::E(value)),
+                Stmt::SetField { target, value, .. } => {
+                    stack.push(Node::E(value));
+                    stack.push(Node::E(target));
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } => {
+                    if let Some(e) = else_branch {
+                        match &**e {
+                            pura_ast::ElseBranch::Block(b) => stack.push(Node::B(b)),
+                            pura_ast::ElseBranch::If(s) => stack.push(Node::S(s)),
+                        }
+                    }
+                    stack.push(Node::B(then_block));
+                    stack.push(Node::E(cond));
+                }
+                Stmt::Return { value: Some(v), .. } => stack.push(Node::E(v)),
+                Stmt::Expr(e) => stack.push(Node::E(e)),
+                // Nested loops load their own constants; the others hold no expression evaluated here.
+                _ => {}
+            },
+            Node::E(e) => {
+                let c = match e {
+                    Expr::Int { value, .. } => Some(Const::Int(*value)),
+                    Expr::Float { value, .. } => Some(Const::Float(FloatBits::from_f64(*value))),
+                    Expr::Bool { value, .. } => Some(Const::Bool(*value)),
+                    _ => None,
+                };
+                if let Some(c) = c {
+                    if !found.contains(&c) {
+                        found.push(c);
+                    }
+                    continue;
+                }
+                match e {
+                    Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(Node::E(expr)),
+                    Expr::Binary { lhs, rhs, .. } => {
+                        stack.push(Node::E(rhs));
+                        stack.push(Node::E(lhs));
+                    }
+                    Expr::Field { base, .. } => stack.push(Node::E(base)),
+                    Expr::Call { args, .. } | Expr::EnumCtor { args, .. } => {
+                        stack.extend(args.iter().rev().map(Node::E));
+                    }
+                    Expr::Apply { callee, args, .. } => {
+                        stack.extend(args.iter().rev().map(Node::E));
+                        stack.push(Node::E(callee));
+                    }
+                    Expr::RecordLit { fields, .. } => {
+                        stack.extend(fields.iter().rev().map(|f| Node::E(&f.value)));
+                    }
+                    Expr::Match {
+                        scrutinee, arms, ..
+                    } => {
+                        for a in arms.iter().rev() {
+                            match &a.body {
+                                pura_ast::MatchBody::Expr(x) => stack.push(Node::E(x)),
+                                pura_ast::MatchBody::Block(b) => stack.push(Node::B(b)),
+                            }
+                        }
+                        stack.push(Node::E(scrutinee));
+                    }
+                    // Closures are other functions; names, strings and generic names are not scalar literals.
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether the copy of `src` into `dst` at position `here` may be replaced by redirecting the previous instruction's
+/// result: `src` must be a temporary (not a local, whose value may be needed again), and no jump may reach `here` —
+/// neither a forward jump patched to it (`end_label`) nor a backward target taken at it (`label_at`) — or the value
+/// would also come from another path that the redirection would skip. (The lowering does not currently produce a
+/// redirectable write followed by such a join; the check keeps the rewrite sound whatever the surrounding code.)
+fn may_redirect(
+    src: Reg,
+    dst: Reg,
+    num_locals: u32,
+    here: usize,
+    end_label: Option<usize>,
+    label_at: Option<usize>,
+) -> bool {
+    src != dst && src.0 >= num_locals && end_label != Some(here) && label_at != Some(here)
+}
+
+/// The result register of an instruction whose result may be redirected to another register: it writes exactly that
+/// register, only when it succeeds, after reading all its operands (so the new destination may be one of them).
+fn retargetable_dst(instr: &mut Instr) -> Option<&mut Reg> {
+    match instr {
+        Instr::LoadConst { dst, .. }
+        | Instr::IntArith { dst, .. }
+        | Instr::FloatArith { dst, .. }
+        | Instr::NegInt { dst, .. }
+        | Instr::NegFloat { dst, .. }
+        | Instr::Not { dst, .. }
+        | Instr::IntCmp { dst, .. }
+        | Instr::FloatCmp { dst, .. }
+        | Instr::BoolEq { dst, .. }
+        | Instr::StrEq { dst, .. }
+        | Instr::ValueEq { dst, .. }
+        | Instr::ValueCmp { dst, .. }
+        | Instr::CompositeEq { dst, .. }
+        | Instr::GetField { dst, .. }
+        | Instr::GetTag { dst, .. }
+        | Instr::GetPayload { dst, .. } => Some(dst),
+        _ => None,
     }
 }
 
@@ -3415,17 +3824,87 @@ mod tests {
     }
 
     #[test]
-    fn var_assignment_moves_into_binding_register() {
+    fn a_value_computed_by_one_instruction_is_written_into_the_binding_directly() {
+        // `var a = 1; a = 2`: each constant is loaded straight into `a`'s register; no copy is needed.
         let r = lower("fn main() {\n  var a = 1\n  a = 2\n}");
         assert!(!r.diagnostics.has_errors());
         let f = r.module.function(FuncIdx(0)).unwrap();
-        // At least two Moves: init and reassignment.
-        let moves = f
+        let loads: Vec<Reg> = f
             .code
             .iter()
-            .filter(|i| matches!(i, Instr::Move { .. }))
-            .count();
-        assert!(moves >= 2, "code: {:?}", f.code);
+            .filter_map(|i| match i {
+                Instr::LoadConst { dst, .. } => Some(*dst),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, vec![Reg(0), Reg(0)], "code: {:?}", f.code);
+        assert!(
+            !f.code.iter().any(|i| matches!(i, Instr::Move { .. })),
+            "code: {:?}",
+            f.code
+        );
+    }
+
+    #[test]
+    fn a_loop_loads_its_scalar_constants_once_before_it() {
+        // The loop body (from the loop's condition to its back edge) loads no constant: `3`, `7` and `1` are loaded
+        // before the loop. With ten distinct constants (`2`, `10` … `80`, `1`, in order of first use), the first eight
+        // are loaded before the loop and `80` and `1` stay in the body.
+        let body_loads = |src: &str| {
+            let r = lower(src);
+            assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+            let code = &r.module.function(FuncIdx(0)).unwrap().code;
+            let back = code
+                .iter()
+                .rposition(|i| matches!(i, Instr::Jump { .. }))
+                .expect("a back edge");
+            let Instr::Jump { target } = code[back] else {
+                unreachable!()
+            };
+            code[target.0 as usize..back]
+                .iter()
+                .filter(|i| matches!(i, Instr::LoadConst { .. }))
+                .count()
+        };
+        assert_eq!(
+            body_loads("fn main() {\n  var i = 0\n  var s = 0\n  while i < 3 {\n    s = s + i % 7\n    i = i + 1\n  }\n  print(s)\n}"),
+            0
+        );
+        assert_eq!(
+            body_loads("fn main() {\n  var i = 0\n  var s = 0\n  while i < 2 {\n    s = s + 10 + 20 + 30 + 40 + 50 + 60 + 70 + 80\n    i = i + 1\n  }\n  print(s)\n}"),
+            2
+        );
+    }
+
+    #[test]
+    fn a_copy_is_redirected_only_from_a_temporary_at_a_point_no_jump_reaches() {
+        let (t, x) = (Reg(5), Reg(1));
+        assert!(may_redirect(t, x, 3, 10, None, None));
+        assert!(may_redirect(t, x, 3, 10, Some(9), Some(4)));
+        // A forward jump patched to this point, or a backward target taken here: the value also comes from elsewhere.
+        assert!(!may_redirect(t, x, 3, 10, Some(10), None));
+        assert!(!may_redirect(t, x, 3, 10, None, Some(10)));
+        // A local (its value may be read again) or a self-copy.
+        assert!(!may_redirect(Reg(2), x, 3, 10, None, None));
+        assert!(!may_redirect(x, x, 3, 10, None, None));
+        // The first temporary is a temporary.
+        assert!(may_redirect(Reg(3), x, 3, 10, None, None));
+    }
+
+    #[test]
+    fn a_value_reaching_the_assignment_from_several_paths_is_still_copied() {
+        // `b = b && c`: the result is written on two paths that join just before the assignment, so the copy stays
+        // (redirecting one path's write would skip the other).
+        let r = lower("fn main() {\n  var b = true\n  let c = false\n  b = b && c\n  print(b)\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert!(
+            f.code
+                .iter()
+                .any(|i| matches!(i, Instr::Move { dst: Reg(0), .. })),
+            "code: {:?}",
+            f.code
+        );
     }
 
     #[test]
@@ -4439,26 +4918,284 @@ mod tests {
     }
 
     #[test]
-    fn quadratic_write_back_is_charged_before_its_code_is_stored() {
+    fn a_loop_nest_lowered_again_is_charged_once_for_the_code_it_keeps() {
+        // 300 bindings put `main` past the loop-constant guard, so its loop (with a closure inside) is lowered twice;
+        // only the kept lowering's instructions count: the module's exact instruction count fits, one less does not.
+        let mut src = String::from("fn main() {\n    var x = 0\n    var i = 0\n");
+        for k in 0..300 {
+            src += &format!("    let v{k} = {k}\n");
+        }
+        src += "    while i < 2 {\n        let f = fn(v: Int) -> Int { return v + 1 }\n";
+        for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+            src += &format!("        x = x + {c}\n");
+        }
+        src += "        x = f(x)\n        i = i + 1\n    }\n    print(x + v299)\n}\n";
+        let full = lower(&src);
+        assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
+        // Past the guard: the nest was lowered a second time, without loop constants.
+        let main = &full.module.functions[0];
+        assert!(main.num_registers > HOIST_FRAME_GUARD);
+        // Exactly `main` and the one closure: the first lowering's closure body was discarded with its code, and the
+        // closure kept is the one the kept code creates.
+        assert_eq!(full.module.functions.len(), 2);
+        assert!(main.code.iter().any(|i| matches!(
+            i,
+            pura_bytecode::Instr::MakeClosure {
+                func: pura_bytecode::FuncIdx(1),
+                ..
+            }
+        )));
+        let n = total_instructions(&full.module);
+        let fits = lower_instr_budget(&src, n);
+        assert!(!fits.diagnostics.has_errors(), "{:?}", fits.diagnostics);
+        assert_eq!(
+            pura_bytecode::encode(&fits.module).unwrap(),
+            pura_bytecode::encode(&full.module).unwrap()
+        );
+        assert_eq!(
+            lower_instr_budget(&src, n - 1).diagnostics.semantic_ids(),
+            vec!["semantic:E0026".to_string()]
+        );
+    }
+
+    /// A function past the loop-constant guard whose loop holds a closure whose body is itself past the guard with a
+    /// loop holding a closure, `depth` levels deep: every nest is lowered twice.
+    fn nested_closures_in_loops(depth: usize) -> String {
+        fn body(d: usize, ind: &str, out: &mut String) {
+            for k in 0..300 {
+                out.push_str(&format!("{ind}let v{k} = {k}\n"));
+            }
+            out.push_str(&format!(
+                "{ind}var x = 0\n{ind}var i = 0\n{ind}while i < 1 {{\n"
+            ));
+            if d > 0 {
+                out.push_str(&format!("{ind}    let f = fn(a: Int) -> Int {{\n"));
+                body(d - 1, &format!("{ind}        "), out);
+                out.push_str(&format!(
+                    "{ind}        return a + x + v299\n{ind}    }}\n{ind}    x = f(x)\n"
+                ));
+            }
+            for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+                out.push_str(&format!("{ind}    x = x + {c}\n"));
+            }
+            out.push_str(&format!("{ind}    i = i + 1\n{ind}}}\n"));
+        }
+        let mut s = String::from("fn main() {\n");
+        body(depth, "    ", &mut s);
+        s.push_str("    print(x)\n}\n");
+        s
+    }
+
+    #[test]
+    fn a_closure_body_is_lowered_once_however_many_loop_nests_are_lowered_again() {
+        // Each of the 10 nested closures sits in a loop nest that is lowered a second time; its body is lowered once
+        // and reused, so the work stays linear in the nesting (lowering it again at each level would be 2^10 times).
+        for depth in [1usize, 4, 10] {
+            CLOSURE_BODIES_LOWERED.with(|c| c.set(0));
+            let r = lower(&nested_closures_in_loops(depth));
+            assert!(!r.diagnostics.has_errors(), "{:?}", r.diagnostics);
+            assert_eq!(CLOSURE_BODIES_LOWERED.with(|c| c.get()), depth as u64);
+            assert_eq!(r.module.functions.len(), depth + 1);
+            // Every nest was lowered again: no function keeps loop constants past the guard.
+            assert!(r
+                .module
+                .functions
+                .iter()
+                .all(|f| f.num_registers > HOIST_FRAME_GUARD));
+        }
+    }
+
+    /// The smallest type-expression node budget (`nodes`) or L7 work budget (otherwise) `src` lowers within.
+    fn least_budget(src: &str, nodes: bool) -> u64 {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        let full_nodes =
+            u64::from(pura_sema::generics::GenericsLimits::DEFAULT.max_type_expr_nodes);
+        let fits = |b: u64| {
+            !lower_module_with_budgets(
+                &parsed.program,
+                &model,
+                &consts,
+                "t.pr",
+                DEFAULT_DIAGNOSTIC_BUDGET,
+                LowerBudgets {
+                    max_type_expr_nodes: if nodes { b } else { full_nodes },
+                    l7: if nodes { l7_remaining(&model) } else { b },
+                    max_instructions: 1 << 22,
+                },
+            )
+            .0
+            .diagnostics
+            .has_errors()
+        };
+        let (mut lo, mut hi) = (
+            0u64,
+            if nodes {
+                full_nodes
+            } else {
+                l7_remaining(&model)
+            },
+        );
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if fits(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn nested_closures_in_a_nest_lowered_again_are_charged_once() {
+        // Two levels of closures, each calling generic functions on nested records, inside a loop of a function past
+        // the guard (lowered twice); and the same program with its loop constants replaced by a variable (lowered
+        // once). Their type-expression node and L7 work needs must be equal.
+        let program = |constants: bool| {
+            let k = |c: i64| {
+                if constants {
+                    c.to_string()
+                } else {
+                    "one".to_string()
+                }
+            };
+            let mut s = String::from(
+                "record Box<T> { v: T }\nfn id<T>(x: T) -> T { return x }\nfn main() {\n    var x = 0\n    var i = 0\n    var one = 1\n",
+            );
+            for n in 0..300 {
+                s += &format!("    let v{n} = {n}\n");
+            }
+            s += "    while i < one {\n";
+            s += "        let outer = fn(a: Int) -> Int {\n";
+            s += "            let inner = fn(b: Int) -> Box<Box<Int>> { return id::<Box<Box<Int>>>(Box::<Box<Int>> { v: Box::<Int> { v: b } }) }\n";
+            s += "            return id::<Box<Int>>(inner(a).v).v\n        }\n";
+            s += "        x = x + id::<Box<Box<Int>>>(Box::<Box<Int>> { v: Box::<Int> { v: one } }).v.v\n";
+            for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+                s += &format!("        x = outer(x) + {}\n", k(c));
+            }
+            s += "        i = i + one\n    }\n    print(x + v299)\n}\n";
+            s
+        };
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        let relowered = lower(&program(true));
+        assert!(
+            !relowered.diagnostics.has_errors(),
+            "{:?}",
+            relowered.diagnostics
+        );
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 1);
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        assert!(!lower(&program(false)).diagnostics.has_errors());
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 0);
+        for nodes in [true, false] {
+            let (a, b) = (
+                least_budget(&program(true), nodes),
+                least_budget(&program(false), nodes),
+            );
+            assert!(a > 0, "nodes={nodes}: {a} {b}");
+            assert_eq!(a, b, "nodes={nodes}");
+        }
+    }
+
+    /// The smallest type-expression node budget `src` lowers within.
+    fn least_node_budget(src: &str) -> u64 {
+        let (_, parsed) = pura_parser::parse_source("t.pr", src);
+        let model = pura_sema::analyze(&parsed.program).model.expect("valid");
+        let consts = crate::evaluate_consts(&parsed.program, &model);
+        let fits = |nodes: u64| {
+            !lower_module_with_budgets(
+                &parsed.program,
+                &model,
+                &consts,
+                "t.pr",
+                DEFAULT_DIAGNOSTIC_BUDGET,
+                LowerBudgets {
+                    max_type_expr_nodes: nodes,
+                    l7: l7_remaining(&model),
+                    max_instructions: 1 << 22,
+                },
+            )
+            .0
+            .diagnostics
+            .has_errors()
+        };
+        let (mut lo, mut hi) = (0u64, 1u64 << 16);
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if fits(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    #[test]
+    fn a_loop_nest_lowered_again_is_charged_its_type_expressions_once() {
+        // Generic calls, a record literal and closures inside a loop of a function past the guard (lowered twice), and
+        // the same loop with its constants replaced by variables (nothing to load before it, lowered once): the same
+        // type expressions, so the same least node budget.
+        let program = |constants: bool| {
+            let mut s = String::from(
+                "record Box<T> { v: T }\nfn id<T>(x: T) -> T { return x }\nfn main() {\n    var x = 0\n    var i = 0\n    var one = 1\n",
+            );
+            for k in 0..300 {
+                s += &format!("    let v{k} = {k}\n");
+            }
+            s += "    while i < one {\n        let b = id::<Box<Box<Int>>>(Box::<Box<Int>> { v: Box::<Int> { v: x } })\n        let f = fn(a: Int) -> Box<Int> { return id::<Box<Int>>(Box::<Int> { v: a }) }\n        x = f(b.v.v).v\n";
+            for c in [3, 5, 7, 11, 13, 17, 19, 23] {
+                if constants {
+                    s += &format!("        x = x + {c}\n");
+                } else {
+                    s += "        x = x + one\n";
+                }
+            }
+            s += "        i = i + one\n    }\n    print(x + v299)\n}\n";
+            s
+        };
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        let relowered = lower(&program(true));
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 1);
+        NESTS_LOWERED_AGAIN.with(|c| c.set(0));
+        let plain = lower(&program(false));
+        assert!(!plain.diagnostics.has_errors(), "{:?}", plain.diagnostics);
+        assert_eq!(NESTS_LOWERED_AGAIN.with(|c| c.get()), 0);
+        assert!(
+            !relowered.diagnostics.has_errors(),
+            "{:?}",
+            relowered.diagnostics
+        );
+        assert!(relowered.module.functions[0].num_registers > HOIST_FRAME_GUARD);
+        let (a, b) = (
+            least_node_budget(&program(true)),
+            least_node_budget(&program(false)),
+        );
+        assert!(a > 0, "{a} {b}");
+        assert_eq!(a, b, "{a} {b}");
+    }
+
+    #[test]
+    fn write_back_code_is_charged_before_it_is_stored() {
         // A 60-link write-back: its exact code size fits, one instruction less does not.
         let src60 = format!("{}fn main() {{\n    wA()\n}}\n", write_back_fn(60, "A"));
         let full = lower(&src60);
         assert!(!full.diagnostics.has_errors(), "{:?}", full.diagnostics);
         let n = total_instructions(&full.module);
-        assert!(
-            n > 60 * 60 / 2,
-            "the write-back is quadratic: {n} instructions"
-        );
         assert!(!lower_instr_budget(&src60, n).diagnostics.has_errors());
         let over = lower_instr_budget(&src60, n - 1);
         assert_eq!(
             over.diagnostics.semantic_ids(),
             vec!["semantic:E0026".to_string()]
         );
-        // A 400-link write-back (about 80,000 instructions) under a 10,000-instruction budget: rejected once the
+        // A 4,000-link write-back (about 20,000 instructions) under a 10,000-instruction budget: rejected once the
         // budget is spent; no stored code exceeds it.
-        let src400 = format!("{}fn main() {{\n    wB()\n}}\n", write_back_fn(400, "B"));
-        let big = lower_instr_budget(&src400, 10_000);
+        let src4000 = format!("{}fn main() {{\n    wB()\n}}\n", write_back_fn(4000, "B"));
+        let big = lower_instr_budget(&src4000, 10_000);
         assert_eq!(
             big.diagnostics.semantic_ids(),
             vec!["semantic:E0026".to_string()]
@@ -4492,22 +5229,30 @@ mod tests {
     }
 
     #[test]
-    fn a_write_back_beyond_the_verifier_limit_is_rejected_while_lowering() {
-        // Through the public entry point and the default limit (the verifier's 4,194,304 instructions): a 3,000-link
-        // write-back needs about 4.5 million instructions. It is rejected with one diagnostic located at the
-        // assignment, and no function's code is stored beyond the limit.
-        let src = format!("{}fn main() {{\n    wE()\n}}\n", write_back_fn(3000, "E"));
+    fn a_write_back_is_linear_in_its_path_length() {
+        // Each prefix of the path is loaded once and written back once: a 3,000-link write-back takes a few
+        // instructions and one register per link (formerly about 4.5 million instructions, beyond the default limit).
+        // The rejection of code beyond the instruction limit while lowering is covered by the budgeted tests above,
+        // which take the same path with a smaller limit.
+        let n = 3000;
+        let src = format!("{}fn main() {{\n    wE()\n}}\n", write_back_fn(n, "E"));
         let r = lower(&src);
-        assert_eq!(
-            r.diagnostics.semantic_ids(),
-            vec!["semantic:E0026".to_string()]
-        );
-        assert!(total_instructions(&r.module) <= default_max_instructions());
-        let d = &r.diagnostics.items()[0];
-        let at = &src[d.span.lo as usize..d.span.hi as usize];
         assert!(
-            at.starts_with("r0.a"),
-            "located at the write-back: {at:.40}"
+            !r.diagnostics.has_errors(),
+            "{:?}",
+            r.diagnostics.semantic_ids()
+        );
+        let f = r
+            .module
+            .functions
+            .iter()
+            .find(|f| f.name == "wE")
+            .expect("wE");
+        assert!(f.code.len() < 6 * n, "{} instructions", f.code.len());
+        assert!(
+            (f.num_registers as usize) < 3 * n,
+            "{} registers",
+            f.num_registers
         );
     }
 }

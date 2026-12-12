@@ -6,6 +6,80 @@
 
 ## [Unreleased]
 
+### Changed (A8 performance and resource limits)
+
+- **Execution policy.** Programs run in **ordinary** execution by default: there is no longer a cumulative limit on
+  the number of instructions (it was 100,000,000 steps), so long-running programs run to completion. Every other VM
+  limit still applies. A finite budget is requested with `pura run --max-steps N` (0 to 2^62); exhausting it stops
+  the program with exit status 1 and the first stable runtime code, `error[R0001] (runtime): instruction budget of N
+  exhausted`. The value is decimal digits only; an invalid or repeated `--max-steps` is a usage error (exit status
+  64). In the VM library, `Limits` replaces `max_steps` with `steps: StepPolicy` (`Ordinary` by default, or
+  `Finite(StepBudget)`).
+- **Warnings no longer stop a program.** A valid program with more than 100 warnings used to be refused
+  (`E0098`, incomplete compilation). Now at most 50 warnings are shown and the rest are counted
+  (`note: N more warnings not shown`); warnings never take the room errors need.
+- **Frame limits are checked before execution.** A function whose register window exceeds the run's frame limit is
+  refused before the first instruction (`FrameTooLarge`, exit status 1), not when it is first called. Every frame is
+  also admitted (frame size, call depth, active registers) before its registers are allocated, so a refused call no
+  longer allocates its frame first.
+- **Limits are validated.** The VM's frame, register, call-depth and per-operation work limits are checked against
+  supported ceilings before execution (`UnsupportedLimit`); the decoder checks its generic aggregate limits against
+  the verifier's ceilings; the closure analysis limits have supported ceilings.
+- **Faster dispatch.** The VM no longer copies each instruction before executing it, and ordinary execution does no
+  step accounting.
+- **Bytecode verification by basic blocks.** The verifier keeps a dataflow state only at the entry of each basic block
+  and rebuilds the others by replaying the block, so the memory it holds no longer grows with the square of a
+  function's length: long straight-line functions, refused before (about 8,200 register writes), now verify in linear
+  time and memory. Its budgets are separate and charged before the work: `max_fixpoint_work` counts the work actually
+  done (block visits, transfers, joins, and every register entry copied, shifted or compared) and the new
+  `VerifyLimits::max_state_entries` bounds the storage of one function's dataflow states and block tables, by allocated
+  capacity, in units of one register entry (default and supported ceiling 4,194,304, 64 MiB of entries): what is
+  retained (the tables, the block entry states) counted cumulatively, plus the temporaries of the operation in progress
+  (the working state of a block, the states a join compares and its result), each checked before it is allocated. A
+  join counts its result before allocating it and stores it with exactly its entries. This is an accounting of the
+  verifier's states, not a limit on the process's memory. `MAX_SUPPORTED_STATE_ENTRIES` is exported with the other
+  ceilings.
+- **Fewer registers and instructions.** A field-path assignment loads and writes back each prefix of its path once
+  (a 300-link path needed 45,152 registers and now 601), chains of operators and field accesses reuse their
+  temporaries (a 200-operand sum needs 3 registers instead of 200), and a value computed by one instruction is written
+  into its local directly instead of being copied (no copy for `let x = 1` or `i = i + 1`). Programs that ran before
+  produce the same output; programs refused before for their frame size may now run. A `while` loop loads its
+  scalar constants once before it instead of at every iteration (a nested loop reuses its enclosing loops'
+  constants; a loop nest that would raise its function's register count past both 256 and what the function needed before
+  the nest is compiled again without them, so a function never needs more than the larger of 256 and what it needs
+  without them). Under `--max-steps` a program usually executes
+  fewer instructions and so takes fewer steps; a loop that runs zero times takes up to 8 more (its constant loads).
+- **Less compiler memory.** Tokens are 24 bytes instead of 40: an identifier token takes its text from the source,
+  a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
+  of every character of the source. Rare large syntax-tree payloads are boxed (an expression is 80 bytes instead of
+  144, a statement 136 instead of 296), and identifier and type names share one copy of their text per distinct name
+  in a file. Together with the list changes below, the peak memory of `pura run` drops by 30-50% for most source
+  shapes and by up to 71% for large record literals.
+- **Smaller syntax trees.** Every list in the syntax tree (statements, parameters, arguments, fields, arms, patterns
+  and the others) gives back its spare capacity when parsing finishes, so a program's tree no longer keeps room for
+  elements it does not have. For code made of many small functions, the compiler's peak memory drops by about 30%.
+
+### Fixed (A8)
+
+- An enum with more than 65,536 variants compiled and ran with variant tags truncated to 16 bits, so two different
+  variants could compare equal and a `match` could take the wrong arm. Declarations whose member counts the bytecode
+  cannot represent (more than 65,535 variants, payloads, fields or parameters) are now rejected with
+  `semantic:E0053`, and every member index is converted with a checked conversion.
+- Checking the exhaustiveness of a `match` took time proportional to the arms times the variants (a match over 16,000
+  variants took about 6 s, one over 65,535 variants about 110 s), and its memory and recursion were not bounded: a
+  90 KB program with a 10,000-payload variant pattern exhausted memory, and some wide patterns overflowed the
+  compiler's stack. The check now partitions rows by variant (16,000 variants: 0.05 s), shares nested sub-patterns
+  instead of copying them, stops early on catch-all rows and on empty matrices, charges every matrix it builds to a
+  work budget before building it, and limits its depth to 512 pattern columns. A check over either limit is rejected
+  with `semantic:E0054` (the message says which), never assumed exhaustive. Duplicate field and variant names are
+  detected in linear time.
+- Fields and variants were found by name with a scan of the declaration, and code generation copied every field or
+  variant name of the declaration for each field access, record literal, enum constructor and `?`; checking a
+  non-generic record literal compared every initializer with every other one and with every declared field. Over wide
+  declarations this was quadratic: a literal of a 65,535-field record took about 11 s to check and 4 s to compile.
+  Each declaration now keeps its member names sorted, a lookup is a binary search that allocates nothing, and the
+  literal check is linear (about 0.04 s and 0.02 s for that record), with the same diagnostics in the same order.
+
 ### Added (A4 modules — EXPERIMENTAL Alpha)
 
 - **Modules and imports.** A program can span several `.pr` files, resolved at compile time and compiled together into
@@ -48,6 +122,9 @@ Compatibility for existing single-file programs:
 - The VM refuses a bytecode module with two plain `main` functions (ambiguous entry) instead of running the first.
 - A symbolic-link entry file is rejected (exit status 66); run the file it points to by its own path. A directory given
   as entry file reads `source file rejected: directory` (exit status 66).
+- An entry that is not a regular file — a FIFO, a socket, a device, `/dev/stdin`, `/dev/fd/N` or a process
+  substitution `<(…)` — is rejected without being read or waited on (exit status 66). Such entries used to be read;
+  for example `pura run /dev/null` exited with status 2 (no `main`) and now exits with status 66.
 - On systems without a source provider (anything other than Linux on x86-64 or 64-bit ARM, for example macOS or
   Windows), `pura run` refuses to load source files (exit status 66, `no safe source access on this system`) instead of
   reading them unconfined. The compiler and VM libraries do not require Linux.

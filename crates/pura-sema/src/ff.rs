@@ -184,28 +184,28 @@ impl Analyzer {
             DefKey::Record(i) => self
                 .records
                 .get(i as usize)?
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, t)| Item::Ty(*t))
                 .collect(),
             DefKey::Enum(e) => self
                 .enums
                 .get(e as usize)?
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|v| v.payloads.iter().map(|t| Item::Ty(*t)))
                 .collect(),
             DefKey::Generic(GenericBase::Record(g)) => self
                 .generic_records
                 .get(g as usize)?
-                .fields
+                .fields()
                 .iter()
                 .map(|(_, f)| Item::Field(f.clone()))
                 .collect(),
             DefKey::Generic(GenericBase::Enum(g)) => self
                 .generic_enums
                 .get(g as usize)?
-                .variants
+                .variants()
                 .iter()
                 .flat_map(|(_, ps)| ps.iter().map(|f| Item::Field(f.clone())))
                 .collect(),

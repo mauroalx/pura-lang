@@ -23,8 +23,94 @@ pub struct NodeId(pub u32);
 #[derive(Clone, Debug)]
 pub struct Ident {
     pub id: NodeId,
-    pub name: String,
+    pub name: Name,
     pub span: Span,
+}
+
+/// The text of an identifier, shared by every occurrence of the same name in a file (the parser interns it), so an
+/// occurrence costs a pointer, not a copy of the text. It reads as a `str`.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Name(std::rc::Rc<str>);
+
+impl Name {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for Name {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Name {
+    fn from(s: &str) -> Self {
+        Name(std::rc::Rc::from(s))
+    }
+}
+
+impl From<String> for Name {
+    fn from(s: String) -> Self {
+        Name(std::rc::Rc::from(s))
+    }
+}
+
+impl From<Name> for std::rc::Rc<str> {
+    /// The shared text itself: no copy.
+    fn from(n: Name) -> std::rc::Rc<str> {
+        n.0
+    }
+}
+
+impl From<Name> for String {
+    fn from(n: Name) -> String {
+        n.0.to_string()
+    }
+}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Name {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Name {
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
 }
 
 /// Reference to a named type. Semantic validation is a later phase; the parser only records the name
@@ -33,7 +119,7 @@ pub struct Ident {
 /// (`Pair<Int, Opt<Bool>>`). Nested applications recurse through `args`.
 #[derive(Clone, Debug)]
 pub struct TypeRef {
-    pub name: String,
+    pub name: Name,
     /// Type arguments in type position (A1.3). Empty ⇒ non-generic. A bare type parameter use (`T`) is
     /// a `TypeRef` with `name = "T"` and no args; sema resolves it against the enclosing generic scope.
     pub args: Vec<TypeRef>,
@@ -66,7 +152,7 @@ impl TypeRef {
             return format!("fn({}) -> {}", ps, f.ret.render());
         }
         if self.args.is_empty() {
-            self.name.clone()
+            self.name.to_string()
         } else {
             let inner = self
                 .args
@@ -229,7 +315,7 @@ pub struct ConstDecl {
     pub name: Ident,
     /// Visibility (A4); `Private` unless declared `pub`.
     pub vis: Visibility,
-    pub ty: Option<TypeRef>,
+    pub ty: Option<Box<TypeRef>>,
     pub init: Expr,
     pub span: Span,
 }
@@ -246,11 +332,11 @@ pub enum Stmt {
     Binding {
         mutable: bool,
         name: Ident,
-        ty: Option<TypeRef>,
+        ty: Option<Box<TypeRef>>,
         init: Expr,
         span: Span,
     },
-    Const(ConstDecl),
+    Const(Box<ConstDecl>),
     /// Assignment to an existing variable (`ident = expr`), only for `var` (checked in M0.2).
     Assign {
         target: Ident,
@@ -260,7 +346,7 @@ pub enum Stmt {
     /// Field assignment `lvalue.field = expr` (A1.1). `target` is a field-access lvalue; the root binding
     /// must be `var`. Lowered with copy-on-write write-back so value semantics are preserved.
     SetField {
-        target: Expr,
+        target: Box<Expr>,
         value: Expr,
         span: Span,
     },
@@ -361,8 +447,8 @@ pub enum Expr {
         id: NodeId,
         callee: Ident,
         /// Turbofish type arguments `callee::<…>(args)` (A1.3). Empty ⇒ inferred / non-generic.
-        type_args: Vec<TypeRef>,
-        args: Vec<Expr>,
+        type_args: Box<[TypeRef]>,
+        args: Box<[Expr]>,
         span: Span,
     },
     /// A call whose callee is an arbitrary postfix expression (A2): the result of a call, a field
@@ -380,7 +466,7 @@ pub enum Expr {
     GenericName {
         id: NodeId,
         name: Ident,
-        type_args: Vec<TypeRef>,
+        type_args: Box<[TypeRef]>,
         span: Span,
     },
     /// A record literal `TypeName { field: expr, … }` (A1.1), optionally `TypeName::<…> { … }` (A1.3).
@@ -388,8 +474,8 @@ pub enum Expr {
         id: NodeId,
         type_name: Ident,
         /// Turbofish type arguments (A1.3). Empty ⇒ inferred / non-generic.
-        type_args: Vec<TypeRef>,
-        fields: Vec<FieldInit>,
+        type_args: Box<[TypeRef]>,
+        fields: Box<[FieldInit]>,
         span: Span,
     },
     /// Field access `base.field` (A1.1).
@@ -403,11 +489,11 @@ pub enum Expr {
     /// written as `EnumName::Variant`. Payload arity and types are checked in semantic analysis.
     EnumCtor {
         id: NodeId,
-        enum_name: Ident,
+        enum_name: Box<Ident>,
         /// Turbofish type arguments `EnumName::<…>::Variant(args)` (A1.3). Empty ⇒ inferred / non-generic.
-        type_args: Vec<TypeRef>,
-        variant: Ident,
-        args: Vec<Expr>,
+        type_args: Box<[TypeRef]>,
+        variant: Box<Ident>,
+        args: Box<[Expr]>,
         span: Span,
     },
     /// A `match scrutinee { pattern => body, … }` expression (A1.2). First-match semantics, arm order
@@ -477,7 +563,7 @@ pub enum Pattern {
     Variant {
         id: NodeId,
         name: Ident,
-        subpatterns: Vec<Pattern>,
+        subpatterns: Box<[Pattern]>,
         span: Span,
     },
     /// Literal patterns, matched by value equality against the scrutinee / payload.
@@ -1199,6 +1285,32 @@ mod layout_tests {
             std::mem::size_of::<super::Stmt>() <= 296,
             "{}",
             std::mem::size_of::<super::Stmt>()
+        );
+    }
+}
+
+/// Every node of a kind takes the size of the kind's largest variant, and the syntax tree is kept for the whole
+/// compilation: a new large variant would grow every expression or statement. Large, rare payloads are boxed.
+#[cfg(all(test, target_pointer_width = "64"))]
+mod node_size_tests {
+    use super::*;
+
+    #[test]
+    fn common_nodes_stay_small() {
+        assert!(
+            std::mem::size_of::<Expr>() <= 80,
+            "Expr: {}",
+            std::mem::size_of::<Expr>()
+        );
+        assert!(
+            std::mem::size_of::<Stmt>() <= 136,
+            "Stmt: {}",
+            std::mem::size_of::<Stmt>()
+        );
+        assert!(
+            std::mem::size_of::<Pattern>() <= 64,
+            "Pattern: {}",
+            std::mem::size_of::<Pattern>()
         );
     }
 }

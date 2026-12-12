@@ -13,7 +13,7 @@ fuzz_target!(|data: &[u8]| {
     let reg = host.registry();
     let Ok(verified) = verify(&module, &reg) else { return };
     let limits = Limits {
-        max_steps: 20_000,
+        steps: pura_vm::StepPolicy::finite(20_000).expect("supported step budget"),
         max_call_depth: 64,
         max_frame_registers: 1024,
         max_total_registers: 16_384,

@@ -19,9 +19,11 @@ responsibility**, not the semantic model's.
   binary arithmetic (`IntArith`/`FloatArith`), comparisons (`IntCmp`/`FloatCmp`), equality
   (`IntCmp`/`FloatCmp`/`BoolEq`/`StrEq`). Opcodes are selected by the operand type from the semantic
   model — no re-inference.
-- **Straight-line statements:** `let`/`var` (allocate a register, lower the initializer, `Move` into
-  it), `const` (no register — a compile-time value loaded on use), assignment (`Move` into the
-  variable's register), `return` (lower the value, `Return`), expression statements. A `Unit`
+- **Straight-line statements:** `let`/`var` (allocate a register, lower the initializer, and write
+  it into that register — directly when the initializer's last instruction can write it there, see
+  below, otherwise with a `Move`), `const` (no register — a compile-time value loaded on use),
+  assignment (the same, into the variable's register), `return` (lower the value, `Return`),
+  expression statements. A `Unit`
   function that falls off the end gets a trailing `Return { None }`.
 
 ## Composite and generic lowering (bytecode v4)
@@ -58,16 +60,40 @@ Lowering reads the resolved semantic model only; it never re-infers types.
 
 ## Register allocation (strategy `[EI]`)
 
-A naive, frame-relative allocator:
+A frame-relative stack allocator, without liveness analysis:
 
 - Registers `[0, num_locals)` hold **parameters and live local bindings**. Parameters occupy
-  `0..arity`; each `let`/`var` allocates the next register.
+  `0..arity`; each `let`/`var` allocates the next register, reserved until its block ends.
 - **Temporaries** are allocated above the locals and **reset after each statement**, so they do not
-  accumulate across statements. Within one statement they stack up to the expression's size (bounded
-  by the syntax-depth limit).
+  accumulate across statements. In a **chain** of binary operators or field accesses without `&&`/`||`
+  (`a + b + c`, `r.a.b`), each link's result reuses the chain's first temporary: once a link has its
+  operands their temporaries are dead, and every such instruction reads its operands before writing its
+  result. Other nested expressions keep a temporary per intermediate value until the statement ends.
+- **Direct writes:** when the value to store in a local was computed by the instruction just emitted
+  (an operation, a comparison, a constant load, a field/tag/payload read) into a temporary, and no jump
+  reaches the current position (no forward jump patched to it, no backward target taken at it), that
+  instruction writes the local directly and no `Move` is emitted. Such an instruction writes nothing when
+  it fails, so a failure leaves the local as a copy would.
+- **Field-path assignment** (`r.a.b.c = v`): each prefix is loaded once (outermost first), the field is
+  set on the innermost copy, and each copy is written back into the one above it (copy-on-write), then
+  into the variable: linear in the path length.
+- **Loop constants:** the distinct scalar literals (`Int`, `Float`, `Bool`; at most 8, in order of first
+  use) of a `while` loop's condition and body are loaded once before the loop into registers reserved
+  for the loop statement; inside the loop they are read from there. A nested loop reads the constants
+  its enclosing loops already hold and loads only its own new ones; closure bodies are lowered
+  separately. A loop that runs zero times still loads them (up to 8 more instructions executed).
+  The reserved registers must not be what pushes a function towards the frame limit: if lowering the
+  outermost loop of a nest this way makes the function need more registers than it needed before the
+  nest and more than 256, the nest is lowered again without loading constants before its loops. So a
+  function never needs more than `max(256, the registers it needs without loop constants)`, and a frame
+  limit of at least 256 registers never refuses a function because of them. Only a nest that loaded
+  constants is lowered again, and only once: the second lowering discards the first one's code, type
+  entries and charges (instructions, type-expression nodes, type-analysis work) and reuses the closure
+  bodies the first one lowered, so every closure body is lowered once and the work stays linear in the
+  program's size however deeply closures and loops nest.
 - `num_registers` is the high-water mark — the register-window size the VM will reserve per frame.
-- Liveness-based reuse / coloring is a **future optimization `[OF]`**; constants are deduplicated by
-  the pool, not by the allocator.
+- Liveness-based reuse of locals / coloring is a **future optimization `[OF]`**; other constants are
+  deduplicated by the pool and loaded at each use.
 
 A `Move` **copies** a value; it is **not** an ownership transfer (the runtime adjusts reference
 counts for heap values — M0.4).
@@ -104,14 +130,16 @@ register count).
 
 - Opcodes are chosen from the semantic model's types; the compiler never re-resolves or re-infers.
 - Parameters occupy the leading registers; `num_registers` covers all locals and temporaries.
-- A `const` never occupies a register; it is loaded from the pool at each use.
+- A `const` never occupies a register; it is loaded from the pool at each use (inside a loop, a scalar
+  constant may be read from the register the loop loaded it into).
 - `Move` is a copy, not an ownership transfer.
 
 ## Testing
 
 `pura-compile::lower` tests: arithmetic binding, parameters in leading registers + returned value,
 global-const load from the pool, typed comparison/string/bool-equality opcode selection,
-`var` reassignment `Move`s, register-window counts locals; `if`/`else` jump resolution, `while` back
+direct writes into bindings (and the copy kept at a join), linear field-path write-back, loop-constant
+loading, register-window counts locals; `if`/`else` jump resolution, `while` back
 edge, short-circuit conditional branch, Pura `Call` by `FuncIdx` (forward reference), native
 `CallNative` distinguished from `Call`, recursive self-call, nested-call argument-slot preservation,
 determinism, and a whole program (recursion + loop + calls) lowering with no diagnostics.

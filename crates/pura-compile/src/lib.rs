@@ -6,7 +6,7 @@
 //! optimization that is *not* implemented here and is deliberately deferred).
 //!
 //! Semantic equivalence (MILESTONE_0 §3): the evaluator reuses the shared scalar semantics in
-//! [`pura_bytecode::ops`], so compile-time evaluation and the future VM compute the same results
+//! [`pura_bytecode::ops`], so compile-time evaluation and the VM compute the same results
 //! and raise the same kinds of error (checked integer overflow, division/remainder by zero,
 //! IEEE-754 floats including `NaN`/`-0.0`), with no silent coercion. `&&`/`||` short-circuit and
 //! left-to-right evaluation are honored. The evaluator assumes a **valid** semantic model (one is
@@ -17,8 +17,14 @@ mod lower;
 mod source_map;
 pub use lower::{lower_module, lower_module_with_budget, lower_program_with_budget, LowerResult};
 
-/// One module of a whole program (A4), as compilation consumes it: the modules come in canonical order (dependencies
+/// One module of a whole program, as compilation consumes it: the modules come in canonical order (dependencies
 /// first, the entry module last), exactly as semantic analysis received them.
+///
+/// **Caller precondition.** Lowering trusts its caller: the units must be the same modules, with the same canonical
+/// names and in the same order, that produced the semantic model passed alongside them. Lowering does not re-check
+/// that correspondence, and this API is not a boundary for untrusted input. A caller that passes other names (for
+/// example, longer ones) can get an internal lowering error, after transient work that the declaration-name budget
+/// of analysis did not account for. The command line always passes the units analysis received.
 #[derive(Clone, Copy)]
 pub struct CompileUnit<'a> {
     /// The canonical module name (`$entry`, `$app:a.b`, `lib#d:a.b`).
@@ -45,11 +51,27 @@ impl<'a> CompileUnit<'a> {
         if self.is_entry {
             name.to_string()
         } else {
-            format!("{}.{name}", self.canonical)
+            pura_sema::qualified_decl_name(self.canonical, name)
         }
     }
 }
 pub use source_map::{FunctionSpans, SourceMap, SourceMapError};
+
+// The compiler's admission limits and the bytecode's default admission limits are defined once in each layer; these
+// compile-time checks keep them equal, so the compiler never produces a module its own loader rejects by default.
+const _: () = {
+    assert!(
+        pura_sema::ClosureLimits::DEFAULT.max_captures_per_closure
+            == pura_bytecode::DEFAULT_CAPTURES_PER_CLOSURE as usize
+    );
+    assert!(
+        pura_sema::MAX_FUNCTION_TYPE_PARAMS == pura_bytecode::DEFAULT_FUNCTION_TYPE_PARAMS as usize
+    );
+    assert!(
+        pura_sema::ClosureLimits::SUPPORTED.max_captures_per_closure
+            == pura_bytecode::MAX_SUPPORTED_CAPTURES_PER_CLOSURE as usize
+    );
+};
 
 /// The bytecode native registry of the semantic native catalog (the language natives, plus the conformance-only
 /// resource natives and handle types when `conformance` is set): the compiler's statement of the contracts its

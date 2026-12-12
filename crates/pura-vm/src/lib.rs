@@ -33,6 +33,6 @@ pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;
 pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
 pub use heap::{Obj, ObjId, WeakObj};
-pub use limits::Limits;
+pub use limits::{Limits, StepBudget, StepPolicy, MAX_STEP_BUDGET};
 pub use native::{NativeFailure, NativeHost};
 pub use value::{Slot, Value};

@@ -61,8 +61,8 @@ pub enum NativeFailure {
 }
 
 /// The execution context of one native call (v6): the module's type tables, the output sink, the native's return
-/// type resolved for this module, the run's handle table, the limits and the global step counter (for natives with
-/// data-dependent work, which they precharge).
+/// type resolved for this module, the run's handle table, the limits and the step counter (natives with
+/// data-dependent work precharge it under a finite step policy).
 pub struct NativeCtx<'a> {
     pub type_defs: &'a [TypeDef],
     pub instances: &'a [ClosedEntry],
@@ -366,8 +366,10 @@ impl NativeHost {
 const TEST_FILE: u16 = 0;
 const TEST_LOCK: u16 = 1;
 
-/// `print` with the v6 precharge: an `Error` argument charges its weight in execution steps before anything is
-/// formatted, so repeated printing of a large error is bounded by the step budget.
+/// `print` with the v6 precharge: under a finite step policy an `Error` argument charges its weight in execution steps
+/// before anything is formatted, so repeated printing of a large error is bounded by that budget. Under ordinary
+/// execution nothing is charged: each printed value stays bounded per call (`MAX_PRINT_WORK`, the error weight
+/// limits), and the total output of a program is an unbounded stream.
 fn print_native(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     // The weight of every `Error` met, top-level or nested, is charged as steps before its argument is written.
     let NativeCtx {
@@ -379,12 +381,7 @@ fn print_native(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, Native
         ..
     } = ctx;
     print_args(args, type_defs, instances, &mut **out, |w| {
-        **steps = steps.saturating_add(w);
-        if **steps > limits.max_steps {
-            Err(NativeFailure::StepBudget)
-        } else {
-            Ok(())
-        }
+        crate::exec::charge_steps(steps, limits, w).map_err(|_| NativeFailure::StepBudget)
     })
 }
 

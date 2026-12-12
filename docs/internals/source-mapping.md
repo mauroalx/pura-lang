@@ -24,7 +24,7 @@ The source map is produced by **lowering** (`pura-compile`) and returned in
 - **Optional, in-memory diagnostic metadata.** It is **not** a field of the bytecode model and is
   **not serialized** into the v1 binary format — the encoder/decoder are untouched. Its **absence
   cannot change program semantics** (MILESTONE_0 §6).
-- **Not an execution authority (§7).** The verifier and the future VM decide admissibility and
+- **Not an execution authority (§7).** The verifier and the VM decide admissibility and
   execution from the **bytecode alone**. Keeping the map in the compiler, away from the execution
   core, enforces this structurally: `pura-bytecode` never sees diagnostic metadata.
 
@@ -92,7 +92,7 @@ they implement**, so every instruction — including synthetic ones — has a va
   the caller's contract; the map does not (and, per the step-9 scope, must not) add mandatory source
   hashing to enforce it.
 - **VM independence.** Associating a runtime error with a source span is the job of an **outer
-  coordination layer** (the driver/toolchain), which holds both the map and the source. The future VM
+  coordination layer** (the driver/toolchain), which holds both the map and the source. The VM
   depends only on `pura-bytecode` and must **not** depend on `pura-compile` or on the source map; the
   map is diagnostic metadata beside execution, never inside it.
 

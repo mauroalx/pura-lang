@@ -185,10 +185,10 @@ impl Diagnostic {
 
 /// Provisional compilation-wide **diagnostic budget** (ratified *shape*, default value).
 ///
-/// This is a **single aggregate** limit over **all** diagnostics (errors *and* warnings) recorded in
-/// one compilation — not a per-severity limit. The value is the previously adopted provisional limit
-/// and is **not** changed here (A1.0-F08 / BC-06); it is configurable via [`Diagnostics::with_budget`]
-/// so homologation can tighten it.
+/// This is a **single aggregate** limit over the diagnostics **stored** for one compilation. Errors are
+/// admission (exceeding the budget makes the compilation incomplete); warnings are presentation (at most half
+/// of the budget is shown, the rest are counted). The value is the previously adopted provisional limit; it is
+/// configurable via [`Diagnostics::with_budget`] so a stricter environment can tighten it.
 pub const DEFAULT_DIAGNOSTIC_BUDGET: usize = 100;
 
 /// Reserved **terminal** diagnostic code emitted once when the error budget is exhausted. It marks
@@ -203,16 +203,18 @@ pub const BUDGET_EXHAUSTED_CODE: &str = "E0098";
 
 /// A collection of diagnostics produced by a compilation, with a single compilation-wide **budget**.
 ///
-/// The budget (A1.0-F08 / BC-06) makes adversarial or pathological input unable to produce an
-/// unbounded number of diagnostics / unbounded memory growth: once [`DEFAULT_DIAGNOSTIC_BUDGET`]
-/// diagnostics of **any** severity have been recorded, a single terminal diagnostic
-/// ([`BUDGET_EXHAUSTED_CODE`]) is emitted, the compilation is marked **incomplete**, and further
-/// diagnostics are dropped. Errors and warnings draw on the **same aggregate budget** — the terminal
-/// marker occupies one budget slot, so a program can never store more than `budget` diagnostics in
-/// **total, including** that terminal (at most `budget - 1` ordinary ones). Ordinary warnings
-/// remain **nonfatal** while under budget (a warning never sets [`Diagnostics::has_errors`]); they are
-/// **never** reinterpreted as errors — but they do count toward the aggregate so they cannot grow
-/// without bound.
+/// The budget makes adversarial or pathological input unable to produce an unbounded number of stored
+/// diagnostics / unbounded memory growth. A program can never store more than `budget` diagnostics in
+/// **total**, including the terminal marker (at most `budget - 1` ordinary ones):
+///
+/// - **Errors** (admission): when an error finds no ordinary slot left, a single terminal diagnostic
+///   ([`BUDGET_EXHAUSTED_CODE`]) is emitted, the compilation is marked **incomplete**, and further errors are
+///   dropped.
+/// - **Warnings** (presentation): kept warnings occupy at most `budget / 2` slots and never the terminal's;
+///   any other warning is only counted ([`Diagnostics::omitted_warnings`]). Warnings are **never**
+///   reinterpreted as errors, never set [`Diagnostics::has_errors`] and never mark the compilation incomplete,
+///   so a valid program is not refused because of its warnings, and because warnings cannot fill the other half
+///   of the budget, they never displace the errors of an invalid program.
 ///
 /// This type is the generic bounded **collector**: each instance enforces the aggregate limit on the
 /// diagnostics *it* retains. The compilation-wide **production** bound is enforced by the driver
@@ -222,8 +224,8 @@ pub const BUDGET_EXHAUSTED_CODE: &str = "E0098";
 /// aggregate has already retained (or `0` once it is exhausted), and every stage's output is merged into
 /// the one aggregate via [`Diagnostics::absorb`]. Because no stage is ever granted more than the whole
 /// compilation has left, the **total** diagnostics produced across all stages cannot exceed one budget —
-/// it is not `budget` per stage. A zero budget is valid: nothing is stored and any attempt to record
-/// marks the compilation incomplete.
+/// it is not `budget` per stage. A zero budget is valid: nothing is stored, any error marks the compilation
+/// incomplete and any warning is only counted.
 ///
 /// This budget bounds **retained diagnostics** (the count of stored [`Diagnostic`] items), which is what
 /// governs reporting size and diagnostic-memory growth. It is deliberately **not** a limit on total
@@ -237,6 +239,8 @@ pub struct Diagnostics {
     budget_exhausted: bool,
     error_count: usize,
     warning_count: usize,
+    /// Warnings not kept because no room was left for them (presentation only; never makes a compilation incomplete).
+    omitted_warnings: usize,
 }
 
 impl Default for Diagnostics {
@@ -247,6 +251,7 @@ impl Default for Diagnostics {
             budget_exhausted: false,
             error_count: 0,
             warning_count: 0,
+            omitted_warnings: 0,
         }
     }
 }
@@ -272,11 +277,26 @@ impl Diagnostics {
 
     /// Record a diagnostic, subject to the single compilation-wide aggregate budget.
     ///
-    /// Once the aggregate count (errors + warnings) reaches the budget, a single terminal diagnostic
-    /// ([`BUDGET_EXHAUSTED_CODE`]) is emitted, the compilation is marked incomplete, and every
-    /// subsequent diagnostic (any severity) is dropped. Warnings count toward the budget but never set
-    /// [`Diagnostics::has_errors`]. Programs under budget behave exactly as before.
+    /// **Errors** are admission: once the aggregate count (errors + kept warnings) reaches the budget, a single
+    /// terminal diagnostic ([`BUDGET_EXHAUSTED_CODE`]) is emitted, the compilation is marked incomplete, and every
+    /// subsequent diagnostic is dropped. **Warnings** are presentation: kept warnings occupy at most half of the
+    /// budget (so the other half always stays available for errors, which are never displaced by warnings) and
+    /// never the terminal marker's slot; any other warning is counted as omitted ([`Diagnostics::omitted_warnings`]).
+    /// A warning never marks the compilation incomplete, so a valid program is never refused because it has many
+    /// warnings. Storage stays bounded by the budget either way.
     pub fn push(&mut self, d: Diagnostic) {
+        if d.severity == Severity::Warning {
+            if !self.budget_exhausted
+                && self.warning_count < self.budget / 2
+                && self.count() + 1 < self.budget
+            {
+                self.warning_count += 1;
+                self.items.push(d);
+            } else {
+                self.omitted_warnings = self.omitted_warnings.saturating_add(1);
+            }
+            return;
+        }
         if self.budget_exhausted {
             return;
         }
@@ -296,10 +316,7 @@ impl Diagnostics {
             self.push_terminal(d.span);
             return;
         }
-        match d.severity {
-            Severity::Error => self.error_count += 1,
-            Severity::Warning => self.warning_count += 1,
-        }
+        self.error_count += 1;
         self.items.push(d);
     }
 
@@ -338,8 +355,9 @@ impl Diagnostics {
     /// terminal marker even if its own count has not reached the aggregate budget — the merged stage
     /// already dropped diagnostics, so the compilation cannot be reported as complete.
     pub fn absorb(&mut self, other: &Diagnostics) {
+        self.omitted_warnings = self.omitted_warnings.saturating_add(other.omitted_warnings);
         for d in &other.items {
-            if self.budget_exhausted {
+            if self.budget_exhausted && d.severity == Severity::Error {
                 return;
             }
             if d.code == BUDGET_EXHAUSTED_CODE {
@@ -380,6 +398,12 @@ impl Diagnostics {
     #[must_use]
     pub fn warning_count(&self) -> usize {
         self.warning_count
+    }
+
+    /// Number of warnings not kept for lack of room (reported as a count, never as an incomplete compilation).
+    #[must_use]
+    pub fn omitted_warnings(&self) -> usize {
+        self.omitted_warnings
     }
 
     #[must_use]
@@ -521,34 +545,98 @@ mod tests {
     }
 
     #[test]
-    fn warnings_count_toward_the_aggregate_budget_but_stay_nonfatal() {
-        // Warnings draw on the SAME aggregate budget (so they cannot grow unbounded), yet while under
-        // budget they never set has_errors (nonfatal, never reinterpreted as errors).
-        let mut ds = Diagnostics::with_budget(5);
+    fn warnings_are_presentation_and_never_make_a_compilation_incomplete() {
+        // Kept warnings occupy at most half of the budget; the rest are counted as omitted. They never set
+        // has_errors or budget_exhausted, and they never take the room errors need.
+        let mut ds = Diagnostics::with_budget(6);
         for i in 0..3 {
             ds.push(warn(i));
         }
         assert_eq!(ds.warning_count(), 3);
-        assert_eq!(ds.count(), 3);
+        assert_eq!(ds.omitted_warnings(), 0);
+        ds.push(warn(3)); // a fourth warning exceeds the half-budget share
+        assert_eq!(ds.warning_count(), 3);
+        assert_eq!(ds.omitted_warnings(), 1);
         assert!(!ds.budget_exhausted());
-        assert!(!ds.has_errors(), "warnings under budget are nonfatal");
-        // One more ordinary diagnostic fits (budget 5 → 4 ordinary + terminal); the next triggers it.
+        assert!(!ds.has_errors(), "warnings are nonfatal");
+        // The other half stays available to errors: two errors are kept, the next becomes the terminal.
         ds.push(err(0));
-        assert_eq!(ds.count(), 4, "errors + warnings share one budget");
+        ds.push(err(1));
+        assert_eq!(ds.error_count(), 2);
         assert!(!ds.budget_exhausted());
-        // The 5th diagnostic crosses the aggregate budget (terminal takes the last slot) → terminal.
-        ds.push(warn(9));
+        ds.push(err(2));
         assert!(ds.budget_exhausted());
         assert_eq!(
             ds.len(),
-            5,
-            "total never exceeds the budget including the terminal"
+            6,
+            "total never exceeds the budget, terminal included"
         );
+        // After exhaustion, warnings are still counted (presentation) and errors are dropped.
+        ds.push(warn(9));
+        ds.push(err(9));
+        assert_eq!(ds.len(), 6);
+        assert_eq!(ds.omitted_warnings(), 2);
+    }
+
+    #[test]
+    fn errors_are_never_displaced_by_earlier_warnings() {
+        // However many warnings come first, the first error is kept and shown (not replaced by the terminal).
+        let mut ds = Diagnostics::new();
+        for i in 0..10_000 {
+            ds.push(warn(i));
+        }
+        assert_eq!(ds.warning_count(), DEFAULT_DIAGNOSTIC_BUDGET / 2);
         assert_eq!(
-            ds.warning_count(),
-            3,
-            "the overflowing warning is not counted"
+            ds.omitted_warnings(),
+            10_000 - DEFAULT_DIAGNOSTIC_BUDGET / 2
         );
+        ds.push(err(0));
+        assert_eq!(ds.error_count(), 1);
+        assert!(!ds.budget_exhausted());
+        assert_eq!(ds.items().last().map(|d| d.code), Some("E0001"));
+    }
+
+    #[test]
+    fn small_budgets_keep_their_meaning() {
+        // Zero: nothing is stored; a warning is omitted, an error makes the compilation incomplete.
+        let mut ds = Diagnostics::with_budget(0);
+        ds.push(warn(0));
+        assert!(!ds.budget_exhausted());
+        assert_eq!((ds.len(), ds.omitted_warnings()), (0, 1));
+        ds.push(err(0));
+        assert!(ds.budget_exhausted());
+        assert_eq!(ds.len(), 0);
+        // One: no warning fits (half of one is zero); the first error becomes the terminal.
+        let mut ds = Diagnostics::with_budget(1);
+        ds.push(warn(0));
+        assert_eq!((ds.len(), ds.omitted_warnings()), (0, 1));
+        ds.push(err(0));
+        assert!(ds.budget_exhausted());
+        assert_eq!(ds.len(), 1);
+        // Two: one warning fits; an error then finds the terminal's slot only.
+        let mut ds = Diagnostics::with_budget(2);
+        ds.push(warn(0));
+        ds.push(warn(1));
+        assert_eq!((ds.warning_count(), ds.omitted_warnings()), (1, 1));
+        ds.push(err(0));
+        assert!(ds.budget_exhausted());
+        assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn absorbing_a_stage_carries_its_omitted_warnings() {
+        let mut stage = Diagnostics::with_budget(4);
+        for i in 0..5 {
+            stage.push(warn(i));
+        }
+        assert_eq!((stage.warning_count(), stage.omitted_warnings()), (2, 3));
+        let mut all = Diagnostics::with_budget(4);
+        all.push(warn(10));
+        all.absorb(&stage);
+        // The aggregate keeps 2 of the 3 warnings (its own half-budget share) and counts the rest.
+        assert_eq!(all.warning_count(), 2);
+        assert_eq!(all.omitted_warnings(), 3 + 1);
+        assert!(!all.budget_exhausted());
     }
 
     #[test]
@@ -567,24 +655,22 @@ mod tests {
     }
 
     #[test]
-    fn warnings_only_exhaustion_is_bounded() {
-        // BC-06: warnings must not accumulate unboundedly even with no errors — they share the
-        // aggregate budget, so warnings-only input also reaches the terminal marker and is bounded.
+    fn warnings_only_input_is_bounded_and_complete() {
+        // Warnings must not accumulate unboundedly even with no errors: storage stays within the budget, and the
+        // rest are only counted. Warnings alone never make the compilation incomplete.
         let mut ds = Diagnostics::with_budget(3);
         for i in 0..1000 {
             ds.push(warn(i));
         }
-        assert!(ds.budget_exhausted(), "warnings share the aggregate budget");
-        assert_eq!(ds.warning_count(), 2, "ordinary capped at budget - 1");
+        assert!(!ds.budget_exhausted(), "warnings never exhaust the budget");
         assert_eq!(
-            ds.len(),
-            3,
-            "2 warnings + one terminal marker = budget; bounded"
+            ds.warning_count(),
+            1,
+            "kept warnings are capped at half the budget"
         );
-        assert!(
-            ds.has_errors(),
-            "the terminal marker (incomplete compilation) is an error"
-        );
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds.omitted_warnings(), 999);
+        assert!(!ds.has_errors());
     }
 
     #[test]

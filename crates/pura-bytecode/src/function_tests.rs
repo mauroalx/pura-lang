@@ -413,6 +413,84 @@ fn decoder_and_verifier_enforce_l15_exactly() {
 }
 
 #[test]
+fn decoder_and_verifier_share_the_generic_aggregate_ceilings() {
+    // L3, L5 and L10 are validated by the decoder against the same supported ceilings as the verifier: the ceiling
+    // itself is accepted, one above it is a configuration error before any input is read, for both consumers.
+    let empty = encode(&BytecodeModule::new()).unwrap();
+    let at = DecodeLimits {
+        max_distinct_instantiations: crate::MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
+        max_type_expr_nodes: crate::MAX_SUPPORTED_TYPE_EXPR_NODES,
+        max_generic_metadata_bytes: crate::MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+        ..DecodeLimits::default()
+    };
+    assert!(decode_with_limits(&empty, &at).is_ok());
+    let d = DecodeLimits::default();
+    let v = VerifyLimits::default();
+    let cases: [(&str, DecodeLimits, VerifyLimits); 3] = [
+        (
+            "max_distinct_instantiations",
+            DecodeLimits {
+                max_distinct_instantiations: crate::MAX_SUPPORTED_DISTINCT_INSTANTIATIONS + 1,
+                ..d
+            },
+            VerifyLimits {
+                max_distinct_instantiations: crate::MAX_SUPPORTED_DISTINCT_INSTANTIATIONS + 1,
+                ..v
+            },
+        ),
+        (
+            "max_type_expr_nodes",
+            DecodeLimits {
+                max_type_expr_nodes: crate::MAX_SUPPORTED_TYPE_EXPR_NODES + 1,
+                ..d
+            },
+            VerifyLimits {
+                max_type_expr_nodes: crate::MAX_SUPPORTED_TYPE_EXPR_NODES + 1,
+                ..v
+            },
+        ),
+        (
+            "max_generic_metadata_bytes",
+            DecodeLimits {
+                max_generic_metadata_bytes: crate::MAX_SUPPORTED_GENERIC_METADATA_BYTES + 1,
+                ..d
+            },
+            VerifyLimits {
+                max_generic_metadata_bytes: crate::MAX_SUPPORTED_GENERIC_METADATA_BYTES + 1,
+                ..v
+            },
+        ),
+    ];
+    for (what, dl, vl) in cases {
+        assert!(matches!(
+            decode_with_limits(&[], &dl).unwrap_err(),
+            DecodeError::UnsupportedLimit { what: w, .. } if w == what
+        ));
+        assert!(matches!(
+            run(&BytecodeModule::new(), &vl).0,
+            Err(VerifyError::UnsupportedLimit { what: w, .. }) if w == what
+        ));
+    }
+    // One definition of the L14/L15 defaults serves both consumers.
+    assert_eq!(
+        d.max_captures_per_closure,
+        crate::DEFAULT_CAPTURES_PER_CLOSURE
+    );
+    assert_eq!(
+        v.max_captures_per_closure,
+        crate::DEFAULT_CAPTURES_PER_CLOSURE
+    );
+    assert_eq!(
+        d.max_function_type_params,
+        crate::DEFAULT_FUNCTION_TYPE_PARAMS
+    );
+    assert_eq!(
+        v.max_function_type_params,
+        crate::DEFAULT_FUNCTION_TYPE_PARAMS
+    );
+}
+
+#[test]
 fn limit_ceilings_are_rejected_as_configuration_before_any_work() {
     let empty = encode(&BytecodeModule::new()).unwrap();
     let ok_d = DecodeLimits {
@@ -2556,6 +2634,48 @@ fn the_type_parameter_ceiling_is_checked_before_module_work() {
                 configured: u64::from(n),
                 supported_max: 16
             })
+        );
+    }
+}
+
+#[test]
+fn in_memory_composites_are_admitted_up_to_65535_members() {
+    // A module built directly in memory gets the same member bound as one the decoder produces.
+    let module_with = |def: TypeDef| {
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(def);
+        m.closed.push(ClosedEntry::from(InstanceEntry {
+            base: 0,
+            args: vec![],
+        }));
+        m
+    };
+    let variants = |n: usize, payloads: usize| TypeDef::Enum {
+        name: "E".into(),
+        params: vec![],
+        variants: (0..n)
+            .map(|i| EnumVariant {
+                name: format!("V{i}"),
+                payloads: vec![int(); payloads],
+            })
+            .collect(),
+        intrinsic: None,
+    };
+    let record = |n: usize| TypeDef::Record {
+        name: "R".into(),
+        params: vec![],
+        fields: (0..n).map(|i| (format!("f{i}"), int())).collect(),
+    };
+    let over = VerifyError::TypeDefMalformed {
+        what: "composite with more than 65,535 members",
+    };
+    for def in [variants(65_535, 0), variants(1, 65_535), record(65_535)] {
+        assert_eq!(run(&module_with(def), &VerifyLimits::default()).0, Ok(()));
+    }
+    for def in [variants(65_536, 0), variants(1, 65_536), record(65_536)] {
+        assert_eq!(
+            run(&module_with(def), &VerifyLimits::default()).0,
+            Err(over.clone())
         );
     }
 }

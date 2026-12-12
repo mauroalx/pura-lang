@@ -22,3 +22,6 @@ secrets/
 credentials.json
 
 # NOTE: Cargo.lock IS committed (application/binary workspace — consistent resolution).
+
+# Python bytecode caches (benchmark and script tooling)
+__pycache__/

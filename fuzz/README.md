@@ -35,7 +35,9 @@ reproducible starting point.
 Seeds that reach v6 decoding, verification and execution are generated from public conformance programs
 by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
 in its `corpus.rs` with the production pipeline and writes `v6_<name>.bc`. Generation is deterministic,
-so no binary seed is stored: `seeds/v6-corpus.sha256` is the manifest of the expected files. The
+so no binary seed is stored: `seeds/v6-corpus.sha256` is the manifest of the expected files. The seeds are compiled
+bytecode, so their hashes change whenever code generation changes: regenerate the manifest with the commands below
+in the same change. The
 `fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
 exactly the generated seeds, and that the corpus covers generic definitions, applied instances, open-type
 tables, call type arguments, `ValueEq`/`ValueCmp`/`CompositeEq`, open constructions, plain function values
@@ -150,8 +152,8 @@ prohibited-growth module and the generic entry-point module) plus `eq_record`, `
 
 All three runs exited `0` (`DONE`); the artifact directories contain no files. The same scope limits as
 the initial campaign apply: this is a bounded single-machine campaign, not evidence of the absence of
-defects. The `exec` target uses deliberately small runtime limits (`max_steps` 20,000, call depth 64), so
-it explores many short executions rather than long-running ones.
+defects. The `exec` target uses deliberately small runtime limits (a finite step budget of 20,000, call depth
+64), so it explores many short executions rather than long-running ones.
 
 ## Campaign — 2026-12-05 (source targets, after the type-application depth guard)
 

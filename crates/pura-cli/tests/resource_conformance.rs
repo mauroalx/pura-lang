@@ -60,6 +60,7 @@ fn run_case(name: &str, src: &str, exp: &Expectation) -> Result<(), String> {
         &mut err,
         RunOptions {
             conformance_catalog: true,
+            ..RunOptions::default()
         },
     );
     let stdout = String::from_utf8(out).map_err(|_| "stdout not UTF-8".to_string())?;

@@ -15,7 +15,7 @@ use pura_ast::{
     UnOp, VariantDecl, Visibility,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_lexer::{lex_with_base, lex_with_budget, Token, TokenKind};
+use pura_lexer::{lex_with_base, lex_with_budget, Lexed, Token, TokenKind};
 use pura_span::{SourceFile, Span};
 
 /// Result of parsing.
@@ -42,9 +42,12 @@ pub fn parse_source_with_budget(
     budget: usize,
 ) -> (SourceFile, Parsed) {
     let sf = SourceFile::new(name, src);
-    let lexed = lex_with_budget(&sf.src, budget);
-    let mut diags = lexed.diagnostics;
-    let program = Parser::new(&sf, lexed.tokens, &mut diags).parse_program();
+    let Lexed {
+        tokens,
+        strings,
+        diagnostics: mut diags,
+    } = lex_with_budget(&sf.src, budget);
+    let program = Parser::new(&sf, tokens, strings, &mut diags).parse_program();
     (
         sf,
         Parsed {
@@ -67,9 +70,12 @@ pub struct ParsedUnit {
 /// are exactly those of [`parse_source_with_budget`].
 #[must_use]
 pub fn parse_unit(sf: &SourceFile, base: u32, first_node_id: u32, budget: usize) -> ParsedUnit {
-    let lexed = lex_with_base(&sf.src, budget, base);
-    let mut diags = lexed.diagnostics;
-    let mut parser = Parser::new(sf, lexed.tokens, &mut diags);
+    let Lexed {
+        tokens,
+        strings,
+        diagnostics: mut diags,
+    } = lex_with_base(&sf.src, budget, base);
+    let mut parser = Parser::new(sf, tokens, strings, &mut diags);
     parser.base = base;
     parser.next_node_id = first_node_id;
     let program = parser.parse_program();
@@ -90,6 +96,10 @@ const MAX_SYNTAX_DEPTH: u32 = 256;
 struct Parser<'a> {
     sf: &'a SourceFile,
     toks: Vec<Token>,
+    /// The decoded string literals ([`TokenKind::Str`] indexes them); each is moved out when its token is parsed.
+    strings: Vec<String>,
+    /// Identifier texts already seen in this file, shared by every occurrence.
+    names: std::collections::HashSet<pura_ast::Name>,
     pos: usize,
     diags: &'a mut Diagnostics,
     /// Current nesting depth (recursive expressions/blocks).
@@ -112,10 +122,17 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(sf: &'a SourceFile, toks: Vec<Token>, diags: &'a mut Diagnostics) -> Self {
+    fn new(
+        sf: &'a SourceFile,
+        toks: Vec<Token>,
+        strings: Vec<String>,
+        diags: &'a mut Diagnostics,
+    ) -> Self {
         Parser {
             sf,
             toks,
+            strings,
+            names: std::collections::HashSet::new(),
             pos: 0,
             diags,
             depth: 0,
@@ -205,7 +222,7 @@ impl<'a> Parser<'a> {
     }
 
     fn bump(&mut self) -> Token {
-        let t = self.toks[self.pos.min(self.toks.len() - 1)].clone();
+        let t = self.toks[self.pos.min(self.toks.len() - 1)];
         if self.pos < self.toks.len() - 1 {
             self.pos += 1;
         }
@@ -287,12 +304,43 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The text of the identifier token at `span` (a global span of this file): its source text.
+    fn ident_text(&self, span: Span) -> String {
+        let lo = span.lo.saturating_sub(self.base) as usize;
+        let hi = span.hi.saturating_sub(self.base) as usize;
+        // The lexer produced the span from this file's text, at character boundaries.
+        debug_assert!(self.sf.src.get(lo..hi).is_some());
+        self.sf.src.get(lo..hi).unwrap_or_default().to_string()
+    }
+
+    /// The shared text of identifier `name`: one allocation per distinct name in the file.
+    fn intern(&mut self, name: &str) -> pura_ast::Name {
+        if let Some(r) = self.names.get(name) {
+            return r.clone();
+        }
+        let r = pura_ast::Name::from(name);
+        self.names.insert(r.clone());
+        r
+    }
+
+    /// The decoded value of string literal `index`, moved out (the parser reads each token once, in order).
+    fn take_string(&mut self, index: u32) -> String {
+        let slot = self.strings.get_mut(index as usize);
+        debug_assert!(slot.is_some());
+        slot.map(std::mem::take).unwrap_or_default()
+    }
+
     fn expect_ident(&mut self, code: &'static str) -> Option<Ident> {
-        if let TokenKind::Ident(name) = self.peek().clone() {
+        if matches!(self.peek(), TokenKind::Ident) {
             let span = self.peek_span();
+            let name = self.ident_text(span);
             self.bump();
             let id = self.fresh();
-            Some(Ident { id, name, span })
+            Some(Ident {
+                id,
+                name: self.intern(&name),
+                span,
+            })
         } else {
             self.error(code, "identifier expected", self.peek_span());
             None
@@ -335,7 +383,7 @@ impl<'a> Parser<'a> {
                         if let ImportKind::Whole { alias } = &decl.kind {
                             let bound = alias.as_ref().or(decl.path.segments.last());
                             if let Some(a) = bound {
-                                self.aliases.push(a.name.clone());
+                                self.aliases.push(a.name.to_string());
                             }
                         }
                         imports.push(decl);
@@ -386,7 +434,10 @@ impl<'a> Parser<'a> {
             }
             self.force_progress_if_stuck(before);
         }
-        Program { imports, items }
+        Program {
+            imports: exact(imports),
+            items: exact(items),
+        }
     }
 
     /// Parses an import declaration starting at `import` or `from` (A4). `pub_span` is set for `pub from … import …`.
@@ -458,7 +509,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     // A trailing comma ends the list.
-                    if !matches!(self.peek(), TokenKind::Ident(_)) {
+                    if !matches!(self.peek(), TokenKind::Ident) {
                         break;
                     }
                 }
@@ -466,7 +517,7 @@ impl<'a> Parser<'a> {
                 ImportDecl {
                     id,
                     path,
-                    kind: ImportKind::Selective(items_list),
+                    kind: ImportKind::Selective(exact(items_list)),
                     reexport: pub_span.is_some(),
                     span: start.to(end),
                 }
@@ -483,7 +534,7 @@ impl<'a> Parser<'a> {
         let start = self.peek_span();
         let mut last_hi = start.hi;
         let mut contiguous = true;
-        let root = match self.peek().clone() {
+        let root = match *self.peek() {
             TokenKind::At => {
                 self.bump();
                 let alias_span = self.peek_span();
@@ -521,7 +572,7 @@ impl<'a> Parser<'a> {
                 }
                 PathRoot::Relative { dots }
             }
-            TokenKind::Ident(_) => PathRoot::Absolute,
+            TokenKind::Ident => PathRoot::Absolute,
             _ => {
                 self.error(
                     "S0017",
@@ -534,7 +585,7 @@ impl<'a> Parser<'a> {
         let mut segments = Vec::new();
         loop {
             let seg_span = self.peek_span();
-            if !matches!(self.peek(), TokenKind::Ident(_)) {
+            if !matches!(self.peek(), TokenKind::Ident) {
                 self.error(
                     "S0017",
                     "a module path segment (an identifier) is expected",
@@ -575,7 +626,7 @@ impl<'a> Parser<'a> {
         }
         Some(ModulePath {
             root,
-            segments,
+            segments: exact(segments),
             span,
         })
     }
@@ -598,13 +649,14 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), TokenKind::Dot) || !self.aliases.contains(&name) {
             return (name, span);
         }
-        let Some(Token {
-            kind: TokenKind::Ident(member),
+        let Some(&Token {
+            kind: TokenKind::Ident,
             span: mspan,
-        }) = self.toks.get(self.pos + 1).cloned()
+        }) = self.toks.get(self.pos + 1)
         else {
             return (name, span);
         };
+        let member = self.ident_text(mspan);
         self.bump(); // .
         self.bump(); // member
         (format!("{name}.{member}"), span.to(mspan))
@@ -614,8 +666,9 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::KwFn) {
             return self.parse_fn_type();
         }
-        if let TokenKind::Ident(name) = self.peek().clone() {
+        if matches!(self.peek(), TokenKind::Ident) {
             let start = self.peek_span();
+            let name = self.ident_text(start);
             self.bump();
             let (name, start) = self.qualified(name, start);
             // Type-position generic application `Name<T, U>` (A1.3). Angle brackets in type position are
@@ -627,7 +680,7 @@ impl<'a> Parser<'a> {
                 (Vec::new(), start)
             };
             Some(TypeRef {
-                name,
+                name: self.intern(&name),
                 args,
                 func: None,
                 span,
@@ -669,9 +722,12 @@ impl<'a> Parser<'a> {
         let ret = self.parse_type()?;
         let span = start.to(ret.span);
         Some(TypeRef {
-            name: "fn".to_string(),
+            name: self.intern("fn"),
             args: Vec::new(),
-            func: Some(Box::new(FnTypeRef { params, ret })),
+            func: Some(Box::new(FnTypeRef {
+                params: exact(params),
+                ret,
+            })),
             span,
         })
     }
@@ -701,7 +757,7 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::Gt, "S0003", ">") {
             return None;
         }
-        Some((args, close))
+        Some((exact(args), close))
     }
 
     /// Parses an optional generic-parameter list `< ident [: bound (+ bound)*] (, …)* >` after a
@@ -742,7 +798,11 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            params.push(GenericParam { name, bounds, span });
+            params.push(GenericParam {
+                name,
+                bounds: exact(bounds),
+                span,
+            });
             if self.eat(&TokenKind::Comma) {
                 if matches!(self.peek(), TokenKind::Gt) {
                     break; // trailing comma
@@ -754,7 +814,7 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::Gt, "S0003", ">") {
             return None;
         }
-        Some(params)
+        Some(exact(params))
     }
 
     fn parse_func(&mut self) -> Option<FuncDecl> {
@@ -812,7 +872,7 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::RParen, "S0003", ")") {
             return None;
         }
-        Some(params)
+        Some(exact(params))
     }
 
     /// A statement starting with `fn`: nested function items are not supported (a local function is a binding of
@@ -865,7 +925,7 @@ impl<'a> Parser<'a> {
     fn parse_closure_inner(&mut self) -> Option<Expr> {
         let start = self.peek_span();
         self.bump(); // fn
-        let name = if matches!(self.peek(), TokenKind::Ident(_)) {
+        let name = if matches!(self.peek(), TokenKind::Ident) {
             Some(self.expect_ident("S0002")?)
         } else {
             None
@@ -907,7 +967,7 @@ impl<'a> Parser<'a> {
         Some(ConstDecl {
             name,
             vis: Visibility::Private,
-            ty,
+            ty: ty.map(Box::new),
             init,
             span,
         })
@@ -952,7 +1012,7 @@ impl<'a> Parser<'a> {
             name,
             vis: Visibility::Private,
             generic_params,
-            fields,
+            fields: exact(fields),
             span: start.to(end),
         })
     }
@@ -1003,7 +1063,7 @@ impl<'a> Parser<'a> {
                 let v_span = v_name.span.to(v_end);
                 variants.push(VariantDecl {
                     name: v_name,
-                    payloads,
+                    payloads: exact(payloads),
                     span: v_span,
                 });
                 if self.eat(&TokenKind::Comma) {
@@ -1023,7 +1083,7 @@ impl<'a> Parser<'a> {
             name,
             vis: Visibility::Private,
             generic_params,
-            variants,
+            variants: exact(variants),
             span: start.to(end),
         })
     }
@@ -1056,7 +1116,7 @@ impl<'a> Parser<'a> {
         let end = self.peek_span();
         self.expect(&TokenKind::RBrace, "S0003", "}");
         Some(Block {
-            stmts,
+            stmts: exact(stmts),
             span: start.to(end),
         })
     }
@@ -1086,7 +1146,7 @@ impl<'a> Parser<'a> {
             TokenKind::KwLet | TokenKind::KwVar => self.parse_binding(),
             TokenKind::KwConst => {
                 let c = self.parse_const()?;
-                Some(Stmt::Const(c))
+                Some(Stmt::Const(Box::new(c)))
             }
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwWhile => self.parse_while(),
@@ -1117,7 +1177,7 @@ impl<'a> Parser<'a> {
         Some(Stmt::Binding {
             mutable,
             name,
-            ty,
+            ty: ty.map(Box::new),
             init,
             span,
         })
@@ -1286,7 +1346,7 @@ impl<'a> Parser<'a> {
                     span,
                 }),
                 Expr::Field { .. } => Some(Stmt::SetField {
-                    target: e,
+                    target: Box::new(e),
                     value,
                     span,
                 }),
@@ -1436,7 +1496,7 @@ impl<'a> Parser<'a> {
                     e,
                     Expr::Name(Ident {
                         id,
-                        name: String::new(),
+                        name: self.intern(""),
                         span,
                     }),
                 );
@@ -1463,7 +1523,7 @@ impl<'a> Parser<'a> {
                     e,
                     Expr::Name(Ident {
                         id,
-                        name: String::new(),
+                        name: self.intern(""),
                         span,
                     }),
                 );
@@ -1480,7 +1540,7 @@ impl<'a> Parser<'a> {
 
     fn parse_atom(&mut self) -> Option<Expr> {
         let span = self.peek_span();
-        match self.peek().clone() {
+        match *self.peek() {
             TokenKind::Int(v) => {
                 self.bump();
                 let id = self.fresh();
@@ -1523,16 +1583,22 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            TokenKind::Str(s) => {
+            TokenKind::Str(index) => {
                 self.bump();
                 let id = self.fresh();
-                Some(Expr::Str { id, value: s, span })
+                let value = self.take_string(index);
+                Some(Expr::Str { id, value, span })
             }
-            TokenKind::Ident(name) => {
+            TokenKind::Ident => {
+                let name = self.ident_text(span);
                 self.bump();
                 let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
-                let ident = Ident { id, name, span };
+                let ident = Ident {
+                    id,
+                    name: self.intern(&name),
+                    span,
+                };
                 if matches!(self.peek(), TokenKind::ColonColon) {
                     self.bump(); // ::
                     if matches!(self.peek(), TokenKind::Lt) {
@@ -1558,7 +1624,7 @@ impl<'a> Parser<'a> {
                             Some(Expr::GenericName {
                                 id,
                                 name: ident,
-                                type_args,
+                                type_args: type_args.into_boxed_slice(),
                                 span,
                             })
                         }
@@ -1602,8 +1668,8 @@ impl<'a> Parser<'a> {
         Some(Expr::Call {
             id,
             callee: callee.clone(),
-            type_args,
-            args,
+            type_args: type_args.into_boxed_slice(),
+            args: args.into_boxed_slice(),
             span: callee.span.to(end),
         })
     }
@@ -1637,7 +1703,7 @@ impl<'a> Parser<'a> {
         self.restrict_record_lit = saved;
         let end = self.peek_span();
         self.expect(&TokenKind::RParen, "S0003", ")");
-        Some((args, end))
+        Some((exact(args), end))
     }
 
     /// Parses `Variant` or `Variant(args)` of an enum constructor after the enum name and the `::` have
@@ -1678,10 +1744,10 @@ impl<'a> Parser<'a> {
         let span = enum_name.span.to(end);
         Some(Expr::EnumCtor {
             id,
-            enum_name,
-            type_args,
-            variant,
-            args,
+            enum_name: Box::new(enum_name),
+            type_args: type_args.into_boxed_slice(),
+            variant: Box::new(variant),
+            args: args.into_boxed_slice(),
             span,
         })
     }
@@ -1716,7 +1782,7 @@ impl<'a> Parser<'a> {
         Some(Expr::Match {
             id,
             scrutinee: Box::new(scrutinee),
-            arms,
+            arms: exact(arms),
             span: start.to(end),
         })
     }
@@ -1763,15 +1829,20 @@ impl<'a> Parser<'a> {
 
     fn parse_pattern_inner(&mut self) -> Option<Pattern> {
         let span = self.peek_span();
-        match self.peek().clone() {
-            TokenKind::Ident(name) => {
+        match *self.peek() {
+            TokenKind::Ident => {
+                let name = self.ident_text(span);
                 self.bump();
                 if name == "_" {
                     return Some(Pattern::Wildcard { span });
                 }
                 let (name, span) = self.qualified(name, span);
                 let id = self.fresh();
-                let ident = Ident { id, name, span };
+                let ident = Ident {
+                    id,
+                    name: self.intern(&name),
+                    span,
+                };
                 if matches!(self.peek(), TokenKind::LParen) {
                     self.bump(); // (
                     let mut subpatterns = Vec::new();
@@ -1793,7 +1864,7 @@ impl<'a> Parser<'a> {
                     Some(Pattern::Variant {
                         id: vid,
                         name: ident,
-                        subpatterns,
+                        subpatterns: subpatterns.into_boxed_slice(),
                         span: span.to(end),
                     })
                 } else {
@@ -1816,16 +1887,19 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Some(Pattern::Bool { value: false, span })
             }
-            TokenKind::Str(s) => {
+            TokenKind::Str(index) => {
                 self.bump();
-                Some(Pattern::Str { value: s, span })
+                Some(Pattern::Str {
+                    value: self.take_string(index),
+                    span,
+                })
             }
             // A negative numeric literal pattern: `-<int>` or `-<float>`. (Unary minus has no other role
             // in a pattern, so this is unambiguous.)
             TokenKind::Minus => {
                 self.bump();
                 let lit_span = self.peek_span();
-                match self.peek().clone() {
+                match *self.peek() {
                     TokenKind::Int(v) => {
                         self.bump();
                         Some(Pattern::Int {
@@ -1913,11 +1987,20 @@ impl<'a> Parser<'a> {
         Some(Expr::RecordLit {
             id,
             type_name: type_name.clone(),
-            type_args,
-            fields,
+            type_args: type_args.into_boxed_slice(),
+            fields: fields.into_boxed_slice(),
             span: type_name.span.to(end),
         })
     }
+}
+
+/// A finished AST list, its spare capacity returned to the allocator. Lists are built by pushing, which leaves
+/// capacity for at least four elements (and up to twice the length): kept for the program's whole compilation, that
+/// spare capacity would otherwise make up a large part of the syntax tree's memory.
+fn exact<T>(v: Vec<T>) -> Vec<T> {
+    // A boxed slice has exactly its length (converting discards the spare capacity), and a vector built from one has
+    // a capacity equal to its length.
+    v.into_boxed_slice().into_vec()
 }
 
 fn stmt_span(s: &Stmt) -> Span {
@@ -2717,3 +2800,5 @@ mod tests {
 
 #[cfg(test)]
 mod a4_tests;
+#[cfg(test)]
+mod capacity_tests;
