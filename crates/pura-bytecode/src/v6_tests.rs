@@ -987,7 +987,11 @@ fn native_option_and_result_returns_resolve_per_module() {
 #[test]
 fn acquisition_wrappers_live_in_registers_and_yield_handles() {
     // open → Result<Handle(0), Error>; the tag and the `Ok` payload are extracted; the handle is moved, borrowed by a
-    // call whose parameter is exactly `Handle(0)`, registered for disposal and disposed.
+    // call whose parameter is exactly `Handle(0)`, registered for disposal and disposed. v7: the call's argument window
+    // (base r5) overlaps the callee's window and is invalidated by the call, so the borrowed handle is passed in its own
+    // argument register (a copy of r4, as the compiler lowers an argument) and r4 stays valid below the window for the
+    // disposal registration after the call (`v7_a_handle_passed_in_its_home_register_is_invalidated_by_the_call`
+    // pins the rejected v6 shape).
     let mut m = module(vec![
         func(
             "main",
@@ -1014,6 +1018,55 @@ fn acquisition_wrappers_live_in_registers_and_yield_handles() {
                     dst: r(4),
                     src: r(3),
                 },
+                Instr::Move {
+                    dst: r(5),
+                    src: r(4),
+                },
+                Instr::Call {
+                    func: FuncIdx(1),
+                    targs: vec![],
+                    base: r(5),
+                    argc: 1,
+                    dst: r(5),
+                },
+                push_dispose(4, 0),
+                run(5),
+                ret(5),
+            ],
+        ),
+        func("borrow", vec![handle(0)], unit(), 1, vec![ret_unit()]),
+    ]);
+    m.consts.intern(Const::Str("f".into()));
+    ok(&m);
+}
+
+#[test]
+fn v7_a_handle_passed_in_its_home_register_is_invalidated_by_the_call() {
+    // The v6 shape of the test above: the handle's own register r4 is the call's argument window base, and it is
+    // registered for disposal after the call. Under v7 the callee's window overlapped r4, so the read is rejected —
+    // by the dedicated diagnostic, at the registration, for r4.
+    let mut m = module(vec![
+        func(
+            "main",
+            vec![],
+            result_unit_error(),
+            6,
+            vec![
+                Instr::LoadConst {
+                    dst: r(0),
+                    k: ConstIdx(0),
+                },
+                native(OPEN, 0, 1, 1),
+                Instr::GetPayload {
+                    dst: r(3),
+                    src: r(1),
+                    variant: 0,
+                    slot: 0,
+                },
+                Instr::Move {
+                    dst: r(4),
+                    src: r(3),
+                },
                 Instr::Call {
                     func: FuncIdx(1),
                     targs: vec![],
@@ -1029,7 +1082,14 @@ fn acquisition_wrappers_live_in_registers_and_yield_handles() {
         func("borrow", vec![handle(0)], unit(), 1, vec![ret_unit()]),
     ]);
     m.consts.intern(Const::Str("f".into()));
-    ok(&m);
+    assert_eq!(
+        err(&m),
+        VerifyError::ReadAfterCallWindow {
+            func: 0,
+            pc: 5,
+            reg: 4
+        }
+    );
 }
 
 // ---- Transitive confinement (each rule, direct and decoded) -----------------------------------------------------------

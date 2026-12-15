@@ -13,7 +13,7 @@ use pura_bytecode::{
 };
 
 use crate::error::VmError;
-use crate::exec::{execute, resolve_arg, ResolveMeter};
+use crate::exec::{resolve_arg, ResolveMeter};
 use crate::limits::Limits;
 use crate::native::NativeHost;
 use crate::value::Value;
@@ -132,7 +132,12 @@ fn exec_with(
     let reg = host.registry();
     let v = verify(m, &reg).expect("the module verifies");
     let mut out: Vec<u8> = Vec::new();
-    let r = execute(&v, &host, FuncIdx(entry), args, &mut out, limits);
+    // A heap-valued result is inspected before teardown (only inline values are exported from a run); these tests
+    // check success, failure and charges, so a heap result is reported as `Unit` here (test seam only).
+    let r = crate::exec::test_hooks::capture(
+        || crate::exec::execute_value(&v, &host, FuncIdx(entry), args, &mut out, limits),
+        |v, _| v.inline_copy().unwrap_or(Value::Unit),
+    );
     out.flush().ok();
     (r, String::from_utf8(out).expect("utf-8 output"))
 }
@@ -154,11 +159,29 @@ fn id_of(m: &BytecodeModule, base: u32, args: Vec<ClosedArg>) -> u32 {
         .expect("instance present in the frozen universe")
 }
 
-fn composite(v: &Value) -> (u32, Value) {
-    match v {
-        Value::Composite(c) => (c.type_idx, c.obj.field(0).expect("field 0")),
-        other => panic!("expected a composite, got {other:?}"),
-    }
+/// The type identity and inline field 0 of the composite the run returns (inspected before teardown: only inline
+/// values leave a run).
+fn composite_of(m: &BytecodeModule, entry: u32) -> (u32, Value) {
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(m, &reg).expect("the module verifies");
+    crate::exec::test_hooks::capture(
+        || {
+            crate::exec::execute_value(
+                &v,
+                &host,
+                FuncIdx(entry),
+                &[],
+                &mut std::io::sink(),
+                &Limits::default(),
+            )
+        },
+        |v, st| {
+            let (ti, _, fields) = v.as_composite(&st.heap).expect("a composite");
+            (ti, fields[0].inline_copy().expect("an inline field"))
+        },
+    )
+    .expect("runs")
 }
 
 // ---- generic calls, environments, identity ---------------------------------------------------
@@ -197,9 +220,8 @@ fn generic_functions_run_at_primitive_and_composite_instantiations() {
         vec![Const::Int(7)],
     );
     assert_eq!(exec(&m, 2), Ok(Value::Int(7)));
-    let boxed = exec(&m, 3).unwrap();
     let box_int = id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]);
-    assert_eq!(composite(&boxed), (box_int, Value::Int(7)));
+    assert_eq!(composite_of(&m, 3), (box_int, Value::Int(7)));
 }
 
 #[test]
@@ -248,9 +270,8 @@ fn activation_environments_are_isolated_across_nested_calls() {
         vec![inner, outer, entry],
         vec![Const::Int(7)],
     );
-    let r = exec(&m, 2).unwrap();
     assert_eq!(
-        composite(&r),
+        composite_of(&m, 2),
         (
             id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]),
             Value::Int(7)
@@ -354,9 +375,8 @@ fn recursive_generic_activations_keep_their_own_environment() {
             Const::Int(3),
         ],
     );
-    let r = exec(&m, 2).unwrap();
     assert_eq!(
-        composite(&r),
+        composite_of(&m, 2),
         (
             id_of(&m, 0, vec![ClosedArg::Prim(PrimTy::Int)]),
             Value::Int(7)
@@ -392,7 +412,10 @@ fn identity_module() -> BytecodeModule {
                 src: Reg(2),
                 field_idx: 0,
             },
-            call(0, 0, 1, 4, vec![prim(PrimTy::Int)]),
+            // v7: the first call invalidated its argument window r0, and a second window at r0 would invalidate r3
+            // (needed below); the second call's window is r4, above every value that must survive it.
+            load(4, 0),
+            call(0, 4, 1, 4, vec![prim(PrimTy::Int)]),
             Instr::ValueEq {
                 ne: false,
                 dst: Reg(5),
@@ -450,7 +473,7 @@ fn serialized_and_generated_instances_share_one_identity() {
     .into_iter()
     .map(pura_bytecode::ClosedEntry::from)
     .collect::<Vec<_>>();
-    assert_eq!(composite(&exec(&ser, 1).unwrap()).0, 0);
+    assert_eq!(composite_of(&ser, 1).0, 0);
 }
 
 #[test]
@@ -506,8 +529,11 @@ fn printing_through_a_printable_type_parameter() {
         prim(PrimTy::Unit),
         3,
         vec![
+            // v7: the first call invalidated its argument window r0; reload it for the second. The third call's argument
+            // is the second's result (r1), valid after its call.
             load(0, 0),
             call(1, 0, 1, 1, vec![prim(PrimTy::Int)]),
+            load(0, 0),
             call(0, 0, 1, 1, vec![prim(PrimTy::Int)]),
             call(1, 1, 1, 2, vec![app(0, vec![prim(PrimTy::Int)])]),
             Instr::Return { src: None },
@@ -771,18 +797,20 @@ fn value_eq_composite_semantics_and_budget() {
             vec![],
             prim(PrimTy::Bool),
             6,
+            // v7: each call's argument window is invalidated by the call, so every window sits above the values
+            // that must survive it: b1 lands in r0 (below the second window r2), b2 in r1 (below the third, r3).
             vec![
-                load(0, ka),
-                load(1, kb),
-                call(0, 0, 1, 2, vec![prim(t)]),
-                call(0, 1, 1, 3, vec![prim(t)]),
-                Instr::Move {
-                    dst: Reg(4),
-                    src: Reg(if same { 2 } else { 3 }),
-                },
+                load(1, ka),
+                call(0, 1, 1, 0, vec![prim(t)]),
+                load(2, kb),
+                call(0, 2, 1, 1, vec![prim(t)]),
                 Instr::Move {
                     dst: Reg(3),
-                    src: Reg(2),
+                    src: Reg(0),
+                },
+                Instr::Move {
+                    dst: Reg(4),
+                    src: Reg(if same { 0 } else { 1 }),
                 },
                 call(1, 3, 2, 5, vec![app(0, vec![prim(t)])]),
                 ret(5),
@@ -937,8 +965,11 @@ fn value_cmp_semantics() {
 
 /// `entry() -> Box<Int>` calling `mk::<Int>(7)` `calls` times, returning the last result.
 fn mk_calls(calls: usize) -> BytecodeModule {
-    let mut code = vec![load(0, 0)];
+    // v7: each call's argument window (r0) is invalidated by the call, so the argument is reloaded before every call
+    // (the first call stays at pc 1).
+    let mut code = vec![];
     for _ in 0..calls {
+        code.push(load(0, 0));
         code.push(call(0, 0, 1, 1, vec![prim(PrimTy::Int)]));
     }
     code.push(ret(1));
@@ -1009,12 +1040,13 @@ fn resolution_work_is_charged_to_the_global_step_budget() {
         exec_with(&one, 1, &[], &lim(13)).0,
         Err(VmError::StepBudgetExceeded { max: 13 })
     );
-    // Repeated resolution accumulates globally: two calls = 1 + 2×(4 + 8) + 1 = 26.
+    // Repeated resolution accumulates globally: two calls, each after reloading its argument (v7) =
+    // 2×(1 + 4 + 8) + 1 = 27.
     let two = mk_calls(2);
-    assert!(exec_with(&two, 1, &[], &lim(26)).0.is_ok());
+    assert!(exec_with(&two, 1, &[], &lim(27)).0.is_ok());
     assert_eq!(
-        exec_with(&two, 1, &[], &lim(25)).0,
-        Err(VmError::StepBudgetExceeded { max: 25 })
+        exec_with(&two, 1, &[], &lim(26)).0,
+        Err(VmError::StepBudgetExceeded { max: 26 })
     );
 }
 
@@ -1995,8 +2027,14 @@ fn shared_signature_loop(k: u32) -> BytecodeModule {
             field_regs: vec![Reg(i), Reg(i)],
         });
     }
+    // v7: the loop passes a copy of the top record in its own argument register (k + 1), so the record in r(k)
+    // survives every call.
     let top = code.len() as u32;
-    code.push(call(0, k, 1, k + 2, vec![]));
+    code.push(Instr::Move {
+        dst: Reg(k + 1),
+        src: Reg(k),
+    });
+    code.push(call(0, k + 1, 1, k + 2, vec![]));
     code.push(Instr::Jump {
         target: CodeOffset(top),
     });

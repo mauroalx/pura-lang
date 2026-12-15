@@ -2002,6 +2002,13 @@ fn l3_is_bounded_before_the_rest_of_the_structural_prepass() {
 /// `Pair<Int, Opt<Bool>>` (id 1); `main` calls `id::<Int>`, `equals::<Int>` (`T: Equatable`, `ValueEq`),
 /// `wrap::<Int>` (open `Opt<T>` construction from a populated open table) and `less::<Int>` (`T:
 /// Comparable`, `ValueCmp`) — every call carries type arguments.
+fn k0(r: u32) -> Instr {
+    Instr::LoadConst {
+        dst: Reg(r),
+        k: ConstIdx(0),
+    }
+}
+
 fn acceptance_module() -> BytecodeModule {
     let pair = rec("Pair", vec![NONE, NONE], vec![p(0), p(1)]);
     let opt = enm("Opt", vec![NONE], vec![vec![], vec![p(0)]]);
@@ -2015,17 +2022,18 @@ fn acceptance_module() -> BytecodeModule {
                 unit(),
                 6,
                 vec![
-                    Instr::LoadConst {
-                        dst: Reg(0),
-                        k: ConstIdx(0),
-                    },
-                    Instr::LoadConst {
-                        dst: Reg(1),
-                        k: ConstIdx(0),
-                    },
+                    // v7: every call's argument window (base r0) is invalidated by the call, so the arguments are
+                    // reloaded before each call (as the compiler evaluates them into the window per call).
+                    k0(0),
+                    k0(1),
                     call(1, 0, 1, 2, vec![int()]),
+                    k0(0),
+                    k0(1),
                     call(2, 0, 2, 3, vec![int()]),
+                    k0(0),
                     call(3, 0, 1, 4, vec![int()]),
+                    k0(0),
+                    k0(1),
                     call(4, 0, 2, 5, vec![int()]),
                     ret_unit(),
                 ],
@@ -2106,7 +2114,8 @@ fn acceptance_module() -> BytecodeModule {
 fn acceptance_generic_shapes_round_trip_byte_exact_and_verify() {
     // (A) encode → decode → verify, and the decoded module re-encodes to the same bytes.
     let m = acceptance_module();
-    assert!(run(&m, &VerifyLimits::default()).0.is_ok());
+    let r = run(&m, &VerifyLimits::default()).0;
+    assert!(r.is_ok(), "{:?}", r.err());
     let bytes = crate::encode(&m).unwrap();
     let decoded = crate::decode(&bytes).unwrap();
     assert_eq!(crate::encode(&decoded).unwrap(), bytes);

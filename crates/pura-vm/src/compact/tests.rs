@@ -1,0 +1,675 @@
+use super::*;
+use pura_bytecode::{FunctionChunk, NativeIdx, TypeExpr, TypeRef};
+
+/// The represented instructions mapped back to the decoded form (the inverse of [`lower`] on its non-`General` image).
+fn raise(c: &CInstr) -> Option<Instr> {
+    Some(match *c {
+        CInstr::LoadConst { dst, k } => Instr::LoadConst { dst, k },
+        CInstr::Move { dst, src } => Instr::Move { dst, src },
+        CInstr::IntArith { op, dst, a, b } => Instr::IntArith { op, dst, a, b },
+        CInstr::IntAdd { dst, a, b } => Instr::IntArith {
+            op: pura_bytecode::NumBinOp::Add,
+            dst,
+            a,
+            b,
+        },
+        CInstr::IntSub { dst, a, b } => Instr::IntArith {
+            op: pura_bytecode::NumBinOp::Sub,
+            dst,
+            a,
+            b,
+        },
+        CInstr::IntLt { dst, a, b } => Instr::IntCmp {
+            op: pura_bytecode::CmpOp::Lt,
+            dst,
+            a,
+            b,
+        },
+        CInstr::IntLe { dst, a, b } => Instr::IntCmp {
+            op: pura_bytecode::CmpOp::Le,
+            dst,
+            a,
+            b,
+        },
+        CInstr::FloatArith { op, dst, a, b } => Instr::FloatArith { op, dst, a, b },
+        CInstr::NegInt { dst, a } => Instr::NegInt { dst, a },
+        CInstr::NegFloat { dst, a } => Instr::NegFloat { dst, a },
+        CInstr::Not { dst, a } => Instr::Not { dst, a },
+        CInstr::IntCmp { op, dst, a, b } => Instr::IntCmp { op, dst, a, b },
+        CInstr::FloatCmp { op, dst, a, b } => Instr::FloatCmp { op, dst, a, b },
+        CInstr::BoolEq { ne, dst, a, b } => Instr::BoolEq { ne, dst, a, b },
+        CInstr::Jump { target } => Instr::Jump { target },
+        CInstr::JumpIfFalse { cond, target } => Instr::JumpIfFalse { cond, target },
+        CInstr::GetField {
+            dst,
+            src,
+            field_idx,
+        } => Instr::GetField {
+            dst,
+            src,
+            field_idx,
+        },
+        CInstr::SetField {
+            target,
+            field_idx,
+            value,
+        } => Instr::SetField {
+            target,
+            field_idx,
+            value,
+        },
+        CInstr::Call {
+            func,
+            base,
+            argc,
+            dst,
+        } => Instr::Call {
+            func,
+            base,
+            argc,
+            dst,
+            targs: Vec::new(),
+        },
+        CInstr::CallFast {
+            func,
+            base,
+            argc,
+            dst,
+            ..
+        } => Instr::Call {
+            func,
+            base: Reg(u32::from(base)),
+            argc,
+            dst: Reg(u32::from(dst)),
+            targs: Vec::new(),
+        },
+        CInstr::ReturnFast { src, .. } => Instr::Return { src },
+        CInstr::CallIndirect { base, argc, callee } => Instr::CallIndirect { base, argc, callee },
+        CInstr::Return { src } => Instr::Return { src },
+        CInstr::IntOpK { .. }
+        | CInstr::IntCmpKJf { .. }
+        | CInstr::IntCmpJf { .. }
+        | CInstr::Move2 { .. } => return None,
+        CInstr::General => return None,
+    })
+}
+
+/// One sample of every instruction variant at the operand extremes (zero and the representable maxima of every
+/// field), plus the variants whose lowering depends on a list (empty vs non-empty type arguments).
+fn samples() -> Vec<Instr> {
+    let mut v = Vec::new();
+    for r in [0u32, 1, u32::MAX - 1, u32::MAX] {
+        let (x, y, z) = (Reg(r), Reg(u32::MAX - r), Reg(r / 2));
+        let w = [0u16, u16::MAX][(r & 1) as usize];
+        v.extend([
+            Instr::LoadConst {
+                dst: x,
+                k: ConstIdx(u32::MAX - r),
+            },
+            Instr::Move { dst: x, src: y },
+            Instr::IntArith {
+                op: NumBinOp::Rem,
+                dst: x,
+                a: y,
+                b: z,
+            },
+            Instr::FloatArith {
+                op: NumBinOp::Div,
+                dst: x,
+                a: y,
+                b: z,
+            },
+            Instr::NegInt { dst: x, a: y },
+            Instr::NegFloat { dst: x, a: y },
+            Instr::Not { dst: x, a: y },
+            Instr::IntCmp {
+                op: CmpOp::Ge,
+                dst: x,
+                a: y,
+                b: z,
+            },
+            Instr::FloatCmp {
+                op: CmpOp::Ne,
+                dst: x,
+                a: y,
+                b: z,
+            },
+            Instr::BoolEq {
+                ne: r & 1 == 1,
+                dst: x,
+                a: y,
+                b: z,
+            },
+            Instr::Jump {
+                target: CodeOffset(r),
+            },
+            Instr::JumpIfFalse {
+                cond: x,
+                target: CodeOffset(u32::MAX - r),
+            },
+            Instr::GetField {
+                dst: x,
+                src: y,
+                field_idx: w,
+            },
+            Instr::SetField {
+                target: x,
+                field_idx: w,
+                value: y,
+            },
+            Instr::Call {
+                func: FuncIdx(r),
+                base: x,
+                argc: w,
+                dst: y,
+                targs: vec![],
+            },
+            Instr::CallIndirect {
+                base: x,
+                argc: w,
+                callee: y,
+            },
+            Instr::Return { src: None },
+            Instr::Return { src: Some(x) },
+        ]);
+    }
+    let t = TypeRef::Instance(0);
+    v.extend([
+        Instr::Call {
+            func: FuncIdx(0),
+            base: Reg(0),
+            argc: 0,
+            dst: Reg(0),
+            targs: vec![TypeExpr::Param(0)],
+        },
+        Instr::StrEq {
+            ne: false,
+            dst: Reg(0),
+            a: Reg(1),
+            b: Reg(2),
+        },
+        Instr::CallNative {
+            native: NativeIdx(0),
+            base: Reg(0),
+            argc: 1,
+            dst: Reg(0),
+        },
+        Instr::NewRecord {
+            dst: Reg(0),
+            ty: t,
+            field_regs: vec![Reg(1); 3],
+        },
+        Instr::NewEnum {
+            dst: Reg(0),
+            ty: t,
+            variant: 1,
+            arg_regs: vec![],
+        },
+        Instr::GetTag {
+            dst: Reg(0),
+            src: Reg(1),
+        },
+        Instr::GetPayload {
+            dst: Reg(0),
+            src: Reg(1),
+            variant: 0,
+            slot: 0,
+        },
+        Instr::MatchDispatch {
+            scrutinee: Reg(0),
+            arms: vec![(0, CodeOffset(1))],
+            default: CodeOffset(2),
+        },
+        Instr::CompositeEq {
+            ne: true,
+            dst: Reg(0),
+            a: Reg(1),
+            b: Reg(2),
+        },
+        Instr::ValueEq {
+            ne: false,
+            dst: Reg(0),
+            a: Reg(1),
+            b: Reg(2),
+        },
+        Instr::ValueCmp {
+            op: CmpOp::Lt,
+            dst: Reg(0),
+            a: Reg(1),
+            b: Reg(2),
+        },
+        Instr::MakeFunc {
+            dst: Reg(0),
+            func: FuncIdx(0),
+            targs: vec![],
+        },
+        Instr::MakeClosure {
+            dst: Reg(0),
+            func: FuncIdx(0),
+            targs: vec![],
+            caps: vec![Reg(1)],
+        },
+        Instr::GetCapture {
+            dst: Reg(0),
+            idx: 0,
+        },
+        Instr::CellNew {
+            dst: Reg(0),
+            src: Reg(1),
+            ty: t,
+        },
+        Instr::CellGet {
+            dst: Reg(0),
+            cell: Reg(1),
+        },
+        Instr::CellSet {
+            cell: Reg(0),
+            src: Reg(1),
+        },
+        Instr::LoadSelf { dst: Reg(0) },
+        Instr::CleanupPushClosure {
+            func: FuncIdx(0),
+            targs: vec![],
+            caps: vec![],
+        },
+        Instr::CleanupPushDispose {
+            handle: Reg(0),
+            ty: 0,
+        },
+        Instr::CleanupRun {
+            dst: Reg(0),
+            ctx: None,
+        },
+        Instr::ErrAppend {
+            dst: Reg(0),
+            primary: Reg(1),
+            secondary: Reg(2),
+        },
+    ]);
+    v
+}
+
+/// Every represented instruction round-trips exactly (no operand truncated or altered); everything else, including a
+/// direct call with type arguments, is `General` (the general dispatch reads the original).
+#[test]
+fn lowering_preserves_every_operand_and_marks_the_rest_general() {
+    let mut represented = 0;
+    for i in samples() {
+        let c = lower(&i);
+        match raise(&c) {
+            Some(back) => {
+                assert_eq!(back, i, "round trip of {i:?}");
+                represented += 1;
+            }
+            None => {
+                let generic_call = matches!(&i, Instr::Call { targs, .. } if !targs.is_empty());
+                let listed = !matches!(
+                    i,
+                    Instr::LoadConst { .. }
+                        | Instr::Move { .. }
+                        | Instr::IntArith { .. }
+                        | Instr::FloatArith { .. }
+                        | Instr::NegInt { .. }
+                        | Instr::NegFloat { .. }
+                        | Instr::Not { .. }
+                        | Instr::IntCmp { .. }
+                        | Instr::FloatCmp { .. }
+                        | Instr::BoolEq { .. }
+                        | Instr::Jump { .. }
+                        | Instr::JumpIfFalse { .. }
+                        | Instr::GetField { .. }
+                        | Instr::SetField { .. }
+                        | Instr::Call { .. }
+                        | Instr::CallIndirect { .. }
+                        | Instr::Return { .. }
+                );
+                assert!(generic_call || listed, "{i:?} must be represented");
+            }
+        }
+    }
+    assert_eq!(
+        represented,
+        4 * 18,
+        "every represented sample at every extreme"
+    );
+    assert_eq!(std::mem::size_of::<CInstr>(), 16);
+    assert!(std::mem::align_of::<CInstr>() <= 4);
+}
+
+fn module_of(lens: &[usize]) -> BytecodeModule {
+    let mut m = BytecodeModule::new();
+    for (k, &n) in lens.iter().enumerate() {
+        let mut f = FunctionChunk::new(format!("f{k}"), 0);
+        f.code = (0..n)
+            .map(|i| Instr::Jump {
+                target: CodeOffset(i as u32),
+            })
+            .collect();
+        m.functions.push(f);
+    }
+    m
+}
+
+/// One compact entry per pc in every function (empty functions included); the charge is exact: the limit equal to the
+/// charge builds, one byte less refuses with nothing retained and the running charge unchanged; the charge adds to what
+/// the run already charged; arithmetic overflow refuses.
+#[test]
+fn the_stream_has_one_entry_per_pc_and_is_charged_exactly_before_allocation() {
+    let m = module_of(&[3, 0, 1, 5]);
+    let need = 9 * 16 + 5 * 4;
+    let at = |max: u64, already: u64| {
+        let limits = Limits {
+            max_decoded_bytes: max,
+            ..Limits::default()
+        };
+        let mut charged = already;
+        (
+            CompactCode::build(&m, None, None, &limits, &mut charged),
+            charged,
+        )
+    };
+    let (ok, charged) = at(need, 0);
+    let c = ok.unwrap();
+    assert_eq!(charged, need);
+    for (f, n) in [(0u32, 3usize), (1, 0), (2, 1), (3, 5)] {
+        let s = c.of(f);
+        assert_eq!(s.len(), n);
+        assert!(s
+            .iter()
+            .zip(&m.functions[f as usize].code)
+            .all(|(ci, i)| *ci == lower(i)));
+    }
+    assert!(c.retained_bytes() >= need);
+    let (refused, charged) = at(need - 1, 0);
+    assert_eq!(
+        refused.unwrap_err(),
+        VmError::DecodedBytesExceeded { max: need - 1 }
+    );
+    assert_eq!(charged, 0, "nothing charged on refusal");
+    let (refused, charged) = at(need + 9, 10);
+    assert!(refused.is_err());
+    assert_eq!(charged, 10);
+    let (ok, charged) = at(need + 10, 10);
+    assert!(ok.is_ok());
+    assert_eq!(charged, need + 10);
+    let (refused, _) = at(u64::MAX, u64::MAX - 1);
+    assert!(refused.is_err(), "overflow of the running charge refuses");
+    assert_eq!(CompactCode::bytes_for(u64::MAX, 1), None);
+    assert_eq!(CompactCode::bytes_for(1, u64::MAX), None);
+    // An empty module: only the function index (one entry).
+    let (ok, charged) = {
+        let e = module_of(&[]);
+        let mut charged = 0;
+        (
+            CompactCode::build(&e, None, None, &Limits::default(), &mut charged),
+            charged,
+        )
+    };
+    assert!(ok.is_ok());
+    assert_eq!(charged, 4);
+}
+
+/// Derivation: parameters that may hold a reference are in the set; every destination of a non-inline instruction is (including an
+/// indirect call's argument base and a `LoadConst` of a string); inline-result destinations and a `LoadConst` of a
+/// non-string are not; instructions that write no register add nothing. Charge exact; one byte less refused.
+#[test]
+fn reference_register_sets_follow_the_written_value_kinds() {
+    use pura_bytecode::{Const, FunctionChunk, NumBinOp};
+    let r = Reg;
+    let mut m = BytecodeModule::new();
+    let ks = m.consts.intern(Const::Str("s".into()));
+    let ki = m.consts.intern(Const::Int(1));
+    let mut f = FunctionChunk::new("f", 2);
+    f.num_registers = 70;
+    // Parameter 0 may hold a reference (Str), parameter 1 is scalar (Int): only parameter 0 is a member.
+    f.params_ty = vec![
+        pura_bytecode::TypeExpr::Prim(pura_bytecode::PrimTy::Str),
+        pura_bytecode::TypeExpr::Prim(pura_bytecode::PrimTy::Int),
+    ];
+    f.code = vec![
+        Instr::LoadConst { dst: r(2), k: ki },
+        Instr::LoadConst { dst: r(3), k: ks },
+        Instr::IntArith {
+            op: NumBinOp::Add,
+            dst: r(4),
+            a: r(2),
+            b: r(2),
+        },
+        Instr::Move {
+            dst: r(5),
+            src: r(2),
+        },
+        Instr::CallIndirect {
+            base: r(66),
+            argc: 0,
+            callee: r(3),
+        },
+        Instr::GetTag {
+            dst: r(6),
+            src: r(3),
+        },
+        Instr::SetField {
+            target: r(7),
+            field_idx: 0,
+            value: r(3),
+        },
+        Instr::Return { src: None },
+    ];
+    m.functions.push(f);
+    let mut charged = 0;
+    let sets = RefSets::build(&m, &Limits::default(), &mut charged).unwrap();
+    let set = sets.of(0);
+    let members: Vec<u32> = (0..70).filter(|&x| set.contains(x)).collect();
+    assert_eq!(set.members_in(0, 70).collect::<Vec<_>>(), members);
+    assert_eq!(
+        set.members_in(4, 66).collect::<Vec<_>>(),
+        vec![5, 7],
+        "lo inclusive, hi exclusive"
+    );
+    assert_eq!(set.members_in(0, 2).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(
+        set.members_in(1, 2).count(),
+        0,
+        "the Int parameter is not a member"
+    );
+    assert_eq!(
+        members,
+        vec![0, 3, 5, 7, 66],
+        "Str param 0; string const 3; Move 5; SetField target 7 (copy-on-write); CallIndirect base 66"
+    );
+    assert_eq!(
+        charged,
+        5 * 4 + 2 * 8,
+        "5 listed registers (Str param 0; destinations 3, 5, 7, 66) + 2 entries"
+    );
+    let mut c = 0;
+    let tight = Limits {
+        max_decoded_bytes: 5 * 4 + 2 * 8 - 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        RefSets::build(&m, &tight, &mut c).unwrap_err(),
+        VmError::DecodedBytesExceeded {
+            max: 5 * 4 + 2 * 8 - 1
+        }
+    );
+    assert_eq!(c, 0, "a refusal charges nothing");
+}
+
+/// The classification covers every instruction variant (the same samples as the round-trip test): exactly the
+/// documented inline-result variants are inline, exactly the documented non-writing variants write nothing.
+#[test]
+fn every_instruction_variant_is_classified_for_reference_sets() {
+    let consts = pura_bytecode::ConstPool::default();
+    for i in samples() {
+        let got = written(&i, &consts);
+        let name = format!("{i:?}");
+        let name = name.split([' ', '{', '(']).next().unwrap();
+        let expect_inline = [
+            "IntArith",
+            "FloatArith",
+            "NegInt",
+            "NegFloat",
+            "Not",
+            "IntCmp",
+            "FloatCmp",
+            "BoolEq",
+            "StrEq",
+            "CompositeEq",
+            "ValueEq",
+            "ValueCmp",
+            "GetTag",
+        ];
+        let expect_none = [
+            "Jump",
+            "JumpIfFalse",
+            "Return",
+            "MatchDispatch",
+            "CellSet",
+            "CleanupPushClosure",
+            "CleanupPushDispose",
+        ];
+        match got {
+            None => assert!(expect_none.contains(&name), "{name} writes a register"),
+            Some((_, true)) => assert!(expect_inline.contains(&name), "{name} is not inline-only"),
+            Some((_, false)) => assert!(
+                !expect_inline.contains(&name) && !expect_none.contains(&name)
+                    || name == "LoadConst",
+                "{name}"
+            ),
+        }
+    }
+}
+
+/// A set's size follows the function's code — never register-index magnitudes or the declared frame size. Functions
+/// declaring 2^27 registers that write a heap value into register 2^27 - 1 cost one listed entry each; inline-only code
+/// costs none. Duplicates are kept once; scalar parameters are not listed.
+#[test]
+fn reference_sets_are_bounded_by_code_not_register_indices() {
+    use pura_bytecode::{Const, FunctionChunk};
+    let mut m = BytecodeModule::new();
+    let ki = m.consts.intern(Const::Int(1));
+    let top = Reg((1 << 27) - 1);
+    for k in 0..4 {
+        let mut f = FunctionChunk::new("huge", 1);
+        f.num_registers = 1 << 27;
+        f.code = if k % 2 == 0 {
+            vec![
+                Instr::Move {
+                    dst: top,
+                    src: Reg(0),
+                },
+                Instr::Move {
+                    dst: top,
+                    src: Reg(0),
+                },
+                Instr::Return { src: None },
+            ]
+        } else {
+            vec![
+                Instr::LoadConst { dst: top, k: ki },
+                Instr::Return { src: None },
+            ]
+        };
+        m.functions.push(f);
+    }
+    let mut charged = 0;
+    let sets = RefSets::build(&m, &Limits::default(), &mut charged).unwrap();
+    assert_eq!(
+        charged,
+        4 * 4 + 5 * 8,
+        "4 destinations counted before dedup (Int params unlisted) + 5 entries"
+    );
+    let s0 = sets.of(0);
+    // The Int parameter is not listed; the destination is deduplicated.
+    assert_eq!((s0.params, s0.listed), (0, &[top.0][..]), "deduplicated");
+    assert!(!s0.contains(0) && s0.contains(top.0) && !s0.contains(1) && !s0.contains(top.0 - 1));
+    assert_eq!(s0.members_in(1, 1 << 27).collect::<Vec<_>>(), vec![top.0]);
+    assert_eq!(s0.members_in(top.0, top.0).count(), 0, "empty range");
+    let s1 = sets.of(1);
+    assert_eq!(
+        (s1.params, s1.listed.len()),
+        (0, 0),
+        "inline-only code with an Int parameter lists nothing"
+    );
+}
+
+/// A direct call of a non-generic function declaring a scalar return writes an inline value (not listed); a call
+/// of a function returning a string does (listed).
+#[test]
+fn scalar_returning_calls_are_inline_writes() {
+    use pura_bytecode::{FunctionChunk, PrimTy, TypeExpr};
+    let r = Reg;
+    let mut m = BytecodeModule::new();
+    let call = |func, dst| Instr::Call {
+        func: FuncIdx(func),
+        base: r(3),
+        argc: 0,
+        dst: r(dst),
+        targs: vec![],
+    };
+    let mut caller = FunctionChunk::new("caller", 0);
+    caller.num_registers = 4;
+    caller.code = vec![call(1, 1), call(2, 2), Instr::Return { src: None }];
+    let mut int_fn = FunctionChunk::new("i", 0);
+    int_fn.ret_ty = TypeExpr::Prim(PrimTy::Int);
+    let mut str_fn = FunctionChunk::new("s", 0);
+    str_fn.ret_ty = TypeExpr::Prim(PrimTy::Str);
+    m.functions = vec![caller, int_fn, str_fn];
+    let mut c = 0;
+    let sets = RefSets::build(&m, &Limits::default(), &mut c).unwrap();
+    assert_eq!(
+        sets.of(0).listed,
+        &[2],
+        "Int-returning call's dst not listed; Str-returning call's dst listed"
+    );
+}
+
+/// The residue flag at its boundaries — window ending exactly at the caller's end vs one past it,
+/// a set member at the first / last residue register vs just outside, argument registers excluded, unknown set.
+#[test]
+fn residue_flag_boundaries() {
+    let set = |params: u32, listed: &'static [u32]| Some(RefSet { params, listed });
+    // Caller has 10 registers; call at base 4 with 2 arguments into a 6-register callee: window [4, 10), residues [6, 10).
+    assert!(
+        !residues_flag(10, 4, 2, 6, set(0, &[])),
+        "empty set, window inside"
+    );
+    assert!(
+        !residues_flag(10, 4, 2, 7, set(0, &[])),
+        "past the caller's end: decided at run time"
+    );
+    assert!(
+        residues_flag(10, 4, 2, 6, set(0, &[6])),
+        "member at the first residue register"
+    );
+    assert!(
+        residues_flag(10, 4, 2, 6, set(0, &[9])),
+        "member at the last residue register"
+    );
+    assert!(
+        !residues_flag(10, 4, 2, 6, set(0, &[5])),
+        "argument register is not a residue"
+    );
+    assert!(
+        !residues_flag(10, 4, 2, 6, set(0, &[3, 10])),
+        "members outside the range"
+    );
+    assert!(
+        residues_flag(10, 4, 2, 6, set(7, &[])),
+        "parameter prefix covering the range"
+    );
+    assert!(residues_flag(10, 4, 2, 6, None), "unknown set");
+    assert!(
+        !residues_flag(10, 4, 6, 6, set(0, &[])),
+        "no residue range at all"
+    );
+    assert!(
+        !residues_flag(10, 4, 2, 9, set(0, &[10, 12])),
+        "members past the caller's window are clipped (decided at run time)"
+    );
+    assert!(
+        residues_flag(10, 4, 2, 9, set(0, &[9])),
+        "member inside the clipped range"
+    );
+}

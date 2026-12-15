@@ -1,0 +1,347 @@
+//! The call-scoped native context: the run's heap is private to this module, so native
+//! implementations (in the parent module) read their arguments only through read-only views and construct results only
+//! through the typed constructors below; every constructor is an integrity check point.
+
+use std::io::Write;
+use std::rc::Rc;
+
+use pura_bytecode::{ClosedArg, ClosedEntry, PrimTy, TypeDef};
+
+use super::NativeFailure;
+use crate::limits::Limits;
+use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
+use pura_bytecode::ValTy;
+
+use crate::value::{alloc_or_release, HObj, Heap, Value};
+
+/// The execution context of one native call (v6): the module's type tables, the output sink, the native's return
+/// type resolved for this module, the run's handle table, the limits and the step counter (natives with
+/// data-dependent work precharge it under a finite step policy).
+pub struct NativeCtx<'a> {
+    /// The module's type tables (private: `wrap` validates against them; a native cannot redirect them).
+    type_defs: &'a [TypeDef],
+    instances: &'a [ClosedEntry],
+    // Private: a native cannot repoint these; it reaches the output by reference, the handle table only
+    // through reserve/rollback/occupy/state (never the table itself), the step counter only through a charge-only view.
+    out: &'a mut dyn Write,
+    handles: &'a mut HandleTable,
+    limits: &'a Limits,
+    steps: &'a mut u64,
+    /// For a disposer call: the resource state the VM released from the handle table before the call (`None` when the
+    /// handle was already stale). A disposer reaches its resource only through this, so it is released at most once.
+    disposing: Option<Box<dyn std::any::Any>>,
+    /// The run's heap: natives read arguments and construct results only through it (typed construction).
+    heap: &'a mut Heap,
+    /// The authoritative declared return type (private: construction and the return check use it, so a native cannot
+    /// forge what it is checked against; natives read it through `declared_ret()`).
+    declared_ret: ValTy,
+    /// The handle table's occupancy count when this call began: only handles issued during the call are freed when a
+    /// result is rejected (an argument handle the program still holds is never freed).
+    handle_epoch: u64,
+}
+
+impl<'a> NativeCtx<'a> {
+    /// The instance id `wrap` may build for `variant` with a payload of type `payload` (`None`: no payload), or `None`
+    /// when the declared return type is not an intrinsic enum instance, the variant does not exist, the payload's
+    /// presence does not match the variant, or its type is not the instantiated payload type. O(1).
+    fn wrap_target(&self, variant: u32, payload: Option<ValTy>) -> Option<u32> {
+        let ValTy::Composite(type_idx) = self.declared_ret else {
+            return None;
+        };
+        let inst = self.instances.get(type_idx as usize)?.as_instance()?;
+        let TypeDef::Enum {
+            variants,
+            intrinsic: Some(_),
+            ..
+        } = self.type_defs.get(inst.base as usize)?
+        else {
+            return None;
+        };
+        let v = variants.get(variant as usize)?;
+        match (v.payloads.as_slice(), payload) {
+            ([], None) => Some(type_idx),
+            ([pura_bytecode::TypeExpr::Param(k)], Some(found)) => {
+                let want = match inst.args.get(usize::from(*k))? {
+                    ClosedArg::Prim(p) => prim_ty(*p),
+                    ClosedArg::Ref(id) => match self.instances.get(*id as usize)? {
+                        ClosedEntry::Instance(_) => ValTy::Composite(*id),
+                        ClosedEntry::Func(_) => ValTy::Func(*id),
+                    },
+                };
+                (want == found).then_some(type_idx)
+            }
+            _ => None,
+        }
+    }
+
+    /// The context of one native call (built by the interpreter for each call).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        type_defs: &'a [TypeDef],
+        instances: &'a [ClosedEntry],
+        out: &'a mut dyn Write,
+        ret: ValTy,
+        handles: &'a mut HandleTable,
+        limits: &'a Limits,
+        steps: &'a mut u64,
+        disposing: Option<Box<dyn std::any::Any>>,
+        heap: &'a mut Heap,
+    ) -> Self {
+        NativeCtx {
+            type_defs,
+            instances,
+            out,
+            declared_ret: ret,
+            handle_epoch: handles.epoch(),
+            handles,
+            limits,
+            steps,
+            disposing,
+            heap,
+        }
+    }
+
+    /// The authoritative declared return type (what the interpreter checks the result against).
+    #[must_use]
+    pub(crate) fn declared_ret(&self) -> ValTy {
+        self.declared_ret
+    }
+
+    /// Read-only view of the run's heap (call-scoped): argument inspection and formatting. A view cannot be held
+    /// across a construction (the borrow checker forbids it), so a native copies out what it needs first.
+    #[must_use]
+    pub(crate) fn view(&self) -> &Heap {
+        self.heap
+    }
+
+    /// The parts `print` needs together: type tables, output, a step charger (charge-only: the counter itself is never
+    /// exposed, so a native cannot reset it) and a heap view.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn print_parts(
+        &mut self,
+    ) -> (
+        &[TypeDef],
+        &[ClosedEntry],
+        &mut dyn Write,
+        StepCharger<'_>,
+        &Heap,
+    ) {
+        (
+            self.type_defs,
+            self.instances,
+            &mut *self.out,
+            StepCharger {
+                steps: &mut *self.steps,
+                limits: self.limits,
+            },
+            &*self.heap,
+        )
+    }
+
+    /// The run's output sink.
+    pub(crate) fn out(&mut self) -> &mut dyn Write {
+        &mut *self.out
+    }
+
+    /// Reserves a resource-handle slot (the table itself is never exposed: a native cannot replace or reset it).
+    ///
+    /// # Errors
+    /// The table's own refusal (exhaustion).
+    pub(crate) fn handle_reserve(&mut self) -> Result<Reservation, HandleFault> {
+        self.handles.reserve()
+    }
+
+    /// Returns an unused reservation.
+    pub(crate) fn handle_rollback(&mut self, r: Reservation) {
+        self.handles.rollback(r);
+    }
+
+    /// Occupies a reserved slot with a resource state.
+    pub(crate) fn handle_occupy(
+        &mut self,
+        r: Reservation,
+        ty: u16,
+        state: Box<dyn std::any::Any>,
+    ) -> Handle {
+        self.handles.occupy(r, ty, state)
+    }
+
+    /// The live resource state of `h`.
+    ///
+    /// # Errors
+    /// A stale or foreign handle.
+    pub(crate) fn handle_state(
+        &mut self,
+        h: Handle,
+    ) -> Result<&mut Box<dyn std::any::Any>, HandleFault> {
+        self.handles.get_mut(h)
+    }
+
+    /// The run's limits.
+    #[must_use]
+    #[allow(dead_code)] // for natives that need the run's limits
+    pub(crate) fn limits(&self) -> &Limits {
+        self.limits
+    }
+
+    /// Whether this is a disposer call that still holds its resource state.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn is_disposing(&self) -> bool {
+        self.disposing.is_some()
+    }
+
+    /// For a disposer call: the resource state released before the call, by reference.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn disposing_state(&self) -> Option<&dyn std::any::Any> {
+        self.disposing.as_deref()
+    }
+
+    /// For a disposer call: takes the resource state released before the call (at most once).
+    pub(crate) fn take_disposing(&mut self) -> Option<Box<dyn std::any::Any>> {
+        self.disposing.take()
+    }
+
+    /// Test-only: the context's heap, to build a nested context over the same heap.
+    #[cfg(test)]
+    pub(crate) fn heap_for_test(&mut self) -> &mut Heap {
+        self.heap
+    }
+
+    /// Ends ownership of a value the native produced but does not return: heap references are released through the
+    /// heap; a resource handle's table slot is freed and its state dropped (as run-end teardown would, but now), so a
+    /// rejected result never leaves an occupied, unreachable slot. Only a handle issued during this call is
+    /// freed: a pre-existing handle (e.g. an argument echoed back) may still be held by the program and is left alone; a
+    /// stale handle frees nothing.
+    pub(crate) fn discard(&mut self, v: Value) {
+        if let Value::Handle(h) = v {
+            self.handles.release_if_issued_since(h, self.handle_epoch);
+        } else {
+            v.release(self.heap);
+        }
+    }
+    /// A value of the resolved intrinsic `Option`/`Result` return type: `variant` with `payload` (if any).
+    pub(super) fn wrap(
+        &mut self,
+        variant: u32,
+        payload: Option<Value>,
+    ) -> Result<Value, NativeFailure> {
+        // Every native heap operation is an integrity check point, centrally here as in `alloc`.
+        if self.heap.fault() {
+            if let Some(p) = payload {
+                self.discard(p);
+            }
+            return Err(NativeFailure::HeapIntegrity);
+        }
+        // The declared intrinsic `Option`/`Result` instance: the variant must exist, the payload must be present
+        // exactly when the variant has one, and its type must be the instance's argument for that payload (the
+        // verifier fixes intrinsic payloads to `Param(k)`). Every rejection releases the payload (no leak).
+        let expected = self.declared_ret;
+        let found = match &payload {
+            None => ValTy::Unit,
+            Some(p) => match p.ty(self.heap) {
+                Ok(t) => t,
+                Err(_) => {
+                    if let Some(p) = payload {
+                        p.release(self.heap);
+                    }
+                    return Err(NativeFailure::HeapIntegrity);
+                }
+            },
+        };
+        let Some(type_idx) = self.wrap_target(variant, payload.as_ref().map(|_| found)) else {
+            if let Some(p) = payload {
+                self.discard(p);
+            }
+            return Err(NativeFailure::ReturnContract { expected, found });
+        };
+        let mut fields = Vec::new();
+        if fields
+            .try_reserve_exact(usize::from(payload.is_some()))
+            .is_err()
+        {
+            if let Some(p) = payload {
+                self.discard(p);
+            }
+            return Err(NativeFailure::HeapStorage);
+        }
+        // A resource-handle payload is inline (the heap does not own it): on allocation failure its table slot is
+        // freed here, so a rejected result never leaves an occupied, unreachable slot.
+        let handle = match payload {
+            Some(Value::Handle(h)) => Some(h),
+            _ => None,
+        };
+        fields.extend(payload);
+        alloc_or_release(
+            self.heap,
+            HObj::Comp {
+                type_idx,
+                variant,
+                fields,
+            },
+        )
+        .map_err(|e| {
+            if let Some(h) = handle {
+                self.handles.release_if_issued_since(h, self.handle_epoch);
+            }
+            NativeFailure::from_heap(e)
+        })
+    }
+
+    /// A new string (typed constructor of the native surface).
+    pub(crate) fn new_str(&mut self, s: Rc<str>) -> Result<Value, NativeFailure> {
+        self.alloc(HObj::Str(s))
+    }
+
+    /// A new `Error` value from an immutable error payload (typed constructor of the native surface).
+    pub(crate) fn new_error_obj(&mut self, e: Rc<ErrorObj>) -> Result<Value, NativeFailure> {
+        self.alloc(HObj::Error(e))
+    }
+
+    /// A new heap object. Private to this module: native implementations construct only through the typed
+    /// constructors above (`new_str`, `new_error_obj`, `new_error`, `wrap`), so closures, cells and arbitrary composites
+    /// are not constructible by natives, enforced by module privacy.
+    fn alloc(&mut self, payload: HObj) -> Result<Value, NativeFailure> {
+        // Every native heap operation is an integrity check point.
+        if self.heap.fault() {
+            crate::rheap::Payload::release_children(payload, &mut |h| self.heap.release(h));
+            return Err(NativeFailure::HeapIntegrity);
+        }
+        alloc_or_release(self.heap, payload).map_err(NativeFailure::from_heap)
+    }
+
+    /// A new `Error` value with `msg`.
+    pub(super) fn new_error(&mut self, msg: &str) -> Result<Value, NativeFailure> {
+        self.alloc(HObj::Error(Rc::new(ErrorObj::new(Rc::from(msg)))))
+    }
+}
+
+/// The runtime type of a primitive closed argument (the verifier's mapping).
+fn prim_ty(p: PrimTy) -> ValTy {
+    match p {
+        PrimTy::Unit => ValTy::Unit,
+        PrimTy::Bool => ValTy::Bool,
+        PrimTy::Int => ValTy::Int,
+        PrimTy::Float => ValTy::Float,
+        PrimTy::Str => ValTy::Str,
+        PrimTy::Error => ValTy::Error,
+        PrimTy::Handle(id) => ValTy::Handle(id),
+    }
+}
+
+/// A charge-only view of the run's step counter (`print`'s data-dependent precharge).
+pub(super) struct StepCharger<'s> {
+    steps: &'s mut u64,
+    limits: &'s Limits,
+}
+
+impl StepCharger<'_> {
+    /// Charges `n` steps under the run's policy.
+    ///
+    /// # Errors
+    /// The step budget is exhausted.
+    pub(super) fn charge(&mut self, n: u64) -> Result<(), NativeFailure> {
+        crate::exec::charge_steps(self.steps, self.limits, n).map_err(|_| NativeFailure::StepBudget)
+    }
+}

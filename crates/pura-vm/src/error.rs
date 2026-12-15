@@ -23,6 +23,28 @@ pub enum VmError {
     CallDepthExceeded { max: u32 },
     /// The aggregate register count across all active frames would exceed the allowed total.
     TotalFrameRegistersExceeded { max: u64 },
+    /// The run's register storage could not be grown to hold an admitted frame (the host refused the memory): not a
+    /// logical limit of the program, an allocation failure of the host. `requested_slots` is the capacity asked for.
+    RegisterStorageUnavailable { requested_slots: u64 },
+    /// The run's frame records could not be grown for an admitted call (the host refused the memory): an allocation
+    /// failure of the host, not the call-depth limit. `requested_frames` is the capacity asked for.
+    CallStackUnavailable { requested_frames: u64 },
+    /// The run's object heap could not grow (the host refused the memory for its slot table, bitmaps or floors, or for
+    /// an object payload), or the run's per-run program data (constant table, internal instruction stream) could not be
+    /// allocated: an allocation failure of the host.
+    HeapStorageUnavailable,
+    /// The configured live-object limit (`max_objects`) would be exceeded, or the heap's index space is exhausted.
+    ObjectLimitExceeded { max: u32 },
+    /// The configured heap payload-byte limit (`max_heap_bytes`) would be exceeded.
+    HeapBytesExceeded { max: u64 },
+    /// The configured per-run decoded program limit (`max_decoded_bytes`) would be exceeded (checked before the data
+    /// is built, after the entry frame's admission).
+    DecodedBytesExceeded { max: u64 },
+    /// The process has used all 2^32 heap identities; a new run cannot start (controlled refusal, never reuse).
+    HeapIdentityExhausted,
+    /// A stale or foreign heap reference was used, or a reference count would underflow or overflow (defense in
+    /// depth: impossible for verified code; integrity fault, no cleanup runs).
+    HeapIntegrity,
     /// The instruction-step budget was exhausted (e.g. a non-terminating loop under a budget).
     StepBudgetExceeded { max: u64 },
     /// A register read found an uninitialized slot (defense in depth; the verifier forbids this on
@@ -262,6 +284,13 @@ impl VmError {
             E::StepBudgetExceeded { .. }
             | E::CallDepthExceeded { .. }
             | E::TotalFrameRegistersExceeded { .. }
+            | E::RegisterStorageUnavailable { .. }
+            | E::CallStackUnavailable { .. }
+            | E::HeapStorageUnavailable
+            | E::ObjectLimitExceeded { .. }
+            | E::HeapBytesExceeded { .. }
+            | E::DecodedBytesExceeded { .. }
+            | E::HeapIdentityExhausted
             | E::FrameTooLarge { .. }
             | E::ResolveLimitExceeded { .. }
             | E::CleanupEntriesExceeded { .. }
@@ -286,7 +315,24 @@ impl VmError {
             | E::NotYetImplemented { .. }
             | E::UnsupportedLimit { .. }
             | E::NativeArgumentContract { .. }
-            | E::CleanupStructure { .. } => TerminationClass::Integrity,
+            | E::CleanupStructure { .. }
+            | E::HeapIntegrity => TerminationClass::Integrity,
+        }
+    }
+
+    /// The error for a refused heap operation.
+    pub(crate) fn from_heap(e: crate::value::HeapError, limits: &crate::limits::Limits) -> VmError {
+        use crate::value::HeapError as H;
+        match e {
+            H::ObjectLimit => VmError::ObjectLimitExceeded {
+                max: limits.max_objects,
+            },
+            H::ByteLimit => VmError::HeapBytesExceeded {
+                max: limits.max_heap_bytes,
+            },
+            H::Storage => VmError::HeapStorageUnavailable,
+            H::BrandsExhausted => VmError::HeapIdentityExhausted,
+            H::Integrity | H::CountOverflow => VmError::HeapIntegrity,
         }
     }
 }
@@ -323,6 +369,22 @@ impl fmt::Display for VmError {
             E::TotalFrameRegistersExceeded { max } => {
                 write!(f, "aggregate active registers exceeded the limit of {max}")
             }
+            E::RegisterStorageUnavailable { requested_slots } => write!(
+                f,
+                "register storage of {requested_slots} slots could not be allocated"
+            ),
+            E::CallStackUnavailable { requested_frames } => write!(
+                f,
+                "call stack of {requested_frames} frames could not be allocated"
+            ),
+            E::HeapStorageUnavailable => write!(f, "the object heap could not be grown"),
+            E::ObjectLimitExceeded { max } => write!(f, "live objects exceeded the limit of {max}"),
+            E::HeapBytesExceeded { max } => write!(f, "object payload bytes exceeded the limit of {max}"),
+            E::DecodedBytesExceeded { max } => {
+                write!(f, "decoded program data exceeded the limit of {max} bytes")
+            }
+            E::HeapIdentityExhausted => write!(f, "heap identities exhausted; no further run can start"),
+            E::HeapIntegrity => write!(f, "heap integrity violation (stale or foreign reference)"),
             E::StepBudgetExceeded { max } => write!(f, "instruction budget of {max} exhausted"),
             E::UninitializedRegister { func, pc, reg } => write!(
                 f,
@@ -503,6 +565,12 @@ mod tests {
             },
             VmError::CallDepthExceeded { max: 8 },
             VmError::TotalFrameRegistersExceeded { max: 100 },
+            VmError::RegisterStorageUnavailable {
+                requested_slots: 2048,
+            },
+            VmError::CallStackUnavailable {
+                requested_frames: 128,
+            },
             VmError::StepBudgetExceeded { max: 10 },
             VmError::UninitializedRegister {
                 func: 0,
@@ -584,5 +652,18 @@ mod tests {
         assert!(all
             .iter()
             .any(|e| e.to_string().contains("aggregate active registers")));
+    }
+
+    #[test]
+    fn register_storage_failure_is_a_resource_limit_distinct_from_the_register_limit() {
+        let e = VmError::RegisterStorageUnavailable {
+            requested_slots: 4096,
+        };
+        assert_eq!(e.class(), TerminationClass::ResourceLimit);
+        assert_ne!(e, VmError::TotalFrameRegistersExceeded { max: 4096 });
+        assert_eq!(
+            e.to_string(),
+            "register storage of 4096 slots could not be allocated"
+        );
     }
 }

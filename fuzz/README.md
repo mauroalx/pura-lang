@@ -30,12 +30,12 @@ bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so t
 check. The fuzzer's expanded working corpus (`corpus/`) is regenerable and git-ignored; `seeds/` is the
 reproducible starting point.
 
-### Format-v6 bytecode corpus (generated, not stored)
+### Format-v7 bytecode corpus (generated, not stored)
 
-Seeds that reach v6 decoding, verification and execution are generated from public conformance programs
+Seeds that reach v7 decoding, verification and execution are generated from public conformance programs
 by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
-in its `corpus.rs` with the production pipeline and writes `v6_<name>.bc`. Generation is deterministic,
-so no binary seed is stored: `seeds/v6-corpus.sha256` is the manifest of the expected files. The seeds are compiled
+in its `corpus.rs` with the production pipeline and writes `v7_<name>.bc`. Generation is deterministic,
+so no binary seed is stored: `seeds/v7-corpus.sha256` is the manifest of the expected files. The seeds are compiled
 bytecode, so their hashes change whenever code generation changes: regenerate the manifest with the commands below
 in the same change. The
 `fuzz_seed_corpus` integration test checks that the generation is deterministic, that the manifest lists
@@ -47,26 +47,34 @@ arguments, verifier rejection and execution, and the v6 error and cleanup paths 
 `CleanupPushDispose`, `CleanupRun` with and without context, `ErrAppend`, intrinsic definitions and handle leaves; the
 programs under `conformance/resources/` are compiled against the conformance native catalog).
 
-The same example also writes hand-constructed **malformed and boundary seeds** (`v6m_<family>.bc`), each with a
+The same example also writes hand-constructed **malformed and boundary seeds** (`v7m_<family>.bc`), each with a
 required outcome checked by `fuzz_seed_corpus`: an invalid function kind or capture-slot kind byte, a plain function
 with captures, `MakeClosure` on a plain function, a direct `Call` of a closure body, `MakeFunc` of a closure body,
 `GetCapture` outside a closure, cell misuse (a cell used as a value or placed in a value slot), a cell of function
 type or of a closed instance with a function argument, an open entry in a non-generic function's type table, function-type confusion (`CallIndirect` on an `Int`, a
-construction naming a function type), type expressions at exactly the node budget and one node over, and a shared
-closed function-type DAG at the depth limit.
+construction naming a function type), type expressions at exactly the node budget and one node over, a shared
+closed function-type DAG at the depth limit, and the v7 calling convention (a read of a register invalidated by a
+call's argument window is rejected with `ReadAfterCallWindow`; the call's result register in the window is valid).
 
 ```
 # from the repository root
-cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v6
-(cd fuzz/corpus/v6 && sha256sum -c ../../seeds/v6-corpus.sha256)
-# then pass fuzz/corpus/v6 as an extra corpus directory to decode, verify or exec
+cargo run -p pura-cli --example fuzz_seeds -- fuzz/corpus/v7
+(cd fuzz/corpus/v7 && sha256sum -c ../../seeds/v7-corpus.sha256)
+# then pass fuzz/corpus/v7 as an extra corpus directory to decode, verify or exec
 ```
 
-### Format-v4 and format-v5 rejection seeds (stored)
+The `fuzz_seed_corpus` test also checks every generated seed against its manifest **digest** (and every retained
+rejection seed against its manifest), with a test-only SHA-256 pinned by the FIPS 180-4 examples, so a lowering change
+that alters seed bytes without regenerating the manifest fails the ordinary test run; the manual `sha256sum -c` above
+remains available for the written files.
+
+### Format-v4, v5 and v6 rejection seeds (stored)
 
 The previous generated corpora are kept as hex text (`<seed>.bc.hex`), each with its original manifest over
-the binary files: format v4 in `seeds/v4-rejection/` (`v4-corpus.sha256`) and the format-v5 program seeds in
-`seeds/v5-rejection/` (`v5-corpus.sha256`). The active pipeline accepts only format v6, so these seeds
+the binary files: format v4 in `seeds/v4-rejection/` (`v4-corpus.sha256`), the format-v5 program seeds in
+`seeds/v5-rejection/` (`v5-corpus.sha256`) and the format-v6 program seeds in `seeds/v6-rejection/`
+(`v6-corpus.sha256`). The active pipeline accepts only format v7 (a v6 module is never reinterpreted under v7's
+calling convention), so these seeds
 exercise the version check; the `fuzz_seed_corpus` test asserts that every one of them is rejected with
 `UnsupportedVersion` carrying its exact found version.
 
@@ -74,7 +82,7 @@ exercise the version check; the `fuzz_seed_corpus` test asserts that every one o
 mkdir -p fuzz/corpus/v4-rejection
 for f in fuzz/seeds/v4-rejection/*.hex; do xxd -r -p "$f" > "fuzz/corpus/v4-rejection/$(basename "$f" .hex)"; done
 (cd fuzz/corpus/v4-rejection && sha256sum -c ../../seeds/v4-rejection/v4-corpus.sha256)
-# the same for v5: replace v4 with v5 in the three lines above
+# the same for v5 and v6: replace v4 with v5 or v6 in the three lines above
 ```
 
 ## Reproduction

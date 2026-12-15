@@ -106,6 +106,8 @@ pub enum DecodeError {
     UnsupportedVersion { found: u16, expected: u16 },
     /// The input ended while more bytes were expected (truncated).
     UnexpectedEof,
+    /// The host refused memory the decoder needed (a fallible reservation failed); not a format or limit violation.
+    StorageUnavailable { what: &'static str },
     /// An unknown instruction opcode byte.
     BadOpcode(u8),
     /// An out-of-range tag for a small enum (named by `what`).
@@ -189,7 +191,8 @@ pub struct DecodeLimits {
     pub max_constants: u32,
     /// Maximum number of functions.
     pub max_functions: u32,
-    /// Maximum instructions per function.
+    /// Maximum instructions per function. Independently, the module's total instructions are admitted against the
+    /// supported module-wide cap (2^22) before each function's code is allocated.
     pub max_code_len: u32,
     /// Maximum length of a single string (name or string constant).
     pub max_string_len: u32,
@@ -279,6 +282,9 @@ impl fmt::Display for DecodeError {
                 )
             }
             DecodeError::UnexpectedEof => write!(f, "unexpected end of input (truncated)"),
+            DecodeError::StorageUnavailable { what } => {
+                write!(f, "the host could not provide memory for the {what}")
+            }
             DecodeError::BadOpcode(op) => write!(f, "unknown opcode {op}"),
             DecodeError::BadTag { what, value } => write!(f, "invalid {what} tag {value}"),
             DecodeError::BadTypeDefKind { kind } => {
@@ -613,6 +619,11 @@ impl<'a> Reader<'a> {
     }
     fn at_end(&self) -> bool {
         self.pos == self.buf.len()
+    }
+
+    /// Input bytes not yet consumed.
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
     }
 }
 
@@ -1405,8 +1416,18 @@ pub fn decode_with_limits(
         });
     }
     let mut functions = Vec::new();
+    // Aggregate decoded-instruction admission: the running total across all functions is checked
+    // against the supported module-wide cap before each function's code is allocated, so the post-decode verifier is
+    // not the only protection against decoder allocation.
+    let mut total_code: u64 = 0;
     for _ in 0..n_funcs {
-        functions.push(dec_function(&mut r, limits, &mut total_str, &mut acct)?);
+        functions.push(dec_function(
+            &mut r,
+            limits,
+            &mut total_str,
+            &mut acct,
+            &mut total_code,
+        )?);
     }
 
     if !r.at_end() {
@@ -1626,6 +1647,16 @@ fn dec_closed_arg(
 /// The wire tag of a handle leaf (v6), followed by its `u16` handle-type id.
 const HANDLE_TAG: u8 = 0x0B;
 
+/// The smallest encoded instruction (opcode byte + at least one operand byte: `Return` without a value is 2 bytes); used
+/// to bound a function's code reservation by the input actually present.
+const MIN_INSTR_BYTES: usize = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the next function-code reservation behaves as a host allocation failure.
+    static FAIL_CODE_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The smallest L10 charge of a closed-table entry's header (a function type's kind byte + `u16 n_params`); the
 /// declared table count is pre-bounded by the remaining L10 budget divided by it.
 pub(crate) const MIN_CLOSED_ENTRY_META: u64 = 3;
@@ -1804,6 +1835,7 @@ fn dec_function(
     limits: &DecodeLimits,
     total: &mut u64,
     acct: &mut GenAcct,
+    total_code: &mut u64,
 ) -> Result<FunctionChunk, DecodeError> {
     let name = dec_string_limited(r, limits, total)?;
     let arity = r.u16()?;
@@ -1872,8 +1904,29 @@ fn dec_function(
             what: "code length",
         });
     }
+    // Checked aggregate admission before allocation (decode-stage refusal of a module over the supported total).
+    let running = total_code
+        .checked_add(u64::from(n_code))
+        .filter(|t| *t <= crate::verify::MAX_SUPPORTED_TOTAL_INSTRUCTIONS)
+        .ok_or(DecodeError::LimitExceeded {
+            what: "total instructions",
+        })?;
+    *total_code = running;
     let n_code = n_code as usize;
+    // Fallible reservation proportional to the input actually present: every encoded instruction takes at least
+    // `MIN_INSTR_BYTES`, so at most `remaining / MIN_INSTR_BYTES` can follow — a tiny input declaring a huge length
+    // never reserves storage out of proportion to it. (Requested capacity only; the allocator may provide more.)
     let mut code = Vec::new();
+    #[cfg(test)]
+    if FAIL_CODE_RESERVE.with(|f| f.replace(false)) {
+        return Err(DecodeError::StorageUnavailable {
+            what: "code storage",
+        });
+    }
+    code.try_reserve_exact(n_code.min(r.remaining() / MIN_INSTR_BYTES))
+        .map_err(|_| DecodeError::StorageUnavailable {
+            what: "code storage",
+        })?;
     for _ in 0..n_code {
         code.push(dec_instr(r, acct)?);
     }
@@ -2721,11 +2774,11 @@ mod tests {
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // v5 layout, hand-derived from the format (NOT the encoder):
-        // MAGIC + version(5) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
+        // v7 header and section layout (unchanged since v5), hand-derived from the format (NOT the encoder):
+        // MAGIC + version(7) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x06, 0x00, // format version = 6 (u16 LE)
+            0x07, 0x00, // format version = 7 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
@@ -2753,7 +2806,7 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x06, 0x00, // version 6 (errors and resources)
+            0x07, 0x00, // version 7 (overlapping call windows; layout as v6)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2848,6 +2901,131 @@ mod tests {
                 what: "function count"
             }
         );
+    }
+
+    /// One function header (plain, arity 0, `Unit` return, no captures/type exprs) declaring `n_code` instructions,
+    /// followed by `present` `Return { src: None }` instructions.
+    fn func_header(w: &mut Writer, n_code: u32, present: u32) {
+        w.bytes(b"f", "test").unwrap();
+        w.u16(0); // arity
+        w.u32(1); // num_registers
+        w.u8(0); // kind = plain
+        w.u16(0); // n_generic_params
+        w.u8(0); // ret_ty = Unit
+        w.u16(0); // n_captures
+        w.u32(0); // n_type_exprs
+        w.u32(n_code);
+        let one = {
+            let mut m = BytecodeModule::new();
+            let mut f = crate::FunctionChunk::new("f", 0);
+            f.num_registers = 1;
+            f.code = vec![Instr::Return { src: None }];
+            m.functions.push(f);
+            let b = encode(&m).unwrap();
+            b[b.len() - 2..].to_vec()
+        };
+        for _ in 0..present {
+            w.out.extend_from_slice(&one);
+        }
+    }
+
+    fn module_header(n_funcs: u32) -> Writer {
+        let mut w = Writer::default();
+        w.out.extend_from_slice(&MAGIC);
+        w.u16(BYTECODE_FORMAT_VERSION);
+        w.u32(0); // n_consts
+        w.u32(0); // n_typedefs
+        w.u32(0); // n_closed
+        w.u32(n_funcs);
+        w
+    }
+
+    /// Decoder containment: the module-wide decoded-instruction total is admitted against the
+    /// supported cap (2^22) before each function's code is allocated. Exactly at the cap the declaration is admitted
+    /// (the truncated input then fails at the first missing instruction — `UnexpectedEof`, proving admission passed);
+    /// one more is refused at decode stage before any instruction is read or allocated, including across functions.
+    #[test]
+    fn aggregate_decoded_instructions_are_admitted_before_allocation() {
+        let cap = u32::try_from(crate::verify::MAX_SUPPORTED_TOTAL_INSTRUCTIONS).unwrap();
+        let wide = DecodeLimits {
+            max_code_len: u32::MAX,
+            ..DecodeLimits::default()
+        };
+        let total = DecodeError::LimitExceeded {
+            what: "total instructions",
+        };
+        // Single function: cap admitted, cap + 1 refused.
+        let mut w = module_header(1);
+        func_header(&mut w, cap, 0);
+        assert_eq!(
+            decode_with_limits(&w.out, &wide).unwrap_err(),
+            DecodeError::UnexpectedEof
+        );
+        let mut w = module_header(1);
+        func_header(&mut w, cap + 1, 0);
+        assert_eq!(decode_with_limits(&w.out, &wide).unwrap_err(), total);
+        let mut w = module_header(1);
+        func_header(&mut w, u32::MAX, 0);
+        assert_eq!(decode_with_limits(&w.out, &wide).unwrap_err(), total);
+        // Crossing functions: 3 decoded instructions, then a function declaring cap - 3 (admitted) / cap - 2 (refused).
+        let mut w = module_header(2);
+        func_header(&mut w, 3, 3);
+        func_header(&mut w, cap - 3, 0);
+        assert_eq!(
+            decode_with_limits(&w.out, &wide).unwrap_err(),
+            DecodeError::UnexpectedEof
+        );
+        let mut w = module_header(2);
+        func_header(&mut w, 3, 3);
+        func_header(&mut w, cap - 2, 0);
+        assert_eq!(decode_with_limits(&w.out, &wide).unwrap_err(), total);
+        // Precedence (accepted change): the total-cap refusal comes before a later malformed byte in the same input.
+        let mut w = module_header(2);
+        func_header(&mut w, 3, 3);
+        func_header(&mut w, cap - 2, 0);
+        w.out.extend_from_slice(&[0xff; 8]);
+        assert_eq!(decode_with_limits(&w.out, &wide).unwrap_err(), total);
+        // Default limits: the per-function cap (2^20) still applies first.
+        let mut w = module_header(1);
+        func_header(&mut w, cap, 0);
+        assert_eq!(
+            decode(&w.out).unwrap_err(),
+            DecodeError::LimitExceeded {
+                what: "code length"
+            }
+        );
+        // A short input declaring a long function reserves only what the remaining input can hold — a
+        // header declaring 2^20 instructions followed by 6 bytes of code decodes the 3 present instructions and then
+        // fails at end of input, having reserved capacity for at most 3 instructions.
+        let mut w = module_header(1);
+        func_header(&mut w, 1 << 20, 3);
+        assert_eq!(decode(&w.out).unwrap_err(), DecodeError::UnexpectedEof);
+        let mut r = Reader {
+            buf: &[0u8; 7],
+            pos: 1,
+        };
+        assert_eq!(
+            ((1u32 << 20) as usize).min(r.remaining() / MIN_INSTR_BYTES),
+            3
+        );
+        r.pos = 7;
+        assert_eq!(r.remaining(), 0);
+        // A host allocation failure of the code reservation is `StorageUnavailable` (not a limit), reported before
+        // any instruction is read; the next decode is unaffected.
+        let mut w = module_header(1);
+        func_header(&mut w, 2, 2);
+        FAIL_CODE_RESERVE.with(|f| f.set(true));
+        assert_eq!(
+            decode(&w.out).unwrap_err(),
+            DecodeError::StorageUnavailable {
+                what: "code storage"
+            }
+        );
+        assert_eq!(decode(&w.out).unwrap().functions[0].code.len(), 2);
+        // A complete small module still decodes.
+        let mut w = module_header(1);
+        func_header(&mut w, 2, 2);
+        assert_eq!(decode(&w.out).unwrap().functions[0].code.len(), 2);
     }
 
     #[test]
@@ -2970,8 +3148,8 @@ mod tests {
             intrinsic: None,
         });
         let bytes = enc(&m);
-        let back = decode(&bytes).expect("v6 module with type-defs decodes");
-        assert_eq!(back.format_version, 6);
+        let back = decode(&bytes).expect("v7 module with type-defs decodes");
+        assert_eq!(back.format_version, 7);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -3058,9 +3236,11 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v5_are_rejected_only_v6_accepted() {
-        // The active pipeline accepts only v6: v1 through v5 headers are UnsupportedVersion (v5 included).
-        for bad in [1u16, 2u16, 3u16, 4u16, 5u16] {
+    fn v1_to_v6_are_rejected_only_v7_accepted() {
+        // The active pipeline accepts only v7: v1 through v6 headers are UnsupportedVersion. v6 in particular is
+        // rejected, never reinterpreted: its calling convention (copied argument windows) differs from v7's
+        // (overlapping windows), so a v6 module is not executed under v7 rules.
+        for bad in [0u16, 1, 2, 3, 4, 5, 6, 8, u16::MAX] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -3071,7 +3251,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 6,
+                    expected: 7,
                 },
                 "version {bad} must be rejected"
             );

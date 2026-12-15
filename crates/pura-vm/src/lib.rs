@@ -11,13 +11,15 @@
 //! **Type safety.** Values carry an intrinsic tag checked at each typed instruction; see
 //! `docs/internals/vm-type-safety.md` for why this is sufficient without format signatures.
 
+mod compact;
 pub mod error;
 pub mod exec;
+mod export;
 pub mod frame;
-pub mod heap;
 pub mod limits;
 pub mod native;
 pub mod resources;
+mod rheap;
 pub mod value;
 
 #[cfg(test)]
@@ -27,12 +29,13 @@ mod functional_tests;
 #[cfg(test)]
 mod generic_tests;
 #[cfg(test)]
+mod integrated_call_tests;
+#[cfg(test)]
 mod v6_tests;
 
 pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;
 pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
-pub use heap::{Obj, ObjId, WeakObj};
 pub use limits::{Limits, StepBudget, StepPolicy, MAX_STEP_BUDGET};
 pub use native::{NativeFailure, NativeHost};
 pub use value::{Slot, Value};

@@ -10,7 +10,7 @@ use pura_bytecode::{
 };
 
 use crate::error::VmError;
-use crate::exec::execute;
+
 use crate::limits::Limits;
 use crate::native::NativeHost;
 use crate::value::Value;
@@ -94,7 +94,7 @@ fn exec_with(
     let reg = host.registry();
     let v = verify(m, &reg).expect("the module verifies");
     let mut out: Vec<u8> = Vec::new();
-    let r = execute(&v, &host, FuncIdx(entry), args, &mut out, limits);
+    let r = crate::exec::execute_value(&v, &host, FuncIdx(entry), args, &mut out, limits);
     out.flush().ok();
     (r, String::from_utf8(out).expect("utf-8 output"))
 }
@@ -849,17 +849,24 @@ fn load_self_in_a_closure_recurses_through_the_instance_and_leaves_no_heap_edge(
         vec![entry, body],
         vec![Const::Int(0), Const::Int(1), Const::Int(5)],
     );
-    let v = exec(&m, 0).expect("runs");
-    let Value::Func(fv) = v else {
-        panic!("a function value")
-    };
-    let env = fv.env.clone().expect("a closure instance");
-    // `fv` and `env` are the only handles: no self edge, no frame left holding it.
-    assert_eq!(env.strong_count(), 2);
-    let weak = env.downgrade();
-    drop(fv);
-    drop(env);
-    assert!(weak.upgrade().is_none(), "the instance is reclaimed");
+    // The returned closure instance: its only owner is the result (no self edge, no frame left holding it), and the
+    // run's teardown reclaims it.
+    crate::exec::test_hooks::on_result(|v, st| {
+        let Value::Obj(h) = v else {
+            panic!("a closure instance")
+        };
+        assert!(
+            v.callee(&st.heap).is_some_and(|c| c.closure),
+            "a closure instance"
+        );
+        assert_eq!(st.heap.rc(h), Ok(1), "the result is the only owner");
+    });
+    exec(&m, 0).expect("runs");
+    assert_eq!(
+        crate::exec::test_hooks::last_live(),
+        0,
+        "the instance is reclaimed"
+    );
     // And the recursion itself ran 5 levels deep through `self`.
     let rec = module(
         vec![
@@ -1046,17 +1053,23 @@ fn closures_sharing_a_cell_see_each_other_and_are_reclaimed_together() {
     );
     entry.type_exprs = vec![int()];
     let m = module(vec![entry, inc, get], vec![Const::Int(5), Const::Int(1)]);
-    let Value::Func(getter) = exec(&m, 0).expect("runs") else {
-        panic!("a function value")
-    };
-    let env = getter.env.clone().expect("a closure");
-    let Some(Value::Cell(cell)) = env.field(0) else {
-        panic!("the captured cell")
-    };
-    assert!(matches!(cell.field(0), Some(Value::Int(7))));
-    let (weak_env, weak_cell) = (env.downgrade(), cell.downgrade());
-    drop((getter, env, cell));
-    assert!(weak_env.upgrade().is_none() && weak_cell.upgrade().is_none());
+    crate::exec::test_hooks::on_result(|v, st| {
+        assert!(v.callee(&st.heap).is_some_and(|c| c.closure), "a closure");
+        let cell = crate::value::capture_get(v, 0, &mut st.heap)
+            .expect("capture 0")
+            .unwrap();
+        let inner = crate::value::cell_get(&cell, &mut st.heap)
+            .expect("the captured cell")
+            .unwrap();
+        assert!(matches!(inner, Value::Int(7)));
+        cell.release(&mut st.heap);
+    });
+    exec(&m, 0).expect("runs");
+    assert_eq!(
+        crate::exec::test_hooks::last_live(),
+        0,
+        "closure and cell reclaimed"
+    );
 }
 
 #[test]
@@ -1115,24 +1128,46 @@ fn a_field_store_of_a_closure_capturing_its_target_copies_the_target() {
         base: 0,
         args: vec![],
     })];
-    let Value::Composite(new) = exec(&m, 0).expect("runs") else {
-        panic!("a record")
-    };
-    let Some(Value::Func(stored)) = new.obj.field(0) else {
-        panic!("the stored closure")
-    };
-    let Some(Value::Composite(held)) = stored.env.as_ref().and_then(|e| e.field(0)) else {
-        panic!("the record the closure captured")
-    };
-    assert!(held.obj != new.obj, "the store copied the shared target");
-    assert!(
-        matches!(held.obj.field(0), Some(Value::Func(ref f)) if f.env.as_ref().is_some_and(|e| e.field_count() == 0)),
-        "the captured original still holds the zero-capture closure"
+    crate::exec::test_hooks::on_result(|v, st| {
+        assert!(v.as_composite(&st.heap).is_some(), "a record");
+        let stored = crate::value::dup_field(v, 0, &mut st.heap)
+            .expect("field 0")
+            .unwrap();
+        assert!(
+            stored.callee(&st.heap).is_some_and(|c| c.closure),
+            "the stored closure"
+        );
+        let held = crate::value::capture_get(&stored, 0, &mut st.heap)
+            .expect("capture 0")
+            .unwrap();
+        assert!(
+            held.as_composite(&st.heap).is_some(),
+            "the record the closure captured"
+        );
+        assert!(
+            held != *v,
+            "the store copied the shared target (distinct objects)"
+        );
+        let orig = crate::value::dup_field(&held, 0, &mut st.heap)
+            .expect("field 0")
+            .unwrap();
+        let Value::Obj(oh) = &orig else {
+            panic!("a closure object")
+        };
+        assert!(
+            matches!(st.heap.get(oh), Ok(crate::value::HObj::Closure { caps, .. }) if caps.is_empty()),
+            "the captured original still holds the zero-capture closure"
+        );
+        for x in [orig, held, stored] {
+            x.release(&mut st.heap);
+        }
+    });
+    exec(&m, 0).expect("runs");
+    assert_eq!(
+        crate::exec::test_hooks::last_live(),
+        0,
+        "no cycle: everything reclaimed"
     );
-    let weak = new.obj.downgrade();
-    let weak_held = held.obj.downgrade();
-    drop((new, stored, held));
-    assert!(weak.upgrade().is_none() && weak_held.upgrade().is_none());
 }
 
 // ---- Generic function values, generic closures and `LoadSelf` in generic functions ----------------------------------
@@ -1257,4 +1292,290 @@ fn a_generic_closure_runs_under_the_environment_resolved_at_its_creation() {
     let (r, out) = exec_with(&m, 0, &[], &Limits::default());
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(out, "<fn() -> Int>\n41\n");
+}
+
+/// A function value whose signature identity is not its function's declared
+/// signature is refused by `CallIndirect` with `NotCallable` (Integrity) before the call — even when the arguments
+/// match the forged signature. Without the check the call would run `inc` and succeed.
+#[test]
+fn call_indirect_refuses_a_mis_signed_function_value() {
+    let main = func(
+        "main",
+        vec![],
+        int(),
+        3,
+        vec![
+            // `is_pos` is made a value too, so the verifier assigns it a signature identity to forge with.
+            make_func(2, 2, vec![]),
+            make_func(0, 1, vec![]),
+            load(1, 0),
+            call_ind(1, 1, 0),
+            ret(1),
+        ],
+    );
+    let is_pos = func(
+        "is_pos",
+        vec![int()],
+        boolean(),
+        1,
+        vec![load(0, 1), ret(0)],
+    );
+    let m = module(
+        vec![main, inc(), is_pos],
+        vec![Const::Int(5), Const::Bool(true)],
+    );
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("the module verifies");
+    let other = v
+        .sig_id(FuncIdx(2))
+        .expect("is_pos has a signature identity");
+    assert_ne!(Some(other), v.sig_id(FuncIdx(1)));
+    // Control: the genuine value runs.
+    assert_eq!(exec(&m, 0), Ok(Value::Int(5)));
+    // First MakeFunc (`is_pos`) keeps its own identity; the second (`inc`) gets `is_pos`'s.
+    crate::exec::test_hooks::forge_func_sigs(vec![other, other]);
+    match exec(&m, 0) {
+        Err(VmError::NotCallable { found, .. }) => assert_eq!(found, ValTy::Func(other)),
+        other => panic!("a mis-signed function value must be refused, got {other:?}"),
+    }
+}
+
+/// Entry boundary, kind and precedence: a function
+/// value naming a closure body is refused with `NotCallable` even when its signature identity is that body's own and it
+/// carries no type environment (closure bodies are never minted outside the VM); a heap reference is refused only after
+/// every inline argument check (`ArgTypeMismatch` wins over it) and before the function-value rule.
+#[test]
+fn entry_refuses_closure_body_function_values_and_keeps_e_argument_precedence() {
+    let takes2 = func("takes2", vec![int(), int()], int(), 2, vec![ret(0)]);
+    // `main` builds a closure over `cb`, so the verifier assigns the body a signature identity.
+    let main = func(
+        "main",
+        vec![],
+        int(),
+        2,
+        vec![load(0, 0), make_closure(1, 2, vec![0]), ret(0)],
+    );
+    let cb = closure(
+        "cb",
+        vec![],
+        int(),
+        1,
+        vec![int()],
+        vec![get_cap(0, 0), ret(0)],
+    );
+    let m = module(vec![takes2, main, cb], vec![Const::Int(5)]);
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let body_sig = v
+        .sig_id(FuncIdx(2))
+        .expect("the closure body has a signature identity");
+    let pf = |func, sig, tenv| Value::Func(crate::value::PlainFunc { func, sig, tenv });
+    let ok = [Value::Int(1), Value::Int(2)];
+    // Control: well-typed inline arguments run.
+    assert_eq!(
+        exec_with(&m, 0, &ok, &Limits::default()).0,
+        Ok(Value::Int(1))
+    );
+    // Closure body, own signature identity, no type environment: refused by kind alone.
+    let r = exec_with(
+        &m,
+        0,
+        &[Value::Int(1), Value::Int(2), pf(2, body_sig, 0)],
+        &Limits::default(),
+    )
+    .0;
+    assert_eq!(
+        r,
+        Err(VmError::NotCallable {
+            func: 0,
+            pc: 0,
+            found: ValTy::Func(body_sig)
+        })
+    );
+    let mut other = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+    let mut foreign = || {
+        crate::value::alloc_or_release(&mut other, crate::value::HObj::Str(std::rc::Rc::from("x")))
+            .unwrap()
+    };
+    // The inline check of argument 1 wins over the foreign reference in argument 0.
+    let first = [foreign(), Value::Bool(true)];
+    let r = exec_with(&m, 0, &first, &Limits::default()).0;
+    assert!(
+        matches!(r, Err(VmError::ArgTypeMismatch { arg: 1, .. })),
+        "{r:?}"
+    );
+    // The heap-reference refusal precedes the function-value refusal.
+    let second = [Value::Int(1), Value::Int(2), pf(2, body_sig, 0), foreign()];
+    let r = exec_with(&m, 0, &second, &Limits::default()).0;
+    assert_eq!(r, Err(VmError::HeapIntegrity));
+    for a in first.into_iter().chain(second) {
+        a.release(&mut other);
+    }
+    assert_eq!(other.live(), 0);
+}
+
+/// Entry boundary for function values (crate-internal `execute`): a genuine
+/// plain function value is accepted; a mis-signed one or one carrying a type environment is `NotCallable`, after every
+/// argument type check; a heap reference (foreign to the run) is `HeapIntegrity`. The closure-body case and the
+/// heap-reference precedence are covered by `entry_refuses_closure_body_function_values_and_keeps_e_argument_precedence`.
+#[test]
+fn entry_function_values_are_validated_after_the_argument_checks() {
+    let takes = func(
+        "takes",
+        vec![TypeExpr::Prim(PrimTy::Int)],
+        int(),
+        1,
+        vec![ret(0)],
+    );
+    let main = func(
+        "main",
+        vec![],
+        int(),
+        2,
+        vec![make_func(1, 2, vec![]), load(0, 0), ret(0)],
+    );
+    let is_pos = func(
+        "is_pos",
+        vec![int()],
+        boolean(),
+        1,
+        vec![load(0, 1), ret(0)],
+    );
+    let m = module(
+        vec![takes, main, is_pos, inc()],
+        vec![Const::Int(5), Const::Bool(true)],
+    );
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let good = v.sig_id(FuncIdx(2)).expect("is_pos is a value");
+    let pf = |func, sig, tenv| Value::Func(crate::value::PlainFunc { func, sig, tenv });
+    // Surplus arguments are not type-checked (as before); the function-value rule still applies to them.
+    assert_eq!(
+        exec_with(&m, 0, &[Value::Int(1), pf(2, good, 0)], &Limits::default()).0,
+        Ok(Value::Int(1))
+    );
+    let r = exec_with(&m, 0, &[Value::Int(1), pf(3, good, 0)], &Limits::default()).0;
+    assert!(
+        matches!(r, Err(VmError::NotCallable { .. })),
+        "mis-signed: {r:?}"
+    );
+    let r = exec_with(&m, 0, &[Value::Int(1), pf(2, good, 1)], &Limits::default()).0;
+    assert!(
+        matches!(r, Err(VmError::NotCallable { .. })),
+        "type environment: {r:?}"
+    );
+    // The argument type error wins over a later function-value error (argument checks first).
+    let r = exec_with(
+        &m,
+        0,
+        &[Value::Bool(true), pf(3, good, 0)],
+        &Limits::default(),
+    )
+    .0;
+    assert!(
+        matches!(r, Err(VmError::ArgTypeMismatch { arg: 0, .. })),
+        "{r:?}"
+    );
+    // A heap reference from another heap is refused as an integrity error.
+    let mut other = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+    let foreign =
+        crate::value::alloc_or_release(&mut other, crate::value::HObj::Str(std::rc::Rc::from("x")))
+            .unwrap();
+    let args = [Value::Int(1), foreign];
+    let r = exec_with(&m, 0, &args, &Limits::default()).0;
+    assert_eq!(r, Err(VmError::HeapIntegrity));
+    for a in args {
+        a.release(&mut other);
+    }
+    assert_eq!(other.live(), 0);
+}
+
+/// Per-run decoded data, charged after the entry frame's admission: the run charges its compact instruction stream
+/// (16 bytes per instruction plus a 4-byte index entry per function and one more), its reference-register sets and then
+/// its constant table (16 bytes per constant) against `max_decoded_bytes`; the exact charge runs, one byte less is `DecodedBytesExceeded`
+/// (ResourceLimit) before the first instruction, and the entry admission errors keep their precedence over it.
+#[test]
+fn per_run_decoded_data_is_charged_exactly_after_the_entry_admission() {
+    let main = func("main", vec![], int(), 1, vec![load(0, 0), ret(0)]);
+    let helper = func("h", vec![], int(), 1, vec![load(0, 1), ret(0)]);
+    let m = module(vec![main, helper], vec![Const::Int(7), Const::Int(8)]);
+    // Stream: 4 instructions x 16 + 3 index entries x 4; reference-register sets: no listed registers (only
+    // inline writes) + 3 entries x 8; constants: 2 x 16.
+    let need = (4 * 16 + 3 * 4) + 3 * 8 + 2 * 16;
+    let lim = |max_decoded_bytes, max_call_depth| Limits {
+        max_decoded_bytes,
+        max_call_depth,
+        ..Limits::default()
+    };
+    assert_eq!(exec_with(&m, 0, &[], &lim(need, 1024)).0, Ok(Value::Int(7)));
+    assert_eq!(
+        crate::exec::test_hooks::LAST_DECODED
+            .with(std::cell::Cell::get)
+            .map(|d| d.0),
+        Some(need)
+    );
+    let r = exec_with(&m, 0, &[], &lim(need - 1, 1024)).0;
+    assert_eq!(r, Err(VmError::DecodedBytesExceeded { max: need - 1 }));
+    assert_eq!(
+        r.unwrap_err().class(),
+        crate::TerminationClass::ResourceLimit
+    );
+    // Below the stream alone: refused before the constant table is considered.
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim(0, 1024)).0,
+        Err(VmError::DecodedBytesExceeded { max: 0 })
+    );
+    // The entry admission error wins over the decoded refusal.
+    assert_eq!(
+        exec_with(&m, 0, &[], &lim(0, 0)).0,
+        Err(VmError::CallDepthExceeded { max: 0 })
+    );
+}
+
+/// Result export end to end: a heap-valued entry result is exported instead of refused; every object of the run is
+/// released by teardown afterwards; a fault latched in teardown still discards the export (`HeapIntegrity`).
+#[test]
+fn a_heap_valued_entry_result_is_exported_and_the_heap_is_torn_down() {
+    let main = func(
+        "main",
+        vec![],
+        TypeExpr::Prim(pura_bytecode::PrimTy::Str),
+        1,
+        vec![load(0, 0), ret(0)],
+    );
+    let m = module(vec![main], vec![Const::Str("hello".into())]);
+    let host = NativeHost::with_print();
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let x = crate::exec::execute(
+        &v,
+        &host,
+        FuncIdx(0),
+        &[],
+        &mut std::io::sink(),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(x.root, crate::export::EVal::Ref(0));
+    assert_eq!(
+        x.nodes,
+        vec![crate::export::ENode::Str(std::rc::Rc::from("hello"))]
+    );
+    assert_eq!(
+        crate::exec::test_hooks::LAST_LIVE.with(std::cell::Cell::get),
+        Some(0)
+    );
+    crate::exec::test_hooks::latch_in_next_teardown();
+    let r = crate::exec::execute(
+        &v,
+        &host,
+        FuncIdx(0),
+        &[],
+        &mut std::io::sink(),
+        &Limits::default(),
+    );
+    assert_eq!(r, Err(VmError::HeapIntegrity));
 }

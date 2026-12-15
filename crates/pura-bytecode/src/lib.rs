@@ -86,9 +86,17 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 ///
 /// **v6 (Alpha, errors and resources):** adds the `Error` and `Handle` primitive leaves, an intrinsic marker on
 /// the prelude enum definitions (type-definition kind `2`), module-relative native return shapes, and appends
-/// opcodes 34–37 (`CleanupPushClosure`, `CleanupPushDispose`, `CleanupRun`, `ErrAppend`). The active pipeline
-/// accepts **only v6**; every earlier version is rejected (`UnsupportedVersion`).
-pub const BYTECODE_FORMAT_VERSION: u16 = 6;
+/// opcodes 34–37 (`CleanupPushClosure`, `CleanupPushDispose`, `CleanupRun`, `ErrAppend`).
+///
+/// **v7 (calling convention: overlapping register windows):** the byte layout and instruction set are v6's; the
+/// **calling convention** changes. A callee's register window starts at its caller's argument window (`Call`'s and
+/// `CallIndirect`'s `base`): the arguments are not copied, the callee's parameters *are* those registers. Consequently,
+/// after a `Call` or `CallIndirect` with argument window base `b`, every caller register `>= b` is **invalidated**
+/// except the call's result register, until it is written again; the verifier rejects a read of an invalidated
+/// register ([`VerifyError::ReadAfterCallWindow`]). `CallNative` is unaffected. A v6 module may read such registers (v6
+/// copied the arguments and left the caller's window intact), so v6 is **not** reinterpreted: the active pipeline
+/// accepts **only v7** and rejects every earlier version (`UnsupportedVersion`); there is no dual runtime.
+pub const BYTECODE_FORMAT_VERSION: u16 = 7;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -1027,6 +1035,7 @@ pub mod ops {
     /// Integer arithmetic (i64), **checked**. Division truncates toward zero; the remainder takes
     /// the sign of the dividend (both as in Rust). `i64::MIN / -1` and `i64::MIN % -1` overflow;
     /// `/ 0` and `% 0` are the zero-divisor failures.
+    #[inline]
     pub fn int_arith(op: NumBinOp, a: i64, b: i64) -> Result<i64, ArithError> {
         match op {
             NumBinOp::Add => a.checked_add(b).ok_or(ArithError::IntOverflow),
@@ -1050,12 +1059,14 @@ pub mod ops {
     }
 
     /// Integer negation (checked: `-i64::MIN` overflows).
+    #[inline]
     pub fn int_neg(a: i64) -> Result<i64, ArithError> {
         a.checked_neg().ok_or(ArithError::IntOverflow)
     }
 
     /// Float arithmetic (IEEE-754 binary64). Division by zero yields `±inf`/`NaN`; it never fails.
     #[must_use]
+    #[inline]
     pub fn float_arith(op: NumBinOp, a: f64, b: f64) -> f64 {
         match op {
             NumBinOp::Add => a + b,
@@ -1067,11 +1078,13 @@ pub mod ops {
     }
 
     #[must_use]
+    #[inline]
     pub fn float_neg(a: f64) -> f64 {
         -a
     }
 
     #[must_use]
+    #[inline]
     pub fn int_cmp(op: CmpOp, a: i64, b: i64) -> bool {
         cmp_apply(op, a.partial_cmp(&b))
     }
@@ -1079,6 +1092,7 @@ pub mod ops {
     /// Float comparison following IEEE-754: any ordered comparison with `NaN` is false, and
     /// `NaN != x` is true.
     #[must_use]
+    #[inline]
     pub fn float_cmp(op: CmpOp, a: f64, b: f64) -> bool {
         match op {
             CmpOp::Eq => a == b,
@@ -1107,11 +1121,11 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v6 (errors and resources: `Error`/`Handle` leaves, intrinsic markers, opcodes 34–37).
-        // Historical identities are preserved in the Git history of this test.
+        // Current format is v7 (v6's layout and instruction set; overlapping call windows). Historical identities are
+        // preserved in the Git history of this test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 6);
-        assert_eq!(BytecodeModule::new().format_version, 6);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 7);
+        assert_eq!(BytecodeModule::new().format_version, 7);
     }
 
     #[test]

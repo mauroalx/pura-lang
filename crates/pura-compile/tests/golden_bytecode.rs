@@ -100,19 +100,16 @@ fn golden_native_print_call() {
         }
     )));
 
-    // Implementation snapshot of the full sequence (arg evaluated above the arg block, then moved
-    // into base r0, then the native call writes its result to r0, then the implicit unit return).
+    // Implementation snapshot of the full sequence (the argument is evaluated above the argument block and the
+    // instruction that computes it is redirected into base r0 — no copy; the native call writes its result to r0;
+    // then the implicit unit return). The frame still counts the temporary register the argument was first given.
     assert_eq!(main.num_registers, 2);
     assert_eq!(
         main.code,
         vec![
             Instr::LoadConst {
-                dst: Reg(1),
-                k: pura_bytecode::ConstIdx(0),
-            },
-            Instr::Move {
                 dst: Reg(0),
-                src: Reg(1),
+                k: pura_bytecode::ConstIdx(0),
             },
             Instr::CallNative {
                 native: NativeIdx(0),
