@@ -317,6 +317,8 @@ fn straight_line_work_is_linear_in_the_function_length() {
     // Linear: appending never moves entries, and the growth copies add up to a constant factor of n.
     assert!(insertions < 5 * n, "{insertions}");
     let m = straight(n as u32);
+    // The positive boundary evidence bitset is charged first (one unit per 64-bit word and per function).
+    let total = total + evidence_words(&m);
     let at = |w: u64| {
         check(
             &m,
@@ -326,7 +328,21 @@ fn straight_line_work_is_linear_in_the_function_length() {
             },
         )
     };
-    assert_eq!(at(total), Ok(()));
+    // The existing passes use exactly `total`; the v7 call-window rule then needs its share of the same module-wide
+    // budget.
+    assert_eq!(
+        at(total),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "call-window analysis work"
+        })
+    );
+    assert_eq!(at(total + call_free_call_window_work(&m)), Ok(()));
+    assert_eq!(
+        at(total + call_free_call_window_work(&m) - 1),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "call-window analysis work"
+        })
+    );
     assert_eq!(
         at(total - 1),
         Err(VerifyError::ResourceLimitExceeded {
@@ -420,6 +436,8 @@ fn a_block_that_starts_from_a_shared_state_pays_for_its_flattening() {
     code.extend((l as u32..l as u32 + 40).map(|r| load(r, INT)));
     code.push(RET);
     let m = module(code, l as u32 + 40);
+    // The positive boundary evidence bitset is charged first (one unit per 64-bit word and per function).
+    let expected = expected + evidence_words(&m);
     let at = |w: u64| {
         check(
             &m,
@@ -429,7 +447,19 @@ fn a_block_that_starts_from_a_shared_state_pays_for_its_flattening() {
             },
         )
     };
-    assert_eq!(at(expected), Ok(()));
+    assert_eq!(
+        at(expected),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "call-window analysis work"
+        })
+    );
+    assert_eq!(at(expected + call_free_call_window_work(&m)), Ok(()));
+    assert_eq!(
+        at(expected + call_free_call_window_work(&m) - 1),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "call-window analysis work"
+        })
+    );
     assert!(at(expected - 1).is_err());
 }
 
@@ -515,6 +545,8 @@ fn writes_that_would_shift_the_state_are_charged_for_what_they_do() {
     let mut code: Vec<Instr> = (0..n as u32).rev().map(|r| load(r, INT)).collect();
     code.push(RET);
     let m = module(code, n as u32);
+    // The positive boundary evidence bitset is charged first (one unit per 64-bit word and per function).
+    let total = total + evidence_words(&m);
     let at = |w: u64| {
         check(
             &m,
@@ -524,7 +556,19 @@ fn writes_that_would_shift_the_state_are_charged_for_what_they_do() {
             },
         )
     };
-    assert_eq!(at(total), Ok(()));
+    assert_eq!(
+        at(total),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "call-window analysis work"
+        })
+    );
+    assert_eq!(at(total + call_free_call_window_work(&m)), Ok(()));
+    assert_eq!(
+        at(total + call_free_call_window_work(&m) - 1),
+        Err(VerifyError::ResourceLimitExceeded {
+            what: "call-window analysis work"
+        })
+    );
     assert!(at(total - 1).is_err());
 }
 

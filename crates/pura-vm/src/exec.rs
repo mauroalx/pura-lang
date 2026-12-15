@@ -5,7 +5,7 @@
 //! [`NativeRegistry`](pura_bytecode::NativeRegistry) it was verified against, so execution uses
 //! `verified.natives()` directly (single authority, no second registry).
 //!
-//! The core interpreter is the private [`execute`] — an **internal** entry that runs a given function
+//! The core interpreter is the private `execute` — an **internal** entry that runs a given function
 //! with given arguments; it still requires a `Verified` witness and never bypasses verification. It is
 //! **not** public and is **not** an alternative execution API; it exists so that the crate's own
 //! tests can observe the result of a computed function (there is no `print`/CLI yet — those are
@@ -26,15 +26,15 @@ use pura_bytecode::{
     Verified,
 };
 
+use crate::compact::CInstr;
 use crate::error::{PanicReport, Secondary, TerminationClass, VmError};
-use crate::frame::{CleanupEntry, ExecState, Frame, FrameKind};
-use crate::heap::Obj;
+use crate::frame::{CleanupEntry, ExecState, FrameKind};
 use crate::limits::{Limits, StepPolicy};
 use crate::native::{NativeCtx, NativeFailure, NativeHost};
 use crate::resources::ErrorObj;
 use crate::value::{
-    extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail, Composite,
-    FuncValue, Value,
+    alloc_or_release, extra_steps, max_units_for_room, structural_eq_metered, CmpBudget, CmpFail,
+    HObj, Heap, PlainFunc, TypeEnvs, Value,
 };
 
 /// Meters **one** runtime type-resolution site execution (L13). Every unit — a type-expression node
@@ -153,22 +153,26 @@ fn string_pair_units(a: &str, b: &str) -> u64 {
 
 /// Structural equality through the single engine, with the per-operation budget and, under a finite step policy,
 /// the step meter (D-CMP); the additional steps are added to `steps` on completion.
+#[allow(clippy::too_many_arguments)]
 fn metered_structural_eq(
     av: &Value,
     bv: &Value,
+    heap: &Heap,
+    tenvs: &TypeEnvs,
     steps: &mut u64,
     limits: &Limits,
     func: u32,
     pc: u32,
 ) -> Result<bool, VmError> {
     let mut budget = CmpBudget::new(limits.max_eq_work, step_room(*steps, limits));
-    match structural_eq_metered(av, bv, &mut budget) {
+    match structural_eq_metered(av, bv, heap, tenvs, &mut budget) {
         Ok(equal) => {
             // Within the room the budget was capped to (finite mode); the checked charge fails closed otherwise.
             charge_steps(steps, limits, extra_steps(budget.consumed()))?;
             Ok(equal)
         }
         Err(CmpFail::EqWork) => Err(VmError::EqLimitExceeded { func, pc }),
+        Err(CmpFail::Integrity) => Err(VmError::HeapIntegrity),
         // Only a finite step room can stop a comparison (ordinary mode caps it by `max_eq_work` alone).
         Err(CmpFail::Steps) => Err(VmError::StepBudgetExceeded {
             max: step_budget_max(limits),
@@ -217,6 +221,14 @@ fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32, limits: &Limits) -> V
         NativeFailure::ResourceTableExhausted => VmError::ResourceTableExhausted { func, pc },
         NativeFailure::AcquisitionFailed => VmError::AcquisitionFailed { func, pc },
         NativeFailure::ResourceStale => VmError::ResourceStale { func, pc },
+        NativeFailure::HeapObjectLimit => VmError::ObjectLimitExceeded {
+            max: limits.max_objects,
+        },
+        NativeFailure::HeapBytes => VmError::HeapBytesExceeded {
+            max: limits.max_heap_bytes,
+        },
+        NativeFailure::HeapStorage => VmError::HeapStorageUnavailable,
+        NativeFailure::HeapIntegrity => VmError::HeapIntegrity,
     }
 }
 
@@ -287,7 +299,27 @@ pub fn run(
             generic: false,
         });
     }
-    execute(verified, host, FuncIdx(main_idx as u32), &[], out, limits)
+    // The entry returns `Unit` (checked above and by the verifier); any other exported root is an integrity fault.
+    execute(verified, host, FuncIdx(main_idx as u32), &[], out, limits)?
+        .into_inline()
+        .ok_or(VmError::HeapIntegrity)
+}
+
+/// Test helper: [`execute`] for an inline result (a heap-valued result is reported as its exported form in the panic).
+#[cfg(test)]
+pub(crate) fn execute_value(
+    verified: &Verified,
+    host: &NativeHost,
+    entry: FuncIdx,
+    args: &[Value],
+    out: &mut dyn Write,
+    limits: &Limits,
+) -> Result<Value, VmError> {
+    execute(verified, host, entry, args, out, limits).map(|x| {
+        let shown = format!("{x:?}");
+        x.into_inline()
+            .unwrap_or_else(|| panic!("expected an inline result, got {shown}"))
+    })
 }
 
 /// Internal interpreter: runs `entry` with `args` placed in its leading registers, writing native
@@ -301,7 +333,7 @@ pub(crate) fn execute(
     args: &[Value],
     out: &mut dyn Write,
     limits: &Limits,
-) -> Result<Value, VmError> {
+) -> Result<crate::export::Exported, VmError> {
     // The limits are validated before anything else (never clamped).
     limits.validate()?;
     // Frame admission: every function's register window must fit the frame limit in force for this run (the
@@ -334,7 +366,7 @@ fn execute_mode<const METERED: bool>(
     args: &[Value],
     out: &mut dyn Write,
     limits: &Limits,
-) -> Result<Value, VmError> {
+) -> Result<crate::export::Exported, VmError> {
     let module = verified.module();
     // One lookup-only resolver over the **verified frozen universe** taken from the same witness (the
     // serialized table plus the closure-generated instances): it resolves closed types at the call/return/
@@ -347,15 +379,6 @@ fn execute_mode<const METERED: bool>(
     if host.registry() != *verified.natives() {
         return Err(VmError::NativeRegistryMismatch);
     }
-    // Materialize the constant pool once: `LoadConst` then clones a value (an `Rc` bump for a
-    // string, a `Copy` for scalars) rather than re-allocating per execution of the instruction.
-    let consts: Vec<Value> = module
-        .consts
-        .entries()
-        .iter()
-        .map(Value::from_const)
-        .collect();
-
     let entry_fn = module
         .functions
         .get(entry.0 as usize)
@@ -384,1119 +407,2048 @@ fn execute_mode<const METERED: bool>(
             func: entry.0,
             pc: 0,
         })?;
+    // Entry arguments (a crate-internal path; `run` passes none) are checked before the run's heap exists: every
+    // argument with the shallow type rule, in argument order, so no rejected entry consumes a heap identity. Only
+    // inline values can be supplied (heap values exist only inside a run): a heap reference is foreign (integrity). A
+    // function value is accepted only as a plain, non-generic value whose signature is its function's declared
+    // signature.
+    let mut entry_args = Vec::new();
+    entry_args
+        .try_reserve_exact(args.len())
+        .map_err(|_| VmError::HeapStorageUnavailable)?;
     for (i, v) in args.iter().enumerate() {
+        // A heap reference (necessarily foreign) is refused after the inline argument checks (below).
+        let Some(found) = v.inline_ty() else { continue };
         if let Some(&expected) = entry_params.get(i) {
-            if v.ty() != expected {
+            if found != expected {
                 return Err(VmError::ArgTypeMismatch {
                     func: entry.0,
                     pc: 0,
                     arg: i as u16,
                     expected,
-                    found: v.ty(),
+                    found,
                 });
             }
         }
     }
-
-    // The limits were validated in `execute`, before any of the work above.
-    let mut state = ExecState::with_handle_slots(limits.max_handle_slots);
-    let mut frame0 = admitted_frame(&state, entry, entry_fn.num_registers, Reg(0), limits)?;
-    for (i, v) in args.iter().enumerate() {
-        frame0.write(Reg(i as u32), v.clone());
+    if args.iter().any(|v| v.inline_ty().is_none()) {
+        return Err(VmError::HeapIntegrity);
     }
-    state.push(frame0, limits)?;
-
-    // The unwinding state of a controlled panic (owned here, outside every frame, so popping frames and running
-    // cleanups cannot drop it). `None` while executing normally.
-    let mut unwind: Option<Unwind> = None;
-    loop {
-        // One instruction. Its failure is classified below: a controlled panic unwinds (running the registered
-        // cleanups); a resource-limit or integrity failure ends the run at once.
-        let flow = (|| -> Result<Flow, VmError> {
-            if METERED {
-                charge_steps(&mut state.steps, limits, 1)?;
+    for v in args {
+        entry_args.push(v.inline_copy().ok_or(VmError::HeapIntegrity)?);
+    }
+    // After all the argument type checks: a function value is accepted only as a plain, non-generic value whose
+    // signature identity is its function's own; otherwise `NotCallable`.
+    for v in args {
+        if let Value::Func(f) = v {
+            let plain = module
+                .functions
+                .get(f.func as usize)
+                .is_some_and(|t| t.kind == FunctionKind::Plain);
+            if f.tenv != 0 || !plain || verified.sig_id(FuncIdx(f.func)) != Some(f.sig) {
+                return Err(VmError::NotCallable {
+                    func: entry.0,
+                    pc: 0,
+                    found: ValTy::Func(f.sig),
+                });
             }
-            let (func_id, pc) = {
-                let f = state.stack.last().expect("non-empty stack while running");
-                (f.func.0, f.pc)
-            };
-            let pcu = pc as u32;
-            // The instruction is borrowed from the verified module, which is immutable for the whole run: `Copy`
-            // operands are copied out by the patterns and vector operands are read in place (no per-dispatch clone).
-            let instr = &module.functions[func_id as usize].code[pc];
+        }
+    }
+    // The run's heap is created after every static entry check.
+    let mut state = ExecState::try_new(limits)?;
+    let mut consts: Vec<Value> = Vec::new();
+    // The run proper. Every value it leaves behind (registers, frame callees, cleanup entries, pending unwinding
+    // cleanups, constants) is released by the teardown below, which runs before the result is published.
+    let mut unwind: Option<Unwind> = None;
+    let result = (|| -> Result<Value, VmError> {
+        state.push_frame(
+            entry,
+            entry_fn.num_registers,
+            Reg(0),
+            entry_args,
+            None,
+            None,
+            FrameKind::Ordinary,
+            limits,
+        )?;
+        // Per-run decoded program data, after the entry frame's admission: the reference-register sets and the compact
+        // instruction stream of the simple loop, then the constant table, all charged against
+        // `max_decoded_bytes` before they are allocated.
+        let mut decoded: u64 = 0;
+        let refsets = crate::compact::RefSets::build(module, limits, &mut decoded)?;
+        let compact = crate::compact::CompactCode::build(
+            module,
+            Some(verified),
+            Some(&refsets),
+            limits,
+            &mut decoded,
+        )?;
+        state.set_refsets(refsets);
+        // The run's total decoded charge (read by the test seam below; enforced here).
+        let _decoded_total = (module.consts.entries().len() as u64)
+            .checked_mul(std::mem::size_of::<Value>() as u64)
+            .and_then(|b| decoded.checked_add(b))
+            .filter(|t| *t <= limits.max_decoded_bytes)
+            .ok_or(VmError::DecodedBytesExceeded {
+                max: limits.max_decoded_bytes,
+            })?;
+        // The constant pool is materialized once into the run's heap after the entry frame's admission, so every error
+        // reported before the first instruction keeps its precedence; `LoadConst` then duplicates.
+        consts
+            .try_reserve_exact(module.consts.entries().len())
+            .map_err(|_| VmError::HeapStorageUnavailable)?;
+        #[cfg(test)]
+        test_hooks::LAST_DECODED.with(|d| d.set(Some((_decoded_total, compact.retained_bytes()))));
+        for c in module.consts.entries() {
+            consts.push(
+                crate::value::from_const(c, &mut state.heap)
+                    .map_err(|e| VmError::from_heap(e, limits))?,
+            );
+        }
+        let consts = &consts;
 
-            match *instr {
-                Instr::LoadConst { dst, k } => {
-                    // Verified: `k` is in range. Clone the pre-materialized value (Rc bump / Copy).
-                    let v = consts[k.0 as usize].clone();
-                    let f = top(&mut state);
-                    f.write(dst, v);
-                    f.pc += 1;
-                }
-                Instr::Move { dst, src } => {
-                    let f = top(&mut state);
-                    let v = f.read(src, pcu)?.clone();
-                    f.write(dst, v);
-                    f.pc += 1;
-                }
-                Instr::IntArith { op, dst, a, b } => {
-                    let f = top(&mut state);
-                    let (av, bv) = (f.read_int(a, pcu)?, f.read_int(b, pcu)?);
-                    let r = ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, func_id, pcu))?;
-                    f.write(dst, Value::Int(r));
-                    f.pc += 1;
-                }
-                Instr::FloatArith { op, dst, a, b } => {
-                    let f = top(&mut state);
-                    let (av, bv) = (f.read_float(a, pcu)?, f.read_float(b, pcu)?);
-                    f.write(dst, Value::Float(ops::float_arith(op, av, bv)));
-                    f.pc += 1;
-                }
-                Instr::NegInt { dst, a } => {
-                    let f = top(&mut state);
-                    let av = f.read_int(a, pcu)?;
-                    let r = ops::int_neg(av).map_err(|e| arith_to_vm(e, func_id, pcu))?;
-                    f.write(dst, Value::Int(r));
-                    f.pc += 1;
-                }
-                Instr::NegFloat { dst, a } => {
-                    let f = top(&mut state);
-                    let av = f.read_float(a, pcu)?;
-                    f.write(dst, Value::Float(ops::float_neg(av)));
-                    f.pc += 1;
-                }
-                Instr::Not { dst, a } => {
-                    let f = top(&mut state);
-                    let av = f.read_bool(a, pcu)?;
-                    f.write(dst, Value::Bool(!av));
-                    f.pc += 1;
-                }
-                Instr::IntCmp { op, dst, a, b } => {
-                    let f = top(&mut state);
-                    let (av, bv) = (f.read_int(a, pcu)?, f.read_int(b, pcu)?);
-                    f.write(dst, Value::Bool(ops::int_cmp(op, av, bv)));
-                    f.pc += 1;
-                }
-                Instr::FloatCmp { op, dst, a, b } => {
-                    let f = top(&mut state);
-                    let (av, bv) = (f.read_float(a, pcu)?, f.read_float(b, pcu)?);
-                    f.write(dst, Value::Bool(ops::float_cmp(op, av, bv)));
-                    f.pc += 1;
-                }
-                Instr::BoolEq { ne, dst, a, b } => {
-                    let f = top(&mut state);
-                    let (av, bv) = (f.read_bool(a, pcu)?, f.read_bool(b, pcu)?);
-                    f.write(dst, Value::Bool(eq_ne(av == bv, ne)));
-                    f.pc += 1;
-                }
-                Instr::StrEq { ne, dst, a, b } => {
-                    let f = top(&mut state);
-                    let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
-                    charge_comparison(&mut state.steps, limits, string_pair_units(&av, &bv))?;
-                    let f = top(&mut state);
-                    f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
-                    f.pc += 1;
-                }
-                Instr::CompositeEq { ne, dst, a, b } => {
-                    // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
-                    // well-defined). The single fallible engine computes structural equality; a budget exhaust
-                    // is a controlled error for BOTH `==` and `!=`, never a silent result.
-                    let (f, steps) = top_and_steps(&mut state);
-                    let av = f.read(a, pcu)?;
-                    let bv = f.read(b, pcu)?;
-                    let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
-                    f.write(dst, Value::Bool(eq_ne(equal, ne)));
-                    f.pc += 1;
-                }
-                Instr::ValueEq { ne, dst, a, b } => {
-                    // Value-polymorphic structural equality through the single resource-bounded engine (IEEE
-                    // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
-                    // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
-                    // types are a controlled error (defense in depth). Both operands are read before `dst`.
-                    let (f, steps) = top_and_steps(&mut state);
-                    let av = f.read(a, pcu)?;
-                    let bv = f.read(b, pcu)?;
-                    if av.ty() != bv.ty() {
-                        return Err(VmError::TypeError {
-                            func: func_id,
-                            pc: pcu,
-                            expected: av.ty(),
-                            found: bv.ty(),
-                        });
+        // The unwinding state of a controlled panic (owned here, outside every frame, so popping frames and running
+        // cleanups cannot drop it). `None` while executing normally.
+        let hot = Hot {
+            verified,
+            module,
+            limits,
+            compact: &compact,
+        };
+        loop {
+            // Instructions run here, one after another, until one ends the run, returns from a frame run while unwinding,
+            // or fails: only those leave this inner loop. Its failure is classified below: a controlled panic unwinds
+            // (running the registered cleanups); a resource-limit or integrity failure ends the run at once.
+            let flow = (|| -> Result<Flow, VmError> {
+                loop {
+                    // The top frame's simple instructions (register arithmetic, comparisons, copies, constants, jumps)
+                    // run in `run_simple` with the frame, its code and its pc held locally; it returns at the first
+                    // instruction it does not handle, with the frame's pc on it (or on the failing instruction). That
+                    // instruction runs below, from the frame state, and the loop starts again from the (possibly new) top
+                    // frame. The module is immutable for the whole run, so the code is looked up from the frame each time.
+                    // Simple instructions and ordinary calls and returns run in `run_simple`; it returns at the first
+                    // instruction it does not handle, with the top frame's pc on it (after the integrity check point).
+                    let (func_id, pc, code) = run_simple::<METERED>(&mut state, &hot, consts)?;
+                    if METERED {
+                        charge_steps(&mut state.steps, limits, 1)?;
                     }
-                    let equal = metered_structural_eq(av, bv, steps, limits, func_id, pcu)?;
-                    f.write(dst, Value::Bool(eq_ne(equal, ne)));
-                    f.pc += 1;
-                }
-                Instr::ValueCmp { op, dst, a, b } => {
-                    // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
-                    // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
-                    // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
-                    let (f, steps) = top_and_steps(&mut state);
-                    let r = match (f.read(a, pcu)?, f.read(b, pcu)?) {
-                        (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
-                        (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
-                        (Value::Str(x), Value::Str(y)) => {
-                            charge_comparison(steps, limits, string_pair_units(x, y))?;
-                            str_cmp(op, x, y)
+                    let pcu = pc as u32;
+                    // The instruction is borrowed from the verified module, which is immutable for the whole run: `Copy`
+                    // operands are copied out by the patterns and vector operands are read in place (no per-dispatch clone).
+                    let instr = &code[pc];
+
+                    match *instr {
+                        Instr::LoadConst { .. }
+                        | Instr::Move { .. }
+                        | Instr::IntArith { .. }
+                        | Instr::FloatArith { .. }
+                        | Instr::NegInt { .. }
+                        | Instr::NegFloat { .. }
+                        | Instr::Not { .. }
+                        | Instr::IntCmp { .. }
+                        | Instr::FloatCmp { .. }
+                        | Instr::BoolEq { .. }
+                        | Instr::Jump { .. }
+                        | Instr::JumpIfFalse { .. }
+                        | Instr::GetField { .. }
+                        | Instr::SetField { .. } => {
+                            // Executed only by `run_simple`, which returns only at an instruction it does not handle (the
+                            // single implementation of these instructions); reaching one here is a broken internal
+                            // invariant of this loop, not a property of the program.
+                            unreachable!("a simple instruction reached the general dispatch")
                         }
-                        (x, y) => {
-                            return Err(VmError::TypeError {
-                                func: func_id,
-                                pc: pcu,
-                                expected: if x.ty() == y.ty() { ValTy::Int } else { x.ty() },
-                                found: y.ty(),
-                            })
-                        }
-                    };
-                    f.write(dst, Value::Bool(r));
-                    f.pc += 1;
-                }
-                Instr::Jump { target } => {
-                    top(&mut state).pc = target.0 as usize;
-                }
-                Instr::JumpIfFalse { cond, target } => {
-                    let f = top(&mut state);
-                    let c = f.read_bool(cond, pcu)?;
-                    f.pc = if c { pc + 1 } else { target.0 as usize };
-                }
-                Instr::Call {
-                    func,
-                    base,
-                    argc,
-                    dst,
-                    ref targs,
-                } => {
-                    let callee = module
-                        .functions
-                        .get(func.0 as usize)
-                        .expect("verified: callee index in range");
-                    // BC-04: account for the argument-window work of this call, and CHECK the
-                    // budget **before** processing the arguments — an over-budget call is rejected before
-                    // doing the work, not on the next dispatch iteration.
-                    charge_steps(&mut state.steps, limits, u64::from(argc))?;
-                    // Evaluate arguments left to right from the caller's window [base, base+argc).
-                    let mut argvals = Vec::with_capacity(argc as usize);
-                    {
-                        let caller = state.stack.last().expect("caller frame");
-                        for i in 0..u32::from(argc) {
-                            argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
-                        }
-                    }
-                    // A generic callee: resolve the call's type arguments in the caller's activation
-                    // environment — the callee's environment — and its declared parameter types under it. One
-                    // resolution site (L13), every unit also charged to a finite step budget, all before the
-                    // callee frame exists.
-                    let mut callee_tenv: Vec<ClosedArg> = Vec::new();
-                    let mut generic_params: Option<Vec<ValTy>> = None;
-                    if callee.is_generic() || !targs.is_empty() {
-                        let mut meter = ResolveMeter::new(func_id, pcu);
-                        if targs.len() != callee.generic_params.len() {
-                            return Err(meter.not_found());
-                        }
-                        // Borrow the caller's environment (no copy: copying it would be uncharged work
-                        // proportional to its type-parameter count) alongside the step counter.
-                        let ExecState { stack, steps, .. } = &mut state;
-                        let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                        for t in targs {
-                            callee_tenv.push(resolve_arg(
-                                t,
-                                caller_tenv,
-                                &resolver,
-                                &mut meter,
-                                steps,
+                        Instr::StrEq { ne, dst, a, b } => {
+                            let f = state.top();
+                            let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
+                            charge_comparison(
+                                &mut state.steps,
                                 limits,
-                            )?);
+                                string_pair_units(&av, &bv),
+                            )?;
+                            let mut f = top(&mut state);
+                            f.write(dst, Value::Bool(eq_ne(*av == *bv, ne)));
+                            f.pc += 1;
                         }
-                        let mut ps = Vec::with_capacity(callee.params_ty.len());
-                        for t in &callee.params_ty {
-                            ps.push(arg_ty(
-                                &resolve_arg(
-                                    t,
-                                    &callee_tenv,
-                                    &resolver,
-                                    &mut meter,
-                                    steps,
-                                    limits,
-                                )?,
-                                &resolver,
-                                func_id,
-                                pcu,
-                            )?);
+                        Instr::CompositeEq { ne, dst, a, b } => {
+                            // Read both operands before writing `dst` (aliasing-safe: `dst==a`, `dst==b`, `a==b` all
+                            // well-defined). The single fallible engine computes structural equality; a budget exhaust
+                            // is a controlled error for BOTH `==` and `!=`, never a silent result.
+                            let (f, tenvs, steps) = state.top_cmp();
+                            let av = f.read(a, pcu)?;
+                            let bv = f.read(b, pcu)?;
+                            let equal = metered_structural_eq(
+                                av, bv, f.heap, tenvs, steps, limits, func_id, pcu,
+                            )?;
+                            let mut f = top(&mut state);
+                            f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                            f.pc += 1;
                         }
-                        generic_params = Some(ps);
-                    }
-                    // Call boundary: each argument's runtime type must match the callee's declared
-                    // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
-                    // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
-                    // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
-                    // equals `argc` (arity verified; signature/arity consistency verified).
-                    // A non-generic callee's concrete parameter types were resolved once by verification in the
-                    // frozen universe: each argument check is a constant-time comparison, with no per-call
-                    // resolution work (the argument window itself is charged to a finite step budget above).
-                    let closed_params = match &generic_params {
-                        Some(_) => None,
-                        None => Some(
-                            verified
-                                .closed_signature(func)
-                                .ok_or(VmError::InstanceNotFound {
+                        Instr::ValueEq { ne, dst, a, b } => {
+                            // Value-polymorphic structural equality through the single resource-bounded engine (IEEE
+                            // `NaN != NaN`, no allocation-identity shortcut); a budget exhaust is a controlled error for
+                            // both `==` and `!=`. The verifier guarantees one static operand type; differing runtime
+                            // types are a controlled error (defense in depth). Both operands are read before `dst`.
+                            let (f, tenvs, steps) = state.top_cmp();
+                            let av = f.read(a, pcu)?;
+                            let bv = f.read(b, pcu)?;
+                            let (ta, tb) = (av.vty(f.heap)?, bv.vty(f.heap)?);
+                            if ta != tb {
+                                return Err(VmError::TypeError {
                                     func: func_id,
                                     pc: pcu,
-                                })?
-                                .0,
-                        ),
-                    };
-                    for (i, v) in argvals.iter().enumerate() {
-                        // A generic callee's parameter types were substituted above; a non-generic callee's come
-                        // from its verified signature. Both are always checked.
-                        let expected = match (&generic_params, closed_params) {
-                            (Some(ps), _) => Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
-                                func: func_id,
-                                pc: pcu,
-                            })?),
-                            (None, Some(ps)) => {
-                                Some(*ps.get(i).ok_or(VmError::InstanceNotFound {
-                                    func: func_id,
-                                    pc: pcu,
-                                })?)
-                            }
-                            (None, None) => None,
-                        };
-                        if let Some(expected) = expected {
-                            if v.ty() != expected {
-                                return Err(VmError::ArgTypeMismatch {
-                                    func: func_id,
-                                    pc: pcu,
-                                    arg: i as u16,
-                                    expected,
-                                    found: v.ty(),
+                                    expected: ta,
+                                    found: tb,
                                 });
                             }
+                            let equal = metered_structural_eq(
+                                av, bv, f.heap, tenvs, steps, limits, func_id, pcu,
+                            )?;
+                            let mut f = top(&mut state);
+                            f.write(dst, Value::Bool(eq_ne(equal, ne)));
+                            f.pc += 1;
                         }
-                    }
-                    // The caller resumes after the call; advance its pc before entering the callee.
-                    top(&mut state).pc = pc + 1;
-                    // Admit the callee frame (size, depth, aggregate) before allocating it; `dst` is where its result lands.
-                    let mut callee_frame =
-                        admitted_frame(&state, func, callee.num_registers, dst, limits)?;
-                    if !callee_tenv.is_empty() {
-                        callee_frame.tenv = Some(Rc::new(callee_tenv));
-                    }
-                    for (i, v) in argvals.into_iter().enumerate() {
-                        callee_frame.write(Reg(i as u32), v);
-                    }
-                    // Aggregate-register and call-depth limits are enforced here, before execution.
-                    state.push(callee_frame, limits)?;
-                }
-                Instr::CallNative {
-                    native,
-                    base,
-                    argc,
-                    dst,
-                } => {
-                    // BC-04: account for the native call's argument-window work and CHECK the
-                    // budget **before** evaluating arguments and **before invoking the host**, so an
-                    // over-budget native call produces no external effects (no host call, no output).
-                    charge_steps(&mut state.steps, limits, u64::from(argc))?;
-                    // Evaluate arguments left to right from the caller's window [base, base+argc).
-                    let mut argvals = Vec::with_capacity(argc as usize);
-                    {
-                        let f = state.stack.last().expect("calling frame");
-                        for i in 0..u32::from(argc) {
-                            argvals.push(f.read(Reg(base.0 + i), pcu)?.clone());
+                        Instr::ValueCmp { op, dst, a, b } => {
+                            // Ordering over {Int, Float, String}: `Int` signed; `Float` IEEE-754 (any ordered comparison
+                            // with `NaN` is false, `NaN != x` is true — the same rule as `FloatCmp`); `String`
+                            // lexicographic by Unicode scalar value. Any other operand pair is a controlled error.
+                            let (f, _, steps) = state.top_cmp();
+                            let (xv, yv) = (f.read(a, pcu)?, f.read(b, pcu)?);
+                            let r = match (xv, yv) {
+                                (Value::Int(x), Value::Int(y)) => ops::int_cmp(op, *x, *y),
+                                (Value::Float(x), Value::Float(y)) => ops::float_cmp(op, *x, *y),
+                                (x, y) => match (x.as_str(f.heap), y.as_str(f.heap)) {
+                                    (Some(x), Some(y)) => {
+                                        charge_comparison(steps, limits, string_pair_units(x, y))?;
+                                        str_cmp(op, x, y)
+                                    }
+                                    _ => {
+                                        let (tx, ty) = (x.vty(f.heap)?, y.vty(f.heap)?);
+                                        return Err(VmError::TypeError {
+                                            func: func_id,
+                                            pc: pcu,
+                                            expected: if tx == ty { ValTy::Int } else { tx },
+                                            found: ty,
+                                        });
+                                    }
+                                },
+                            };
+                            let mut f = top(&mut state);
+                            f.write(dst, Value::Bool(r));
+                            f.pc += 1;
                         }
-                    }
-                    // Dispatch generically via the host (no per-native dispatcher change, no print
-                    // opcode). A missing implementation is a controlled error, never a silent success.
-                    // A disposer called with one handle goes through the central disposal: it checks that this native is
-                    // that handle type's disposer, then releases the slot before the call (at most one effective disposal).
-                    let result = match argvals.as_slice() {
-                        [Value::Handle(h)] if host.is_disposer(native.0) => dispose_handle(
-                            host, verified, module, instances, &mut state, out, limits, *h,
-                            native.0, func_id, pcu,
-                        )?,
-                        _ => call_native(
-                            host, verified, module, instances, &mut state, out, limits, native.0,
-                            &argvals, func_id, pcu, None,
-                        )?,
-                    };
-                    let f = top(&mut state);
-                    f.write(dst, result);
-                    f.pc += 1;
-                }
-                Instr::Return { src } => {
-                    let result = {
-                        let f = state.stack.last().expect("returning frame");
-                        match src {
-                            Some(r) => f.read(r, pcu)?.clone(),
-                            None => Value::Unit,
-                        }
-                    };
-                    // Return boundary: the result must match this function's declared return type
-                    // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
-                    // so a wrong-typed value cannot leave a function undetected.
-                    // Resolve this function's declared return type (v4, closed) and re-check. A verified
-                    // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
-                    // guarantee in force rather than creating an acceptance path.
-                    let this_fn = module
-                        .functions
-                        .get(func_id as usize)
-                        .ok_or(VmError::NoEntryPoint)?;
-                    // A generic function's declared return type is resolved under this activation's
-                    // environment (its own L13 site, charged to a finite step budget too) and always checked.
-                    let generic_ret = if this_fn.is_generic() {
-                        let ExecState { stack, steps, .. } = &mut state;
-                        let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                        let mut meter = ResolveMeter::new(func_id, pcu);
-                        Some(arg_ty(
-                            &resolve_arg(
-                                &this_fn.ret_ty,
+                        Instr::Call {
+                            func,
+                            base,
+                            argc,
+                            dst,
+                            ref targs,
+                        } => {
+                            let callee = module
+                                .functions
+                                .get(func.0 as usize)
+                                .expect("verified: callee index in range");
+                            // BC-04: account for the argument-window work of this call, and CHECK the
+                            // budget **before** processing the arguments — an over-budget call is rejected before
+                            // doing the work, not on the next dispatch iteration.
+                            charge_steps(&mut state.steps, limits, u64::from(argc))?;
+                            // The arguments are the caller's window [base, base+argc), read left to right: every register
+                            // must be initialized (checked here, first, as before); v7: they become the callee's first
+                            // registers in place (overlapping windows) when it is entered, with nothing collected between.
+                            {
+                                let caller = state.top();
+                                for i in 0..u32::from(argc) {
+                                    caller.read(Reg(base.0 + i), pcu)?;
+                                }
+                            }
+                            // A generic callee: resolve the call's type arguments in the caller's activation
+                            // environment — the callee's environment — and its declared parameter types under it. One
+                            // resolution site (L13), every unit also charged to a finite step budget, all before the
+                            // callee frame exists.
+                            let mut callee_env: Option<Rc<Vec<ClosedArg>>> = None;
+                            let mut generic_params: Option<Rc<[ValTy]>> = None;
+                            // A generic call site already resolved under the same caller environment: reuse its result
+                            // and charge exactly the resolution work it stands for (see `GenericSite`).
+                            let is_generic_call = callee.is_generic() || !targs.is_empty();
+                            // Only a generic call reads the caller's environment (a non-generic call pays nothing here).
+                            let caller_env = if is_generic_call {
+                                state.top_tenv().cloned()
+                            } else {
+                                None
+                            };
+                            let site_slot = if is_generic_call {
+                                crate::frame::GenericSite::slot(func_id, pcu, false)
+                            } else {
+                                0
+                            };
+                            let cached = if is_generic_call {
+                                state
+                                    .generic_sites
+                                    .get(site_slot)
+                                    .and_then(Option::as_ref)
+                                    .filter(|e| e.matches(func_id, pcu, false, caller_env.as_ref()))
+                                    .map(|e| (e.units, e.callee_env.clone(), e.params.clone()))
+                            } else {
+                                None
+                            };
+                            if let Some((units, env, params)) = cached {
+                                crate::frame::note_site_hit(false);
+                                charge_steps(&mut state.steps, limits, units)?;
+                                callee_env = env;
+                                generic_params = Some(params);
+                            } else if is_generic_call {
+                                let mut callee_tenv: Vec<ClosedArg> =
+                                    Vec::with_capacity(targs.len());
+                                let mut meter = ResolveMeter::new(func_id, pcu);
+                                if targs.len() != callee.generic_params.len() {
+                                    return Err(meter.not_found());
+                                }
+                                // Borrow the caller's environment (no copy: copying it would be uncharged work
+                                // proportional to its type-parameter count) alongside the step counter.
+                                let (caller_tenv, steps) = state.top_tenv_and_steps();
+                                for t in targs {
+                                    callee_tenv.push(resolve_arg(
+                                        t,
+                                        caller_tenv,
+                                        &resolver,
+                                        &mut meter,
+                                        steps,
+                                        limits,
+                                    )?);
+                                }
+                                let mut ps = Vec::with_capacity(callee.params_ty.len());
+                                for t in &callee.params_ty {
+                                    ps.push(arg_ty(
+                                        &resolve_arg(
+                                            t,
+                                            &callee_tenv,
+                                            &resolver,
+                                            &mut meter,
+                                            steps,
+                                            limits,
+                                        )?,
+                                        &resolver,
+                                        func_id,
+                                        pcu,
+                                    )?);
+                                }
+                                let params: Rc<[ValTy]> = ps.into();
+                                callee_env =
+                                    (!callee_tenv.is_empty()).then(|| Rc::new(callee_tenv));
+                                generic_params = Some(params.clone());
+                                state.remember_site(
+                                    site_slot,
+                                    crate::frame::GenericSite {
+                                        func: func_id,
+                                        pc: pcu,
+                                        env: caller_env,
+                                        units: meter.used,
+                                        callee_env: callee_env.clone(),
+                                        params,
+                                        ret: None,
+                                    },
+                                );
+                            }
+                            // Call boundary: each argument's runtime type must match the callee's declared
+                            // parameter type (v2, ADR-0025). The verifier accepts statically-unprovable arguments
+                            // as an obligation; the VM discharges it here, so a value of the wrong type cannot pass
+                            // through `Move`/`Return` untyped (closes the C13 / KL-0014 gap). `callee.params.len()`
+                            // equals `argc` (arity verified; signature/arity consistency verified).
+                            // A non-generic callee's concrete parameter types were resolved once by verification in the
+                            // frozen universe: each argument check is a constant-time comparison, with no per-call
+                            // resolution work (the argument window itself is charged to a finite step budget above).
+                            let closed_params = match &generic_params {
+                                Some(_) => None,
+                                None => Some(
+                                    verified
+                                        .closed_signature(func)
+                                        .ok_or_else(|| VmError::InstanceNotFound {
+                                            func: func_id,
+                                            pc: pcu,
+                                        })?
+                                        .0,
+                                ),
+                            };
+                            let caller = state.top();
+                            for i in 0..usize::from(argc) {
+                                let v = caller.read(Reg(base.0 + i as u32), pcu)?;
+                                // A generic callee's parameter types were substituted above; a non-generic callee's come
+                                // from its verified signature. Both are always checked.
+                                let expected = match (&generic_params, closed_params) {
+                                    (Some(ps), _) => Some(*ps.get(i).ok_or_else(|| {
+                                        VmError::InstanceNotFound {
+                                            func: func_id,
+                                            pc: pcu,
+                                        }
+                                    })?),
+                                    (None, Some(ps)) => Some(*ps.get(i).ok_or_else(|| {
+                                        VmError::InstanceNotFound {
+                                            func: func_id,
+                                            pc: pcu,
+                                        }
+                                    })?),
+                                    (None, None) => None,
+                                };
+                                if let Some(expected) = expected {
+                                    let found = v.vty_fast(caller.heap)?;
+                                    if found != expected {
+                                        return Err(VmError::ArgTypeMismatch {
+                                            func: func_id,
+                                            pc: pcu,
+                                            arg: i as u16,
+                                            expected,
+                                            found,
+                                        });
+                                    }
+                                }
+                            }
+                            // The caller resumes after the call; advance its pc before entering the callee.
+                            top(&mut state).pc = pc + 1;
+                            // Admit the callee frame (size, depth, aggregate) before allocating it, overlap its window
+                            // with the argument window (v7: arguments passed in place) and push it; `dst` is where its
+                            // result lands.
+                            let tenv = callee_env;
+                            state.enter_call(
+                                func,
+                                callee.num_registers,
+                                dst,
+                                base,
+                                argc,
+                                pcu,
                                 tenv,
-                                &resolver,
-                                &mut meter,
-                                steps,
+                                None,
                                 limits,
-                            )?,
-                            &resolver,
-                            func_id,
-                            pcu,
-                        )?)
-                    } else {
-                        None
-                    };
-                    // A generic function's return type was resolved (metered) above; a non-generic function's is
-                    // its verified signature's, read without re-resolving it.
-                    let ret_ty = match generic_ret {
-                        Some(t) => Some(t),
-                        None => Some(
-                            verified
-                                .closed_signature(FuncIdx(func_id))
-                                .ok_or(VmError::InstanceNotFound {
+                            )?;
+                        }
+                        Instr::CallNative {
+                            native,
+                            base,
+                            argc,
+                            dst,
+                        } => {
+                            // BC-04: account for the native call's argument-window work and CHECK the
+                            // budget **before** evaluating arguments and **before invoking the host**, so an
+                            // over-budget native call produces no external effects (no host call, no output).
+                            charge_steps(&mut state.steps, limits, u64::from(argc))?;
+                            // Evaluate arguments left to right from the caller's window [base, base+argc).
+                            // Each argument is a new owned reference (`+1` for a heap object), released after
+                            // the call; a failed read releases what was already taken.
+                            let mut argvals: Vec<Value> = Vec::with_capacity(argc as usize);
+                            {
+                                let mut f = top(&mut state);
+                                for i in 0..u32::from(argc) {
+                                    match f.dup_reg(Reg(base.0 + i), pcu) {
+                                        Ok(v) => argvals.push(v),
+                                        Err(e) => {
+                                            for v in argvals {
+                                                v.release(f.heap);
+                                            }
+                                            return Err(e);
+                                        }
+                                    }
+                                }
+                            }
+                            // Dispatch generically via the host (no per-native dispatcher change, no print
+                            // opcode). A missing implementation is a controlled error, never a silent success.
+                            // A disposer called with one handle goes through the central disposal: it checks that this native is
+                            // that handle type's disposer, then releases the slot before the call (at most one effective disposal).
+                            let result = match argvals.as_slice() {
+                                [Value::Handle(h)] if host.is_disposer(native.0) => dispose_handle(
+                                    host, verified, module, instances, &mut state, out, limits, *h,
+                                    native.0, func_id, pcu,
+                                ),
+                                _ => call_native(
+                                    host, verified, module, instances, &mut state, out, limits,
+                                    native.0, &argvals, func_id, pcu, None,
+                                ),
+                            };
+                            for v in argvals {
+                                v.release(&mut state.heap);
+                            }
+                            let result = result?;
+                            let mut f = top(&mut state);
+                            f.write(dst, result);
+                            f.pc += 1;
+                        }
+                        Instr::Return { src } => {
+                            // The result's type, read (and the register required initialized) first; the value itself is
+                            // moved out of the returning frame once every check has passed and the frame is popped (a
+                            // move instead of a clone: the frame is released right after, so every reference count ends
+                            // the same).
+                            let result_ty = {
+                                let f = state.top();
+                                match src {
+                                    Some(r) => f.read(r, pcu)?.vty_fast(f.heap)?,
+                                    None => ValTy::Unit,
+                                }
+                            };
+                            // Return boundary: the result must match this function's declared return type
+                            // (v2). Enforced for every return form (BC-02), including the value-less Unit return,
+                            // so a wrong-typed value cannot leave a function undetected.
+                            // Resolve this function's declared return type (v4, closed) and re-check. A verified
+                            // module always resolves; an unresolvable entry (impossible here) leaves the verifier's
+                            // guarantee in force rather than creating an acceptance path.
+                            let this_fn = module
+                                .functions
+                                .get(func_id as usize)
+                                .ok_or_else(|| VmError::NoEntryPoint)?;
+                            // A generic function's declared return type is resolved under this activation's
+                            // environment (its own L13 site, charged to a finite step budget too) and always checked.
+                            let generic_ret = if this_fn.is_generic() {
+                                let site_slot = crate::frame::GenericSite::slot(func_id, pcu, true);
+                                let env = state.top_tenv().cloned();
+                                let cached = state
+                                    .generic_sites
+                                    .get(site_slot)
+                                    .and_then(Option::as_ref)
+                                    .filter(|e| e.matches(func_id, pcu, true, env.as_ref()))
+                                    .and_then(|e| e.ret.map(|r| (e.units, r)));
+                                if let Some((units, r)) = cached {
+                                    crate::frame::note_site_hit(true);
+                                    charge_steps(&mut state.steps, limits, units)?;
+                                    Some(r)
+                                } else {
+                                    let (tenv, steps) = state.top_tenv_and_steps();
+                                    let mut meter = ResolveMeter::new(func_id, pcu);
+                                    let r = arg_ty(
+                                        &resolve_arg(
+                                            &this_fn.ret_ty,
+                                            tenv,
+                                            &resolver,
+                                            &mut meter,
+                                            steps,
+                                            limits,
+                                        )?,
+                                        &resolver,
+                                        func_id,
+                                        pcu,
+                                    )?;
+                                    state.remember_site(
+                                        site_slot,
+                                        crate::frame::GenericSite {
+                                            func: func_id,
+                                            pc: pcu,
+                                            env,
+                                            units: meter.used,
+                                            callee_env: None,
+                                            params: Rc::from(Vec::new()),
+                                            ret: Some(r),
+                                        },
+                                    );
+                                    Some(r)
+                                }
+                            } else {
+                                None
+                            };
+                            // A generic function's return type was resolved (metered) above; a non-generic function's is
+                            // its verified signature's, read without re-resolving it.
+                            let ret_ty = match generic_ret {
+                                Some(t) => Some(t),
+                                None => Some(
+                                    verified
+                                        .closed_signature(FuncIdx(func_id))
+                                        .ok_or_else(|| VmError::InstanceNotFound {
+                                            func: func_id,
+                                            pc: pcu,
+                                        })?
+                                        .1,
+                                ),
+                            };
+                            if let Some(ret_ty) = ret_ty {
+                                if result_ty != ret_ty {
+                                    return Err(VmError::ReturnTypeMismatch {
+                                        func: func_id,
+                                        pc: pcu,
+                                        expected: ret_ty,
+                                        found: result_ty,
+                                    });
+                                }
+                            }
+                            // A frame never returns with registered cleanup entries (verified; checked defensively).
+                            let base = state
+                                .stack
+                                .len()
+                                .checked_sub(1)
+                                .map_or(0, |i| state.cleanup_base_at(i));
+                            if state.cleanups.len() > base {
+                                return Err(VmError::CleanupStructure {
                                     func: func_id,
                                     pc: pcu,
-                                })?
-                                .1,
-                        ),
-                    };
-                    if let Some(ret_ty) = ret_ty {
-                        if result.ty() != ret_ty {
-                            return Err(VmError::ReturnTypeMismatch {
-                                func: func_id,
-                                pc: pcu,
-                                expected: ret_ty,
-                                found: result.ty(),
-                            });
+                                    what: "return with registered cleanup entries",
+                                });
+                            }
+                            // The frame is released in place (its references dropped; no move of the whole record), after
+                            // its result, return destination and kind are taken out of it.
+                            let (result, return_dst, kind) = state.finish_return(src);
+                            if !matches!(kind, FrameKind::Ordinary) {
+                                // A cleanup closure completed: its entry is no longer live.
+                                state.live_entries = state.live_entries.saturating_sub(1);
+                            }
+                            if matches!(kind, FrameKind::CleanupUnwind) {
+                                // A cleanup run while unwinding: its result goes to the report, not to a caller.
+                                return Ok(Flow::UnwindReturned(result));
+                            }
+                            if state.stack.is_empty() {
+                                // The entry frame returned → execution ends with its result.
+                                return Ok(Flow::Done(result));
+                            }
+                            // Write the result into the caller's return destination (its pc was already advanced).
+                            state.top_mut().write(return_dst, result);
                         }
-                    }
-                    // A frame never returns with registered cleanup entries (verified; checked defensively).
-                    let base = state.stack.last().map_or(0, |f| f.cleanup_base);
-                    if state.cleanups.len() > base {
-                        return Err(VmError::CleanupStructure {
-                            func: func_id,
-                            pc: pcu,
-                            what: "return with registered cleanup entries",
-                        });
-                    }
-                    let finished = state.pop().expect("returning frame"); // releases its references
-                    if !matches!(finished.kind, FrameKind::Ordinary) {
-                        // A cleanup closure completed: its entry is no longer live.
-                        state.live_entries = state.live_entries.saturating_sub(1);
-                    }
-                    if matches!(finished.kind, FrameKind::CleanupUnwind) {
-                        // A cleanup run while unwinding: its result goes to the report, not to a caller.
-                        return Ok(Flow::UnwindReturned(result));
-                    }
-                    if state.stack.is_empty() {
-                        // The entry frame returned → execution ends with its result.
-                        return Ok(Flow::Done(result));
-                    }
-                    // Write the result into the caller's return destination (its pc was already advanced).
-                    state
-                        .stack
-                        .last_mut()
-                        .expect("caller frame")
-                        .write(finished.return_dst, result);
-                }
-                // ---- Composite types (v4) ------------------------------------------------------------
-                Instr::NewRecord {
-                    dst,
-                    ty,
-                    ref field_regs,
-                } => {
-                    // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
-                    // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
-                    let type_idx =
-                        construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
-                    let f = top(&mut state);
-                    let mut fields = Vec::with_capacity(field_regs.len());
-                    for r in field_regs {
-                        fields.push(f.read(*r, pcu)?.clone());
-                    }
-                    let obj = Obj::new(fields);
-                    f.write(
-                        dst,
-                        Value::Composite(Composite {
-                            type_idx,
-                            variant: 0,
-                            obj,
-                        }),
-                    );
-                    f.pc += 1;
-                }
-                Instr::GetField {
-                    dst,
-                    src,
-                    field_idx,
-                } => {
-                    let f = top(&mut state);
-                    let v = {
-                        let sv = f.read(src, pcu)?;
-                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "GetField on a non-composite",
-                        })?;
-                        c.obj
-                            .field(field_idx as usize)
-                            .ok_or(VmError::CompositeRuntime {
-                                func: func_id,
-                                pc: pcu,
-                                what: "field index out of range",
-                            })?
-                    };
-                    f.write(dst, v);
-                    f.pc += 1;
-                }
-                Instr::SetField {
-                    target,
-                    field_idx,
-                    value,
-                } => {
-                    let f = top(&mut state);
-                    let newval = f.read(value, pcu)?.clone();
-                    let idx = field_idx as usize;
-                    // Decide copy-on-write vs in-place while borrowing the target; capture rebuild data.
-                    let cow = {
-                        let tv = f.read(target, pcu)?;
-                        let c = tv.as_composite().ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "SetField on a non-composite",
-                        })?;
-                        if idx >= c.obj.field_count() {
-                            return Err(VmError::CompositeRuntime {
-                                func: func_id,
-                                pc: pcu,
-                                what: "field index out of range",
-                            });
-                        }
-                        if c.obj.strong_count() > 1 {
-                            // Aliased: clone the value portion into a fresh allocation (new ObjId) and
-                            // write it back below, leaving every other binding's value unchanged.
-                            Some((c.type_idx, c.variant, c.obj.fields_ref().clone()))
-                        } else {
-                            // Uniquely owned: mutate in place via interior mutability (no new allocation).
-                            c.obj.set_field(idx, newval.clone());
-                            None
-                        }
-                    };
-                    if let Some((type_idx, variant, mut fields)) = cow {
-                        fields[idx] = newval;
-                        f.write(
-                            target,
-                            Value::Composite(Composite {
-                                type_idx,
-                                variant,
-                                obj: Obj::new(fields),
-                            }),
-                        );
-                    }
-                    f.pc += 1;
-                }
-                Instr::NewEnum {
-                    dst,
-                    ty,
-                    variant,
-                    ref arg_regs,
-                } => {
-                    let type_idx =
-                        construction_type(module, &resolver, &mut state, ty, func_id, pcu, limits)?;
-                    let f = top(&mut state);
-                    let mut payload = Vec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        payload.push(f.read(*r, pcu)?.clone());
-                    }
-                    let obj = Obj::new(payload);
-                    f.write(
-                        dst,
-                        Value::Composite(Composite {
-                            type_idx,
-                            variant: u32::from(variant),
-                            obj,
-                        }),
-                    );
-                    f.pc += 1;
-                }
-                Instr::GetTag { dst, src } => {
-                    let f = top(&mut state);
-                    let tag = {
-                        let sv = f.read(src, pcu)?;
-                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "GetTag on a non-composite",
-                        })?;
-                        i64::from(c.variant)
-                    };
-                    f.write(dst, Value::Int(tag));
-                    f.pc += 1;
-                }
-                Instr::GetPayload {
-                    dst,
-                    src,
-                    variant,
-                    slot,
-                } => {
-                    let f = top(&mut state);
-                    let v = {
-                        let sv = f.read(src, pcu)?;
-                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "GetPayload on a non-composite",
-                        })?;
-                        // Runtime guard: the value must actually hold the named variant.
-                        if c.variant != u32::from(variant) {
-                            return Err(VmError::CompositeRuntime {
-                                func: func_id,
-                                pc: pcu,
-                                what: "GetPayload variant tag mismatch",
-                            });
-                        }
-                        c.obj
-                            .field(slot as usize)
-                            .ok_or(VmError::CompositeRuntime {
-                                func: func_id,
-                                pc: pcu,
-                                what: "payload slot out of range",
-                            })?
-                    };
-                    f.write(dst, v);
-                    f.pc += 1;
-                }
-                Instr::MatchDispatch {
-                    scrutinee,
-                    ref arms,
-                    default,
-                } => {
-                    let f = top(&mut state);
-                    let tag = {
-                        let sv = f.read(scrutinee, pcu)?;
-                        let c = sv.as_composite().ok_or(VmError::CompositeRuntime {
-                            func: func_id,
-                            pc: pcu,
-                            what: "match on a non-composite",
-                        })?;
-                        c.variant
-                    };
-                    // First arm whose tag matches, else the default. Targets were range-checked by decode.
-                    let target = arms
-                        .iter()
-                        .find(|(t, _)| u32::from(*t) == tag)
-                        .map_or(default.0, |(_, off)| off.0);
-                    f.pc = target as usize;
-                }
-                // ---- Functions (v5) ------------------------------------------------------------------
-                Instr::MakeFunc {
-                    dst,
-                    func,
-                    ref targs,
-                } => {
-                    // `1 + n_targs` steps (the base step is already charged), checked before any work.
-                    charge_steps(&mut state.steps, limits, targs.len() as u64)?;
-                    let callee = module
-                        .functions
-                        .get(func.0 as usize)
-                        .expect("verified: make-func target in range");
-                    if callee.kind != FunctionKind::Plain {
-                        return Err(VmError::NotCallable {
-                            func: func_id,
-                            pc: pcu,
-                            found: ValTy::Unit,
-                        });
-                    }
-                    let (sig, env) = if targs.is_empty() {
-                        // A non-generic function's signature identity was resolved once by verification.
-                        let sig = verified.sig_id(func).ok_or(VmError::InstanceNotFound {
-                            func: func_id,
-                            pc: pcu,
-                        })?;
-                        (sig, None)
-                    } else {
-                        // One resolution site (L13, also charged to a finite step budget): the type arguments in
-                        // the current environment — the value's identity carries them, and they may mention the
-                        // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
-                        // executable instance was interned by verification and is only looked up here (hashing at
-                        // most L1 arguments): no signature is rebuilt or resolved per execution, and an absent
-                        // identity fails closed.
-                        let mut meter = ResolveMeter::new(func_id, pcu);
-                        let ExecState { stack, steps, .. } = &mut state;
-                        let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
-                        let mut env = Vec::with_capacity(targs.len());
-                        for t in targs {
-                            env.push(resolve_arg(
-                                t,
-                                caller_tenv,
-                                &resolver,
-                                &mut meter,
-                                steps,
+                        // ---- Composite types (v4) ------------------------------------------------------------
+                        Instr::NewRecord {
+                            dst,
+                            ty,
+                            ref field_regs,
+                        } => {
+                            // v4: the value's runtime type tag is a `TypeInstanceId` of the frozen universe — named
+                            // directly (`Instance`) or resolved by lookup under this activation's environment (`Open`).
+                            let type_idx = construction_type(
+                                module, &resolver, &mut state, ty, func_id, pcu, limits,
+                            )?;
+                            let mut f = top(&mut state);
+                            let fields = f.dup_regs(field_regs, pcu)?;
+                            f.alloc_into(
+                                dst,
+                                HObj::Comp {
+                                    type_idx,
+                                    variant: 0,
+                                    fields,
+                                },
                                 limits,
-                            )?);
+                            )?;
+                            f.pc += 1;
                         }
-                        let sig =
-                            verified
-                                .instance_sig(func, &env)
-                                .ok_or(VmError::InstanceNotFound {
+                        Instr::NewEnum {
+                            dst,
+                            ty,
+                            variant,
+                            ref arg_regs,
+                        } => {
+                            let type_idx = construction_type(
+                                module, &resolver, &mut state, ty, func_id, pcu, limits,
+                            )?;
+                            let mut f = top(&mut state);
+                            let fields = f.dup_regs(arg_regs, pcu)?;
+                            f.alloc_into(
+                                dst,
+                                HObj::Comp {
+                                    type_idx,
+                                    variant: u32::from(variant),
+                                    fields,
+                                },
+                                limits,
+                            )?;
+                            f.pc += 1;
+                        }
+                        Instr::GetTag { dst, src } => {
+                            let mut f = top(&mut state);
+                            let tag = {
+                                let sv = f.read(src, pcu)?;
+                                let (_, variant, _) =
+                                    sv.as_composite(f.heap).ok_or(VmError::CompositeRuntime {
+                                        func: func_id,
+                                        pc: pcu,
+                                        what: "GetTag on a non-composite",
+                                    })?;
+                                i64::from(variant)
+                            };
+                            f.write(dst, Value::Int(tag));
+                            f.pc += 1;
+                        }
+                        Instr::GetPayload {
+                            dst,
+                            src,
+                            variant,
+                            slot,
+                        } => {
+                            let mut f = top(&mut state);
+                            let tag = {
+                                let sv = f.read(src, pcu)?;
+                                sv.as_composite(f.heap).map(|(_, var, _)| var)
+                            };
+                            let Some(tag) = tag else {
+                                return Err(VmError::CompositeRuntime {
                                     func: func_id,
                                     pc: pcu,
-                                })?;
-                        (sig, Some(Rc::new(env)))
-                    };
-                    let f = top(&mut state);
-                    f.write(
-                        dst,
-                        Value::Func(FuncValue {
-                            func: func.0,
-                            sig,
-                            targs: env,
-                            env: None,
-                        }),
-                    );
-                    f.pc += 1;
-                }
-                Instr::CallIndirect { base, argc, callee } => {
-                    let fv = match top(&mut state).read(callee, pcu)? {
-                        Value::Func(fv) => fv.clone(),
-                        other => {
-                            return Err(VmError::NotCallable {
-                                func: func_id,
-                                pc: pcu,
-                                found: other.ty(),
-                            })
+                                    what: "GetPayload on a non-composite",
+                                });
+                            };
+                            // Runtime guard: the value must actually hold the named variant.
+                            if tag != u32::from(variant) {
+                                return Err(VmError::CompositeRuntime {
+                                    func: func_id,
+                                    pc: pcu,
+                                    what: "GetPayload variant tag mismatch",
+                                });
+                            }
+                            let v = match f.dup_field_of(src, slot as usize, pcu)? {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Err(VmError::CompositeRuntime {
+                                        func: func_id,
+                                        pc: pcu,
+                                        what: "payload slot out of range",
+                                    })
+                                }
+                            };
+                            f.write(dst, v);
+                            f.pc += 1;
                         }
-                    };
-                    // As `Call`: the argument window, plus the callee environment copied into the new frame, are
-                    // charged before any argument is read.
-                    charge_steps(
-                        &mut state.steps,
-                        limits,
-                        u64::from(argc) + fv.n_targs() as u64,
-                    )?;
-                    // A plain function value calls a plain function; a closure instance runs its closure body.
-                    let want = if fv.env.is_some() {
-                        FunctionKind::ClosureBody
-                    } else {
-                        FunctionKind::Plain
-                    };
-                    let target = module
-                        .functions
-                        .get(fv.func as usize)
-                        .filter(|t| t.kind == want)
-                        .ok_or(VmError::NotCallable {
-                            func: func_id,
-                            pc: pcu,
-                            found: ValTy::Func(fv.sig),
-                        })?;
-                    let mut argvals = Vec::with_capacity(argc as usize);
-                    {
-                        let caller = state.stack.last().expect("caller frame");
-                        for i in 0..u32::from(argc) {
-                            argvals.push(caller.read(Reg(base.0 + i), pcu)?.clone());
+                        Instr::MatchDispatch {
+                            scrutinee,
+                            ref arms,
+                            default,
+                        } => {
+                            let mut f = top(&mut state);
+                            let tag = {
+                                let sv = f.read(scrutinee, pcu)?;
+                                let (_, variant, _) =
+                                    sv.as_composite(f.heap).ok_or(VmError::CompositeRuntime {
+                                        func: func_id,
+                                        pc: pcu,
+                                        what: "match on a non-composite",
+                                    })?;
+                                variant
+                            };
+                            // First arm whose tag matches, else the default. Targets were range-checked by decode.
+                            let target = arms
+                                .iter()
+                                .find(|(t, _)| u32::from(*t) == tag)
+                                .map_or(default.0, |(_, off)| off.0);
+                            f.pc = target as usize;
                         }
-                    }
-                    // Call boundary against the callee's signature identity: constant-time id comparisons.
-                    let (eparams, _) =
-                        verified
-                            .func_type(fv.sig)
+                        // ---- Functions (v5) ------------------------------------------------------------------
+                        Instr::MakeFunc {
+                            dst,
+                            func,
+                            ref targs,
+                        } => {
+                            // `1 + n_targs` steps (the base step is already charged), checked before any work.
+                            charge_steps(&mut state.steps, limits, targs.len() as u64)?;
+                            let callee = module
+                                .functions
+                                .get(func.0 as usize)
+                                .expect("verified: make-func target in range");
+                            if callee.kind != FunctionKind::Plain {
+                                return Err(VmError::NotCallable {
+                                    func: func_id,
+                                    pc: pcu,
+                                    found: ValTy::Unit,
+                                });
+                            }
+                            let (sig, env) = if targs.is_empty() {
+                                // A non-generic function's signature identity was resolved once by verification.
+                                let sig =
+                                    verified.sig_id(func).ok_or(VmError::InstanceNotFound {
+                                        func: func_id,
+                                        pc: pcu,
+                                    })?;
+                                (sig, None)
+                            } else {
+                                // One resolution site (L13, also charged to a finite step budget): the type arguments in
+                                // the current environment — the value's identity carries them, and they may mention the
+                                // enclosing function's type parameters. The signature identity `Sig(g, σ)` of the resulting
+                                // executable instance was interned by verification and is only looked up here (hashing at
+                                // most L1 arguments): no signature is rebuilt or resolved per execution, and an absent
+                                // identity fails closed.
+                                let mut meter = ResolveMeter::new(func_id, pcu);
+                                let (caller_tenv, steps) = state.top_tenv_and_steps();
+                                let mut env = Vec::with_capacity(targs.len());
+                                for t in targs {
+                                    env.push(resolve_arg(
+                                        t,
+                                        caller_tenv,
+                                        &resolver,
+                                        &mut meter,
+                                        steps,
+                                        limits,
+                                    )?);
+                                }
+                                let sig = verified.instance_sig(func, &env).ok_or(
+                                    VmError::InstanceNotFound {
+                                        func: func_id,
+                                        pc: pcu,
+                                    },
+                                )?;
+                                (sig, Some(Rc::new(env)))
+                            };
+                            let tenv = state
+                                .tenvs
+                                .intern(env.as_ref())
+                                .map_err(|e| VmError::from_heap(e, limits))?;
+                            let mut f = top(&mut state);
+                            f.write(
+                                dst,
+                                Value::Func(PlainFunc {
+                                    func: func.0,
+                                    #[cfg(test)]
+                                    sig: test_hooks::forged_sig(sig),
+                                    #[cfg(not(test))]
+                                    sig,
+                                    tenv,
+                                }),
+                            );
+                            f.pc += 1;
+                        }
+                        Instr::CallIndirect { base, argc, callee } => {
+                            // Normally run from `run_simple` (the same single implementation).
+                            call_indirect(&mut state, &hot, func_id, pc, base, argc, callee)?;
+                        }
+                        Instr::LoadSelf { dst } => {
+                            // The active callee: the value this activation was called through (for a closure body, the
+                            // closure instance itself — no copy, no heap edge); for a direct call of a plain function `f`
+                            // under `τ`, the plain function value (`f`, `τ`), typed by the signature identity verification
+                            // interned for that executable instance and sharing the frame's environment (no copy). Never
+                            // fabricates an identity.
+                            let mut f = top(&mut state);
+                            if let Some(me) = f.dup_callee()? {
+                                f.write(dst, me);
+                                f.pc += 1;
+                                continue;
+                            }
+                            if module
+                                .functions
+                                .get(f.func.0 as usize)
+                                .is_some_and(|c| c.kind != FunctionKind::Plain)
+                            {
+                                // A closure body always runs through its instance (verified); defense in depth.
+                                return Err(VmError::InstanceNotFound {
+                                    func: func_id,
+                                    pc: pcu,
+                                });
+                            }
+                            let sig = match f.tenv() {
+                                None => verified.sig_id(f.func),
+                                Some(env) => verified.instance_sig(f.func, env),
+                            }
                             .ok_or(VmError::InstanceNotFound {
                                 func: func_id,
                                 pc: pcu,
                             })?;
-                    if eparams.len() != argvals.len() {
-                        return Err(VmError::NotCallable {
-                            func: func_id,
-                            pc: pcu,
-                            found: ValTy::Func(fv.sig),
-                        });
-                    }
-                    for (i, (v, expected)) in argvals.iter().zip(eparams).enumerate() {
-                        if v.ty() != *expected {
-                            return Err(VmError::ArgTypeMismatch {
+                            let me = f.func.0;
+                            let targs = f.tenv().cloned();
+                            let tenv = state
+                                .tenvs
+                                .intern(targs.as_ref())
+                                .map_err(|e| VmError::from_heap(e, limits))?;
+                            let mut f = top(&mut state);
+                            f.write(
+                                dst,
+                                Value::Func(PlainFunc {
+                                    func: me,
+                                    sig,
+                                    tenv,
+                                }),
+                            );
+                            f.pc += 1;
+                        }
+                        Instr::MakeClosure {
+                            dst,
+                            func,
+                            ref targs,
+                            ref caps,
+                        } => {
+                            let fv = build_closure(
+                                verified, module, &resolver, &mut state, func, targs, caps,
+                                func_id, pcu, limits,
+                            )?;
+                            let mut f = top(&mut state);
+                            f.write(dst, fv);
+                            f.pc += 1;
+                        }
+                        // ---- Cleanup and errors (v6) -------------------------------------------------------------
+                        Instr::CleanupPushClosure {
+                            func,
+                            ref targs,
+                            ref caps,
+                        } => {
+                            // `max_cleanup_entries` is checked before the closure instance is allocated. The instance is then built
+                            // exactly as by `MakeClosure` (same charges, environment and signature identity) and stored in the
+                            // frame's new cleanup entry — never in a register.
+                            check_cleanup_capacity(&state, limits)?;
+                            let fv = build_closure(
+                                verified, module, &resolver, &mut state, func, targs, caps,
+                                func_id, pcu, limits,
+                            )?;
+                            register_cleanup(&mut state, CleanupEntry::Closure(fv), limits)?;
+                            top(&mut state).pc += 1;
+                        }
+                        Instr::CleanupPushDispose { handle, ty } => {
+                            let h =
+                                match top(&mut state).read(handle, pcu)? {
+                                    Value::Handle(h) if h.ty == ty => *h,
+                                    _ => return Err(VmError::CleanupStructure {
+                                        func: func_id,
+                                        pc: pcu,
+                                        what:
+                                            "disposal operand is not a handle of the entry's type",
+                                    }),
+                                };
+                            let sig = host.handle_type(ty).ok_or(VmError::CleanupStructure {
                                 func: func_id,
                                 pc: pcu,
-                                arg: i as u16,
-                                expected: *expected,
-                                found: v.ty(),
-                            });
+                                what: "disposal of an undeclared handle type",
+                            })?;
+                            register_cleanup(
+                                &mut state,
+                                CleanupEntry::Dispose {
+                                    handle: h,
+                                    disposer: sig.disposer,
+                                    fallible: sig.fallible,
+                                },
+                                limits,
+                            )?;
+                            top(&mut state).pc += 1;
                         }
-                    }
-                    top(&mut state).pc = pc + 1;
-                    let mut callee_frame = admitted_frame(
-                        &state,
-                        FuncIdx(fv.func),
-                        target.num_registers,
-                        base,
-                        limits,
-                    )?;
-                    // The value's closed type environment becomes the activation's, shared (charged above as `n_targs`).
-                    callee_frame.tenv = fv.targs.clone();
-                    for (i, v) in argvals.into_iter().enumerate() {
-                        callee_frame.write(Reg(i as u32), v);
-                    }
-                    // The called value is the activation's callee (a root held by the frame, never a heap edge).
-                    callee_frame.callee = Some(fv);
-                    state.push(callee_frame, limits)?;
-                }
-                Instr::LoadSelf { dst } => {
-                    // The active callee: the value this activation was called through (for a closure body, the
-                    // closure instance itself — no copy, no heap edge); for a direct call of a plain function `f`
-                    // under `τ`, the plain function value (`f`, `τ`), typed by the signature identity verification
-                    // interned for that executable instance and sharing the frame's environment (no copy). Never
-                    // fabricates an identity.
-                    let f = top(&mut state);
-                    if let Some(me) = f.callee.clone() {
-                        f.write(dst, Value::Func(me));
-                        f.pc += 1;
-                        return Ok(Flow::Continue);
-                    }
-                    if module
-                        .functions
-                        .get(f.func.0 as usize)
-                        .is_some_and(|c| c.kind != FunctionKind::Plain)
-                    {
-                        // A closure body always runs through its instance (verified); defense in depth.
-                        return Err(VmError::InstanceNotFound {
-                            func: func_id,
-                            pc: pcu,
-                        });
-                    }
-                    let sig = match &f.tenv {
-                        None => verified.sig_id(f.func),
-                        Some(env) => verified.instance_sig(f.func, env),
-                    }
-                    .ok_or(VmError::InstanceNotFound {
-                        func: func_id,
-                        pc: pcu,
-                    })?;
-                    let me = f.func.0;
-                    let targs = f.tenv.clone();
-                    f.write(
-                        dst,
-                        Value::Func(FuncValue {
-                            func: me,
-                            sig,
-                            targs,
-                            env: None,
-                        }),
-                    );
-                    f.pc += 1;
-                }
-                Instr::MakeClosure {
-                    dst,
-                    func,
-                    ref targs,
-                    ref caps,
-                } => {
-                    let fv = build_closure(
-                        verified, module, &resolver, &mut state, func, targs, caps, func_id, pcu,
-                        limits,
-                    )?;
-                    let f = top(&mut state);
-                    f.write(dst, Value::Func(fv));
-                    f.pc += 1;
-                }
-                // ---- Cleanup and errors (v6) -------------------------------------------------------------
-                Instr::CleanupPushClosure {
-                    func,
-                    ref targs,
-                    ref caps,
-                } => {
-                    // `max_cleanup_entries` is checked before the closure instance is allocated. The instance is then built
-                    // exactly as by `MakeClosure` (same charges, environment and signature identity) and stored in the
-                    // frame's new cleanup entry — never in a register.
-                    check_cleanup_capacity(&state, limits)?;
-                    let fv = build_closure(
-                        verified, module, &resolver, &mut state, func, targs, caps, func_id, pcu,
-                        limits,
-                    )?;
-                    register_cleanup(&mut state, CleanupEntry::Closure(fv), limits)?;
-                    top(&mut state).pc += 1;
-                }
-                Instr::CleanupPushDispose { handle, ty } => {
-                    let h = match top(&mut state).read(handle, pcu)? {
-                        Value::Handle(h) if h.ty == ty => *h,
-                        _ => {
-                            return Err(VmError::CleanupStructure {
-                                func: func_id,
-                                pc: pcu,
-                                what: "disposal operand is not a handle of the entry's type",
-                            })
-                        }
-                    };
-                    let sig = host.handle_type(ty).ok_or(VmError::CleanupStructure {
-                        func: func_id,
-                        pc: pcu,
-                        what: "disposal of an undeclared handle type",
-                    })?;
-                    register_cleanup(
-                        &mut state,
-                        CleanupEntry::Dispose {
-                            handle: h,
-                            disposer: sig.disposer,
-                            fallible: sig.fallible,
-                        },
-                        limits,
-                    )?;
-                    top(&mut state).pc += 1;
-                }
-                Instr::CleanupRun { dst, ctx } => {
-                    // The frame's most recent entry is removed **before** it runs (it can never run again).
-                    let base = state.stack.last().map_or(0, |f| f.cleanup_base);
-                    if state.cleanups.len() <= base {
-                        return Err(VmError::CleanupStructure {
-                            func: func_id,
-                            pc: pcu,
-                            what: "cleanup run with no registered entry",
-                        });
-                    }
-                    let entry = state.cleanups.pop().expect("non-empty frame segment");
-                    let ctx_err = match ctx {
-                        None => None,
-                        Some(r) => match top(&mut state).read(r, pcu)? {
-                            Value::Error(e) => Some(Rc::clone(e)),
-                            _ => {
+                        Instr::CleanupRun { dst, ctx } => {
+                            // The frame's most recent entry is removed **before** it runs (it can never run again).
+                            let base = state
+                                .stack
+                                .len()
+                                .checked_sub(1)
+                                .map_or(0, |i| state.cleanup_base_at(i));
+                            if state.cleanups.len() <= base {
                                 return Err(VmError::CleanupStructure {
                                     func: func_id,
                                     pc: pcu,
-                                    what: "cleanup-run context is not an Error",
-                                })
+                                    what: "cleanup run with no registered entry",
+                                });
                             }
-                        },
-                    };
-                    match entry {
-                        CleanupEntry::Closure(fv) => {
-                            // A zero-argument call of the closure; the result goes to `dst` when it returns.
-                            top(&mut state).pc = pc + 1;
-                            invoke_cleanup_closure(
-                                module,
-                                &mut state,
-                                fv,
-                                FrameKind::CleanupNormal { ctx: ctx_err },
-                                dst,
-                                func_id,
-                                pcu,
-                                limits,
-                            )?;
-                        }
-                        CleanupEntry::Dispose {
-                            handle, disposer, ..
-                        } => {
-                            let result = dispose_handle(
-                                host, verified, module, instances, &mut state, out, limits, handle,
-                                disposer, func_id, pcu,
-                            );
-                            // The entry completed (successfully or not); a failure propagates as the runtime error it is,
-                            // with the error in flight on this exit as its context.
-                            state.live_entries = state.live_entries.saturating_sub(1);
-                            let v = match result {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    state.panic_context = ctx_err;
-                                    return Err(e);
+                            let entry = state.cleanups.pop().expect("non-empty frame segment");
+                            let ctx_err = match ctx {
+                                None => None,
+                                Some(r) => {
+                                    let f = state.top();
+                                    match f.read(r, pcu).map(|v| v.as_error(f.heap)) {
+                                        Ok(Some(e)) => Some(e),
+                                        Ok(None) => {
+                                            entry.release(&mut state.heap);
+                                            return Err(VmError::CleanupStructure {
+                                                func: func_id,
+                                                pc: pcu,
+                                                what: "cleanup-run context is not an Error",
+                                            });
+                                        }
+                                        Err(e) => {
+                                            entry.release(&mut state.heap);
+                                            return Err(e);
+                                        }
+                                    }
                                 }
                             };
-                            let f = top(&mut state);
+                            match entry {
+                                CleanupEntry::Closure(fv) => {
+                                    // A zero-argument call of the closure; the result goes to `dst` when it returns.
+                                    top(&mut state).pc = pc + 1;
+                                    invoke_cleanup_closure(
+                                        module,
+                                        &mut state,
+                                        fv,
+                                        FrameKind::CleanupNormal { ctx: ctx_err },
+                                        dst,
+                                        func_id,
+                                        pcu,
+                                        limits,
+                                    )?;
+                                }
+                                CleanupEntry::Dispose {
+                                    handle, disposer, ..
+                                } => {
+                                    let result = dispose_handle(
+                                        host, verified, module, instances, &mut state, out, limits,
+                                        handle, disposer, func_id, pcu,
+                                    );
+                                    // The entry completed (successfully or not); a failure propagates as the runtime error it is,
+                                    // with the error in flight on this exit as its context.
+                                    state.live_entries = state.live_entries.saturating_sub(1);
+                                    let v = match result {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            state.panic_context = ctx_err;
+                                            return Err(e);
+                                        }
+                                    };
+                                    let mut f = top(&mut state);
+                                    f.write(dst, v);
+                                    f.pc += 1;
+                                }
+                            }
+                        }
+                        Instr::ErrAppend {
+                            dst,
+                            primary,
+                            secondary,
+                        } => {
+                            let f = state.top();
+                            let (pv, cv) = (f.read(primary, pcu)?, f.read(secondary, pcu)?);
+                            let (Some(p), Some(c)) = (pv.as_error(f.heap), cv.as_error(f.heap))
+                            else {
+                                return Err(VmError::CleanupStructure {
+                                    func: func_id,
+                                    pc: pcu,
+                                    what: "error aggregation operand is not an Error",
+                                });
+                            };
+                            // `1 + s` steps (the secondaries copied), charged before the allocation.
+                            charge_steps(&mut state.steps, limits, p.copy_cost())?;
+                            let v = crate::resources::ErrorObj::append(
+                                &p,
+                                &c,
+                                limits.max_error_secondaries,
+                                limits.max_error_weight,
+                            );
+                            let mut f = top(&mut state);
+                            f.alloc_into(dst, HObj::Error(Rc::new(v)), limits)?;
+                            f.pc += 1;
+                        }
+                        Instr::GetCapture { dst, idx } => {
+                            // A copy of the active closure's capture slot `idx` (range-checked by verification).
+                            let mut f = top(&mut state);
+                            let Some(v) = f.dup_capture(usize::from(idx))? else {
+                                return Err(VmError::InstanceNotFound {
+                                    func: func_id,
+                                    pc: pcu,
+                                });
+                            };
                             f.write(dst, v);
+                            f.pc += 1;
+                        }
+                        // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
+                        Instr::CellNew { dst, src, .. } => {
+                            let mut f = top(&mut state);
+                            let v = f.dup_reg(src, pcu)?;
+                            f.alloc_into(dst, HObj::Cell(v), limits)?;
+                            f.pc += 1;
+                        }
+                        // A copy of the cell's content.
+                        Instr::CellGet { dst, cell } => {
+                            let mut f = top(&mut state);
+                            let v = match f.cell_get(cell, pcu)? {
+                                Some(v) => v,
+                                None => {
+                                    let found = f.read(cell, pcu)?.vty(f.heap)?;
+                                    return Err(VmError::TypeError {
+                                        func: func_id,
+                                        pc: pcu,
+                                        expected: ValTy::Cell,
+                                        found,
+                                    });
+                                }
+                            };
+                            f.write(dst, v);
+                            f.pc += 1;
+                        }
+                        // Replaces the cell's content with a copy of `src`. The previous content is released after the write (its
+                        // release is iterative, like every other).
+                        Instr::CellSet { cell, src } => {
+                            let mut f = top(&mut state);
+                            let v = f.dup_reg(src, pcu)?;
+                            match f.cell_set(cell, v, pcu)? {
+                                Ok(old) => old.release(f.heap),
+                                Err(v) => {
+                                    v.release(f.heap);
+                                    let found = f.read(cell, pcu)?.vty(f.heap)?;
+                                    return Err(VmError::TypeError {
+                                        func: func_id,
+                                        pc: pcu,
+                                        expected: ValTy::Cell,
+                                        found,
+                                    });
+                                }
+                            }
                             f.pc += 1;
                         }
                     }
                 }
-                Instr::ErrAppend {
-                    dst,
-                    primary,
-                    secondary,
-                } => {
-                    let f = state.stack.last().expect("current frame");
-                    let (Value::Error(p), Value::Error(c)) =
-                        (f.read(primary, pcu)?, f.read(secondary, pcu)?)
-                    else {
+            })();
+            // The unwinding advances only when it starts or continues (a panic) or when a cleanup it invoked returns; a
+            // cleanup it invoked otherwise runs like any code.
+            match flow {
+                Ok(Flow::Done(v)) => {
+                    if unwind.is_some() {
+                        v.release(&mut state.heap);
+                        // The entry frame cannot return while unwinding (it was popped first); defense in depth.
                         return Err(VmError::CleanupStructure {
-                            func: func_id,
-                            pc: pcu,
-                            what: "error aggregation operand is not an Error",
-                        });
-                    };
-                    let (p, c) = (Rc::clone(p), Rc::clone(c));
-                    // `1 + s` steps (the secondaries copied), charged before the allocation.
-                    charge_steps(&mut state.steps, limits, p.copy_cost())?;
-                    let v = crate::resources::ErrorObj::append(
-                        &p,
-                        &c,
-                        limits.max_error_secondaries,
-                        limits.max_error_weight,
-                    );
-                    let f = top(&mut state);
-                    f.write(dst, Value::Error(Rc::new(v)));
-                    f.pc += 1;
-                }
-                Instr::GetCapture { dst, idx } => {
-                    // A copy of the active closure's capture slot `idx` (range-checked by verification).
-                    let f = top(&mut state);
-                    let v = f
-                        .callee
-                        .as_ref()
-                        .and_then(|c| c.env.as_ref())
-                        .and_then(|env| env.field(usize::from(idx)))
-                        .ok_or(VmError::InstanceNotFound {
-                            func: func_id,
-                            pc: pcu,
-                        })?;
-                    f.write(dst, v);
-                    f.pc += 1;
-                }
-                // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
-                Instr::CellNew { dst, src, .. } => {
-                    let f = top(&mut state);
-                    let v = f.read(src, pcu)?.clone();
-                    f.write(dst, Value::Cell(Obj::new(vec![v])));
-                    f.pc += 1;
-                }
-                // A copy of the cell's content.
-                Instr::CellGet { dst, cell } => {
-                    let f = top(&mut state);
-                    let Value::Cell(c) = f.read(cell, pcu)? else {
-                        return Err(VmError::TypeError {
-                            func: func_id,
-                            pc: pcu,
-                            expected: ValTy::Cell,
-                            found: f.read(cell, pcu)?.ty(),
-                        });
-                    };
-                    let v = c.field(0).ok_or(VmError::InstanceNotFound {
-                        func: func_id,
-                        pc: pcu,
-                    })?;
-                    f.write(dst, v);
-                    f.pc += 1;
-                }
-                // Replaces the cell's content with a copy of `src`. The previous content is released after the write (its
-                // release is iterative, like every other).
-                Instr::CellSet { cell, src } => {
-                    let f = top(&mut state);
-                    let v = f.read(src, pcu)?.clone();
-                    let Value::Cell(c) = f.read(cell, pcu)?.clone() else {
-                        return Err(VmError::TypeError {
-                            func: func_id,
-                            pc: pcu,
-                            expected: ValTy::Cell,
-                            found: f.read(cell, pcu)?.ty(),
-                        });
-                    };
-                    let old = c.set_field(0, v);
-                    f.pc += 1;
-                    drop(old);
-                }
-            }
-            Ok(Flow::Continue)
-        })();
-        // The unwinding advances only when it starts or continues (a panic) or when a cleanup it invoked returns; a
-        // cleanup it invoked otherwise runs like any code.
-        match flow {
-            Ok(Flow::Continue) => continue,
-            Ok(Flow::Done(v)) => {
-                if unwind.is_some() {
-                    // The entry frame cannot return while unwinding (it was popped first); defense in depth.
-                    return Err(VmError::CleanupStructure {
-                        func: entry.0,
-                        pc: 0,
-                        what: "the entry function returned while unwinding",
-                    });
-                }
-                return Ok(v);
-            }
-            Ok(Flow::UnwindReturned(v)) => {
-                let Some(u) = unwind.as_mut() else {
-                    return Err(VmError::CleanupStructure {
-                        func: entry.0,
-                        pc: 0,
-                        what: "an unwinding cleanup frame returned outside unwinding",
-                    });
-                };
-                if let Some(e) = cleanup_error(&v) {
-                    u.record(Secondary::CleanupError(e), limits);
-                }
-            }
-            Err(e) if e.class() == TerminationClass::ControlledPanic => match unwind.as_mut() {
-                None => {
-                    // The cleanup on an exit path whose body (or disposer) panicked tells what error was in flight.
-                    let context = state.panic_context.take().or_else(|| {
-                        state.stack.iter().rev().find_map(|f| match &f.kind {
-                            FrameKind::CleanupNormal { ctx } => Some(ctx.clone()),
-                            _ => None,
-                        })?
-                    });
-                    unwind = Some(Unwind::new(e, context));
-                }
-                Some(u) => {
-                    // A panic inside a cleanup run while unwinding: recorded, and a nested level unwinds that cleanup's
-                    // own frames (from its frame, inclusive) before the enclosing level continues.
-                    state.panic_context = None;
-                    u.record(Secondary::Panic(e), limits);
-                    let Some(floor) = state
-                        .stack
-                        .iter()
-                        .rposition(|f| matches!(f.kind, FrameKind::CleanupUnwind))
-                    else {
-                        let u = unwind.take().expect("unwinding");
-                        return Err(u.finish(Some(VmError::CleanupStructure {
                             func: entry.0,
                             pc: 0,
-                            what: "a panic while unwinding outside an unwinding cleanup",
-                        })));
-                    };
-                    u.nest(floor);
+                            what: "the entry function returned while unwinding",
+                        });
+                    }
+                    return Ok(v);
                 }
-            },
-            Err(e) => {
-                // Resource-limit or integrity failure: the run ends now; no further cleanup runs.
-                return Err(match unwind.take() {
-                    Some(u) => u.finish(Some(e)),
-                    None => e,
-                });
+                Ok(Flow::UnwindReturned(v)) => {
+                    let Some(u) = unwind.as_mut() else {
+                        v.release(&mut state.heap);
+                        return Err(VmError::CleanupStructure {
+                            func: entry.0,
+                            pc: 0,
+                            what: "an unwinding cleanup frame returned outside unwinding",
+                        });
+                    };
+                    if let Some(e) = cleanup_error(&v, &state.heap) {
+                        u.record(Secondary::CleanupError(e), limits);
+                    }
+                    v.release(&mut state.heap);
+                    #[cfg(test)]
+                    test_hooks::after_cleanup_return(&state);
+                }
+                Err(e) if e.class() == TerminationClass::ControlledPanic => match unwind.as_mut() {
+                    None => {
+                        // The cleanup on an exit path whose body (or disposer) panicked tells what error was in flight.
+                        let context = state.panic_context.take().or_else(|| {
+                            (0..state.stack.len())
+                                .rev()
+                                .find_map(|i| match state.kind_at(i) {
+                                    FrameKind::CleanupNormal { ctx } => Some(ctx.clone()),
+                                    _ => None,
+                                })?
+                        });
+                        unwind = Some(Unwind::new(e, context));
+                    }
+                    Some(u) => {
+                        // A panic inside a cleanup run while unwinding: recorded, and a nested level unwinds that cleanup's
+                        // own frames (from its frame, inclusive) before the enclosing level continues.
+                        state.panic_context = None;
+                        u.record(Secondary::Panic(e), limits);
+                        let Some(floor) = (0..state.stack.len())
+                            .rposition(|i| matches!(state.kind_at(i), FrameKind::CleanupUnwind))
+                        else {
+                            let u = unwind.take().expect("unwinding");
+                            return Err(u.finish(
+                                Some(VmError::CleanupStructure {
+                                    func: entry.0,
+                                    pc: 0,
+                                    what: "a panic while unwinding outside an unwinding cleanup",
+                                }),
+                                &mut state.heap,
+                            ));
+                        };
+                        u.nest(floor);
+                    }
+                },
+                Err(e) => {
+                    // Resource-limit or integrity failure: the run ends now; no further cleanup runs.
+                    return Err(match unwind.take() {
+                        Some(u) => u.finish(Some(e), &mut state.heap),
+                        None => e,
+                    });
+                }
+            }
+            if let Some(u) = unwind.as_mut() {
+                match drive_unwind(
+                    u, &mut state, host, verified, module, instances, out, limits,
+                ) {
+                    Ok(Drive::Invoked) => {}
+                    Ok(Drive::Finished) => {
+                        let u = unwind.take().expect("unwinding");
+                        return Err(u.finish(None, &mut state.heap));
+                    }
+                    Err(e) => {
+                        let u = unwind.take().expect("unwinding");
+                        return Err(u.finish(Some(e), &mut state.heap));
+                    }
+                }
             }
         }
-        if let Some(u) = unwind.as_mut() {
-            match drive_unwind(
-                u, &mut state, host, verified, module, instances, out, limits,
-            ) {
-                Ok(Drive::Invoked) => {}
-                Ok(Drive::Finished) => {
-                    let u = unwind.take().expect("unwinding");
-                    return Err(u.finish(None));
+    })();
+    // Publication: the result is exported to host values before the heap is torn down — a sharing-preserving copy of
+    // the graph it reaches; then its reference is released.
+    #[cfg(test)]
+    let result = result.map(|v| test_hooks::inspect(v, &mut state));
+    let result = result.and_then(|v| {
+        let exported = crate::export::export(&v, &state.heap, &state.tenvs);
+        v.release(&mut state.heap);
+        exported
+    });
+    let pending = unwind.map(|u| u.into_pending()).unwrap_or_default();
+    if state.teardown(consts, pending) {
+        // A fault latched at any point, including teardown, ends the run as an integrity error (fail closed).
+        return Err(VmError::HeapIntegrity);
+    }
+    result
+}
+
+/// The read-only context of the interpreter's hot loop.
+struct Hot<'a> {
+    verified: &'a Verified<'a>,
+    module: &'a BytecodeModule,
+    limits: &'a Limits,
+    /// The run's compact instruction stream for the simple loop.
+    compact: &'a crate::compact::CompactCode,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many calls and returns took the integrated paths, to prove a test exercises them.
+    pub(crate) static INTEGRATED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Test-only: how many integrated calls and returns were covered by positive verifier evidence.
+    pub(crate) static PROVEN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Shadow mode for positive verifier evidence: the runtime comparisons that evidence allows to omit still run, and a
+/// disagreement panics. On in debug builds (every test run) and with the `shadow-evidence` feature.
+const SHADOW_EVIDENCE: bool = cfg!(any(debug_assertions, feature = "shadow-evidence"));
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: turns shadow mode off so tests exercise the omission path itself (as release builds run it).
+    pub(crate) static NO_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether evidence-dependent elisions are re-checked (shadow mode), for other modules.
+#[inline(always)]
+pub(crate) fn shadow_evidence() -> bool {
+    shadow()
+}
+
+/// Whether the omitted comparisons are re-run (shadow mode).
+#[inline(always)]
+fn shadow() -> bool {
+    #[cfg(test)]
+    if NO_SHADOW.with(std::cell::Cell::get) {
+        return false;
+    }
+    SHADOW_EVIDENCE
+}
+
+/// The call or return that stopped the simple loop, handled after the frame view is released.
+enum HotNext {
+    /// Any other instruction not handled by the simple loop (its pc is on the frame).
+    General,
+    /// A direct call without type arguments (its pc is on the frame).
+    Call,
+    /// A return of an activation without a type environment (its pc is on the frame).
+    Return,
+    /// An indirect call (its pc is on the frame): always run by `call_indirect` inside the loop.
+    CallIndirect,
+    /// A load-time-proven direct call (its pc is on the frame).
+    CallFast,
+    /// A load-time-proven return (its pc is on the frame).
+    ReturnFast,
+}
+
+/// Runs the top frame's simple instructions (register arithmetic, comparisons, copies, constants, jumps) with the frame,
+/// its code and its pc held locally, and — **integrated Call/Return (v7)** — the ordinary calls and returns
+/// that need no general machinery: it stops (pc written back, nothing charged) at a direct `Call` with no type arguments
+/// and at a `Return` of an activation without a type environment, and the caller hands them to the out-of-line
+/// `integrated_call`/`integrated_return`, which decide eligibility (non-generic callee; ordinary non-generic frame with a
+/// caller) and otherwise leave them to the general dispatch. Every other instruction (and every call or return that
+/// does not qualify: generic, indirect, native, cleanup frames, the entry frame's return) returns to the general
+/// dispatch with the frame's pc on it; the code of the (possibly new) top frame is returned.
+///
+/// The integrated paths perform the general path's checks, charges and effects in the same order (the type comparisons
+/// of a boundary covered by positive verifier evidence are omitted; everything else runs) (one step for
+/// the instruction, then the argument window; the arguments checked initialized, then their types against the verified
+/// signature; the caller's pc advanced before the callee is admitted — or, for a return, the result checked initialized
+/// and typed against the verified signature, then the cleanup structure), and write the frame's pc back before every
+/// fallible step. The frame view (window slice and record) is released before the call or return changes the storage,
+/// and re-acquired from the stack afterwards (indices, never a stale slice). The integrated call and return run inside
+/// this loop: the general dispatch is entered only for an instruction it does not handle.
+fn run_simple<'m, const METERED: bool>(
+    state: &mut ExecState,
+    hot: &Hot<'m>,
+    consts: &[Value],
+) -> Result<(u32, usize, &'m [Instr]), VmError> {
+    let Hot {
+        module,
+        limits,
+        compact,
+        ..
+    } = *hot;
+    loop {
+        // The top frame's view, code and pc are held locally (in `run_window`, inlined here) until the next frame change.
+        let (next, func_id, ccode, pc) = {
+            let (mut f, steps) = state.top_mut_and_steps();
+            let func_id = f.func.0;
+            let ccode: &'m [CInstr] = compact.of(func_id);
+            let next = run_window::<METERED>(&mut f, steps, limits, ccode, consts)?;
+            // Integrity check point: every instruction that leaves the simple loop — calls, returns,
+            // natives (output), cleanup, allocation — starts after a latch check, so no effect follows a latched fault.
+            if f.heap.fault() {
+                return Err(VmError::HeapIntegrity);
+            }
+            (next, func_id, ccode, f.pc)
+        };
+        // The original code of the function, for the general dispatch (read only when leaving the loop).
+        let code = |f: u32| -> &'m [Instr] { &module.functions[f as usize].code };
+        // Integrated Call/Return: an ordinary call or return runs here and the loop continues with the
+        // new top frame without leaving; one that does not qualify, and every other instruction, goes to the general
+        // dispatch with the frame's pc on it.
+        match next {
+            HotNext::Call => {
+                if !integrated_call::<METERED>(state, hot, func_id, ccode)? {
+                    return Ok((func_id, pc, code(func_id)));
                 }
+            }
+            HotNext::Return => {
+                if !integrated_return::<METERED>(state, hot, func_id, ccode)? {
+                    return Ok((func_id, pc, code(func_id)));
+                }
+            }
+            HotNext::CallIndirect => {
+                let CInstr::CallIndirect { base, argc, callee } = ccode[pc] else {
+                    unreachable!("stopped at a CallIndirect")
+                };
+                // The instruction's own step, as the general dispatch charges it before every instruction.
+                if METERED {
+                    charge_steps(&mut state.steps, limits, 1)?;
+                }
+                call_indirect(state, hot, func_id, pc, base, argc, callee)?;
+            }
+            HotNext::CallFast => {
+                let CInstr::CallFast {
+                    func,
+                    nregs,
+                    base,
+                    argc,
+                    dst,
+                    residues,
+                } = ccode[pc]
+                else {
+                    unreachable!("stopped at a CallFast")
+                };
+                let (base, dst) = (Reg(u32::from(base)), Reg(u32::from(dst)));
+                // Load-time proof: no runtime boundary work; shadow mode still checks.
+                if METERED {
+                    charge_steps(&mut state.steps, limits, 1)?;
+                    charge_steps(&mut state.steps, limits, u64::from(argc))?;
+                }
+                if shadow() {
+                    let proven =
+                        check_call_args(state, hot.verified, func_id, pc as u32, func, base, argc)?;
+                    assert!(proven, "a CallFast site without boundary evidence");
+                }
+                #[cfg(test)]
+                {
+                    PROVEN.with(|c| c.set((c.get().0 + 1, c.get().1)));
+                    INTEGRATED.with(|c| c.set((c.get().0 + 1, c.get().1)));
+                }
+                state.stack.last_mut().expect("a running frame").pc += 1;
+                state.fast_enter(func, nregs, dst, base, argc, residues, limits)?;
+            }
+            HotNext::ReturnFast => {
+                let CInstr::ReturnFast { src, refs } = ccode[pc] else {
+                    unreachable!("stopped at a ReturnFast")
+                };
+                if !state.fast_return_eligible() {
+                    if !integrated_return::<METERED>(state, hot, func_id, ccode)? {
+                        return Ok((func_id, pc, code(func_id)));
+                    }
+                    continue;
+                }
+                if METERED {
+                    charge_steps(&mut state.steps, limits, 1)?;
+                }
+                if shadow() {
+                    let proven = check_return(state, hot.verified, func_id, pc as u32, src)?;
+                    assert!(proven, "a ReturnFast site without boundary evidence");
+                }
+                #[cfg(test)]
+                {
+                    PROVEN.with(|c| c.set((c.get().0, c.get().1 + 1)));
+                    INTEGRATED.with(|c| c.set((c.get().0, c.get().1 + 1)));
+                }
+                state.fast_return(src, refs);
+            }
+            HotNext::General => return Ok((func_id, pc, code(func_id))),
+        }
+    }
+}
+
+/// The simple instructions of one frame (see [`run_simple`]): runs until the first instruction it does not handle.
+#[inline(always)]
+#[allow(clippy::too_many_lines)]
+fn run_window<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    code: &[CInstr],
+    consts: &[Value],
+) -> Result<HotNext, VmError> {
+    let func_id = f.func.0;
+    let mut pc = f.pc;
+    // Stores the pc into the frame before an error leaves (the failing instruction's pc, as before).
+    macro_rules! ok {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
                 Err(e) => {
-                    let u = unwind.take().expect("unwinding");
-                    return Err(u.finish(Some(e)));
+                    f.pc = pc;
+                    return Err(e);
                 }
+            }
+        };
+    }
+    macro_rules! charge {
+        () => {
+            if METERED {
+                ok!(charge_steps(steps, limits, 1));
+            }
+        };
+    }
+    loop {
+        let pcu = pc as u32;
+        match code[pc] {
+            CInstr::LoadConst { dst, k } => {
+                charge!();
+                match consts[k.0 as usize] {
+                    Value::Int(x) => f.write_int(dst, x),
+                    Value::Float(x) => f.write_float(dst, x),
+                    Value::Bool(x) => f.write_bool(dst, x),
+                    ref v => {
+                        let v = ok!(v.dup(f.heap).map_err(|_| VmError::HeapIntegrity));
+                        f.write(dst, v);
+                    }
+                }
+                pc += 1;
+            }
+            CInstr::Move { dst, src } => {
+                charge!();
+                match *ok!(f.read(src, pcu)) {
+                    Value::Int(x) => f.write_int(dst, x),
+                    Value::Float(x) => f.write_float(dst, x),
+                    Value::Bool(x) => f.write_bool(dst, x),
+                    _ => {
+                        let v = ok!(f.dup_reg(src, pcu));
+                        f.write(dst, v);
+                    }
+                }
+                pc += 1;
+            }
+            // Superinstructions fused at load time. Each part charges, reads, errs and
+            // writes exactly as the original instruction at its own pc (the local pc advances between the parts).
+            CInstr::IntOpK {
+                op,
+                dst,
+                a,
+                kreg,
+                k,
+            } => {
+                charge!();
+                f.write_int(Reg(u32::from(kreg)), i64::from(k));
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                let (av, c, dst) = (
+                    ok!(f.read_int(Reg(u32::from(a)), pcu)),
+                    i64::from(k),
+                    Reg(u32::from(dst)),
+                );
+                match op {
+                    0 => {
+                        let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, c)
+                            .map_err(|e| arith_to_vm(e, func_id, pcu)));
+                        f.write_int(dst, r);
+                    }
+                    1 => {
+                        let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Sub, av, c)
+                            .map_err(|e| arith_to_vm(e, func_id, pcu)));
+                        f.write_int(dst, r);
+                    }
+                    2 => f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, c)),
+                    _ => f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, c)),
+                }
+                pc += 1;
+            }
+            CInstr::IntCmpKJf {
+                le,
+                dst,
+                a,
+                kreg,
+                k,
+                target,
+            } => {
+                charge!();
+                f.write_int(Reg(u32::from(kreg)), i64::from(k));
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                let av = ok!(f.read_int(Reg(u32::from(a)), pcu));
+                let op = if le {
+                    pura_bytecode::CmpOp::Le
+                } else {
+                    pura_bytecode::CmpOp::Lt
+                };
+                let c = ops::int_cmp(op, av, i64::from(k));
+                f.write_bool(Reg(u32::from(dst)), c);
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                pc = if c { pc + 1 } else { target as usize };
+                if pc <= pcu as usize && f.heap.fault() {
+                    f.pc = pcu as usize;
+                    return Err(VmError::HeapIntegrity);
+                }
+            }
+            CInstr::IntCmpJf {
+                le,
+                dst,
+                a,
+                b,
+                target,
+            } => {
+                charge!();
+                let (av, bv) = (
+                    ok!(f.read_int(Reg(u32::from(a)), pcu)),
+                    ok!(f.read_int(Reg(u32::from(b)), pcu)),
+                );
+                let op = if le {
+                    pura_bytecode::CmpOp::Le
+                } else {
+                    pura_bytecode::CmpOp::Lt
+                };
+                let c = ops::int_cmp(op, av, bv);
+                f.write_bool(Reg(u32::from(dst)), c);
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                pc = if c { pc + 1 } else { target as usize };
+                if pc <= pcu as usize && f.heap.fault() {
+                    f.pc = pcu as usize;
+                    return Err(VmError::HeapIntegrity);
+                }
+            }
+            CInstr::Move2 { d1, s1, d2, s2 } => {
+                for (dst, src) in [(d1, s1), (d2, s2)] {
+                    let pcu = pc as u32;
+                    let (dst, src) = (Reg(u32::from(dst)), Reg(u32::from(src)));
+                    charge!();
+                    match *ok!(f.read(src, pcu)) {
+                        Value::Int(x) => f.write_int(dst, x),
+                        Value::Float(x) => f.write_float(dst, x),
+                        Value::Bool(x) => f.write_bool(dst, x),
+                        _ => {
+                            let v = ok!(f.dup_reg(src, pcu));
+                            f.write(dst, v);
+                        }
+                    }
+                    pc += 1;
+                }
+            }
+            CInstr::IntArith { op, dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                let r = ok!(ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, func_id, pcu)));
+                f.write_int(dst, r);
+                pc += 1;
+            }
+            // Specialized forms: the same `ops::int_arith` / `ops::int_cmp` with a constant operator (one
+            // implementation; the compiler removes the operator sub-dispatch). Same reads, errors, charge and write.
+            CInstr::IntAdd { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, bv)
+                    .map_err(|e| arith_to_vm(e, func_id, pcu)));
+                f.write_int(dst, r);
+                pc += 1;
+            }
+            CInstr::IntSub { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Sub, av, bv)
+                    .map_err(|e| arith_to_vm(e, func_id, pcu)));
+                f.write_int(dst, r);
+                pc += 1;
+            }
+            CInstr::IntLt { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, bv));
+                pc += 1;
+            }
+            CInstr::IntLe { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, bv));
+                pc += 1;
+            }
+            CInstr::FloatArith { op, dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_float(a, pcu)), ok!(f.read_float(b, pcu)));
+                f.write_float(dst, ops::float_arith(op, av, bv));
+                pc += 1;
+            }
+            CInstr::NegInt { dst, a } => {
+                charge!();
+                let av = ok!(f.read_int(a, pcu));
+                let r = ok!(ops::int_neg(av).map_err(|e| arith_to_vm(e, func_id, pcu)));
+                f.write_int(dst, r);
+                pc += 1;
+            }
+            CInstr::NegFloat { dst, a } => {
+                charge!();
+                let av = ok!(f.read_float(a, pcu));
+                f.write_float(dst, ops::float_neg(av));
+                pc += 1;
+            }
+            CInstr::Not { dst, a } => {
+                charge!();
+                let av = ok!(f.read_bool(a, pcu));
+                f.write_bool(dst, !av);
+                pc += 1;
+            }
+            CInstr::IntCmp { op, dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                f.write_bool(dst, ops::int_cmp(op, av, bv));
+                pc += 1;
+            }
+            CInstr::FloatCmp { op, dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_float(a, pcu)), ok!(f.read_float(b, pcu)));
+                f.write_bool(dst, ops::float_cmp(op, av, bv));
+                pc += 1;
+            }
+            CInstr::BoolEq { ne, dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.read_bool(a, pcu)), ok!(f.read_bool(b, pcu)));
+                f.write_bool(dst, eq_ne(av == bv, ne));
+                pc += 1;
+            }
+            CInstr::Jump { target } => {
+                charge!();
+                pc = target.0 as usize;
+                if pc <= pcu as usize && f.heap.fault() {
+                    // Integrity check point at a backward jump: no loop runs on after a latched fault.
+                    f.pc = pcu as usize;
+                    return Err(VmError::HeapIntegrity);
+                }
+            }
+            // Record field access: register work on the run's heap, kept in this loop so record-heavy code
+            // does not leave it per field. Same checks, errors, charge and effects as before (one step).
+            CInstr::GetField {
+                dst,
+                src,
+                field_idx,
+            } => {
+                charge!();
+                ok!(get_field(f, dst, src, field_idx, func_id, pcu));
+                pc += 1;
+            }
+            CInstr::SetField {
+                target,
+                field_idx,
+                value,
+            } => {
+                charge!();
+                ok!(set_field(f, target, field_idx, value, func_id, pcu, limits));
+                pc += 1;
+            }
+            CInstr::JumpIfFalse { cond, target } => {
+                charge!();
+                let c = ok!(f.read_bool(cond, pcu));
+                pc = if c { pc + 1 } else { target.0 as usize };
+                if pc <= pcu as usize && f.heap.fault() {
+                    f.pc = pcu as usize;
+                    return Err(VmError::HeapIntegrity);
+                }
+            }
+            // A direct call without type arguments, or a return, leaves the simple loop with the
+            // frame's pc on it and nothing done; whether it can take the integrated path is decided below, after the
+            // frame view is released (so the simple loop keeps no extra state live).
+            CInstr::Call { .. } => {
+                f.pc = pc;
+                return Ok(HotNext::Call);
+            }
+            CInstr::CallIndirect { .. } => {
+                f.pc = pc;
+                return Ok(HotNext::CallIndirect);
+            }
+            CInstr::CallFast { .. } => {
+                f.pc = pc;
+                return Ok(HotNext::CallFast);
+            }
+            CInstr::ReturnFast { .. } => {
+                f.pc = pc;
+                return Ok(HotNext::ReturnFast);
+            }
+            CInstr::Return { .. } if f.tenv().is_none() => {
+                f.pc = pc;
+                return Ok(HotNext::Return);
+            }
+            CInstr::Return { .. } | CInstr::General => {
+                f.pc = pc;
+                return Ok(HotNext::General);
             }
         }
     }
 }
 
-/// What one interpreted instruction leads to.
+/// The argument checks of a direct call (window initialized, count, types unless proven by verifier evidence; in shadow
+/// mode always compared, a contradiction of evidence being a panic). Returns whether the boundary is proven.
+#[inline]
+fn check_call_args(
+    state: &ExecState,
+    verified: &Verified,
+    func_id: u32,
+    pcu: u32,
+    func: FuncIdx,
+    base: Reg,
+    argc: u16,
+) -> Result<bool, VmError> {
+    // Every argument register checked initialized, in index order (one window slice).
+    state.top().arg_window(base, argc, pcu)?;
+    // Positive verifier evidence (experimental): the argument type comparisons of this exact boundary were proven
+    // during verification of this module; without evidence they run as before. In shadow mode they always run, and a
+    // contradiction of the evidence is a verifier defect that must not be silent.
+    let proven = verified.boundary_proven(func_id, pcu);
+    // The signature lookup and the arity guard run on every path (evidence covers only the type comparisons).
+    let params = verified
+        .closed_signature(func)
+        .ok_or(VmError::InstanceNotFound {
+            func: func_id,
+            pc: pcu,
+        })?
+        .0;
+    if params.len() != usize::from(argc) {
+        return Err(VmError::InstanceNotFound {
+            func: func_id,
+            pc: pcu,
+        });
+    }
+    if !proven || shadow() {
+        let caller = state.top();
+        let window = caller.arg_window(base, argc, pcu)?;
+        for (i, (&expected, slot)) in params.iter().zip(window).enumerate() {
+            // `params.len() == argc`, checked above; every slot is initialized.
+            let crate::value::Slot::Value(v) = slot else {
+                unreachable!("arg_window checked every slot initialized")
+            };
+            let found = v.vty_fast(caller.heap)?;
+            if found != expected {
+                assert!(
+                    !proven,
+                    "positive evidence contradicted at function {func_id} instruction {pcu} argument {i}: a verifier \
+                     defect, or a value that violates the deep-typing trust assumption (an in-crate native or entry \
+                     value whose nested contents are ill-typed)"
+                );
+                return Err(VmError::ArgTypeMismatch {
+                    func: func_id,
+                    pc: pcu,
+                    arg: i as u16,
+                    expected,
+                    found,
+                });
+            }
+        }
+    }
+    Ok(proven)
+}
+
+/// The return checks (result initialized; type unless proven by verifier evidence, always compared in shadow mode).
+#[inline]
+fn check_return(
+    state: &ExecState,
+    verified: &Verified,
+    func_id: u32,
+    pcu: u32,
+    src: Option<Reg>,
+) -> Result<bool, VmError> {
+    // The returned register is read (its initialization is checked) on every path; its type comparison runs unless
+    // positive verifier evidence covers this exact return (always in shadow mode).
+    let found = match src {
+        Some(r) => {
+            let f = state.top();
+            f.read(r, pcu)?.vty_fast(f.heap)?
+        }
+        None => ValTy::Unit,
+    };
+    let proven = verified.boundary_proven(func_id, pcu);
+    if !proven || shadow() {
+        let expected = verified
+            .closed_signature(FuncIdx(func_id))
+            .ok_or(VmError::InstanceNotFound {
+                func: func_id,
+                pc: pcu,
+            })?
+            .1;
+        if found != expected {
+            assert!(
+                !proven,
+                "positive evidence contradicted at function {func_id} instruction {pcu} (return): a verifier defect, \
+                 or a value that violates the deep-typing trust assumption"
+            );
+            return Err(VmError::ReturnTypeMismatch {
+                func: func_id,
+                pc: pcu,
+                expected,
+                found,
+            });
+        }
+    }
+    Ok(proven)
+}
+
+/// The integrated call, out of line. `Ok(false)`: not eligible (nothing done).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn integrated_call<const METERED: bool>(
+    state: &mut ExecState,
+    hot: &Hot<'_>,
+    func_id: u32,
+    code: &[CInstr],
+) -> Result<bool, VmError> {
+    let Hot {
+        verified,
+        module,
+        limits,
+        ..
+    } = *hot;
+    let pcu = state.stack.last().expect("a running frame").pc as u32;
+    let (func, base, argc, dst) = match code[pcu as usize] {
+        CInstr::Call {
+            func,
+            base,
+            argc,
+            dst,
+        } => (func, base, argc, dst),
+        CInstr::CallFast {
+            func,
+            base,
+            argc,
+            dst,
+            ..
+        } => (func, Reg(u32::from(base)), argc, Reg(u32::from(dst))),
+        _ => unreachable!("the simple loop stops here only at a call"),
+    };
+    let callee = &module.functions[func.0 as usize];
+    if callee.is_generic() {
+        return Ok(false);
+    }
+    // The general path's order: the instruction's step, the argument window's steps, the arguments
+    // checked initialized, then typed against the verified signature; the caller's pc advanced; admission.
+    if METERED {
+        charge_steps(&mut state.steps, limits, 1)?;
+    }
+    charge_steps(&mut state.steps, limits, u64::from(argc))?;
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let proven = check_call_args(state, verified, func_id, pcu, func, base, argc)?;
+    #[cfg(test)]
+    if proven {
+        PROVEN.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+    state.stack.last_mut().expect("a running frame").pc += 1;
+    #[cfg(test)]
+    INTEGRATED.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    state.enter_call_plain(func, callee.num_registers, dst, base, argc, limits)?;
+
+    Ok(true)
+}
+
+/// `CallIndirect` (one implementation, run inside the simple-instruction loop), in the specified order with every step
+/// before any count change, argument move or frame push: (1) the callee read (initialized, a
+/// function value or closure instance), (2) the charge of `argc + n_targs` (the argument window plus the type
+/// environment shared into the new frame), (3) the kind check (a plain value calls a plain function, a closure instance
+/// its closure body), (4) the initialization reads of all arguments (index order), (5) the signature lookup, (6) arity,
+/// (7) every argument's type (constant-time identity comparisons), (8) the declared signature identity (`sig_id(func)`,
+/// or the frozen `instance_sig(func, targs)`; uncharged); then the caller's pc advanced, the callee
+/// root duplicated (a root held by the frame, released when it ends), admission and the frame push. The failing
+/// instruction's pc is on the frame for every error.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn call_indirect(
+    state: &mut ExecState,
+    hot: &Hot<'_>,
+    func_id: u32,
+    pc: usize,
+    base: Reg,
+    argc: u16,
+    callee: Reg,
+) -> Result<(), VmError> {
+    let Hot {
+        verified,
+        module,
+        limits,
+        ..
+    } = *hot;
+    let pcu = pc as u32;
+    let fv = {
+        let f = state.top();
+        let cv = f.read(callee, pcu)?;
+        match cv.callee(f.heap) {
+            Some(c) => c,
+            None => {
+                return Err(VmError::NotCallable {
+                    func: func_id,
+                    pc: pcu,
+                    found: cv.vty(f.heap)?,
+                })
+            }
+        }
+    };
+    charge_steps(
+        &mut state.steps,
+        limits,
+        u64::from(argc) + state.tenvs.n_targs(fv.tenv) as u64,
+    )?;
+    let want = if fv.closure {
+        FunctionKind::ClosureBody
+    } else {
+        FunctionKind::Plain
+    };
+    let target = module
+        .functions
+        .get(fv.func as usize)
+        .filter(|t| t.kind == want)
+        .ok_or(VmError::NotCallable {
+            func: func_id,
+            pc: pcu,
+            found: ValTy::Func(fv.sig),
+        })?;
+    // With positive evidence for this site (argument initialization, arity and types
+    // proven against the callee register's static function type), only the value-side checks remain: callability,
+    // kind, and the signature identity below. Shadow mode takes the full path.
+    let proven = verified.boundary_proven(func_id, pcu) && !shadow();
+    if !proven {
+        let caller = state.top();
+        let window = caller.arg_window(base, argc, pcu)?;
+        let (eparams, _) = verified
+            .func_type(fv.sig)
+            .ok_or(VmError::InstanceNotFound {
+                func: func_id,
+                pc: pcu,
+            })?;
+        if eparams.len() != usize::from(argc) {
+            return Err(VmError::NotCallable {
+                func: func_id,
+                pc: pcu,
+                found: ValTy::Func(fv.sig),
+            });
+        }
+        for (i, (expected, slot)) in eparams.iter().zip(window).enumerate() {
+            let crate::value::Slot::Value(v) = slot else {
+                unreachable!("arg_window checked every slot initialized")
+            };
+            let found = v.vty_fast(caller.heap)?;
+            if found != *expected {
+                return Err(VmError::ArgTypeMismatch {
+                    func: func_id,
+                    pc: pcu,
+                    arg: i as u16,
+                    expected: *expected,
+                    found,
+                });
+            }
+        }
+    }
+    let declared = match state.tenvs.get(fv.tenv) {
+        None => verified.sig_id(FuncIdx(fv.func)),
+        Some(env) => verified.instance_sig(FuncIdx(fv.func), env),
+    };
+    if declared != Some(fv.sig) {
+        return Err(VmError::NotCallable {
+            func: func_id,
+            pc: pcu,
+            found: ValTy::Func(fv.sig),
+        });
+    }
+    if proven && state.tenvs.get(fv.tenv).is_none() && callee.0 < base.0 {
+        if target.num_registers > limits.max_frame_registers {
+            return Err(VmError::FrameTooLarge {
+                func: fv.func,
+                requested: target.num_registers,
+                max: limits.max_frame_registers,
+            });
+        }
+        state.top_mut().pc = pc + 1;
+        if state.fast_enter_borrowing(
+            FuncIdx(fv.func),
+            target.num_registers,
+            base,
+            argc,
+            callee,
+            limits,
+        )? {
+            return Ok(());
+        }
+        state.top_mut().pc = pc;
+    }
+    let tenv = state.tenvs.get(fv.tenv).cloned();
+    state.top_mut().pc = pc + 1;
+    // A callee register below the argument window is borrowed by the activation (no count change, no
+    // auxiliary entry); otherwise the activation holds an owned duplicate, released when it ends.
+    if tenv.is_none()
+        && state.enter_call_borrowing(
+            FuncIdx(fv.func),
+            target.num_registers,
+            base,
+            argc,
+            pcu,
+            callee,
+            limits,
+        )?
+    {
+        return Ok(());
+    }
+    let callee_ref = state.top_mut().dup_reg(callee, pcu)?;
+    state.enter_call(
+        FuncIdx(fv.func),
+        target.num_registers,
+        base,
+        base,
+        argc,
+        pcu,
+        tenv,
+        Some(callee_ref),
+        limits,
+    )
+}
+
+/// The integrated return, out of line. `Ok(false)`: not eligible (nothing done).
+#[inline]
+fn integrated_return<const METERED: bool>(
+    state: &mut ExecState,
+    hot: &Hot<'_>,
+    func_id: u32,
+    code: &[CInstr],
+) -> Result<bool, VmError> {
+    let Hot {
+        verified,
+        module,
+        limits,
+        ..
+    } = *hot;
+    let pcu = state.stack.last().expect("a running frame").pc as u32;
+    let (CInstr::Return { src } | CInstr::ReturnFast { src, .. }) = code[pcu as usize] else {
+        unreachable!("the simple loop stops here only at a return");
+    };
+    // The entry frame's return ends the run, a cleanup frame's return goes to the cleanup machinery, and a
+    // generic function's return type is resolved per activation: all three take the general path.
+    if state.depth() < 2
+        || !matches!(state.top().kind(), FrameKind::Ordinary)
+        || module.functions[func_id as usize].is_generic()
+    {
+        return Ok(false);
+    }
+    if METERED {
+        charge_steps(&mut state.steps, limits, 1)?;
+    }
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let proven = check_return(state, verified, func_id, pcu, src)?;
+    #[cfg(test)]
+    if proven {
+        PROVEN.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+    // Defense in depth, kept deliberately: the verifier's cleanup-shape analysis rejects any `Return` reachable with a
+    // non-empty cleanup shape (`VerifyError::CleanupPendingAtReturn`), so verified code never reaches this error — which
+    // is why mutation testing cannot kill its removal (no test of verified code can observe it). It guards the frame's
+    // cleanup invariant against a verifier defect, exactly as the general `Return` arm does.
+    if state.cleanups.len() > state.cleanup_base_at(state.stack.len() - 1) {
+        return Err(VmError::CleanupStructure {
+            func: func_id,
+            pc: pcu,
+            what: "return with registered cleanup entries",
+        });
+    }
+    #[cfg(test)]
+    INTEGRATED.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    state.return_to_caller(src);
+
+    Ok(true)
+}
+
+/// Why the instruction loop stopped without an error (every other instruction continues inside the loop).
 enum Flow {
-    /// Execution continues with the next instruction.
-    Continue,
     /// The entry function returned this value.
     Done(Value),
     /// A cleanup run while unwinding returned this value.
@@ -1530,6 +2482,11 @@ struct Unwind {
 }
 
 impl Unwind {
+    /// The cleanup entries still pending (teardown releases them).
+    fn into_pending(self) -> Vec<CleanupEntry> {
+        self.pending.into_iter().map(|(e, _, _)| e).collect()
+    }
+
     fn new(primary: VmError, context: Option<Rc<ErrorObj>>) -> Self {
         Unwind {
             report: PanicReport {
@@ -1581,7 +2538,11 @@ impl Unwind {
     }
 
     /// The run's failure: the primary alone when nothing else was recorded, otherwise the whole report.
-    fn finish(self, terminated_by: Option<VmError>) -> VmError {
+    /// The run's final error. Pending cleanup entries that never ran are released through the heap.
+    fn finish(self, terminated_by: Option<VmError>, heap: &mut Heap) -> VmError {
+        for (entry, _, _) in self.pending {
+            entry.release(heap);
+        }
         let mut r = self.report;
         r.terminated_by = terminated_by;
         if r.context.is_none()
@@ -1626,12 +2587,9 @@ enum Drive {
 }
 
 /// The error of a fallible cleanup's result (`Err(e)` of the intrinsic `Result`), if it failed.
-fn cleanup_error(v: &Value) -> Option<Rc<ErrorObj>> {
-    match v {
-        Value::Composite(c) if c.variant == 1 => match c.obj.field(0) {
-            Some(Value::Error(e)) => Some(e),
-            _ => None,
-        },
+fn cleanup_error(v: &Value, heap: &Heap) -> Option<Rc<ErrorObj>> {
+    match v.as_composite(heap) {
+        Some((_, 1, fields)) => fields.first()?.as_error(heap),
         _ => None,
     }
 }
@@ -1653,13 +2611,23 @@ fn drive_unwind(
     limits: &Limits,
 ) -> Result<Drive, VmError> {
     loop {
+        // One step is charged per pending entry, before it is popped, so that a refused charge leaves the entry pending
+        // (released by `Unwind::finish`) instead of dropping its reference. The observable outcome is unchanged.
+        if u.top_has_pending() {
+            charge_steps(&mut state.steps, limits, 1)?;
+        }
         let next = if u.top_has_pending() {
             u.pending.pop()
         } else {
             None
         };
         if let Some((entry, func, pc)) = next {
-            charge_steps(&mut state.steps, limits, 1)?;
+            // Integrity check point before running any further cleanup: after a latched fault no
+            // cleanup closure or disposer runs; the entry stays pending and is released by `Unwind::finish`.
+            if state.heap.fault() {
+                u.pending.push((entry, func, pc));
+                return Err(VmError::HeapIntegrity);
+            }
             match entry {
                 CleanupEntry::Closure(fv) => {
                     invoke_cleanup_closure(
@@ -1687,10 +2655,11 @@ fn drive_unwind(
                     match r {
                         Ok(v) => {
                             if fallible {
-                                if let Some(e) = cleanup_error(&v) {
+                                if let Some(e) = cleanup_error(&v, &state.heap) {
                                     u.record(Secondary::CleanupError(e), limits);
                                 }
                             }
+                            v.release(&mut state.heap);
                         }
                         Err(e) if e.class() == TerminationClass::ControlledPanic => {
                             u.record(Secondary::Panic(e), limits);
@@ -1703,17 +2672,18 @@ fn drive_unwind(
         }
         let floor = u.top().floor;
         if let Some(top) = state.stack.len().checked_sub(1).filter(|&t| t >= floor) {
-            let base = state.stack[top].cleanup_base;
+            let base = state.cleanup_base_at(top);
             let n = state.cleanups.len().saturating_sub(base);
             charge_steps(&mut state.steps, limits, n as u64)?;
+            let was_cleanup = !matches!(state.kind_at(top), FrameKind::Ordinary);
             let popped = state.pop().expect("the top frame exists");
-            if !matches!(popped.kind, FrameKind::Ordinary) {
+            if was_cleanup {
                 // The cleanup whose body was running when the panic happened has completed (failed).
                 state.live_entries = state.live_entries.saturating_sub(1);
             }
             let (func, pc) = (popped.func.0, popped.pc as u32);
-            drop(popped); // its registers are released before its cleanups run
-                          // The frame's segment moves (in order, without an intermediate vector) to the top level's pending entries.
+            // Its registers were released by the pop, before its cleanups run. The frame's segment moves (in order,
+            // without an intermediate vector) to the top level's pending entries.
             u.pending
                 .extend(state.cleanups.drain(base..).map(|e| (e, func, pc)));
             #[cfg(test)]
@@ -1726,19 +2696,6 @@ fn drive_unwind(
         }
         return Ok(Drive::Finished);
     }
-}
-
-/// Builds a frame only after admitting it: frame size, call depth and the aggregate of active registers are checked
-/// before the frame's registers are allocated (every frame of a run is built here).
-fn admitted_frame(
-    state: &ExecState,
-    func: FuncIdx,
-    num_registers: u32,
-    return_dst: Reg,
-    limits: &Limits,
-) -> Result<Frame, VmError> {
-    state.admit_frame(func, num_registers, limits)?;
-    Frame::new(func, num_registers, return_dst, limits)
 }
 
 /// Charges `n` execution steps under the run's step policy, before the work they account for. Finite mode: checked
@@ -1785,28 +2742,53 @@ fn step_budget_max(limits: &Limits) -> u64 {
 fn invoke_cleanup_closure(
     module: &BytecodeModule,
     state: &mut ExecState,
-    fv: FuncValue,
+    clo: Value,
     kind: FrameKind,
     dst: Reg,
     func_id: u32,
     pcu: u32,
     limits: &Limits,
 ) -> Result<(), VmError> {
-    charge_steps(&mut state.steps, limits, fv.n_targs() as u64)?;
-    let target = module
+    // The removed entry's closure reference is owned here: every exit below either moves it into the new frame (its
+    // callee root) or releases it.
+    let Some(fv) = clo.callee(&state.heap) else {
+        clo.release(&mut state.heap);
+        return Err(VmError::HeapIntegrity);
+    };
+    if let Err(e) = charge_steps(
+        &mut state.steps,
+        limits,
+        state.tenvs.n_targs(fv.tenv) as u64,
+    ) {
+        clo.release(&mut state.heap);
+        return Err(e);
+    }
+    let target = match module
         .functions
         .get(fv.func as usize)
         .filter(|t| t.kind == FunctionKind::ClosureBody && t.params_ty.is_empty())
-        .ok_or(VmError::CleanupStructure {
-            func: func_id,
-            pc: pcu,
-            what: "cleanup entry is not a zero-parameter closure body",
-        })?;
-    let mut frame = admitted_frame(state, FuncIdx(fv.func), target.num_registers, dst, limits)?;
-    frame.tenv = fv.targs.clone();
-    frame.callee = Some(fv);
-    frame.kind = kind;
-    state.push(frame, limits)
+    {
+        Some(t) => t,
+        None => {
+            clo.release(&mut state.heap);
+            return Err(VmError::CleanupStructure {
+                func: func_id,
+                pc: pcu,
+                what: "cleanup entry is not a zero-parameter closure body",
+            });
+        }
+    };
+    let tenv = state.tenvs.get(fv.tenv).cloned();
+    state.push_frame(
+        FuncIdx(fv.func),
+        target.num_registers,
+        dst,
+        std::iter::empty(),
+        tenv,
+        Some(clo),
+        kind,
+        limits,
+    )
 }
 
 /// The `TypeInstanceId` a construction operand names: a frozen instance directly, or the lookup of the
@@ -1834,8 +2816,7 @@ fn construction_type(
                     pc,
                     what: "open-TypeExpr index out of range",
                 })?;
-            let ExecState { stack, steps, .. } = state;
-            let tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+            let (tenv, steps) = state.top_tenv_and_steps();
             let mut meter = ResolveMeter::new(func_id, pc);
             let arg = resolve_arg(te, tenv, resolver, &mut meter, steps, limits)?;
             match resolver.arg_ty(&arg) {
@@ -1876,9 +2857,18 @@ fn call_native(
             pc: pcu,
             native: idx,
         })?;
-    let ExecState { handles, steps, .. } = state;
-    let mut ctx = NativeCtx {
-        type_defs: &module.type_defs,
+    // Integrity check point before any native effect: output, OS effects, disposal.
+    if state.heap.fault() {
+        return Err(VmError::HeapIntegrity);
+    }
+    let ExecState {
+        handles,
+        steps,
+        heap,
+        ..
+    } = state;
+    let mut ctx = NativeCtx::new(
+        &module.type_defs,
         instances,
         out,
         ret,
@@ -1886,7 +2876,8 @@ fn call_native(
         limits,
         steps,
         disposing,
-    };
+        heap,
+    );
     match host.call(idx as usize, args, &mut ctx) {
         None => Err(VmError::NativeNotFound {
             func: func_id,
@@ -1894,7 +2885,11 @@ fn call_native(
             native: idx,
         }),
         Some(Err(fail)) => Err(native_fail_to_vm(fail, func_id, pcu, limits)),
-        Some(Ok(v)) => Ok(v),
+        Some(Ok(v)) => {
+            #[cfg(test)]
+            test_hooks::after_native(state);
+            Ok(v)
+        }
     }
 }
 
@@ -1923,6 +2918,11 @@ pub(crate) fn dispose_handle(
     // verified route — the verifier admits a handle only for a native parameter of exactly its type and a disposal entry
     // only for its own handle type, and execution refuses a host whose catalog differs from the verified registry
     // (`NativeRegistryMismatch`).
+    // Integrity check point before the handle slot is released: no resource state is taken after a
+    // latched fault.
+    if state.heap.fault() {
+        return Err(VmError::HeapIntegrity);
+    }
     if host.handle_type(handle.ty).map(|t| t.disposer) != Some(disposer) {
         return Err(VmError::NativeArgumentContract {
             func: func_id,
@@ -1961,7 +2961,7 @@ fn build_closure(
     func_id: u32,
     pcu: u32,
     limits: &Limits,
-) -> Result<FuncValue, VmError> {
+) -> Result<Value, VmError> {
     // `1 + n_caps + n_targs` steps (the base step is already charged), checked before any work.
     charge_steps(
         &mut state.steps,
@@ -1991,8 +2991,7 @@ fn build_closure(
         (sig, None)
     } else {
         let mut meter = ResolveMeter::new(func_id, pcu);
-        let ExecState { stack, steps, .. } = state;
-        let caller_tenv = stack.last().map_or(&[][..], |f| f.tenv_slice());
+        let (caller_tenv, steps) = state.top_tenv_and_steps();
         let mut env = Vec::with_capacity(targs.len());
         for t in targs {
             env.push(resolve_arg(
@@ -2012,23 +3011,24 @@ fn build_closure(
             })?;
         (sig, Some(Rc::new(env)))
     };
-    // The captured values, copied from definitely initialized registers (verified), in slot order.
-    let mut captured = Vec::with_capacity(caps.len());
-    {
-        let f = state.stack.last().expect("current frame");
-        for r in caps {
-            captured.push(f.read(*r, pcu)?.clone());
-        }
-    }
-    // Every evaluation allocates a new instance, including the zero-capture case (the object-id space
-    // is exhausted only after 2^64 allocations, as for composites).
-    let env = Obj::new(captured);
-    Ok(FuncValue {
-        func: func.0,
-        sig,
-        targs: tenv,
-        env: Some(env),
-    })
+    let tenv = state
+        .tenvs
+        .intern(tenv.as_ref())
+        .map_err(|e| VmError::from_heap(e, limits))?;
+    // The captured values, new owned references to definitely initialized registers (verified), in slot order.
+    let captured = top(state).dup_regs(caps, pcu)?;
+    // Every evaluation allocates a new instance, including the zero-capture case (a closure instance is always a
+    // distinct object, so "is a closure object" holds for every instance).
+    alloc_or_release(
+        &mut state.heap,
+        HObj::Closure {
+            func: func.0,
+            sig,
+            tenv,
+            caps: captured,
+        },
+    )
+    .map_err(|e| VmError::from_heap(e, limits))
 }
 
 /// Registers a cleanup entry for the current frame (v6), after checking `max_cleanup_entries` — before anything is
@@ -2038,7 +3038,11 @@ fn register_cleanup(
     entry: CleanupEntry,
     limits: &Limits,
 ) -> Result<(), VmError> {
-    check_cleanup_capacity(state, limits)?;
+    // A refused registration releases the entry (it owns a closure reference), so nothing is lost.
+    if let Err(e) = check_cleanup_capacity(state, limits) {
+        entry.release(&mut state.heap);
+        return Err(e);
+    }
     state.live_entries += 1;
     state.cleanups.push(entry);
     Ok(())
@@ -2055,19 +3059,75 @@ fn check_cleanup_capacity(state: &ExecState, limits: &Limits) -> Result<(), VmEr
     Ok(())
 }
 
-fn top_and_steps(state: &mut ExecState) -> (&mut Frame, &mut u64) {
-    let ExecState { stack, steps, .. } = state;
-    (
-        stack.last_mut().expect("non-empty stack while running"),
-        steps,
-    )
+/// `GetField` (out of line: keeps the simple loop's register allocation independent of the field paths).
+#[inline(never)]
+fn get_field(
+    f: &mut crate::frame::FrameMut<'_>,
+    dst: Reg,
+    src: Reg,
+    field_idx: u16,
+    func_id: u32,
+    pcu: u32,
+) -> Result<(), VmError> {
+    match f.dup_field_of(src, field_idx as usize, pcu)? {
+        Ok(v) => {
+            f.write(dst, v);
+            Ok(())
+        }
+        Err(non_composite) => Err(field_error(
+            func_id,
+            pcu,
+            non_composite,
+            "GetField on a non-composite",
+        )),
+    }
 }
 
-fn top(state: &mut ExecState) -> &mut Frame {
-    state
-        .stack
-        .last_mut()
-        .expect("non-empty stack while running")
+/// `SetField` (out of line, as `get_field`).
+#[inline(never)]
+fn set_field(
+    f: &mut crate::frame::FrameMut<'_>,
+    target: Reg,
+    field_idx: u16,
+    value: Reg,
+    func_id: u32,
+    pcu: u32,
+    limits: &Limits,
+) -> Result<(), VmError> {
+    match f.set_field(target, field_idx as usize, value, pcu, limits)? {
+        Ok(()) => Ok(()),
+        Err(non_composite) => Err(field_error(
+            func_id,
+            pcu,
+            non_composite,
+            "SetField on a non-composite",
+        )),
+    }
+}
+
+/// The error of a failed field access: `non_composite` (the operand is not a composite) or an index out of range.
+#[cold]
+#[inline(never)]
+fn field_error(
+    func: u32,
+    pc: u32,
+    non_composite: bool,
+    what_non_composite: &'static str,
+) -> VmError {
+    VmError::CompositeRuntime {
+        func,
+        pc,
+        what: if non_composite {
+            what_non_composite
+        } else {
+            "field index out of range"
+        },
+    }
+}
+
+#[inline(always)]
+fn top(state: &mut ExecState) -> crate::frame::FrameMut<'_> {
+    state.top_mut()
 }
 
 fn eq_ne(equal: bool, ne: bool) -> bool {
@@ -2082,6 +3142,534 @@ fn eq_ne(equal: bool, ne: bool) -> bool {
 mod tests {
     use super::*;
     use crate::{Limits, NativeHost};
+
+    /// Whether `run_simple` executes the instruction (the single implementation of the simple instructions). Exhaustive
+    /// on purpose: a new instruction does not compile until it is classified here.
+    fn is_simple(i: &Instr) -> bool {
+        match i {
+            Instr::LoadConst { .. }
+            | Instr::Move { .. }
+            | Instr::IntArith { .. }
+            | Instr::FloatArith { .. }
+            | Instr::NegInt { .. }
+            | Instr::NegFloat { .. }
+            | Instr::Not { .. }
+            | Instr::IntCmp { .. }
+            | Instr::FloatCmp { .. }
+            | Instr::BoolEq { .. }
+            | Instr::Jump { .. }
+            | Instr::JumpIfFalse { .. }
+            | Instr::GetField { .. }
+            | Instr::SetField { .. } => true,
+            Instr::StrEq { .. }
+            | Instr::Call { .. }
+            | Instr::CallNative { .. }
+            | Instr::Return { .. }
+            | Instr::NewRecord { .. }
+            | Instr::NewEnum { .. }
+            | Instr::GetTag { .. }
+            | Instr::GetPayload { .. }
+            | Instr::MatchDispatch { .. }
+            | Instr::CompositeEq { .. }
+            | Instr::ValueEq { .. }
+            | Instr::ValueCmp { .. }
+            | Instr::MakeFunc { .. }
+            | Instr::MakeClosure { .. }
+            | Instr::CallIndirect { .. }
+            | Instr::GetCapture { .. }
+            | Instr::CellNew { .. }
+            | Instr::CellGet { .. }
+            | Instr::CellSet { .. }
+            | Instr::LoadSelf { .. }
+            | Instr::CleanupPushClosure { .. }
+            | Instr::CleanupPushDispose { .. }
+            | Instr::CleanupRun { .. }
+            | Instr::ErrAppend { .. } => false,
+        }
+    }
+
+    /// The dispatch partition cannot drift: `run_simple` executes every simple instruction (and returns, without
+    /// advancing, at the first instruction it does not handle), and the general dispatch's unreachable arm names exactly
+    /// the simple instructions.
+    #[test]
+    fn integrated_candidates_are_only_calls_without_type_arguments_and_returns_without_a_type_environment(
+    ) {
+        // A `Call` with type arguments stops as `General`; a `Return` of an activation with a type environment stops as
+        // `General` (both go to the general dispatch, never to the integrated paths).
+        let limits = Limits::default();
+        let consts = [Value::Int(7)];
+        let generic_call = Instr::Call {
+            func: FuncIdx(0),
+            base: Reg(0),
+            argc: 0,
+            dst: Reg(0),
+            targs: vec![TypeExpr::Prim(PrimTy::Int)],
+        };
+        let ret = Instr::Return { src: None };
+        for (code, tenv, want) in [
+            (vec![generic_call.clone()], None, "general"),
+            (vec![ret.clone()], Some(Rc::new(Vec::new())), "general"),
+            (vec![ret.clone()], None, "return"),
+        ] {
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            st.push_frame(
+                FuncIdx(0),
+                2,
+                Reg(0),
+                std::iter::empty(),
+                tenv,
+                None,
+                FrameKind::Ordinary,
+                &limits,
+            )
+            .unwrap();
+            let (mut f, steps) = st.top_mut_and_steps();
+            let got = match run_window::<false>(
+                &mut f,
+                steps,
+                &limits,
+                &crate::compact::lower_slice(&code),
+                &consts,
+            )
+            .unwrap()
+            {
+                HotNext::General => "general",
+                HotNext::Call => "call",
+                HotNext::Return => "return",
+                HotNext::CallIndirect => "call_indirect",
+                // Only selected at load time with verifier evidence (`lower_slice` has none).
+                HotNext::CallFast | HotNext::ReturnFast => unreachable!("no evidence in this test"),
+            };
+            assert_eq!(got, want, "{code:?}");
+            assert_eq!(f.pc, 0, "stopped at the instruction, nothing executed");
+        }
+    }
+
+    #[test]
+    fn the_simple_and_general_dispatch_partition_agrees() {
+        use pura_bytecode::{CmpOp, NumBinOp};
+        let (r, k) = (|n: u32| Reg(n), ConstIdx(0));
+        let to1 = CodeOffset(1);
+        let simple = [
+            // Field access on the record placed in r(5) below.
+            Instr::GetField {
+                dst: r(1),
+                src: r(5),
+                field_idx: 0,
+            },
+            Instr::SetField {
+                target: r(5),
+                field_idx: 0,
+                value: r(1),
+            },
+            Instr::LoadConst { dst: r(5), k },
+            Instr::Move {
+                dst: r(5),
+                src: r(0),
+            },
+            Instr::IntArith {
+                op: NumBinOp::Add,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
+            },
+            Instr::FloatArith {
+                op: NumBinOp::Mul,
+                dst: r(5),
+                a: r(2),
+                b: r(3),
+            },
+            Instr::NegInt { dst: r(5), a: r(0) },
+            Instr::NegFloat { dst: r(5), a: r(2) },
+            Instr::Not { dst: r(5), a: r(4) },
+            Instr::IntCmp {
+                op: CmpOp::Lt,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
+            },
+            Instr::FloatCmp {
+                op: CmpOp::Le,
+                dst: r(5),
+                a: r(2),
+                b: r(3),
+            },
+            Instr::BoolEq {
+                ne: false,
+                dst: r(5),
+                a: r(4),
+                b: r(4),
+            },
+            Instr::Jump { target: to1 },
+            Instr::JumpIfFalse {
+                cond: r(4),
+                target: to1,
+            },
+        ];
+        let general = Instr::Return { src: None };
+        // One sample of every other instruction: `run_simple` must stop at each without executing it (so a general
+        // instruction added to `run_simple` — leaving its general arm dead — is caught too). `Call` (no type
+        // arguments) and `Return` stop as integrated-path candidates without being executed; the integrated paths
+        // themselves are tested by execution (`integrated_call_tests`).
+        let t = pura_bytecode::TypeRef::Instance(0);
+        let others = [
+            Instr::StrEq {
+                ne: false,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
+            },
+            Instr::Call {
+                func: FuncIdx(0),
+                base: r(0),
+                argc: 0,
+                dst: r(5),
+                targs: vec![],
+            },
+            Instr::CallNative {
+                native: pura_bytecode::NativeIdx(0),
+                base: r(0),
+                argc: 0,
+                dst: r(5),
+            },
+            general.clone(),
+            Instr::NewRecord {
+                dst: r(5),
+                ty: t,
+                field_regs: vec![],
+            },
+            Instr::NewEnum {
+                dst: r(5),
+                ty: t,
+                variant: 0,
+                arg_regs: vec![],
+            },
+            Instr::GetTag {
+                dst: r(5),
+                src: r(0),
+            },
+            Instr::GetPayload {
+                dst: r(5),
+                src: r(0),
+                variant: 0,
+                slot: 0,
+            },
+            Instr::MatchDispatch {
+                scrutinee: r(0),
+                arms: vec![],
+                default: to1,
+            },
+            Instr::CompositeEq {
+                ne: false,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
+            },
+            Instr::ValueEq {
+                ne: false,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
+            },
+            Instr::ValueCmp {
+                op: CmpOp::Lt,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
+            },
+            Instr::MakeFunc {
+                dst: r(5),
+                func: FuncIdx(0),
+                targs: vec![],
+            },
+            Instr::MakeClosure {
+                dst: r(5),
+                func: FuncIdx(0),
+                targs: vec![],
+                caps: vec![],
+            },
+            Instr::CallIndirect {
+                base: r(0),
+                argc: 0,
+                callee: r(1),
+            },
+            Instr::GetCapture { dst: r(5), idx: 0 },
+            Instr::CellNew {
+                dst: r(5),
+                src: r(0),
+                ty: t,
+            },
+            Instr::CellGet {
+                dst: r(5),
+                cell: r(0),
+            },
+            Instr::CellSet {
+                cell: r(0),
+                src: r(1),
+            },
+            Instr::LoadSelf { dst: r(5) },
+            Instr::CleanupPushClosure {
+                func: FuncIdx(0),
+                targs: vec![],
+                caps: vec![],
+            },
+            Instr::CleanupPushDispose {
+                handle: r(0),
+                ty: 0,
+            },
+            Instr::CleanupRun {
+                dst: r(5),
+                ctx: None,
+            },
+            Instr::ErrAppend {
+                dst: r(5),
+                primary: r(0),
+                secondary: r(1),
+            },
+        ];
+        assert_eq!(
+            simple.len() + others.len(),
+            38,
+            "every instruction has a sample"
+        );
+        // A finite budget, so that a step charged by `run_simple` is counted.
+        let limits = Limits {
+            steps: crate::StepPolicy::finite(1_000).unwrap(),
+            ..Limits::default()
+        };
+        let consts = [Value::Int(7)];
+        for i in simple.iter().chain(others.iter()) {
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            st.push_frame(
+                FuncIdx(0),
+                6,
+                Reg(0),
+                std::iter::empty(),
+                None,
+                None,
+                crate::frame::FrameKind::Ordinary,
+                &limits,
+            )
+            .unwrap();
+            {
+                let mut f = st.top_mut();
+                f.write(r(0), Value::Int(1));
+                f.write(r(1), Value::Int(2));
+                f.write(r(2), Value::Float(1.5));
+                f.write(r(3), Value::Float(2.5));
+                f.write(r(4), Value::Bool(true));
+                if matches!(i, Instr::GetField { .. } | Instr::SetField { .. }) {
+                    f.alloc_into(
+                        r(5),
+                        HObj::Comp {
+                            type_idx: 0,
+                            variant: 0,
+                            fields: vec![Value::Int(9)],
+                        },
+                        &limits,
+                    )
+                    .unwrap();
+                }
+            }
+            let code = [i.clone(), general.clone()];
+            let (mut f, steps) = st.top_mut_and_steps();
+            let stop = run_window::<true>(
+                &mut f,
+                steps,
+                &limits,
+                &crate::compact::lower_slice(&code),
+                &consts,
+            )
+            .unwrap();
+            // A direct call without type arguments and a return (this frame has no type environment) stop as
+            // integrated-path candidates; every other non-simple instruction as `General` — none is executed.
+            // A simple instruction runs and the loop stops at the following `Return` (a return candidate).
+            let stopped_at = if is_simple(i) { &general } else { i };
+            let expected_stop = match stopped_at {
+                Instr::Call { targs, .. } if targs.is_empty() => "call",
+                Instr::CallIndirect { .. } => "call_indirect",
+                Instr::Return { .. } => "return",
+                _ => "general",
+            };
+            let got_stop = match stop {
+                HotNext::General => "general",
+                HotNext::Call => "call",
+                HotNext::Return => "return",
+                HotNext::CallIndirect => "call_indirect",
+                // Only selected at load time with verifier evidence (`lower_slice` has none).
+                HotNext::CallFast | HotNext::ReturnFast => unreachable!("no evidence in this test"),
+            };
+            assert_eq!(got_stop, expected_stop, "{i:?}");
+            let expected = usize::from(is_simple(i));
+            assert_eq!(
+                f.pc, expected,
+                "{i:?}: run_simple must handle exactly the simple instructions"
+            );
+            if !is_simple(i) {
+                // Stopped without executing it: nothing charged, no register changed.
+                assert_eq!(*steps, 0, "{i:?}: no step charged");
+                let regs: Vec<String> = (0..6)
+                    .map(|n| match f.read(r(n), 0) {
+                        Ok(v) => format!("{v:?}"),
+                        Err(_) => "uninit".to_string(),
+                    })
+                    .collect();
+                assert_eq!(
+                    regs,
+                    [
+                        "Int(1)",
+                        "Int(2)",
+                        "Float(1.5)",
+                        "Float(2.5)",
+                        "Bool(true)",
+                        "uninit"
+                    ],
+                    "{i:?}: registers unchanged"
+                );
+            }
+        }
+        assert_eq!(simple.iter().filter(|i| is_simple(i)).count(), simple.len());
+        assert!(others.iter().all(|i| !is_simple(i)));
+        // The general dispatch's unreachable arm lists exactly the simple instructions.
+        let src = include_str!("exec.rs");
+        let end = src
+            .find("unreachable!(\"a simple instruction reached the general dispatch\")")
+            .unwrap();
+        let start = src[..end].rfind("match *instr {").unwrap();
+        let mut arm: Vec<&str> = src[start..end]
+            .split("Instr::")
+            .skip(1)
+            .map(|t| t.split(|c: char| !c.is_alphanumeric()).next().unwrap())
+            .collect();
+        arm.sort_unstable();
+        let mut names: Vec<String> = simple
+            .iter()
+            .map(|i| {
+                format!("{i:?}")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        names.sort_unstable();
+        assert_eq!(arm, names);
+    }
+    /// Field access in the simple loop: a non-composite operand or an out-of-range index is the same
+    /// `CompositeRuntime` error as before, at the failing instruction's pc (written back to the frame), with nothing
+    /// changed and no reference lost (defense in depth: the verifier rejects both statically).
+    #[test]
+    fn field_access_in_the_simple_loop_fails_closed_at_its_pc() {
+        let r = Reg;
+        let limits = Limits::default();
+        let cases: [(Instr, &str); 4] = [
+            (
+                Instr::GetField {
+                    dst: r(2),
+                    src: r(0),
+                    field_idx: 0,
+                },
+                "GetField on a non-composite",
+            ),
+            (
+                Instr::GetField {
+                    dst: r(2),
+                    src: r(1),
+                    field_idx: 1,
+                },
+                "field index out of range",
+            ),
+            (
+                Instr::SetField {
+                    target: r(0),
+                    field_idx: 0,
+                    value: r(1),
+                },
+                "SetField on a non-composite",
+            ),
+            (
+                Instr::SetField {
+                    target: r(1),
+                    field_idx: 1,
+                    value: r(1),
+                },
+                "field index out of range",
+            ),
+        ];
+        for (instr, what) in cases {
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            st.push_frame(
+                FuncIdx(0),
+                3,
+                Reg(0),
+                std::iter::empty(),
+                None,
+                None,
+                crate::frame::FrameKind::Ordinary,
+                &limits,
+            )
+            .unwrap();
+            {
+                let mut f = st.top_mut();
+                f.write(r(0), Value::Int(1));
+                f.alloc_into(
+                    r(1),
+                    HObj::Comp {
+                        type_idx: 0,
+                        variant: 0,
+                        fields: vec![Value::Int(9)],
+                    },
+                    &limits,
+                )
+                .unwrap();
+            }
+            let live = st.heap.live();
+            // The failing instruction is the second one (pc 1).
+            let code = [
+                Instr::Jump {
+                    target: CodeOffset(1),
+                },
+                instr.clone(),
+            ];
+            {
+                let (mut f, steps) = st.top_mut_and_steps();
+                let Err(e) = run_window::<false>(
+                    &mut f,
+                    steps,
+                    &limits,
+                    &crate::compact::lower_slice(&code),
+                    &[],
+                ) else {
+                    panic!("{instr:?}: must fail")
+                };
+                assert_eq!(
+                    e,
+                    VmError::CompositeRuntime {
+                        func: 0,
+                        pc: 1,
+                        what
+                    },
+                    "{instr:?}"
+                );
+                assert_eq!(f.pc, 1, "{instr:?}: the failing pc is on the frame");
+                assert!(
+                    f.read(r(2), 0).is_err(),
+                    "{instr:?}: no destination written"
+                );
+            }
+            assert_eq!(st.heap.live(), live, "{instr:?}: no object created or lost");
+            let top = st.top();
+            let Ok(Value::Obj(h)) = top.read(r(1), 0) else {
+                panic!("the record is still in r1")
+            };
+            assert_eq!(
+                top.heap.rc(h),
+                Ok(1),
+                "{instr:?}: the record's count is unchanged (the duplicated value was released)"
+            );
+        }
+    }
+
     use pura_bytecode::{
         verify, BytecodeModule, CodeOffset, Const, ConstIdx, FuncIdx, FunctionChunk, InstanceEntry,
         NativeRegistry,
@@ -2580,6 +4168,8 @@ mod tests {
         use pura_bytecode::{Reg, TypeDef};
         // fn bump(p: Point) -> Int { p.x = 50; return p.x }  // mutates its own copy
         // main: a = Point{x:10}; r = bump(a); print(a.x, r) ⇒ "10 50" (caller's a unchanged).
+        // v7: `a` lives in r0, below the call's argument window; the argument is a copy of it placed in the window r1
+        // (as the compiler lowers an argument), so the callee's mutation must not reach r0 (copy-on-write).
         let mut m = BytecodeModule::new();
         m.type_defs.push(TypeDef::Record {
             name: "Point".to_string(),
@@ -2601,9 +4191,13 @@ mod tests {
                 ty: TypeRef::Instance(0),
                 field_regs: vec![Reg(1)],
             },
+            Instr::Move {
+                dst: Reg(1),
+                src: Reg(0),
+            },
             Instr::Call {
                 func: FuncIdx(1),
-                base: Reg(0),
+                base: Reg(1),
                 argc: 1,
                 dst: Reg(2),
 
@@ -2905,7 +4499,7 @@ mod tests {
         // cond = true → returns the Int branch: accepted.
         let mut out = std::io::sink();
         assert_eq!(
-            execute(
+            execute_value(
                 &v,
                 &host,
                 FuncIdx(0),
@@ -2917,7 +4511,7 @@ mod tests {
             Value::Int(1)
         );
         // cond = false → the Str branch violates the declared Int return: rejected at the boundary.
-        let err = execute(
+        let err = execute_value(
             &v,
             &host,
             FuncIdx(0),
@@ -3009,7 +4603,7 @@ mod tests {
             },
             move |_args, ctx: &mut crate::native::NativeCtx<'_>| {
                 calls_c.set(calls_c.get() + 1);
-                ctx.out
+                ctx.out()
                     .write_all(b"SIDE_EFFECT")
                     .map_err(|_| crate::native::NativeFailure::OutputWrite)?;
                 Ok(Value::Unit)
@@ -3106,7 +4700,7 @@ mod tests {
         let mut out = std::io::sink();
         // cond = true → Int argument: the call succeeds and the identity callee returns it.
         assert_eq!(
-            execute(
+            execute_value(
                 &v,
                 &host,
                 FuncIdx(0),
@@ -3118,7 +4712,7 @@ mod tests {
             Value::Int(1)
         );
         // cond = false → Str argument into an Int parameter: rejected at the call boundary.
-        let err = execute(
+        let err = execute_value(
             &v,
             &host,
             FuncIdx(0),
@@ -3207,7 +4801,7 @@ mod tests {
         let reg = host.registry();
         let v = verify(&m, &reg).expect("verifies");
         assert_eq!(
-            execute(
+            execute_value(
                 &v,
                 &host,
                 FuncIdx(0),
@@ -3269,5 +4863,136 @@ mod tests {
         );
         m.consts.intern(Const::Int(7));
         assert_eq!(verify_then_run(&m), Ok(Value::Unit));
+    }
+}
+
+/// Test-only seams (`#[cfg(test)]`): inspection of a heap-valued entry result before teardown (only inline values are
+/// exported from a run) and the number of objects still live after the last run's teardown on this thread.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    type Inspector = Box<dyn FnOnce(&Value, &mut ExecState)>;
+    thread_local! {
+        static INSPECT: RefCell<Option<Inspector>> = RefCell::new(None);
+        pub(crate) static LAST_LIVE: Cell<Option<u32>> = const { Cell::new(None) };
+        /// The last run's decoded bytes charged and the compact stream's retained bytes.
+        pub(crate) static LAST_DECODED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+
+    /// Installs an inspector for the next run's result on this thread.
+    pub(crate) fn on_result(f: impl FnOnce(&Value, &mut ExecState) + 'static) {
+        INSPECT.with(|i| *i.borrow_mut() = Some(Box::new(f)));
+    }
+
+    /// Runs `run` with an inspector that extracts `T` from the (heap-valued) result before teardown; an inline result
+    /// is inspected too. Returns the run's error if it failed.
+    pub(crate) fn capture<T: 'static>(
+        run: impl FnOnce() -> Result<Value, VmError>,
+        f: impl FnOnce(&Value, &mut ExecState) -> T + 'static,
+    ) -> Result<T, VmError> {
+        let slot: std::rc::Rc<RefCell<Option<T>>> = std::rc::Rc::new(RefCell::new(None));
+        let s2 = std::rc::Rc::clone(&slot);
+        on_result(move |v, st| *s2.borrow_mut() = Some(f(v, st)));
+        let r = run();
+        INSPECT.with(|i| i.borrow_mut().take());
+        r.map(|_| slot.borrow_mut().take().expect("inspected"))
+    }
+
+    /// The string a run returned.
+    pub(crate) fn string_result(
+        run: impl FnOnce() -> Result<Value, VmError>,
+    ) -> Result<String, VmError> {
+        capture(run, |v, st| {
+            v.as_str(&st.heap).expect("a String result").to_string()
+        })
+    }
+
+    thread_local! {
+        static LATCH_AFTER_NATIVE: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Defect injection: the next run latches an integrity fault right after its first native call returns.
+    pub(crate) fn latch_after_first_native() {
+        LATCH_AFTER_NATIVE.with(|c| c.set(true));
+    }
+    thread_local! {
+        static LATCH_AFTER_CLEANUP: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Defect injection: latch a fault when the next unwinding cleanup returns (as its window release finding a
+    /// stale reference would), i.e. between two unwinding steps.
+    pub(crate) fn latch_after_next_cleanup_return() {
+        LATCH_AFTER_CLEANUP.with(|c| c.set(true));
+    }
+    pub(super) fn after_cleanup_return(state: &ExecState) {
+        if LATCH_AFTER_CLEANUP.with(|c| c.replace(false)) {
+            state.heap.latch_for_test();
+        }
+    }
+    thread_local! {
+        static LATCH_IN_TEARDOWN: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Defect injection: the next run's teardown latches an integrity fault (as a stale reference found while
+    /// releasing the run's last values would).
+    pub(crate) fn latch_in_next_teardown() {
+        LATCH_IN_TEARDOWN.with(|c| c.set(true));
+    }
+    thread_local! {
+        static STALE_IN_TEARDOWN: Cell<bool> = const { Cell::new(false) };
+    }
+    /// Defect injection: before the next run's teardown, one constant's object loses an unaccounted reference, so the
+    /// teardown's own release loop meets a stale handle (a fault that arises inside teardown).
+    pub(crate) fn stale_register_in_next_teardown() {
+        STALE_IN_TEARDOWN.with(|c| c.set(true));
+    }
+    pub(crate) fn teardown_hook(state: &mut ExecState, consts: &[Value]) {
+        if LATCH_IN_TEARDOWN.with(|c| c.replace(false)) {
+            state.heap.latch_for_test();
+        }
+        if STALE_IN_TEARDOWN.with(|c| c.replace(false)) {
+            state.defect_decrement_first_object(consts);
+        }
+    }
+    pub(super) fn after_native(state: &ExecState) {
+        if LATCH_AFTER_NATIVE.with(|c| c.replace(false)) {
+            state.heap.latch_for_test();
+        }
+    }
+
+    thread_local! {
+        static FORGE_SIG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+    /// Defect injection: the next `MakeFunc`s on this thread record the given signature identities (in order) instead
+    /// of their functions' own — a mis-signed function value, as only a defective native or host could otherwise
+    /// produce.
+    pub(crate) fn forge_func_sigs(sigs: Vec<u32>) {
+        FORGE_SIG.with(|c| *c.borrow_mut() = sigs.into_iter().rev().collect());
+    }
+    pub(super) fn forged_sig(sig: u32) -> u32 {
+        FORGE_SIG.with(|c| c.borrow_mut().pop()).unwrap_or(sig)
+    }
+
+    thread_local! {
+        pub(crate) static LAST_STEPS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+    /// Steps consumed by the last run on this thread (recorded at teardown).
+    pub(crate) fn last_steps() -> u64 {
+        LAST_STEPS.with(Cell::get).expect("a run completed")
+    }
+
+    /// Objects live after the last teardown on this thread (`0` = everything released).
+    pub(crate) fn last_live() -> u32 {
+        LAST_LIVE.with(Cell::get).expect("a run completed")
+    }
+
+    pub(super) fn inspect(v: Value, state: &mut ExecState) -> Value {
+        match INSPECT.with(|i| i.borrow_mut().take()) {
+            Some(f) => {
+                f(&v, state);
+                v.release(&mut state.heap);
+                Value::Unit
+            }
+            None => v,
+        }
     }
 }

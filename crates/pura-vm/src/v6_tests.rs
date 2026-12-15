@@ -12,7 +12,7 @@ use pura_bytecode::{
 };
 
 use crate::error::{TerminationClass, VmError};
-use crate::exec::execute;
+
 use crate::limits::{self, Limits};
 use crate::native::NativeHost;
 use crate::value::Value;
@@ -174,7 +174,7 @@ fn exec_with(m: &BytecodeModule, entry: u32, limits: &Limits) -> (Result<Value, 
     let reg = host.registry();
     let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
     let mut out: Vec<u8> = Vec::new();
-    let res = execute(&v, &host, FuncIdx(entry), &[], &mut out, limits);
+    let res = crate::exec::execute_value(&v, &host, FuncIdx(entry), &[], &mut out, limits);
     out.flush().ok();
     (res, String::from_utf8(out).expect("utf-8 output"))
 }
@@ -190,11 +190,9 @@ fn int_of(v: &Result<Value, VmError>) -> i64 {
     }
 }
 
-fn str_of(v: &Result<Value, VmError>) -> String {
-    match v {
-        Ok(Value::Str(s)) => s.to_string(),
-        other => panic!("expected a String result, got {other:?}"),
-    }
+/// The string a run returns (inspected before teardown: only inline values leave a run).
+fn str_of(run: impl FnOnce() -> Result<Value, VmError>) -> String {
+    crate::exec::test_hooks::string_result(run).expect("expected a String result")
 }
 
 fn slots(n: u32) -> Limits {
@@ -275,7 +273,7 @@ fn fallible_disposal_yields_ok_or_err() {
         )],
         &["fail-close"],
     );
-    assert_eq!(str_of(&exec(&m).0), "close failed: fail-close");
+    assert_eq!(str_of(|| exec(&m).0), "close failed: fail-close");
 }
 
 #[test]
@@ -317,8 +315,13 @@ fn disposed_handles_are_stale() {
         ],
         &["f", "x"],
     );
-    let (res, out) = exec_with(&m, 0, &Limits::default());
-    assert_eq!(str_of(&res), "resource is closed");
+    let mut out = String::new();
+    let res = str_of(|| {
+        let (r, o) = exec_with(&m, 0, &Limits::default());
+        out = o;
+        r
+    });
+    assert_eq!(res, "resource is closed");
     assert_eq!(out, "open f\nclose f\n");
     let (res, out) = exec_with(&m, 1, &Limits::default());
     assert_eq!(int_of(&res), 0);
@@ -379,7 +382,7 @@ fn exhaustion_is_err_none_or_resource_termination_without_host_effect() {
         &["f"],
     );
     assert_eq!(
-        str_of(&exec_with(&m, 0, &slots(0)).0),
+        str_of(|| exec_with(&m, 0, &slots(0)).0),
         "resource table is full"
     );
 }
@@ -442,8 +445,13 @@ fn failed_acquisition_rolls_the_reservation_back() {
         )],
         &["fail-open", "g"],
     );
-    let (res, out) = exec_with(&m, 0, &slots(1));
-    assert_eq!(str_of(&res), "cannot open fail-open");
+    let mut out = String::new();
+    let res = str_of(|| {
+        let (r, o) = exec_with(&m, 0, &slots(1));
+        out = o;
+        r
+    });
+    assert_eq!(res, "cannot open fail-open");
     assert_eq!(out, "open g\n");
     // The `Option` form is `None`; the raw form is a controlled panic.
     let (res, out) = acquire_tag(OPEN_OPT, "fail-open", &slots(1));
@@ -808,7 +816,7 @@ fn a_module_verified_against_the_conformance_catalog_cannot_run_on_the_standard_
     let v = verify(&m, &reg).unwrap();
     let mut out = Vec::new();
     assert_eq!(
-        execute(
+        crate::exec::execute_value(
             &v,
             &NativeHost::standard(),
             FuncIdx(0),
@@ -1102,7 +1110,8 @@ fn a_disposal_panic_on_an_exit_path_carries_the_error_in_flight() {
     let reg = host.registry();
     let v = verify(&m, &reg).unwrap();
     let mut out = FailAfter(7, Vec::new());
-    let e = execute(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default()).unwrap_err();
+    let e = crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default())
+        .unwrap_err();
     let VmError::Panicked(r) = e else {
         panic!("a report: {e:?}");
     };
@@ -1201,13 +1210,14 @@ fn error_aggregation_steps_are_charged_exactly() {
         steps: crate::StepPolicy::finite(n).expect("supported step budget"),
         ..Limits::default()
     };
-    match exec_with(&m, 0, &steps(2152)).0 {
-        Ok(Value::Error(e)) => {
-            assert_eq!((e.secondaries().len(), e.omitted()), (64, 1));
-            assert_eq!(e.weight(), 65);
-        }
-        other => panic!("{other:?}"),
-    }
+    let shape = crate::exec::test_hooks::capture(
+        || exec_with(&m, 0, &steps(2152)).0,
+        |v, st| {
+            let e = v.as_error(&st.heap).expect("an Error result");
+            (e.secondaries().len(), e.omitted(), e.weight())
+        },
+    );
+    assert_eq!(shape, Ok((64, 1, 65)));
     assert_eq!(
         exec_with(&m, 0, &steps(2151)).0.unwrap_err(),
         VmError::StepBudgetExceeded { max: 2151 }
@@ -1230,7 +1240,7 @@ fn the_vm_releases_the_slot_before_any_disposer_runs() {
             arg_caps: CapabilityBits::empty(),
         },
         move |_args, ctx| {
-            log.borrow_mut().push(ctx.disposing.is_some());
+            log.borrow_mut().push(ctx.is_disposing());
             Ok(Value::Unit)
         },
     );
@@ -1257,7 +1267,8 @@ fn the_vm_releases_the_slot_before_any_disposer_runs() {
     let reg = host.registry();
     let v = verify(&m, &reg).unwrap();
     let mut out = Vec::new();
-    let e = execute(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default()).unwrap_err();
+    let e = crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default())
+        .unwrap_err();
     assert_eq!(e, VmError::ResourceStale { func: 0, pc: 5 });
     assert_eq!(*seen.borrow(), vec![true, false]);
     assert_eq!(String::from_utf8(out).unwrap(), "lock l\n");
@@ -1283,8 +1294,7 @@ fn a_disposer_of_another_handle_type_releases_and_transfers_nothing() {
         },
         move |_args, ctx| {
             log.borrow_mut().push(
-                ctx.disposing
-                    .as_ref()
+                ctx.disposing_state()
                     .and_then(|s| s.downcast_ref::<&str>().copied()),
             );
             Ok(Value::Unit)
@@ -1423,7 +1433,8 @@ fn no_verified_execution_route_reaches_a_mismatched_disposal() {
     ] {
         let v = verify(m, &registry).expect("verifies against the conformance catalog");
         let mut out = Vec::new();
-        let r = execute(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default());
+        let r =
+            crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default());
         assert_eq!(r.is_ok(), expect_ok, "{what}: {r:?}");
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -1431,7 +1442,8 @@ fn no_verified_execution_route_reaches_a_mismatched_disposal() {
             "{what}"
         );
         let mut out = Vec::new();
-        let r = execute(&v, &other, FuncIdx(0), &[], &mut out, &Limits::default());
+        let r =
+            crate::exec::execute_value(&v, &other, FuncIdx(0), &[], &mut out, &Limits::default());
         assert_eq!(r, Err(VmError::NativeRegistryMismatch), "{what}");
         assert!(out.is_empty(), "{what}: nothing ran");
     }
@@ -1478,4 +1490,279 @@ fn printing_charges_the_weight_of_nested_errors() {
     let (res, out) = exec_with(&m, 0, &steps(15));
     assert_eq!(res.unwrap_err(), VmError::StepBudgetExceeded { max: 15 });
     assert_eq!(out, "", "the charge precedes the write");
+}
+
+// ---- heap-backed value regressions ------------------------------------------------------------------------------------
+
+/// A cleanup closure entry (owning a heap closure that captures a string) pending during unwinding must
+/// never be dropped unreleased when the step budget runs out at any point. Swept over every budget up to completion:
+/// each run ends with a controlled result (a debug build would panic on a lost reference), and after every run the
+/// heap's teardown left no live object.
+#[test]
+fn unwinding_under_every_step_budget_releases_every_pending_cleanup_reference() {
+    let mut printer = closure(
+        2,
+        vec![
+            Instr::GetCapture { dst: r(0), idx: 0 },
+            native(PRINT, 0, 1, 1),
+            ret_unit(),
+        ],
+    );
+    printer.captures = vec![pura_bytecode::CaptureSlot {
+        kind: pura_bytecode::CaptureKind::Value,
+        ty: string(),
+    }];
+    let m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                4,
+                vec![
+                    load(0, 0),
+                    push_closure(1, vec![r(0)]),
+                    push_closure(1, vec![r(0)]),
+                    load(1, 1),
+                    native(OPEN_RAW, 1, 1, 2), // fails: a controlled panic → unwinding runs both cleanups
+                    run(1),
+                    run(1),
+                    ret_unit(),
+                ],
+            ),
+            printer,
+        ],
+        &["captured", "fail-open"],
+    );
+    let full = {
+        let lim = Limits {
+            steps: crate::StepPolicy::finite(1_000_000).unwrap(),
+            ..Limits::default()
+        };
+        format!("{:?}", exec_with(&m, 0, &lim).0)
+    };
+    let mut completed = false;
+    for budget in 0..64u64 {
+        let lim = Limits {
+            steps: crate::StepPolicy::finite(budget).expect("supported step budget"),
+            ..Limits::default()
+        };
+        let (res, _) = exec_with(&m, 0, &lim);
+        assert!(
+            res.is_err(),
+            "budget {budget}: the acquisition failure ends the run"
+        );
+        assert_eq!(
+            crate::exec::test_hooks::last_live(),
+            0,
+            "budget {budget}: a reference was lost"
+        );
+        if format!("{res:?}") == full {
+            completed = true;
+            // The smallest completing budget is 20, the same as with the earlier value representation, so the
+            // unwinding charges are unchanged.
+            assert_eq!(budget, 20, "unwinding charges changed");
+            break;
+        }
+    }
+    assert!(completed, "a large enough budget completes the unwinding");
+}
+
+/// A fault latched during the run stops it at the next check point — no output afterwards, no loop runs on
+/// (even under the ordinary step policy), and the run ends with the integrity error.
+#[test]
+fn a_latched_fault_stops_the_run_at_the_next_check_point() {
+    // print("a"); latch (test seam) ; print("b")  → only "a", then HeapIntegrity.
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            2,
+            vec![
+                load(0, 0),
+                native(PRINT, 0, 1, 1),
+                load(0, 1),
+                native(PRINT, 0, 1, 1),
+                ret_unit(),
+            ],
+        )],
+        &["a", "b"],
+    );
+    crate::exec::test_hooks::latch_after_first_native();
+    let (res, out) = exec(&m);
+    assert_eq!(res.unwrap_err(), VmError::HeapIntegrity);
+    assert_eq!(out, "a\n", "no output after the fault");
+    // An infinite loop after the fault under the ordinary policy ends at its back edge.
+    let looping = module(
+        vec![func(
+            "main",
+            unit(),
+            2,
+            vec![
+                load(0, 0),
+                native(PRINT, 0, 1, 1),
+                Instr::Jump {
+                    target: pura_bytecode::CodeOffset(2),
+                },
+            ],
+        )],
+        &["a"],
+    );
+    // Watchdog: without the back-edge check point the loop never ends; the test fails (not hangs) after 10 s.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        crate::exec::test_hooks::latch_after_first_native();
+        let (res, out) = exec(&looping);
+        let _ = tx.send((format!("{:?}", res.err()), out));
+    });
+    let (res, out) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a latched fault must stop a loop at its back edge");
+    assert_eq!(res, format!("{:?}", Some(VmError::HeapIntegrity)));
+    assert_eq!(out, "a\n");
+}
+
+/// Dispatch-exit check point: after a fault latched by an instruction, no further instruction runs —
+/// the steps consumed stop right after the faulting one (here: the first `print`), even though the following
+/// instructions (a call into a frame and arithmetic) have no observable effect of their own.
+#[test]
+fn a_latched_fault_stops_execution_at_the_next_instruction_boundary() {
+    let callee = func("f", unit(), 1, vec![ret_unit()]);
+    let m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                3,
+                vec![
+                    load(0, 0),
+                    native(PRINT, 0, 1, 1),
+                    Instr::Call {
+                        func: pura_bytecode::FuncIdx(1),
+                        base: r(2),
+                        argc: 0,
+                        dst: r(2),
+                        targs: vec![],
+                    },
+                    load(0, 1),
+                    native(PRINT, 0, 1, 1),
+                    ret_unit(),
+                ],
+            ),
+            callee,
+        ],
+        &["a", "b"],
+    );
+    let big = Limits {
+        steps: crate::StepPolicy::finite(1_000_000).unwrap(),
+        ..Limits::default()
+    };
+    crate::exec::test_hooks::latch_after_first_native();
+    let (res, out) = exec_with(&m, 0, &big);
+    assert_eq!(res.unwrap_err(), VmError::HeapIntegrity);
+    assert_eq!(out, "a\n");
+    // load 1 + print (1 + argc 1) = 3 steps; nothing after the faulting instruction is charged.
+    assert_eq!(
+        crate::exec::test_hooks::last_steps(),
+        3,
+        "an instruction ran after the latched fault"
+    );
+}
+
+/// A fault latched during teardown — after the program finished successfully — still ends the run as an
+/// integrity error; the result is never published as `Ok`.
+#[test]
+fn a_fault_latched_in_teardown_is_never_published_as_ok() {
+    let m = module(
+        vec![func(
+            "main",
+            unit(),
+            2,
+            vec![load(0, 0), native(PRINT, 0, 1, 1), ret_unit()],
+        )],
+        &["a"],
+    );
+    let (res, out) = exec(&m);
+    assert!(res.is_ok(), "control: {res:?}");
+    assert_eq!(out, "a\n");
+    crate::exec::test_hooks::latch_in_next_teardown();
+    let (res, _) = exec(&m);
+    assert_eq!(res.unwrap_err(), VmError::HeapIntegrity);
+}
+
+/// Unwinding check point: a fault latched while unwinding (here inside the first cleanup's `print`) runs no further
+/// cleanup: nothing else is printed and the run reports `HeapIntegrity` (the unwinding step charged before the check is
+/// not observable here).
+#[test]
+fn a_fault_latched_during_unwinding_runs_no_further_cleanup() {
+    let mut printer = closure(
+        2,
+        vec![
+            Instr::GetCapture { dst: r(0), idx: 0 },
+            native(PRINT, 0, 1, 1),
+            ret_unit(),
+        ],
+    );
+    printer.captures = vec![pura_bytecode::CaptureSlot {
+        kind: pura_bytecode::CaptureKind::Value,
+        ty: string(),
+    }];
+    let m = module(
+        vec![
+            func(
+                "main",
+                unit(),
+                4,
+                vec![
+                    load(0, 0),
+                    push_closure(1, vec![r(0)]),
+                    push_closure(1, vec![r(0)]),
+                    load(1, 1),
+                    native(OPEN_RAW, 1, 1, 2),
+                    run(1),
+                    run(1),
+                    ret_unit(),
+                ],
+            ),
+            printer,
+        ],
+        &["captured", "fail-open"],
+    );
+    let big = Limits {
+        steps: crate::StepPolicy::finite(1_000_000).unwrap(),
+        ..Limits::default()
+    };
+    // Control: both cleanups run (20 steps, see the unwinding charge test).
+    let (_, out) = exec_with(&m, 0, &big);
+    assert_eq!(out, "captured\ncaptured\n");
+    let full = crate::exec::test_hooks::last_steps();
+    // Latch between the two unwinding steps (when the first cleanup returns).
+    crate::exec::test_hooks::latch_after_next_cleanup_return();
+    let (res, out) = exec_with(&m, 0, &big);
+    assert_eq!(res.unwrap_err(), VmError::HeapIntegrity);
+    assert_eq!(out, "captured\n", "a second cleanup ran after the fault");
+    // `last_steps` is the step counter at teardown (measured): 20 for the full run, 16 here. It documents where the run
+    // stops; it does not distinguish the unwinding check point from the later dispatch-exit/native ones (equivalent for
+    // every observable effect). The completing budget of this module (22) is the same as with the earlier value
+    // representation.
+    assert_eq!(full, 20);
+    assert_eq!(
+        crate::exec::test_hooks::last_steps(),
+        full - 4,
+        "unwinding continued after the fault"
+    );
+}
+
+/// A teardown fault that arises **inside** teardown's release loop: the constant string loses an
+/// unaccounted reference, so releasing the run's values meets a stale handle; the run ends as an integrity error.
+#[test]
+fn a_fault_arising_inside_teardown_is_never_published_as_ok() {
+    let m = module(
+        vec![func("main", unit(), 1, vec![load(0, 0), ret_unit()])],
+        &["s"],
+    );
+    let (res, _) = exec(&m);
+    assert!(res.is_ok(), "control: {res:?}");
+    crate::exec::test_hooks::stale_register_in_next_teardown();
+    let (res, _) = exec(&m);
+    assert_eq!(res.unwrap_err(), VmError::HeapIntegrity);
 }

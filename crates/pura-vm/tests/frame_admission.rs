@@ -89,8 +89,11 @@ fn a_rejected_call_allocates_no_callee_frame() {
         ..Limits::default()
     };
     assert!(run(&verified, &host, &mut out, &fits).is_ok());
+    // The wide frame's storage: `WIDE` slots (16 bytes each since the compact representation; 32 before). The control
+    // must reach at least three quarters of it (derived from the slot size, not a fixed byte count).
+    let wide_kib = u64::from(WIDE) * std::mem::size_of::<pura_vm::Slot>() as u64 / 1024;
     assert!(
-        peak_kib().saturating_sub(before) >= 100 * 1024,
+        peak_kib().saturating_sub(before) >= wide_kib * 3 / 4,
         "the control call must allocate the wide frame"
     );
 }

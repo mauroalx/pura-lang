@@ -21,10 +21,8 @@ use pura_bytecode::{
     NativeSig, TypeDef, ValTy,
 };
 
-use crate::heap::Obj;
-use crate::limits::Limits;
-use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable};
-use crate::value::{Composite, Value};
+use crate::resources::{ErrorObj, Handle, HandleFault};
+use crate::value::{HObj, Heap, HeapError, Value};
 
 /// Maximum nesting depth when formatting a composite value for `print` (resource limit). A value
 /// nested deeper than this yields a controlled [`NativeFailure::FormatLimitExceeded`], never a stack
@@ -42,9 +40,14 @@ pub enum NativeFailure {
     OutputWrite,
     /// An argument's type is not printable (only `Int`/`Float`/`Bool`/`String` and composites whose
     /// components are all printable are, §9.1 / RFC-0003 C-ALPHA-TYPE-5).
-    NotPrintable { found: ValTy },
+    NotPrintable {
+        found: ValTy,
+    },
     /// The implementation returned a value whose type violates its declared return contract.
-    ReturnContract { expected: ValTy, found: ValTy },
+    ReturnContract {
+        expected: ValTy,
+        found: ValTy,
+    },
     /// Formatting a composite value exceeded the depth or total-work limit. Controlled; the
     /// partial output already written is not rolled back.
     FormatLimitExceeded,
@@ -58,40 +61,26 @@ pub enum NativeFailure {
     AcquisitionFailed,
     /// An infallible native received a handle whose resource is closed (controlled panic, v6).
     ResourceStale,
+    /// A heap operation was refused or failed: an object/byte limit, host storage, or an integrity fault.
+    HeapObjectLimit,
+    HeapBytes,
+    HeapStorage,
+    HeapIntegrity,
 }
 
-/// The execution context of one native call (v6): the module's type tables, the output sink, the native's return
-/// type resolved for this module, the run's handle table, the limits and the step counter (natives with
-/// data-dependent work precharge it under a finite step policy).
-pub struct NativeCtx<'a> {
-    pub type_defs: &'a [TypeDef],
-    pub instances: &'a [ClosedEntry],
-    pub out: &'a mut dyn Write,
-    pub ret: ValTy,
-    pub handles: &'a mut HandleTable,
-    pub limits: &'a Limits,
-    pub steps: &'a mut u64,
-    /// For a disposer call: the resource state the VM released from the handle table before the call (`None` when the
-    /// handle was already stale). A disposer reaches its resource only through this, so it is released at most once.
-    pub disposing: Option<Box<dyn std::any::Any>>,
-}
-
-impl NativeCtx<'_> {
-    /// A value of the resolved intrinsic `Option`/`Result` return type: `variant` with `payload` (if any).
-    fn wrap(&self, variant: u32, payload: Option<Value>) -> Result<Value, NativeFailure> {
-        let ValTy::Composite(type_idx) = self.ret else {
-            return Err(NativeFailure::ReturnContract {
-                expected: self.ret,
-                found: ValTy::Unit,
-            });
-        };
-        Ok(Value::Composite(Composite {
-            type_idx,
-            variant,
-            obj: Obj::new(payload.into_iter().collect()),
-        }))
+impl NativeFailure {
+    pub(crate) fn from_heap(e: HeapError) -> NativeFailure {
+        match e {
+            HeapError::ObjectLimit => NativeFailure::HeapObjectLimit,
+            HeapError::ByteLimit => NativeFailure::HeapBytes,
+            HeapError::Storage | HeapError::BrandsExhausted => NativeFailure::HeapStorage,
+            HeapError::Integrity | HeapError::CountOverflow => NativeFailure::HeapIntegrity,
+        }
     }
 }
+
+mod ctx;
+pub use ctx::NativeCtx;
 
 type NativeFn = dyn Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
 
@@ -348,15 +337,22 @@ impl NativeHost {
         ctx: &mut NativeCtx<'_>,
     ) -> Option<Result<Value, NativeFailure>> {
         self.entries.get(idx).map(|e| {
+            // The expected return type is the context's private declared type: a native cannot change what it is
+            // checked against (the context's fields that wrap and this check depend on are private).
+            let expected = ctx.declared_ret();
             let v = (e.func)(args, ctx)?;
-            // The return contract is the native's declared return type resolved for this module (v6).
-            if v.ty() == ctx.ret {
-                Ok(v)
-            } else {
-                Err(NativeFailure::ReturnContract {
-                    expected: ctx.ret,
-                    found: v.ty(),
-                })
+            // The return contract is the native's declared return type resolved for this module (v6); every heap
+            // object a native returns was built by a typed constructor, so its type identity is frozen (O(1) check).
+            match v.ty(ctx.view()) {
+                Ok(t) if t == expected => Ok(v),
+                Ok(found) => {
+                    ctx.discard(v);
+                    Err(NativeFailure::ReturnContract { expected, found })
+                }
+                Err(_) => {
+                    ctx.discard(v);
+                    Err(NativeFailure::HeapIntegrity)
+                }
             }
         })
     }
@@ -372,29 +368,23 @@ const TEST_LOCK: u16 = 1;
 /// limits), and the total output of a program is an unbounded stream.
 fn print_native(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     // The weight of every `Error` met, top-level or nested, is charged as steps before its argument is written.
-    let NativeCtx {
-        type_defs,
-        instances,
-        out,
-        steps,
-        limits,
-        ..
-    } = ctx;
-    print_args(args, type_defs, instances, &mut **out, |w| {
-        crate::exec::charge_steps(steps, limits, w).map_err(|_| NativeFailure::StepBudget)
-    })
+    let (type_defs, instances, out, mut steps, heap) = ctx.print_parts();
+    print_args(args, heap, type_defs, instances, out, |w| steps.charge(w))
 }
 
-fn arg_str(args: &[Value], i: usize) -> Result<Rc<str>, NativeFailure> {
-    match args.get(i) {
-        Some(Value::Str(s)) => Ok(Rc::clone(s)),
-        _ => Err(NativeFailure::ArgumentContract),
-    }
+fn arg_str(args: &[Value], i: usize, heap: &Heap) -> Result<Rc<str>, NativeFailure> {
+    args.get(i)
+        .and_then(|v| v.as_str(heap))
+        .cloned()
+        .ok_or(NativeFailure::ArgumentContract)
 }
 
-fn arg_error(args: &[Value], i: usize) -> Result<Rc<ErrorObj>, NativeFailure> {
+fn arg_error(args: &[Value], i: usize, heap: &Heap) -> Result<Rc<ErrorObj>, NativeFailure> {
     match args.get(i) {
-        Some(Value::Error(e)) => Ok(Rc::clone(e)),
+        Some(Value::Obj(h)) => match heap.get(h) {
+            Ok(HObj::Error(e)) => Ok(Rc::clone(e)),
+            _ => Err(NativeFailure::ArgumentContract),
+        },
         _ => Err(NativeFailure::ArgumentContract),
     }
 }
@@ -411,28 +401,32 @@ fn int_of(n: u64) -> Value {
 }
 
 /// `error(message: String) -> Error`.
-fn error_new(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    Ok(Value::Error(Rc::new(ErrorObj::new(arg_str(args, 0)?))))
+fn error_new(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let msg = arg_str(args, 0, ctx.view())?;
+    ctx.new_error_obj(Rc::new(ErrorObj::new(msg)))
 }
 
 /// `error_message(e: Error) -> String`.
-fn error_message(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    Ok(Value::Str(Rc::clone(arg_error(args, 0)?.message())))
+fn error_message(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let m = Rc::clone(arg_error(args, 0, ctx.view())?.message());
+    ctx.new_str(m)
 }
 
 /// `error_secondary_count(e: Error) -> Int` (stored secondaries).
-fn error_secondary_count(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    Ok(int_of(arg_error(args, 0)?.secondaries().len() as u64))
+fn error_secondary_count(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    Ok(int_of(
+        arg_error(args, 0, ctx.view())?.secondaries().len() as u64
+    ))
 }
 
 /// `error_omitted_count(e: Error) -> Int` (secondaries not stored because of a limit, at this node).
-fn error_omitted_count(args: &[Value], _ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    Ok(int_of(u64::from(arg_error(args, 0)?.omitted())))
+fn error_omitted_count(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    Ok(int_of(u64::from(arg_error(args, 0, ctx.view())?.omitted())))
 }
 
 /// `error_secondary(e: Error, i: Int) -> Option<Error>`: `Some` of the `i`-th stored secondary, `None` out of range.
 fn error_secondary(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let e = arg_error(args, 0)?;
+    let e = arg_error(args, 0, ctx.view())?;
     let Some(Value::Int(i)) = args.get(1) else {
         return Err(NativeFailure::ArgumentContract);
     };
@@ -440,7 +434,10 @@ fn error_secondary(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, Nat
         .ok()
         .and_then(|i| e.secondaries().get(i))
     {
-        Some(s) => ctx.wrap(1, Some(Value::Error(Rc::clone(s)))),
+        Some(s) => {
+            let v = ctx.new_error_obj(Rc::clone(s))?;
+            ctx.wrap(1, Some(v))
+        }
         None => ctx.wrap(0, None),
     }
 }
@@ -451,9 +448,9 @@ struct TestResource {
 }
 
 fn write_line(ctx: &mut NativeCtx<'_>, line: &str) -> Result<(), NativeFailure> {
-    ctx.out
-        .write_all(line.as_bytes())
-        .and_then(|()| ctx.out.write_all(b"\n"))
+    let out = ctx.out();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.write_all(b"\n"))
         .map_err(|_| NativeFailure::OutputWrite)
 }
 
@@ -466,21 +463,21 @@ fn acquire(
     name: &Rc<str>,
     verb: &str,
 ) -> Result<Result<Handle, Option<String>>, NativeFailure> {
-    let r = match ctx.handles.reserve() {
+    let r = match ctx.handle_reserve() {
         Ok(r) => r,
         Err(_) => return Ok(Err(None)),
     };
     if name.contains("fail-open") {
-        ctx.handles.rollback(r);
+        ctx.handle_rollback(r);
         return Ok(Err(Some(format!("cannot open {name}"))));
     }
     // The acquisition's observable effect (its output line) happens before the slot is occupied: a failed write
     // rolls the reservation back, so no slot is ever occupied without its handle being issued.
     if let Err(e) = write_line(ctx, &format!("{verb} {name}")) {
-        ctx.handles.rollback(r);
+        ctx.handle_rollback(r);
         return Err(e);
     }
-    let h = ctx.handles.occupy(
+    let h = ctx.handle_occupy(
         r,
         ty,
         Box::new(TestResource {
@@ -490,23 +487,25 @@ fn acquire(
     Ok(Ok(h))
 }
 
-fn new_error(msg: &str) -> Value {
-    Value::Error(Rc::new(ErrorObj::new(Rc::from(msg))))
-}
-
 /// `test_open(name: String) -> Result<TestFile, Error>`.
 fn test_open(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let name = arg_str(args, 0)?;
+    let name = arg_str(args, 0, ctx.view())?;
     match acquire(ctx, TEST_FILE, &name, "open")? {
         Ok(h) => ctx.wrap(0, Some(Value::Handle(h))),
-        Err(None) => ctx.wrap(1, Some(new_error("resource table is full"))),
-        Err(Some(m)) => ctx.wrap(1, Some(new_error(&m))),
+        Err(None) => {
+            let e = ctx.new_error("resource table is full")?;
+            ctx.wrap(1, Some(e))
+        }
+        Err(Some(m)) => {
+            let e = ctx.new_error(&m)?;
+            ctx.wrap(1, Some(e))
+        }
     }
 }
 
 /// `test_open_opt(name: String) -> Option<TestFile>`.
 fn test_open_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let name = arg_str(args, 0)?;
+    let name = arg_str(args, 0, ctx.view())?;
     match acquire(ctx, TEST_FILE, &name, "open")? {
         Ok(h) => ctx.wrap(1, Some(Value::Handle(h))),
         Err(_) => ctx.wrap(0, None),
@@ -515,7 +514,7 @@ fn test_open_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, Nativ
 
 /// `test_open_raw(name: String) -> TestFile`: exhaustion is a resource-limit termination, failure a controlled panic.
 fn test_open_raw(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let name = arg_str(args, 0)?;
+    let name = arg_str(args, 0, ctx.view())?;
     match acquire(ctx, TEST_FILE, &name, "open")? {
         Ok(h) => Ok(Value::Handle(h)),
         Err(None) => Err(NativeFailure::ResourceTableExhausted),
@@ -526,18 +525,20 @@ fn test_open_raw(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, Nativ
 /// `test_write(f: TestFile, text: String) -> Result<Unit, Error>`: a stale handle is `Err("resource is closed")`.
 fn test_write(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     let h = arg_handle(args, 0, TEST_FILE)?;
-    let text = arg_str(args, 1)?;
-    let name = match ctx.handles.get_mut(h) {
+    let text = arg_str(args, 1, ctx.view())?;
+    let name = match ctx.handle_state(h) {
         Ok(state) => match state.downcast_ref::<TestResource>() {
             Some(r) => Rc::clone(&r.name),
             None => return Err(NativeFailure::ArgumentContract),
         },
         Err(HandleFault::Stale | HandleFault::Exhausted) => {
-            return ctx.wrap(1, Some(new_error("resource is closed")));
+            let e = ctx.new_error("resource is closed")?;
+            return ctx.wrap(1, Some(e));
         }
     };
     if name.contains("fail-write") {
-        return ctx.wrap(1, Some(new_error(&format!("write failed: {name}"))));
+        let e = ctx.new_error(&format!("write failed: {name}"))?;
+        return ctx.wrap(1, Some(e));
     }
     write_line(ctx, &format!("write {name}: {text}"))?;
     ctx.wrap(0, Some(Value::Unit))
@@ -547,7 +548,7 @@ fn test_write(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFa
 /// release; a stale handle is `Ok(())` and does nothing (at-most-once effective disposal).
 fn test_close(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     arg_handle(args, 0, TEST_FILE)?;
-    let Some(state) = ctx.disposing.take() else {
+    let Some(state) = ctx.take_disposing() else {
         return ctx.wrap(0, Some(Value::Unit));
     };
     let name = state
@@ -556,14 +557,15 @@ fn test_close(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFa
         .ok_or(NativeFailure::ArgumentContract)?;
     write_line(ctx, &format!("close {name}"))?;
     if name.contains("fail-close") {
-        return ctx.wrap(1, Some(new_error(&format!("close failed: {name}"))));
+        let e = ctx.new_error(&format!("close failed: {name}"))?;
+        return ctx.wrap(1, Some(e));
     }
     ctx.wrap(0, Some(Value::Unit))
 }
 
 /// `test_lock(name: String) -> TestLock`.
 fn test_lock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let name = arg_str(args, 0)?;
+    let name = arg_str(args, 0, ctx.view())?;
     match acquire(ctx, TEST_LOCK, &name, "lock")? {
         Ok(h) => Ok(Value::Handle(h)),
         Err(None) => Err(NativeFailure::ResourceTableExhausted),
@@ -573,7 +575,7 @@ fn test_lock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFai
 
 /// `test_lock_opt(name: String) -> Option<TestLock>`: `None` when the table is full or the acquisition fails.
 fn test_lock_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
-    let name = arg_str(args, 0)?;
+    let name = arg_str(args, 0, ctx.view())?;
     match acquire(ctx, TEST_LOCK, &name, "lock")? {
         Ok(h) => ctx.wrap(1, Some(Value::Handle(h))),
         Err(_) => ctx.wrap(0, None),
@@ -584,7 +586,7 @@ fn test_lock_opt(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, Nativ
 /// (`ResourceStale`).
 fn test_touch(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     let h = arg_handle(args, 0, TEST_LOCK)?;
-    let name = match ctx.handles.get_mut(h) {
+    let name = match ctx.handle_state(h) {
         Ok(state) => state
             .downcast_ref::<TestResource>()
             .map(|r| Rc::clone(&r.name))
@@ -598,7 +600,7 @@ fn test_touch(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFa
 /// `test_unlock(l: TestLock) -> Unit` — the infallible disposer; a stale handle does nothing.
 fn test_unlock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     arg_handle(args, 0, TEST_LOCK)?;
-    if let Some(state) = ctx.disposing.take() {
+    if let Some(state) = ctx.take_disposing() {
         if let Some(r) = state.downcast_ref::<TestResource>() {
             let name = Rc::clone(&r.name);
             write_line(ctx, &format!("unlock {name}"))?;
@@ -615,11 +617,12 @@ fn test_unlock(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeF
 #[cfg(test)]
 fn print_impl(
     args: &[Value],
+    heap: &Heap,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     out: &mut dyn Write,
 ) -> Result<Value, NativeFailure> {
-    print_args(args, type_defs, instances, out, |_| Ok(()))
+    print_args(args, heap, type_defs, instances, out, |_| Ok(()))
 }
 
 /// Canonical, locale-independent textual form of a **top-level** printable value (§9.1 / RFC-0003
@@ -630,30 +633,35 @@ fn print_impl(
 #[cfg(test)]
 fn format_printable(
     v: &Value,
+    heap: &Heap,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
 ) -> Result<String, NativeFailure> {
-    format_printable_weighted(v, type_defs, instances).map(|(s, _)| s)
+    format_printable_weighted(v, heap, type_defs, instances).map(|(s, _)| s)
 }
 
 /// [`format_printable`], also returning the total weight of the `Error` values it rendered (top-level or nested), which
 /// the caller charges as execution steps.
 fn format_printable_weighted(
     v: &Value,
+    heap: &Heap,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
 ) -> Result<(String, u64), NativeFailure> {
     let mut work = PrintWork::default();
     let mut buf = String::new();
     match v {
-        Value::Str(s) => buf.push_str(s), // top-level string: unquoted (M0)
         Value::Unit => return Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
-        // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget.
-        Value::Error(e) => {
-            precharge_error(e, &mut work)?;
-            render_error(e, 0, &mut buf)?;
-        }
-        _ => format_nested(v, type_defs, instances, 0, &mut work, &mut buf)?,
+        Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
+            HObj::Str(s) => buf.push_str(s), // top-level string: unquoted (M0)
+            // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget.
+            HObj::Error(e) => {
+                precharge_error(e, &mut work)?;
+                render_error(e, 0, &mut buf)?;
+            }
+            _ => format_nested(v, heap, type_defs, instances, 0, &mut work, &mut buf)?,
+        },
+        _ => format_nested(v, heap, type_defs, instances, 0, &mut work, &mut buf)?,
     }
     Ok((buf, work.error_weight))
 }
@@ -670,13 +678,14 @@ struct PrintWork {
 /// nested) before it is written. Only one argument's text is held at a time.
 fn print_args(
     args: &[Value],
+    heap: &Heap,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     out: &mut dyn Write,
     mut charge: impl FnMut(u64) -> Result<(), NativeFailure>,
 ) -> Result<Value, NativeFailure> {
     for (i, a) in args.iter().enumerate() {
-        let (s, weight) = format_printable_weighted(a, type_defs, instances)?;
+        let (s, weight) = format_printable_weighted(a, heap, type_defs, instances)?;
         charge(weight)?;
         if i > 0 {
             out.write_all(b" ")
@@ -695,6 +704,7 @@ fn print_args(
 /// declaration order. Enforces the depth and total-work limits → controlled error on exceed.
 fn format_nested(
     v: &Value,
+    heap: &Heap,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
     depth: u32,
@@ -712,23 +722,39 @@ fn format_nested(
         Value::Int(i) => buf.push_str(&i.to_string()),
         Value::Float(x) => buf.push_str(&format!("{x}")),
         Value::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
-        Value::Str(s) => push_quoted(s, buf),
         Value::Unit => buf.push_str("()"),
-        // A cell is never printed (verified); defensively, a controlled failure.
-        Value::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
         // A handle is not printable (verified); defensively, a controlled failure.
         Value::Handle(h) => {
             return Err(NativeFailure::NotPrintable {
                 found: ValTy::Handle(h.ty),
             })
         }
-        // A nested `Error` renders as `Error(…)`, precharged against the same per-call work.
-        Value::Error(e) => {
-            precharge_error(e, work)?;
-            buf.push_str("Error(");
-            render_error(e, depth + 1, buf)?;
-            buf.push(')');
-        }
+        Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
+            HObj::Str(s) => push_quoted(s, buf),
+            // A cell is never printed (verified); defensively, a controlled failure.
+            HObj::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
+            // A nested `Error` renders as `Error(…)`, precharged against the same per-call work.
+            HObj::Error(e) => {
+                precharge_error(e, work)?;
+                buf.push_str("Error(");
+                render_error(e, depth + 1, buf)?;
+                buf.push(')');
+            }
+            HObj::Closure { sig, .. } => {
+                buf.push('<');
+                render_func_type(*sig, type_defs, instances, 0, work, buf)?;
+                buf.push('>');
+            }
+            HObj::Comp {
+                type_idx,
+                variant,
+                fields,
+            } => {
+                format_composite(
+                    *type_idx, *variant, fields, heap, type_defs, instances, depth, work, buf,
+                )?;
+            }
+        },
         Value::Func(fv) => {
             // An opaque rendering from the static type only: `<fn(P…) -> R>`. No address, captured state,
             // function name or instance distinction is shown.
@@ -736,66 +762,78 @@ fn format_nested(
             render_func_type(fv.sig, type_defs, instances, 0, work, buf)?;
             buf.push('>');
         }
-        Value::Composite(c) => {
-            // v4: a composite's `type_idx` is its canonical `TypeInstanceId`. Map it through the module
-            // instance table to the backing type definition; an out-of-range id is a corrupted value,
-            // reported as a controlled not-printable (never a panic).
-            let base = instances
-                .get(c.type_idx as usize)
-                .and_then(ClosedEntry::as_instance)
+    }
+    Ok(())
+}
+
+/// Formats a composite value (a record or enum instance) for `print` (the composite arm of `format_nested`).
+#[allow(clippy::too_many_arguments)]
+fn format_composite(
+    type_idx: u32,
+    variant: u32,
+    fields: &[Value],
+    heap: &Heap,
+    type_defs: &[TypeDef],
+    instances: &[ClosedEntry],
+    depth: u32,
+    work: &mut PrintWork,
+    buf: &mut String,
+) -> Result<(), NativeFailure> {
+    // v4: a composite's `type_idx` is its canonical `TypeInstanceId`. Map it through the module
+    // instance table to the backing type definition; an out-of-range id is a corrupted value,
+    // reported as a controlled not-printable (never a panic).
+    let base = instances
+        .get(type_idx as usize)
+        .and_then(ClosedEntry::as_instance)
+        .ok_or(NativeFailure::NotPrintable {
+            found: ValTy::Composite(type_idx),
+        })?
+        .base as usize;
+    let def = type_defs.get(base).ok_or(NativeFailure::NotPrintable {
+        found: ValTy::Composite(type_idx),
+    })?;
+    match def {
+        TypeDef::Record {
+            name,
+            fields: fdefs,
+            ..
+        } => {
+            buf.push_str(name);
+            buf.push_str(" { ");
+            for (i, (fname, _)) in fdefs.iter().enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                buf.push_str(fname);
+                buf.push_str(": ");
+                let fv = fields.get(i).ok_or(NativeFailure::NotPrintable {
+                    found: ValTy::Composite(type_idx),
+                })?;
+                format_nested(fv, heap, type_defs, instances, depth + 1, work, buf)?;
+            }
+            buf.push_str(" }");
+        }
+        TypeDef::Enum { name, variants, .. } => {
+            let var = variants
+                .get(variant as usize)
                 .ok_or(NativeFailure::NotPrintable {
-                    found: ValTy::Composite(c.type_idx),
-                })?
-                .base as usize;
-            let def = type_defs.get(base).ok_or(NativeFailure::NotPrintable {
-                found: ValTy::Composite(c.type_idx),
-            })?;
-            let fields = c.obj.fields_ref();
-            match def {
-                TypeDef::Record {
-                    name,
-                    fields: fdefs,
-                    ..
-                } => {
-                    buf.push_str(name);
-                    buf.push_str(" { ");
-                    for (i, (fname, _)) in fdefs.iter().enumerate() {
-                        if i > 0 {
-                            buf.push_str(", ");
-                        }
-                        buf.push_str(fname);
-                        buf.push_str(": ");
-                        let fv = fields.get(i).ok_or(NativeFailure::NotPrintable {
-                            found: ValTy::Composite(c.type_idx),
-                        })?;
-                        format_nested(fv, type_defs, instances, depth + 1, work, buf)?;
+                    found: ValTy::Composite(type_idx),
+                })?;
+            buf.push_str(name);
+            buf.push_str("::");
+            buf.push_str(&var.name);
+            if !var.payloads.is_empty() {
+                buf.push('(');
+                for (i, _) in var.payloads.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(", ");
                     }
-                    buf.push_str(" }");
+                    let pv = fields.get(i).ok_or(NativeFailure::NotPrintable {
+                        found: ValTy::Composite(type_idx),
+                    })?;
+                    format_nested(pv, heap, type_defs, instances, depth + 1, work, buf)?;
                 }
-                TypeDef::Enum { name, variants, .. } => {
-                    let var =
-                        variants
-                            .get(c.variant as usize)
-                            .ok_or(NativeFailure::NotPrintable {
-                                found: ValTy::Composite(c.type_idx),
-                            })?;
-                    buf.push_str(name);
-                    buf.push_str("::");
-                    buf.push_str(&var.name);
-                    if !var.payloads.is_empty() {
-                        buf.push('(');
-                        for (i, _) in var.payloads.iter().enumerate() {
-                            if i > 0 {
-                                buf.push_str(", ");
-                            }
-                            let pv = fields.get(i).ok_or(NativeFailure::NotPrintable {
-                                found: ValTy::Composite(c.type_idx),
-                            })?;
-                            format_nested(pv, type_defs, instances, depth + 1, work, buf)?;
-                        }
-                        buf.push(')');
-                    }
-                }
+                buf.push(')');
             }
         }
     }
@@ -1035,8 +1073,60 @@ fn push_quoted(s: &str, buf: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::Limits;
+    use crate::resources::HandleTable;
+    use crate::value::alloc_or_release;
     use pura_bytecode::{ClosedEntry, InstanceEntry, PrimTy, TypeExpr};
+    use std::cell::RefCell;
     use std::rc::Rc;
+
+    // Test scaffolding: values are built in a thread-local test heap; the test-only lenient scope lets scaffolding
+    // values be dropped at the end of a test without the debug loss check (runs are always checked).
+    thread_local! {
+        static TH: RefCell<Heap> = RefCell::new(crate::value::new_heap(u32::MAX, u64::MAX).unwrap());
+        static LEN: crate::rheap::LenientScope = crate::rheap::lenient_scope();
+    }
+    fn with_heap<R>(f: impl FnOnce(&mut Heap) -> R) -> R {
+        LEN.with(|_| ());
+        TH.with(|h| f(&mut h.borrow_mut()))
+    }
+    fn vstr(s: &str) -> Value {
+        with_heap(|h| alloc_or_release(h, HObj::Str(Rc::from(s))).unwrap())
+    }
+    fn verr(e: Rc<ErrorObj>) -> Value {
+        with_heap(|h| alloc_or_release(h, HObj::Error(e)).unwrap())
+    }
+    fn vcomp(type_idx: u32, variant: u32, fields: Vec<Value>) -> Value {
+        with_heap(|h| {
+            alloc_or_release(
+                h,
+                HObj::Comp {
+                    type_idx,
+                    variant,
+                    fields,
+                },
+            )
+            .unwrap()
+        })
+    }
+    fn err_of(v: &Value) -> Rc<ErrorObj> {
+        with_heap(|h| v.as_error(h).unwrap())
+    }
+    fn print_impl(
+        args: &[Value],
+        type_defs: &[TypeDef],
+        instances: &[ClosedEntry],
+        out: &mut dyn Write,
+    ) -> Result<Value, NativeFailure> {
+        with_heap(|h| super::print_impl(args, h, type_defs, instances, out))
+    }
+    fn format_printable(
+        v: &Value,
+        type_defs: &[TypeDef],
+        instances: &[ClosedEntry],
+    ) -> Result<String, NativeFailure> {
+        with_heap(|h| super::format_printable(v, h, type_defs, instances))
+    }
 
     fn print_to_string(args: &[Value]) -> Result<String, NativeFailure> {
         let mut buf: Vec<u8> = Vec::new();
@@ -1046,7 +1136,7 @@ mod tests {
 
     /// An error whose message has `len` bytes.
     fn error_of_len(len: usize) -> Value {
-        Value::Error(Rc::new(ErrorObj::new(Rc::from("m".repeat(len).as_str()))))
+        verr(Rc::new(ErrorObj::new(Rc::from("m".repeat(len).as_str()))))
     }
 
     #[test]
@@ -1121,7 +1211,7 @@ mod tests {
             ("maximal-weight DAG (1 MiB message)", &dag),
             ("maximal chain", &chain),
         ] {
-            let v = Value::Error(Rc::clone(e));
+            let v = verr(Rc::clone(e));
             let t = Instant::now();
             for _ in 0..1000 {
                 let mut buf = Vec::new();
@@ -1134,7 +1224,7 @@ mod tests {
             );
         }
         // The largest single error the print work limit accepts (17 + len = MAX_PRINT_WORK), rendered 100 times.
-        let near = Value::Error(Rc::new(ErrorObj::new(Rc::from(
+        let near = verr(Rc::new(ErrorObj::new(Rc::from(
             "m".repeat((MAX_PRINT_WORK - 17) as usize).as_str(),
         ))));
         let t = Instant::now();
@@ -1166,7 +1256,7 @@ mod tests {
         }
         assert_eq!(d.weight(), 1 << 20);
         assert_eq!(d.text_bytes(), 1u64 << 40);
-        let v = Value::Error(d);
+        let v = verr(d);
         for _ in 0..1000 {
             let mut buf = Vec::new();
             assert_eq!(
@@ -1176,7 +1266,7 @@ mod tests {
             assert!(buf.is_empty());
         }
         // The report rendering of the same value is bounded: the first 256 bytes of the message and the sizes.
-        let Value::Error(e) = &v else { unreachable!() };
+        let e = &err_of(&v);
         let r = render_error_for_report(e, &mut ReportBudget::new());
         assert!(r.len() < 400, "{}", r.len());
         assert!(r.contains("1048576"), "{r}");
@@ -1280,12 +1370,12 @@ mod tests {
         // not — for `print` (no output) and for the report (which falls back to the bounded form).
         let at = chain(MAX_PRINT_DEPTH + 1);
         let over = chain(MAX_PRINT_DEPTH + 2);
-        let printed = print_to_string(&[Value::Error(Rc::clone(&at))]).unwrap();
+        let printed = print_to_string(&[verr(Rc::clone(&at))]).unwrap();
         assert!(printed.starts_with("e0 (also: e1 (also: "), "{printed}");
         assert!(printed.ends_with(&format!("e128{})\n", ")".repeat(127))));
         let mut buf = Vec::new();
         assert_eq!(
-            print_impl(&[Value::Error(Rc::clone(&over))], &[], &[], &mut buf),
+            print_impl(&[verr(Rc::clone(&over))], &[], &[], &mut buf),
             Err(NativeFailure::FormatLimitExceeded)
         );
         assert!(buf.is_empty(), "no partial output");
@@ -1319,8 +1409,6 @@ mod tests {
         levels: u32,
         e: &Rc<ErrorObj>,
     ) -> (Value, Vec<TypeDef>, Vec<ClosedEntry>) {
-        use crate::heap::Obj;
-        use crate::value::Composite;
         use pura_bytecode::EnumVariant;
         let defs = vec![TypeDef::Enum {
             name: "W".to_string(),
@@ -1335,13 +1423,9 @@ mod tests {
             base: 0,
             args: vec![],
         })];
-        let mut v = Value::Error(Rc::clone(e));
+        let mut v = verr(Rc::clone(e));
         for _ in 0..levels {
-            v = Value::Composite(Composite {
-                type_idx: 0,
-                variant: 0,
-                obj: Obj::new(vec![v]),
-            });
+            v = vcomp(0, 0, vec![v]);
         }
         (v, defs, instances)
     }
@@ -1403,7 +1487,7 @@ mod tests {
         assert_eq!(at.weight(), 4096);
         assert_eq!(17 * at.weight() + at.text_bytes(), MAX_PRINT_WORK);
         let mut buf = Vec::new();
-        print_impl(&[Value::Error(Rc::clone(&at))], &[], &[], &mut buf).unwrap();
+        print_impl(&[verr(Rc::clone(&at))], &[], &[], &mut buf).unwrap();
         // The expanded rendering is written in full: text bytes plus at most 33 bytes of separators and markers per
         // node.
         assert_eq!(buf.len() as u64, rendered_len(&at) + 1);
@@ -1416,7 +1500,7 @@ mod tests {
         let over = build(240);
         buf.clear();
         assert_eq!(
-            print_impl(&[Value::Error(Rc::clone(&over))], &[], &[], &mut buf),
+            print_impl(&[verr(Rc::clone(&over))], &[], &[], &mut buf),
             Err(NativeFailure::FormatLimitExceeded)
         );
         assert!(buf.is_empty());
@@ -1464,7 +1548,7 @@ mod tests {
         for _ in 0..20 {
             d = append(&d, &d, 64);
         }
-        let v = Value::Error(Rc::clone(&d));
+        let v = verr(Rc::clone(&d));
         for _ in 0..1000 {
             let mut buf = Vec::new();
             assert_eq!(
@@ -1548,7 +1632,7 @@ mod tests {
         // print rejects with no output; the report shows the saturated total as a lower bound, never as exact.
         let mut buf = Vec::new();
         assert_eq!(
-            print_impl(&[Value::Error(Rc::clone(&more))], &[], &[], &mut buf),
+            print_impl(&[verr(Rc::clone(&more))], &[], &[], &mut buf),
             Err(NativeFailure::FormatLimitExceeded)
         );
         assert!(buf.is_empty());
@@ -1570,7 +1654,7 @@ mod tests {
             .stack_size(1 << 20)
             .spawn(|| {
                 let at = chain(MAX_PRINT_DEPTH + 1);
-                assert!(print_to_string(&[Value::Error(Rc::clone(&at))]).is_ok());
+                assert!(print_to_string(&[verr(Rc::clone(&at))]).is_ok());
                 assert!(
                     !render_error_for_report(&at, &mut ReportBudget::new()).contains("too large")
                 );
@@ -1728,8 +1812,6 @@ mod tests {
 
     #[test]
     fn composite_printable_structural_form() {
-        use crate::heap::Obj;
-        use crate::value::Composite;
         use pura_bytecode::{EnumVariant, TypeDef};
         let type_defs = vec![
             TypeDef::Record {
@@ -1769,37 +1851,25 @@ mod tests {
             }),
         ];
         // Record: fields in declaration order; nested String is quoted+escaped.
-        let rec = Value::Composite(Composite {
-            type_idx: 0,
-            variant: 0,
-            obj: Obj::new(vec![Value::Str(Rc::from("CORE-01")), Value::Int(65001)]),
-        });
+        let rec = vcomp(0, 0, vec![vstr("CORE-01"), Value::Int(65001)]);
         assert_eq!(
             format_printable(&rec, &type_defs, &instances).unwrap(),
             "Router { hostname: \"CORE-01\", asn: 65001 }"
         );
         // Enum with payload / without payload.
-        let on = Value::Composite(Composite {
-            type_idx: 1,
-            variant: 1,
-            obj: Obj::new(vec![Value::Int(7)]),
-        });
+        let on = vcomp(1, 1, vec![Value::Int(7)]);
         assert_eq!(
             format_printable(&on, &type_defs, &instances).unwrap(),
             "Status::On(7)"
         );
-        let off = Value::Composite(Composite {
-            type_idx: 1,
-            variant: 0,
-            obj: Obj::new(vec![]),
-        });
+        let off = vcomp(1, 0, vec![]);
         assert_eq!(
             format_printable(&off, &type_defs, &instances).unwrap(),
             "Status::Off"
         );
         // A top-level String stays unquoted (M0), while nested is quoted (above).
         assert_eq!(
-            format_printable(&Value::Str(Rc::from("x\"y")), &type_defs, &instances).unwrap(),
+            format_printable(&vstr("x\"y"), &type_defs, &instances).unwrap(),
             "x\"y"
         );
     }
@@ -1813,12 +1883,11 @@ mod tests {
             "true false\n"
         );
         assert_eq!(
-            print_to_string(&[Value::Str(Rc::from("héllo 日本"))]).unwrap(),
+            print_to_string(&[vstr("héllo 日本")]).unwrap(),
             "héllo 日本\n"
         );
         assert_eq!(
-            print_to_string(&[Value::Int(1), Value::Str(Rc::from("x")), Value::Bool(true)])
-                .unwrap(),
+            print_to_string(&[Value::Int(1), vstr("x"), Value::Bool(true)]).unwrap(),
             "1 x true\n"
         );
     }
@@ -1858,7 +1927,7 @@ mod tests {
             Value::Int(0),
             Value::Float(0.0),
             Value::Bool(false),
-            Value::Str(Rc::from("")),
+            vstr(""),
         ] {
             assert!(
                 format_printable(&v, &[], &[]).is_ok(),
@@ -1956,13 +2025,7 @@ mod tests {
     fn partial_writes_still_produce_correct_output() {
         // One byte per call → print must still emit the complete, correct bytes (write_all loops).
         let mut w = flaky(1, false, None);
-        print_impl(
-            &[Value::Str(Rc::from("héllo")), Value::Int(42)],
-            &[],
-            &[],
-            &mut w,
-        )
-        .unwrap();
+        print_impl(&[vstr("héllo"), Value::Int(42)], &[], &[], &mut w).unwrap();
         assert_eq!(String::from_utf8(w.buf.clone()).unwrap(), "héllo 42\n");
     }
 
@@ -1970,7 +2033,7 @@ mod tests {
     fn interrupted_writes_are_retried() {
         // write_all retries on ErrorKind::Interrupted → output completes correctly.
         let mut w = flaky(2, true, None);
-        print_impl(&[Value::Str(Rc::from("日本"))], &[], &[], &mut w).unwrap();
+        print_impl(&[vstr("日本")], &[], &[], &mut w).unwrap();
         assert_eq!(String::from_utf8(w.buf.clone()).unwrap(), "日本\n");
     }
 
@@ -1990,7 +2053,7 @@ mod tests {
         // Fails after the first 3 bytes → controlled OutputWrite; bytes already written are kept
         // (external effects are not rolled back — documented).
         let mut w = flaky(3, false, Some(3));
-        let err = print_impl(&[Value::Str(Rc::from("abcdef"))], &[], &[], &mut w).unwrap_err();
+        let err = print_impl(&[vstr("abcdef")], &[], &[], &mut w).unwrap_err();
         assert_eq!(err, NativeFailure::OutputWrite);
         assert_eq!(
             &w.buf, b"abc",
@@ -2027,18 +2090,450 @@ mod tests {
         let mut handles = HandleTable::new(0);
         let limits = Limits::default();
         let mut steps = 0;
-        let mut ctx = NativeCtx {
-            type_defs: &[],
-            instances: &[],
-            out: &mut sink,
-            ret: ValTy::Unit,
-            handles: &mut handles,
-            limits: &limits,
-            steps: &mut steps,
-            disposing: None,
-        };
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let mut ctx = NativeCtx::new(
+            &[],
+            &[],
+            &mut sink,
+            ValTy::Unit,
+            &mut handles,
+            &limits,
+            &mut steps,
+            None,
+            &mut heap,
+        );
         assert!(host.call(0, &[], &mut ctx).is_some()); // print exists
         assert!(host.call(5, &[], &mut ctx).is_none()); // out of range → no silent success
+    }
+
+    /// The return contract is checked against the context's private declared type (no public
+    /// field a native could rewrite); a mismatching result is rejected and released, never leaked.
+    #[test]
+    fn a_native_cannot_change_its_checked_return_type() {
+        let mut host = NativeHost::with_print();
+        let sig = host.entries[0].sig;
+        let idx = host.push("forger", sig, |_args, ctx| ctx.new_str(Rc::from("forged")));
+        let mut sink = std::io::sink();
+        let mut handles = HandleTable::new(0);
+        let limits = Limits::default();
+        let mut steps = 0;
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let mut ctx = NativeCtx::new(
+            &[],
+            &[],
+            &mut sink,
+            ValTy::Unit,
+            &mut handles,
+            &limits,
+            &mut steps,
+            None,
+            &mut heap,
+        );
+        let r = host.call(idx, &[], &mut ctx).expect("registered");
+        assert_eq!(
+            r,
+            Err(NativeFailure::ReturnContract {
+                expected: ValTy::Unit,
+                found: ValTy::Str
+            })
+        );
+        drop(ctx);
+        assert_eq!(heap.live(), 0, "the rejected result was released");
+    }
+
+    /// `wrap` builds an intrinsic `Option`/`Result` value only for an existing variant, with a
+    /// payload exactly when the variant has one, of the instantiated payload type; the authoritative declared type is
+    /// private (a forged `ctx.ret` changes nothing); every rejection releases the payload (no leak).
+    #[test]
+    fn wrap_validates_variant_payload_presence_and_instantiated_type() {
+        use pura_bytecode::{
+            ClosedArg, ClosedEntry, EnumVariant, InstanceEntry, Intrinsic, PrimTy, TypeDef,
+            TypeExpr,
+        };
+        let defs = vec![
+            TypeDef::Enum {
+                name: "Option".into(),
+                params: vec![Default::default()],
+                variants: vec![
+                    EnumVariant {
+                        name: "None".into(),
+                        payloads: vec![],
+                    },
+                    EnumVariant {
+                        name: "Some".into(),
+                        payloads: vec![TypeExpr::Param(0)],
+                    },
+                ],
+                intrinsic: Some(Intrinsic::Option),
+            },
+            TypeDef::Enum {
+                name: "Result".into(),
+                params: vec![Default::default(), Default::default()],
+                variants: vec![
+                    EnumVariant {
+                        name: "Ok".into(),
+                        payloads: vec![TypeExpr::Param(0)],
+                    },
+                    EnumVariant {
+                        name: "Err".into(),
+                        payloads: vec![TypeExpr::Param(1)],
+                    },
+                ],
+                intrinsic: Some(Intrinsic::Result),
+            },
+        ];
+        // 0: Option<Int>; 1: Result<Option<Int>, Str>; 2: Option<Str>.
+        let inst = vec![
+            ClosedEntry::Instance(InstanceEntry {
+                base: 0,
+                args: vec![ClosedArg::Prim(PrimTy::Int)],
+            }),
+            ClosedEntry::Instance(InstanceEntry {
+                base: 1,
+                args: vec![ClosedArg::Ref(0), ClosedArg::Prim(PrimTy::Str)],
+            }),
+            ClosedEntry::Instance(InstanceEntry {
+                base: 0,
+                args: vec![ClosedArg::Prim(PrimTy::Str)],
+            }),
+        ];
+        let mut sink = std::io::sink();
+        let mut handles = HandleTable::new(0);
+        let limits = Limits::default();
+        let mut steps = 0;
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let rc = |expected, found| Err(NativeFailure::ReturnContract { expected, found });
+        {
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Composite(0),
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            let opt = ValTy::Composite(0);
+            // Valid: None, Some(Int).
+            let a = ctx.wrap(0, None).unwrap();
+            let b = ctx.wrap(1, Some(Value::Int(7))).unwrap();
+            assert_eq!(a.ty(ctx.view()), Ok(opt));
+            ctx.discard(a);
+            ctx.discard(b);
+            // Malformed variant, missing payload, surplus payload, wrong instantiated type (Bool, then a heap string).
+            assert_eq!(ctx.wrap(2, None), rc(opt, ValTy::Unit));
+            assert_eq!(ctx.wrap(1, None), rc(opt, ValTy::Unit));
+            assert_eq!(ctx.wrap(0, Some(Value::Int(1))), rc(opt, ValTy::Int));
+            assert_eq!(ctx.wrap(1, Some(Value::Bool(true))), rc(opt, ValTy::Bool));
+            let s = ctx.new_str(Rc::from("x")).unwrap();
+            assert_eq!(
+                ctx.wrap(1, Some(s)),
+                rc(opt, ValTy::Str),
+                "the rejected heap payload is released"
+            );
+            // The declared type and tables are private (a forged `ret` or redirected `instances` no longer compiles);
+            // wrap builds and accepts only the declared type.
+            let s = ctx.new_str(Rc::from("y")).unwrap();
+            assert_eq!(ctx.wrap(1, Some(s)), rc(opt, ValTy::Str));
+            let c = ctx.wrap(1, Some(Value::Int(3))).unwrap();
+            assert_eq!(c.ty(ctx.view()), Ok(opt), "built as the declared type");
+            ctx.discard(c);
+        }
+        {
+            // Nested substitution: Result<Option<Int>, Str>.
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Composite(1),
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            let (mut sink2, mut handles2, mut steps2) = (std::io::sink(), HandleTable::new(0), 0);
+            let some = {
+                let mut inner = NativeCtx::new(
+                    &defs,
+                    &inst,
+                    &mut sink2,
+                    ValTy::Composite(0),
+                    &mut handles2,
+                    &limits,
+                    &mut steps2,
+                    None,
+                    ctx.heap_for_test(),
+                );
+                inner.wrap(1, Some(Value::Int(5))).unwrap()
+            };
+            let ok = ctx.wrap(0, Some(some)).unwrap();
+            assert_eq!(ok.ty(ctx.view()), Ok(ValTy::Composite(1)));
+            ctx.discard(ok);
+            let e = ctx.new_str(Rc::from("e")).unwrap();
+            let err = ctx.wrap(1, Some(e)).unwrap();
+            ctx.discard(err);
+            assert_eq!(
+                ctx.wrap(0, Some(Value::Int(5))),
+                rc(ValTy::Composite(1), ValTy::Int),
+                "Ok needs Option<Int>"
+            );
+        }
+        // A non-intrinsic or non-composite declared type builds nothing.
+        {
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Int,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert_eq!(ctx.wrap(0, None), rc(ValTy::Int, ValTy::Unit));
+        }
+        assert_eq!(heap.live(), 0, "no rejection leaked");
+    }
+
+    /// `wrap` failure paths — wrong handle type, object-limit allocation failure, a stale heap payload
+    /// and a latched integrity fault — reject without leaking: heap payloads are released and a resource handle's slot
+    /// is freed with its state dropped immediately (not left occupied until run-end teardown). The interpreter's
+    /// return check frees a rejected handle result the same way.
+    #[test]
+    fn wrap_failures_free_handle_slots_and_release_payloads() {
+        use pura_bytecode::{
+            ClosedArg, ClosedEntry, EnumVariant, InstanceEntry, Intrinsic, PrimTy, TypeDef,
+            TypeExpr,
+        };
+        use std::cell::Cell;
+        struct Res(Rc<Cell<u32>>);
+        impl Drop for Res {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let defs = vec![TypeDef::Enum {
+            name: "Option".into(),
+            params: vec![Default::default()],
+            variants: vec![
+                EnumVariant {
+                    name: "None".into(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "Some".into(),
+                    payloads: vec![TypeExpr::Param(0)],
+                },
+            ],
+            intrinsic: Some(Intrinsic::Option),
+        }];
+        // 0: Option<Handle(0)>.
+        let inst = vec![ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![ClosedArg::Prim(PrimTy::Handle(0))],
+        })];
+        let opt = ValTy::Composite(0);
+        let dropped = Rc::new(Cell::new(0));
+        let limits = Limits::default();
+        let mut sink = std::io::sink();
+        let mut steps = 0;
+        let mut handles = HandleTable::new(4);
+        let occupy = |handles: &mut HandleTable, ty: u16| {
+            let r = handles.reserve().unwrap();
+            handles.occupy(r, ty, Box::new(Res(dropped.clone())))
+        };
+        let occupy_ctx = |ctx: &mut NativeCtx<'_>, ty: u16| {
+            let r = ctx.handle_reserve().unwrap();
+            ctx.handle_occupy(r, ty, Box::new(Res(dropped.clone())))
+        };
+        // Wrong handle type (Handle(1) for Option<Handle(0)>): rejected, slot freed, state dropped.
+        {
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                opt,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            let h = occupy_ctx(&mut ctx, 1);
+            assert_eq!(
+                ctx.wrap(1, Some(Value::Handle(h))),
+                Err(NativeFailure::ReturnContract {
+                    expected: opt,
+                    found: ValTy::Handle(1)
+                })
+            );
+        }
+        assert_eq!((handles.live(), dropped.get()), (0, 1));
+        // Allocation failure (object limit 0): rejected, slot freed, state dropped.
+        {
+            let mut heap = crate::value::new_heap(0, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                opt,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            let h = occupy_ctx(&mut ctx, 0);
+            assert_eq!(
+                ctx.wrap(1, Some(Value::Handle(h))),
+                Err(NativeFailure::HeapObjectLimit)
+            );
+        }
+        assert_eq!((handles.live(), dropped.get()), (0, 2));
+        // A stale heap payload: integrity fault (latched), nothing leaked; afterwards every wrap fails closed and a
+        // handle payload is still freed.
+        {
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let s = crate::value::alloc_or_release(&mut heap, HObj::Str(Rc::from("x"))).unwrap();
+            let Value::Obj(sh) = &s else { unreachable!() };
+            let stale = Value::Obj(sh.clone_for_test());
+            s.release(&mut heap);
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                opt,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            let h = occupy_ctx(&mut ctx, 0);
+            let _g = crate::rheap::lenient_scope();
+            assert_eq!(ctx.wrap(1, Some(stale)), Err(NativeFailure::HeapIntegrity));
+            assert!(ctx.view().fault(), "the stale payload latched the fault");
+            assert_eq!(
+                ctx.wrap(1, Some(Value::Handle(h))),
+                Err(NativeFailure::HeapIntegrity)
+            );
+            assert_eq!(ctx.wrap(0, None), Err(NativeFailure::HeapIntegrity));
+        }
+        assert_eq!((handles.live(), dropped.get()), (0, 3));
+        // End to end through the return check: a native returning a raw handle where `Unit` is declared.
+        {
+            let mut host = NativeHost::with_print();
+            let sig = host.entries[0].sig;
+            let d = dropped.clone();
+            let idx = host.push("leaky", sig, move |_args, ctx| {
+                let r = ctx.handle_reserve().unwrap();
+                Ok(Value::Handle(ctx.handle_occupy(
+                    r,
+                    0,
+                    Box::new(Res(d.clone())),
+                )))
+            });
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Unit,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert_eq!(
+                host.call(idx, &[], &mut ctx).expect("registered"),
+                Err(NativeFailure::ReturnContract {
+                    expected: ValTy::Unit,
+                    found: ValTy::Handle(0)
+                })
+            );
+        }
+        assert_eq!((handles.live(), dropped.get()), (0, 4));
+        // A pre-existing handle (issued before the call, e.g. an argument echoed back with the wrong type) is not
+        // freed by the rejection: the program may still hold it.
+        {
+            let h = occupy(&mut handles, 1);
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                opt,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert!(ctx.wrap(1, Some(Value::Handle(h))).is_err());
+            drop(ctx);
+            assert_eq!(handles.live(), 1, "pre-existing handle kept");
+            let _ = handles.release(h);
+        }
+        assert_eq!((handles.live(), dropped.get()), (0, 5));
+        // A native echoing its argument handle with the wrong type through the return check, and a
+        // pre-existing handle on the allocation-failure path, are both left alone (the program still holds them).
+        let h = occupy(&mut handles, 0);
+        {
+            let mut host = NativeHost::with_print();
+            let sig = host.entries[0].sig;
+            let idx = host.push("echo", sig, |args, _ctx| match args[0] {
+                Value::Handle(h) => Ok(Value::Handle(h)),
+                _ => Ok(Value::Unit),
+            });
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Unit,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert!(host
+                .call(idx, &[Value::Handle(h)], &mut ctx)
+                .expect("registered")
+                .is_err());
+        }
+        assert_eq!(handles.live(), 1, "echoed argument handle kept");
+        {
+            let mut heap = crate::value::new_heap(0, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                opt,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert_eq!(
+                ctx.wrap(1, Some(Value::Handle(h))),
+                Err(NativeFailure::HeapObjectLimit)
+            );
+        }
+        assert_eq!(
+            handles.live(),
+            1,
+            "pre-existing handle kept on allocation failure"
+        );
+        let _ = handles.release(h);
+        assert_eq!((handles.live(), dropped.get()), (0, 6));
     }
 
     #[test]

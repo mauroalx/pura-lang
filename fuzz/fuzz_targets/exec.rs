@@ -24,6 +24,11 @@ fuzz_target!(|data: &[u8]| {
         max_error_weight: 256,
         max_report_secondaries: 8,
         max_handle_slots: 8,
+        // Finite heap limits so the fuzzer also exercises the heap's admission and refusal paths.
+        max_objects: 4096,
+        max_heap_bytes: 1 << 20,
+        // Finite decoded-data limit so the per-run instruction-stream refusal path is exercised too.
+        max_decoded_bytes: 1 << 20,
     };
     let _ = run(&verified, &host, &mut std::io::sink(), &limits);
 });

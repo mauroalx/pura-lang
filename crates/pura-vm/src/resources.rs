@@ -163,6 +163,8 @@ enum Slot {
         ty: u16,
         generation: u32,
         state: Box<dyn Any>,
+        /// The table's occupancy count when this slot was occupied (which native call issued it).
+        epoch: u64,
     },
     Retired,
 }
@@ -181,6 +183,8 @@ pub struct HandleTable {
     slots: Vec<Slot>,
     max_slots: u32,
     free: Vec<u32>,
+    /// Number of occupations so far (monotonic): lets a native call tell handles it issued from pre-existing ones.
+    epoch: u64,
 }
 
 impl std::fmt::Debug for HandleTable {
@@ -205,6 +209,7 @@ impl HandleTable {
             slots: Vec::new(),
             max_slots,
             free: Vec::new(),
+            epoch: 0,
         }
     }
 
@@ -243,10 +248,12 @@ impl HandleTable {
             Some(Slot::Reserved { generation }) => *generation,
             _ => 1,
         };
+        self.epoch = self.epoch.saturating_add(1);
         self.slots[r.slot as usize] = Slot::Live {
             ty,
             generation,
             state,
+            epoch: self.epoch,
         };
         Handle {
             ty,
@@ -262,6 +269,7 @@ impl HandleTable {
                 ty,
                 generation,
                 state,
+                ..
             }) if *ty == h.ty && *generation == h.generation => Ok(state),
             _ => Err(HandleFault::Stale),
         }
@@ -290,6 +298,21 @@ impl HandleTable {
             Slot::Live { state, .. } => Ok(state),
             _ => Err(HandleFault::Stale),
         }
+    }
+
+    /// The current occupancy count (see [`HandleTable::release_if_issued_since`]).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Releases `h` only if it is live and was issued after occupancy count `since` (i.e. by the current native
+    /// call); a pre-existing handle — one the program may still hold — is never freed here. Returns whether it freed.
+    pub(crate) fn release_if_issued_since(&mut self, h: Handle, since: u64) -> bool {
+        let fresh = matches!(
+            self.slots.get(h.slot as usize),
+            Some(Slot::Live { ty, generation, epoch, .. }) if *ty == h.ty && *generation == h.generation && *epoch > since
+        );
+        fresh && self.release(h).is_ok()
     }
 
     /// The number of slots currently live (for tests and measurements).

@@ -1,4 +1,4 @@
-//! The format-v6 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
+//! The format-v7 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
 //! public conformance programs, compiled with the production pipeline and encoded. Generation is
 //! deterministic (the compiler is), so the corpus is reproduced from source instead of being stored as
 //! binary files. Shared by the `fuzz_seeds` example (which writes the files) and its integration test.
@@ -66,13 +66,13 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Seed file name for a program path: `v6_<file stem>.bc`.
+/// Seed file name for a program path: `v7_<file stem>.bc`.
 pub fn seed_name(program: &str) -> String {
     let stem = Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .expect("program path has a UTF-8 file stem");
-    format!("v6_{stem}.bc")
+    format!("v7_{stem}.bc")
 }
 
 /// Compiles one program to encoded bytecode. The module is named by its file name only, so the bytes do
@@ -238,7 +238,7 @@ fn shared_closed_dag() -> BytecodeModule {
     m
 }
 
-/// The malformed and boundary families of the v6 corpus, with their required outcome.
+/// The malformed and boundary families of the v7 corpus, with their required outcome.
 pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
     let ret = Instr::Return { src: None };
     let load = Instr::LoadConst {
@@ -556,6 +556,58 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         Expect::Verify("none"),
     ));
     out.extend(v6_families());
+    // v7 calling convention: a read of a caller register at or above a call's argument window base after the call is
+    // rejected (the callee's window overlapped it); the call's result register and registers below the base are not.
+    let callee = func(
+        "g",
+        vec![int()],
+        int(),
+        1,
+        vec![Instr::Return { src: Some(Reg(0)) }],
+    );
+    let call = |dst: u32| Instr::Call {
+        func: FuncIdx(1),
+        base: Reg(1),
+        argc: 1,
+        dst: Reg(dst),
+        targs: vec![],
+    };
+    let k = |r: u32| Instr::LoadConst {
+        dst: Reg(r),
+        k: ConstIdx(0),
+    };
+    let mut after_call = module(vec![
+        main_with(
+            vec![
+                k(0),
+                k(1),
+                k(2),
+                call(0),
+                Instr::Return { src: Some(Reg(2)) },
+            ],
+            3,
+        ),
+        callee.clone(),
+    ]);
+    after_call.functions[0].ret_ty = int();
+    out.push((
+        "read_after_call_window",
+        enc(&after_call),
+        Expect::Verify("ReadAfterCallWindow"),
+    ));
+    let mut result_and_below = module(vec![
+        main_with(
+            vec![k(0), k(1), call(2), Instr::Return { src: Some(Reg(2)) }],
+            3,
+        ),
+        callee,
+    ]);
+    result_and_below.functions[0].ret_ty = int();
+    out.push((
+        "call_result_in_window_is_valid",
+        enc(&result_and_below),
+        Expect::Verify("none"),
+    ));
     // Executable admission (application entry): a generic plain `main` and two plain `main` functions verify (the
     // verifier requires no entry point) and are refused before execution.
     let mut generic_main = main_with(vec![ret.clone()], 1);
@@ -574,7 +626,7 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         Expect::Run("AmbiguousEntryPoint"),
     ));
     out.into_iter()
-        .map(|(n, b, e)| (format!("v6m_{n}.bc"), b, e))
+        .map(|(n, b, e)| (format!("v7m_{n}.bc"), b, e))
         .collect()
 }
 

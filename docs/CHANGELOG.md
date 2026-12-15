@@ -8,6 +8,63 @@
 
 ### Changed (A8 performance and resource limits)
 
+- **VM register storage.** The frames of a run keep their registers in one storage, each frame a contiguous window,
+  instead of a register vector per frame: a call no longer allocates its frame's registers (or an argument list). The
+  storage grows by an explicit capped policy (never above `max_total_registers` slots of requested capacity, at most
+  1.5 times the limit transiently while one growth copies) and is reclaimed as frames return (hysteresis) and freed at
+  the end of the run. A growth the host refuses is the new controlled runtime error `RegisterStorageUnavailable`.
+  Library compatibility: `Frame`'s constructor, fields and register methods, and `ExecState`'s constructors, `push`,
+  fields and frame access are no longer public (frames are reached through the interpreter); `ExecState::admit_frame`
+  now returns the admitted aggregate, and `ExecState::active_registers()`, `storage_stats()` (active registers,
+  physical slots, capacity, growths, shrinks, refused shrinks, frame-record capacity and shrinks) and `depth()` are
+  provided. `StorageStats::physical` may exceed `StorageStats::active`: after a fast return the storage may keep a tail
+  above the active frames that owns nothing (trimmed when a frame is pushed at the storage's end, at a shrink, or on
+  idle reclamation); it never exceeds `max_total_registers`. Frame records (40 bytes each on 64-bit targets, plus an
+  auxiliary entry for generic, indirect or cleanup activations) grow fallibly too: a refused growth is the new
+  controlled runtime error `CallStackUnavailable` (`VmError` gains two variants for these).
+- **Fewer copies around calls.** An argument computed by an instruction is written directly into the call's argument
+  slot, and the result of a direct or native call assigned to a variable is written directly into it, instead of going
+  through a temporary register and a copy. Frame sizes are unchanged; programs execute fewer instructions, so a
+  program may need fewer steps under `--max-steps` (never more) and a program slightly above the per-program
+  instruction limit may now be accepted. The instruction position shown in runtime error messages (`function N instr
+  M`) can change accordingly.
+- **Generic calls.** The type environment and parameter types a generic call site resolves, and the return type of a
+  generic activation, are kept for the run in a fixed 64-entry table and reused when the same site runs under the same
+  environment; the resolution work is still charged to a finite step budget exactly as before. Only sites whose environments and parameter lists have at most 16 items are kept (larger ones are resolved every time), so the table retains at most 34,304 bytes on 64-bit targets; it is allocated fallibly (a refused allocation only disables the reuse) and released when the run ends.
+- **Bytecode format v7: overlapping call windows.** `BYTECODE_FORMAT_VERSION` is now 7. The byte layout and
+  instruction set are v6's; the calling convention changes: the register window of a `Call`/`CallIndirect` callee
+  starts at the caller's argument window (`base`), so arguments are passed in place instead of copied. After such a
+  call every caller register at or above `base` except the call's result register is invalidated until written again,
+  and the verifier rejects a read of one with the new `VerifyError::ReadAfterCallWindow { func, pc, reg }`; its
+  analysis is charged to the existing `max_fixpoint_work` and `max_state_entries` budgets. `CallNative` is unaffected.
+  v6 modules are rejected (`UnsupportedVersion`), never reinterpreted.
+- **Decoder admission.** The decoder admits a module's **total** instruction count against the supported module-wide
+  cap (2^22) before allocating each function's code (`LimitExceeded { what: "total instructions" }`), and reserves a
+  function's code storage only for as many instructions as the remaining input can hold, so a short input declaring a
+  long function no longer reserves storage out of proportion to it. A host refusal of that reservation is the new
+  `DecodeError::StorageUnavailable { what }` (a resource failure, not a format or limit error); `DecodeError` is not
+  `#[non_exhaustive]`, so exhaustive matches on it must handle the new variant.
+- **Per-run object heap.** Strings, records and enums, cells, closures and `Error` values live in a per-run heap with
+  explicit reference counts, reached through private handles; `Value` is 16 bytes and no longer `Clone`, and its heap
+  variants are replaced by `Value::Obj` (the public `heap` module with `Obj`, `ObjId` and `WeakObj`, and `Composite`,
+  `FuncValue`, `EqBudget` and `structural_eq`, are no longer public; plain function values are `PlainFunc`). `Limits`
+  gains `max_objects` (live objects), `max_heap_bytes` (object payload bytes, charged by allocated capacity) and
+  `max_decoded_bytes` (per-run decoded program data: the internal instruction stream, reference-register sets and
+  constant table, charged before each is built), all unbounded by default. `VmError` gains `HeapStorageUnavailable`,
+  `ObjectLimitExceeded`, `HeapBytesExceeded`, `DecodedBytesExceeded` and `HeapIdentityExhausted` (resource limits) and
+  `HeapIntegrity` (integrity); `NativeFailure` gains `HeapObjectLimit`, `HeapBytes`, `HeapStorage` and `HeapIntegrity`.
+- **Native-call context.** `NativeCtx`'s fields are no longer public; native implementations reach the output, handle
+  table, limits, step counter and heap only through crate-internal accessors, and construct results only through
+  typed constructors validated against the native's declared return type. A resource handle issued during a native
+  call whose result is then refused (a return-contract or allocation failure) is released at once; handles that
+  existed before the call (for example an argument echoed back) are left alone.
+- **Fast call and return paths.** Ordinary direct calls and returns run inside the interpreter's simple-instruction
+  loop, and frequent instruction pairs are fused at load time into internal superinstructions (each part keeps its own
+  step, error location and effects). The verifier records positive evidence for call and return boundaries whose type
+  comparisons it proves (`Verified::boundary_proven`, experimental); in release builds the interpreter omits those
+  runtime comparisons. Debug builds, and release builds with the `shadow-evidence` cargo feature of `pura-vm`, still
+  run them and panic on any disagreement. Program output, error codes and messages, and step accounting are unchanged
+  by these paths.
 - **Execution policy.** Programs run in **ordinary** execution by default: there is no longer a cumulative limit on
   the number of instructions (it was 100,000,000 steps), so long-running programs run to completion. Every other VM
   limit still applies. A finite budget is requested with `pura run --max-steps N` (0 to 2^62); exhausting it stops

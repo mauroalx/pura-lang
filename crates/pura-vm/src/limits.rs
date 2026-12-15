@@ -18,8 +18,8 @@
 //!
 //! **Validation.** [`Limits::validate`] checks every limit against its supported range before anything executes
 //! (out of range is `VmError::UnsupportedLimit`, never clamped). The supported ceilings are admission ceilings,
-//! derived from the memory each unit can hold (a register slot is 32 bytes, a frame record 104 bytes on 64-bit
-//! targets); the defaults are provisional admission defaults, revisable with evidence.
+//! derived from the memory each unit can hold (a register slot is 32 bytes, a frame record 40 bytes on 64-bit
+//! targets, plus one auxiliary entry for a generic, indirect or cleanup activation); the defaults are provisional admission defaults, revisable with evidence.
 
 /// The largest finite step budget. Every single step charge is at most 2^32 (argument windows, type arguments,
 /// captures, `ceil(units / 64)` of a comparison bounded by `max_eq_work`, an error's weight), so with budgets at most
@@ -72,8 +72,8 @@ impl StepPolicy {
 
 /// Supported ceiling of `max_total_registers`: 2^27 register slots (4 GiB at 32 bytes per slot).
 pub const MAX_SUPPORTED_TOTAL_REGISTERS: u64 = 1 << 27;
-/// Supported ceiling of `max_call_depth`: 2^22 frames (about 416 MiB of frame records at 104 bytes each; their
-/// registers are bounded separately by `max_total_registers`).
+/// Supported ceiling of `max_call_depth`: 2^22 frames (about 160 MiB of frame records at 40 bytes each, plus
+/// auxiliary entries; their registers are bounded separately by `max_total_registers`).
 pub const MAX_SUPPORTED_CALL_DEPTH: u32 = 1 << 22;
 /// Supported ceiling of `max_eq_work` and `max_resolve_work`: 2^26 work units per operation (an equality worklist
 /// entry is 16 bytes, so at most 1 GiB of auxiliary memory per comparison).
@@ -115,6 +115,15 @@ pub struct Limits {
     pub max_report_secondaries: u32,
     /// Slots of the run's native handle table (v6). `0..=1,048,576` (`0` makes every acquisition exhaust).
     pub max_handle_slots: u32,
+    /// Maximum live heap objects. Default `u32::MAX` (unbounded in practice; only host memory bounds it): a finite
+    /// value is an opt-in admission limit (`VmError::ObjectLimitExceeded`).
+    pub max_objects: u32,
+    /// Maximum heap payload bytes, charged by allocated capacity. Default `u64::MAX` (unbounded).
+    pub max_heap_bytes: u64,
+    /// Maximum bytes of per-run decoded program data (the run's internal instruction stream, reference-register sets
+    /// and constant table), charged before each is built (`VmError::DecodedBytesExceeded`). Default `u64::MAX`
+    /// (unbounded: the default refuses no program).
+    pub max_decoded_bytes: u64,
 }
 
 /// Supported ceilings of the v6 VM limits (configuration above them is refused before execution, never clamped).
@@ -143,6 +152,9 @@ impl Default for Limits {
             max_error_weight: 4096,
             max_report_secondaries: 64,
             max_handle_slots: 65_536,
+            max_objects: u32::MAX,
+            max_heap_bytes: u64::MAX,
+            max_decoded_bytes: u64::MAX,
         }
     }
 }

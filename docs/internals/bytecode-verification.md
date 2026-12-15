@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
 composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
 (module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
-The only accepted format is v4; v1–v3 are rejected by the decoder (`UnsupportedVersion`).
+The only accepted format is v7; v1–v6 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -401,6 +401,64 @@ closure-generated instances.
   confinement check reads the serialized closed table, so it runs after that table is structurally validated.
 - **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the
   instance can never be obtained, copied or called except by running its entry.
+
+## Call windows (format v7)
+
+v7 calls overlap the callee's register window with the caller's argument window (see the instruction set). The
+**call-window rule** runs per function after its structural and type analysis and rejects any reachable read of a
+register a call invalidated: `ReadAfterCallWindow { func, pc, reg }`.
+
+- **Analysis.** A forward must-analysis by basic blocks (like the type dataflow): a state is kept only at block
+  leaders. The state is `(floor, revived)`: valid registers are those below `floor` (a 64-bit value; `2^32` before any
+  call, above every register index, so register `u32::MAX` needs no sentinel) plus the sorted `revived` registers (each
+  at or above the floor, each written by some instruction). A `Call`/`CallIndirect` with base `b` lowers the floor to
+  `min(floor, b)` and drops the revived registers `>= b`; a definition at or above the floor revives its register (the
+  call's own result included). A join keeps exactly the registers valid on both sides. The valid set at each leader only
+  shrinks, so the worklist terminates. The state's size depends on the number of distinct defined registers, never on
+  `num_registers`.
+- **Structural sharing.** Stored revived sets are views over immutable vectors in one per-function arena — a sorted base
+  prefix plus a short tail above it — so adopting a state into a successor and starting a block cost `O(1)`; a block
+  copies nothing until it changes the set. A call that removes registers shortens the view; a new register above the set
+  is appended to an owned tail (a shared tail is copied on its first change); a register inside the set rebuilds the set
+  into a new base; at the end of a block an owned tail is stored, or flattened with the prefix once it exceeds 32
+  entries — the same chain-then-flatten policy as the type dataflow's `RegMap`, so the rule has its cost class (in
+  particular, chains of guard blocks under a large post-call state cost linear work, not blocks × locals).
+- **Work** is charged to the **module-wide** `max_fixpoint_work` counter shared with the fixpoint and the read/type pass,
+  before the work: `1` per instruction for the leader pass; `1` per block visit; per instruction `1`, per read
+  `1 + ceil(log2(len + 1))`, per call and per revived definition `1 + ceil(log2(len + 1))`; one unit per element copied
+  (a shared tail before its first change, a stored tail, a flattening, a rebuild); per block-end successor `1`
+  (adoption, shared) or `1 + 2 * in + out` (join: merge and comparison). The limit is not raised; a module whose existing
+  analyses already use nearly the whole budget can be refused by this rule's share (`call-window analysis work`).
+- **State** is counted per function against `max_state_entries`, in the same unit as the dataflow (one register entry's
+  size), from the bytes of the capacity reserved: the per-instruction tables up front; every vector stored in the arena
+  (tails, flattened and rebuilt bases, join results) and the arena's spine, cumulatively — the arena never frees, so the
+  count is exactly what the rule holds; the block's owned tail and a join's or rebuild's buffer, which coexist, checked
+  on top before they are allocated. Any excess
+  capacity the allocator reports beyond the request is charged too.
+- **Allocation.** Every reservation is fallible and exact; a failure is the controlled
+  `ResourceLimitExceeded { what: "call-window analysis allocation" }`. Operand and successor lists are visited without
+  allocating.
+
+## Positive boundary evidence (experimental)
+
+During the read/type pass the verifier records **positive evidence** for a call or return boundary whose runtime type
+comparison it has proven to hold on every execution: a direct `Call` without type arguments, from a non-generic
+function to a non-generic function, where every argument's static type is exactly the callee's closed parameter type;
+a `CallIndirect` whose every argument's static type is exactly the corresponding parameter type of the callee
+register's static function type (argument initialization and arity are verified for it as well); and a `Return` of a
+non-generic function whose returned value's static type is exactly its closed return type. The evidence is one flat
+bitset over every instruction of the module (bit `start(f) + pc`), allocated once, exactly and
+fallibly, charged to the module-wide work budget, stored in the `Verified` witness of that exact module and never
+mutated. An executor may omit **only the type comparison** of a direct call or return whose bit is set (for a
+`CallIndirect`, also the argument initialization and arity checks against the static function type; the callee value's
+callability, kind and signature identity are still checked at runtime). A load-time-proven direct call may also omit
+the runtime argument initialization check, which the verifier's ordinary rules already prove for every call. Admission,
+charging and cleanup checks always run; an absent, out-of-range or unset coordinate means "check". The
+evidence relies on the deep typing of values produced outside the verified code (natives' results and entry
+arguments, checked at runtime only at their top-level type): that is a stated trust assumption on in-crate natives and
+the entry, not a verified property. A shadow mode (debug builds; feature `shadow-evidence`) runs the omitted
+comparisons and panics on disagreement. Evidence is keyed by instruction position: any post-verification code
+transformation would invalidate it.
 
 ## Known gaps (documented, not silent)
 

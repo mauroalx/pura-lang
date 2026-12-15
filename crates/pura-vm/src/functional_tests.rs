@@ -10,14 +10,11 @@
 
 #![cfg(test)]
 
-use std::rc::Rc;
-
 use pura_bytecode::{verify, BytecodeModule, FuncIdx, ValTy};
 use pura_compile::{evaluate_consts, lower_module};
 use pura_parser::parse_source;
 use pura_sema::analyze;
 
-use crate::exec::execute;
 use crate::{Limits, NativeHost, Value, VmError};
 
 /// Compiles source to a verified-ready module (panics on any compile diagnostic).
@@ -62,7 +59,7 @@ fn call(src: &str, name: &str, args: &[Value]) -> Result<Value, VmError> {
     let reg = host.registry();
     let v = verify(&m, &reg).expect("verifies");
     let mut out = std::io::sink();
-    execute(
+    crate::exec::execute_value(
         &v,
         &host,
         func_index(&m, name),
@@ -296,14 +293,16 @@ fn tampered_argument_type_is_caught_at_entry_boundary() {
     // value is rejected *before* the body runs — it can no longer slip through `Move`/`Return` to be
     // caught only by a later typed operation (the C13 / KL-0014 closure).
     let src = "fn f(a: Int) -> Int { return a + 1 }\nfn main() {}";
-    let err = call(src, "f", &[Value::Str(Rc::from("not an int"))]).unwrap_err();
+    // A host can pass only inline values into a run (heap values exist only inside one); a wrong inline type
+    // exercises the same entry boundary a host string used to.
+    let err = call(src, "f", &[Value::Bool(true)]).unwrap_err();
     assert!(
         matches!(
             err,
             VmError::ArgTypeMismatch {
                 arg: 0,
                 expected: ValTy::Int,
-                found: ValTy::Str,
+                found: ValTy::Bool,
                 ..
             }
         ),
@@ -323,13 +322,13 @@ fn pass_through_identity_rejects_incompatible_argument_at_boundary() {
         Value::Int(42)
     );
     // A String argument is rejected at the boundary, not silently returned.
-    let err = call(src, "identity", &[Value::Str(Rc::from("x"))]).unwrap_err();
+    let err = call(src, "identity", &[Value::Float(1.5)]).unwrap_err();
     assert!(
         matches!(
             err,
             VmError::ArgTypeMismatch {
                 expected: ValTy::Int,
-                found: ValTy::Str,
+                found: ValTy::Float,
                 ..
             }
         ),
@@ -353,7 +352,7 @@ fn deep_recursion_hits_the_vm_call_depth_limit_not_the_host_stack() {
         ..Limits::default()
     };
     let mut out = std::io::sink();
-    let err = execute(
+    let err = crate::exec::execute_value(
         &v,
         &host,
         func_index(&m, "down"),
@@ -858,4 +857,392 @@ fn print_total_work_limit_is_exact_through_the_pipeline() {
         "{err:?}"
     );
     assert_eq!(out, "");
+}
+
+// ---- call protocol: argument transfer, admission boundaries, exact reference counts -------------------
+
+/// Runs `name(args)` of `src` under `limits`, output discarded.
+fn call_with(src: &str, name: &str, args: &[Value], limits: &Limits) -> Result<Value, VmError> {
+    let m = compile(src);
+    let host = host_for(&m);
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let mut out = std::io::sink();
+    crate::exec::execute_value(&v, &host, func_index(&m, name), args, &mut out, limits)
+}
+
+const DOWN: &str = "fn down(n: Int) -> Int {\n    if n == 0 {\n        return 0\n    }\n    return down(n - 1) + 1\n}\nfn main() {}";
+
+#[test]
+fn call_depth_is_admitted_exactly_at_the_limit() {
+    // down(10) holds 11 frames at its deepest (down(10) .. down(0)): a depth limit of 11 runs it, 10 refuses the call
+    // that would be the 11th frame.
+    let at = |d: u32| {
+        call_with(
+            DOWN,
+            "down",
+            &[Value::Int(10)],
+            &Limits {
+                max_call_depth: d,
+                ..Limits::default()
+            },
+        )
+    };
+    assert_eq!(at(11), Ok(Value::Int(10)));
+    assert_eq!(at(12), Ok(Value::Int(10)));
+    assert_eq!(at(10), Err(VmError::CallDepthExceeded { max: 10 }));
+}
+
+#[test]
+fn aggregate_registers_are_admitted_exactly_at_the_limit() {
+    // Each activation of `down` holds the same number of registers; 11 activations need 11 times that many.
+    let m = compile(DOWN);
+    let per = m.functions[func_index(&m, "down").0 as usize].num_registers as u64;
+    let at = |t: u64| {
+        call_with(
+            DOWN,
+            "down",
+            &[Value::Int(10)],
+            &Limits {
+                max_total_registers: t,
+                max_frame_registers: per as u32,
+                ..Limits::default()
+            },
+        )
+    };
+    assert_eq!(at(11 * per), Ok(Value::Int(10)));
+    assert_eq!(
+        at(11 * per - 1),
+        Err(VmError::TotalFrameRegistersExceeded { max: 11 * per - 1 })
+    );
+}
+
+#[test]
+fn arguments_of_every_arity_reach_the_callee_in_order() {
+    let src = "fn a0() -> Int {\n    return 7\n}\n\
+fn a1(a: Int) -> Int {\n    return a\n}\n\
+fn a3(a: Int, b: Float, c: Bool) -> Int {\n    if c {\n        return a * 10\n    }\n    return a\n}\n\
+fn a6(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {\n    return a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f\n}\n\
+fn s2(a: String, b: String) -> String {\n    return b\n}\n\
+fn all() -> Int {\n    return a0() + a1(5) + a3(2, 1.5, true) + a6(1, 2, 3, 4, 5, 6)\n}\nfn main() {}";
+    assert_eq!(call(src, "all", &[]), Ok(Value::Int(7 + 5 + 20 + 123456)));
+    // Strings are run-heap objects (only inline values cross the run boundary), so the program builds them and checks
+    // the result itself.
+    let src2 = format!("{src}\nfn check() -> Bool {{\n    return s2(\"x\", \"y\") == \"y\"\n}}");
+    assert_eq!(call(&src2, "check", &[]), Ok(Value::Bool(true)));
+    assert_eq!(crate::exec::test_hooks::last_live(), 0);
+}
+
+#[test]
+fn calls_retain_and_release_argument_references_exactly() {
+    // A string passed through calls: while the call runs each frame holding it retains it; when the call returns,
+    // every callee frame and argument copy is released — only the caller's references and the returned value remain.
+    let src = "fn keep(s: String) -> String {\n    return pass(s)\n}\n\
+fn pass(s: String) -> String {\n    return s\n}\n\
+fn drop_it(s: String, n: Int) -> Int {\n    return n + 1\n}\nfn main() {}";
+    // The string is a run-heap object built by the program; after each run's teardown no object is left live.
+    let src2 = format!(
+        "{src}\nfn t_drop() -> Int {{\n    return drop_it(\"held\", 1)\n}}\nfn t_keep() -> Bool {{\n    let r = keep(\"held\")\n    return r == \"held\"\n}}"
+    );
+    assert_eq!(call(&src2, "t_drop", &[]), Ok(Value::Int(2)));
+    assert_eq!(crate::exec::test_hooks::last_live(), 0);
+    assert_eq!(call(&src2, "t_keep", &[]), Ok(Value::Bool(true)));
+    assert_eq!(crate::exec::test_hooks::last_live(), 0);
+}
+
+#[test]
+fn arguments_passed_by_an_inner_call_are_released_exactly() {
+    // The string reaches `drop_it` and `pass` through calls made by Pura code (not as entry arguments), so each
+    // transfer goes through the call protocol; after the run only the test's own reference (and a returned value)
+    // remains.
+    let src = "fn drop_it(s: String, n: Int) -> Int {\n    return n + 1\n}\n\
+fn pass(s: String) -> String {\n    return s\n}\n\
+fn outer_drop(s: String) -> Int {\n    return drop_it(s, 1) + drop_it(s, 2)\n}\n\
+fn outer_keep(s: String) -> String {\n    return pass(pass(s))\n}\n\
+fn mixed(a: Int, b: Float, c: Bool) -> Float {\n    if c {\n        return b * 2.0\n    }\n    return b\n}\n\
+fn call_mixed() -> Float {\n    return mixed(3, 1.25, true) + mixed(4, 0.5, false)\n}\nfn main() {}";
+    let src2 = format!(
+        "{src}\nfn t_drop() -> Int {{\n    return outer_drop(\"held\")\n}}\nfn t_keep() -> Bool {{\n    return outer_keep(\"held\") == \"held\"\n}}"
+    );
+    assert_eq!(call(&src2, "t_drop", &[]), Ok(Value::Int(5)));
+    assert_eq!(crate::exec::test_hooks::last_live(), 0);
+    assert_eq!(call(&src2, "t_keep", &[]), Ok(Value::Bool(true)));
+    assert_eq!(crate::exec::test_hooks::last_live(), 0);
+    assert_eq!(call(src, "call_mixed", &[]), Ok(Value::Float(3.0)));
+}
+
+#[test]
+fn a_returned_frame_releases_its_registers_before_the_next_call() {
+    // Two sequential calls: at the exact aggregate limit (the caller's registers plus one callee frame) both run,
+    // because the first callee's registers are released when it returns; one register less refuses the first call.
+    let src = "fn f(n: Int) -> Int {\n    return n + 1\n}\nfn twice() -> Int {\n    return f(1) + f(2)\n}\nfn main() {}";
+    let m = compile(src);
+    let regs = |name: &str| m.functions[func_index(&m, name).0 as usize].num_registers as u64;
+    let total = regs("twice") + regs("f");
+    let frame = regs("twice").max(regs("f")) as u32;
+    let at = |t: u64| {
+        call_with(
+            src,
+            "twice",
+            &[],
+            &Limits {
+                max_total_registers: t,
+                max_frame_registers: frame,
+                ..Limits::default()
+            },
+        )
+    };
+    assert_eq!(at(total), Ok(Value::Int(5)));
+    assert_eq!(
+        at(total - 1),
+        Err(VmError::TotalFrameRegistersExceeded { max: total - 1 })
+    );
+}
+
+#[test]
+fn indirect_calls_transfer_arguments_and_captures_exactly() {
+    // A closure called through a function value: its arguments arrive in order, and a captured string is released
+    // with the closure when the run ends.
+    let src = "fn order() -> Int {\n    let g = fn(a: Int, b: Int, c: Int) -> Int {\n        return a * 100 + b * 10 + c\n    }\n    return g(3, 4, 5)\n}\n\
+fn capture(s: String) -> Int {\n    let g = fn(n: Int) -> String {\n        return s\n    }\n    let r = g(1)\n    return 7\n}\nfn main() {}";
+    assert_eq!(call(src, "order", &[]), Ok(Value::Int(345)));
+    let src2 = format!("{src}\nfn t() -> Int {{\n    return capture(\"captured\")\n}}");
+    assert_eq!(call(&src2, "t", &[]), Ok(Value::Int(7)));
+    assert_eq!(
+        crate::exec::test_hooks::last_live(),
+        0,
+        "the captured string was released with the closure"
+    );
+}
+
+// ---- Generic-site table: a hit is charged exactly the resolution work of a miss ----
+
+/// Runs `main` of `src` under a finite step budget, with or without the generic-site table; returns the outcome and the
+/// number of table hits.
+fn run_budgeted(src: &str, budget: u64, cache: bool) -> (Result<Value, VmError>, (u64, u64)) {
+    let (r, hits, _) = run_budgeted_out(src, budget, cache);
+    (r, hits)
+}
+
+/// As [`run_budgeted`], also returning the program's output.
+fn run_budgeted_out(
+    src: &str,
+    budget: u64,
+    cache: bool,
+) -> (Result<Value, VmError>, (u64, u64), Vec<u8>) {
+    use crate::frame::{NO_SITE_CACHE, SITE_HITS};
+    let m = compile(src);
+    let host = host_for(&m);
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let limits = Limits {
+        steps: crate::StepPolicy::finite(budget).expect("budget"),
+        ..Limits::default()
+    };
+    NO_SITE_CACHE.with(|c| c.set(!cache));
+    SITE_HITS.with(|c| c.set((0, 0)));
+    let mut out = Vec::new();
+    let r = crate::exec::run(&v, &host, &mut out, &limits);
+    NO_SITE_CACHE.with(|c| c.set(false));
+    (r, SITE_HITS.with(std::cell::Cell::get), out)
+}
+
+/// The least step budget with which `main` of `src` succeeds without the table, found by search independently of it,
+/// then the boundary with the table: limit - 1 fails with the budget error, limit and limit + 1 succeed, and every
+/// budget in a window below the limit agrees with the run without the table. Returns the hits (calls, returns) at the limit.
+fn assert_same_budget_boundary(src: &str) -> (u64, u64) {
+    let ok = |b: u64| run_budgeted(src, b, false).0.is_ok();
+    let (mut lo, mut hi) = (1u64, 1u64 << 20);
+    assert!(ok(hi));
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if ok(mid) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let least = lo;
+    assert!(matches!(
+        run_budgeted(src, least - 1, false).0,
+        Err(VmError::StepBudgetExceeded { .. })
+    ));
+    let (r, hits) = run_budgeted(src, least, true);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(run_budgeted(src, least + 1, true).0.is_ok());
+    assert!(matches!(
+        run_budgeted(src, least - 1, true).0,
+        Err(VmError::StepBudgetExceeded { .. })
+    ));
+    // Every budget in a window below the limit stops at the same point: same outcome and same output (the programs
+    // print between a generic call and its return, so charge moved from one to the other is visible).
+    for b in least.saturating_sub(60)..least {
+        let (rt, _, ot) = run_budgeted_out(src, b, true);
+        let (rf, _, of) = run_budgeted_out(src, b, false);
+        assert_eq!(format!("{rt:?}"), format!("{rf:?}"), "budget {b}");
+        assert_eq!(ot, of, "budget {b}: output");
+    }
+    hits
+}
+
+#[test]
+fn generic_return_site_hits_are_charged_exactly_like_misses() {
+    // One generic call site and its return repeat under one environment: both hit. The callee prints between the
+    // call and the return.
+    let src = "fn id<T>(x: T) -> T {
+    print(\"c\")
+    return x
+}
+fn main() {
+    var i = 0
+    var s = 0
+    while i < 12 {
+        s = s + id::<Int>(i)
+        i = i + 1
+    }
+}
+";
+    let (calls, returns) = assert_same_budget_boundary(src);
+    assert!(
+        calls >= 10 && returns >= 10,
+        "both kinds hit ({calls}, {returns})"
+    );
+}
+
+#[test]
+fn generic_site_hits_are_charged_exactly_like_misses() {
+    // The same generic call sites run under the same environment many times (hits), under two environments
+    // (misses), and nested.
+    let src = "record Box<T> { v: T }
+fn id<T>(x: T) -> T {
+    return x
+}
+fn wrap<U>(u: U) -> Box<U> {
+    return Box { v: id::<U>(u) }
+}
+fn main() {
+    var i = 0
+    var s = 0
+    while i < 12 {
+        s = s + id::<Int>(i) + wrap::<Int>(1).v
+        let t = wrap::<String>(\"x\").v
+        i = i + 1
+    }
+}
+";
+    let (calls, _) = assert_same_budget_boundary(src);
+    assert!(calls > 20, "the table is exercised ({calls} call hits)");
+}
+
+#[test]
+fn registers_reused_across_owning_and_scalar_types_unwind_and_run_cleanups_like_the_reference() {
+    // Registers alternate between strings, records, closures (capturing a string), generic results and scalars in a
+    // loop; cleanups print owning values; the run ends with a controlled panic whose unwinding runs them. The output
+    // and the error are those of the earlier interpreter (recorded with it). An equivalence test of
+    // observable behaviour; exact release of references is checked by the frame tests (`representation` module).
+    let src = "record P { s: String, n: Int }
+fn id<T>(x: T) -> T {
+    return x
+}
+fn div(a: Int, b: Int) -> Int {
+    return a / b
+}
+fn main() {
+    var i = 0
+    var t = \"\"
+    var k = 0
+    let tag = \"c\"
+    let f = fn(n: Int) -> String { return tag }
+    while i < 3 {
+        let p = P { s: id::<String>(\"r\"), n: i }
+        t = f(i)
+        k = k + p.n + id::<Int>(i)
+        defer print(p.s)
+        i = i + 1
+    }
+    print(t)
+    print(k)
+    defer print(tag)
+    print(div(k, i - 3))
+}
+";
+    let (r, _, out) = run_budgeted_out(src, 1 << 40, true);
+    let out = String::from_utf8(out).unwrap();
+    // Each loop iteration's cleanup runs at the end of that iteration's block ("r" three times), then the panic's
+    // unwinding runs `main`'s cleanup ("c"). Same output and error as the earlier interpreter.
+    assert_eq!(
+        out, "r\nr\nr\nc\n6\nc\n",
+        "output before and during unwinding"
+    );
+    assert_eq!(r, Err(VmError::DivByZero { func: 0, pc: 0 }));
+}
+
+#[test]
+fn call_results_overwrite_the_register_holding_their_argument() {
+    // A call's result is written into the first register of its argument window or directly into the local it is
+    // assigned to (possibly the local an argument was copied from); either way the write replaces the argument value (a record, a string, a closure) the callee received; records rebuilt
+    // from fields of themselves; generic identity on closures. Output recorded from the earlier interpreter.
+    let src = r#"record Node { v: Int, next: Box }
+record Box { s: String, n: Int }
+fn id<T>(x: T) -> T {
+    return x
+}
+fn wrap(b: Box) -> Node {
+    return Node { v: b.n, next: b }
+}
+fn main() {
+    var i = 0
+    var b = Box { s: "a", n: 0 }
+    var t = "x"
+    var c = fn(n: Int) -> String { return "k" }
+    while i < 4 {
+        b = wrap(b).next
+        b = Box { s: b.s, n: b.n + i }
+        t = id::<String>(t)
+        let k = c(i)
+        c = id::<fn(Int) -> String>(c)
+        i = i + 1
+    }
+    print(b.s)
+    print(b.n)
+    print(t)
+    print(c(0))
+}
+"#;
+    // The premise: the compiled program has calls whose result is written over a register holding one of their
+    // arguments — their window's first register (`dst == base`), or the register the argument was copied from (a call
+    // result written directly into the local it was called with, `t = id(t)`); at least one of the latter, so the
+    // direct write of call results is exercised.
+    let m = compile(src);
+    let mut reused = 0;
+    let mut direct = 0;
+    for f in &m.functions {
+        for (i, ins) in f.code.iter().enumerate() {
+            if let pura_bytecode::Instr::Call {
+                base, dst, argc, ..
+            } = ins
+            {
+                let copied_from_dst = f.code[..i].iter().rev().take(usize::from(*argc)).any(|p| {
+                    matches!(p, pura_bytecode::Instr::Move { dst: d, src } if src == dst && d.0 >= base.0)
+                });
+                if base == dst || copied_from_dst {
+                    reused += 1;
+                }
+                if copied_from_dst && base != dst {
+                    direct += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        reused >= 3,
+        "calls writing over an argument's register: {reused}"
+    );
+    assert!(
+        direct >= 1,
+        "call results written directly over their argument's local: {direct}"
+    );
+    let (r, _, out) = run_budgeted_out(src, 1 << 40, true);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(String::from_utf8(out).unwrap(), "a\n6\nx\nk\n");
 }

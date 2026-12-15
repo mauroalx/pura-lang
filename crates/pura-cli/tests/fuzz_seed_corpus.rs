@@ -1,13 +1,25 @@
-//! The format-v6 fuzz seed corpus (`examples/fuzz_seeds`) is generated deterministically from public
+//! The format-v7 fuzz seed corpus (`examples/fuzz_seeds`) is generated deterministically from public
 //! conformance programs, matches the tracked manifest, and exercises the v5 and v6 paths the bytecode fuzz
 //! targets need: generic definitions, applied instances, open-type tables, call type arguments, the
 //! value-polymorphic opcodes, verifier acceptance and rejection, and execution.
 
 #[path = "../examples/fuzz_seeds/corpus.rs"]
 mod corpus;
+mod sha256;
 
 use pura_bytecode::{decode, encode, verify, Instr, TypeRef};
 use pura_vm::{run, Limits, NativeHost};
+
+/// The `(digest, name)` entries of a `sha256sum`-format manifest.
+fn manifest_entries(rel: &str) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(corpus::repo_root().join(rel)).expect("manifest");
+    text.lines()
+        .map(|l| {
+            let (hash, name) = l.split_once("  ").expect("`<sha256>  <name>` lines");
+            (hash.to_string(), name.to_string())
+        })
+        .collect()
+}
 
 fn manifest_names(rel: &str) -> Vec<String> {
     let text = std::fs::read_to_string(corpus::repo_root().join(rel)).expect("manifest");
@@ -22,6 +34,72 @@ fn manifest_names(rel: &str) -> Vec<String> {
 }
 
 #[test]
+fn the_test_sha256_matches_the_fips_180_4_examples() {
+    assert_eq!(
+        sha256::hex_digest(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256::hex_digest(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256::hex_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    // The million-'a' vector (16,384 blocks; the length is a multiple of 64, so the padding takes a whole block).
+    assert_eq!(
+        sha256::hex_digest(&vec![b'a'; 1_000_000]),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+    // Padding boundaries (55 bytes: the length fits the same block; 56 and 63: an extra block; 64: a whole block),
+    // pinned against independently computed digests (Python hashlib) of zero-filled inputs.
+    for (n, want) in [
+        (
+            55,
+            "02779466cdec163811d078815c633f21901413081449002f24aa3e80f0b88ef7",
+        ),
+        (
+            56,
+            "d4817aa5497628e7c77e6b606107042bbba3130888c5f47a375e6179be789fbb",
+        ),
+        (
+            63,
+            "c7723fa1e0127975e49e62e753db53924c1bd84b8ac1ac08df78d09270f3d971",
+        ),
+        (
+            64,
+            "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b",
+        ),
+    ] {
+        assert_eq!(sha256::hex_digest(&vec![0u8; n]), want, "{n} zero bytes");
+    }
+}
+
+#[test]
+fn every_generated_seed_matches_its_manifest_digest() {
+    // The manifest's digests, not only its names, are checked automatically: a lowering change that alters a seed's
+    // bytes without regenerating the manifest fails here.
+    let generated = corpus::generate().expect("every corpus program compiles");
+    let manifest: std::collections::HashMap<String, String> =
+        manifest_entries("fuzz/seeds/v7-corpus.sha256")
+            .into_iter()
+            .map(|(h, n)| (n, h))
+            .collect();
+    assert_eq!(generated.len(), manifest.len());
+    for (name, bytes) in &generated {
+        let want = manifest
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} not in the manifest"));
+        assert_eq!(
+            &sha256::hex_digest(bytes),
+            want,
+            "{name}: regenerate fuzz/seeds/v7-corpus.sha256"
+        );
+    }
+}
+
+#[test]
 fn corpus_generation_is_deterministic_and_matches_the_manifest() {
     let first = corpus::generate().expect("every corpus program compiles");
     let second = corpus::generate().expect("every corpus program compiles");
@@ -31,7 +109,7 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
     sorted.sort();
     assert_eq!(
         sorted,
-        manifest_names("fuzz/seeds/v6-corpus.sha256"),
+        manifest_names("fuzz/seeds/v7-corpus.sha256"),
         "manifest lists exactly the generated seeds"
     );
     assert_eq!(
@@ -53,7 +131,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     let programs = corpus::generate()
         .unwrap()
         .into_iter()
-        .filter(|(n, _)| n.starts_with("v6_"));
+        .filter(|(n, _)| n.starts_with("v7_"));
     for (name, bytes) in programs {
         let m = decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode {e:?}"));
         assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
@@ -140,7 +218,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
         let reg = host.registry();
         match verify(&m, &reg) {
             Err(e) => {
-                assert_eq!(name, "v6_generic_prohibited_growth.bc", "{name}: {e}");
+                assert_eq!(name, "v7_generic_prohibited_growth.bc", "{name}: {e}");
                 rejected += 1;
             }
             Ok(v) => {
@@ -192,7 +270,7 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
     let host = NativeHost::conformance();
     let reg = host.registry();
     let seeds = corpus::malformed();
-    assert_eq!(seeds.len(), 27);
+    assert_eq!(seeds.len(), 29);
     for (name, bytes, expect) in seeds {
         match (decode(&bytes), expect) {
             (Err(e), corpus::Expect::Decode(want)) => {
@@ -220,8 +298,9 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
 
 /// The historical generated corpora are retained as rejection seeds, stored as hex text (`<seed>.bc.hex`,
 /// materialized with `xxd -r -p`; each original manifest lists the binary files): format v4 in
-/// `fuzz/seeds/v4-rejection/` and format v5 (the program seeds) in `fuzz/seeds/v5-rejection/`. The active
-/// pipeline accepts only v6, so every one of them stops at the version check with the exact found version.
+/// `fuzz/seeds/v4-rejection/`, format v5 (the program seeds) in `fuzz/seeds/v5-rejection/` and format v6 (the
+/// program seeds) in `fuzz/seeds/v6-rejection/`. The active pipeline accepts only v7, so every one of them stops at
+/// the version check with the exact found version (v6 modules are never reinterpreted under v7's calling convention).
 fn assert_retained_seeds_rejected(dir: &str, manifest: &str, version: u16, count: usize) {
     let dir = corpus::repo_root().join(dir);
     let mut names: Vec<String> = std::fs::read_dir(&dir)
@@ -232,6 +311,10 @@ fn assert_retained_seeds_rejected(dir: &str, manifest: &str, version: u16, count
         .collect();
     names.sort();
     assert_eq!(names, manifest_names(manifest));
+    let digests: std::collections::HashMap<String, String> = manifest_entries(manifest)
+        .into_iter()
+        .map(|(h, n)| (n, h))
+        .collect();
     assert_eq!(names.len(), count);
     let header = [b'P', b'U', b'R', b'b', version as u8, (version >> 8) as u8];
     for n in &names {
@@ -244,10 +327,15 @@ fn assert_retained_seeds_rejected(dir: &str, manifest: &str, version: u16, count
             .collect();
         assert_eq!(&bytes[..6], &header, "{n}: a format-v{version} header");
         assert_eq!(
+            Some(&sha256::hex_digest(&bytes)),
+            digests.get(n),
+            "{n}: the retained bytes match the manifest digest"
+        );
+        assert_eq!(
             decode(&bytes).unwrap_err(),
             pura_bytecode::DecodeError::UnsupportedVersion {
                 found: version,
-                expected: 6
+                expected: pura_bytecode::BYTECODE_FORMAT_VERSION
             },
             "{n}"
         );
@@ -261,6 +349,16 @@ fn retained_v4_seeds_are_rejected_by_version() {
         "fuzz/seeds/v4-rejection/v4-corpus.sha256",
         4,
         14,
+    );
+}
+
+#[test]
+fn retained_v6_seeds_are_rejected_by_version() {
+    assert_retained_seeds_rejected(
+        "fuzz/seeds/v6-rejection",
+        "fuzz/seeds/v6-rejection/v6-corpus.sha256",
+        6,
+        42,
     );
 }
 

@@ -290,6 +290,10 @@ pub enum VerifyError {
     InvalidFallthrough { func: u32, pc: u32 },
     /// A reachable instruction reads a register not initialized on every path reaching it.
     UseOfUninitializedRegister { func: u32, pc: u32, reg: u32 },
+    /// v7: a reachable instruction reads a caller register that a call on some path reaching it invalidated: after a
+    /// `Call` or `CallIndirect` with argument window base `b`, every register `>= b` is dead except the call's result
+    /// register, until redefined (overlapping register windows).
+    ReadAfterCallWindow { func: u32, pc: u32, reg: u32 },
     /// An operand has a statically known type incompatible with the instruction.
     TypeMismatch {
         func: u32,
@@ -638,6 +642,10 @@ impl fmt::Display for VerifyError {
                 f,
                 "function {func} instr {pc}: read of uninitialized register r{reg}"
             ),
+            E::ReadAfterCallWindow { func, pc, reg } => write!(
+                f,
+                "function {func} instr {pc}: read of register r{reg}, invalidated by a call's argument window"
+            ),
             E::TypeMismatch {
                 func,
                 pc,
@@ -858,6 +866,82 @@ type VerifiedParts = (
     Vec<Option<ValTy>>,
 );
 
+/// Positive boundary evidence of one verified module (experimental): a flat bitset, one bit per instruction.
+#[derive(Default, Debug)]
+struct BoundaryEvidence {
+    /// Bit index of each function's first instruction (prefix sums of the code lengths), plus the total at the end:
+    /// function `f`'s bits are `starts[f]..starts[f + 1]`.
+    starts: Vec<u64>,
+    /// One bit per instruction of the module.
+    bits: Vec<u64>,
+}
+
+impl BoundaryEvidence {
+    /// Allocates the bitset for `module` (all bits clear): charges one work unit per 64-bit word and per function to
+    /// the module-wide counter, then reserves both vectors exactly; a refusal or allocation failure is the controlled
+    /// resource error.
+    fn allocate(
+        &mut self,
+        module: &BytecodeModule,
+        work: &mut u64,
+        limits: &VerifyLimits,
+    ) -> Result<(), VerifyError> {
+        let total: u64 = module.functions.iter().map(|f| f.code.len() as u64).sum();
+        let words = total.div_ceil(64);
+        *work = work.saturating_add(words.saturating_add(module.functions.len() as u64));
+        if *work > limits.max_fixpoint_work {
+            return Err(VerifyError::ResourceLimitExceeded {
+                what: "boundary evidence work",
+            });
+        }
+        let oom = |_| VerifyError::ResourceLimitExceeded {
+            what: "boundary evidence allocation",
+        };
+        let words = usize::try_from(words).map_err(|_| VerifyError::ResourceLimitExceeded {
+            what: "boundary evidence allocation",
+        })?;
+        self.starts
+            .try_reserve_exact(module.functions.len() + 1)
+            .map_err(oom)?;
+        self.bits.try_reserve_exact(words).map_err(oom)?;
+        let mut at = 0u64;
+        for f in &module.functions {
+            self.starts.push(at);
+            at += f.code.len() as u64;
+        }
+        self.starts.push(at);
+        self.bits.resize(words, 0);
+        Ok(())
+    }
+
+    fn set(&mut self, func: u32, pc: usize) {
+        let bit = self.starts[func as usize] + pc as u64;
+        self.bits[(bit / 64) as usize] |= 1u64 << (bit % 64);
+    }
+
+    /// `false` for any coordinate outside the module (unknown function, or a pc past its code).
+    #[inline]
+    fn get(&self, func: u32, pc: u32) -> bool {
+        let (Some(&start), Some(&end)) = (
+            self.starts.get(func as usize),
+            self.starts.get(func as usize + 1),
+        ) else {
+            return false;
+        };
+        let bit = start + u64::from(pc);
+        if bit >= end {
+            return false;
+        }
+        self.bits
+            .get((bit / 64) as usize)
+            .is_some_and(|w| w >> (bit % 64) & 1 == 1)
+    }
+
+    fn bytes(&self) -> usize {
+        (self.starts.capacity() + self.bits.capacity()) * 8
+    }
+}
+
 /// Proof that a module passed verification **against a specific native registry**.
 ///
 /// It borrows **both** the module and the registry **immutably** for `'a`, so neither can be mutated
@@ -921,6 +1005,12 @@ pub struct Verified<'a> {
     /// The return type of every native of the registry resolved against this module (v6; `None` when unresolved —
     /// such a native is never called by a verified module).
     native_rets: Vec<Option<ValTy>>,
+    /// Positive boundary evidence (experimental): one flat bitset over every instruction of the
+    /// module, function `f`'s instruction `pc` at bit `starts[f] + pc`. A set bit means verification **proved** the type
+    /// comparisons of that call or return boundary (see [`Verified::boundary_proven`]). Allocated once, exactly, during
+    /// the successful verification of this exact module and never mutated; absent or out-of-range coordinates read as
+    /// "not proven".
+    boundary_evidence: BoundaryEvidence,
 }
 
 impl<'a> Verified<'a> {
@@ -993,6 +1083,32 @@ impl<'a> Verified<'a> {
             .get(id as usize)?
             .as_ref()
             .map(|(ps, r)| (ps.as_slice(), *r))
+    }
+
+    /// Whether verification produced **positive evidence** that the type comparisons of the call or return boundary
+    /// at instruction `pc` of function `func` hold on every execution (experimental). `true` only for a direct `Call`
+    /// (no type arguments) of a non-generic function from a non-generic function whose every argument's static type is
+    /// exactly the callee's closed parameter type; a `CallIndirect` whose every argument's static type is exactly the
+    /// corresponding parameter type of the callee register's static function type (the executor still checks the
+    /// callee value's callability, kind and signature identity); or a `Return` of a non-generic function whose returned
+    /// value's static type is exactly its closed return type. `false` for every other boundary and for any out-of-range
+    /// coordinate: an executor must then perform the runtime comparison. For a direct call or a return it covers the
+    /// type comparison only, never initialization, arity, admission, charging or cleanup checks; for a `CallIndirect`
+    /// verification has also proven the arguments initialized and the arity against the static function type.
+    ///
+    /// Experimental, not part of the stable API.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn boundary_proven(&self, func: u32, pc: u32) -> bool {
+        self.boundary_evidence.get(func, pc)
+    }
+
+    /// The bytes retained by the boundary evidence (for measurement). Experimental.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn boundary_evidence_bytes(&self) -> usize {
+        self.boundary_evidence.bytes()
     }
 
     /// The verified concrete signature of non-generic function `func`: its parameter types and return type,
@@ -1282,21 +1398,119 @@ fn vty_handle_bearing(entries: &[ClosedEntry], t: VTy) -> bool {
 }
 
 /// Every register an instruction reads, in any position (values, cells, `Move` sources, capture operands). A
-/// `HandleConflict` register may not be read in any of them.
+/// `HandleConflict` register may not be read in any of them. (Collected from [`for_each_read`], the single
+/// definition.)
 fn all_reads(instr: &Instr) -> Vec<u32> {
-    let mut v = value_reads(instr);
+    let mut v = Vec::new();
+    let _ = for_each_read::<()>(instr, &mut |r| {
+        v.push(r);
+        Ok(())
+    });
+    v
+}
+
+/// Visits every register an instruction reads, in the order [`all_reads`] lists them (value operands first, as
+/// [`value_reads`]; then `Move`/`CellSet` sources, cell operands and capture operands), without allocating. Stops at the
+/// first error the visitor returns.
+fn for_each_read<E>(instr: &Instr, f: &mut impl FnMut(u32) -> Result<(), E>) -> Result<(), E> {
+    let window = |base: crate::Reg, argc: u16| (0..u32::from(argc)).map(move |i| base.0 + i);
     match instr {
-        Instr::Move { src, .. } | Instr::CellSet { src, .. } => v.push(src.0),
-        Instr::CellGet { cell, .. } => v.push(cell.0),
+        Instr::LoadConst { .. }
+        | Instr::Jump { .. }
+        | Instr::MakeFunc { .. }
+        | Instr::GetCapture { .. }
+        | Instr::LoadSelf { .. }
+        | Instr::Move { .. }
+        | Instr::MakeClosure { .. }
+        | Instr::CellGet { .. }
+        | Instr::CellSet { .. }
+        | Instr::CleanupPushClosure { .. } => {}
+        Instr::IntArith { a, b, .. }
+        | Instr::FloatArith { a, b, .. }
+        | Instr::IntCmp { a, b, .. }
+        | Instr::FloatCmp { a, b, .. }
+        | Instr::BoolEq { a, b, .. }
+        | Instr::StrEq { a, b, .. }
+        | Instr::CompositeEq { a, b, .. }
+        | Instr::ValueEq { a, b, .. }
+        | Instr::ValueCmp { a, b, .. } => {
+            f(a.0)?;
+            f(b.0)?;
+        }
+        Instr::NegInt { a, .. } | Instr::NegFloat { a, .. } | Instr::Not { a, .. } => f(a.0)?,
+        Instr::JumpIfFalse { cond, .. } => f(cond.0)?,
+        Instr::Call { base, argc, .. } | Instr::CallNative { base, argc, .. } => {
+            for r in window(*base, *argc) {
+                f(r)?;
+            }
+        }
+        Instr::CallIndirect { base, argc, callee } => {
+            for r in window(*base, *argc) {
+                f(r)?;
+            }
+            f(callee.0)?;
+        }
+        Instr::Return { src } => {
+            if let Some(r) = src {
+                f(r.0)?;
+            }
+        }
+        Instr::NewRecord { field_regs, .. } => {
+            for r in field_regs {
+                f(r.0)?;
+            }
+        }
+        Instr::NewEnum { arg_regs, .. } => {
+            for r in arg_regs {
+                f(r.0)?;
+            }
+        }
+        Instr::GetField { src, .. } | Instr::GetTag { src, .. } | Instr::GetPayload { src, .. } => {
+            f(src.0)?;
+        }
+        Instr::SetField { target, value, .. } => {
+            f(target.0)?;
+            f(value.0)?;
+        }
+        Instr::MatchDispatch { scrutinee, .. } => f(scrutinee.0)?,
+        Instr::CellNew { src, .. } => f(src.0)?,
+        Instr::CleanupPushDispose { handle, .. } => f(handle.0)?,
+        Instr::CleanupRun { ctx, .. } => {
+            if let Some(r) = ctx {
+                f(r.0)?;
+            }
+        }
+        Instr::ErrAppend {
+            primary, secondary, ..
+        } => {
+            f(primary.0)?;
+            f(secondary.0)?;
+        }
+    }
+    match instr {
+        Instr::Move { src, .. } | Instr::CellSet { src, .. } => f(src.0)?,
+        Instr::CellGet { cell, .. } => f(cell.0)?,
         Instr::MakeClosure { caps, .. } | Instr::CleanupPushClosure { caps, .. } => {
-            v.extend(caps.iter().map(|r| r.0));
+            for r in caps {
+                f(r.0)?;
+            }
         }
         _ => {}
     }
     if let Instr::CellSet { cell, .. } = instr {
-        v.push(cell.0);
+        f(cell.0)?;
     }
-    v
+    Ok(())
+}
+
+/// The number of registers an instruction reads ([`for_each_read`]'s visits), without allocating.
+fn read_count(instr: &Instr) -> u64 {
+    let mut n = 0u64;
+    let _ = for_each_read::<()>(instr, &mut |_| {
+        n += 1;
+        Ok(())
+    });
+    n
 }
 
 // ---- Public entry point -----------------------------------------------------------------
@@ -1458,6 +1672,7 @@ pub(crate) fn verify_impl<'a>(
     check_native_catalog(natives)?;
     let n_consts = module.consts.len();
     let mut obligations = Vec::new();
+    let mut boundary_evidence = BoundaryEvidence::default();
 
     // Bound the total instruction count up front (before the analyses).
     let total_instructions: u64 = module.functions.iter().map(|f| f.code.len() as u64).sum();
@@ -1475,6 +1690,7 @@ pub(crate) fn verify_impl<'a>(
         &mut budget,
         stats,
         &mut obligations,
+        &mut boundary_evidence,
     );
     stats.l5 = budget.l5;
     stats.l7 = budget.l7;
@@ -1492,6 +1708,7 @@ pub(crate) fn verify_impl<'a>(
         func_types,
         inst_sigs,
         native_rets,
+        boundary_evidence,
     })
 }
 
@@ -1505,6 +1722,7 @@ fn verify_generic_and_functions(
     budget: &mut Budget,
     stats: &mut PhaseStats,
     obligations: &mut Vec<VmObligation>,
+    evidence: &mut BoundaryEvidence,
 ) -> Result<VerifiedParts, VerifyError> {
     let defs = &module.type_defs;
     // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, function
@@ -1658,8 +1876,13 @@ fn verify_generic_and_functions(
     };
     std::mem::swap(&mut gen.budget, budget);
     let mut work: u64 = 0;
-    let mut res = Ok(());
+    // Positive boundary evidence: one flat bitset over all instructions (bounded by `max_total_instructions`, already
+    // admitted), charged one work unit per word and per function and reserved exactly, once, before any function.
+    let mut res = evidence.allocate(module, &mut work, gen.budget.limits());
     for (fi, func) in module.functions.iter().enumerate() {
+        if res.is_err() {
+            break;
+        }
         let ctx = FnStatic {
             module,
             fi: fi as u32,
@@ -1673,7 +1896,15 @@ fn verify_generic_and_functions(
             natives,
             native_rets: &native_rets,
         };
-        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations) {
+        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations, evidence) {
+            res = Err(e);
+            break;
+        }
+        // v7 (overlapping register windows): after a call, every caller register at or above the call's argument
+        // window base is dead except the call's result. Runs after the function's structural and type analysis (its
+        // registers are range-checked; that analysis's states are released) and charges the same module-wide work
+        // counter.
+        if let Err(e) = check_call_window_rule(func, fi as u32, gen.budget.limits(), &mut work) {
             res = Err(e);
             break;
         }
@@ -2108,6 +2339,7 @@ fn verify_function<'m>(
     gen: &mut Gen<'m, '_>,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
+    evidence: &mut BoundaryEvidence,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
@@ -2190,6 +2422,7 @@ fn verify_function<'m>(
         &in_states,
         &mut meter,
         obligations,
+        evidence,
     )?;
     Ok(())
 }
@@ -2804,19 +3037,728 @@ fn check_native_arity(sig: &NativeSig, argc: u16, fi: u32, pc: u32) -> Result<()
 /// Successor instruction indices of `pc`. `Return` terminates (no successors); `Jump` goes to its
 /// target; `JumpIfFalse` branches to the fallthrough and the target; everything else falls through.
 /// A successor equal to `code_len` denotes an (invalid) fallthrough past the end.
-fn successors(instr: &Instr, pc: usize) -> Vec<usize> {
+/// The register an instruction defines (written as a whole value), if any — for the call-window rule. An instruction
+/// that writes a register but is missing here only makes the rule more conservative; one listed here that does not
+/// define its register would be unsound. The match is exhaustive (a new instruction must be classified), and in debug
+/// builds every verified instruction is checked against the type analysis's own write (`transfer_write`).
+fn defined_register(instr: &Instr) -> Option<u32> {
     match instr {
-        Instr::Return { .. } => vec![],
-        Instr::Jump { target } => vec![target.0 as usize],
-        Instr::JumpIfFalse { target, .. } => vec![pc + 1, target.0 as usize],
-        // A match dispatch always branches: every arm target plus the mandatory default. It never
-        // falls through, so `pc + 1` is NOT a successor.
-        Instr::MatchDispatch { arms, default, .. } => {
-            let mut s: Vec<usize> = arms.iter().map(|(_, t)| t.0 as usize).collect();
-            s.push(default.0 as usize);
-            s
+        Instr::LoadConst { dst, .. }
+        | Instr::Move { dst, .. }
+        | Instr::IntArith { dst, .. }
+        | Instr::FloatArith { dst, .. }
+        | Instr::NegInt { dst, .. }
+        | Instr::NegFloat { dst, .. }
+        | Instr::Not { dst, .. }
+        | Instr::IntCmp { dst, .. }
+        | Instr::FloatCmp { dst, .. }
+        | Instr::BoolEq { dst, .. }
+        | Instr::StrEq { dst, .. }
+        | Instr::Call { dst, .. }
+        | Instr::CallNative { dst, .. }
+        | Instr::NewRecord { dst, .. }
+        | Instr::GetField { dst, .. }
+        | Instr::NewEnum { dst, .. }
+        | Instr::GetTag { dst, .. }
+        | Instr::GetPayload { dst, .. }
+        | Instr::CompositeEq { dst, .. }
+        | Instr::ValueEq { dst, .. }
+        | Instr::ValueCmp { dst, .. }
+        | Instr::MakeFunc { dst, .. }
+        | Instr::MakeClosure { dst, .. }
+        | Instr::GetCapture { dst, .. }
+        | Instr::CellNew { dst, .. }
+        | Instr::CellGet { dst, .. }
+        | Instr::LoadSelf { dst }
+        | Instr::CleanupRun { dst, .. }
+        | Instr::ErrAppend { dst, .. } => Some(dst.0),
+        // The result of an indirect call lands in its window base.
+        Instr::CallIndirect { base, .. } => Some(base.0),
+        Instr::Jump { .. }
+        | Instr::JumpIfFalse { .. }
+        | Instr::Return { .. }
+        | Instr::SetField { .. }
+        | Instr::MatchDispatch { .. }
+        | Instr::CellSet { .. }
+        | Instr::CleanupPushClosure { .. }
+        | Instr::CleanupPushDispose { .. } => None,
+    }
+}
+
+/// The argument-window base of a call that invalidates its caller's registers (v7): `Call` and `CallIndirect` (a
+/// native call does not push a frame and invalidates nothing).
+fn invalidating_call_base(instr: &Instr) -> Option<u32> {
+    match instr {
+        Instr::Call { base, .. } | Instr::CallIndirect { base, .. } => Some(base.0),
+        _ => None,
+    }
+}
+
+/// v7 call-window rule: rejects a read of a caller register that a call invalidated ([`VerifyError::ReadAfterCallWindow`]).
+///
+/// **Analysis.** A forward must-analysis over the function's reachable code, by basic blocks like the existing dataflow:
+/// a state is stored only at block leaders and carried **in place** through the block. The abstract state is
+/// `(floor, revived)` and stands for the set of registers still valid: every register below `floor` (a `u64`; `2^32` =
+/// no call yet, above every register index) plus the registers in `revived` (sorted, distinct, each `>= floor`, each
+/// defined by some instruction). Transfer: the reads are checked against the state; a call with base `b` sets
+/// `floor = min(floor, b)` and drops the revived registers `>= b` (a truncation at the partition point); then a defined
+/// register at or above the floor is revived (a sorted insert). Join at a leader: the intersection of the two valid sets
+/// — `floor = min`, and a register is kept if it is valid on both sides. The valid set at each leader only shrinks, so
+/// the worklist terminates: each change lowers the floor (to one of at most `C + 1` values, `C` the number of calls) or
+/// removes a revived register (at most `D` per floor, `D` the number of distinct defined registers).
+///
+/// **Cost** — the type dataflow's class. Stored states share structure (see [`call_window_rule`]): adopting a state
+/// and starting a block cost `O(1)`; reads, calls and redefinitions cost `O(log D)`; a new register above the set is an
+/// append; a block that changed its tail stores it (at most [`crate::regmap::FLATTEN_AFTER`] entries) or flattens it
+/// with the prefix into a new base, as `RegMap` flattens its chains; a definition inside the set and a changing join
+/// cost the elements they rebuild.
+///
+/// **Resources** (all charged **before** the work or allocation they pay for; exceeding one is the controlled
+/// [`VerifyError::ResourceLimitExceeded`], an allocation failure the same error with `what` = allocation):
+/// - work, on the caller's **module-wide** counter `work` against `max_fixpoint_work` (shared with the fixpoint and the
+///   read/type pass): `1` per instruction for the leader pass; `1` per block visit; per instruction `1`, plus per read
+///   `1 + ceil(log2(len + 1))`, plus for a call and for a revived definition `1 + ceil(log2(len + 1))`; copying a shared
+///   tail before its first change, storing an owned tail, flattening, and rebuilding for a definition inside the set:
+///   one unit per element copied; per block-end successor `1` (adoption, shared) or `1 + 2 * in + out` (join: merge and
+///   comparison);
+/// - state, per function against `max_state_entries`, in the existing unit (`size_of::<(u32, AbsTy)>()` bytes per
+///   entry), from the **capacity in bytes**: the per-instruction tables (slots, leader flags, worklist, membership) up
+///   front; every vector stored in the arena (tails, flattened and rebuilt bases, join results) and the arena's spine,
+///   **cumulatively** (the arena never frees, so the count is exactly what the rule holds); the block's owned tail and
+///   a join's or a rebuild's buffer, which coexist, checked on top before they are allocated.
+///
+/// Every allocation is `try_reserve_exact`; no operand or successor list is allocated (visitors). The work bound is
+/// `max_fixpoint_work` for the whole module and the bytes this rule holds at once are at most its cumulative count,
+/// `<= max_state_entries` units per function.
+fn check_call_window_rule(
+    f: &FunctionChunk,
+    fi: u32,
+    limits: &VerifyLimits,
+    work: &mut u64,
+) -> Result<(), VerifyError> {
+    call_window_rule(f, fi, limits, work).map(|_| ())
+}
+
+/// The call-window rule's state measurements, in units: the peak (stored + the temporaries checked on top) and the
+/// final cumulative stored count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CwStats {
+    peak: u64,
+    stored: u64,
+}
+
+/// The call-window rule's work for a module **without calls** (test oracle, derived from the documented charges, not
+/// by running the rule): every state is `(no call, [])`, so `1` per instruction for the leader pass, and each reachable
+/// block is visited exactly once (a join of equal states changes nothing) at `1` (the empty copy), then `1 + reads` per
+/// instruction (an empty search costs nothing extra) and `1` per successor edge leaving the block.
+#[cfg(test)]
+fn call_free_call_window_work(m: &BytecodeModule) -> u64 {
+    let mut total = 0;
+    for f in &m.functions {
+        let n = f.code.len();
+        if n == 0 {
+            continue;
         }
-        _ => vec![pc + 1],
+        total += n as u64;
+        // Leaders: the entry, every target of a control instruction, every instruction after one.
+        let mut leader = vec![false; n];
+        leader[0] = true;
+        for (pc, i) in f.code.iter().enumerate() {
+            if matches!(
+                i,
+                Instr::Jump { .. }
+                    | Instr::JumpIfFalse { .. }
+                    | Instr::MatchDispatch { .. }
+                    | Instr::Return { .. }
+            ) {
+                for s in successors(i, pc) {
+                    if s < n {
+                        leader[s] = true;
+                    }
+                }
+                if pc + 1 < n {
+                    leader[pc + 1] = true;
+                }
+            }
+        }
+        let mut seen = vec![false; n];
+        let mut stack = vec![0usize];
+        while let Some(l) = stack.pop() {
+            if l >= n || seen[l] {
+                continue;
+            }
+            seen[l] = true;
+            total += 1;
+            let mut pc = l;
+            loop {
+                let i = &f.code[pc];
+                assert!(
+                    invalidating_call_base(i).is_none(),
+                    "oracle is for call-free modules"
+                );
+                total += 1 + all_reads(i).len() as u64;
+                let succ = successors(i, pc);
+                let ends = succ.len() != 1 || succ[0] != pc + 1 || pc + 1 >= n || leader[pc + 1];
+                if ends {
+                    for s in succ {
+                        if s < n {
+                            total += 1;
+                            stack.push(s);
+                        }
+                    }
+                    break;
+                }
+                pc += 1;
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only failure injection for the call-window rule's reservations: `Some(k)` makes the `k`-th reservation
+    /// from now (0-based) fail as an allocation failure would.
+    static CW_FAIL_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// One fallible exact reservation of the call-window rule (`try_reserve_exact`; under test, subject to
+/// [`CW_FAIL_AT`]).
+fn cw_reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), ()> {
+    #[cfg(test)]
+    {
+        let fail = CW_FAIL_AT.with(|c| match c.get() {
+            Some(0) => {
+                c.set(None);
+                true
+            }
+            Some(k) => {
+                c.set(Some(k - 1));
+                false
+            }
+            None => false,
+        });
+        if fail {
+            return Err(());
+        }
+    }
+    v.try_reserve_exact(n).map_err(|_| ())
+}
+
+/// The positive boundary evidence's work charge (test oracle): one unit per 64-bit word of the module's flat bitset
+/// (`ceil(total instructions / 64)`) plus one per function, charged once before the functions are verified.
+#[cfg(test)]
+fn evidence_words(m: &BytecodeModule) -> u64 {
+    let total: u64 = m.functions.iter().map(|f| f.code.len() as u64).sum();
+    total.div_ceil(64) + m.functions.len() as u64
+}
+
+/// The rule's implementation; returns its state measurements, for tests and measurement.
+///
+/// **Representation (structural sharing, like the type dataflow's `RegMap`).** Every stored revived set is a view over
+/// immutable vectors held in one per-function arena: a sorted *base* prefix `arena[base][..plen]` plus a short sorted
+/// *tail* `arena[tail][..tlen]` whose every element is above the prefix. A stored state is five integers, so adopting a
+/// state into a successor and starting a block from it cost `O(1)`; nothing is copied until a block actually changes the
+/// set. The working state borrows its leader's vectors and changes them lazily: a call that removes registers shortens
+/// the view (`O(log)`; no copy when only the prefix shrinks), a definition above the set appends to an owned tail (the
+/// shared tail, at most [`crate::regmap::FLATTEN_AFTER`] entries, is copied on its first change), a definition inside
+/// the set rebuilds the set into a new base (charged per element, as the dataflow charges a shifting write). At the end
+/// of a block an owned tail is stored: as a new tail if it is short, otherwise flattened with the prefix into a new base
+/// — the same chain-then-flatten policy as `RegMap`. A join merges both views into a new base when the set changes.
+#[allow(clippy::too_many_lines)]
+fn call_window_rule(
+    f: &FunctionChunk,
+    fi: u32,
+    limits: &VerifyLimits,
+    work: &mut u64,
+) -> Result<CwStats, VerifyError> {
+    /// Above every register index (registers are `u32`): the floor before any call.
+    const NO_CALL: u64 = 1 << 32;
+    const NONE: u32 = u32::MAX;
+    const UNIT: u64 = std::mem::size_of::<(u32, AbsTy)>() as u64;
+    const ENTRY: u64 = std::mem::size_of::<u32>() as u64;
+    const MAX_TAIL: usize = crate::regmap::FLATTEN_AFTER as usize;
+    /// A stored state: the floor and the view `arena[base][..plen] ++ arena[tail][..tlen]`.
+    #[derive(Clone, Copy)]
+    struct St {
+        floor: u64,
+        base: u32,
+        plen: u32,
+        tail: u32,
+        tlen: u32,
+    }
+    fn search(len: usize) -> u64 {
+        u64::from(usize::BITS - len.leading_zeros()) // ceil(log2(len + 1))
+    }
+    fn part(arena: &[Vec<u32>], id: u32, len: u32) -> &[u32] {
+        if id == NONE {
+            &[]
+        } else {
+            &arena[id as usize][..len as usize]
+        }
+    }
+    let n = f.code.len();
+    if n == 0 {
+        return Ok(CwStats { peak: 0, stored: 0 });
+    }
+    let work_err = || VerifyError::ResourceLimitExceeded {
+        what: "call-window analysis work",
+    };
+    let state_err = || VerifyError::ResourceLimitExceeded {
+        what: "call-window analysis state",
+    };
+    let oom = |()| VerifyError::ResourceLimitExceeded {
+        what: "call-window analysis allocation",
+    };
+    let charge = |w: &mut u64, add: u64| -> Result<(), VerifyError> {
+        *w = w.checked_add(add).ok_or_else(work_err)?;
+        if *w > limits.max_fixpoint_work {
+            return Err(work_err());
+        }
+        Ok(())
+    };
+    let max_bytes = limits.max_state_entries.saturating_mul(UNIT);
+    let mut peak: u64 = 0;
+    // `stored` (bytes) is cumulative — the arena never frees; `temp` (bytes) is checked on top without being added.
+    let mut check = |stored: u64, temp: u64| -> Result<(), VerifyError> {
+        let total = stored.checked_add(temp).ok_or_else(state_err)?;
+        if total > max_bytes {
+            return Err(state_err());
+        }
+        peak = peak.max(total.div_ceil(UNIT));
+        Ok(())
+    };
+    let per_instruction = (std::mem::size_of::<Option<St>>()
+        + std::mem::size_of::<usize>()
+        + 2 * std::mem::size_of::<bool>()) as u64;
+    let mut stored = (n as u64)
+        .checked_mul(per_instruction)
+        .ok_or_else(state_err)?;
+    check(stored, 0)?;
+    let mut entry: Vec<Option<St>> = Vec::new();
+    cw_reserve(&mut entry, n).map_err(oom)?;
+    entry.resize(n, None);
+    let mut leader: Vec<bool> = Vec::new();
+    cw_reserve(&mut leader, n).map_err(oom)?;
+    leader.resize(n, false);
+    // The worklist holds each leader at most once (`queued`), so `n` slots suffice: a `Vec` used as a ring.
+    let mut queue: Vec<usize> = Vec::new();
+    cw_reserve(&mut queue, n).map_err(oom)?;
+    queue.resize(n, 0);
+    let mut queued: Vec<bool> = Vec::new();
+    cw_reserve(&mut queued, n).map_err(oom)?;
+    queued.resize(n, false);
+    // The arena of immutable vectors (its own spine is counted as it grows).
+    let mut arena: Vec<Vec<u32>> = Vec::new();
+    const SLOT: u64 = std::mem::size_of::<Vec<u32>>() as u64;
+    // Pushes a finished vector into the arena, counting its capacity (and a spine slot) cumulatively.
+    let push_arena = |arena: &mut Vec<Vec<u32>>,
+                      stored: &mut u64,
+                      check: &mut dyn FnMut(u64, u64) -> Result<(), VerifyError>,
+                      temp: u64,
+                      v: Vec<u32>|
+     -> Result<u32, VerifyError> {
+        if arena.len() == arena.capacity() {
+            let grow = arena.capacity().max(4);
+            check(
+                *stored + (2 * arena.capacity() + grow) as u64 * SLOT,
+                temp + v.capacity() as u64 * ENTRY,
+            )?;
+            cw_reserve(arena, grow).map_err(oom)?;
+            *stored += grow as u64 * SLOT;
+        }
+        *stored += v.capacity() as u64 * ENTRY;
+        check(*stored, temp)?;
+        // An id below `NONE` (the empty-part sentinel); unreachable within the state budget, checked anyway.
+        let id = u32::try_from(arena.len())
+            .ok()
+            .filter(|&i| i < NONE)
+            .ok_or_else(state_err)?;
+        arena.push(v); // within the reserved capacity
+        Ok(id)
+    };
+    // Leader pass: the entry, every target of a control instruction, every instruction after one.
+    charge(work, n as u64)?;
+    leader[0] = true;
+    for (pc, instr) in f.code.iter().enumerate() {
+        if matches!(
+            instr,
+            Instr::Jump { .. }
+                | Instr::JumpIfFalse { .. }
+                | Instr::MatchDispatch { .. }
+                | Instr::Return { .. }
+        ) {
+            for_each_successor(instr, pc, &mut |t| {
+                if t < n {
+                    leader[t] = true;
+                }
+            });
+            if pc + 1 < n {
+                leader[pc + 1] = true;
+            }
+        }
+    }
+    entry[0] = Some(St {
+        floor: NO_CALL,
+        base: NONE,
+        plen: 0,
+        tail: NONE,
+        tlen: 0,
+    });
+    let (mut head, mut len_q) = (0usize, 1usize); // queue[0] = 0 (the entry)
+    queued[0] = true;
+    // The block's owned tail, reused across blocks (its capacity is a temporary on top of the stored states).
+    let mut own: Vec<u32> = Vec::new();
+    while len_q > 0 {
+        let l = queue[head];
+        head = (head + 1) % n;
+        len_q -= 1;
+        queued[l] = false;
+        let Some(start) = entry[l] else {
+            continue;
+        };
+        // The working view: borrows the leader's vectors; `owned` = the tail lives in `own`.
+        charge(work, 1)?;
+        let mut floor = start.floor;
+        let (mut base, mut plen) = (start.base, start.plen);
+        let (mut tail, mut tlen) = (start.tail, start.tlen);
+        let mut owned = false;
+        own.clear();
+        let mut pc = l;
+        loop {
+            let instr = &f.code[pc];
+            {
+                let bp = part(&arena, base, plen);
+                let tp: &[u32] = if owned {
+                    &own
+                } else {
+                    part(&arena, tail, tlen)
+                };
+                let len = bp.len() + tp.len();
+                charge(
+                    work,
+                    1u64.saturating_add(read_count(instr).saturating_mul(1 + search(len))),
+                )?;
+                for_each_read(instr, &mut |r| {
+                    if u64::from(r) < floor
+                        || bp.binary_search(&r).is_ok()
+                        || tp.binary_search(&r).is_ok()
+                    {
+                        Ok(())
+                    } else {
+                        Err(VerifyError::ReadAfterCallWindow {
+                            func: fi,
+                            pc: pc as u32,
+                            reg: r,
+                        })
+                    }
+                })?;
+            }
+            if let Some(b) = invalidating_call_base(instr) {
+                let tp_len = if owned { own.len() } else { tlen as usize };
+                charge(work, 1 + search(plen as usize + tp_len))?;
+                floor = floor.min(u64::from(b));
+                // Drop registers >= b: from the tail first, then shorten the prefix (no copy).
+                if owned {
+                    let keep = own.partition_point(|&r| r < b);
+                    own.truncate(keep);
+                } else {
+                    let keep = part(&arena, tail, tlen).partition_point(|&r| r < b);
+                    tlen = keep as u32;
+                }
+                let tail_empty = if owned { own.is_empty() } else { tlen == 0 };
+                if tail_empty {
+                    plen = part(&arena, base, plen).partition_point(|&r| r < b) as u32;
+                }
+            }
+            if let Some(w) = defined_register(instr) {
+                if u64::from(w) >= floor {
+                    let bp = part(&arena, base, plen);
+                    let tp_len = if owned { own.len() } else { tlen as usize };
+                    charge(work, 1 + search(bp.len() + tp_len))?;
+                    let present = bp.binary_search(&w).is_ok()
+                        || if owned {
+                            own.binary_search(&w).is_ok()
+                        } else {
+                            part(&arena, tail, tlen).binary_search(&w).is_ok()
+                        };
+                    if !present {
+                        let max = if owned {
+                            own.last()
+                        } else {
+                            part(&arena, tail, tlen).last()
+                        }
+                        .or(bp.last())
+                        .copied();
+                        if max.is_none_or(|m| w > m) {
+                            // Above the whole set: append to the owned tail (copying a shared tail first).
+                            if !owned {
+                                let shared = part(&arena, tail, tlen);
+                                charge(work, shared.len() as u64)?;
+                                let want = (shared.len() + 1).max(4);
+                                if own.capacity() < want {
+                                    check(stored, (own.capacity() + want) as u64 * ENTRY)?;
+                                    cw_reserve(&mut own, want).map_err(oom)?;
+                                }
+                                own.extend_from_slice(shared);
+                                owned = true;
+                            }
+                            if own.len() == own.capacity() {
+                                let grow = own.len().max(4);
+                                // The old buffer and the grown one coexist while it reallocates.
+                                check(stored, (2 * own.len() + grow) as u64 * ENTRY)?;
+                                cw_reserve(&mut own, grow).map_err(oom)?;
+                            }
+                            own.push(w); // within the reserved capacity
+                        } else if owned && plen == 0 {
+                            // Inside a set the block already owns entirely: a sorted insert (charged per element
+                            // shifted), within the reserved capacity — no retained copy.
+                            let at = own.partition_point(|&r| r < w);
+                            charge(work, (own.len() - at) as u64)?;
+                            if own.len() == own.capacity() {
+                                let grow = own.len().max(4);
+                                check(stored, (2 * own.len() + grow) as u64 * ENTRY)?;
+                                cw_reserve(&mut own, grow).map_err(oom)?;
+                            }
+                            own.insert(at, w);
+                        } else {
+                            // Inside the set: the block takes ownership of the whole set (prefix and tail) as its
+                            // working vector with `w` inserted (charged per element). It is retained only if it is
+                            // still the working set at the block's end — never once per insertion.
+                            let tp: &[u32] = if owned {
+                                &own
+                            } else {
+                                part(&arena, tail, tlen)
+                            };
+                            let total = bp.len() + tp.len() + 1;
+                            charge(work, total as u64)?;
+                            let own_bytes = own.capacity() as u64 * ENTRY;
+                            check(stored, own_bytes + (total + 4) as u64 * ENTRY)?;
+                            let mut nb: Vec<u32> = Vec::new();
+                            cw_reserve(&mut nb, total + 4).map_err(oom)?;
+                            let at_b = bp.partition_point(|&r| r < w);
+                            nb.extend_from_slice(&bp[..at_b]);
+                            if at_b < bp.len() {
+                                nb.push(w);
+                                nb.extend_from_slice(&bp[at_b..]);
+                                nb.extend_from_slice(tp);
+                            } else {
+                                let at_t = tp.partition_point(|&r| r < w);
+                                nb.extend_from_slice(&tp[..at_t]);
+                                nb.push(w);
+                                nb.extend_from_slice(&tp[at_t..]);
+                            }
+                            own = nb;
+                            owned = true;
+                            base = NONE;
+                            plen = 0;
+                            tail = NONE;
+                            tlen = 0;
+                        }
+                    }
+                }
+            }
+            // The block ends at a control instruction, before a leader, or at the end of the code.
+            let mut fallthrough_only = true;
+            for_each_successor(instr, pc, &mut |t| {
+                if t != pc + 1 {
+                    fallthrough_only = false;
+                }
+            });
+            let ends = !fallthrough_only || pc + 1 >= n || leader[pc + 1];
+            if !ends {
+                pc += 1;
+                continue;
+            }
+            // Store the working view: an owned tail becomes a stored tail, or is flattened with the prefix.
+            if owned {
+                let own_bytes = own.capacity() as u64 * ENTRY;
+                if own.len() <= MAX_TAIL {
+                    charge(work, own.len() as u64)?;
+                    check(stored, own_bytes + own.len() as u64 * ENTRY)?;
+                    let mut t: Vec<u32> = Vec::new();
+                    cw_reserve(&mut t, own.len()).map_err(oom)?;
+                    t.extend_from_slice(&own);
+                    tlen = t.len() as u32;
+                    tail = if t.is_empty() {
+                        NONE
+                    } else {
+                        push_arena(&mut arena, &mut stored, &mut check, own_bytes, t)?
+                    };
+                } else {
+                    let bp_len = plen as usize;
+                    let total = bp_len + own.len();
+                    charge(work, total as u64)?;
+                    check(stored, own_bytes + total as u64 * ENTRY)?;
+                    let mut nb: Vec<u32> = Vec::new();
+                    cw_reserve(&mut nb, total).map_err(oom)?;
+                    nb.extend_from_slice(part(&arena, base, plen));
+                    nb.extend_from_slice(&own);
+                    plen = nb.len() as u32;
+                    base = push_arena(&mut arena, &mut stored, &mut check, own_bytes, nb)?;
+                    tail = NONE;
+                    tlen = 0;
+                }
+            }
+            let out = St {
+                floor,
+                base,
+                plen,
+                tail,
+                tlen,
+            };
+            let own_bytes = own.capacity() as u64 * ENTRY;
+            let olen = u64::from(plen) + u64::from(tlen);
+            let mut failure: Option<VerifyError> = None;
+            for_each_successor(instr, pc, &mut |succ| {
+                if failure.is_some() || succ >= n {
+                    // A reachable fallthrough past the end was rejected structurally.
+                    return;
+                }
+                let step = (|| -> Result<bool, VerifyError> {
+                    match entry[succ] {
+                        None => {
+                            // Adoption shares the vectors: O(1).
+                            charge(work, 1)?;
+                            entry[succ] = Some(out);
+                            Ok(true)
+                        }
+                        Some(e)
+                            if e.floor == out.floor
+                                && e.base == out.base
+                                && e.plen == out.plen
+                                && e.tail == out.tail
+                                && e.tlen == out.tlen =>
+                        {
+                            // The very same view (e.g. a branch whose target is the next instruction, or dispatch
+                            // arms sharing a target): the join changes nothing — O(1), like `RegMap`'s pointer test.
+                            charge(work, 1)?;
+                            Ok(false)
+                        }
+                        Some(e) => {
+                            let elen = u64::from(e.plen) + u64::from(e.tlen);
+                            // The merge (in + out) and the comparison with the old state (in).
+                            charge(work, (1 + 2 * elen).saturating_add(olen))?;
+                            let want = (elen + olen) as usize;
+                            check(stored, own_bytes + want as u64 * ENTRY)?;
+                            let mut nr: Vec<u32> = Vec::new();
+                            cw_reserve(&mut nr, want).map_err(oom)?;
+                            let nf = e.floor.min(out.floor);
+                            {
+                                let (eb, et) =
+                                    (part(&arena, e.base, e.plen), part(&arena, e.tail, e.tlen));
+                                let (ob, ot) = (
+                                    part(&arena, out.base, out.plen),
+                                    part(&arena, out.tail, out.tlen),
+                                );
+                                let mut es = eb.iter().chain(et.iter()).copied().peekable();
+                                let mut os = ob.iter().chain(ot.iter()).copied().peekable();
+                                loop {
+                                    let (r, in_e, in_o) =
+                                        match (es.peek().copied(), os.peek().copied()) {
+                                            (Some(a), Some(b)) if a == b => {
+                                                es.next();
+                                                os.next();
+                                                (a, true, true)
+                                            }
+                                            (Some(a), Some(b)) if a < b => {
+                                                es.next();
+                                                (a, true, false)
+                                            }
+                                            (_, Some(b)) => {
+                                                os.next();
+                                                (b, false, true)
+                                            }
+                                            (Some(a), None) => {
+                                                es.next();
+                                                (a, true, false)
+                                            }
+                                            (None, None) => break,
+                                        };
+                                    let r64 = u64::from(r);
+                                    if r64 >= nf
+                                        && (in_e || r64 < e.floor)
+                                        && (in_o || r64 < out.floor)
+                                    {
+                                        nr.push(r); // within the reserved capacity
+                                    }
+                                }
+                            }
+                            let same = nf == e.floor && {
+                                let (eb, et) =
+                                    (part(&arena, e.base, e.plen), part(&arena, e.tail, e.tlen));
+                                nr.len() == eb.len() + et.len()
+                                    && nr.iter().copied().eq(eb.iter().chain(et.iter()).copied())
+                            };
+                            if same {
+                                return Ok(false);
+                            }
+                            // A join stores a new state (a new base, counted cumulatively by its capacity).
+                            let len = nr.len() as u32;
+                            let id = if nr.is_empty() {
+                                NONE
+                            } else {
+                                push_arena(&mut arena, &mut stored, &mut check, own_bytes, nr)?
+                            };
+                            entry[succ] = Some(St {
+                                floor: nf,
+                                base: id,
+                                plen: len,
+                                tail: NONE,
+                                tlen: 0,
+                            });
+                            Ok(true)
+                        }
+                    }
+                })();
+                match step {
+                    Ok(true) => {
+                        if !queued[succ] {
+                            queued[succ] = true;
+                            queue[(head + len_q) % n] = succ;
+                            len_q += 1;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => failure = Some(e),
+                }
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            break;
+        }
+    }
+    Ok(CwStats {
+        peak,
+        stored: stored.div_ceil(UNIT),
+    })
+}
+
+fn successors(instr: &Instr, pc: usize) -> Vec<usize> {
+    let mut s = Vec::new();
+    for_each_successor(instr, pc, &mut |t| s.push(t));
+    s
+}
+
+/// Visits an instruction's successors in [`successors`]'s order without allocating (the single definition). A match
+/// dispatch always branches: every arm target plus the mandatory default; it never falls through, so `pc + 1` is NOT
+/// a successor.
+fn for_each_successor(instr: &Instr, pc: usize, f: &mut impl FnMut(usize)) {
+    match instr {
+        Instr::Return { .. } => {}
+        Instr::Jump { target } => f(target.0 as usize),
+        Instr::JumpIfFalse { target, .. } => {
+            f(pc + 1);
+            f(target.0 as usize);
+        }
+        Instr::MatchDispatch { arms, default, .. } => {
+            for (_, t) in arms {
+                f(t.0 as usize);
+            }
+            f(default.0 as usize);
+        }
+        _ => f(pc + 1),
     }
 }
 
@@ -3006,6 +3948,14 @@ fn init_fixpoint<'m>(
         for pc in leader..=last {
             meter.work(1)?;
             let write = transfer_write(st, gen, ft, pc, &func.code[pc], &state)?;
+            // The call-window rule's `defined_register` must agree with the type analysis's writes: an instruction it
+            // lists writes exactly that register (checked on every instruction verified in debug builds).
+            debug_assert!(
+                defined_register(&func.code[pc])
+                    .is_none_or(|d| write.as_ref().map(|w| w.0) == Some(d)),
+                "defined_register disagrees with transfer_write at pc {pc}: {:?}",
+                func.code[pc]
+            );
             if let Some((r, v)) = write {
                 charged_insert(&mut state, r, v, meter)?;
             }
@@ -3455,10 +4405,15 @@ fn check_reads_and_types<'m>(
     in_states: &[Option<FrameMap>],
     meter: &mut Meter<'_>,
     obligations: &mut Vec<VmObligation>,
+    evidence: &mut BoundaryEvidence,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
     let reachable = &blocks.reachable;
+    // Positive boundary evidence: this function's bits in the module's flat bitset (allocated before the functions are
+    // verified), indexed by the function's own start, so a bit cannot attach to another function; set only where the
+    // evidence predicate below holds.
+    let mut prove = |pc: usize| evidence.set(fi, pc);
     // The in-state of the instruction being checked: a block's entry state, then, for each following instruction of
     // the block, the previous instruction's transfer applied to it (the same states the fixpoint computed, rebuilt
     // one block at a time instead of being kept for every instruction).
@@ -3541,7 +4496,7 @@ fn check_reads_and_types<'m>(
         match *instr {
             Instr::LoadConst { .. } | Instr::Jump { .. } => {}
             Instr::Return { src } => {
-                check_return(
+                let proven = check_return(
                     state,
                     params,
                     ft.ret,
@@ -3551,6 +4506,9 @@ fn check_reads_and_types<'m>(
                     pcu,
                     obligations,
                 )?;
+                if proven {
+                    prove(pc);
+                }
             }
             Instr::Move { src, .. } => {
                 require_init(state, params, src.0, fi, pcu)?;
@@ -3695,16 +4653,24 @@ fn check_reads_and_types<'m>(
                 base,
                 argc,
                 func: callee,
+                ref targs,
                 ..
             } => {
+                let call_targs_empty = targs.is_empty();
                 // Index/arity/arg-range validated structurally; here, args must be initialized and
                 // their types reconciled against the callee's declared parameters — substituted with the
                 // call's type arguments (in this scope) for a generic callee.
                 require_args_init(state, params, base.0, argc, fi, pcu)?;
+                // Positive evidence is possible only for a non-generic callee (its closed signature, no call
+                // signature substitution) called from a non-generic function.
+                let mut nongeneric_callee = false;
                 let callee_params: Vec<VTy> = match ft.call_sigs.get(&pc) {
                     Some((ps, _)) => ps.clone(),
                     None => match st.nongen.get(callee.0 as usize).and_then(|s| s.as_ref()) {
-                        Some((ps, _)) => ps.iter().map(|v| VTy::C(*v)).collect(),
+                        Some((ps, _)) => {
+                            nongeneric_callee = true;
+                            ps.iter().map(|v| VTy::C(*v)).collect()
+                        }
                         None => {
                             return Err(VerifyError::TypeArityMismatch {
                                 what: "generic callee without a substituted call signature",
@@ -3712,7 +4678,7 @@ fn check_reads_and_types<'m>(
                         }
                     },
                 };
-                check_call_arg_types(
+                let all_typed = check_call_arg_types(
                     state,
                     params,
                     base.0,
@@ -3723,6 +4689,9 @@ fn check_reads_and_types<'m>(
                     pcu,
                     obligations,
                 )?;
+                if all_typed && nongeneric_callee && !generic && call_targs_empty {
+                    prove(pc);
+                }
                 // The result type is statically known (callee's declared return) → no obligation.
             }
             Instr::CallNative {
@@ -3856,7 +4825,7 @@ fn check_reads_and_types<'m>(
                     });
                 }
                 require_args_init(state, params, base.0, argc, fi, pcu)?;
-                check_call_arg_types(
+                let proven_indirect = check_call_arg_types(
                     state,
                     params,
                     base.0,
@@ -3867,6 +4836,11 @@ fn check_reads_and_types<'m>(
                     pcu,
                     obligations,
                 )?;
+                // Positive evidence for an indirect call: the argument types are proven against the callee
+                // value's static function type; the runtime still checks that the value's signature identity equals it.
+                if proven_indirect {
+                    prove(pc);
+                }
             }
             Instr::MakeFunc { .. } => {}
             Instr::LoadSelf { .. } => {
@@ -4062,14 +5036,14 @@ fn check_return(
     fi: u32,
     pc: u32,
     obligations: &mut Vec<VmObligation>,
-) -> Result<(), VerifyError> {
+) -> Result<bool, VerifyError> {
     match src {
         // A value-less return produces `Unit`. Valid iff the function's declared return is `Unit`
         // (the compiler emits this as the implicit/explicit Unit return); otherwise a value is
         // missing for a non-Unit function.
         None => {
             if ret == VTy::C(ValTy::Unit) {
-                Ok(())
+                Ok(!generic)
             } else {
                 Err(VerifyError::MissingReturnValue { func: fi, pc })
             }
@@ -4084,7 +5058,8 @@ fn check_return(
             }),
             Some(AbsTy::Ty(t)) => {
                 if t == ret {
-                    Ok(())
+                    // Proven: the returned value's static type is exactly the declared (closed) return type.
+                    Ok(!generic && matches!(ret, VTy::C(_)))
                 } else {
                     Err(VerifyError::ReturnTypeMismatch {
                         func: fi,
@@ -4104,7 +5079,7 @@ fn check_return(
                         reg: r,
                         expected,
                     });
-                    Ok(())
+                    Ok(false)
                 }
                 _ => Err(conflicting_join()),
             },
@@ -4132,7 +5107,7 @@ fn check_call_arg_types(
     fi: u32,
     pc: u32,
     obligations: &mut Vec<VmObligation>,
-) -> Result<(), VerifyError> {
+) -> Result<bool, VerifyError> {
     let mut any_unknown = false;
     for i in 0..u32::from(argc) {
         // `base + argc <= num_registers <= u32::MAX` was established structurally, so `base + i`
@@ -4189,8 +5164,10 @@ fn check_call_arg_types(
             base,
             argc,
         });
+        return Ok(false);
     }
-    Ok(())
+    // Every argument's static type is exactly its (closed) parameter type: positive evidence, reported to the caller.
+    Ok(callee_params.iter().all(|t| matches!(t, VTy::C(_))))
 }
 
 fn require_init(
@@ -4350,6 +5327,10 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
 #[cfg(test)]
 #[path = "verify_block_tests.rs"]
 mod block_tests;
+
+#[cfg(test)]
+#[path = "verify_call_window_tests.rs"]
+mod call_window_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5331,10 +6312,12 @@ mod tests {
 
     #[test]
     fn verifier_work_and_instruction_totals_are_exact() {
-        // `r0 := 1; return` is one block. The fixpoint charges 1 for the block visit, 1 per instruction transferred (2) and
-        // 1 for the insertion of r0 into the empty state: 4. The read/type pass charges 1 per instruction (2), then
-        // replays pc 0 to rebuild the state of pc 1: 1 for the transfer and 1 for the insertion (2): 4. 8 units in all.
-        // The module has 2 instructions.
+        // `r0 := 1; return` is one block. The positive boundary evidence is charged first: one 64-bit word and one
+        // function: 2. The fixpoint charges 1 for the block visit, 1 per instruction transferred (2) and 1 for the
+        // insertion of r0 into the empty state: 4. The read/type pass charges 1 per instruction (2), then replays pc 0 to
+        // rebuild the state of pc 1: 1 for the transfer and 1 for the insertion (2): 4. v7: the call-window rule charges
+        // the same module-wide counter 1 per instruction for its leader pass (2), 1 for the single block's visit, and 1
+        // per instruction (2; no reads, no successors): 5. 15 units in all. The module has 2 instructions.
         let m = int_const_module(
             vec![
                 Instr::LoadConst {
@@ -5351,28 +6334,27 @@ mod tests {
             ..VerifyLimits::default()
         };
         let reg = empty_registry();
-        assert!(verify_with_limits(&m, &reg, &lim(8, 2)).is_ok());
+        assert_eq!(evidence_words(&m), 2);
+        assert_eq!(call_free_call_window_work(&m), 5);
+        assert!(verify_with_limits(&m, &reg, &lim(15, 2)).is_ok());
+        let what = |w: u64| match verify_with_limits(&m, &reg, &lim(w, 2)).unwrap_err() {
+            VerifyError::ResourceLimitExceeded { what } => what,
+            other => panic!("{other:?}"),
+        };
+        for w in 1..=1 {
+            assert_eq!(what(w), "boundary evidence work", "{w}");
+        }
+        for w in 2..=5 {
+            assert_eq!(what(w), "fixpoint work", "{w}");
+        }
+        for w in 6..=9 {
+            assert_eq!(what(w), "read/type analysis work", "{w}");
+        }
+        for w in 10..=14 {
+            assert_eq!(what(w), "call-window analysis work", "{w}");
+        }
         assert_eq!(
-            verify_with_limits(&m, &reg, &lim(7, 2)).unwrap_err(),
-            VerifyError::ResourceLimitExceeded {
-                what: "read/type analysis work"
-            }
-        );
-        // 4 is exactly the fixpoint's work: it completes, and the read/type pass exceeds the budget.
-        assert_eq!(
-            verify_with_limits(&m, &reg, &lim(4, 2)).unwrap_err(),
-            VerifyError::ResourceLimitExceeded {
-                what: "read/type analysis work"
-            }
-        );
-        assert_eq!(
-            verify_with_limits(&m, &reg, &lim(3, 2)).unwrap_err(),
-            VerifyError::ResourceLimitExceeded {
-                what: "fixpoint work"
-            }
-        );
-        assert_eq!(
-            verify_with_limits(&m, &reg, &lim(8, 1)).unwrap_err(),
+            verify_with_limits(&m, &reg, &lim(15, 1)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "total instructions"
             }
@@ -5449,8 +6431,9 @@ mod tests {
         ];
         seed_instances(&mut m);
         m.functions.push(f);
+        // The boundary evidence's charge (taken first) fits exactly; the fixpoint then exceeds the budget.
         let limits = VerifyLimits {
-            max_fixpoint_work: 1,
+            max_fixpoint_work: evidence_words(&m),
             ..VerifyLimits::default()
         };
         assert_eq!(

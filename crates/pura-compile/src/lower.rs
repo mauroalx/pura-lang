@@ -1219,7 +1219,8 @@ impl<'a> Lowerer<'a> {
         CodeOffset(self.code.len() as u32)
     }
 
-    /// Writes the temporary `src` into the local register `dst`. When the instruction just emitted wrote `src`, and no
+    /// Writes the temporary `src` into the register `dst` (a local, or a call's argument slot). When the instruction just
+    /// emitted wrote `src`, and no
     /// jump can reach the current position, that instruction writes `dst` directly instead of the copy: each such
     /// instruction reads all its operands before it writes its result and writes nothing when it fails, so `dst` may
     /// be one of its operands, and a failure leaves `dst` unchanged as the copy would have.
@@ -1234,7 +1235,7 @@ impl<'a> Lowerer<'a> {
             self.label_at.get(),
         ) {
             if let Some(last) = self.code.last_mut() {
-                if let Some(written) = retargetable_dst(last) {
+                if let Some(written) = redirectable_dst(last) {
                     if *written == src {
                         *written = dst;
                         return;
@@ -3020,7 +3021,8 @@ impl<'a> Lowerer<'a> {
     /// Lowers a call. Arguments are evaluated left to right into consecutive registers
     /// `[base, base + argc)` (the calling convention); evaluating one argument (including a nested
     /// call) never clobbers an already-filled argument slot, because argument evaluation uses
-    /// registers above the argument block. The result is written to `base`. The callee identity
+    /// registers above the argument block. The result is written to `base` (redirected by `move_into_local` when the call
+    /// result is assigned directly to a local or is an argument of an enclosing call). The callee identity
     /// comes from the semantic model (`Func` vs `Native`) — no re-resolution.
     fn lower_call(&mut self, call_id: pura_ast::NodeId, args: &[Expr], span: Span) -> Option<Reg> {
         // A generic call carries its resolved callee and type arguments (in this function's scope); any other
@@ -3060,14 +3062,10 @@ impl<'a> Lowerer<'a> {
             self.temp_top = base + argc;
             self.bump_max();
             let r = self.lower_expr(arg)?;
-            // The argument move is attributed to the argument expression.
-            self.emit(
-                Instr::Move {
-                    dst: Reg(base + i as u32),
-                    src: r,
-                },
-                arg.span(),
-            );
+            // The argument is written into its window slot: directly by the instruction that computed it when that
+            // is possible (see `move_into_local`; the slot is above every live local and below the temporaries the
+            // argument used), otherwise by a copy attributed to the argument expression.
+            self.move_into_local(Reg(base + i as u32), r, arg.span());
         }
         // The result occupies `base` (arguments are consumed by the call).
         self.temp_top = base;
@@ -3144,13 +3142,7 @@ impl<'a> Lowerer<'a> {
             self.temp_top = base + argc;
             self.bump_max();
             let r = self.lower_expr(arg)?;
-            self.emit(
-                Instr::Move {
-                    dst: Reg(base + i as u32),
-                    src: r,
-                },
-                arg.span(),
-            );
+            self.move_into_local(Reg(base + i as u32), r, arg.span());
         }
         self.temp_top = base;
         let dst = self.alloc_temp();
@@ -3446,6 +3438,27 @@ fn retargetable_dst(instr: &mut Instr) -> Option<&mut Reg> {
         | Instr::GetTag { dst, .. }
         | Instr::GetPayload { dst, .. } => Some(dst),
         _ => None,
+    }
+}
+
+/// The result register of a direct or native call, which may be redirected to another register like the instructions of
+/// [`retargetable_dst`]: the call reads its whole argument window when it starts (the callee receives copies) and writes
+/// its result register only when it returns successfully, after its frame is gone, so the new destination may even be
+/// one of the argument registers, and a failed call leaves it unchanged. (`CallIndirect` has no separate result
+/// register in the format: its result is written to its window base.)
+fn call_result_dst(instr: &mut Instr) -> Option<&mut Reg> {
+    match instr {
+        Instr::Call { dst, .. } | Instr::CallNative { dst, .. } => Some(dst),
+        _ => None,
+    }
+}
+
+/// [`retargetable_dst`] or [`call_result_dst`].
+fn redirectable_dst(instr: &mut Instr) -> Option<&mut Reg> {
+    if matches!(instr, Instr::Call { .. } | Instr::CallNative { .. }) {
+        call_result_dst(instr)
+    } else {
+        retargetable_dst(instr)
     }
 }
 

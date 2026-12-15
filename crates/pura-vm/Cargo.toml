@@ -8,6 +8,11 @@ repository.workspace = true
 authors.workspace = true
 description = "Register virtual machine for the Pura-Lang M0 subset (executes a verified bytecode module)."
 
+[features]
+# Runs the runtime type comparisons that positive verifier evidence allows to omit, alongside the evidence, and panics on
+# any disagreement (always on in debug builds). For validation runs of release builds; adds no dependency.
+shadow-evidence = []
+
 [dependencies]
 pura-bytecode = { path = "../pura-bytecode" }
 
