@@ -27,6 +27,14 @@ without the lexer/parser/sema (MILESTONE_0 §12).
   **register allocation in the compiler** (step 4), not by this model.
 - Calling convention (`Call`/`CallNative`): arguments occupy consecutive registers
   `[base, base + argc)`; the result is written to `dst`.
+- **Overlapping call windows (format v7).** For `Call` and `CallIndirect` the callee's register window begins at the
+  caller's register `base`: the callee's parameter `i` *is* caller register `base + i` (arguments are passed in place,
+  not copied). After the call returns, every caller register `r >= base` is **invalidated** — its value is gone — except
+  the call's result register (`dst` for `Call`, `base` for `CallIndirect`), until `r` is written again. Registers
+  below `base` are untouched. A read of an invalidated register is rejected by the verifier
+  (`ReadAfterCallWindow`). `CallNative` pushes no frame and invalidates nothing. The result register may lie inside or
+  below the window. Format v6 (where arguments were copied and the caller's window survived the call) is rejected
+  (`UnsupportedVersion`), never reinterpreted.
 - **`Move` is a copy, not an ownership transfer.** For a reference-counted value the runtime
   adjusts counts (M0.4); the source stays valid.
 

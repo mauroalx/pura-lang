@@ -17,13 +17,87 @@ Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 ## Execution model
 
 A register machine over the VM's own **frame stack** (an iterative dispatch loop — recursion does
-**not** use the native Rust stack). State: one `Frame` per activation (its function, `registers: Vec<Slot>`, `pc`,
-return register, type environment, callee value for closures, cleanup base and kind); the call stack; an aggregate
-register counter; the cleanup and handle tables; and a step counter that is used only under a finite step policy
+**not** use the native Rust stack). State: one frame record per activation (its function, the position and size of its register window, `pc`, return
+register, type environment, callee value for closures, cleanup base and kind); one **register storage** per run holding
+every active frame's register window (windows may overlap at calls, see below); the
+cleanup and handle tables; and a step counter that is used only under a finite step policy
 (ordinary execution does no step accounting, see *Resource limits*). `Slot` is `Uninitialized | Value`; `Value` is
-`Int(i64) | Float(f64) | Bool | Str(Rc<str>) | Unit | Composite | Func | Cell | Error | Handle` (composites, cells and
-errors are reference-counted). Sizes measured on x86-64 (64-bit pointers): `Value` and `Slot` are 32 bytes, a `Frame`
-record 104 bytes; other targets may differ, and the limits below are expressed in registers and frames, not bytes.
+`Obj | Func | Handle | Int(i64) | Float(f64) | Bool | Unit`, where `Obj` is a handle into the run's object heap
+(strings, records/enums, cells, closures and `Error` values, with explicit reference counts). Sizes on x86-64
+(64-bit pointers): `Value` and `Slot` are 16 bytes, a frame record 40 bytes; other targets may differ, and the limits
+below are expressed in registers and frames, not bytes.
+**Register storage (format v7: overlapping windows).** A call admits the callee's frame (frame size, call depth,
+aggregate of active registers — the *logical* sum of the active frames' sizes, unchanged from v6) before anything is
+reserved. The callee's window then **starts at the caller's argument window** (`Call`/`CallIndirect` `base`): the
+arguments are passed in place (ownership moves to the callee; nothing is copied), heap references among the caller's dead
+values in the callee's other registers are released, and dead inline values are left in place — the verifier
+guarantees every caller register at or above the argument window base is dead across the call (except the result, which
+is written only after the return) and that the callee writes each register before reading it, so they are unobservable
+(debug and `shadow-evidence` builds reset them, as before, to keep a runtime check of those rules), and the
+storage is extended only if the callee ends past it. The active frames' extent (`max(base + size)`) is therefore at
+most the logical total; the storage itself may additionally keep an owning-nothing high-water tail left by fast returns
+(below), and its hard bound is `max_total_registers`. The frame record keeps the active extent at the call (`prev_len`,
+a
+`u32`; records are 40 bytes plus an auxiliary entry for generic, indirect or cleanup activations). A return moves the
+result out, releases the heap references of the frame's window (the members of the function's reference-register set,
+in index order; inline values stay, unobservable by the same verifier rules),
+truncates the storage back to `prev_len`, and releases the record. Cleanup frames and the entry frame are appended at the
+active extent.
+
+**Fast call and return paths.** A direct call or a return whose boundary the verifier proved (positive evidence,
+non-generic callee, argument count equal to the arity, frame size within the limit) is lowered at load time to a lean
+form: the argument/return type comparisons and the argument initialization check (both proven by the verifier) are
+omitted (re-run in debug and `shadow-evidence` builds), admission checks the hard logical limits (call depth, aggregate
+registers) before any effect, and per-call peak bookkeeping is skipped. An indirect call with positive evidence omits
+the argument initialization, arity and type checks against the callee register's static function type; the callee
+value's callability, kind and signature identity are still checked. A fast return does not truncate the storage: a
+high-water tail that owns nothing may remain, within `max_total_registers`, and is trimmed when a frame is appended at
+the storage's end, when a shrink is due, or on idle reclamation (so `StorageStats::physical` may exceed
+`StorageStats::active`). Load-time flags let a fast entry skip the walk of the
+callee's non-argument registers when they cannot hold a caller reference, and a fast return skip the reference visit for
+a function that writes none; references left by an ancestor beyond the caller's window are still released eagerly at
+entry. Reference release timing and step accounting are unchanged. Superinstructions fuse common sequences (a constant
+load with an integer operation or comparison, a comparison with a conditional jump, two moves) in the compact stream
+only; every part keeps its own step, error location and effects, and jumps into a sequence run the original entries.
+A refused call (admission, uninitialized argument, storage or record reservation) is checked entirely before any change
+and leaves the frames, their registers and the active count unchanged; capacity reserved before a later refusal may
+remain, and a refused push of a cleanup or entry frame may already have trimmed an owning-nothing tail above the active
+extent, so `StorageStats::physical` can change.
+
+**Integrated ordinary calls and returns.** The dispatch loop's fast path (the simple register instructions, run with
+the frame, its code and its pc held locally) also stops — with the pc written back and nothing charged — at a direct
+`Call` without type arguments and at a `Return` of an activation without a type environment. The loop head then hands
+the instruction to an out-of-line integrated path that first decides eligibility (a non-generic callee for a call; an
+ordinary, non-generic frame that has a caller for a return) and otherwise leaves the instruction to the general dispatch
+unchanged. An eligible call or return performs the general path's work in the same order — the instruction's step and
+the argument window's steps, the arguments checked initialized, the signature lookup and arity guard, the type
+comparisons against the verified signature **unless positive verifier evidence covers that exact boundary** (see
+`bytecode-verification.md`), the caller's pc advanced, admission (or, for a return: the result read, its type comparison
+unless covered by evidence, then the cleanup structure) — reads its operands from the code at the frame's pc, and
+re-acquires the frame from the stack after any storage change (indices, never a stale slice). A return moves the result
+slot to slot into the caller's destination after releasing the frame. Generic, indirect, native and cleanup calls,
+cleanup frames' returns and the entry frame's return always take the general path. (The integrated arity guard rejects
+any mismatch; the general path rejects only more arguments than parameters — the difference is unreachable for
+verified modules.) The storage's capacity follows an explicit
+policy: it grows only after admission, by a fallible exact reservation to twice its capacity (at least 64 slots, so a small program reserves little more than it uses),
+straight to `max_total_registers` once that target would exceed half the limit, so the requested capacity never
+exceeds the limit and, while one growth copies, the old and new buffers together request at most 1.5 times the limit
+(allocator overhead aside); a refused growth is the controlled runtime error `RegisterStorageUnavailable` (a resource
+limit, distinct from `TotalFrameRegistersExceeded`), with nothing changed (the requested capacities assume the
+allocator returns exactly the capacity reserved, which the tests check). Capacity is reclaimed when frames return:
+once both the active registers and a slowly decaying recent peak of them (1/256 per return, in fixed point so that it
+reaches zero) are below a quarter of the capacity, it shrinks to twice the larger of the two (at least 1,024 slots, or half
+the register limit if that is smaller), so a peak falls below a quarter of the capacity after at most about 355 returns
+without a deeper call: a longer unwinding is reclaimed as it unwinds, while repeated call patterns and shorter bursts
+keep their capacity (and with no
+further calls nothing is reclaimed until the run ends: the interpreter has no notion of idleness, and the command line
+has no host that could report it — an internal `reclaim_idle` operation, which shrinks a quiescent context to its present
+use while keeping the 1.5 times transient bound, is reserved for a future host with an event loop, not yet reachable);
+frame records grow the same way (from 8 records, never above `max_call_depth`) and are reclaimed by the same horizon
+(their own decaying depth peak, floor 64 records); a refused frame-record growth is the controlled runtime error
+`CallStackUnavailable`, which leaves the frames, registers and active count unchanged (register capacity reserved by
+the same call before the refusal may remain; the run ends). Both are freed when the run ends. Capacity is retained while frames are active or until that decay runs, never beyond the end of the run; resident
+memory may stay higher than the capacity (allocator behaviour).
 `Move` is a copy / `Rc` share, not an ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-eval and runtime share
 one semantics. Typed operands are checked against the value's intrinsic tag at use
 (`vm-type-safety.md`); a mismatch is a controlled `TypeError`.
@@ -101,7 +175,8 @@ Materialized constants live in their register slots and are released determinist
 ## Failure semantics & resource safety
 
 Typed `VmError`, each with `{func, pc}` where applicable: `IntOverflow`, `DivByZero`, `RemByZero`,
-`TypeError`, `UninitializedRegister`, `FrameTooLarge`, `TotalFrameRegistersExceeded`,
+`TypeError`, `UninitializedRegister`, `FrameTooLarge`, `TotalFrameRegistersExceeded`, `RegisterStorageUnavailable`,
+`CallStackUnavailable`,
 `CallDepthExceeded`, `StepBudgetExceeded`, `OutputWriteFailed`, `NativeNotFound`,
 `NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`. These are **controlled language failures** —
 never a Rust `panic!`, `abort`, or UB. An internal invariant break (a verifier/VM bug) would be a Rust
@@ -127,7 +202,7 @@ the verifier's budget, and **not** a security sandbox. Fields, provisional defau
 plus the cleanup, error, report and handle limits of v6. Every limit is validated before the run does any other work;
 a value outside its range is `UnsupportedLimit`, never clamped. The aggregate register default is **independent** of
 the per-frame and depth caps (it is smaller than their product, 4,194,304), bounding total register memory at
-1,048,576 × 32-byte slots (32 MiB on x86-64); ratified provisionally (revisable per milestone). A frame may not be
+1,048,576 × 16-byte slots (16 MiB on x86-64); ratified provisionally (revisable per milestone). A frame may not be
 larger than the aggregate. Every frame (the entry frame, direct, indirect and generic calls, closures and cleanup
 closures run while unwinding) is **admitted before its registers are allocated**: frame size, call depth, then the
 aggregate of active registers, so a refused call allocates nothing beyond the limits. Sizes are computed
@@ -167,9 +242,9 @@ numerical derivation was recorded for them; the absence of one does not mean a l
 
 | Limit | Default | Purpose | Evidence | Review |
 |---|---|---|---|---|
-| `max_frame_registers` | 4,096 | bounds one frame's allocation before it is made | a frame costs 32 bytes per register plus about 100 bytes (x86-64); long expressions use one register per operand, so about 2,000 operands fit | at the next register-allocation change (register reuse) |
-| `max_total_registers` | 1,048,576 | bounds the memory of all active frames (32 MiB) | measured: frames of about 1,000 registers cost about 31 KB each | with the call-depth review |
-| `max_call_depth` | 1,024 | bounds the frame stack: frame records (104 bytes each on x86-64), per-frame state and the work of unwinding grow with depth independently of registers | measured: narrow frames cost little at this depth; register memory is also bounded by the aggregate register limit, which does not bound frame records or unwinding work; the limit is binding for deeply recursive programs | kept for this phase; reassessed at Alpha final homologation with deep-recursion and unwinding measurements |
+| `max_frame_registers` | 4,096 | bounds one frame's allocation before it is made | a frame costs 16 bytes per register plus a 40-byte record (x86-64); long expressions use one register per operand, so about 2,000 operands fit | at the next register-allocation change (register reuse) |
+| `max_total_registers` | 1,048,576 | bounds the memory of all active frames (16 MiB) | a 1,000-register frame costs about 16 KB of slots | with the call-depth review |
+| `max_call_depth` | 1,024 | bounds the frame stack: frame records (40 bytes each on x86-64, plus an auxiliary entry for generic, indirect or cleanup activations), per-frame state and the work of unwinding grow with depth independently of registers | measured: narrow frames cost little at this depth; register memory is also bounded by the aggregate register limit, which does not bound frame records or unwinding work; the limit is binding for deeply recursive programs | kept for this phase; reassessed before the end of the Alpha phase with deep-recursion and unwinding measurements |
 | `max_eq_work`, `max_resolve_work` | 2^20 per operation | bound the work of one comparison or one runtime type resolution | the same unit as the print work limit; none of the benchmark workloads reaches it | when collections are introduced |
 | step budget | none (ordinary); explicit when finite | bounds total instructions when a host asks for it | the previous default of 10^8 steps stopped ordinary programs after about a second of simple loops | — |
 | diagnostic budget | 100 per compilation | bounds stored diagnostics | warnings beyond half of it are counted, not stored | with diagnostic localization |
@@ -183,6 +258,19 @@ line + caret). Warnings of a successful compilation are rendered on stderr the s
 and execution; they change neither the exit status nor stdout. Runtime errors render with a source location **only** when the source map provides one —
 never fabricated; errors without a single-instruction span render without a location. Handles a missing
 file and invalid UTF-8. `.pr` is the official extension. `main`'s normative signature is unchanged.
+
+## Resolved generic sites
+
+A generic call resolves the callee's type arguments and parameter types under the caller's activation environment,
+and the return of a generic activation resolves its declared return type under its own; both are pure functions of
+the verified module and of that environment. A run keeps the results in a direct-mapped table of 64 entries keyed by
+function, instruction and kind (call or return) and validated by the identity of the environment (the entry holds the
+environment's reference count, so that identity cannot be reused while the entry exists); a hit is charged exactly
+the resolution work it stands for, so a finite step budget is exhausted at the same instruction with or without the
+table. Only resolutions whose environments and parameter list have at most 16 items are kept, so the table retains at
+most 34,304 bytes on 64-bit targets whatever the program; it is allocated at most once per run, fallibly (after a
+refused allocation the run resolves every site afresh), and freed when the run ends. The byte bound counts the
+table and the vectors it keeps alive, not allocator overhead. A collision replaces the older entry.
 
 ## Function values (format v5)
 

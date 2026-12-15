@@ -107,7 +107,13 @@ counts for heap values — M0.4).
   evaluated only on the path where it is needed, left to right. `a && b` = if `a` then `b` else
   `false`; `a || b` = if `a` then `true` else `b`.
 - **Calls** use the **calling convention**: arguments are evaluated left to right into consecutive
-  registers `[base, base + argc)` and the result is written to `base`. Argument evaluation (including
+  registers `[base, base + argc)` — an argument whose value is produced by an operation that can be redirected
+  (arithmetic, comparisons, constants loaded where they are used, field reads, direct and native calls, …) is computed
+  directly into its slot; variables, constants loaded before a loop, and values produced by a join (`&&`/`||`,
+  `match`) or by instructions that are not redirected are copied there — and the result is written to the call's destination register:
+  `base`, or directly the local it is assigned to (`Call`/`CallNative` write their destination only when they return
+  successfully, after the callee's frame is gone, so the local keeps its old value if the call fails; `CallIndirect`
+  always writes `base`). Argument evaluation (including
   a nested call) uses registers **above** the argument block, so an already-filled argument slot is
   never clobbered — nested calls preserve their outer arguments. The callee identity comes from the
   semantic model's `call_target` (**`Call`** for a Pura function via `FuncIdx`, **`CallNative`** for

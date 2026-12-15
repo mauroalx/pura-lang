@@ -147,8 +147,9 @@ panics or triggers UB**:
 - A bounds-checked reader: every read verifies the remaining length first; truncation →
   `UnexpectedEof`.
 - Length-prefixed fields are validated against the remaining bytes **before** the data is consumed,
-  and the decoder **never pre-reserves** capacity from an attacker-controlled count — so a bogus
-  length cannot drive an oversized read or allocation.
+  and the decoder never pre-reserves capacity from an attacker-controlled count beyond what the remaining
+  input can hold (a function's code reservation is clamped to the remaining bytes divided by the smallest
+  instruction size) — so a bogus length cannot drive an oversized read or allocation.
 - Unknown instruction opcodes → `BadOpcode`; invalid small-enum tags → `BadTag`; invalid UTF-8 in a
   string → `BadUtf8`; an incompatible `format_version` → `UnsupportedVersion`; leftover bytes →
   `TrailingBytes`.
@@ -222,10 +223,15 @@ are **ratified provisionally for M0** (revisable per milestone), and nothing her
    **individual** caps (max input length; max constants; max functions; max code length per
    function, 2^20 instructions by default; max string-constant bytes) and one **cumulative** cap on the
    string bytes of the whole module, with **conservative defaults** and an opt-in `decode_with_limits` for
-   embedders to tune. The decoder has **no** cap on the total instructions of a module: that total is bounded
-   while decoding by the input length (every instruction occupies at least one byte) and by the functions and
-   per-function code caps, and it is limited by the verifier (`max_total_instructions`, 2^22 by default), which
-   runs before any execution. Thresholds ratified provisionally for M0 (revisable per milestone). **(Implemented; thresholds provisional for M0.)**
+   embedders to tune. The decoder also admits the **total** instructions of a module against the supported
+   module-wide cap (2^22, the verifier's maximum `max_total_instructions`) **before** allocating each function's
+   code: a module over the cap is refused at decode time (`LimitExceeded { what: "total instructions" }`), before
+   any later decoding error in the same input. Each function's code storage is reserved for at most the
+   instructions the remaining input can hold (every instruction is at least 2 bytes), so a short input declaring a
+   long function does not reserve storage out of proportion to it. A host refusal of that reservation is
+   `DecodeError::StorageUnavailable { what: "code storage" }` — a resource failure, not a format or limit error. Decoded memory remains bounded only through
+   these caps together with the input-length cap (per-instruction register lists and allocator overhead are linear
+   in the input, not in the instruction count). Thresholds ratified provisionally for M0 (revisable per milestone). **(Implemented; thresholds provisional for M0.)**
 3. **Verifier admissibility limits — step 7.** Semantic bounds that decide whether an already-loaded,
    well-formed module may *execute*: registers referenced below `num_registers`, arity against the
    callee's signature, control-flow validity, the native registry. Distinct from load limits.
