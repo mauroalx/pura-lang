@@ -1970,12 +1970,14 @@ impl ExecState {
         // its window; visiting an empty set releases nothing, so only its accounting is released (shadow mode still
         // visits and checks the window). An ancestor's dead reference lying in the window stays owned by that active
         // ancestor's frame and is released with it.
-        if refs || crate::exec::shadow_evidence() {
-            self.release_window_refs();
+        let prev_len = if refs || crate::exec::shadow_evidence() {
+            self.release_window_refs()
         } else {
-            self.logical_active -= u64::from(self.stack[n - 1].size);
-        }
-        self.extent = self.stack[n - 1].prev_len as usize;
+            let rec = &self.stack[n - 1];
+            self.logical_active -= u64::from(rec.size);
+            rec.prev_len as usize
+        };
+        self.extent = prev_len;
         self.stack.truncate(n - 1);
         let caller = &self.stack[n - 2];
         let slot = &mut self.regs[caller.base + dst.0 as usize];
