@@ -211,8 +211,12 @@ fn code(s: Status) -> Int {
 - **Pattern kinds:** wildcard `_`; a bare identifier (resolved by the precedence **variant → constant →
   binding** — a name matching a nullary variant of the scrutinee's enum is that variant, a name that is a
   `const` matches by value, otherwise it is a fresh binding that shadows); a constructor pattern
-  `Variant(sub, …)` with **nested** sub-patterns; and literal patterns (`Int`, `Bool`, `String`, `Float`,
-  including a leading `-` for numeric literals).
+  `Variant(sub, …)` with **nested** sub-patterns; a **type-qualified** variant pattern `Type::Variant` or
+  `Type::Variant(sub, …)` (also `m.Type::Variant` for an imported enum), which is always a variant pattern, never a
+  constant or a binding, and whose `Type` must be the scrutinee's own enum (an unknown or non-enum `Type` is
+  `semantic:E0027`; another enum — even one with the same name or variants, from another module — is
+  `semantic:E0030`); and literal patterns (`Int`, `Bool`, `String`, `Float`, including a leading `-` for numeric
+  literals). Qualified and unqualified patterns may be mixed in one `match` and compile to the same code.
 - **Exhaustiveness** is checked and **fail-closed** (payload-aware): a `match` that does not cover every
   possible value is a diagnostic. `Bool` is covered by `true` **and** `false` (or a wildcard); an enum by
   all its variants (recursively through payloads); any other type requires a wildcard/binding. For

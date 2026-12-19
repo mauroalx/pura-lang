@@ -1,0 +1,26 @@
+// Type-qualified variant patterns `Type::Variant` and `Type::Variant(sub, …)`, alone, nested, and mixed with
+// unqualified ones in the same match.
+enum E { Num(Int), Empty, Pair(Int, Int) }
+enum O { Wrap(E), Nothing }
+
+fn f(o: O) -> Int {
+    return match o {
+        O::Wrap(E::Num(n)) => n,
+        O::Wrap(E::Empty) => 1,
+        Wrap(Pair(a, _)) => a,
+        O::Nothing => 2,
+    }
+}
+
+fn main() {
+    let e = E::Num(19)
+    print(match e {
+        E::Num(n) => n,
+        _ => 0
+    })
+    print(match E::Empty {
+        E::Empty => 10,
+        _ => 20
+    })
+    print(f(O::Wrap(E::Num(9))), f(O::Wrap(E::Empty)), f(O::Wrap(E::Pair(5, 6))), f(O::Nothing))
+}

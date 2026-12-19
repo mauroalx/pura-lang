@@ -11,8 +11,8 @@
 use pura_ast::{
     BinOp, Block, ClosureLit, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit,
     FnTypeRef, FuncDecl, GenericParam, Ident, ImportDecl, ImportItem, ImportKind, Item, MatchArm,
-    MatchBody, ModulePath, NodeId, Param, PathRoot, Pattern, Program, RecordDecl, Stmt, TypeRef,
-    UnOp, VariantDecl, Visibility,
+    MatchBody, ModulePath, NodeId, Param, PathRoot, Pattern, Program, QualifiedVariantPattern,
+    RecordDecl, Stmt, TypeRef, UnOp, VariantDecl, Visibility,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_base, lex_with_budget, Lexed, Token, TokenKind};
@@ -1843,28 +1843,33 @@ impl<'a> Parser<'a> {
                     name: self.intern(&name),
                     span,
                 };
-                if matches!(self.peek(), TokenKind::LParen) {
-                    self.bump(); // (
-                    let mut subpatterns = Vec::new();
-                    if !matches!(self.peek(), TokenKind::RParen) {
-                        loop {
-                            subpatterns.push(self.parse_pattern()?);
-                            if self.eat(&TokenKind::Comma) {
-                                if matches!(self.peek(), TokenKind::RParen) {
-                                    break; // trailing comma
-                                }
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                    let end = self.peek_span();
-                    self.expect(&TokenKind::RParen, "S0003", ")");
+                if matches!(self.peek(), TokenKind::ColonColon) {
+                    // `Type::Variant` or `Type::Variant(sub, …)`: a type-qualified variant pattern. The type name
+                    // is kept so semantic analysis can check it names the scrutinee's enum.
+                    self.bump(); // ::
+                    let variant = self.expect_ident("S0002")?;
+                    let (subpatterns, end) = if matches!(self.peek(), TokenKind::LParen) {
+                        self.parse_variant_subpatterns()?
+                    } else {
+                        (Box::default(), variant.span)
+                    };
+                    let vid = self.fresh();
+                    Some(Pattern::QualifiedVariant(Box::new(
+                        QualifiedVariantPattern {
+                            enum_name: ident,
+                            id: vid,
+                            name: variant,
+                            subpatterns,
+                            span: span.to(end),
+                        },
+                    )))
+                } else if matches!(self.peek(), TokenKind::LParen) {
+                    let (subpatterns, end) = self.parse_variant_subpatterns()?;
                     let vid = self.fresh();
                     Some(Pattern::Variant {
                         id: vid,
                         name: ident,
-                        subpatterns: subpatterns.into_boxed_slice(),
+                        subpatterns,
                         span: span.to(end),
                     })
                 } else {
@@ -1936,6 +1941,28 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    /// Parses the parenthesized payload sub-patterns `(sub, …)` of a variant pattern, the `(` being next; returns them
+    /// with the span of the closing `)` (where it is expected, if missing). A trailing comma is allowed.
+    fn parse_variant_subpatterns(&mut self) -> Option<(Box<[Pattern]>, Span)> {
+        self.bump(); // (
+        let mut subpatterns = Vec::new();
+        if !matches!(self.peek(), TokenKind::RParen) {
+            loop {
+                subpatterns.push(self.parse_pattern()?);
+                if self.eat(&TokenKind::Comma) {
+                    if matches!(self.peek(), TokenKind::RParen) {
+                        break; // trailing comma
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        let end = self.peek_span();
+        self.expect(&TokenKind::RParen, "S0003", ")");
+        Some((subpatterns.into_boxed_slice(), end))
     }
 
     /// Parses `TypeName { field: expr, … }` after the type name has been consumed.

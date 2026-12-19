@@ -213,6 +213,45 @@ fn imported_enums_constants_patterns_and_function_values() {
 }
 
 #[test]
+fn qualified_variant_patterns_name_imported_enums_by_identity() {
+    // `m.Type::Variant` and an imported `Type::Variant` match the imported enum.
+    let t = Tree::new(&[
+        (
+            "main.pr",
+            "import s\nfrom s import Shape\n\
+             fn area(x: Shape) -> Int {\n    return match x {\n        s.Shape::Circle(r) => r * 3,\n        \
+             Shape::Square(w) => w * w,\n        s.Shape::Dot => 0,\n    }\n}\n\
+             fn main() {\n    print(area(s.Shape::Circle(2)), area(Shape::Square(3)), area(s.Shape::Dot))\n}\n",
+        ),
+        (
+            "s.pr",
+            "pub enum Shape { Circle(Int), Square(Int), Dot }\n",
+        ),
+    ]);
+    assert_eq!(ok(&run(&t, "main.pr")), "6 9 0\n");
+    // A same-named enum of another module (or of the importing module) is a different type: the pattern is
+    // rejected even though the variant names and payloads agree.
+    for qualifier in ["b.Shape", "Shape"] {
+        let main = format!(
+            "import a\nimport b\nenum Shape {{ Dot, Big(Int) }}\n\
+             fn main() {{\n    print(match a.Shape::Dot {{\n        {qualifier}::Dot => 1,\n        _ => 0,\n    }})\n}}\n"
+        );
+        let bad = Tree::new(&[
+            ("main.pr", main.as_str()),
+            ("a.pr", "pub enum Shape { Dot, Big(Int) }\n"),
+            ("b.pr", "pub enum Shape { Dot, Big(Int) }\n"),
+        ]);
+        let r = run(&bad, "main.pr");
+        assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+        assert!(
+            r.err.contains("E0030") && r.err.contains("main.pr:6:9"),
+            "{qualifier}: {}",
+            r.err
+        );
+    }
+}
+
+#[test]
 fn closures_from_imported_functions_keep_their_captures() {
     let t = Tree::new(&[
         (

@@ -1,0 +1,10 @@
+// A qualified pattern must name the scrutinee's own enum: `F::Num` does not match an `E`, even though both
+// enums declare a `Num(Int)` variant.
+enum E { Num(Int), Empty }
+enum F { Num(Int), Empty }
+fn main() {
+    print(match E::Num(1) {
+        F::Num(n) => n,
+        _ => 0,
+    })
+}

@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### Fixed (qualified variant patterns)
+
+- **Type-qualified variant patterns.** A `match` arm may name a variant as `Type::Variant` or `Type::Variant(sub, …)`
+  (and `m.Type::Variant` for an imported enum), as the grammar specifies; the parser previously rejected them with
+  `syntax:S0003` at `::`. A qualified pattern is always a variant pattern, never a constant or a binding, and `Type`
+  must name the scrutinee's own enum: an unknown or non-enum type is `semantic:E0027`, another enum (including a
+  same-named enum of another module) is `semantic:E0030`. Exhaustiveness, payload arity and lowering are those of the
+  unqualified form, which produces identical bytecode.
+
 ### Changed (A8 performance and resource limits)
 
 - **VM register storage.** The frames of a run keep their registers in one storage, each frame a contiguous window,

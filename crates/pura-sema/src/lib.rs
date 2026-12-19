@@ -3188,6 +3188,66 @@ impl Analyzer {
         self.infer_enum_ctor(&enum_name, &[], variant, args)
     }
 
+    /// Reports that the type name of an enum path (`Name::Variant`, in a constructor or a pattern) does not name an
+    /// enum: a record, a name the module system explains (private, missing or ambiguous), or no enum type at all.
+    fn report_not_an_enum(&mut self, enum_name: &Ident) {
+        // Distinguish "not an enum at all" from "exists but is a record" for a clearer message.
+        let msg = if self.record_index.contains_key(&enum_name.name) {
+            format!("`{}` is a record, not an enum", enum_name.name)
+        } else {
+            if self.name_failure(&enum_name.name, enum_name.span, Ns::Type) {
+                return;
+            }
+            format!("`{}` is not an enum type", enum_name.name)
+        };
+        self.error(codes::ENUM_SHAPE, msg, enum_name.span);
+    }
+
+    /// Checks the type name of a qualified variant pattern `Type::Variant…` against the scrutinee type `ety`: `Type`
+    /// must resolve, as a constructor's enum name does, to an enum, and to the scrutinee's own enum — the same
+    /// declaration, not merely the same spelling (a generic enum's arguments come from the scrutinee and are not
+    /// written in a pattern). Reports and returns `false` otherwise. A scrutinee that is not an enum (or already in
+    /// error) is left to the variant lookup, which reports it once.
+    fn pattern_qualifier_matches(&mut self, enum_name: &Ident, ety: Ty) -> bool {
+        // (generic?, index) of the named enum, resolved exactly as for a constructor.
+        let named = if let Some(g) = self.generic_enum_named(enum_name) {
+            (true, g)
+        } else if let Some(&e) = self.enum_index.get(&enum_name.name) {
+            (false, e)
+        } else {
+            self.report_not_an_enum(enum_name);
+            return false;
+        };
+        let generic_base = |b: GenericBase| match b {
+            GenericBase::Enum(ge) => Some((true, ge)),
+            _ => None,
+        };
+        let scrutinee = match ety {
+            Ty::Enum(e) => Some((false, e)),
+            Ty::Instance(id) => generic_base(self.instances[id as usize].base),
+            Ty::OpenApp(j) => self
+                .open_apps
+                .get(j as usize)
+                .and_then(|d| generic_base(d.base)),
+            _ => None,
+        };
+        match scrutinee {
+            Some(s) if s != named => {
+                self.error(
+                    codes::MATCH_PATTERN,
+                    format!(
+                        "pattern names enum `{}`, but the scrutinee has type `{}`",
+                        enum_name.name,
+                        self.ty_display(ety)
+                    ),
+                    enum_name.span,
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// The generic enum an enum constructor names: the prelude enum for a constructor shorthand (by identity, recorded
     /// on the shorthand's node), otherwise the enum its spelling denotes in the current module.
     fn generic_enum_named(&self, enum_name: &Ident) -> Option<u32> {
@@ -6684,16 +6744,7 @@ impl Analyzer {
             return Ty::Error;
         }
         let Some(&idx) = self.enum_index.get(&enum_name.name) else {
-            // Distinguish "not an enum at all" from "exists but is a record" for a clearer message.
-            let msg = if self.record_index.contains_key(&enum_name.name) {
-                format!("`{}` is a record, not an enum", enum_name.name)
-            } else {
-                if self.name_failure(&enum_name.name, enum_name.span, Ns::Type) {
-                    return Ty::Error;
-                }
-                format!("`{}` is not an enum type", enum_name.name)
-            };
-            self.error(codes::ENUM_SHAPE, msg, enum_name.span);
+            self.report_not_an_enum(enum_name);
             return Ty::Error;
         };
         // Clone the variant's payload types to avoid borrowing `self` across the diagnostic calls below.
@@ -8124,6 +8175,17 @@ impl Analyzer {
                 subpatterns,
                 span,
             } => self.resolve_variant_pattern(*id, name, subpatterns, *span, ety),
+            Pattern::QualifiedVariant(q) => {
+                if self.pattern_qualifier_matches(&q.enum_name, ety) {
+                    self.resolve_variant_pattern(q.id, &q.name, &q.subpatterns, q.span, ety)
+                } else {
+                    // Still resolve the sub-patterns (declaring their bindings) so the arm body does not cascade.
+                    for sp in q.subpatterns.iter() {
+                        self.resolve_pattern(sp, Ty::Error);
+                    }
+                    NPat::Wild
+                }
+            }
             Pattern::Int { span, .. } => {
                 self.expect_pat_type(ety, Ty::Int, "integer", *span);
                 NPat::Opaque
@@ -11641,6 +11703,14 @@ mod tests {
                     out.push(*id);
                     out.push(name.id);
                     for sp in subpatterns {
+                        walk_pattern(sp, out);
+                    }
+                }
+                Pattern::QualifiedVariant(q) => {
+                    out.push(q.enum_name.id);
+                    out.push(q.id);
+                    out.push(q.name.id);
+                    for sp in q.subpatterns.iter() {
                         walk_pattern(sp, out);
                     }
                 }

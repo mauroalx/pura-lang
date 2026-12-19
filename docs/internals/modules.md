@@ -58,9 +58,11 @@ Each module has two namespaces, as a single file does:
   that name (`E0050`), whatever its source: an imported function or constant, a generic instantiation, a field, a
   pattern binding or the `?` operand.
 
-**Pattern matching:** variant patterns name variants without qualification, resolved against the scrutinee's enum,
-so matching an imported enum needs no qualified form. A qualified constant pattern `m.K` must name a public
-constant; it never binds a variable.
+**Pattern matching:** variant patterns may name variants without qualification, resolved against the scrutinee's
+enum, so matching an imported enum needs no qualified form. A type-qualified variant pattern `m.Type::Variant` (or
+`Type::Variant` for an imported or local enum) resolves `Type` like a constructor's enum name and must name the
+scrutinee's enum declaration itself: a same-named enum of another module is a different type and is rejected. A
+qualified constant pattern `m.K` must name a public constant; it never binds a variable.
 
 ## Resource accounting
 

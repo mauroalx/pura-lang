@@ -566,6 +566,10 @@ pub enum Pattern {
         subpatterns: Box<[Pattern]>,
         span: Span,
     },
+    /// A type-qualified variant pattern `Type::Variant` or `Type::Variant(sub, …)`. Unlike a bare identifier it is
+    /// always a variant pattern, never a constant or a binding; semantic analysis requires `Type` to name the
+    /// scrutinee's own enum. Boxed so the rarer qualified form does not enlarge every pattern.
+    QualifiedVariant(Box<QualifiedVariantPattern>),
     /// Literal patterns, matched by value equality against the scrutinee / payload.
     Int {
         value: i64,
@@ -585,6 +589,18 @@ pub enum Pattern {
     },
 }
 
+/// The parts of a [`Pattern::QualifiedVariant`]: the enum type it names and the variant pattern it qualifies, with the
+/// same fields as [`Pattern::Variant`] (a no-payload variant written `Type::Variant` has no sub-patterns).
+#[derive(Clone, Debug)]
+pub struct QualifiedVariantPattern {
+    /// The enum type name as written: `Type`, or `m.Type` for a type of an imported module.
+    pub enum_name: Ident,
+    pub id: NodeId,
+    pub name: Ident,
+    pub subpatterns: Box<[Pattern]>,
+    pub span: Span,
+}
+
 impl Pattern {
     #[must_use]
     pub fn span(&self) -> Span {
@@ -596,6 +612,7 @@ impl Pattern {
             | Pattern::Str { span, .. }
             | Pattern::Float { span, .. } => *span,
             Pattern::Ident(id) => id.span,
+            Pattern::QualifiedVariant(q) => q.span,
         }
     }
 }
@@ -1258,6 +1275,17 @@ fn pattern_sexpr(p: &Pattern, s: &mut String) {
         } => {
             s.push_str(&format!("(pat-variant {}", name.name));
             for sp in subpatterns {
+                s.push(' ');
+                pattern_sexpr(sp, s);
+            }
+            s.push(')');
+        }
+        Pattern::QualifiedVariant(q) => {
+            s.push_str(&format!(
+                "(pat-variant {}::{}",
+                q.enum_name.name, q.name.name
+            ));
+            for sp in &q.subpatterns {
                 s.push(' ');
                 pattern_sexpr(sp, s);
             }
