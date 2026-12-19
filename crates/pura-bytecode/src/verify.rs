@@ -866,9 +866,9 @@ type VerifiedParts = (
     Vec<Option<ValTy>>,
 );
 
-/// Positive per-instruction verifier evidence (experimental): a flat bitset, one bit per instruction. The bit denotes
-/// a proved call/return boundary at those instruction kinds, or a proved concrete-scalar `Move` at a Move instruction.
-/// These instruction kinds are disjoint, so the existing one-bit-per-instruction allocation is shared.
+/// Positive per-instruction verifier evidence (experimental): two flat bitsets, one bit per instruction each. `bits`
+/// marks a proved call/return boundary; `scalar_moves` marks a `Move` proved to read a concrete inline scalar. They are
+/// kept apart so that the boundary query, run on every indirect call, stays a single bit test.
 #[derive(Default, Debug)]
 struct InstructionEvidence {
     /// Bit index of each function's first instruction (prefix sums of the code lengths), plus the total at the end:

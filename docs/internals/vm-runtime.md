@@ -40,7 +40,9 @@ most the logical total; the storage itself may additionally keep an owning-nothi
 a
 `u32`; records are 40 bytes plus an auxiliary entry for generic, indirect or cleanup activations). A return moves the
 result out, releases the heap references of the frame's window (the members of the function's reference-register set,
-in index order; inline values stay, unobservable by the same verifier rules),
+in index order; inline values stay, unobservable by the same verifier rules; scalar parameters, the results of direct
+non-generic calls with a declared scalar return, and `Move`s the verifier proved to read an inline scalar do not contribute to the
+set, but a register stays a member if any other writer of it may write a heap reference),
 truncates the storage back to `prev_len`, and releases the record. Cleanup frames and the entry frame are appended at the
 active extent.
 
