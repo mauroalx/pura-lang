@@ -387,14 +387,19 @@ mod tests;
 /// **Derivation (flow-insensitive):** a register is a member if it is a parameter whose declared type may hold a
 /// reference (non-scalar, or any parameter of a generic function), or the destination of an instruction that may write
 /// a reference — every instruction outside the inline-result list below, except a direct non-generic `Call` whose
-/// callee declares a scalar return — or the destination of a `LoadConst` of a string. Inline-result instructions:
-/// `IntArith`, `FloatArith`, `NegInt`, `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, `StrEq`, `CompositeEq`,
-/// `ValueEq`, `ValueCmp`, `GetTag`, `LoadConst` of a non-string.
+/// callee declares a scalar return, and except a `Move` whose source the verifier proved to be an inline scalar — or the
+/// destination of a `LoadConst` of a string. Inline-result instructions: `IntArith`, `FloatArith`, `NegInt`,
+/// `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, `StrEq`, `CompositeEq`, `ValueEq`, `ValueCmp`, `GetTag`,
+/// `LoadConst` of a non-string. Exclusions apply per writer, not per register: an excluded writer only stops
+/// contributing its destination, and the register stays a member if any other writer of it may write a reference.
 ///
 /// **Trust dependency:** the scalar-parameter and scalar-call-result exclusions rely on the
 /// boundary type checks; where positive verifier evidence elides a comparison in release builds, they rely on the
 /// deep-typing trust assumption (as every evidence-elided check does). A violation would leak (never free twice or
-/// use after free) a reference; debug and `shadow-evidence` builds assert the property on every frame release.
+/// use after free) a reference; debug and `shadow-evidence` builds assert the property on every frame release. The
+/// scalar-`Move` exclusion relies on the verifier's proof of the source type (joined over every path into the `Move`);
+/// if that proof were wrong, a reference written only by such a `Move` could go unreleased at frame exit. The same
+/// debug and `shadow-evidence` assertion covers it.
 #[derive(Debug)]
 pub(crate) struct RefSets {
     /// Every function's members at or above its parameter count, sorted and deduplicated, concatenated.
@@ -686,6 +691,24 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
 }
 
 impl RefSets {
+    #[cfg(test)]
+    pub(crate) fn build(
+        module: &BytecodeModule,
+        limits: &Limits,
+        already: &mut u64,
+    ) -> Result<RefSets, VmError> {
+        Self::build_with_evidence(module, None, limits, already)
+    }
+
+    pub(crate) fn build_verified(
+        module: &BytecodeModule,
+        verified: &pura_bytecode::Verified,
+        limits: &Limits,
+        already: &mut u64,
+    ) -> Result<RefSets, VmError> {
+        Self::build_with_evidence(module, Some(verified), limits, already)
+    }
+
     /// Derives every function's set, after charging its bytes (4 per listed destination of a non-inline instruction —
     /// bounded by the function's instruction count — plus an 8-byte entry per function and one more) against
     /// `max_decoded_bytes` with checked arithmetic, before any allocation. The charge counts destinations before
@@ -693,8 +716,9 @@ impl RefSets {
     ///
     /// # Errors
     /// [`VmError::DecodedBytesExceeded`] or [`VmError::HeapStorageUnavailable`]; nothing stays allocated.
-    pub(crate) fn build(
+    fn build_with_evidence(
         module: &BytecodeModule,
+        verified: Option<&pura_bytecode::Verified>,
         limits: &Limits,
         already: &mut u64,
     ) -> Result<RefSets, VmError> {
@@ -708,6 +732,8 @@ impl RefSets {
             f: &'m pura_bytecode::FunctionChunk,
             consts: &'m pura_bytecode::ConstPool,
             functions: &'m [pura_bytecode::FunctionChunk],
+            verified: Option<&'m pura_bytecode::Verified>,
+            fi: u32,
             p: u32,
         ) -> impl Iterator<Item = u32> + 'm {
             let ref_params = (0..u32::from(f.arity).min(f.num_registers)).filter(move |k| {
@@ -722,22 +748,44 @@ impl RefSets {
                         ))
                     )
             });
-            ref_params.chain(f.code.iter().filter_map(move |i| match written(i, consts) {
-                // A direct, non-generic call whose callee declares a scalar return writes an inline value (the
-                // result is the callee's checked return value — type-compared unless proven by verifier evidence,
-                // the same trust as every other typed register; validated by the shadow check).
-                Some((d, false)) if scalar_call_result(i, functions) => {
-                    let _ = d;
-                    None
+            ref_params.chain(f.code.iter().enumerate().filter_map(move |(pc, i)| {
+                match written(i, consts) {
+                    // A direct, non-generic call whose callee declares a scalar return writes an inline value (the
+                    // result is the callee's checked return value — type-compared unless proven by verifier evidence,
+                    // the same trust as every other typed register; validated by the shadow check).
+                    Some((d, false)) if scalar_call_result(i, functions) => {
+                        let _ = d;
+                        None
+                    }
+                    // A reachable Move whose source has a concrete scalar type in the verifier's joined state cannot
+                    // materialize a heap reference. Every unproved Move remains conservative; any other non-scalar
+                    // writer to the same destination is still listed and survives deduplication.
+                    Some((_, false))
+                        if matches!(i, Instr::Move { .. })
+                            && verified.is_some_and(|v| v.scalar_move_proven(fi, pc as u32)) =>
+                    {
+                        None
+                    }
+                    Some((d, false)) if d.0 >= p && d.0 < f.num_registers => Some(d.0),
+                    _ => None,
                 }
-                Some((d, false)) if d.0 >= p && d.0 < f.num_registers => Some(d.0),
-                _ => None,
             }))
         }
         let nlisted: u64 = module
             .functions
             .iter()
-            .map(|f| dests(f, &module.consts, &module.functions, np(f)).count() as u64)
+            .enumerate()
+            .map(|(fi, f)| {
+                dests(
+                    f,
+                    &module.consts,
+                    &module.functions,
+                    verified,
+                    fi as u32,
+                    np(f),
+                )
+                .count() as u64
+            })
             .sum();
         let total = nlisted
             .checked_mul(4)
@@ -755,13 +803,20 @@ impl RefSets {
         starts
             .try_reserve_exact(module.functions.len() + 1)
             .map_err(|_| VmError::HeapStorageUnavailable)?;
-        for f in &module.functions {
+        for (fi, f) in module.functions.iter().enumerate() {
             let s = regs.len();
             starts.push((
                 u32::try_from(s).map_err(|_| VmError::HeapStorageUnavailable)?,
                 np(f),
             ));
-            regs.extend(dests(f, &module.consts, &module.functions, np(f)));
+            regs.extend(dests(
+                f,
+                &module.consts,
+                &module.functions,
+                verified,
+                fi as u32,
+                np(f),
+            ));
             regs[s..].sort_unstable();
             // Deduplicate in place within this function's segment (no allocation).
             let mut w = s;

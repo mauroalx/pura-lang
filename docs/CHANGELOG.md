@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+### Changed (VM reference-register sets)
+
+- A `Move` whose source the verifier proves to be an inline scalar (`Int`, `Float`, `Bool`, `Unit`, after control-flow
+  joins) no longer contributes its destination to its function's reference-register set. The exclusion is per writer:
+  a register stays in the set if any other writer of it may hold a heap reference, and generic `Move`s are unchanged.
+  Frame entry and return therefore skip registers that only proven scalar writers define.
+- Admission changes at exact limits only: verification charges `ceil(n/64)` more fixpoint-work units (`n` = module
+  instructions) for the evidence bitset, retained as `8·ceil(n/64)` bytes; the reference sets charge 4 decoded bytes
+  less per listed writer entry that is no longer listed (one per proven scalar `Move`), equal to what they reserve.
+
 ### Fixed (qualified variant patterns)
 
 - **Type-qualified variant patterns.** A `match` arm may name a variant as `Type::Variant` or `Type::Variant(sub, …)`
