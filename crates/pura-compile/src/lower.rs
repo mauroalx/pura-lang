@@ -2541,19 +2541,10 @@ impl<'a> Lowerer<'a> {
                 subpatterns,
                 span,
                 ..
-            } => {
-                let tag = self.model.pattern_variant_tag(*id)?;
-                let fj = self.emit_tag_test(val, tag, *span)?;
-                fail.push(fj);
-                let payload_tys = self.variant_payload_tys(val_ty, tag, *id)?;
-                self.lower_variant_subpatterns(
-                    val,
-                    tag,
-                    payload_tys,
-                    subpatterns,
-                    *span,
-                    Some(fail),
-                )
+            } => self.lower_variant_pattern(val, val_ty, *id, subpatterns, *span, Some(fail)),
+            // The qualifier was checked in semantic analysis: it lowers exactly as the unqualified form.
+            Pattern::QualifiedVariant(q) => {
+                self.lower_variant_pattern(val, val_ty, q.id, &q.subpatterns, q.span, Some(fail))
             }
             Pattern::Int { value, span } => {
                 let k = self.load_const(Const::Int(*value), *span)?;
@@ -2607,12 +2598,36 @@ impl<'a> Lowerer<'a> {
                 subpatterns,
                 span,
                 ..
-            } => {
-                let tag = self.model.pattern_variant_tag(*id)?;
-                let payload_tys = self.variant_payload_tys(val_ty, tag, *id)?;
-                self.lower_variant_subpatterns(val, tag, payload_tys, subpatterns, *span, None)
+            } => self.lower_variant_pattern(val, val_ty, *id, subpatterns, *span, None),
+            Pattern::QualifiedVariant(q) => {
+                self.lower_variant_pattern(val, val_ty, q.id, &q.subpatterns, q.span, None)
             }
         }
+    }
+
+    /// Lowers a variant pattern (qualified or not) with node `id`. `fail` selects the mode, as for
+    /// [`Self::lower_variant_subpatterns`]: `Some` → test the variant tag (jumping to the next arm on a mismatch),
+    /// then the sub-patterns; `None` → the variant is guaranteed, so only the sub-patterns' bindings are lowered.
+    fn lower_variant_pattern(
+        &mut self,
+        val: Reg,
+        val_ty: Ty,
+        id: pura_ast::NodeId,
+        subpatterns: &[Pattern],
+        span: Span,
+        fail: Option<&mut Vec<usize>>,
+    ) -> Option<()> {
+        let tag = self.model.pattern_variant_tag(id)?;
+        let fail = match fail {
+            Some(fail) => {
+                let fj = self.emit_tag_test(val, tag, span)?;
+                fail.push(fj);
+                Some(fail)
+            }
+            None => None,
+        };
+        let payload_tys = self.variant_payload_tys(val_ty, tag, id)?;
+        self.lower_variant_subpatterns(val, tag, payload_tys, subpatterns, span, fail)
     }
 
     /// Extracts each payload of variant `tag` from `val` into a stable local and recurses into the

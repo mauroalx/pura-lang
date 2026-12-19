@@ -1,0 +1,29 @@
+// Qualified patterns on a generic enum instance, an open generic scrutinee, and the prelude enums; exhaustive
+// without a wildcard.
+enum Opt<T> { Nope, Has(T) }
+
+fn count<T>(o: Opt<T>) -> Int {
+    return match o {
+        Opt::Has(_) => 1,
+        Opt::Nope => 0,
+    }
+}
+
+fn opt(o: Option<Int>) -> Int {
+    return match o {
+        Option::Some(x) => x,
+        Option::None => -1,
+    }
+}
+
+fn res(r: Result<Int, String>) -> Int {
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => 0,
+    }
+}
+
+fn main() {
+    print(count::<Bool>(Opt::Has(true)), count::<Int>(Opt::Nope))
+    print(opt(Some(4)), opt(None), res(Ok(3)), res(Err("x")))
+}

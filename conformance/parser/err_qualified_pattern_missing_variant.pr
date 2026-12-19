@@ -1,0 +1,6 @@
+fn f(e: E) -> Int {
+    return match e {
+        E:: => 1,
+        _ => 0
+    }
+}

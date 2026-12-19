@@ -1,0 +1,8 @@
+fn f(e: E) -> Int {
+    return match e {
+        E::Num(n) => n,
+        E::Empty => 0,
+        Pair(a, _) => a,
+        _ => 1
+    }
+}

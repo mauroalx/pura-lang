@@ -1,0 +1,2 @@
+OK
+(program (fn f (params (e:E)) (ret Int) (block (return (match (name e) (arm (pat-variant E::Num (pat-ident n)) => (name n)) (arm (pat-variant E::Empty) => (int 0)) (arm (pat-variant Pair (pat-ident a) _) => (name a)) (arm _ => (int 1)))))))

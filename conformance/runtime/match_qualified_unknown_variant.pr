@@ -1,0 +1,8 @@
+// A qualified name never binds: an unknown variant is an error, not a new binding.
+enum E { Num(Int), Empty }
+fn main() {
+    print(match E::Num(1) {
+        E::other => 1,
+        _ => 0,
+    })
+}

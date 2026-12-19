@@ -1,0 +1,7 @@
+enum E { Num(Int), Empty, Pair(Int, Int) }
+fn main() {
+    print(match E::Num(1) {
+        E::Num(n) => n,
+        E::Empty => 0,
+    })
+}
