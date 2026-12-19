@@ -1838,7 +1838,13 @@ impl ExecState {
             .ok_or(VmError::TotalFrameRegistersExceeded {
                 max: limits.max_total_registers,
             })?;
-        let base = self.stack.last().expect("a caller frame").base + arg_base.0 as usize;
+        let (base, caller_end) = {
+            let caller = self.stack.last().expect("a caller frame");
+            (
+                caller.base + arg_base.0 as usize,
+                caller.base + caller.size as usize,
+            )
+        };
         let end = base + num_registers as usize;
         let prev_len = self.regs.len();
         let prev_len_u32 = Self::storage_len_u32(self.extent)?;
@@ -1860,10 +1866,6 @@ impl ExecState {
         // Past the caller's own window, only an ancestor whose window extends further can have left dead
         // references; that is the case exactly when the active extent exceeds the caller's end (O(1)). Then that part
         // is walked (references released); every slot at or above the extent owns nothing.
-        let caller_end = {
-            let c = self.stack.last().expect("a caller frame");
-            c.base + c.size as usize
-        };
         if !residues && self.extent > caller_end {
             let lo = (base + k).max(caller_end);
             let hi = end.min(self.extent).max(lo);

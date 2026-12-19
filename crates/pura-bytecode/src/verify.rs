@@ -866,17 +866,22 @@ type VerifiedParts = (
     Vec<Option<ValTy>>,
 );
 
-/// Positive boundary evidence of one verified module (experimental): a flat bitset, one bit per instruction.
+/// Positive per-instruction verifier evidence (experimental): a flat bitset, one bit per instruction. The bit denotes
+/// a proved call/return boundary at those instruction kinds, or a proved concrete-scalar `Move` at a Move instruction.
+/// These instruction kinds are disjoint, so the existing one-bit-per-instruction allocation is shared.
 #[derive(Default, Debug)]
-struct BoundaryEvidence {
+struct InstructionEvidence {
     /// Bit index of each function's first instruction (prefix sums of the code lengths), plus the total at the end:
     /// function `f`'s bits are `starts[f]..starts[f + 1]`.
     starts: Vec<u64>,
-    /// One bit per instruction of the module.
+    /// One bit per instruction of the module: a proved call/return boundary.
     bits: Vec<u64>,
+    /// One bit per instruction of the module: a proved concrete-scalar `Move`. A separate bitset, so the boundary
+    /// query (run on every indirect call) stays one bit test and never inspects the instruction.
+    scalar_moves: Vec<u64>,
 }
 
-impl BoundaryEvidence {
+impl InstructionEvidence {
     /// Allocates the bitset for `module` (all bits clear): charges one work unit per 64-bit word and per function to
     /// the module-wide counter, then reserves both vectors exactly; a refusal or allocation failure is the controlled
     /// resource error.
@@ -888,7 +893,12 @@ impl BoundaryEvidence {
     ) -> Result<(), VerifyError> {
         let total: u64 = module.functions.iter().map(|f| f.code.len() as u64).sum();
         let words = total.div_ceil(64);
-        *work = work.saturating_add(words.saturating_add(module.functions.len() as u64));
+        // Two bitsets (boundary, scalar Move) of `words` words each, plus one start per function.
+        *work = work.saturating_add(
+            words
+                .saturating_mul(2)
+                .saturating_add(module.functions.len() as u64),
+        );
         if *work > limits.max_fixpoint_work {
             return Err(VerifyError::ResourceLimitExceeded {
                 what: "boundary evidence work",
@@ -904,6 +914,7 @@ impl BoundaryEvidence {
             .try_reserve_exact(module.functions.len() + 1)
             .map_err(oom)?;
         self.bits.try_reserve_exact(words).map_err(oom)?;
+        self.scalar_moves.try_reserve_exact(words).map_err(oom)?;
         let mut at = 0u64;
         for f in &module.functions {
             self.starts.push(at);
@@ -911,34 +922,48 @@ impl BoundaryEvidence {
         }
         self.starts.push(at);
         self.bits.resize(words, 0);
+        self.scalar_moves.resize(words, 0);
         Ok(())
     }
 
-    fn set(&mut self, func: u32, pc: usize) {
+    fn set_boundary(&mut self, func: u32, pc: usize) {
         let bit = self.starts[func as usize] + pc as u64;
         self.bits[(bit / 64) as usize] |= 1u64 << (bit % 64);
     }
 
-    /// `false` for any coordinate outside the module (unknown function, or a pc past its code).
+    fn set_scalar_move(&mut self, func: u32, pc: usize) {
+        let bit = self.starts[func as usize] + pc as u64;
+        self.scalar_moves[(bit / 64) as usize] |= 1u64 << (bit % 64);
+    }
+
+    /// The boundary bit; `false` for any coordinate outside the module (unknown function, or a pc past its code).
     #[inline]
     fn get(&self, func: u32, pc: u32) -> bool {
-        let (Some(&start), Some(&end)) = (
-            self.starts.get(func as usize),
-            self.starts.get(func as usize + 1),
-        ) else {
+        Self::bit(&self.starts, &self.bits, func, pc)
+    }
+
+    /// The scalar-`Move` bit; `false` outside the module.
+    #[inline]
+    fn get_scalar_move(&self, func: u32, pc: u32) -> bool {
+        Self::bit(&self.starts, &self.scalar_moves, func, pc)
+    }
+
+    #[inline]
+    fn bit(starts: &[u64], bits: &[u64], func: u32, pc: u32) -> bool {
+        let (Some(&start), Some(&end)) = (starts.get(func as usize), starts.get(func as usize + 1))
+        else {
             return false;
         };
         let bit = start + u64::from(pc);
         if bit >= end {
             return false;
         }
-        self.bits
-            .get((bit / 64) as usize)
+        bits.get((bit / 64) as usize)
             .is_some_and(|w| w >> (bit % 64) & 1 == 1)
     }
 
     fn bytes(&self) -> usize {
-        (self.starts.capacity() + self.bits.capacity()) * 8
+        (self.starts.capacity() + self.bits.capacity() + self.scalar_moves.capacity()) * 8
     }
 }
 
@@ -1010,7 +1035,7 @@ pub struct Verified<'a> {
     /// comparisons of that call or return boundary (see [`Verified::boundary_proven`]). Allocated once, exactly, during
     /// the successful verification of this exact module and never mutated; absent or out-of-range coordinates read as
     /// "not proven".
-    boundary_evidence: BoundaryEvidence,
+    instruction_evidence: InstructionEvidence,
 }
 
 impl<'a> Verified<'a> {
@@ -1101,14 +1126,23 @@ impl<'a> Verified<'a> {
     #[must_use]
     #[inline]
     pub fn boundary_proven(&self, func: u32, pc: u32) -> bool {
-        self.boundary_evidence.get(func, pc)
+        self.instruction_evidence.get(func, pc)
+    }
+
+    /// Whether the verifier proved that this reachable Move reads a concrete inline scalar type. This is evidence for
+    /// the VM's internal reference-register set only; it does not change bytecode semantics or a boundary check.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn scalar_move_proven(&self, func: u32, pc: u32) -> bool {
+        self.instruction_evidence.get_scalar_move(func, pc)
     }
 
     /// The bytes retained by the boundary evidence (for measurement). Experimental.
     #[doc(hidden)]
     #[must_use]
     pub fn boundary_evidence_bytes(&self) -> usize {
-        self.boundary_evidence.bytes()
+        self.instruction_evidence.bytes()
     }
 
     /// The verified concrete signature of non-generic function `func`: its parameter types and return type,
@@ -1672,7 +1706,7 @@ pub(crate) fn verify_impl<'a>(
     check_native_catalog(natives)?;
     let n_consts = module.consts.len();
     let mut obligations = Vec::new();
-    let mut boundary_evidence = BoundaryEvidence::default();
+    let mut instruction_evidence = InstructionEvidence::default();
 
     // Bound the total instruction count up front (before the analyses).
     let total_instructions: u64 = module.functions.iter().map(|f| f.code.len() as u64).sum();
@@ -1690,7 +1724,7 @@ pub(crate) fn verify_impl<'a>(
         &mut budget,
         stats,
         &mut obligations,
-        &mut boundary_evidence,
+        &mut instruction_evidence,
     );
     stats.l5 = budget.l5;
     stats.l7 = budget.l7;
@@ -1708,7 +1742,7 @@ pub(crate) fn verify_impl<'a>(
         func_types,
         inst_sigs,
         native_rets,
-        boundary_evidence,
+        instruction_evidence,
     })
 }
 
@@ -1722,7 +1756,7 @@ fn verify_generic_and_functions(
     budget: &mut Budget,
     stats: &mut PhaseStats,
     obligations: &mut Vec<VmObligation>,
-    evidence: &mut BoundaryEvidence,
+    evidence: &mut InstructionEvidence,
 ) -> Result<VerifiedParts, VerifyError> {
     let defs = &module.type_defs;
     // (1) Structural pre-pass: L1, serialized L3 count, non-empty code, signature/arity consistency, function
@@ -2339,7 +2373,7 @@ fn verify_function<'m>(
     gen: &mut Gen<'m, '_>,
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
-    evidence: &mut BoundaryEvidence,
+    evidence: &mut InstructionEvidence,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
@@ -3250,7 +3284,8 @@ fn cw_reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), ()> {
 #[cfg(test)]
 fn evidence_words(m: &BytecodeModule) -> u64 {
     let total: u64 = m.functions.iter().map(|f| f.code.len() as u64).sum();
-    total.div_ceil(64) + m.functions.len() as u64
+    // Two bitsets (boundary, scalar Move) plus one start per function.
+    2 * total.div_ceil(64) + m.functions.len() as u64
 }
 
 /// The rule's implementation; returns its state measurements, for tests and measurement.
@@ -4405,7 +4440,7 @@ fn check_reads_and_types<'m>(
     in_states: &[Option<FrameMap>],
     meter: &mut Meter<'_>,
     obligations: &mut Vec<VmObligation>,
-    evidence: &mut BoundaryEvidence,
+    evidence: &mut InstructionEvidence,
 ) -> Result<(), VerifyError> {
     let func = st.func;
     let fi = st.fi;
@@ -4413,7 +4448,6 @@ fn check_reads_and_types<'m>(
     // Positive boundary evidence: this function's bits in the module's flat bitset (allocated before the functions are
     // verified), indexed by the function's own start, so a bit cannot attach to another function; set only where the
     // evidence predicate below holds.
-    let mut prove = |pc: usize| evidence.set(fi, pc);
     // The in-state of the instruction being checked: a block's entry state, then, for each following instruction of
     // the block, the previous instruction's transfer applied to it (the same states the fixpoint computed, rebuilt
     // one block at a time instead of being kept for every instruction).
@@ -4507,11 +4541,19 @@ fn check_reads_and_types<'m>(
                     obligations,
                 )?;
                 if proven {
-                    prove(pc);
+                    evidence.set_boundary(fi, pc);
                 }
             }
             Instr::Move { src, .. } => {
                 require_init(state, params, src.0, fi, pcu)?;
+                if matches!(
+                    classify(state, src.0, params),
+                    Some(AbsTy::Ty(VTy::C(
+                        ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Unit
+                    )))
+                ) {
+                    evidence.set_scalar_move(fi, pc);
+                }
             }
             Instr::IntArith { a, b, .. } | Instr::IntCmp { a, b, .. } => {
                 require_ty(
@@ -4690,7 +4732,7 @@ fn check_reads_and_types<'m>(
                     obligations,
                 )?;
                 if all_typed && nongeneric_callee && !generic && call_targs_empty {
-                    prove(pc);
+                    evidence.set_boundary(fi, pc);
                 }
                 // The result type is statically known (callee's declared return) → no obligation.
             }
@@ -4839,7 +4881,7 @@ fn check_reads_and_types<'m>(
                 // Positive evidence for an indirect call: the argument types are proven against the callee
                 // value's static function type; the runtime still checks that the value's signature identity equals it.
                 if proven_indirect {
-                    prove(pc);
+                    evidence.set_boundary(fi, pc);
                 }
             }
             Instr::MakeFunc { .. } => {}
@@ -6312,12 +6354,12 @@ mod tests {
 
     #[test]
     fn verifier_work_and_instruction_totals_are_exact() {
-        // `r0 := 1; return` is one block. The positive boundary evidence is charged first: one 64-bit word and one
-        // function: 2. The fixpoint charges 1 for the block visit, 1 per instruction transferred (2) and 1 for the
+        // `r0 := 1; return` is one block. The positive boundary evidence is charged first: one 64-bit word per bitset (boundary, scalar Move)
+        // and one function: 3. The fixpoint charges 1 for the block visit, 1 per instruction transferred (2) and 1 for the
         // insertion of r0 into the empty state: 4. The read/type pass charges 1 per instruction (2), then replays pc 0 to
         // rebuild the state of pc 1: 1 for the transfer and 1 for the insertion (2): 4. v7: the call-window rule charges
         // the same module-wide counter 1 per instruction for its leader pass (2), 1 for the single block's visit, and 1
-        // per instruction (2; no reads, no successors): 5. 15 units in all. The module has 2 instructions.
+        // per instruction (2; no reads, no successors): 5. 16 units in all. The module has 2 instructions.
         let m = int_const_module(
             vec![
                 Instr::LoadConst {
@@ -6334,27 +6376,27 @@ mod tests {
             ..VerifyLimits::default()
         };
         let reg = empty_registry();
-        assert_eq!(evidence_words(&m), 2);
+        assert_eq!(evidence_words(&m), 3);
         assert_eq!(call_free_call_window_work(&m), 5);
-        assert!(verify_with_limits(&m, &reg, &lim(15, 2)).is_ok());
+        assert!(verify_with_limits(&m, &reg, &lim(16, 2)).is_ok());
         let what = |w: u64| match verify_with_limits(&m, &reg, &lim(w, 2)).unwrap_err() {
             VerifyError::ResourceLimitExceeded { what } => what,
             other => panic!("{other:?}"),
         };
-        for w in 1..=1 {
+        for w in 1..=2 {
             assert_eq!(what(w), "boundary evidence work", "{w}");
         }
-        for w in 2..=5 {
+        for w in 3..=6 {
             assert_eq!(what(w), "fixpoint work", "{w}");
         }
-        for w in 6..=9 {
+        for w in 7..=10 {
             assert_eq!(what(w), "read/type analysis work", "{w}");
         }
-        for w in 10..=14 {
+        for w in 11..=15 {
             assert_eq!(what(w), "call-window analysis work", "{w}");
         }
         assert_eq!(
-            verify_with_limits(&m, &reg, &lim(15, 1)).unwrap_err(),
+            verify_with_limits(&m, &reg, &lim(16, 1)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "total instructions"
             }

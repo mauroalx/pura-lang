@@ -625,6 +625,225 @@ fn scalar_returning_calls_are_inline_writes() {
     );
 }
 
+/// A scalar Move writer may share a destination with a reference-bearing writer at a CFG join.
+/// Only the scalar instruction is proven; the reference writer keeps the joined register in the release set.
+#[test]
+fn scalar_move_evidence_does_not_hide_joined_reference_writer() {
+    use pura_bytecode::{verify, Const, FunctionChunk, NativeRegistry, PrimTy, TypeExpr};
+    let mut module = BytecodeModule::new();
+    let int = module.consts.intern(Const::Int(1));
+    let string = module.consts.intern(Const::Str("held".into()));
+    let mut main = FunctionChunk::new("main", 1);
+    main.params_ty = vec![TypeExpr::Prim(PrimTy::Bool)];
+    main.num_registers = 4;
+    main.code = vec![
+        Instr::LoadConst {
+            dst: Reg(1),
+            k: int,
+        },
+        Instr::LoadConst {
+            dst: Reg(2),
+            k: string,
+        },
+        Instr::JumpIfFalse {
+            cond: Reg(0),
+            target: CodeOffset(5),
+        },
+        Instr::Move {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        Instr::Jump {
+            target: CodeOffset(6),
+        },
+        Instr::Move {
+            dst: Reg(3),
+            src: Reg(2),
+        },
+        Instr::Return { src: None },
+    ];
+    module.functions.push(main);
+    let natives = NativeRegistry::new();
+    let verified = verify(&module, &natives).expect("valid join");
+    assert!(verified.scalar_move_proven(0, 3));
+    assert!(!verified.scalar_move_proven(0, 5));
+    let mut charged = 0;
+    let sets =
+        RefSets::build_verified(&module, &verified, &Limits::default(), &mut charged).unwrap();
+    assert!(
+        sets.of(0).contains(3),
+        "the other branch still owns a reference here"
+    );
+}
+
+#[test]
+fn generic_move_remains_in_the_reference_release_set() {
+    use pura_bytecode::{verify, CapabilityBits, FunctionChunk, NativeRegistry, TypeExpr};
+    let mut module = BytecodeModule::new();
+    let mut generic = FunctionChunk::new("identity", 1);
+    generic.generic_params = vec![CapabilityBits::empty()];
+    generic.params_ty = vec![TypeExpr::Param(0)];
+    generic.ret_ty = TypeExpr::Param(0);
+    generic.num_registers = 2;
+    generic.code = vec![
+        Instr::Move {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        Instr::Return { src: Some(Reg(1)) },
+    ];
+    module.functions.push(generic);
+    let natives = NativeRegistry::new();
+    let verified = verify(&module, &natives).expect("valid generic identity");
+    assert!(!verified.scalar_move_proven(0, 0));
+    let mut charged = 0;
+    let sets =
+        RefSets::build_verified(&module, &verified, &Limits::default(), &mut charged).unwrap();
+    assert!(
+        sets.of(0).contains(1),
+        "generic Move ownership remains conservative"
+    );
+}
+
+/// The proof is on the Move's *source* at the join: a source that is `Int` on one path and `String` on the other joins
+/// to `Unknown`, so the Move is not proven and its destination stays in the set; the same Move after a join of two
+/// `Int` paths is proven and its destination (written by nothing else) leaves the set.
+#[test]
+fn scalar_move_proof_requires_a_scalar_source_after_the_join() {
+    use pura_bytecode::{verify, Const, FunctionChunk, NativeRegistry, PrimTy, TypeExpr};
+    let build = |second: Const| {
+        let mut module = BytecodeModule::new();
+        let int = module.consts.intern(Const::Int(1));
+        let other = module.consts.intern(second);
+        let mut main = FunctionChunk::new("main", 1);
+        main.params_ty = vec![TypeExpr::Prim(PrimTy::Bool)];
+        main.num_registers = 3;
+        main.code = vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(3),
+            },
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: int,
+            },
+            Instr::Jump {
+                target: CodeOffset(4),
+            },
+            Instr::LoadConst {
+                dst: Reg(1),
+                k: other,
+            },
+            Instr::Move {
+                dst: Reg(2),
+                src: Reg(1),
+            },
+            Instr::Return { src: None },
+        ];
+        module.functions.push(main);
+        module
+    };
+    let natives = NativeRegistry::new();
+    let mixed = build(Const::Str("ref".into()));
+    let v = verify(&mixed, &natives).expect("an Int|String join verifies (read as Unknown)");
+    assert!(
+        !v.scalar_move_proven(0, 4),
+        "Int|String at the source is not a scalar proof"
+    );
+    let mut c = 0;
+    let sets = RefSets::build_verified(&mixed, &v, &Limits::default(), &mut c).unwrap();
+    assert!(
+        sets.of(0).contains(2),
+        "the Move of a joined maybe-reference stays a release-set member"
+    );
+    let ints = build(Const::Int(2));
+    let v = verify(&ints, &natives).expect("an Int|Int join verifies");
+    assert!(v.scalar_move_proven(0, 4));
+    assert!(
+        !v.scalar_move_proven(0, 1),
+        "a LoadConst is never Move evidence"
+    );
+    // The two kinds of evidence are kept apart: a proven scalar Move is never boundary evidence, and the boundary
+    // query at the return stays exact.
+    assert!(
+        !v.boundary_proven(0, 4),
+        "scalar-Move evidence is not boundary evidence"
+    );
+    assert!(!v.boundary_proven(0, 1));
+    let mut c = 0;
+    let sets = RefSets::build_verified(&ints, &v, &Limits::default(), &mut c).unwrap();
+    assert!(
+        !sets.of(0).contains(2),
+        "a proven scalar Move is the destination's only writer"
+    );
+}
+
+/// Admission (`max_decoded_bytes`): the verified build charges 4 bytes less per proven scalar Move destination than
+/// the unverified build (what it actually reserves), so a module whose budget lies between the two charges is now
+/// admitted. The exact charge with evidence is still enforced: one byte less is refused, charging nothing.
+#[test]
+fn verified_reference_sets_charge_exactly_what_they_reserve() {
+    use pura_bytecode::{verify, Const, FunctionChunk, NativeRegistry};
+    let mut module = BytecodeModule::new();
+    let int = module.consts.intern(Const::Int(1));
+    let mut main = FunctionChunk::new("main", 0);
+    main.num_registers = 3;
+    main.code = vec![
+        Instr::LoadConst {
+            dst: Reg(0),
+            k: int,
+        },
+        Instr::Move {
+            dst: Reg(1),
+            src: Reg(0),
+        },
+        Instr::Move {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        Instr::Return { src: None },
+    ];
+    module.functions.push(main);
+    let natives = NativeRegistry::new();
+    let v = verify(&module, &natives).unwrap();
+    let mut unverified = 0;
+    RefSets::build(&module, &Limits::default(), &mut unverified).unwrap();
+    let mut verified = 0;
+    let sets = RefSets::build_verified(&module, &v, &Limits::default(), &mut verified).unwrap();
+    assert_eq!(
+        unverified,
+        2 * 4 + 2 * 8,
+        "two Move destinations listed without evidence + 2 entries"
+    );
+    assert_eq!(
+        verified,
+        2 * 8,
+        "both Moves proven scalar: nothing listed + 2 entries"
+    );
+    assert_eq!(sets.of(0).members_in(0, 3).count(), 0);
+    let at = |max: u64| {
+        let mut c = 0;
+        let r = RefSets::build_verified(
+            &module,
+            &v,
+            &Limits {
+                max_decoded_bytes: max,
+                ..Limits::default()
+            },
+            &mut c,
+        );
+        (r.map(|_| ()), c)
+    };
+    assert_eq!(at(verified), (Ok(()), verified));
+    assert_eq!(
+        at(verified - 1),
+        (Err(VmError::DecodedBytesExceeded { max: verified - 1 }), 0)
+    );
+    let mut c = 0;
+    assert!(RefSets::build(&module, &Limits { max_decoded_bytes: verified, ..Limits::default() }, &mut c).is_err(),
+        "the same budget refuses the unverified (conservative) set: admission differs only by the bytes not reserved");
+}
+
 /// The residue flag at its boundaries — window ending exactly at the caller's end vs one past it,
 /// a set member at the first / last residue register vs just outside, argument registers excluded, unknown set.
 #[test]

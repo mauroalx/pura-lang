@@ -475,7 +475,8 @@ fn execute_mode<const METERED: bool>(
         // instruction stream of the simple loop, then the constant table, all charged against
         // `max_decoded_bytes` before they are allocated.
         let mut decoded: u64 = 0;
-        let refsets = crate::compact::RefSets::build(module, limits, &mut decoded)?;
+        let refsets =
+            crate::compact::RefSets::build_verified(module, verified, limits, &mut decoded)?;
         let compact = crate::compact::CompactCode::build(
             module,
             Some(verified),
