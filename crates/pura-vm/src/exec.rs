@@ -3559,6 +3559,82 @@ mod tests {
     /// Field access in the simple loop: a non-composite operand or an out-of-range index is the same
     /// `CompositeRuntime` error as before, at the failing instruction's pc (written back to the frame), with nothing
     /// changed and no reference lost (defense in depth: the verifier rejects both statically).
+    /// A fused compare-and-jump (`IntCmpKJf`: `LoadConst`, `IntCmp`, `JumpIfFalse`, three instructions at pcs 0, 1, 2)
+    /// whose jump is taken backward, with a heap integrity fault already latched: the run stops at the backward jump's
+    /// integrity check point with `HeapIntegrity` and the jump part's own pc (2) on the frame — not the compare's (1) —
+    /// after charging exactly the three parts, in both execution modes. Defect injection: a latched fault cannot occur
+    /// in a correct run, so this reaches the check point only through the test seam.
+    #[test]
+    fn a_latched_fault_at_a_fused_backward_jump_stops_at_the_jump_parts_pc() {
+        let r = Reg;
+        // pc 0: kreg r1 <- 0; pc 1: r2 <- r0 < r1; pc 2: JumpIfFalse r2 -> 0 (backward); pc 3: Return.
+        let code = [
+            CInstr::IntCmpKJf {
+                le: false,
+                dst: 2,
+                a: 0,
+                kreg: 1,
+                k: 0,
+                target: 0,
+            },
+            crate::compact::lower(&Instr::IntCmp {
+                op: pura_bytecode::CmpOp::Lt,
+                dst: r(2),
+                a: r(0),
+                b: r(1),
+            }),
+            crate::compact::lower(&Instr::JumpIfFalse {
+                cond: r(2),
+                target: CodeOffset(0),
+            }),
+            crate::compact::lower(&Instr::Return { src: Some(r(0)) }),
+        ];
+        for metered in [false, true] {
+            let limits = if metered {
+                Limits {
+                    steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            st.push_frame(
+                FuncIdx(0),
+                3,
+                Reg(0),
+                std::iter::empty(),
+                None,
+                None,
+                crate::frame::FrameKind::Ordinary,
+                &limits,
+            )
+            .unwrap();
+            // r0 = 5: `5 < 0` is false, so the jump is taken, to pc 0 (backward).
+            st.top_mut().write(r(0), Value::Int(5));
+            st.heap.latch_for_test();
+            let (mut f, steps) = st.top_mut_and_steps();
+            let e = if metered {
+                run_window::<true>(&mut f, steps, &limits, &code, &[])
+            } else {
+                run_window::<false>(&mut f, steps, &limits, &code, &[])
+            };
+            assert!(
+                matches!(e, Err(VmError::HeapIntegrity)),
+                "metered={metered}: the run must stop with HeapIntegrity"
+            );
+            assert_eq!(
+                f.pc, 2,
+                "metered={metered}: the jump part's pc is on the frame"
+            );
+            assert_eq!(
+                st.steps,
+                if metered { 3 } else { 0 },
+                "metered={metered}: exactly the three parts were charged"
+            );
+        }
+    }
+
     #[test]
     fn field_access_in_the_simple_loop_fails_closed_at_its_pc() {
         let r = Reg;

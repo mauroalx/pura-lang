@@ -127,3 +127,25 @@ fn unbounded_fast_recursion_stops_at_the_call_depth_limit() {
         );
     }
 }
+
+/// A runtime error inside a run of simple instructions, followed by a pending cleanup that is charged too: the steps
+/// the run charged before the error must be on the counter when the cleanup is charged. The cleanup's output appears
+/// from budget 266 exactly (the steps of the loop, the failed division's step and the cleanup's own steps), never
+/// earlier, so a step count lost at the error would let it appear at a smaller budget.
+#[test]
+fn steps_charged_before_an_error_in_a_simple_run_are_counted_before_the_cleanup() {
+    const SRC: &str = "fn work(n: Int) -> Int {\n    defer print(\"cleanup\")\n    var i = 0\n    var s = 0\n    \
+        while i < n {\n        s = s + i\n        i = i + 1\n    }\n    return s / (n - n)\n}\n\
+        fn main() {\n    print(work(50))\n}\n";
+    let file = entry("error_then_cleanup", SRC);
+    let o = pura(&["--max-steps", "266"], &file);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "cleanup\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("division by zero"));
+    let o = pura(&["--max-steps", "265"], &file);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "",
+        "one step short of the exact need, the cleanup's output must not appear"
+    );
+    cleanup(&file);
+}

@@ -660,3 +660,265 @@ fn coordinates_past_a_functions_code_never_read_another_functions_bits() {
     assert!(!v.boundary_proven(2, 0));
     assert!(!v.boundary_proven(0, 63), "a Move is never proven");
 }
+
+/// Runs `m` metered under `budget` (and `depth` frames); returns the outcome and the step counter the run ended with
+/// (`state.steps` at teardown).
+fn metered_steps(
+    m: &BytecodeModule,
+    args: &[Value],
+    budget: u64,
+    depth: u32,
+) -> (Result<Value, VmError>, u64) {
+    let lim = Limits {
+        max_call_depth: depth,
+        ..steps(budget)
+    };
+    let (r, _) = exec(m, args, &lim);
+    (r, crate::exec::test_hooks::last_steps())
+}
+
+#[test]
+fn the_step_counter_is_exact_at_every_exit_of_the_simple_region() {
+    // simple_module: Move 1 (window); Call 1 + argc 1 (integrated call); g's Return 1 (integrated return); main's
+    // Return 1 (the entry frame: general path, after the region was left) = 5. A budget failure leaves the counter at
+    // the failed charge's total. Each budget below fails at a different charge — inside the window, at the call's
+    // instruction step, at its argument charge (a partial call charge), at the integrated return, and on the general
+    // path after a successful region exit — and the counter the run ends with must be exactly the sequential one.
+    let m = simple_module();
+    for (budget, ended) in [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)] {
+        assert_eq!(
+            metered_steps(&m, &[Value::Int(3)], budget, 64),
+            (Err(VmError::StepBudgetExceeded { max: budget }), ended),
+            "budget {budget}"
+        );
+    }
+    assert_eq!(
+        metered_steps(&m, &[Value::Int(3)], 5, 64),
+        (Ok(Value::Int(3)), 5)
+    ); // The mechanism: the call and the non-entry return ran in the integrated region (not the general path).
+    assert_eq!(exec(&m, &[Value::Int(3)], &steps(5)).1, (1, 1));
+}
+
+#[test]
+fn the_step_counter_includes_a_refused_integrated_calls_charges() {
+    // f(n) = f(n) under a depth limit of 10: LoadConst 1, then ten integrated calls of 1 + argc 1 each, the last one
+    // charged and then refused by admission — the run ends with exactly 1 + 10 * 2 = 21 steps.
+    let mut m = BytecodeModule::new();
+    m.consts.intern(Const::Int(0));
+    m.functions.push(func(
+        "main",
+        vec![],
+        int(),
+        1,
+        vec![
+            k(0, 0),
+            call(1, 0, 1, 0),
+            Instr::Return { src: Some(Reg(0)) },
+        ],
+    ));
+    m.functions.push(func(
+        "f",
+        vec![int()],
+        int(),
+        1,
+        vec![call(1, 0, 1, 0), Instr::Return { src: Some(Reg(0)) }],
+    ));
+    assert_eq!(
+        metered_steps(&m, &[], 1_000, 10),
+        (Err(VmError::CallDepthExceeded { max: 10 }), 21)
+    );
+    // At budget 20 the tenth call's argument charge fails first (partial: its instruction step was accepted).
+    assert_eq!(
+        metered_steps(&m, &[], 20, 10),
+        (Err(VmError::StepBudgetExceeded { max: 20 }), 21)
+    );
+}
+
+/// Runs `m` metered under `budget` with `args`; returns the outcome, the step counter the run ended with, and the
+/// integrated (calls, returns) and the proven (fast) call and return counts: integrated counts with proven counts of
+/// zero show the run took the checked integrated paths — not the proven fast ones, nor the general path.
+/// What [`metered_unproven`] reports: outcome, final step counter, integrated and proven (calls, returns) counts.
+type MeteredRun = (Result<Value, VmError>, u64, (u64, u64), (u64, u64));
+
+fn metered_unproven(m: &BytecodeModule, args: &[Value], budget: u64) -> MeteredRun {
+    PROVEN.with(|c| c.set((0, 0)));
+    let (r, n) = exec(m, args, &steps(budget));
+    let p = PROVEN.with(std::cell::Cell::get);
+    (r, crate::exec::test_hooks::last_steps(), n, p)
+}
+
+#[test]
+fn the_step_counter_is_exact_through_the_checked_integrated_call() {
+    // main(c: Bool): r1 = c ? 1 : "s" (a join: the call's argument is unprovable, so the call is the checked
+    // integrated `Call`, not `CallFast`), then g(r1) with g(y: Int) -> Int. With c = true: JumpIfFalse 1, LoadConst 1,
+    // Jump 1, Call 1 + argc 1, g's Return 1, main's Return 1 (general) = 7. Every budget below 7 fails at a
+    // different charge (budget 3: the call's instruction step; budget 4: its argument charge) and the run ends with
+    // exactly the failed charge's total.
+    let mut m = BytecodeModule::new();
+    m.consts.intern(Const::Int(1));
+    m.consts.intern(Const::Str("s".into()));
+    m.functions.push(func(
+        "main",
+        vec![TypeExpr::Prim(PrimTy::Bool)],
+        int(),
+        2,
+        vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(3),
+            },
+            k(1, 0),
+            Instr::Jump {
+                target: CodeOffset(4),
+            },
+            k(1, 1),
+            call(1, 1, 1, 1),
+            Instr::Return { src: Some(Reg(1)) },
+        ],
+    ));
+    m.functions.push(func(
+        "g",
+        vec![int()],
+        int(),
+        1,
+        vec![Instr::Return { src: Some(Reg(0)) }],
+    ));
+    let t = [Value::Bool(true)];
+    let (ok, total, integrated, proven) = metered_unproven(&m, &t, 7);
+    assert_eq!((ok, total), (Ok(Value::Int(1)), 7));
+    assert_eq!(integrated.0, 1, "the call took an integrated path");
+    assert_eq!(
+        proven.0, 0,
+        "the call took the checked integrated path, not the proven one"
+    );
+    for budget in 0..7 {
+        let (r, ended, _, _) = metered_unproven(&m, &t, budget);
+        assert_eq!(
+            (r, ended),
+            (Err(VmError::StepBudgetExceeded { max: budget }), budget + 1),
+            "budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn the_step_counter_is_exact_through_the_checked_integrated_return() {
+    // main(c: Bool) calls g(c); g(c: Bool) -> Int returns 1 or "s" (a join: the return is unprovable, so it is the
+    // checked integrated `Return`, not `ReturnFast`). With c = true: Move 1, Call 1 + argc 1, JumpIfFalse 1,
+    // LoadConst 1, Jump 1, g's Return 1, main's Return 1 (general) = 8; budget 6 fails at g's return.
+    let mut m = BytecodeModule::new();
+    m.consts.intern(Const::Int(1));
+    m.consts.intern(Const::Str("s".into()));
+    m.functions.push(func(
+        "main",
+        vec![TypeExpr::Prim(PrimTy::Bool)],
+        int(),
+        2,
+        vec![
+            Instr::Move {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            call(1, 1, 1, 0),
+            Instr::Return { src: Some(Reg(0)) },
+        ],
+    ));
+    m.functions.push(func(
+        "g",
+        vec![TypeExpr::Prim(PrimTy::Bool)],
+        int(),
+        2,
+        vec![
+            Instr::JumpIfFalse {
+                cond: Reg(0),
+                target: CodeOffset(3),
+            },
+            k(1, 0),
+            Instr::Jump {
+                target: CodeOffset(4),
+            },
+            k(1, 1),
+            Instr::Return { src: Some(Reg(1)) },
+        ],
+    ));
+    let t = [Value::Bool(true)];
+    let (ok, total, integrated, proven) = metered_unproven(&m, &t, 8);
+    assert_eq!((ok, total), (Ok(Value::Int(1)), 8));
+    assert_eq!(
+        integrated.1, 1,
+        "g's return took an integrated path (main's, the entry's, is general)"
+    );
+    assert_eq!(
+        proven.1, 0,
+        "the return took the checked integrated path, not the proven one"
+    );
+    for budget in 0..8 {
+        let (r, ended, _, _) = metered_unproven(&m, &t, budget);
+        assert_eq!(
+            (r, ended),
+            (Err(VmError::StepBudgetExceeded { max: budget }), budget + 1),
+            "budget {budget}"
+        );
+    }
+}
+
+#[test]
+fn an_error_in_a_superinstructions_second_part_reports_that_parts_pc() {
+    // main(x: Int) -> Int: pc 0 LoadConst r1 <- 1; pc 1 r2 = r0 + r1; pc 2 Return r2. Load-time fusion runs pc 0-1 as
+    // one `IntOpK`; its addition overflows at x = i64::MAX, and the error carries the addition's own pc (1), exactly as
+    // the unfused instructions would. The same program without the fusable pattern (the constant in a register loaded
+    // at pc 0, the addition at pc 2, after a Move at pc 1) reports pc 2: the pc is the failing instruction's, fused or not.
+    let mut m = BytecodeModule::new();
+    m.consts.intern(Const::Int(1));
+    m.functions.push(func(
+        "main",
+        vec![int()],
+        int(),
+        3,
+        vec![
+            k(1, 0),
+            Instr::IntArith {
+                op: pura_bytecode::NumBinOp::Add,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::Return { src: Some(Reg(2)) },
+        ],
+    ));
+    for lim in [Limits::default(), steps(1_000)] {
+        assert_eq!(
+            exec(&m, &[Value::Int(i64::MAX)], &lim).0,
+            Err(VmError::IntOverflow { func: 0, pc: 1 })
+        );
+        assert_eq!(exec(&m, &[Value::Int(41)], &lim).0, Ok(Value::Int(42)));
+    }
+    let mut u = BytecodeModule::new();
+    u.consts.intern(Const::Int(1));
+    u.functions.push(func(
+        "main",
+        vec![int()],
+        int(),
+        4,
+        vec![
+            k(1, 0),
+            Instr::Move {
+                dst: Reg(3),
+                src: Reg(1),
+            },
+            Instr::IntArith {
+                op: pura_bytecode::NumBinOp::Add,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(3),
+            },
+            Instr::Return { src: Some(Reg(2)) },
+        ],
+    ));
+    for lim in [Limits::default(), steps(1_000)] {
+        assert_eq!(
+            exec(&u, &[Value::Int(i64::MAX)], &lim).0,
+            Err(VmError::IntOverflow { func: 0, pc: 2 })
+        );
+    }
+}
