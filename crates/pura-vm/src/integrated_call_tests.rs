@@ -922,3 +922,70 @@ fn an_error_in_a_superinstructions_second_part_reports_that_parts_pc() {
         );
     }
 }
+
+#[test]
+fn a_proven_return_without_references_releases_its_frames_register_accounting() {
+    // Production fast paths (no shadow re-checks): main(x) calls g twice, each a proven CallFast/ReturnFast whose
+    // function holds no reference (the return skips the window visit and releases only the frame's accounting).
+    // Under a total-register limit that fits main plus one g frame exactly (2 + 1), the second call is admitted only if
+    // the first return released g's registers from the aggregate count; a leaked count would refuse it with
+    // `TotalFrameRegistersExceeded`.
+    NO_SHADOW.with(|c| c.set(true));
+    let mut m = BytecodeModule::new();
+    m.consts.intern(Const::Int(0));
+    m.functions.push(func(
+        "main",
+        vec![int()],
+        int(),
+        2,
+        vec![
+            Instr::Move {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            call(1, 1, 1, 0),
+            Instr::Move {
+                dst: Reg(1),
+                src: Reg(0),
+            },
+            call(1, 1, 1, 0),
+            Instr::Return { src: Some(Reg(0)) },
+        ],
+    ));
+    m.functions.push(func(
+        "g",
+        vec![int()],
+        int(),
+        1,
+        vec![Instr::Return { src: Some(Reg(0)) }],
+    ));
+    let lim = Limits {
+        max_total_registers: 3,
+        max_frame_registers: 3,
+        ..Limits::default()
+    };
+    PROVEN.with(|c| c.set((0, 0)));
+    let (r, n) = exec(&m, &[Value::Int(7)], &lim);
+    let p = PROVEN.with(std::cell::Cell::get);
+    NO_SHADOW.with(|c| c.set(false));
+    assert_eq!(r, Ok(Value::Int(7)));
+    assert_eq!(
+        n,
+        (2, 2),
+        "both calls and both non-entry returns ran integrated"
+    );
+    assert!(p.1 >= 2, "the returns took the proven fast path: {p:?}");
+    // One register less does not fit main plus a g frame: the limit is exact.
+    let tight = Limits {
+        max_total_registers: 2,
+        max_frame_registers: 2,
+        ..Limits::default()
+    };
+    NO_SHADOW.with(|c| c.set(true));
+    let (r2, _) = exec(&m, &[Value::Int(7)], &tight);
+    NO_SHADOW.with(|c| c.set(false));
+    assert!(
+        matches!(r2, Err(VmError::TotalFrameRegistersExceeded { .. })),
+        "{r2:?}"
+    );
+}
