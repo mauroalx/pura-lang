@@ -1579,3 +1579,42 @@ fn a_heap_valued_entry_result_is_exported_and_the_heap_is_torn_down() {
     );
     assert_eq!(r, Err(VmError::HeapIntegrity));
 }
+
+#[test]
+fn call_indirect_charges_inside_the_simple_region_reach_the_run_counter() {
+    // The module of `make_func_and_call_indirect_run_with_exact_steps`: MakeFunc 1 (general path); LoadConst 1, then
+    // CallIndirect 1 + argc 1 (+0 environment) and inc's integrated Return 1, all inside the simple region; main's
+    // Return 1 (general) — 6. A budget failure leaves the counter at the failed charge's total; the counter the run
+    // ends with is exactly the sequential one at each charge, including the argument-window charge (budget 3).
+    let m = module(
+        vec![
+            func(
+                "main",
+                vec![],
+                int(),
+                2,
+                vec![
+                    make_func(0, 1, vec![]),
+                    load(1, 0),
+                    call_ind(1, 1, 0),
+                    ret(1),
+                ],
+            ),
+            inc(),
+        ],
+        vec![Const::Int(5)],
+    );
+    for (budget, ended) in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)] {
+        let r = exec_with(&m, 0, &[], &steps(budget)).0;
+        assert_eq!(
+            (r.unwrap_err(), crate::exec::test_hooks::last_steps()),
+            (VmError::StepBudgetExceeded { max: budget }, ended),
+            "budget {budget}"
+        );
+    }
+    assert!(matches!(
+        exec_with(&m, 0, &[], &steps(6)).0,
+        Ok(Value::Int(5))
+    ));
+    assert_eq!(crate::exec::test_hooks::last_steps(), 6);
+}
