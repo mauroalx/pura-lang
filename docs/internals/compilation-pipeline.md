@@ -1,7 +1,7 @@
 # Compilation Pipeline
 
-**Status:** IMPLEMENTED (M0) — lexing, parsing, semantic analysis, bytecode lowering, encoding,
-verification, and execution (M0.1–M0.4).
+**Status:** IMPLEMENTED (EXPERIMENTAL) — lexing, parsing, semantic analysis with modules, bytecode lowering,
+encoding (format v7), verification, and execution.
 
 ## Objective
 

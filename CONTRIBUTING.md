@@ -6,10 +6,11 @@ the [Code of Conduct](CODE_OF_CONDUCT.md) and [Governance](GOVERNANCE.md) before
 
 ## Project phase
 
-The language is pre-Alpha and EXPERIMENTAL. The current milestone (M0) is a minimal, correct core.
-Large areas (modules, collections, generics, standard library, Desktop SDK, concurrency) are
-**specified but not implemented** — see the [feature matrix](docs/feature-matrix.md). Expect the
-public surface to change.
+The language is in its Alpha stage and EXPERIMENTAL. The core language — composite types, generics,
+functions and closures, error handling, and modules — is implemented as an experimental subset; collections, the
+standard library, the Desktop SDK and concurrency are **specified but not implemented**. See the
+[feature matrix](docs/feature-matrix.md) for each feature and [docs/MILESTONES.md](docs/MILESTONES.md) for what the
+milestone identifiers mean. Expect the public surface to change.
 
 ## What changes need an RFC
 

@@ -1,8 +1,9 @@
 # Getting Started
 
-> Pura-Lang is **EXPERIMENTAL (pre-Alpha)**. This guide covers the small, working Milestone 0 core:
-> building the toolchain and running a program. Most language features are not implemented yet — see the
-> [feature matrix](feature-matrix.md).
+> Pura-Lang is **EXPERIMENTAL** and in its Alpha stage. This guide covers building the toolchain and running a
+> program. The implemented language subset (composite types, generics, functions and closures, error handling,
+> modules) is described in the [language reference](language-reference.md) and the [feature matrix](feature-matrix.md);
+> collections and the standard library are not implemented yet (see [MILESTONES.md](MILESTONES.md)).
 
 ## Prerequisites
 

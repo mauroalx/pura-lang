@@ -22,10 +22,13 @@ operators, and `print`. Accepted and frozen as the foundation — not stable, no
 > EXPERIMENTAL; the [feature matrix](feature-matrix.md) gives the exact status of each.
 
 - **Available (EXPERIMENTAL):** records and enums with pattern matching; a minimal, coherent generics subset (with
-  direct generic function execution); first-class functions and closures.
-- **In development:** the fallible-value core — public `Result`/`Option`, `?`, deterministic cleanup (`using`/`defer`).
-- **Planned:** modules and stable type identity; collections and iterator adapters; essential standard library
-  (strings, math, files, streams, env, CLI, time).
+  direct generic function execution); first-class functions and closures; the fallible-value core (`Result`/`Option`,
+  `?`, deterministic cleanup with `using`/`defer`); modules with imports, visibility and stable type identity; an
+  execution model with an optional step budget and enforced resource limits.
+- **Planned, in order:** collections (`List`, `Map`, `Set`) and the public weak-reference API; the essential standard
+  library (strings, math, files, streams, env, CLI, time); diagnostics hardening; then final Alpha validation.
+
+The milestone identifiers behind these stages (`A1` … `A8`) are explained in [MILESTONES.md](MILESTONES.md).
 
 ## Beta — Real desktop applications · **Planned**
 

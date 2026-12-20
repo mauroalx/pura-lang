@@ -13,7 +13,7 @@ Designed for productivity, correctness, and responsive native applications.
 ![written in](https://img.shields.io/badge/written%20in-Rust-DEA584)
 ![platform](https://img.shields.io/badge/platform-Linux%20first-0A7E8C)
 
-[Getting Started](docs/getting-started.md) · [Documentation](docs/) · [Feature Matrix](docs/feature-matrix.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Getting Started](docs/getting-started.md) · [Documentation](docs/) · [Feature Matrix](docs/feature-matrix.md) · [Roadmap](docs/roadmap.md) · [Milestones](docs/MILESTONES.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -96,8 +96,9 @@ Pura-Lang is a small, auditable toolchain, all in one Rust workspace:
    and authoritative per-function signatures. Compilation is deterministic.
 4. **The verifier** checks a bytecode module before it runs (types at call boundaries, structural limits);
    the Alpha pipeline rejects older, incompatible bytecode versions.
-5. **A register-based virtual machine** executes the verified module via the `pura` CLI, with local reference
-   counting for heap values and controlled runtime diagnostics.
+5. **A register-based virtual machine** executes the verified module via the `pura` CLI, with a per-run,
+   reference-counted heap reached through validated handles, enforced resource limits, and controlled runtime
+   diagnostics.
 
 The language core (lexer, parser, semantic analysis, bytecode, verifier, virtual machine and the logical module
 resolver) uses only the Rust standard library and has no external dependencies. The single external dependency in
@@ -115,16 +116,15 @@ Pura-Lang is in **active Alpha**. The exact, versioned status of each feature �
 
 - **Working today (EXPERIMENTAL):** the end-to-end core — `Int` (64-bit, checked) and `Float` (IEEE-754)
   values; `let` / `var` / `const` bindings; functions, recursion, and a single `main()` entry; `if` / `else`,
-  `while`, short-circuit `&&` / `||`; the `print` built-in; and the bytecode format, verifier, deterministic
-  compilation, and source-mapped diagnostics. Composite types (records, enums, and pattern matching) and a
-  minimal generics subset (generic records, enums, and functions with capability bounds) are part of the Alpha
-  line — see the feature matrix for their current published status.
-- **Partially implemented (EXPERIMENTAL):** the error model — the prelude `Option`, `Result` and `Error` types, the
-  `?` operator, deterministic cleanup (`defer`, `using`) and unwinding on panics are available; the language's native
+  `while`, short-circuit `&&` / `||`; the `print` built-in; records, enums and pattern matching; a minimal generics
+  subset (generic records, enums and functions with capability bounds); first-class functions and closures; the
+  error model (`Option`, `Result`, `Error`, the `?` operator, deterministic cleanup with `defer`/`using`, unwinding on
+  panics); modules with imports, visibility and stable type identity; an optional step budget and enforced resource
+  limits; and the bytecode format, verifier, deterministic compilation and source-mapped diagnostics. The native
   catalog declares no resource type yet (files and other resources come with the standard library).
-- **Specified but not implemented:** modules, collections, the standard library, reactivity, concurrency,
-  persistence, and the Desktop SDK are **specified in the RFCs** and tracked in the feature matrix. *Specified
-  does not mean implemented.*
+- **Specified but not implemented:** collections, the standard library, reactivity, concurrency, persistence, and the
+  Desktop SDK are **specified in the RFCs** and tracked in the feature matrix. *Specified does not mean implemented.*
+  The milestone plan is in [docs/MILESTONES.md](docs/MILESTONES.md).
 
 **Maturity note.** Error handling is a controlled-failure model inside the VM: for the covered input
 contracts and the classes exercised by the tests and fuzzing, invalid input yields controlled diagnostics
@@ -140,7 +140,7 @@ absence, and the runtime is **not** a security sandbox for untrusted code (see
 - **[Language directions & architecture](docs/language-directions.md)** · **[Internals](docs/internals/)** —
   how the compiler and VM work.
 - **[Feature matrix](docs/feature-matrix.md)** · **[Known limitations](docs/known-limitations.md)** ·
-  **[Roadmap](docs/roadmap.md)** · **[Conformance](docs/conformance.md)**.
+  **[Roadmap](docs/roadmap.md)** · **[Milestones](docs/MILESTONES.md)** · **[Conformance](docs/conformance.md)**.
 - **[Specifications (RFCs)](docs/rfcs/)** and **[Architecture decisions (ADRs)](docs/adr/)**.
 
 ## Contributing

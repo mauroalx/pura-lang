@@ -6,7 +6,7 @@
 
 ## Project maturity
 
-Pura-Lang is **EXPERIMENTAL (pre-Alpha)**. It is not intended for production use, and the runtime is
+Pura-Lang is **EXPERIMENTAL** (Alpha stage). It is not intended for production use, and the runtime is
 **not** a sandbox for executing untrusted code. Please read the
 [security model](docs/architecture/security-model.md) before relying on any security property.
 

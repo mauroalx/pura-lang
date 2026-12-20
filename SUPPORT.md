@@ -1,6 +1,6 @@
 # Support
 
-Pura-Lang is **EXPERIMENTAL (pre-Alpha)** and maintained with limited capacity. Please set
+Pura-Lang is **EXPERIMENTAL** (Alpha stage) and maintained with limited capacity. Please set
 expectations accordingly: there are no support SLAs, and many features are not implemented yet.
 
 ## Where to get help
