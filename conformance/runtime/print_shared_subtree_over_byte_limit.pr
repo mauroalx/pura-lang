@@ -1,0 +1,40 @@
+// A small heap graph whose rendering is large: one 1 KiB string shared through 15 levels of records renders
+// 2^15 times (about 33 MB). The rendered size of a printed value is bounded, so this is a controlled failure
+// before the text is produced, not unbounded memory use.
+record L0 { s: String }
+record L1 { a: L0, b: L0 }
+record L2 { a: L1, b: L1 }
+record L3 { a: L2, b: L2 }
+record L4 { a: L3, b: L3 }
+record L5 { a: L4, b: L4 }
+record L6 { a: L5, b: L5 }
+record L7 { a: L6, b: L6 }
+record L8 { a: L7, b: L7 }
+record L9 { a: L8, b: L8 }
+record L10 { a: L9, b: L9 }
+record L11 { a: L10, b: L10 }
+record L12 { a: L11, b: L11 }
+record L13 { a: L12, b: L12 }
+record L14 { a: L13, b: L13 }
+record L15 { a: L14, b: L14 }
+fn main() {
+    print("before")
+    let v0 = L0 { s: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }
+    let v1 = L1 { a: v0, b: v0 }
+    let v2 = L2 { a: v1, b: v1 }
+    let v3 = L3 { a: v2, b: v2 }
+    let v4 = L4 { a: v3, b: v3 }
+    let v5 = L5 { a: v4, b: v4 }
+    let v6 = L6 { a: v5, b: v5 }
+    let v7 = L7 { a: v6, b: v6 }
+    let v8 = L8 { a: v7, b: v7 }
+    let v9 = L9 { a: v8, b: v8 }
+    let v10 = L10 { a: v9, b: v9 }
+    let v11 = L11 { a: v10, b: v10 }
+    let v12 = L12 { a: v11, b: v11 }
+    let v13 = L13 { a: v12, b: v12 }
+    let v14 = L14 { a: v13, b: v13 }
+    let v15 = L15 { a: v14, b: v14 }
+    print(v15)
+    print("unreachable")
+}

@@ -1,0 +1,3 @@
+exit=1 stderr~too deep/large to format for print
+first 2cleanup
+outer cleanup

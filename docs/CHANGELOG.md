@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+### Changed (`print` output limits and accounting)
+
+- The formatted text of one `print` argument is limited to 16 MiB. The previous limits counted values visited and
+  nesting depth, not bytes: a value whose fields share one large string renders that string once per occurrence, so a
+  small program could make `print` build a text of many gigabytes in memory. Each piece of text is now admitted before
+  it is produced (byte limit, then output steps, then fallible storage), and an argument is still written only once it
+  is fully formatted.
+- A top-level `String` argument is written directly from the heap, without a copy; the byte limit does not apply to it.
+- Under a finite step budget (`--max-steps`), `print` charges one step per started 64-byte block of each argument
+  beyond the first 64 bytes, before the block is produced; the weight of a nested `Error` is charged before it is
+  rendered rather than after the argument is formatted.
+
+Compatibility:
+
+- Printing a composite value whose formatted text exceeds 16 MiB is now the controlled runtime error
+  `FormatLimitExceeded` ("composite value too deep/large to format for print"; exit status 1) instead of succeeding
+  or exhausting memory. Top-level strings of any size print as before.
+- Under `--max-steps`, a program printing arguments longer than 64 bytes needs more steps than before
+  (`ceil((len - 64) / 64)` per argument); output of at most 64 bytes per argument needs exactly the same steps. Without
+  `--max-steps` nothing is charged.
+- Output of every program that prints within these limits is unchanged, byte for byte.
+
 ### Changed (VM dispatch of homogeneous instruction runs)
 
 - Constant loads of small `Int` constants are specialized at load time, and runs of at least 4 such loads or at least

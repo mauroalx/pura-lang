@@ -189,6 +189,30 @@ required. Output goes through an injected `std::io::Write` sink (Reuse First); a
 controlled `OutputWriteFailed` (no Rust panic). **Already-written output is not rolled back** when a
 later failure occurs — an external effect that happened, happened.
 
+**Output limits and accounting.** Each argument is written only once it is fully formatted, so a formatting or resource
+failure writes nothing of that argument (earlier arguments stay written; pending cleanups still run). The limits of one
+argument, each checked before the text it guards is produced:
+
+| Limit | Value | Bounds | Failure |
+|---|---|---|---|
+| print depth | 128 nested values | the recursion of the formatter | `FormatLimitExceeded` |
+| print work | 2^20 visited values | the number of values rendered | `FormatLimitExceeded` |
+| print bytes | 16 MiB (16,777,216 bytes) of formatted text | the rendered size, and with it the temporary formatting storage | `FormatLimitExceeded` |
+
+The byte limit exists because the value count does not bound the rendered size: a value whose fields share one large
+string renders that string once per occurrence, so a small heap graph can render to a text far larger than itself.
+Formatting storage is reserved fallibly and never requested beyond the byte limit (a refused reservation is
+`HeapStorageUnavailable`); one argument's text is held at a time. A top-level `String` argument is written directly
+from the heap: it is not copied, and the byte limit does not apply to it. A nested string is admitted at its minimum
+quoted length (its bytes plus two quotes) before it is scanned for escapes, then at its exact escaped length.
+
+Under a finite step budget, `print` also charges its **output volume**: the argument step of the instruction covers the
+first 64 bytes of each argument, and every further started 64-byte block costs one step, charged before its first byte
+is produced (for a nested string, before it is scanned). Output of at most 64 bytes per argument is charged exactly as
+the instruction alone; a program's total output is bounded by its step budget. The weight of a printed `Error` is
+charged when the error is met, before it is rendered. Ordinary execution charges nothing, and its output is an
+unbounded stream.
+
 ## Floating-point conformance
 
 Distinct Float concerns, kept separate so none is over-claimed:
