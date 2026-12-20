@@ -892,3 +892,69 @@ fn residue_flag_boundaries() {
         "member inside the clipped range"
     );
 }
+
+#[test]
+fn two_register_sequences_fuse_into_their_superinstructions() {
+    // `IntCmp` `<`/`<=` followed by `JumpIfFalse` on its result fuses into `IntCmpJf` (the `<=` choice preserved), and two
+    // consecutive `Move`s fuse into `Move2`; the original instructions stay in the stream after the fused entry.
+    let consts = pura_bytecode::ConstPool::default();
+    for (op, le) in [
+        (pura_bytecode::CmpOp::Lt, false),
+        (pura_bytecode::CmpOp::Le, true),
+    ] {
+        let code = [
+            Instr::IntCmp {
+                op,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::JumpIfFalse {
+                cond: Reg(2),
+                target: CodeOffset(0),
+            },
+            Instr::Return { src: Some(Reg(0)) },
+        ];
+        let mut out = lower_slice(&code);
+        fuse(&code, &consts, &mut out);
+        assert_eq!(
+            out[0],
+            CInstr::IntCmpJf {
+                le,
+                dst: 2,
+                a: 0,
+                b: 1,
+                target: 0
+            },
+            "{op:?}"
+        );
+        assert_eq!(out[1], lower(&code[1]), "the jump stays in the stream");
+    }
+    let code = [
+        Instr::Move {
+            dst: Reg(2),
+            src: Reg(0),
+        },
+        Instr::Move {
+            dst: Reg(3),
+            src: Reg(1),
+        },
+        Instr::Return { src: Some(Reg(2)) },
+    ];
+    let mut out = lower_slice(&code);
+    fuse(&code, &consts, &mut out);
+    assert_eq!(
+        out[0],
+        CInstr::Move2 {
+            d1: 2,
+            s1: 0,
+            d2: 3,
+            s2: 1
+        }
+    );
+    assert_eq!(
+        out[1],
+        lower(&code[1]),
+        "the second Move stays in the stream"
+    );
+}

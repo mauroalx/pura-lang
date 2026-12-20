@@ -1970,12 +1970,14 @@ impl ExecState {
         // its window; visiting an empty set releases nothing, so only its accounting is released (shadow mode still
         // visits and checks the window). An ancestor's dead reference lying in the window stays owned by that active
         // ancestor's frame and is released with it.
-        if refs || crate::exec::shadow_evidence() {
-            self.release_window_refs();
+        let prev_len = if refs || crate::exec::shadow_evidence() {
+            self.release_window_refs()
         } else {
-            self.logical_active -= u64::from(self.stack[n - 1].size);
-        }
-        self.extent = self.stack[n - 1].prev_len as usize;
+            let rec = &self.stack[n - 1];
+            self.logical_active -= u64::from(rec.size);
+            rec.prev_len as usize
+        };
+        self.extent = prev_len;
         self.stack.truncate(n - 1);
         let caller = &self.stack[n - 2];
         let slot = &mut self.regs[caller.base + dst.0 as usize];
@@ -2380,6 +2382,30 @@ mod tests {
     /// Regression: a dead ancestor reference lying past the immediate caller's window is released when a deeper fast
     /// callee's window covers it, even when the call site's load-time residue flag is false — exactly as the general
     /// entry releases it (eager, no timing change).
+    #[test]
+    fn a_fast_return_restores_the_active_frames_extent() {
+        // Both modes. `main` (2 registers) fast-enters G (6 registers) at its r1: G's window [1, 7) grows the storage
+        // past `main`'s end. After G's fast return (no references), the extent is again the active frames' maximum end,
+        // `main`'s 2 — not G's 7 — so a later trim, call-time length or ancestor-tail check sees only live windows.
+        for shadow_off in [true, false] {
+            crate::exec::NO_SHADOW.with(|c| c.set(shadow_off));
+            let limits = Limits::default();
+            let mut st = ExecState::with_handle_slots(0);
+            push(&mut st, 2, &limits).unwrap();
+            st.top_mut().write(Reg(1), Value::Int(5));
+            st.fast_enter(FuncIdx(1), 6, Reg(0), Reg(1), 1, false, &limits)
+                .unwrap();
+            assert_eq!(st.extent, 7, "G's window end (shadow off: {shadow_off})");
+            st.fast_return(Some(Reg(0)), false);
+            assert_eq!(
+                st.extent, 2,
+                "the active frames' extent after the return (shadow off: {shadow_off})"
+            );
+            assert_eq!(st.top().read(Reg(0), 0), Ok(&Value::Int(5)));
+        }
+        crate::exec::NO_SHADOW.with(|c| c.set(false));
+    }
+
     #[test]
     fn an_ancestor_reference_past_the_callers_window_is_released_at_fast_entry() {
         // Both modes: shadow off (as release builds run — the residue walk is skipped by the flag, so only the ancestor

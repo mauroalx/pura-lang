@@ -3564,6 +3564,155 @@ mod tests {
     /// integrity check point with `HeapIntegrity` and the jump part's own pc (2) on the frame — not the compare's (1) —
     /// after charging exactly the three parts, in both execution modes. Defect injection: a latched fault cannot occur
     /// in a correct run, so this reaches the check point only through the test seam.
+    /// The two-register fused forms are produced at load time and run with the exact semantics, charges and error pcs
+    /// of the instructions they replace, in both execution modes: `IntCmpJf` (`IntCmp` `<`/`<=` then `JumpIfFalse`;
+    /// the `<` / `<=` choice at the equality boundary, the comparison flag written, the jump part's pc at a latched
+    /// fault on a backward jump) and `Move2` (two consecutive `Move`s: both executed in order, and an error in the second
+    /// reports the second's pc after charging both parts).
+    #[test]
+    fn two_register_fused_forms_keep_the_semantics_and_pcs_of_their_parts() {
+        let r = Reg;
+        // The fused forms as load-time fusion produces them (that the fusion happens is asserted in `compact::tests`),
+        // followed by the original instructions, which stay in the stream.
+        let cmp_jf = |le: bool, target: u32| {
+            vec![
+                CInstr::IntCmpJf {
+                    le,
+                    dst: 2,
+                    a: 0,
+                    b: 1,
+                    target,
+                },
+                crate::compact::lower(&Instr::JumpIfFalse {
+                    cond: r(2),
+                    target: CodeOffset(target),
+                }),
+                crate::compact::lower(&Instr::Return { src: Some(r(0)) }),
+                crate::compact::lower(&Instr::Return { src: Some(r(1)) }),
+            ]
+        };
+        let moves = [
+            CInstr::Move2 {
+                d1: 2,
+                s1: 0,
+                d2: 3,
+                s2: 1,
+            },
+            crate::compact::lower(&Instr::Move {
+                dst: r(3),
+                src: r(1),
+            }),
+            crate::compact::lower(&Instr::Return { src: Some(r(2)) }),
+        ];
+        for metered in [false, true] {
+            let limits = if metered {
+                Limits {
+                    steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let frame = |st: &mut crate::frame::ExecState| {
+                st.push_frame(
+                    FuncIdx(0),
+                    4,
+                    Reg(0),
+                    std::iter::empty(),
+                    None,
+                    None,
+                    crate::frame::FrameKind::Ordinary,
+                    &limits,
+                )
+                .unwrap();
+            };
+            let run = |st: &mut crate::frame::ExecState, code: &[CInstr]| {
+                let (mut f, steps) = st.top_mut_and_steps();
+                let r = if metered {
+                    run_window::<true>(&mut f, steps, &limits, code, &[])
+                } else {
+                    run_window::<false>(&mut f, steps, &limits, code, &[])
+                };
+                (r.map(|_| ()), f.pc)
+            };
+            // IntCmpJf at the equality boundary: 3 < 3 is false (jump taken), 3 <= 3 is true (falls through to pc 2).
+            for (le, taken) in [(false, true), (true, false)] {
+                // A forward jump to pc 3, so a taken jump leaves the window at a general instruction.
+                let code = cmp_jf(le, 3);
+                let op = le;
+                let mut st = crate::frame::ExecState::with_handle_slots(0);
+                frame(&mut st);
+                st.top_mut().write(r(0), Value::Int(3));
+                st.top_mut().write(r(1), Value::Int(3));
+                let (res, pc) = run(&mut st, &code);
+                assert!(res.is_ok(), "metered={metered} le={op}");
+                assert_eq!(
+                    pc,
+                    if taken { 3 } else { 2 },
+                    "metered={metered} le={op}: the jump outcome at a == b"
+                );
+                assert_eq!(
+                    st.top().read(r(2), 0),
+                    Ok(&Value::Bool(!taken)),
+                    "metered={metered} le={op}: the comparison flag is written"
+                );
+                assert_eq!(st.steps, if metered { 2 } else { 0 }, "two parts charged");
+            }
+            // IntCmpJf backward jump with a latched fault: stops at the jump part's pc (1), both parts charged.
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            frame(&mut st);
+            st.top_mut().write(r(0), Value::Int(5));
+            st.top_mut().write(r(1), Value::Int(0));
+            st.heap.latch_for_test();
+            let (res, pc) = run(&mut st, &cmp_jf(false, 0));
+            assert!(
+                matches!(res, Err(VmError::HeapIntegrity)),
+                "metered={metered}"
+            );
+            assert_eq!(
+                pc, 1,
+                "metered={metered}: the jump part's pc is on the frame"
+            );
+            assert_eq!(st.steps, if metered { 2 } else { 0 });
+            // Move2: both moves run in order.
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            frame(&mut st);
+            st.top_mut().write(r(0), Value::Int(10));
+            st.top_mut().write(r(1), Value::Int(11));
+            let code = moves;
+            let (res, pc) = run(&mut st, &code);
+            assert!(res.is_ok(), "metered={metered}");
+            assert_eq!(pc, 2, "metered={metered}: stops at the return");
+            assert_eq!(st.top().read(r(2), 0), Ok(&Value::Int(10)));
+            assert_eq!(st.top().read(r(3), 0), Ok(&Value::Int(11)));
+            assert_eq!(st.steps, if metered { 2 } else { 0 });
+            // Move2 whose second source is uninitialized: the error carries the second part's pc (1).
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            frame(&mut st);
+            st.top_mut().write(r(0), Value::Int(10));
+            let (res, pc) = run(&mut st, &code);
+            assert_eq!(
+                res,
+                Err(VmError::UninitializedRegister {
+                    func: 0,
+                    reg: 1,
+                    pc: 1
+                }),
+                "metered={metered}"
+            );
+            assert_eq!(
+                pc, 1,
+                "metered={metered}: the failing part's pc is on the frame"
+            );
+            assert_eq!(
+                st.top().read(r(2), 0),
+                Ok(&Value::Int(10)),
+                "the first move took effect"
+            );
+            assert_eq!(st.steps, if metered { 2 } else { 0 });
+        }
+    }
+
     #[test]
     fn a_latched_fault_at_a_fused_backward_jump_stops_at_the_jump_parts_pc() {
         let r = Reg;
@@ -3638,112 +3787,125 @@ mod tests {
     #[test]
     fn field_access_in_the_simple_loop_fails_closed_at_its_pc() {
         let r = Reg;
-        let limits = Limits::default();
-        let cases: [(Instr, &str); 4] = [
-            (
-                Instr::GetField {
-                    dst: r(2),
-                    src: r(0),
-                    field_idx: 0,
-                },
-                "GetField on a non-composite",
-            ),
-            (
-                Instr::GetField {
-                    dst: r(2),
-                    src: r(1),
-                    field_idx: 1,
-                },
-                "field index out of range",
-            ),
-            (
-                Instr::SetField {
-                    target: r(0),
-                    field_idx: 0,
-                    value: r(1),
-                },
-                "SetField on a non-composite",
-            ),
-            (
-                Instr::SetField {
-                    target: r(1),
-                    field_idx: 1,
-                    value: r(1),
-                },
-                "field index out of range",
-            ),
-        ];
-        for (instr, what) in cases {
-            let mut st = crate::frame::ExecState::with_handle_slots(0);
-            st.push_frame(
-                FuncIdx(0),
-                3,
-                Reg(0),
-                std::iter::empty(),
-                None,
-                None,
-                crate::frame::FrameKind::Ordinary,
-                &limits,
-            )
-            .unwrap();
-            {
-                let mut f = st.top_mut();
-                f.write(r(0), Value::Int(1));
-                f.alloc_into(
-                    r(1),
-                    HObj::Comp {
-                        type_idx: 0,
-                        variant: 0,
-                        fields: vec![Value::Int(9)],
+        // Both execution modes: the failing pc must be on the frame whichever way the instance advances its pc.
+        for metered in [false, true] {
+            let limits = if metered {
+                Limits {
+                    steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let cases: [(Instr, &str); 4] = [
+                (
+                    Instr::GetField {
+                        dst: r(2),
+                        src: r(0),
+                        field_idx: 0,
                     },
+                    "GetField on a non-composite",
+                ),
+                (
+                    Instr::GetField {
+                        dst: r(2),
+                        src: r(1),
+                        field_idx: 1,
+                    },
+                    "field index out of range",
+                ),
+                (
+                    Instr::SetField {
+                        target: r(0),
+                        field_idx: 0,
+                        value: r(1),
+                    },
+                    "SetField on a non-composite",
+                ),
+                (
+                    Instr::SetField {
+                        target: r(1),
+                        field_idx: 1,
+                        value: r(1),
+                    },
+                    "field index out of range",
+                ),
+            ];
+            for (instr, what) in cases {
+                let mut st = crate::frame::ExecState::with_handle_slots(0);
+                st.push_frame(
+                    FuncIdx(0),
+                    3,
+                    Reg(0),
+                    std::iter::empty(),
+                    None,
+                    None,
+                    crate::frame::FrameKind::Ordinary,
                     &limits,
                 )
                 .unwrap();
-            }
-            let live = st.heap.live();
-            // The failing instruction is the second one (pc 1).
-            let code = [
-                Instr::Jump {
-                    target: CodeOffset(1),
-                },
-                instr.clone(),
-            ];
-            {
-                let (mut f, steps) = st.top_mut_and_steps();
-                let Err(e) = run_window::<false>(
-                    &mut f,
-                    steps,
-                    &limits,
-                    &crate::compact::lower_slice(&code),
-                    &[],
-                ) else {
-                    panic!("{instr:?}: must fail")
+                {
+                    let mut f = st.top_mut();
+                    f.write(r(0), Value::Int(1));
+                    f.alloc_into(
+                        r(1),
+                        HObj::Comp {
+                            type_idx: 0,
+                            variant: 0,
+                            fields: vec![Value::Int(9)],
+                        },
+                        &limits,
+                    )
+                    .unwrap();
+                }
+                let live = st.heap.live();
+                // The failing instruction is the second one (pc 1).
+                let code = [
+                    Instr::Jump {
+                        target: CodeOffset(1),
+                    },
+                    instr.clone(),
+                ];
+                {
+                    let (mut f, steps) = st.top_mut_and_steps();
+                    let lowered = crate::compact::lower_slice(&code);
+                    let run = if metered {
+                        run_window::<true>(&mut f, steps, &limits, &lowered, &[])
+                    } else {
+                        run_window::<false>(&mut f, steps, &limits, &lowered, &[])
+                    };
+                    let Err(e) = run else {
+                        panic!("{instr:?}: must fail")
+                    };
+                    assert_eq!(
+                        e,
+                        VmError::CompositeRuntime {
+                            func: 0,
+                            pc: 1,
+                            what
+                        },
+                        "{instr:?}"
+                    );
+                    assert_eq!(
+                        f.pc, 1,
+                        "{instr:?} (metered={metered}): the failing pc is on the frame"
+                    );
+                    assert!(
+                        f.read(r(2), 0).is_err(),
+                        "{instr:?}: no destination written"
+                    );
+                }
+                assert_eq!(st.heap.live(), live, "{instr:?}: no object created or lost");
+                let top = st.top();
+                let Ok(Value::Obj(h)) = top.read(r(1), 0) else {
+                    panic!("the record is still in r1")
                 };
                 assert_eq!(
-                    e,
-                    VmError::CompositeRuntime {
-                        func: 0,
-                        pc: 1,
-                        what
-                    },
-                    "{instr:?}"
-                );
-                assert_eq!(f.pc, 1, "{instr:?}: the failing pc is on the frame");
-                assert!(
-                    f.read(r(2), 0).is_err(),
-                    "{instr:?}: no destination written"
-                );
-            }
-            assert_eq!(st.heap.live(), live, "{instr:?}: no object created or lost");
-            let top = st.top();
-            let Ok(Value::Obj(h)) = top.read(r(1), 0) else {
-                panic!("the record is still in r1")
-            };
-            assert_eq!(
                 top.heap.rc(h),
                 Ok(1),
                 "{instr:?}: the record's count is unchanged (the duplicated value was released)"
             );
+            }
         }
     }
 
