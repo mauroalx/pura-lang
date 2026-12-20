@@ -1,7 +1,7 @@
 # Security Model
 
 > **Status: EXPERIMENTAL.** This document describes the **actual** security posture of Pura-Lang's
-> current implementation (Milestone 0) and its **planned** direction. It deliberately does **not**
+> current implementation (Alpha, EXPERIMENTAL) and its **planned** direction. It deliberately does **not**
 > claim guarantees the language does not yet provide. Where a protection is planned but not
 > implemented, it is labeled as such. This is engineering documentation, not a certification.
 >
@@ -25,16 +25,16 @@ current model therefore assumes:
 |---|---|
 | **Source → tokens → AST → semantic model** | Invalid input produces **controlled diagnostics** (stable `category:code`) rather than a Rust panic or process abort, for the input classes covered by our tests and fuzzing. Depth and recovery are bounded to limit resource use. |
 | **Compiler → bytecode** | Compiler-produced bytecode preserves the language's declared type contracts (sema + lowering). |
-| **Bytecode → verifier** | The verifier performs structural validation, definite-initialization analysis, and partial static type checks on bytecode of **any** origin, under its own work budget. It is **not** a sandbox. |
-| **Verifier → VM** | The VM only runs **verified** bytecode (there is no public API path to execute unverified bytecode). Typed operations validate value tags at the point of use. |
-| **VM → native (`print`)** | Native operations are invoked through a controlled boundary; absence of a native is a controlled error, not undefined behavior. |
+| **Bytecode → verifier** | The verifier (`pura_bytecode::verify`) checks bytecode of **any** origin — decoded, compiler-produced or constructed directly — from scratch: structural validity, generic well-formedness, control flow, definite register initialization (including the call-window rule), and static types derived from the authoritative per-function signatures the format carries. What stays statically unknown is recorded as a runtime obligation for the VM. All of it runs under aggregate work and storage budgets. It is **not** a sandbox and does not prove termination. |
+| **Verifier → VM** | The VM only runs **verified** bytecode: `pura_vm::run` takes a `Verified` witness, and there is no public API path to execute unverified bytecode. Typed operations validate value tags at the point of use. Where verification proved a call or return boundary, release builds omit the corresponding runtime type comparisons; debug builds and builds with the `shadow-evidence` feature still run them and panic on any disagreement (see [vm-runtime.md](../internals/vm-runtime.md)). |
+| **VM → native** | Natives (`print` and the `Error` natives in the standard host) are invoked through a controlled boundary (`NativeCtx`) and checked against the registry the module was verified with; absence of a native is a controlled error, not undefined behavior. |
 
-## 3. What is guaranteed today (M0, for compiler-produced bytecode)
+## 3. What is guaranteed today (for compiler-produced bytecode)
 
 - **Memory safety:** the **production crates** forbid `unsafe` code (`unsafe_code = "forbid"`). The only
   exception is the **standalone, development-only fuzzing infrastructure**, which is **not part of the
   distributed product**. Within this policy, the implementation is memory-safe by construction.
-- **Operational safety (scoped):** for the M0 input contracts and the input classes covered by our tests
+- **Operational safety (scoped):** for the current input contracts and the input classes covered by our tests
   and fuzzing, malformed, adversarial, or truncated **input to the compiler** is rejected with controlled
   diagnostics rather than a process abort, and deeply nested input is bounded. This is a tested,
   resource-bounded contract for the covered classes — **not an unconditional guarantee for every possible
@@ -44,9 +44,9 @@ current model therefore assumes:
 - **Deterministic checked arithmetic:** integer overflow and division/remainder by zero are detected and
   reported, not silently wrapped.
 - **Resource limits:** the decoder, verifier, and VM each apply **configurable** limits whose default
-  thresholds are **ratified as provisional for the M0 scope** (configurable and revisable for future
-  milestones) — provisional values, not permanent contracts. Every VM limit is validated against a supported ceiling
-  before execution.
+  thresholds are **provisional** (configurable and revisable) — not permanent contracts. Every VM limit is validated
+  against a supported ceiling before execution, and VM storage grows through fallible allocation charged against
+  those limits before the work.
 - **Execution time is not limited by default.** Ordinary execution has no cumulative instruction limit: a program
   that never ends runs until it is stopped. Memory and per-operation work stay bounded by the VM's limits. A finite
   step budget is opt-in (`pura run --max-steps N`, or a host's `StepPolicy::Finite`); a host running untrusted
@@ -55,10 +55,12 @@ current model therefore assumes:
 ## 4. Explicit current limitations (do not over-rely)
 
 - **Not a sandbox.** The runtime does **not** safely isolate untrusted or tampered programs. Full,
-  use-independent type-contract enforcement for **arbitrarily tampered** bytecode is **not** claimed:
-  the Milestone 0 bytecode format carries no function signatures, so some type contracts are checked
-  at the point of use rather than statically for every tampered module (a bounded, documented
-  limitation). Strengthening this is a planned, separately-authorized format evolution.
+  use-independent type-contract enforcement for **arbitrarily tampered** bytecode is **not** claimed.
+  The format carries authoritative function signatures and the verifier checks types statically from
+  them, but some contracts are still discharged at the point of use (for example a register whose type
+  differs between two joining paths in a non-generic function, or a native argument the registry does
+  not pin down). For such modules the VM guarantees memory and operational safety (a typed operation on
+  the wrong tag is a controlled error), not that every tampered module is rejected before it runs.
 - **No filesystem/network/process isolation.** A Pura-Lang program currently has the privileges of the
   user running it.
 - **No cryptography is implemented.** Cryptographic capabilities are deferred; when added they will
