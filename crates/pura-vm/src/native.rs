@@ -2269,6 +2269,24 @@ mod tests {
     }
 
     #[test]
+    fn small_appends_are_charged_per_output_block_not_per_storage_growth() {
+        // 600 appends of 2 bytes: the storage grows at 64, 128, 256, 512 and 1024 bytes, but the output steps follow
+        // the bytes produced (output_steps(1200) = 18), each charged before the block's first byte.
+        let mut steps = 0u64;
+        let mut charge = |n: u64| {
+            steps += n;
+            Ok(())
+        };
+        let mut buf = FmtBuf::new(&mut charge);
+        for i in 1..=600u64 {
+            buf.put("ab").unwrap();
+            assert_eq!(buf.steps_charged, output_steps(2 * i), "after {i} appends");
+        }
+        drop(buf);
+        assert_eq!(steps, 18);
+    }
+
+    #[test]
     fn a_refused_argument_writes_nothing_and_earlier_arguments_stay_written() {
         let (defs, inst) = pair_type();
         let big = shared_dag(&"x".repeat(1024), 16);
