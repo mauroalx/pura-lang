@@ -1246,3 +1246,162 @@ fn main() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(String::from_utf8(out).unwrap(), "a\n6\nx\nk\n");
 }
+
+/// Heap limits reached by a running program are controlled refusals with the documented errors, and the live object
+/// requirement of a loop does not grow with its iteration count.
+///
+/// Object accounting for `run(n)`: the module's string constants are materialized into the heap once per run (one
+/// object each, live for the whole run); each iteration allocates one record. When the record register is reassigned,
+/// the new record is allocated before the previous one is released by the overwrite, so for `n >= 2` two records are
+/// live at that moment. The least admitting `max_objects` is therefore `constants` for `n = 0`, `constants + 1` for
+/// `n = 1`, and `constants + 2` for every `n >= 2`, independent of `n`. One less is refused with
+/// `ObjectLimitExceeded`; a byte limit below one object's charge is refused with `HeapBytesExceeded`; every refused run
+/// leaves no live object after teardown.
+#[test]
+fn heap_limits_reached_by_a_running_program_are_controlled_refusals() {
+    let churn = r#"
+record P { a: Int, s: String }
+fn run(n: Int) -> Int {
+    var i = 0
+    var t = 0
+    while i < n {
+        let p = P { a: i, s: "x" }
+        t = t + p.a
+        i = i + 1
+    }
+    return t
+}
+fn hold(n: Int) -> Int {
+    let a = P { a: 1, s: "x" }
+    let b = P { a: 2, s: "y" }
+    let c = P { a: 3, s: "z" }
+    return a.a + b.a + c.a + n
+}
+fn main() {}
+"#;
+    let m = compile(churn);
+    let host = host_for(&m);
+    let reg = host.registry();
+    let v = verify(&m, &reg).expect("verifies");
+    let go = |name: &str, n: i64, limits: Limits| {
+        let mut out = std::io::sink();
+        let r = crate::exec::execute_value(
+            &v,
+            &host,
+            func_index(&m, name),
+            &[Value::Int(n)],
+            &mut out,
+            &limits,
+        );
+        (r, crate::exec::test_hooks::last_live())
+    };
+    let constants = u32::try_from(
+        m.consts
+            .entries()
+            .iter()
+            .filter(|c| matches!(c, pura_bytecode::Const::Str(_)))
+            .count(),
+    )
+    .unwrap();
+    let least_run = |n: i64| {
+        (1..=64)
+            .find(|&k| {
+                go(
+                    "run",
+                    n,
+                    Limits {
+                        max_objects: k,
+                        ..Limits::default()
+                    },
+                )
+                .0
+                .is_ok()
+            })
+            .expect("a small limit admits run")
+    };
+    assert_eq!(least_run(0), constants, "no record: only the constants");
+    assert_eq!(least_run(1), constants + 1, "one record");
+    let steady = least_run(2);
+    assert_eq!(
+        steady,
+        constants + 2,
+        "a replaced record and its successor overlap at the assignment"
+    );
+    for n in [3i64, 10, 100, 10_000] {
+        assert_eq!(
+            least_run(n),
+            steady,
+            "n={n}: object requirement does not grow with iterations"
+        );
+    }
+    let (r, live) = go(
+        "run",
+        10_000,
+        Limits {
+            max_objects: steady,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Ok(Value::Int(10_000 * 9_999 / 2)));
+    assert_eq!(live, 0);
+    let (r, live) = go(
+        "run",
+        10_000,
+        Limits {
+            max_objects: steady - 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Err(VmError::ObjectLimitExceeded { max: steady - 1 }));
+    assert_eq!(live, 0, "a refused run releases everything at teardown");
+    // `hold` keeps three records alive at once: the least admitting limit is exact, and one less refuses.
+    let least = (1..=16)
+        .find(|&k| {
+            go(
+                "hold",
+                0,
+                Limits {
+                    max_objects: k,
+                    ..Limits::default()
+                },
+            )
+            .0
+            .is_ok()
+        })
+        .expect("some small limit admits hold");
+    assert_eq!(
+        least,
+        constants + 3,
+        "the constants and three simultaneously live records"
+    );
+    let (r, live) = go(
+        "hold",
+        0,
+        Limits {
+            max_objects: least - 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Err(VmError::ObjectLimitExceeded { max: least - 1 }));
+    assert_eq!(live, 0, "a refused run releases everything at teardown");
+    let (r, _) = go(
+        "hold",
+        0,
+        Limits {
+            max_objects: least,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Ok(Value::Int(6)));
+    // Byte limit: one byte cannot hold any object.
+    let (r, live) = go(
+        "hold",
+        0,
+        Limits {
+            max_heap_bytes: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(r, Err(VmError::HeapBytesExceeded { max: 1 }));
+    assert_eq!(live, 0);
+}

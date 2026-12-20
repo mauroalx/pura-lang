@@ -3748,14 +3748,6 @@ mod tests {
         names.sort_unstable();
         assert_eq!(arm, names);
     }
-    /// Field access in the simple loop: a non-composite operand or an out-of-range index is the same
-    /// `CompositeRuntime` error as before, at the failing instruction's pc (written back to the frame), with nothing
-    /// changed and no reference lost (defense in depth: the verifier rejects both statically).
-    /// A fused compare-and-jump (`IntCmpKJf`: `LoadConst`, `IntCmp`, `JumpIfFalse`, three instructions at pcs 0, 1, 2)
-    /// whose jump is taken backward, with a heap integrity fault already latched: the run stops at the backward jump's
-    /// integrity check point with `HeapIntegrity` and the jump part's own pc (2) on the frame — not the compare's (1) —
-    /// after charging exactly the three parts, in both execution modes. Defect injection: a latched fault cannot occur
-    /// in a correct run, so this reaches the check point only through the test seam.
     /// The two-register fused forms are produced at load time and run with the exact semantics, charges and error pcs
     /// of the instructions they replace, in both execution modes: `IntCmpJf` (`IntCmp` `<`/`<=` then `JumpIfFalse`;
     /// the `<` / `<=` choice at the equality boundary, the comparison flag written, the jump part's pc at a latched
@@ -3905,6 +3897,11 @@ mod tests {
         }
     }
 
+    /// A fused compare-and-jump (`IntCmpKJf`: `LoadConst`, `IntCmp`, `JumpIfFalse`, three instructions at pcs 0, 1, 2)
+    /// whose jump is taken backward, with a heap integrity fault already latched: the run stops at the backward jump's
+    /// integrity check point with `HeapIntegrity` and the jump part's own pc (2) on the frame — not the compare's (1) —
+    /// after charging exactly the three parts, in both execution modes. Defect injection: a latched fault cannot occur
+    /// in a correct run, so this reaches the check point only through the test seam.
     #[test]
     fn a_latched_fault_at_a_fused_backward_jump_stops_at_the_jump_parts_pc() {
         let r = Reg;
@@ -4510,6 +4507,9 @@ mod tests {
         }
     }
 
+    /// Field access in the simple loop: a non-composite operand or an out-of-range index is the same
+    /// `CompositeRuntime` error as before, at the failing instruction's pc (written back to the frame), with nothing
+    /// changed and no reference lost (defense in depth: the verifier rejects both statically).
     #[test]
     fn field_access_in_the_simple_loop_fails_closed_at_its_pc() {
         let r = Reg;
