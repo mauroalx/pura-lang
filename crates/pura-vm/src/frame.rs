@@ -390,10 +390,24 @@ impl FrameMut<'_> {
         pc: u32,
     ) -> Result<Result<Value, bool>, VmError> {
         let v = read_slot(self.rec.func, self.regs, reg, pc)?;
-        match v.as_composite(self.heap) {
-            None => return Ok(Err(true)),
-            Some((_, _, fields)) if i >= fields.len() => return Ok(Err(false)),
-            Some(_) => {}
+        // The composite is resolved (handle validated: generation and payload) once: kind, index range and an inline
+        // field are read from that one resolution. Only a heap-valued field resolves it again, inside the heap's own
+        // `dup_child`, which validates the parent and the child for the duplication (handles stay in the heap module).
+        // Outcomes are those of the separate checks: an unresolvable handle or a non-composite is `Err(true)`, as
+        // `as_composite` reported it.
+        let Value::Obj(h) = v else {
+            return Ok(Err(true));
+        };
+        match self.heap.get(h) {
+            Ok(crate::value::HObj::Comp { fields, .. }) => match fields.get(i) {
+                None => return Ok(Err(false)),
+                Some(f) => {
+                    if let Some(x) = f.inline_copy() {
+                        return Ok(Ok(x));
+                    }
+                }
+            },
+            _ => return Ok(Err(true)),
         }
         match crate::value::dup_field(v, i, self.heap) {
             Some(Ok(x)) => Ok(Ok(x)),
@@ -582,8 +596,10 @@ macro_rules! store {
     }};
 }
 
-/// Drops a register's former value that owns something (out of line, to keep the dispatch loop small; not marked
-/// cold: overwriting a string or composite is common in real programs).
+/// Drops a register's former value that owns something, out of line. Marked cold for code placement and register
+/// allocation only: the release is unchanged and runs whenever the slot owned something, but the hot scalar paths of
+/// the simple-instruction loop do not keep their loop state in memory to serve this call.
+#[cold]
 #[inline(never)]
 pub(crate) fn release_owned(heap: &mut Heap, old: Slot) {
     if let Slot::Value(v) = old {

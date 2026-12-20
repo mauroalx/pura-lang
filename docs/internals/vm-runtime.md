@@ -61,6 +61,29 @@ a function that writes none; references left by an ancestor beyond the caller's 
 entry. Reference release timing and step accounting are unchanged. Superinstructions fuse common sequences (a constant
 load with an integer operation or comparison, a comparison with a conditional jump, two moves) in the compact stream
 only; every part keeps its own step, error location and effects, and jumps into a sequence run the original entries.
+A `LoadConst` of an `Int` constant that fits 32 bits and is not part of another fusion is specialized at load time to
+`LoadIntK`, which carries the value in the instruction (same pc, charge and effect). **Homogeneous regions.** After
+fusion, one backward pass over each function's compact stream marks every entry from which at least 4 consecutive
+`LoadIntK` entries, or at least 5 consecutive `Move`-like entries (a `Move`, or a fused pair of moves, which begins
+with the move at its pc), start: the entry becomes the marked form of its own instruction. A marked entry runs the rest
+of its run in a separate, out-of-line function instead of returning to the main indirect dispatch for every
+instruction; this keeps long runs of identical instructions from saturating the indirect-branch predictor, and keeps
+the region loop from affecting the main loop's register allocation. Inside a region each instruction is still charged,
+executed and advanced at its own pc, exactly as at the dispatch: a step budget that runs out stops at that
+instruction; a move whose source is a heap reference, or cannot be read, ends the region before it is charged and is
+executed by the dispatch (duplication, release and error order unchanged). Interior entries of a run are marked as
+well, so a jump into a run enters the region at its target; the last entries of a run stay unmarked and run at the
+dispatch. Shorter runs are not marked: entering a region costs about as much as a few dispatched instructions. The
+marking adds no metadata, no allocation and no runtime check, keeps the compact instruction size, and does not change
+the bytecode format, the verifier or resource admission.
+**Code structure.** The simple-instruction loop body is instantiated twice, unmetered and step-metered, as separate
+non-inlined functions, so each gets its own register allocation; the reference paths of `Move` and `LoadConst`
+(duplicating a heap reference) are separate cold functions, keeping the scalar paths free of their register
+pressure.
+**Exits and field reads.** The heap's integrity latch is checked at each exit of the simple-instruction loop (call,
+return, general instruction), before the exit is taken, so no effect follows a latched fault; a field read resolves
+the composite's handle once (kind, index range and an inline field), resolving again only to duplicate a heap-valued
+field, with generation and payload validation unchanged.
 A refused call (admission, uninitialized argument, storage or record reservation) is checked entirely before any change
 and leaves the frames, their registers and the active count unchanged; capacity reserved before a later refusal may
 remain, and a refused push of a cleanup or entry frame may already have trimmed an owning-nothing tail above the active

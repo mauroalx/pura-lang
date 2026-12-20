@@ -1586,6 +1586,13 @@ thread_local! {
     pub(crate) static PROVEN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many instructions ran inside a homogeneous region (every one, the first included), as
+    /// `(LoadIntK, Move)`, to prove a test exercises the region path and not only the main dispatch.
+    pub(crate) static REGION: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Shadow mode for positive verifier evidence: the runtime comparisons that evidence allows to omit still run, and a
 /// disagreement panics. On in debug builds (every test run) and with the `shadow-evidence` feature.
 const SHADOW_EVIDENCE: bool = cfg!(any(debug_assertions, feature = "shadow-evidence"));
@@ -1628,6 +1635,43 @@ enum HotNext {
     ReturnFast,
 }
 
+/// The simple-instruction loop with its inlining boundary fixed in source (see [`run_simple_body`] for the semantics):
+/// each instance is a single out-of-line function with its own register allocation. The
+/// boundary is stated here so that unrelated source changes cannot move it through the compiler's size heuristics.
+#[inline(always)]
+fn run_simple<'m, const METERED: bool>(
+    state: &mut ExecState,
+    hot: &Hot<'m>,
+    consts: &[Value],
+) -> Result<(u32, usize, &'m [Instr]), VmError> {
+    if METERED {
+        run_simple_metered(state, hot, consts)
+    } else {
+        run_simple_ordinary(state, hot, consts)
+    }
+}
+
+/// The ordinary instance of [`run_simple`], kept out of line: its register allocation is its own, not shared with the
+/// general dispatch it is called from.
+#[inline(never)]
+fn run_simple_ordinary<'m>(
+    state: &mut ExecState,
+    hot: &Hot<'m>,
+    consts: &[Value],
+) -> Result<(u32, usize, &'m [Instr]), VmError> {
+    run_simple_body::<false>(state, hot, consts)
+}
+
+/// The metered instance of [`run_simple`], kept out of line.
+#[inline(never)]
+fn run_simple_metered<'m>(
+    state: &mut ExecState,
+    hot: &Hot<'m>,
+    consts: &[Value],
+) -> Result<(u32, usize, &'m [Instr]), VmError> {
+    run_simple_body::<true>(state, hot, consts)
+}
+
 /// Runs the top frame's simple instructions (register arithmetic, comparisons, copies, constants, jumps) with the frame,
 /// its code and its pc held locally, and — **integrated Call/Return (v7)** — the ordinary calls and returns
 /// that need no general machinery: it stops (pc written back, nothing charged) at a direct `Call` with no type arguments
@@ -1645,7 +1689,8 @@ enum HotNext {
 /// fallible step. The frame view (window slice and record) is released before the call or return changes the storage,
 /// and re-acquired from the stack afterwards (indices, never a stale slice). The integrated call and return run inside
 /// this loop: the general dispatch is entered only for an instruction it does not handle.
-fn run_simple<'m, const METERED: bool>(
+#[inline(always)]
+fn run_simple_body<'m, const METERED: bool>(
     state: &mut ExecState,
     hot: &Hot<'m>,
     consts: &[Value],
@@ -1662,12 +1707,8 @@ fn run_simple<'m, const METERED: bool>(
             let (mut f, steps) = state.top_mut_and_steps();
             let func_id = f.func.0;
             let ccode: &'m [CInstr] = compact.of(func_id);
+            // `run_window` performs the latch check at its exits (see its `leave!`).
             let next = run_window::<METERED>(&mut f, steps, limits, ccode, consts)?;
-            // Integrity check point: every instruction that leaves the simple loop — calls, returns,
-            // natives (output), cleanup, allocation — starts after a latch check, so no effect follows a latched fault.
-            if f.heap.fault() {
-                return Err(VmError::HeapIntegrity);
-            }
             (next, func_id, ccode, f.pc)
         };
         // The original code of the function, for the general dispatch (read only when leaving the loop).
@@ -1756,6 +1797,107 @@ fn run_simple<'m, const METERED: bool>(
     }
 }
 
+/// `Move` of a value that is not an inline scalar (a reference): duplicates it and writes it, out of line and cold so the
+/// scalar move path of the simple loop keeps its state in registers. Same effects and errors as inline.
+#[cold]
+#[inline(never)]
+fn move_ref(
+    f: &mut crate::frame::FrameMut<'_>,
+    dst: Reg,
+    src: Reg,
+    pc: u32,
+) -> Result<(), VmError> {
+    let v = f.dup_reg(src, pc)?;
+    f.write(dst, v);
+    Ok(())
+}
+
+/// `LoadConst` of a constant that is not an inline scalar (a reference): duplicates it and writes it, out of line and
+/// cold so the scalar constant path of the simple loop keeps its state in registers. Same effects and error as inline.
+#[cold]
+#[inline(never)]
+fn load_const_ref(f: &mut crate::frame::FrameMut<'_>, dst: Reg, v: &Value) -> Result<(), VmError> {
+    let v = v.dup(f.heap).map_err(|_| VmError::HeapIntegrity)?;
+    f.write(dst, v);
+    Ok(())
+}
+
+/// A run of consecutive `LoadIntK`-kind entries starting at `pc` (a homogeneous region marked at load time; see
+/// `compact::mark_regions`): each is charged, written and advanced individually at its own pc, exactly as at the main
+/// dispatch. Returns the pc of the first entry of another kind (or the code's end). On a charge failure, the failing
+/// instruction's pc with the error.
+#[cold]
+#[inline(never)]
+fn load_int_region<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    code: &[CInstr],
+    mut pc: usize,
+) -> Result<usize, (usize, VmError)> {
+    while let Some((dst, k)) = code.get(pc).and_then(crate::compact::load_int_like) {
+        if METERED {
+            if let Err(e) = charge_steps(steps, limits, 1) {
+                return Err((pc, e));
+            }
+        }
+        #[cfg(test)]
+        REGION.with(|r| r.set((r.get().0 + 1, r.get().1)));
+        f.write_int(Reg(u32::from(dst)), i64::from(k));
+        pc += 1;
+    }
+    Ok(pc)
+}
+
+/// An inline scalar read by `move_scalar_region`.
+enum Scalar {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+/// A run of consecutive `Move`s of an inline scalar starting at `pc` (a homogeneous region marked at load time; see
+/// `compact::mark_regions`): each is charged, written and advanced individually at its own pc. The source is read
+/// first, which has no effect: a `Move` whose source is a reference or fails to read ends the region before anything is
+/// charged, and the main dispatch executes it, so the order of faults and effects is the dispatched one. Returns the pc
+/// where the region ended (`pc` itself when its first `Move` is not an inline-scalar move); on a charge failure, the
+/// failing instruction's pc with the error.
+#[cold]
+#[inline(never)]
+fn move_scalar_region<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    code: &[CInstr],
+    mut pc: usize,
+) -> Result<usize, (usize, VmError)> {
+    // The compact entry at each pc begins with the original instruction at that pc (a `Move2` at `pc` is the
+    // `Move` at `pc` fused with the one at `pc + 1`, whose own entry still holds it). So a `Move2` here runs as
+    // its first part only, the original `Move` at this pc, and the region continues at `pc + 1`.
+    while let Some((dst, src)) = code.get(pc).and_then(crate::compact::move_like) {
+        let v = match f.read(src, pc as u32) {
+            Ok(&Value::Int(x)) => Scalar::Int(x),
+            Ok(&Value::Float(x)) => Scalar::Float(x),
+            Ok(&Value::Bool(x)) => Scalar::Bool(x),
+            _ => break,
+        };
+        if METERED {
+            if let Err(e) = charge_steps(steps, limits, 1) {
+                return Err((pc, e));
+            }
+        }
+        #[cfg(test)]
+        REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
+        match v {
+            Scalar::Int(x) => f.write_int(dst, x),
+            Scalar::Float(x) => f.write_float(dst, x),
+            Scalar::Bool(x) => f.write_bool(dst, x),
+        }
+        pc += 1;
+    }
+    Ok(pc)
+}
+
 /// The simple instructions of one frame (see [`run_simple`]): runs until the first instruction it does not handle.
 #[inline(always)]
 #[allow(clippy::too_many_lines)]
@@ -1787,34 +1929,78 @@ fn run_window<const METERED: bool>(
             }
         };
     }
+    // Leaves the window at `pc` toward `next`. Integrity check point: every instruction that leaves the simple loop —
+    // calls, returns, natives (output), cleanup, allocation — starts after a latch check, so no effect follows a
+    // latched fault. The check precedes the exit's discriminant, so the discriminant is not live across it.
+    macro_rules! leave {
+        ($next:expr) => {{
+            f.pc = pc;
+            if f.heap.fault() {
+                return Err(VmError::HeapIntegrity);
+            }
+            return Ok($next);
+        }};
+    }
+    // One `Move` at the dispatch: charge, read (its fault), then the inline-scalar write or the reference move.
+    macro_rules! move_one {
+        ($dst:expr, $src:expr, $pcu:expr) => {{
+            let (dst, src, pcu) = ($dst, $src, $pcu);
+            charge!();
+            match *ok!(f.read(src, pcu)) {
+                Value::Int(x) => f.write_int(dst, x),
+                Value::Float(x) => f.write_float(dst, x),
+                Value::Bool(x) => f.write_bool(dst, x),
+                _ => ok!(move_ref(f, dst, src, pcu)),
+            }
+            pc += 1;
+        }};
+    }
     loop {
         let pcu = pc as u32;
         match code[pc] {
+            CInstr::LoadIntK { dst, k } => {
+                charge!();
+                f.write_int(Reg(u32::from(dst)), i64::from(k));
+                pc += 1;
+            }
+            // A homogeneous region marked at load time (see `compact::mark_regions`): the run, this entry included,
+            // executes in `load_int_region`, out of line (and cold: entered once per run) so that neither its loop
+            // nor its call changes this loop's register allocation. Each instruction there is charged, written and
+            // advanced individually at its own pc, exactly as at this dispatch; the region ends at the first entry of
+            // another kind, which this dispatch then executes.
+            CInstr::LoadIntKR { .. } => {
+                match load_int_region::<METERED>(f, steps, limits, code, pc) {
+                    Ok(end) => pc = end,
+                    Err((at, e)) => {
+                        pc = at;
+                        ok!(Err(e));
+                    }
+                }
+            }
             CInstr::LoadConst { dst, k } => {
                 charge!();
                 match consts[k.0 as usize] {
                     Value::Int(x) => f.write_int(dst, x),
                     Value::Float(x) => f.write_float(dst, x),
                     Value::Bool(x) => f.write_bool(dst, x),
-                    ref v => {
-                        let v = ok!(v.dup(f.heap).map_err(|_| VmError::HeapIntegrity));
-                        f.write(dst, v);
-                    }
+                    ref v => ok!(load_const_ref(f, dst, v)),
                 }
                 pc += 1;
             }
-            CInstr::Move { dst, src } => {
-                charge!();
-                match *ok!(f.read(src, pcu)) {
-                    Value::Int(x) => f.write_int(dst, x),
-                    Value::Float(x) => f.write_float(dst, x),
-                    Value::Bool(x) => f.write_bool(dst, x),
-                    _ => {
-                        let v = ok!(f.dup_reg(src, pcu));
-                        f.write(dst, v);
+            CInstr::Move { dst, src } => move_one!(dst, src, pcu),
+            // A homogeneous region marked at load time (see `compact::mark_regions`): the run, this entry included,
+            // executes in `move_scalar_region` (out of line, as for `LoadIntK`). When this entry's own `Move` is not an
+            // inline-scalar move (a reference, or a read fault), the region does nothing and the `Move` executes here,
+            // exactly as an unmarked one.
+            CInstr::MoveR { dst, src } => {
+                match move_scalar_region::<METERED>(f, steps, limits, code, pc) {
+                    Ok(end) if end != pc => pc = end,
+                    Ok(_) => move_one!(dst, src, pcu),
+                    Err((at, e)) => {
+                        pc = at;
+                        ok!(Err(e));
                     }
                 }
-                pc += 1;
             }
             // Superinstructions fused at load time. Each part charges, reads, errs and
             // writes exactly as the original instruction at its own pc (the local pc advances between the parts).
@@ -1875,10 +2061,15 @@ fn run_window<const METERED: bool>(
                 pc += 1;
                 let pcu = pc as u32;
                 charge!();
-                pc = if c { pc + 1 } else { target as usize };
-                if pc <= pcu as usize && f.heap.fault() {
-                    f.pc = pcu as usize;
-                    return Err(VmError::HeapIntegrity);
+                if c {
+                    pc += 1;
+                } else {
+                    pc = target as usize;
+                    // Integrity check point at a backward jump (only the taken arm can go backward).
+                    if pc <= pcu as usize && f.heap.fault() {
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
                 }
             }
             CInstr::IntCmpJf {
@@ -1903,10 +2094,15 @@ fn run_window<const METERED: bool>(
                 pc += 1;
                 let pcu = pc as u32;
                 charge!();
-                pc = if c { pc + 1 } else { target as usize };
-                if pc <= pcu as usize && f.heap.fault() {
-                    f.pc = pcu as usize;
-                    return Err(VmError::HeapIntegrity);
+                if c {
+                    pc += 1;
+                } else {
+                    pc = target as usize;
+                    // Integrity check point at a backward jump (only the taken arm can go backward).
+                    if pc <= pcu as usize && f.heap.fault() {
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
                 }
             }
             CInstr::Move2 { d1, s1, d2, s2 } => {
@@ -1918,10 +2114,7 @@ fn run_window<const METERED: bool>(
                         Value::Int(x) => f.write_int(dst, x),
                         Value::Float(x) => f.write_float(dst, x),
                         Value::Bool(x) => f.write_bool(dst, x),
-                        _ => {
-                            let v = ok!(f.dup_reg(src, pcu));
-                            f.write(dst, v);
-                        }
+                        _ => ok!(move_ref(f, dst, src, pcu)),
                     }
                     pc += 1;
                 }
@@ -2038,38 +2231,37 @@ fn run_window<const METERED: bool>(
             CInstr::JumpIfFalse { cond, target } => {
                 charge!();
                 let c = ok!(f.read_bool(cond, pcu));
-                pc = if c { pc + 1 } else { target.0 as usize };
-                if pc <= pcu as usize && f.heap.fault() {
-                    f.pc = pcu as usize;
-                    return Err(VmError::HeapIntegrity);
+                if c {
+                    pc += 1;
+                } else {
+                    pc = target.0 as usize;
+                    // Integrity check point at a backward jump (only the taken arm can go backward).
+                    if pc <= pcu as usize && f.heap.fault() {
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
                 }
             }
             // A direct call without type arguments, or a return, leaves the simple loop with the
             // frame's pc on it and nothing done; whether it can take the integrated path is decided below, after the
             // frame view is released (so the simple loop keeps no extra state live).
             CInstr::Call { .. } => {
-                f.pc = pc;
-                return Ok(HotNext::Call);
+                leave!(HotNext::Call)
             }
             CInstr::CallIndirect { .. } => {
-                f.pc = pc;
-                return Ok(HotNext::CallIndirect);
+                leave!(HotNext::CallIndirect)
             }
             CInstr::CallFast { .. } => {
-                f.pc = pc;
-                return Ok(HotNext::CallFast);
+                leave!(HotNext::CallFast)
             }
             CInstr::ReturnFast { .. } => {
-                f.pc = pc;
-                return Ok(HotNext::ReturnFast);
+                leave!(HotNext::ReturnFast)
             }
             CInstr::Return { .. } if f.tenv().is_none() => {
-                f.pc = pc;
-                return Ok(HotNext::Return);
+                leave!(HotNext::Return)
             }
             CInstr::Return { .. } | CInstr::General => {
-                f.pc = pc;
-                return Ok(HotNext::General);
+                leave!(HotNext::General)
             }
         }
     }
@@ -3781,6 +3973,540 @@ mod tests {
                 if metered { 3 } else { 0 },
                 "metered={metered}: exactly the three parts were charged"
             );
+        }
+    }
+
+    /// Reference values through the simple loop's `LoadConst`, `Move` and `Move2` paths keep exact ownership, effects,
+    /// error pcs and step charges in both execution modes: a reference move or constant load duplicates (count + 1); an
+    /// overwrite releases the old reference (its object freed when that was the last count); a self-move changes
+    /// nothing; a `Move2` whose second part fails keeps the first part's effect and reports the second part's pc; a
+    /// constant whose object is gone fails with `HeapIntegrity` at its pc with nothing written.
+    #[test]
+    fn reference_values_through_simple_moves_and_constants_keep_exact_ownership() {
+        let r = Reg;
+        let rec = |v: i64| HObj::Comp {
+            type_idx: 0,
+            variant: 0,
+            fields: vec![Value::Int(v)],
+        };
+        // The count of the object a register references: two registers on one object share it.
+        let rc_of = |st: &crate::frame::ExecState, reg: u32| match st.top().read(Reg(reg), 0) {
+            Ok(Value::Obj(h)) => st.heap.rc(h).expect("a live object"),
+            other => panic!("r{reg} holds no object: {other:?}"),
+        };
+        let mv = |dst: u32, src: u32| Instr::Move {
+            dst: r(dst),
+            src: r(src),
+        };
+        let ret = || Instr::Return { src: Some(r(0)) };
+        for metered in [false, true] {
+            let limits = if metered {
+                Limits {
+                    steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let charged = |n: u64| if metered { n } else { 0 };
+            let setup = || {
+                let mut st = crate::frame::ExecState::with_handle_slots(0);
+                st.push_frame(
+                    FuncIdx(0),
+                    6,
+                    Reg(0),
+                    std::iter::empty(),
+                    None,
+                    None,
+                    crate::frame::FrameKind::Ordinary,
+                    &limits,
+                )
+                .unwrap();
+                {
+                    let mut f = st.top_mut();
+                    f.alloc_into(r(1), rec(1), &limits).unwrap();
+                    f.alloc_into(r(3), rec(3), &limits).unwrap();
+                }
+                st
+            };
+            let run = |st: &mut crate::frame::ExecState, code: &[CInstr], consts: &[Value]| {
+                let (mut f, steps) = st.top_mut_and_steps();
+                let res = if metered {
+                    run_window::<true>(&mut f, steps, &limits, code, consts)
+                } else {
+                    run_window::<false>(&mut f, steps, &limits, code, consts)
+                };
+                (res.map(|_| ()), f.pc)
+            };
+            let low = |code: &[Instr]| crate::compact::lower_slice(code);
+
+            // Move of a reference: duplicated; both registers share one object.
+            let mut st = setup();
+            let (res, pc) = run(&mut st, &low(&[mv(2, 1), ret()]), &[]);
+            assert!(res.is_ok() && pc == 1, "metered={metered}");
+            assert_eq!((rc_of(&st, 1), rc_of(&st, 2)), (2, 2), "metered={metered}");
+            assert_eq!(st.steps, charged(1));
+
+            // Overwrite: r3's object (its last count) is freed when r3 receives r1's reference.
+            let mut st = setup();
+            let live = st.heap.live();
+            let (res, _) = run(&mut st, &low(&[mv(3, 1), ret()]), &[]);
+            assert!(res.is_ok());
+            assert_eq!((rc_of(&st, 1), rc_of(&st, 3)), (2, 2));
+            assert_eq!(
+                st.heap.live(),
+                live - 1,
+                "metered={metered}: the overwritten object was freed"
+            );
+
+            // Self-move: no count change, nothing freed.
+            let mut st = setup();
+            let live = st.heap.live();
+            let (res, _) = run(&mut st, &low(&[mv(1, 1), ret()]), &[]);
+            assert!(res.is_ok());
+            assert_eq!(
+                rc_of(&st, 1),
+                1,
+                "metered={metered}: a self-move keeps one count"
+            );
+            assert_eq!(st.heap.live(), live);
+
+            // Move2 (as fused at load time from two Moves) whose second source is uninitialized: the first move took
+            // effect, the error carries the second part's pc, both parts were charged.
+            let mut st = setup();
+            let mut code = low(&[mv(2, 1), mv(4, 5), ret()]);
+            code[0] = CInstr::Move2 {
+                d1: 2,
+                s1: 1,
+                d2: 4,
+                s2: 5,
+            };
+            let (res, pc) = run(&mut st, &code, &[]);
+            assert_eq!(
+                (res, pc),
+                (
+                    Err(VmError::UninitializedRegister {
+                        func: 0,
+                        pc: 1,
+                        reg: 5
+                    }),
+                    1
+                ),
+                "metered={metered}"
+            );
+            assert_eq!(
+                (rc_of(&st, 1), rc_of(&st, 2)),
+                (2, 2),
+                "the first part's duplicate stays"
+            );
+            assert_eq!(st.steps, charged(2));
+
+            // LoadConst of a reference constant: duplicated into the register (the constant keeps its own count).
+            let mut st = setup();
+            let k = st.top_mut().dup_reg(r(3), 0).unwrap();
+            let lc = Instr::LoadConst {
+                dst: r(2),
+                k: ConstIdx(0),
+            };
+            let (res, pc) = run(
+                &mut st,
+                &low(&[lc.clone(), ret()]),
+                std::slice::from_ref(&k),
+            );
+            assert!(res.is_ok() && pc == 1, "metered={metered}");
+            assert_eq!(
+                (rc_of(&st, 2), rc_of(&st, 3)),
+                (3, 3),
+                "r3, the constant and r2 share one object"
+            );
+            assert_eq!(st.steps, charged(1));
+            k.release(&mut st.heap);
+            assert_eq!(rc_of(&st, 2), 2);
+
+            // Defect injection: the constant's object is freed while the constant still names it. LoadConst fails
+            // with HeapIntegrity at its own pc (1), nothing written, both instructions charged.
+            let mut st = setup();
+            let stale = st.top_mut().dup_reg(r(3), 0).unwrap();
+            if let Value::Obj(h) = &stale {
+                st.heap.defect_decrement_for_test(h);
+                st.heap.defect_decrement_for_test(h);
+                assert!(st.heap.rc(h).is_err(), "the constant's object is gone");
+            }
+            let code = low(&[
+                Instr::Jump {
+                    target: CodeOffset(1),
+                },
+                lc.clone(),
+                ret(),
+            ]);
+            let (res, pc) = run(&mut st, &code, std::slice::from_ref(&stale));
+            assert_eq!(
+                (res, pc),
+                (Err(VmError::HeapIntegrity), 1),
+                "metered={metered}"
+            );
+            assert!(st.top().read(r(2), 0).is_err(), "no destination written");
+            assert_eq!(st.steps, charged(2));
+            std::mem::forget(stale);
+        }
+    }
+
+    /// Homogeneous regions marked at load time (`compact::mark_regions`: runs of at least `REGION_MIN_RUN` `LoadIntK`, or
+    /// of `Move`-like entries) keep the dispatched semantics in both modes, with and without a step budget that runs out
+    /// inside a region: each instruction is charged, written and advanced at its own pc; a budget failure stops at that
+    /// instruction with earlier effects kept and nothing after; a jump into a run starts at its target; overwritten
+    /// references are released; a reference or faulting `Move` is executed by the dispatch (also when it heads a marked
+    /// run); `Move2` entries run one original `Move` per pc. The test-only `REGION` counter proves which path ran.
+    #[test]
+    fn homogeneous_regions_keep_per_instruction_charges_pcs_faults_and_releases() {
+        use crate::compact::{mark_regions, REGION_MIN_RUN_K as T, REGION_MIN_RUN_MOVE as TM};
+        let r = Reg;
+        let t = u32::try_from(T).unwrap();
+        let tm = u32::try_from(TM).unwrap();
+        let k = |dst: u32, k: i32| CInstr::LoadIntK {
+            dst: u16::try_from(dst).unwrap(),
+            k,
+        };
+        let cmv = |dst: u32, src: u32| {
+            crate::compact::lower(&Instr::Move {
+                dst: r(dst),
+                src: r(src),
+            })
+        };
+        let m2 = |d1: u16, s1: u16, d2: u16, s2: u16| CInstr::Move2 { d1, s1, d2, s2 };
+        let ret = crate::compact::lower(&Instr::Return { src: Some(r(0)) });
+        let jump = |to: u32| {
+            crate::compact::lower(&Instr::Jump {
+                target: CodeOffset(to),
+            })
+        };
+        let rec = || HObj::Comp {
+            type_idx: 0,
+            variant: 0,
+            fields: vec![Value::Int(9)],
+        };
+        let prep = |mut c: Vec<CInstr>| {
+            mark_regions(&mut c);
+            c
+        };
+        let int_of = |st: &crate::frame::ExecState, reg: u32| match st.top().read(Reg(reg), 0) {
+            Ok(Value::Int(x)) => Some(*x),
+            Ok(other) => panic!("r{reg} holds {other:?}"),
+            Err(_) => None,
+        };
+        for metered in [false, true] {
+            for budget in [None, Some(2u64)] {
+                if budget.is_some() && !metered {
+                    continue;
+                }
+                let limits = match budget {
+                    Some(b) => Limits {
+                        steps: crate::StepPolicy::finite(b).unwrap(),
+                        ..Limits::default()
+                    },
+                    None if metered => Limits {
+                        steps: crate::StepPolicy::finite(10_000).unwrap(),
+                        ..Limits::default()
+                    },
+                    None => Limits::default(),
+                };
+                let charged = |n: u64| if metered { n } else { 0 };
+                let setup = || {
+                    let mut st = crate::frame::ExecState::with_handle_slots(0);
+                    st.push_frame(
+                        FuncIdx(0),
+                        2 * t + 12,
+                        Reg(0),
+                        std::iter::empty(),
+                        None,
+                        None,
+                        crate::frame::FrameKind::Ordinary,
+                        &limits,
+                    )
+                    .unwrap();
+                    st
+                };
+                let run = |st: &mut crate::frame::ExecState, code: &[CInstr]| {
+                    REGION.with(|c| c.set((0, 0)));
+                    let (mut f, steps) = st.top_mut_and_steps();
+                    let res = if metered {
+                        run_window::<true>(&mut f, steps, &limits, code, &[])
+                    } else {
+                        run_window::<false>(&mut f, steps, &limits, code, &[])
+                    };
+                    ((res.map(|_| ()), f.pc), REGION.with(std::cell::Cell::get))
+                };
+                let ctx = format!("metered={metered} budget={budget:?}");
+                let budget_err = Err(VmError::StepBudgetExceeded { max: 2 });
+
+                // LoadIntK runs of T - 1 (dispatched) and T, T + 1 (one region from pc 0). Registers 1 and 2 held
+                // records (their last counts), released when overwritten.
+                for n in [t - 1, t, t + 1] {
+                    let mut st = setup();
+                    st.top_mut().alloc_into(r(1), rec(), &limits).unwrap();
+                    st.top_mut().alloc_into(r(2), rec(), &limits).unwrap();
+                    let live = st.heap.live();
+                    let code = prep((1..=n).map(|j| k(j, 10 * j as i32)).chain([ret]).collect());
+                    let (out, region) = run(&mut st, &code);
+                    let ctx = format!("{ctx} n={n}");
+                    let in_region = |x: u64| if n >= t { x } else { 0 };
+                    if budget.is_some() {
+                        // The third instruction (pc 2) fails: r1, r2 written, r3 not.
+                        assert_eq!(out, (budget_err.clone(), 2), "{ctx}");
+                        assert_eq!(
+                            (int_of(&st, 1), int_of(&st, 2), int_of(&st, 3)),
+                            (Some(10), Some(20), None),
+                            "{ctx}"
+                        );
+                        assert_eq!(st.steps, 3, "{ctx}");
+                        assert_eq!(region.0, in_region(2), "{ctx}");
+                    } else {
+                        assert_eq!(out, (Ok(()), n as usize), "{ctx}");
+                        assert!(
+                            (1..=n).all(|j| int_of(&st, j) == Some(10 * j as i64)),
+                            "{ctx}"
+                        );
+                        assert_eq!(st.steps, charged(u64::from(n)), "{ctx}");
+                        assert_eq!(region.0, in_region(u64::from(n)), "{ctx}");
+                    }
+                    assert_eq!(
+                        st.heap.live(),
+                        live - 2,
+                        "{ctx}: both overwritten records freed"
+                    );
+                }
+
+                // A jump into the interior of a long run: the region starts at the target (interior entries are
+                // marked while T or more same-kind entries remain); a jump to where fewer remain is dispatched.
+                for (to, from_region) in [(2u32, true), (t + 2, false)] {
+                    let mut st = setup();
+                    let code = prep(
+                        std::iter::once(jump(to))
+                            .chain((1..=t + 2).map(|j| k(j, 1)))
+                            .chain([ret])
+                            .collect(),
+                    );
+                    let (out, region) = run(&mut st, &code);
+                    let ctx = format!("{ctx} to={to}");
+                    let ran = u64::from(t + 3 - to);
+                    if budget.is_some() && 1 + ran > 2 {
+                        assert_eq!(out, (budget_err.clone(), to as usize + 1), "{ctx}");
+                        continue;
+                    }
+                    assert_eq!(out, (Ok(()), t as usize + 3), "{ctx}");
+                    assert_eq!(
+                        (int_of(&st, to - 1), int_of(&st, to)),
+                        (None, Some(1)),
+                        "{ctx}: jumped-over entry did not run"
+                    );
+                    assert_eq!(st.steps, charged(1 + ran), "{ctx}");
+                    assert_eq!(region.0, if from_region { ran } else { 0 }, "{ctx}");
+                }
+
+                // A marked Move run whose head moves a reference: the region does nothing at the head, the dispatch
+                // moves it (duplicated); the remaining run (still >= T) runs in the region from pc 1.
+                let mut st = setup();
+                st.top_mut().alloc_into(r(1), rec(), &limits).unwrap();
+                st.top_mut().write_int(r(2), 5);
+                let code = prep(
+                    std::iter::once(cmv(3, 1))
+                        .chain((0..tm).map(|j| cmv(4 + j, 2)))
+                        .chain([ret])
+                        .collect(),
+                );
+                assert!(
+                    matches!(code[0], CInstr::MoveR { .. }),
+                    "{ctx}: the head is marked"
+                );
+                let (out, region) = run(&mut st, &code);
+                if budget.is_some() {
+                    assert_eq!(out, (budget_err.clone(), 2), "{ctx}");
+                    assert_eq!(region.1, 1, "{ctx}");
+                } else {
+                    assert_eq!(out, (Ok(()), tm as usize + 1), "{ctx}");
+                    match st.top().read(r(3), 0) {
+                        Ok(Value::Obj(h)) => assert_eq!(st.heap.rc(h), Ok(2), "{ctx}: duplicated"),
+                        other => panic!("{ctx}: {other:?}"),
+                    }
+                    assert!((0..tm).all(|j| int_of(&st, 4 + j) == Some(5)), "{ctx}");
+                    assert_eq!(st.steps, charged(u64::from(tm) + 1), "{ctx}");
+                    assert_eq!(region.1, u64::from(tm), "{ctx}");
+                }
+
+                // A marked Move run whose head reads an uninitialized register: charged once at the dispatch, fails
+                // at its pc with nothing written.
+                let mut st = setup();
+                st.top_mut().write_int(r(2), 5);
+                let code = prep(
+                    std::iter::once(cmv(3, 11))
+                        .chain((0..tm).map(|j| cmv(4 + j, 2)))
+                        .chain([ret])
+                        .collect(),
+                );
+                let (out, region) = run(&mut st, &code);
+                assert_eq!(
+                    out,
+                    (
+                        Err(VmError::UninitializedRegister {
+                            func: 0,
+                            pc: 0,
+                            reg: 11
+                        }),
+                        0
+                    ),
+                    "{ctx}"
+                );
+                assert_eq!(
+                    (int_of(&st, 3), st.steps, region.1),
+                    (None, charged(1), 0),
+                    "{ctx}"
+                );
+
+                // A reference / uninitialized source inside a region ends it before any charge; the dispatch executes
+                // it at its own pc.
+                for faulting in [false, true] {
+                    let mut st = setup();
+                    st.top_mut().write_int(r(2), 8);
+                    st.top_mut().alloc_into(r(1), rec(), &limits).unwrap();
+                    let src = if faulting { 11 } else { 1 };
+                    let mut c: Vec<CInstr> = (0..tm).map(|j| cmv(4 + j, 2)).collect();
+                    c.push(cmv(3, src));
+                    c.push(ret);
+                    let code = prep(c);
+                    let (out, region) = run(&mut st, &code);
+                    let ctx = format!("{ctx} faulting={faulting}");
+                    if budget.is_some() {
+                        assert_eq!(out, (budget_err.clone(), 2), "{ctx}");
+                        continue;
+                    }
+                    let at = tm as usize;
+                    if faulting {
+                        assert_eq!(
+                            out,
+                            (
+                                Err(VmError::UninitializedRegister {
+                                    func: 0,
+                                    pc: tm,
+                                    reg: 11
+                                }),
+                                at
+                            ),
+                            "{ctx}"
+                        );
+                    } else {
+                        assert_eq!(out, (Ok(()), at + 1), "{ctx}");
+                        assert!(matches!(st.top().read(r(3), 0), Ok(Value::Obj(_))), "{ctx}");
+                    }
+                    assert_eq!(
+                        st.steps,
+                        charged(u64::from(tm) + 1),
+                        "{ctx}: the ending Move charged once"
+                    );
+                    assert_eq!(region.1, u64::from(tm), "{ctx}");
+                }
+
+                // Fused Move2 chain (each entry begins with its own pc's Move), long enough to be marked: one original
+                // Move per pc. A jump into the second half of the first Move2 runs from that pc only.
+                for jumped in [false, true] {
+                    let mut st = setup();
+                    st.top_mut().write_int(r(1), 7);
+                    st.top_mut().write_int(r(2), 1);
+                    let chain = [
+                        m2(2, 1, 3, 2),
+                        cmv(3, 2),
+                        m2(4, 3, 5, 4),
+                        cmv(5, 4),
+                        m2(6, 5, 7, 6),
+                        cmv(7, 6),
+                    ];
+                    let mut c: Vec<CInstr> = if jumped { vec![jump(2)] } else { vec![] };
+                    c.extend(chain);
+                    c.push(ret);
+                    let code = prep(c);
+                    let (out, region) = run(&mut st, &code);
+                    let ctx = format!("{ctx} jumped={jumped}");
+                    if budget.is_some() {
+                        assert!(
+                            matches!(out.0, Err(VmError::StepBudgetExceeded { max: 2 })),
+                            "{ctx}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(out, (Ok(()), code.len() - 1), "{ctx}");
+                    let x = if jumped { 1 } else { 7 };
+                    assert!((2..=7).all(|j| int_of(&st, j) == Some(x)), "{ctx}");
+                    let moves = if jumped { 5 } else { 6 };
+                    assert_eq!(st.steps, charged(moves + u64::from(jumped)), "{ctx}");
+                    let marked = moves >= u64::from(tm);
+                    assert_eq!(region.1, if marked { moves } else { 0 }, "{ctx}");
+                }
+            }
+        }
+    }
+
+    /// `dup_field_of` (one handle resolution for kind, range and inline fields): an inline field is copied, a heap
+    /// field duplicated (+1), an index past the end is `Err(false)`, a non-composite or a handle whose object is gone
+    /// (generation check) is `Err(true)`, a non-object value is `Err(true)`; nothing changes counts on refusal.
+    #[test]
+    fn field_reads_resolve_once_and_keep_every_outcome() {
+        let limits = Limits::default();
+        let mut st = crate::frame::ExecState::with_handle_slots(0);
+        st.push_frame(
+            FuncIdx(0),
+            6,
+            Reg(0),
+            std::iter::empty(),
+            None,
+            None,
+            crate::frame::FrameKind::Ordinary,
+            &limits,
+        )
+        .unwrap();
+        let mut f = st.top_mut();
+        f.alloc_into(Reg(1), HObj::Str("child".into()), &limits)
+            .unwrap();
+        let child = f.dup_reg(Reg(1), 0).unwrap();
+        f.alloc_into(
+            Reg(2),
+            HObj::Comp {
+                type_idx: 0,
+                variant: 0,
+                fields: vec![Value::Int(4), child],
+            },
+            &limits,
+        )
+        .unwrap();
+        f.write_int(Reg(3), 9);
+        assert!(matches!(
+            f.dup_field_of(Reg(2), 0, 0),
+            Ok(Ok(Value::Int(4)))
+        ));
+        let rc_child = |f: &crate::frame::FrameMut<'_>| match f.read(Reg(1), 0) {
+            Ok(Value::Obj(h)) => f.heap.rc(h).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(rc_child(&f), 2);
+        let got = f.dup_field_of(Reg(2), 1, 0).unwrap().unwrap();
+        assert_eq!(rc_child(&f), 3, "heap field duplicated");
+        got.release(f.heap);
+        assert_eq!(
+            f.dup_field_of(Reg(2), 2, 0),
+            Ok(Err(false)),
+            "index past the end"
+        );
+        assert_eq!(
+            f.dup_field_of(Reg(1), 0, 0),
+            Ok(Err(true)),
+            "not a composite"
+        );
+        assert_eq!(f.dup_field_of(Reg(3), 0, 0), Ok(Err(true)), "not an object");
+        assert_eq!(rc_child(&f), 2, "refusals change no count");
+        // The composite's object freed while r2 still names it (defect injection): the generation check refuses.
+        if let Ok(Value::Obj(h)) = f.read(Reg(2), 0) {
+            let h = h.clone_for_test();
+            f.heap.defect_decrement_for_test(&h);
+            assert_eq!(f.dup_field_of(Reg(2), 0, 0), Ok(Err(true)), "stale handle");
+            std::mem::forget(h);
         }
     }
 
