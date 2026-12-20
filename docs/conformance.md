@@ -37,8 +37,8 @@ The M0 core (lexer, parser, semantic analysis, bytecode model, encoder/decoder, 
 evaluation, lowering, source mapping, and the register VM) is validated as conformant for the M0 subset,
 with the documented limitations above. Memory and operational safety are a **normative obligation** of the
 M0 contract that must hold for all inputs, including malformed or tampered bytecode (MILESTONE_0 §7;
-ADR-0023); M0 homologation assessed this obligation as **met** for the M0 scope and the tested/fuzzed input
-classes. This is a normative, homologated, and tested guarantee — **not** a universal empirical proof of
+ADR-0023); the M0 conformance review assessed this obligation as **met** for the M0 scope and the tested/fuzzed input
+classes. This is a normative and tested guarantee — **not** a universal empirical proof of
 defect absence for every possible input. Full type-contract enforcement for arbitrarily tampered bytecode is
 **not** claimed and is a documented, approved limitation for the signatureless M0 format (ADR-0023;
 [architecture/security-model.md](architecture/security-model.md)).

@@ -13,7 +13,7 @@ Designed for productivity, correctness, and responsive native applications.
 ![written in](https://img.shields.io/badge/written%20in-Rust-DEA584)
 ![platform](https://img.shields.io/badge/platform-Linux%20first-0A7E8C)
 
-[Getting Started](docs/getting-started.md) · [Documentation](docs/) · [Feature Matrix](docs/feature-matrix.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md)
+[Getting Started](docs/getting-started.md) · [Documentation](docs/) · [Feature Matrix](docs/feature-matrix.md) · [Roadmap](docs/roadmap.md) · [Milestones](docs/MILESTONES.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -140,7 +140,7 @@ absence, and the runtime is **not** a security sandbox for untrusted code (see
 - **[Language directions & architecture](docs/language-directions.md)** · **[Internals](docs/internals/)** —
   how the compiler and VM work.
 - **[Feature matrix](docs/feature-matrix.md)** · **[Known limitations](docs/known-limitations.md)** ·
-  **[Roadmap](docs/roadmap.md)** · **[Conformance](docs/conformance.md)**.
+  **[Roadmap](docs/roadmap.md)** · **[Milestones](docs/MILESTONES.md)** · **[Conformance](docs/conformance.md)**.
 - **[Specifications (RFCs)](docs/rfcs/)** and **[Architecture decisions (ADRs)](docs/adr/)**.
 
 ## Contributing

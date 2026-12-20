@@ -47,7 +47,7 @@ RFC/ADR, and will be written as it is implemented (no anticipation).
 | Register Allocation and Call Frames | IMPLEMENTED (compiler regalloc + calling convention) | [lowering-and-registers.md](lowering-and-registers.md) | `pura-compile` | MILESTONE_0 §7 |
 | Value Representation | IMPLEMENTED (16-byte tagged values; heap values reached through validated handles) | [vm-type-safety.md](vm-type-safety.md), [vm-runtime.md](vm-runtime.md) | `pura-vm` | MILESTONE_0 §2/§7 |
 | Memory Management / Reference Counting | IMPLEMENTED (per-run heap with validated generational handles and non-atomic reference counting for strings, composites with heap payloads, cells, closures and errors) | [vm-runtime.md](vm-runtime.md) | `pura-vm` | MILESTONE_0 §8, RFC-0004 |
-| Ownership / Lifetime / Resource Management | PLANNED | — | — | RFC-0004, RFC-0011 |
+| Ownership / Lifetime / Resource Management | PARTIAL (implemented: a reference-counted per-run heap with validated handles and deterministic release on overwrite, frame end and teardown; `defer`/`using` cleanups run last-first on every exit, including unwinding; validated native resource handles. Planned: the public weak-reference API, the cycle and context-shutdown policy, and the full resource-lifecycle protocol) | [vm-runtime.md](vm-runtime.md) | `pura-vm` | RFC-0004, RFC-0011 |
 | Threading / Worker Isolation / Shared Immutable Data | PLANNED | — | — | RFC-0004, RFC-0006 |
 | Async Runtime / Scheduling / Cancellation | PLANNED | — | — | RFC-0006 |
 | Native Integration and FFI | PARTIAL (built-in natives with typed boundaries, `print`, and native resource handles; no async, no public FFI) | [vm-runtime.md](vm-runtime.md), ast-and-semantic-model / type-system | `pura-sema`, `pura-vm` | RFC-0019, MILESTONE_0 §9 |

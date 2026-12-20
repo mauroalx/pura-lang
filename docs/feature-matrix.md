@@ -23,8 +23,8 @@
 > language features (the row below), including surface **structural equality** (`CompositeEq`).
 >
 > **A1.3 Generics status.** Minimal generics — generic records, enums and functions with capability
-> bounds, type applications, explicit and inferred type arguments — are implemented, tested, technically
-> homologated, and **merged to `main`** (built on the composite-types work; EXPERIMENTAL, not
+> bounds, type applications, explicit and inferred type arguments — are implemented, tested
+> and **merged to `main`** (built on the composite-types work; EXPERIMENTAL, not
 > stable). They compile to bytecode **format v4** (the only format the pipeline accepts;
 > v1–v3 are rejected), with shared generic bodies, a verifier-built frozen instance universe and lookup-only
 > runtime type resolution. The status notes above that mention formats v2/v3 describe the batches that
