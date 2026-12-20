@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+### Changed (VM dispatch of homogeneous instruction runs)
+
+- Constant loads of small `Int` constants are specialized at load time, and runs of at least 4 such loads or at least
+  5 register moves are marked, also at load time, to execute in a separate region function instead of one indirect
+  dispatch per instruction. Step charges, error locations, reference duplication and release order, and step-budget
+  failure points are those of the individual instructions; jumps into a run are exact. No bytecode format, verifier or
+  limit change; the compact instruction size is unchanged.
+- The simple-instruction loop is compiled as two separate instances (unmetered and step-metered) of one body, its
+  conditional jumps select the next pc with two explicit arms, and the rarely taken reference paths of `Move` and
+  `LoadConst` (duplicating a heap reference) run out of line. Behavior is unchanged.
+- The heap integrity check that precedes every exit of the simple-instruction loop now runs inside the loop, before the
+  exit (same check point, same error). Field reads resolve the record's handle once for kind, range and inline fields;
+  validation is unchanged.
+- Performance (measured on one Linux x86-64 host; not a guarantee): call-heavy and recursive programs about 8–14% fewer
+  cycles than the previous release, long runs of constant loads or moves up to about 33%; a reference-heavy
+  record-construction loop is about 2–3% slower. Timings of tight loops remain sensitive to code placement chosen by
+  the compiler.
+
 ### Changed (VM reference-register sets)
 
 - A `Move` whose source the verifier proves to be an inline scalar (`Int`, `Float`, `Bool`, `Unit`, after control-flow

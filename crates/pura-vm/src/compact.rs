@@ -24,7 +24,27 @@ pub(crate) enum CInstr {
         dst: Reg,
         k: ConstIdx,
     },
+    /// `LoadConst` of an `Int` constant that fits 32 bits, specialized at load time (one instruction, the same pc): the
+    /// value is in the instruction, so the handler has no runtime dispatch on the constant's kind. Same charge and effect
+    /// as the `LoadConst` it replaces (an `Int` constant load cannot fail).
+    LoadIntK {
+        dst: u16,
+        k: i32,
+    },
+    /// `LoadIntK` that begins a homogeneous region (marked at load time by [`mark_regions`]): this and at least
+    /// [`REGION_MIN_RUN_K`]` - 1` following entries are `LoadIntK`-kind, so the whole run executes in the region.
+    LoadIntKR {
+        dst: u16,
+        k: i32,
+    },
     Move {
+        dst: Reg,
+        src: Reg,
+    },
+    /// The original `Move` at its pc, beginning a homogeneous region (marked at load time by [`mark_regions`]; it may
+    /// replace a fused `Move2` whose first part it is): this and at least [`REGION_MIN_RUN_MOVE`]` - 1` following entries are
+    /// `Move`-like.
+    MoveR {
         dst: Reg,
         src: Reg,
     },
@@ -186,6 +206,65 @@ pub(crate) enum CInstr {
 
 /// The compact instruction size (verified on the real compiled type).
 pub(crate) const CINSTR_BYTES: usize = 16;
+
+/// The shortest runs of same-kind entries that [`mark_regions`] marks as homogeneous regions (`LoadIntK`-kind; `Move`-like):
+/// shorter runs execute at the main dispatch, where they cost less than entering a region. Chosen per kind at the
+/// measured break-even of the run-length selection workloads (a `Move` region reads and classifies each source, so it
+/// amortizes later than a constant load).
+pub(crate) const REGION_MIN_RUN_K: usize = 4;
+pub(crate) const REGION_MIN_RUN_MOVE: usize = 5;
+const _: () = assert!(REGION_MIN_RUN_K >= 2 && REGION_MIN_RUN_MOVE >= 2);
+
+/// `LoadIntK`-kind: executes as one `LoadIntK` at its pc (marked or not).
+#[inline(always)]
+pub(crate) fn load_int_like(i: &CInstr) -> Option<(u16, i32)> {
+    match *i {
+        CInstr::LoadIntK { dst, k } | CInstr::LoadIntKR { dst, k } => Some((dst, k)),
+        _ => None,
+    }
+}
+
+/// `Move`-like: the original `Move` at its pc, as `(dst, src)` — a `Move`, a marked `MoveR`, or a fused `Move2` (which
+/// begins with the original `Move` at its pc; its second part is the entry at `pc + 1`).
+#[inline(always)]
+pub(crate) fn move_like(i: &CInstr) -> Option<(Reg, Reg)> {
+    match *i {
+        CInstr::Move { dst, src } | CInstr::MoveR { dst, src } => Some((dst, src)),
+        CInstr::Move2 { d1, s1, .. } => Some((Reg(u32::from(d1)), Reg(u32::from(s1)))),
+        _ => None,
+    }
+}
+
+/// Marks homogeneous regions in a function's compact stream, after fusion: every entry from which at least
+/// [`REGION_MIN_RUN_K`] / [`REGION_MIN_RUN_MOVE`] consecutive same-kind entries start (itself included) becomes the marked form of the original
+/// instruction at its pc (`LoadIntKR`, or `MoveR` — a `Move2` there is replaced by its first part, the `Move` at its
+/// pc; the second part is still the entry at `pc + 1`). Interior entries of a long run are marked too, so a jump into
+/// the run starts the region there. One backward pass, constant extra state, no allocation; every entry keeps its pc
+/// and its original first instruction, so jump targets and per-instruction semantics are unchanged.
+pub(crate) fn mark_regions(out: &mut [CInstr]) {
+    let (mut kr, mut mr) = (0usize, 0usize);
+    for e in out.iter_mut().rev() {
+        kr = if load_int_like(e).is_some() {
+            kr.saturating_add(1)
+        } else {
+            0
+        };
+        mr = if move_like(e).is_some() {
+            mr.saturating_add(1)
+        } else {
+            0
+        };
+        if kr >= REGION_MIN_RUN_K {
+            if let Some((dst, k)) = load_int_like(e) {
+                *e = CInstr::LoadIntKR { dst, k };
+            }
+        } else if mr >= REGION_MIN_RUN_MOVE {
+            if let Some((dst, src)) = move_like(e) {
+                *e = CInstr::MoveR { dst, src };
+            }
+        }
+    }
+}
 const _: () = assert!(std::mem::size_of::<CInstr>() == CINSTR_BYTES);
 
 /// Lowers one verified instruction. Exhaustive on purpose (no wildcard): a new instruction does not compile until it
@@ -541,6 +620,15 @@ fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
         };
         out[pc] = fused;
     }
+    // A `LoadConst` that no fusion above replaced, of a small `Int` constant, becomes `LoadIntK` (1:1, same pc).
+    for (pc, i) in code.iter().enumerate() {
+        if let (Instr::LoadConst { dst, k }, CInstr::LoadConst { .. }) = (i, &out[pc]) {
+            if let (Some(dst), Some(k)) = (r16(*dst), small(*k)) {
+                out[pc] = CInstr::LoadIntK { dst, k };
+            }
+        }
+    }
+    mark_regions(out);
 }
 
 /// Whether a fast call's entry must walk the callee's non-argument registers inside the caller's own window

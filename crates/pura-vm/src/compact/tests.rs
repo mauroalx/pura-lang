@@ -89,7 +89,10 @@ fn raise(c: &CInstr) -> Option<Instr> {
         CInstr::IntOpK { .. }
         | CInstr::IntCmpKJf { .. }
         | CInstr::IntCmpJf { .. }
-        | CInstr::Move2 { .. } => return None,
+        | CInstr::Move2 { .. }
+        | CInstr::LoadIntK { .. }
+        | CInstr::LoadIntKR { .. }
+        | CInstr::MoveR { .. } => return None,
         CInstr::General => return None,
     })
 }
@@ -956,5 +959,121 @@ fn two_register_sequences_fuse_into_their_superinstructions() {
         out[1],
         lower(&code[1]),
         "the second Move stays in the stream"
+    );
+}
+
+#[test]
+fn a_small_int_constant_load_is_specialized_one_for_one() {
+    // A LoadConst of an Int constant that fits 32 bits, not part of another fusion, becomes LoadIntK at the same pc;
+    // a large Int constant, a non-Int constant, and a LoadConst consumed by IntOpK are left as they are.
+    let mut consts = pura_bytecode::ConstPool::new();
+    let small = consts.intern(pura_bytecode::Const::Int(-7));
+    let large = consts.intern(pura_bytecode::Const::Int(i64::from(i32::MAX) + 1));
+    let text = consts.intern(pura_bytecode::Const::Str("s".into()));
+    let code = [
+        Instr::LoadConst {
+            dst: Reg(1),
+            k: small,
+        },
+        Instr::LoadConst {
+            dst: Reg(2),
+            k: large,
+        },
+        Instr::LoadConst {
+            dst: Reg(3),
+            k: text,
+        },
+        Instr::Return { src: Some(Reg(1)) },
+    ];
+    let mut out = lower_slice(&code);
+    fuse(&code, &consts, &mut out);
+    assert_eq!(out[0], CInstr::LoadIntK { dst: 1, k: -7 });
+    assert_eq!(out[1], lower(&code[1]));
+    assert_eq!(out[2], lower(&code[2]));
+    // Consumed by IntOpK (LoadConst then IntArith Add with the constant's register): the pair fuses, the LoadConst
+    // entry at pc 0 is the IntOpK, not LoadIntK.
+    let code = [
+        Instr::LoadConst {
+            dst: Reg(1),
+            k: small,
+        },
+        Instr::IntArith {
+            op: pura_bytecode::NumBinOp::Add,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        },
+        Instr::Return { src: Some(Reg(2)) },
+    ];
+    let mut out = lower_slice(&code);
+    fuse(&code, &consts, &mut out);
+    assert!(matches!(out[0], CInstr::IntOpK { .. }), "{:?}", out[0]);
+}
+
+#[test]
+fn region_marking_covers_exactly_the_runs_of_at_least_the_minimum() {
+    // Runs of T - 1 stay unmarked; a run of T + 2 is marked on its first three entries (from each, T or more same-kind
+    // entries remain) and not on its last T - 1; a different kind resets the count; a Move2 is marked as its first part
+    // only; an empty stream and other instructions are untouched. One pass over the entries.
+    let t = REGION_MIN_RUN_K;
+    let tm = REGION_MIN_RUN_MOVE;
+    let k = |d: u16| CInstr::LoadIntK {
+        dst: d,
+        k: i32::from(d),
+    };
+    let mv = |d: u32, s: u32| CInstr::Move {
+        dst: Reg(d),
+        src: Reg(s),
+    };
+    let mut empty: [CInstr; 0] = [];
+    mark_regions(&mut empty);
+    let short: Vec<CInstr> = (0..t - 1).map(|j| k(j as u16)).collect();
+    let mut c = short.clone();
+    mark_regions(&mut c);
+    assert_eq!(c, short);
+    let mut c: Vec<CInstr> = (0..t + 2).map(|j| k(j as u16)).collect();
+    c.push(CInstr::General);
+    c.extend((0..tm).map(|j| mv(j as u32, 9)));
+    mark_regions(&mut c);
+    for (j, e) in c[..t + 2].iter().enumerate() {
+        let marked = matches!(*e, CInstr::LoadIntKR { .. });
+        assert_eq!(marked, j < 3, "pc {j}");
+        assert_eq!(
+            load_int_like(e),
+            Some((j as u16, j as i32)),
+            "pc {j} keeps its instruction"
+        );
+    }
+    assert_eq!(c[t + 2], CInstr::General);
+    assert_eq!(
+        c[t + 3],
+        CInstr::MoveR {
+            dst: Reg(0),
+            src: Reg(9)
+        }
+    );
+    assert!(c[t + 4..].iter().all(|e| matches!(e, CInstr::Move { .. })));
+    // Mixed kinds do not form a run: K, Move alternating.
+    let mut c: Vec<CInstr> = (0..2 * t)
+        .map(|j| if j % 2 == 0 { k(1) } else { mv(1, 2) })
+        .collect();
+    let orig = c.clone();
+    mark_regions(&mut c);
+    assert_eq!(c, orig);
+    // A Move2 heading a long run becomes its first part.
+    let mut c = vec![CInstr::Move2 {
+        d1: 3,
+        s1: 4,
+        d2: 5,
+        s2: 6,
+    }];
+    c.extend((0..tm).map(|j| mv(j as u32 + 5, 6)));
+    mark_regions(&mut c);
+    assert_eq!(
+        c[0],
+        CInstr::MoveR {
+            dst: Reg(3),
+            src: Reg(4)
+        }
     );
 }
