@@ -729,6 +729,9 @@ struct FmtBuf<'c> {
     charge: &'c mut dyn FnMut(u64) -> Result<(), NativeFailure>,
     /// Output steps already charged for this argument.
     steps_charged: u64,
+    /// The text length up to which an append needs no further admission: the minimum of the reserved capacity, the
+    /// last byte covered by the steps already charged, and `MAX_PRINT_BYTES`. Recomputed by every admission.
+    fast_limit: usize,
 }
 
 impl<'c> FmtBuf<'c> {
@@ -737,6 +740,7 @@ impl<'c> FmtBuf<'c> {
             text: String::new(),
             charge,
             steps_charged: 0,
+            fast_limit: 0,
         }
     }
 
@@ -767,11 +771,16 @@ impl<'c> FmtBuf<'c> {
             }
             let target = new_len
                 .max(self.text.capacity().saturating_mul(2))
+                .max(MIN_FMT_CAPACITY)
                 .min(MAX_PRINT_BYTES as usize);
             self.text
                 .try_reserve_exact(target - self.text.len())
                 .map_err(|_| NativeFailure::HeapStorage)?;
         }
+        let covered = (self.steps_charged + 1).saturating_mul(PRINT_BYTES_PER_STEP);
+        self.fast_limit = (self.text.capacity() as u64)
+            .min(covered)
+            .min(MAX_PRINT_BYTES) as usize;
         Ok(())
     }
 
@@ -784,7 +793,8 @@ impl<'c> FmtBuf<'c> {
     }
 
     /// Appends `s` quoted and escaped. The quoted length is at least `s.len() + 2`, so an oversized string is refused
-    /// before it is scanned; otherwise its exact escaped length is computed and admitted before anything is appended.
+    /// before it is scanned; otherwise its exact escaped length is computed (one byte scan: only ASCII bytes are
+    /// escaped) and admitted before anything is appended. Unescaped runs are copied as slices.
     fn put_quoted(&mut self, s: &str) -> Result<(), NativeFailure> {
         let floor = (self.text.len() as u64)
             .saturating_add(s.len() as u64)
@@ -792,45 +802,77 @@ impl<'c> FmtBuf<'c> {
         if floor > MAX_PRINT_BYTES {
             return Err(NativeFailure::FormatLimitExceeded);
         }
-        let escaped: usize = s.chars().map(escaped_len).sum::<usize>() + 2;
-        self.admit(escaped)?;
+        let extra: usize = s.bytes().map(escape_extra).sum();
+        let total = s.len() + extra + 2;
+        if total > self.fast_limit.saturating_sub(self.text.len()) {
+            self.admit(total)?;
+        }
         self.text.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => self.text.push_str("\\\""),
-                '\\' => self.text.push_str("\\\\"),
-                '\n' => self.text.push_str("\\n"),
-                '\r' => self.text.push_str("\\r"),
-                '\t' => self.text.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    use std::fmt::Write as _;
-                    // Infallible on `String`; the capacity was reserved by `admit`.
-                    let _ = write!(self.text, "\\u{{{:x}}}", c as u32);
-                }
-                c => self.text.push(c),
+        if extra == 0 {
+            self.text.push_str(s);
+        } else {
+            let mut run = 0;
+            for (i, b) in s.bytes().enumerate() {
+                let esc: &str = match b {
+                    b'"' => "\\\"",
+                    b'\\' => "\\\\",
+                    b'\n' => "\\n",
+                    b'\r' => "\\r",
+                    b'\t' => "\\t",
+                    b if b < 0x20 => {
+                        self.text.push_str(&s[run..i]);
+                        use std::fmt::Write as _;
+                        // Infallible on `String`; the capacity was reserved by the admission above.
+                        let _ = write!(self.text, "\\u{{{b:x}}}");
+                        run = i + 1;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                self.text.push_str(&s[run..i]);
+                self.text.push_str(esc);
+                run = i + 1;
             }
+            self.text.push_str(&s[run..]);
         }
         self.text.push('"');
         Ok(())
     }
 }
 
+/// Minimum capacity of the formatting storage once any text is admitted (avoids repeated tiny reallocations).
+const MIN_FMT_CAPACITY: usize = 64;
+
 impl TextSink for FmtBuf<'_> {
+    /// Fast path: an append that stays within `fast_limit` needs no admission (the byte budget, the steps already
+    /// charged and the reserved capacity all cover it); otherwise the full admission runs first.
+    #[inline]
     fn put(&mut self, s: &str) -> Result<(), NativeFailure> {
-        self.admit(s.len())?;
+        if s.len() > self.fast_limit.saturating_sub(self.text.len()) {
+            self.admit(s.len())?;
+        }
         self.text.push_str(s);
         Ok(())
     }
 }
 
-/// The length of one character in the quoted form written by [`FmtBuf::put_quoted`].
-fn escaped_len(c: char) -> usize {
-    match c {
-        '"' | '\\' | '\n' | '\r' | '\t' => 2,
-        c if (c as u32) < 0x10 => 5,
-        c if (c as u32) < 0x20 => 6,
-        c => c.len_utf8(),
+/// The extra bytes the quoted form written by [`FmtBuf::put_quoted`] uses for one byte of the string: escapes apply
+/// only to ASCII bytes, and a byte of a multi-byte character is never one of them.
+fn escape_extra(b: u8) -> usize {
+    match b {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 1,
+        b if b < 0x10 => 4,
+        b if b < 0x20 => 5,
+        _ => 0,
     }
+}
+
+/// The length of one character in the quoted form written by [`FmtBuf::put_quoted`].
+#[cfg(test)]
+fn escaped_len(c: char) -> usize {
+    let mut b = [0u8; 4];
+    let e = c.encode_utf8(&mut b);
+    e.len() + e.bytes().map(escape_extra).sum::<usize>()
 }
 
 #[cfg(test)]
