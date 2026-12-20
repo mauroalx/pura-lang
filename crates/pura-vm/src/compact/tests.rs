@@ -1077,3 +1077,40 @@ fn region_marking_covers_exactly_the_runs_of_at_least_the_minimum() {
         }
     );
 }
+
+#[test]
+fn load_int_specialization_is_exact_at_the_i32_boundaries() {
+    // i32::MIN and i32::MAX are specialized (exact as i64); one beyond either is not.
+    let mut consts = pura_bytecode::ConstPool::new();
+    let ks = [
+        i64::from(i32::MIN),
+        i64::from(i32::MAX),
+        i64::from(i32::MIN) - 1,
+        i64::from(i32::MAX) + 1,
+        0,
+    ];
+    let idx: Vec<_> = ks
+        .iter()
+        .map(|&k| consts.intern(pura_bytecode::Const::Int(k)))
+        .collect();
+    let mut code: Vec<Instr> = idx
+        .iter()
+        .enumerate()
+        .map(|(j, &k)| Instr::LoadConst {
+            dst: Reg(j as u32),
+            k,
+        })
+        .collect();
+    code.push(Instr::Return { src: Some(Reg(0)) });
+    let mut out = lower_slice(&code);
+    fuse(&code, &consts, &mut out);
+    let as_k = |e: &CInstr| match *e {
+        CInstr::LoadIntK { k, .. } | CInstr::LoadIntKR { k, .. } => Some(i64::from(k)),
+        _ => None,
+    };
+    assert_eq!(as_k(&out[0]), Some(i64::from(i32::MIN)));
+    assert_eq!(as_k(&out[1]), Some(i64::from(i32::MAX)));
+    assert_eq!(as_k(&out[2]), None);
+    assert_eq!(as_k(&out[3]), None);
+    assert_eq!(as_k(&out[4]), Some(0));
+}
