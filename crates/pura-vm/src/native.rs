@@ -2238,7 +2238,15 @@ mod tests {
         // string), at the block boundaries 64/65 and 128/129.
         let (defs, inst) = pair_type();
         let fixed = "P { a: \"\", b: \"\" }".len();
-        for (total, want) in [(64usize, 0u64), (65, 1), (128, 1), (129, 2)] {
+        // Larger totals check that the count follows the output, not the storage growth (64, 128, 256, … bytes).
+        for (total, want) in [
+            (64usize, 0u64),
+            (65, 1),
+            (128, 1),
+            (129, 2),
+            (1000, 15),
+            (4096, 63),
+        ] {
             let len = total - fixed;
             let v = vcomp(0, 0, vec![vstr(&"w".repeat(len)), vstr("")]);
             let (res, out, steps) = print_counted(&[v], &defs, &inst, None);
@@ -2288,14 +2296,20 @@ mod tests {
 
     #[test]
     fn formatting_storage_never_requests_more_than_the_byte_budget() {
-        // Appends that would double past the budget are clamped to it.
+        // 3 MiB appends: geometric growth would request 3, 6, 12 then 24 MiB; every request is clamped to the budget.
         let mut charge = |_: u64| Ok(());
         let mut buf = FmtBuf::new(&mut charge);
-        let chunk = "c".repeat(1 << 20);
-        for _ in 0..16 {
+        let chunk = "c".repeat(3 << 20);
+        for _ in 0..5 {
             buf.put(&chunk).unwrap();
-            assert!(buf.text.capacity() as u64 <= MAX_PRINT_BYTES.max(buf.text.len() as u64));
+            assert!(
+                buf.text.capacity() as u64 <= MAX_PRINT_BYTES,
+                "{}",
+                buf.text.capacity()
+            );
         }
+        buf.put(&"c".repeat(1 << 20)).unwrap();
+        assert!(buf.text.capacity() as u64 <= MAX_PRINT_BYTES);
         assert_eq!(buf.text.len() as u64, MAX_PRINT_BYTES);
         assert_eq!(
             buf.put("c").unwrap_err(),
