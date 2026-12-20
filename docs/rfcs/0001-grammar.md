@@ -196,7 +196,9 @@ example from the project foundation document.
 (* ---- Type position: angle brackets are type-argument brackets here ---- *)
 type        = type_ref ;                                   (* nullable "T?" is NOT part of the A1 composite/generics scope — see note *)
 type_ref    = type_name , [ type_args ] ;                  (* the ONLY place type arguments attach in type position *)
-type_name   = ident , { "." , ident } ;                   (* primitive (Int/Bool/String/Float/Unit) or nominal, possibly qualified *)
+type_name   = ident , [ "." , ident ] ;                   (* primitive (Int/Bool/String/Float/Unit) or nominal; the current Alpha subset
+                                                        supports one qualifier, an import alias; deeper qualification is not
+                                                        supported now and is not a permanent restriction *)
 type_args   = "<" , type , { "," , type } , ">" ;         (* nested args allowed: Map<String, List<Int>> *)
 
 (* ---- Declarations ---- *)
@@ -205,7 +207,7 @@ field_decls   = field_decl , { "," , field_decl } , [ "," ] ;
 field_decl    = ident , ":" , type ;                      (* NO per-field mutability keyword *)
 enum_decl     = "enum" , ident , [ generic_params ] , "{" , variant_decls , "}" ;
 variant_decls = variant_decl , { "," , variant_decl } , [ "," ] ;
-variant_decl  = ident , [ "(" , type , { "," , type } , ")" ] ;
+variant_decl  = ident , [ "(" , type , { "," , type } , ")" ] ;   (* a unit variant is declared without parentheses *)
 fn_decl       = "fn" , ident , [ generic_params ] , "(" , [ params ] , ")" , [ "->" , type ] , block ;
 generic_params= "<" , type_param , { "," , type_param } , ">" ;
 type_param    = ident , [ ":" , bound , { "+" , bound } ] ;
@@ -225,11 +227,16 @@ qualified_ident = ident , { "." , ident } ;
 args          = expr , { "," , expr } , [ "," ] ;
 
 (* ---- Pattern matching (Alpha; all pattern sub-productions defined here) ---- *)
-match_expr  = "match" , expr , "{" , match_arm , { match_arm } , "}" ;
+match_expr  = "match" , expr , "{" , match_arm , { match_arm } , "}" ;   (* at least one arm *)
 match_arm   = pattern , "=>" , ( expr | block ) , [ "," ] ;
 pattern     = nominal_pat | literal_pat | wildcard ;
-nominal_pat = type_name , [ "::" , ident ] , [ "(" , pattern , { "," , pattern } , ")" ] ;
-literal_pat = int_lit | bool_lit | string_lit ;           (* literal lexemes from the base lexer *)
+nominal_pat = type_name , [ "::" , ident ] , [ "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")" ] ;
+                                                       (* empty "()" is allowed only for a unit variant and is equivalent to
+                                                          the form without parentheses *)
+literal_pat = [ "-" ] , int_lit | [ "-" ] , float_lit | bool_lit | string_lit ;
+                                                       (* the full i64 range is expressible, including -9223372036854775808;
+                                                          a float pattern matches under IEEE-754 equality (the language's ==):
+                                                          0.0 and -0.0 match each other and NaN matches no literal pattern *)
 wildcard    = "_" ;
 ```
 

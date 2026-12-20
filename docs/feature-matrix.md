@@ -25,10 +25,10 @@
 > **A1.3 Generics status.** Minimal generics — generic records, enums and functions with capability
 > bounds, type applications, explicit and inferred type arguments — are implemented, tested
 > and **merged to `main`** (built on the composite-types work; EXPERIMENTAL, not
-> stable). They compile to bytecode **format v4** (the only format the pipeline accepts;
-> v1–v3 are rejected), with shared generic bodies, a verifier-built frozen instance universe and lookup-only
+> stable). They were introduced with bytecode **format v4** (historical: the current format is
+> v7, and earlier versions are rejected), with shared generic bodies, a verifier-built frozen instance universe and lookup-only
 > runtime type resolution. The status notes above that mention formats v2/v3 describe the batches that
-> introduced them. Collections and the stdlib remain `NOT_STARTED`; the error model and `using`/`defer` are in progress (A3); the module
+> introduced them. Collections and the stdlib remain `NOT_STARTED`; the error model and `using`/`defer` are implemented as an EXPERIMENTAL Alpha subset (A3, rows below); the module
 > system is implemented as an EXPERIMENTAL Alpha subset (A4, row below).
 
 | Feature | Subsystem | Spec | Implementation | Maturity | Notes |

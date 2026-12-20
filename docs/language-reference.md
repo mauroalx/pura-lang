@@ -1,7 +1,7 @@
 # Pura-Lang language reference (Milestone 0)
 
-> **Scope.** This reference consolidates the language surface defined by **Milestone 0 (M0)**,
-> the minimal executable core. It is a reader-facing consolidation of already-approved material;
+> **Scope.** This reference consolidates the implemented language surface: the **Milestone 0 (M0)** core
+> and the Alpha subsets added since (see [MILESTONES.md](MILESTONES.md)). It is a reader-facing consolidation of already-approved material;
 > the **normative source** is [`architecture/MILESTONE_0.md`](architecture/MILESTONE_0.md), with the
 > relevant RFCs referenced inline. Where this document and the normative source differ, the
 > normative source prevails.
@@ -216,7 +216,13 @@ fn code(s: Status) -> Int {
   constant or a binding, and whose `Type` must be the scrutinee's own enum (an unknown or non-enum `Type` is
   `semantic:E0027`; another enum — even one with the same name or variants, from another module — is
   `semantic:E0030`); and literal patterns (`Int`, `Bool`, `String`, `Float`, including a leading `-` for numeric
-  literals). Qualified and unqualified patterns may be mixed in one `match` and compile to the same code.
+  literals, so the full `Int` range is expressible). A `Float` pattern matches under IEEE-754 equality, the
+  language's `==`: `0.0` and `-0.0` match each other, and NaN matches no literal pattern (only a wildcard or
+  binding). A variant payload pattern may end with a trailing comma. A unit variant may be written with empty
+  parentheses, `A()` or `E::A()`, in a pattern or a constructor expression; that is equivalent to `A` or `E::A`
+  (unit variants are still declared without parentheses). A `match` has at least one arm. In this Alpha a type
+  name takes at most one qualifier, an import alias (`alias.Type`); that is a current limit, not a permanent
+  restriction. Qualified and unqualified patterns may be mixed in one `match` and compile to the same code.
 - **Exhaustiveness** is checked and **fail-closed** (payload-aware): a `match` that does not cover every
   possible value is a diagnostic. `Bool` is covered by `true` **and** `false` (or a wildcard); an enum by
   all its variants (recursively through payloads); any other type requires a wildcard/binding. For
