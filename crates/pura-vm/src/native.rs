@@ -2536,6 +2536,173 @@ mod tests {
         assert_eq!((handles.live(), dropped.get()), (0, 6));
     }
 
+    /// A native's rejected result never frees a handle the program may still hold, and never frees a later occupant of
+    /// a reused slot. Three paths, each checking the live-handle count and that no resource state was dropped:
+    /// (1) an argument handle echoed back where `Unit` is declared fails with the exact `ReturnContract` error and the
+    /// handle stays live; (2) with a heap integrity fault latched, wrapping a pre-existing handle fails with
+    /// `HeapIntegrity` and the handle stays live; (3) a stale handle (its slot released and reoccupied, by the program
+    /// before the call or by the native during it) frees nothing when discarded: the new occupant stays live.
+    #[test]
+    fn rejected_results_keep_pre_existing_and_reoccupied_handles() {
+        use pura_bytecode::{
+            ClosedArg, ClosedEntry, EnumVariant, InstanceEntry, Intrinsic, PrimTy, TypeDef,
+            TypeExpr,
+        };
+        use std::cell::Cell;
+        struct Res(Rc<Cell<u32>>);
+        impl Drop for Res {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let defs = vec![TypeDef::Enum {
+            name: "Option".into(),
+            params: vec![Default::default()],
+            variants: vec![
+                EnumVariant {
+                    name: "None".into(),
+                    payloads: vec![],
+                },
+                EnumVariant {
+                    name: "Some".into(),
+                    payloads: vec![TypeExpr::Param(0)],
+                },
+            ],
+            intrinsic: Some(Intrinsic::Option),
+        }];
+        let inst = vec![ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![ClosedArg::Prim(PrimTy::Handle(0))],
+        })];
+        let opt = ValTy::Composite(0);
+        let dropped = Rc::new(Cell::new(0));
+        let limits = Limits::default();
+        let mut sink = std::io::sink();
+        let mut steps = 0;
+        let mut handles = HandleTable::new(4);
+        let occupy = |handles: &mut HandleTable| {
+            let r = handles.reserve().unwrap();
+            handles.occupy(r, 0, Box::new(Res(dropped.clone())))
+        };
+
+        // (1) Echo: exact error, handle kept, nothing dropped.
+        let h = occupy(&mut handles);
+        {
+            let mut host = NativeHost::with_print();
+            let sig = host.entries[0].sig;
+            let idx = host.push("echo", sig, |args, _ctx| match args[0] {
+                Value::Handle(h) => Ok(Value::Handle(h)),
+                _ => Ok(Value::Unit),
+            });
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Unit,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert_eq!(
+                host.call(idx, &[Value::Handle(h)], &mut ctx)
+                    .expect("registered"),
+                Err(NativeFailure::ReturnContract {
+                    expected: ValTy::Unit,
+                    found: ValTy::Handle(0)
+                })
+            );
+        }
+        assert_eq!(
+            (handles.live(), dropped.get()),
+            (1, 0),
+            "echoed handle kept"
+        );
+
+        // (2) Latched integrity fault: wrapping the pre-existing handle refuses and keeps it.
+        {
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            heap.latch_for_test();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                opt,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            assert_eq!(
+                ctx.wrap(1, Some(Value::Handle(h))),
+                Err(NativeFailure::HeapIntegrity)
+            );
+        }
+        assert_eq!(
+            (handles.live(), dropped.get()),
+            (1, 0),
+            "pre-existing handle kept on a latched fault"
+        );
+
+        // (3a) Slot reoccupied before the call: discarding the stale handle frees nothing.
+        let stale = h;
+        let _ = handles.release(stale).expect("live");
+        assert_eq!(dropped.get(), 1);
+        let reused = occupy(&mut handles);
+        assert_eq!(reused.slot, stale.slot, "the freed slot is reused");
+        {
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Unit,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            ctx.discard(Value::Handle(stale));
+        }
+        assert_eq!(
+            (handles.live(), dropped.get()),
+            (1, 1),
+            "the slot's new occupant is kept"
+        );
+
+        // (3b) Slot reoccupied during the call (issued by the native, so newer than the call's epoch): discarding the
+        // stale handle still frees nothing; only the native's own handle, if discarded by identity, would be freed.
+        let _ = handles.release(reused).expect("live");
+        assert_eq!(dropped.get(), 2);
+        {
+            let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+            let mut ctx = NativeCtx::new(
+                &defs,
+                &inst,
+                &mut sink,
+                ValTy::Unit,
+                &mut handles,
+                &limits,
+                &mut steps,
+                None,
+                &mut heap,
+            );
+            let r = ctx.handle_reserve().unwrap();
+            let fresh = ctx.handle_occupy(r, 0, Box::new(Res(dropped.clone())));
+            assert_eq!(fresh.slot, reused.slot);
+            ctx.discard(Value::Handle(reused));
+            ctx.discard(Value::Handle(stale));
+            assert_eq!(dropped.get(), 2, "stale handles freed nothing");
+            ctx.discard(Value::Handle(fresh));
+            assert_eq!(dropped.get(), 3, "the native's own fresh handle is freed");
+        }
+        assert_eq!(handles.live(), 0);
+    }
+
     #[test]
     fn host_registry_matches_entries() {
         let host = NativeHost::with_print();
