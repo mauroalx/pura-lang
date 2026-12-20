@@ -31,6 +31,23 @@ const MAX_PRINT_DEPTH: u32 = 128;
 /// Maximum total number of values visited while formatting one `print` argument (total-work
 /// limit) — a *wide* composite graph is bounded even when it is not deep.
 const MAX_PRINT_WORK: u64 = 1 << 20;
+/// Maximum number of bytes of formatted text held for one `print` argument (the bound on temporary formatting storage).
+/// The node-count limit `MAX_PRINT_WORK` does not bound the rendered size: a value whose fields share one large string
+/// renders that string once per occurrence, so the rendered text of a small heap graph can be far larger than the graph.
+/// Every append is checked against this budget before the text is produced or storage is reserved; exceeding it is the
+/// controlled `FormatLimitExceeded`. A top-level `String` argument is written directly from the heap and does not use
+/// this storage.
+const MAX_PRINT_BYTES: u64 = 16 << 20;
+/// Output bytes per execution step. Under a finite step policy the argument step charged by the `print` instruction covers
+/// the first block of this many output bytes of each argument; every further started block costs one step, charged
+/// before its first byte is produced (output-volume accounting). Short output is charged exactly as before, and the
+/// output of a program stays bounded by its step budget (at most two blocks per step).
+const PRINT_BYTES_PER_STEP: u64 = 64;
+
+/// The output-volume steps of an argument of `len` bytes: one per started `PRINT_BYTES_PER_STEP` block after the first.
+fn output_steps(len: u64) -> u64 {
+    len.saturating_sub(1) / PRINT_BYTES_PER_STEP
+}
 
 /// A controlled failure from a native implementation, mapped to a [`VmError`](crate::VmError) with
 /// `{func, pc}` context by the dispatcher.
@@ -362,10 +379,11 @@ impl NativeHost {
 const TEST_FILE: u16 = 0;
 const TEST_LOCK: u16 = 1;
 
-/// `print` with the v6 precharge: under a finite step policy an `Error` argument charges its weight in execution steps
-/// before anything is formatted, so repeated printing of a large error is bounded by that budget. Under ordinary
-/// execution nothing is charged: each printed value stays bounded per call (`MAX_PRINT_WORK`, the error weight
-/// limits), and the total output of a program is an unbounded stream.
+/// `print` with output accounting. Under a finite step policy every argument charges its output volume beyond the first
+/// `PRINT_BYTES_PER_STEP` bytes (see [`output_steps`]) and the weight of each `Error` it contains, each charge made
+/// before the corresponding text is produced, so the total output of a program is bounded by its step budget. Under ordinary
+/// execution nothing is charged: the formatted text of each argument is bounded by `MAX_PRINT_WORK` (values visited),
+/// `MAX_PRINT_DEPTH` and `MAX_PRINT_BYTES` (rendered bytes), and the total output of a program is an unbounded stream.
 fn print_native(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
     // The weight of every `Error` met, top-level or nested, is charged as steps before its argument is written.
     let (type_defs, instances, out, mut steps, heap) = ctx.print_parts();
@@ -637,33 +655,42 @@ fn format_printable(
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
 ) -> Result<String, NativeFailure> {
-    format_printable_weighted(v, heap, type_defs, instances).map(|(s, _)| s)
+    if let Value::Obj(h) = v {
+        if let HObj::Str(s) = heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
+            return Ok(s.to_string());
+        }
+    }
+    let mut charge = |_: u64| Ok(());
+    let mut buf = FmtBuf::new(&mut charge);
+    format_top(v, heap, type_defs, instances, &mut buf)?;
+    Ok(buf.into_text())
 }
 
-/// [`format_printable`], also returning the total weight of the `Error` values it rendered (top-level or nested), which
-/// the caller charges as execution steps.
-fn format_printable_weighted(
+/// Formats one top-level argument that is not a `String` into `buf` (a top-level `String` is written directly by
+/// [`print_args`]). The work, depth, byte and step limits are enforced by `buf` and `work` before each piece of text is
+/// produced; on any failure the caller discards `buf`, so nothing of this argument is written.
+fn format_top(
     v: &Value,
     heap: &Heap,
     type_defs: &[TypeDef],
     instances: &[ClosedEntry],
-) -> Result<(String, u64), NativeFailure> {
+    buf: &mut FmtBuf<'_>,
+) -> Result<(), NativeFailure> {
     let mut work = PrintWork::default();
-    let mut buf = String::new();
     match v {
-        Value::Unit => return Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
+        Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
-            HObj::Str(s) => buf.push_str(s), // top-level string: unquoted (M0)
-            // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget.
+            HObj::Str(s) => buf.put(s), // top-level string: unquoted (M0)
+            // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget and,
+            // under a finite step policy, its weight in steps, before it is rendered.
             HObj::Error(e) => {
-                precharge_error(e, &mut work)?;
-                render_error(e, 0, &mut buf)?;
+                buf.precharge_error(e, &mut work)?;
+                render_error(e, 0, buf)
             }
-            _ => format_nested(v, heap, type_defs, instances, 0, &mut work, &mut buf)?,
+            _ => format_nested(v, heap, type_defs, instances, 0, &mut work, buf),
         },
-        _ => format_nested(v, heap, type_defs, instances, 0, &mut work, &mut buf)?,
+        _ => format_nested(v, heap, type_defs, instances, 0, &mut work, buf),
     }
-    Ok((buf, work.error_weight))
 }
 
 /// The per-argument print work: rendered units (bounded by `MAX_PRINT_WORK`) and the weight of the `Error` values met.
@@ -673,9 +700,150 @@ struct PrintWork {
     error_weight: u64,
 }
 
-/// Writes the arguments separated by one space and a final newline, one argument at a time: each is formatted (its
-/// work bounded by `MAX_PRINT_WORK`), then `charge` receives the weight of the `Error` values it contains (top-level or
-/// nested) before it is written. Only one argument's text is held at a time.
+/// A destination for rendered text. `String` accepts everything (the panic-report path, which has its own budget);
+/// [`FmtBuf`] enforces the `print` byte budget and output accounting.
+trait TextSink {
+    /// Appends `s`, or fails without appending anything.
+    fn put(&mut self, s: &str) -> Result<(), NativeFailure>;
+    /// Appends one character.
+    fn put_char(&mut self, c: char) -> Result<(), NativeFailure> {
+        let mut b = [0u8; 4];
+        self.put(c.encode_utf8(&mut b))
+    }
+}
+
+impl TextSink for String {
+    fn put(&mut self, s: &str) -> Result<(), NativeFailure> {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
+/// The formatted text of one `print` argument, with its limits. Before any append it checks, in this order: the byte
+/// budget `MAX_PRINT_BYTES` (`FormatLimitExceeded`), the output-volume step charge of the bytes about to be produced
+/// (`StepBudget` under a finite policy), and the storage reservation (fallible; a refusal is `HeapStorage`). Storage
+/// grows geometrically but its requested capacity never exceeds `MAX_PRINT_BYTES`, so the temporary storage of one
+/// argument is bounded, and only one argument is held at a time.
+struct FmtBuf<'c> {
+    text: String,
+    charge: &'c mut dyn FnMut(u64) -> Result<(), NativeFailure>,
+    /// Output steps already charged for this argument.
+    steps_charged: u64,
+}
+
+impl<'c> FmtBuf<'c> {
+    fn new(charge: &'c mut dyn FnMut(u64) -> Result<(), NativeFailure>) -> Self {
+        FmtBuf {
+            text: String::new(),
+            charge,
+            steps_charged: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn into_text(self) -> String {
+        self.text
+    }
+
+    /// Admits `n` more bytes: byte budget, then output steps, then storage. Nothing is appended here.
+    fn admit(&mut self, n: usize) -> Result<(), NativeFailure> {
+        let len = self.text.len() as u64;
+        let new_len = u64::try_from(n)
+            .ok()
+            .and_then(|n| len.checked_add(n))
+            .filter(|&l| l <= MAX_PRINT_BYTES)
+            .ok_or(NativeFailure::FormatLimitExceeded)?;
+        let steps = output_steps(new_len);
+        if steps > self.steps_charged {
+            (self.charge)(steps - self.steps_charged)?;
+            self.steps_charged = steps;
+        }
+        // `new_len <= MAX_PRINT_BYTES` (16 MiB) fits in `usize` on every supported target.
+        let new_len = new_len as usize;
+        if self.text.capacity() < new_len {
+            #[cfg(test)]
+            if FORCE_FMT_RESERVE_FAILURE.with(std::cell::Cell::get) {
+                return Err(NativeFailure::HeapStorage);
+            }
+            let target = new_len
+                .max(self.text.capacity().saturating_mul(2))
+                .min(MAX_PRINT_BYTES as usize);
+            self.text
+                .try_reserve_exact(target - self.text.len())
+                .map_err(|_| NativeFailure::HeapStorage)?;
+        }
+        Ok(())
+    }
+
+    /// Charges the print work of an `Error` and, under a finite step policy, its weight in steps — both before it is
+    /// rendered.
+    fn precharge_error(&mut self, e: &ErrorObj, work: &mut PrintWork) -> Result<(), NativeFailure> {
+        let before = work.error_weight;
+        precharge_error(e, work)?;
+        (self.charge)(work.error_weight - before)
+    }
+
+    /// Appends `s` quoted and escaped. The quoted length is at least `s.len() + 2`, so an oversized string is refused
+    /// before it is scanned; otherwise its exact escaped length is computed and admitted before anything is appended.
+    fn put_quoted(&mut self, s: &str) -> Result<(), NativeFailure> {
+        let floor = (self.text.len() as u64)
+            .saturating_add(s.len() as u64)
+            .saturating_add(2);
+        if floor > MAX_PRINT_BYTES {
+            return Err(NativeFailure::FormatLimitExceeded);
+        }
+        let escaped: usize = s.chars().map(escaped_len).sum::<usize>() + 2;
+        self.admit(escaped)?;
+        self.text.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => self.text.push_str("\\\""),
+                '\\' => self.text.push_str("\\\\"),
+                '\n' => self.text.push_str("\\n"),
+                '\r' => self.text.push_str("\\r"),
+                '\t' => self.text.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    use std::fmt::Write as _;
+                    // Infallible on `String`; the capacity was reserved by `admit`.
+                    let _ = write!(self.text, "\\u{{{:x}}}", c as u32);
+                }
+                c => self.text.push(c),
+            }
+        }
+        self.text.push('"');
+        Ok(())
+    }
+}
+
+impl TextSink for FmtBuf<'_> {
+    fn put(&mut self, s: &str) -> Result<(), NativeFailure> {
+        self.admit(s.len())?;
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
+/// The length of one character in the quoted form written by [`FmtBuf::put_quoted`].
+fn escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x10 => 5,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: makes the next formatting-storage reservation fail (allocation-failure path).
+    static FORCE_FMT_RESERVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Writes the arguments separated by one space and a final newline, one argument at a time. A top-level `String` is
+/// written directly from the heap after its output volume is charged. Any other argument is formatted into a bounded
+/// buffer ([`FmtBuf`]) whose limits and charges are applied before each piece of text is produced; it is written only
+/// once fully formatted, so a formatting or resource failure writes nothing of that argument (earlier arguments stay
+/// written). Only one argument's text is held at a time.
 fn print_args(
     args: &[Value],
     heap: &Heap,
@@ -685,13 +853,30 @@ fn print_args(
     mut charge: impl FnMut(u64) -> Result<(), NativeFailure>,
 ) -> Result<Value, NativeFailure> {
     for (i, a) in args.iter().enumerate() {
-        let (s, weight) = format_printable_weighted(a, heap, type_defs, instances)?;
-        charge(weight)?;
+        let direct = match a {
+            Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
+                HObj::Str(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(s) = direct {
+            charge(output_steps(s.len() as u64))?;
+            if i > 0 {
+                out.write_all(b" ")
+                    .map_err(|_| NativeFailure::OutputWrite)?;
+            }
+            out.write_all(s.as_bytes())
+                .map_err(|_| NativeFailure::OutputWrite)?;
+            continue;
+        }
+        let mut buf = FmtBuf::new(&mut charge);
+        format_top(a, heap, type_defs, instances, &mut buf)?;
         if i > 0 {
             out.write_all(b" ")
                 .map_err(|_| NativeFailure::OutputWrite)?;
         }
-        out.write_all(s.as_bytes())
+        out.write_all(buf.text.as_bytes())
             .map_err(|_| NativeFailure::OutputWrite)?;
     }
     out.write_all(b"\n")
@@ -709,7 +894,7 @@ fn format_nested(
     instances: &[ClosedEntry],
     depth: u32,
     work: &mut PrintWork,
-    buf: &mut String,
+    buf: &mut FmtBuf<'_>,
 ) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
@@ -719,10 +904,10 @@ fn format_nested(
         return Err(NativeFailure::FormatLimitExceeded);
     }
     match v {
-        Value::Int(i) => buf.push_str(&i.to_string()),
-        Value::Float(x) => buf.push_str(&format!("{x}")),
-        Value::Bool(b) => buf.push_str(if *b { "true" } else { "false" }),
-        Value::Unit => buf.push_str("()"),
+        Value::Int(i) => buf.put(&i.to_string())?,
+        Value::Float(x) => buf.put(&format!("{x}"))?,
+        Value::Bool(b) => buf.put(if *b { "true" } else { "false" })?,
+        Value::Unit => buf.put("()")?,
         // A handle is not printable (verified); defensively, a controlled failure.
         Value::Handle(h) => {
             return Err(NativeFailure::NotPrintable {
@@ -730,20 +915,20 @@ fn format_nested(
             })
         }
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
-            HObj::Str(s) => push_quoted(s, buf),
+            HObj::Str(s) => buf.put_quoted(s)?,
             // A cell is never printed (verified); defensively, a controlled failure.
             HObj::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
             // A nested `Error` renders as `Error(…)`, precharged against the same per-call work.
             HObj::Error(e) => {
-                precharge_error(e, work)?;
-                buf.push_str("Error(");
+                buf.precharge_error(e, work)?;
+                buf.put("Error(")?;
                 render_error(e, depth + 1, buf)?;
-                buf.push(')');
+                buf.put_char(')')?;
             }
             HObj::Closure { sig, .. } => {
-                buf.push('<');
+                buf.put_char('<')?;
                 render_func_type(*sig, type_defs, instances, 0, work, buf)?;
-                buf.push('>');
+                buf.put_char('>')?;
             }
             HObj::Comp {
                 type_idx,
@@ -758,9 +943,9 @@ fn format_nested(
         Value::Func(fv) => {
             // An opaque rendering from the static type only: `<fn(P…) -> R>`. No address, captured state,
             // function name or instance distinction is shown.
-            buf.push('<');
+            buf.put_char('<')?;
             render_func_type(fv.sig, type_defs, instances, 0, work, buf)?;
-            buf.push('>');
+            buf.put_char('>')?;
         }
     }
     Ok(())
@@ -777,7 +962,7 @@ fn format_composite(
     instances: &[ClosedEntry],
     depth: u32,
     work: &mut PrintWork,
-    buf: &mut String,
+    buf: &mut FmtBuf<'_>,
 ) -> Result<(), NativeFailure> {
     // v4: a composite's `type_idx` is its canonical `TypeInstanceId`. Map it through the module
     // instance table to the backing type definition; an out-of-range id is a corrupted value,
@@ -798,20 +983,20 @@ fn format_composite(
             fields: fdefs,
             ..
         } => {
-            buf.push_str(name);
-            buf.push_str(" { ");
+            buf.put(name)?;
+            buf.put(" { ")?;
             for (i, (fname, _)) in fdefs.iter().enumerate() {
                 if i > 0 {
-                    buf.push_str(", ");
+                    buf.put(", ")?;
                 }
-                buf.push_str(fname);
-                buf.push_str(": ");
+                buf.put(fname)?;
+                buf.put(": ")?;
                 let fv = fields.get(i).ok_or(NativeFailure::NotPrintable {
                     found: ValTy::Composite(type_idx),
                 })?;
                 format_nested(fv, heap, type_defs, instances, depth + 1, work, buf)?;
             }
-            buf.push_str(" }");
+            buf.put(" }")?;
         }
         TypeDef::Enum { name, variants, .. } => {
             let var = variants
@@ -819,21 +1004,21 @@ fn format_composite(
                 .ok_or(NativeFailure::NotPrintable {
                     found: ValTy::Composite(type_idx),
                 })?;
-            buf.push_str(name);
-            buf.push_str("::");
-            buf.push_str(&var.name);
+            buf.put(name)?;
+            buf.put("::")?;
+            buf.put(&var.name)?;
             if !var.payloads.is_empty() {
-                buf.push('(');
+                buf.put_char('(')?;
                 for (i, _) in var.payloads.iter().enumerate() {
                     if i > 0 {
-                        buf.push_str(", ");
+                        buf.put(", ")?;
                     }
                     let pv = fields.get(i).ok_or(NativeFailure::NotPrintable {
                         found: ValTy::Composite(type_idx),
                     })?;
                     format_nested(pv, heap, type_defs, instances, depth + 1, work, buf)?;
                 }
-                buf.push(')');
+                buf.put_char(')')?;
             }
         }
     }
@@ -850,7 +1035,7 @@ fn render_func_type(
     entries: &[ClosedEntry],
     depth: u32,
     work: &mut PrintWork,
-    buf: &mut String,
+    buf: &mut FmtBuf<'_>,
 ) -> Result<(), NativeFailure> {
     let f = entries
         .get(id as usize)
@@ -858,14 +1043,14 @@ fn render_func_type(
         .ok_or(NativeFailure::NotPrintable {
             found: ValTy::Func(id),
         })?;
-    buf.push_str("fn(");
+    buf.put("fn(")?;
     for (i, a) in f.params.iter().enumerate() {
         if i > 0 {
-            buf.push_str(", ");
+            buf.put(", ")?;
         }
         render_closed_arg(a, type_defs, entries, depth + 1, work, buf)?;
     }
-    buf.push_str(") -> ");
+    buf.put(") -> ")?;
     render_closed_arg(&f.ret, type_defs, entries, depth + 1, work, buf)
 }
 
@@ -877,7 +1062,7 @@ fn render_closed_arg(
     entries: &[ClosedEntry],
     depth: u32,
     work: &mut PrintWork,
-    buf: &mut String,
+    buf: &mut FmtBuf<'_>,
 ) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
@@ -887,7 +1072,7 @@ fn render_closed_arg(
         return Err(NativeFailure::FormatLimitExceeded);
     }
     match a {
-        ClosedArg::Prim(p) => buf.push_str(p.name()),
+        ClosedArg::Prim(p) => buf.put(p.name())?,
         ClosedArg::Ref(j) => match entries.get(*j as usize) {
             Some(ClosedEntry::Func(_)) => {
                 render_func_type(*j, type_defs, entries, depth, work, buf)?;
@@ -898,16 +1083,16 @@ fn render_closed_arg(
                     .ok_or(NativeFailure::NotPrintable {
                         found: ValTy::Composite(*j),
                     })?;
-                buf.push_str(def.name());
+                buf.put(def.name())?;
                 if !inst.args.is_empty() {
-                    buf.push('<');
+                    buf.put_char('<')?;
                     for (i, x) in inst.args.iter().enumerate() {
                         if i > 0 {
-                            buf.push_str(", ");
+                            buf.put(", ")?;
                         }
                         render_closed_arg(x, type_defs, entries, depth + 1, work, buf)?;
                     }
-                    buf.push('>');
+                    buf.put_char('>')?;
                 }
             }
             None => {
@@ -952,14 +1137,14 @@ fn error_charge(e: &ErrorObj) -> u64 {
 /// more than `MAX_PRINT_DEPTH + 1 - depth` frames; it is allocated once with at most that capacity (129 frames of
 /// two words), a fixed temporary independent of the value's size. The rendering work was precharged (one frame per
 /// node met, at most `weight`). On failure `buf` holds a partial rendering that the callers discard.
-fn render_error(e: &ErrorObj, depth: u32, buf: &mut String) -> Result<(), NativeFailure> {
+fn render_error<S: TextSink>(e: &ErrorObj, depth: u32, buf: &mut S) -> Result<(), NativeFailure> {
     if depth > MAX_PRINT_DEPTH {
         return Err(NativeFailure::FormatLimitExceeded);
     }
     let max_frames = (MAX_PRINT_DEPTH - depth) as usize + 1;
     let cap = usize::try_from(e.weight()).map_or(max_frames, |w| w.min(max_frames));
     let mut path: Vec<(&ErrorObj, usize)> = Vec::with_capacity(cap);
-    buf.push_str(e.message());
+    buf.put(e.message())?;
     path.push((e, 0));
     while let Some(top) = path.last_mut() {
         let (node, next) = *top;
@@ -969,17 +1154,17 @@ fn render_error(e: &ErrorObj, depth: u32, buf: &mut String) -> Result<(), Native
             if path.len() >= max_frames {
                 return Err(NativeFailure::FormatLimitExceeded);
             }
-            buf.push_str(if next == 0 { " (also: " } else { "; " });
-            buf.push_str(child.message());
+            buf.put(if next == 0 { " (also: " } else { "; " })?;
+            buf.put(child.message())?;
             path.push((child, 0));
         } else {
             if !node.secondaries().is_empty() {
-                buf.push(')');
+                buf.put_char(')')?;
             }
             if node.omitted() > 0 {
-                buf.push_str(" (and ");
-                buf.push_str(&node.omitted().to_string());
-                buf.push_str(" more)");
+                buf.put(" (and ")?;
+                buf.put(&node.omitted().to_string())?;
+                buf.put(" more)")?;
             }
             path.pop();
         }
@@ -1051,23 +1236,6 @@ pub fn render_error_for_report(e: &ErrorObj, budget: &mut ReportBudget) -> Strin
         &msg[..cut],
         e.weight(),
     )
-}
-
-/// Append a `String` in quoted, escaped form (`"..."`), for a string nested inside a composite.
-fn push_quoted(s: &str, buf: &mut String) {
-    buf.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => buf.push_str("\\\""),
-            '\\' => buf.push_str("\\\\"),
-            '\n' => buf.push_str("\\n"),
-            '\r' => buf.push_str("\\r"),
-            '\t' => buf.push_str("\\t"),
-            c if (c as u32) < 0x20 => buf.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => buf.push(c),
-        }
-    }
-    buf.push('"');
 }
 
 #[cfg(test)]
@@ -1871,6 +2039,230 @@ mod tests {
         assert_eq!(
             format_printable(&vstr("x\"y"), &type_defs, &instances).unwrap(),
             "x\"y"
+        );
+    }
+
+    // ---- output-byte accounting (shared subtrees, byte budget, output steps, atomicity, storage failure) ----------
+
+    /// One record definition `P { a, b }` and its instance (instance id 0), for shared-subtree values.
+    fn pair_type() -> (Vec<TypeDef>, Vec<ClosedEntry>) {
+        let defs = vec![TypeDef::Record {
+            name: "P".to_string(),
+            params: vec![],
+            fields: vec![
+                ("a".to_string(), TypeExpr::Prim(PrimTy::Str)),
+                ("b".to_string(), TypeExpr::Prim(PrimTy::Str)),
+            ],
+        }];
+        let inst = vec![ClosedEntry::Instance(InstanceEntry {
+            base: 0,
+            args: vec![],
+        })];
+        (defs, inst)
+    }
+
+    fn dup(v: &Value) -> Value {
+        with_heap(|h| v.dup(h).unwrap())
+    }
+
+    /// `levels` nested `P { a: x, b: x }` sharing one subtree per level: `levels + 1` heap objects whose rendering
+    /// repeats the leaf string `2^levels` times.
+    fn shared_dag(leaf: &str, levels: u32) -> Value {
+        let mut v = vstr(leaf);
+        for _ in 0..levels {
+            let w = dup(&v);
+            v = vcomp(0, 0, vec![v, w]);
+        }
+        v
+    }
+
+    /// The quoted form of `s` as rendered for a nested string (reference definition for the tests).
+    fn quoted(s: &str) -> String {
+        let mut q = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => q.push_str("\\\""),
+                '\\' => q.push_str("\\\\"),
+                '\n' => q.push_str("\\n"),
+                '\r' => q.push_str("\\r"),
+                '\t' => q.push_str("\\t"),
+                c if (c as u32) < 0x20 => q.push_str(&format!("\\u{{{:x}}}", c as u32)),
+                c => q.push(c),
+            }
+        }
+        q.push('"');
+        q
+    }
+
+    /// Prints `args` with a counting step charger; returns the result, the output and the steps charged.
+    fn print_counted(
+        args: &[Value],
+        defs: &[TypeDef],
+        inst: &[ClosedEntry],
+        limit: Option<u64>,
+    ) -> (Result<Value, NativeFailure>, String, u64) {
+        let mut out: Vec<u8> = Vec::new();
+        let mut steps = 0u64;
+        let res = with_heap(|h| {
+            print_args(args, h, defs, inst, &mut out, |n| {
+                let next = steps.checked_add(n).ok_or(NativeFailure::StepBudget)?;
+                if limit.is_some_and(|l| next > l) {
+                    return Err(NativeFailure::StepBudget);
+                }
+                steps = next;
+                Ok(())
+            })
+        });
+        (res, String::from_utf8(out).unwrap(), steps)
+    }
+
+    #[test]
+    fn a_shared_subtree_graph_is_refused_by_rendered_bytes_not_by_node_count() {
+        // 16 levels sharing one 1 KiB string: 17 heap objects and 2^17 - 1 visited values (within MAX_PRINT_WORK),
+        // but 2^16 renderings of the leaf (more than 64 MiB): refused before the budget is exceeded, nothing written.
+        let (defs, inst) = pair_type();
+        let leaf = "x".repeat(1024);
+        let v = shared_dag(&leaf, 16);
+        let (res, out, _) = print_counted(&[v], &defs, &inst, None);
+        assert_eq!(res.unwrap_err(), NativeFailure::FormatLimitExceeded);
+        assert_eq!(out, "", "a refused argument writes nothing");
+        // A small shared graph still renders every occurrence, exactly as before.
+        let v = shared_dag("s", 2);
+        assert_eq!(
+            format_printable(&v, &defs, &inst).unwrap(),
+            "P { a: P { a: \"s\", b: \"s\" }, b: P { a: \"s\", b: \"s\" } }"
+        );
+    }
+
+    #[test]
+    fn the_byte_budget_is_exact_at_its_limit() {
+        // A record `P { a: "…", b: "" }` renders as `P { a: ` + quoted + `, b: "" }`: 17 bytes plus the string.
+        let (defs, inst) = pair_type();
+        let fixed = "P { a: \"\", b: \"\" }".len() as u64;
+        let fits = (MAX_PRINT_BYTES - fixed) as usize;
+        for (len, ok) in [(fits, true), (fits + 1, false)] {
+            let v = vcomp(0, 0, vec![vstr(&"y".repeat(len)), vstr("")]);
+            let r = format_printable(&v, &defs, &inst);
+            if ok {
+                assert_eq!(r.unwrap().len() as u64, MAX_PRINT_BYTES);
+            } else {
+                assert_eq!(r.unwrap_err(), NativeFailure::FormatLimitExceeded);
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_strings_are_charged_at_their_escaped_length() {
+        let (defs, inst) = pair_type();
+        // Every kind of escape, rendered exactly as the reference definition.
+        let mixed = "a\"b\\c\nd\re\tf\u{1}g\u{1f}h é 日";
+        let v = vcomp(0, 0, vec![vstr(mixed), vstr("")]);
+        assert_eq!(
+            format_printable(&v, &defs, &inst).unwrap(),
+            format!("P {{ a: {}, b: \"\" }}", quoted(mixed))
+        );
+        for c in mixed.chars() {
+            assert_eq!(escaped_len(c), quoted(&c.to_string()).len() - 2, "{c:?}");
+        }
+        // A string of `\u{1}` (1 byte, 5 escaped bytes) at the exact limit, and one character over it.
+        let fixed = "P { a: \"\", b: \"\" }".len() as u64;
+        let n = ((MAX_PRINT_BYTES - fixed) / 5) as usize;
+        let slack = (MAX_PRINT_BYTES - fixed - 5 * n as u64) as usize;
+        let at = "\u{1}".repeat(n) + &"z".repeat(slack);
+        let v = vcomp(0, 0, vec![vstr(&at), vstr("")]);
+        assert_eq!(
+            format_printable(&v, &defs, &inst).unwrap().len() as u64,
+            MAX_PRINT_BYTES
+        );
+        let over = "\u{1}".repeat(n) + &"z".repeat(slack + 1);
+        let v = vcomp(0, 0, vec![vstr(&over), vstr("")]);
+        assert_eq!(
+            format_printable(&v, &defs, &inst).unwrap_err(),
+            NativeFailure::FormatLimitExceeded
+        );
+    }
+
+    #[test]
+    fn output_volume_is_charged_per_started_block_before_the_write() {
+        // Top-level strings (written directly): the first 64-byte block is covered by the instruction's argument step;
+        // each further started block costs one step: 0..=64 bytes → 0, 65..=128 → 1, 129 → 2.
+        for (len, want) in [(0usize, 0u64), (1, 0), (64, 0), (65, 1), (128, 1), (129, 2)] {
+            let (res, out, steps) = print_counted(&[vstr(&"q".repeat(len))], &[], &[], None);
+            assert!(res.is_ok());
+            assert_eq!(out.len(), len + 1);
+            assert_eq!(steps, want, "len {len}");
+        }
+        // Formatted arguments: the same rule on the rendered bytes (`P { a: "…", b: "" }`: `fixed` bytes plus the
+        // string), at the block boundaries 64/65 and 128/129.
+        let (defs, inst) = pair_type();
+        let fixed = "P { a: \"\", b: \"\" }".len();
+        for (total, want) in [(64usize, 0u64), (65, 1), (128, 1), (129, 2)] {
+            let len = total - fixed;
+            let v = vcomp(0, 0, vec![vstr(&"w".repeat(len)), vstr("")]);
+            let (res, out, steps) = print_counted(&[v], &defs, &inst, None);
+            assert!(res.is_ok());
+            assert_eq!(out.len(), total + 1);
+            assert_eq!(steps, want, "total {total}");
+        }
+        // One step short: the charge fails before anything is written (top-level string and formatted value).
+        let (res, out, _) = print_counted(&[vstr(&"q".repeat(129))], &[], &[], Some(1));
+        assert_eq!(res.unwrap_err(), NativeFailure::StepBudget);
+        assert_eq!(out, "");
+        let v = vcomp(0, 0, vec![vstr(&"w".repeat(112)), vstr("")]);
+        let (res, out, steps) = print_counted(&[v], &defs, &inst, Some(1));
+        assert_eq!(res.unwrap_err(), NativeFailure::StepBudget);
+        assert_eq!(out, "");
+        assert_eq!(
+            steps, 1,
+            "only the blocks admitted before the refusal were charged"
+        );
+    }
+
+    #[test]
+    fn a_refused_argument_writes_nothing_and_earlier_arguments_stay_written() {
+        let (defs, inst) = pair_type();
+        let big = shared_dag(&"x".repeat(1024), 16);
+        let (res, out, _) = print_counted(&[vstr("first"), Value::Int(2), big], &defs, &inst, None);
+        assert_eq!(res.unwrap_err(), NativeFailure::FormatLimitExceeded);
+        assert_eq!(
+            out, "first 2",
+            "no separator, no partial text and no newline for the refused argument"
+        );
+    }
+
+    #[test]
+    fn a_refused_formatting_reservation_is_a_controlled_failure() {
+        let (defs, inst) = pair_type();
+        let v = vcomp(0, 0, vec![vstr("a"), vstr("b")]);
+        FORCE_FMT_RESERVE_FAILURE.with(|f| f.set(true));
+        let (res, out, _) = print_counted(&[vstr("ok"), v], &defs, &inst, None);
+        FORCE_FMT_RESERVE_FAILURE.with(|f| f.set(false));
+        assert_eq!(res.unwrap_err(), NativeFailure::HeapStorage);
+        assert_eq!(
+            out, "ok",
+            "the top-level string needs no formatting storage"
+        );
+    }
+
+    #[test]
+    fn formatting_storage_never_requests_more_than_the_byte_budget() {
+        // Appends that would double past the budget are clamped to it.
+        let mut charge = |_: u64| Ok(());
+        let mut buf = FmtBuf::new(&mut charge);
+        let chunk = "c".repeat(1 << 20);
+        for _ in 0..16 {
+            buf.put(&chunk).unwrap();
+            assert!(buf.text.capacity() as u64 <= MAX_PRINT_BYTES.max(buf.text.len() as u64));
+        }
+        assert_eq!(buf.text.len() as u64, MAX_PRINT_BYTES);
+        assert_eq!(
+            buf.put("c").unwrap_err(),
+            NativeFailure::FormatLimitExceeded
+        );
+        assert_eq!(
+            buf.text.len() as u64,
+            MAX_PRINT_BYTES,
+            "a refused append leaves the text unchanged"
         );
     }
 
