@@ -1,8 +1,6 @@
 # VM Runtime
 
-**Status:** IMPLEMENTED (M0.4; extended for bytecode v4 — call-boundary type checks, composite values and
-generic execution, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crates: `pura-vm` (runtime),
-`pura-cli` (driver).
+**Status:** IMPLEMENTED for bytecode format v7 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
 Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
@@ -38,7 +36,9 @@ storage is extended only if the callee ends past it. The active frames' extent (
 most the logical total; the storage itself may additionally keep an owning-nothing high-water tail left by fast returns
 (below), and its hard bound is `max_total_registers`. The frame record keeps the active extent at the call (`prev_len`,
 a
-`u32`; records are 40 bytes plus an auxiliary entry for generic, indirect or cleanup activations). A return moves the
+`u32`; records are 40 bytes plus an auxiliary entry for generic, cleanup and owned-callee indirect activations; a
+non-generic indirect activation whose callee register lies below its window **borrows** the callee value from that
+register, which outlives the activation, so it changes no count and needs no auxiliary entry). A return moves the
 result out, releases the heap references of the frame's window (the members of the function's reference-register set,
 in index order; inline values stay, unobservable by the same verifier rules; scalar parameters, the results of direct
 non-generic calls with a declared scalar return, and `Move`s the verifier proved to read an inline scalar do not contribute to the
@@ -67,13 +67,15 @@ fusion, one backward pass over each function's compact stream marks every entry 
 `LoadIntK` entries, or at least 5 consecutive `Move`-like entries (a `Move`, or a fused pair of moves, which begins
 with the move at its pc), start: the entry becomes the marked form of its own instruction. A marked entry runs the rest
 of its run in a separate, out-of-line function instead of returning to the main indirect dispatch for every
-instruction; this keeps long runs of identical instructions from saturating the indirect-branch predictor, and keeps
+instruction; the intent is to keep long runs of identical instructions from exhausting the history of hardware
+indirect-branch predictors (a processor-dependent effect observed on the development host), and to keep
 the region loop from affecting the main loop's register allocation. Inside a region each instruction is still charged,
 executed and advanced at its own pc, exactly as at the dispatch: a step budget that runs out stops at that
 instruction; a move whose source is a heap reference, or cannot be read, ends the region before it is charged and is
 executed by the dispatch (duplication, release and error order unchanged). Interior entries of a run are marked as
 well, so a jump into a run enters the region at its target; the last entries of a run stay unmarked and run at the
-dispatch. Shorter runs are not marked: entering a region costs about as much as a few dispatched instructions. The
+dispatch. Shorter runs are not marked: the thresholds were chosen where, in measurements on the development host, entering a
+region stopped costing more than dispatching the instructions individually. The
 marking adds no metadata, no allocation and no runtime check, keeps the compact instruction size, and does not change
 the bytecode format, the verifier or resource admission.
 **Code structure.** The simple-instruction loop body is instantiated twice, unmetered and step-metered, as separate
@@ -100,8 +102,10 @@ comparisons against the verified signature **unless positive verifier evidence c
 `bytecode-verification.md`), the caller's pc advanced, admission (or, for a return: the result read, its type comparison
 unless covered by evidence, then the cleanup structure) — reads its operands from the code at the frame's pc, and
 re-acquires the frame from the stack after any storage change (indices, never a stale slice). A return moves the result
-slot to slot into the caller's destination after releasing the frame. Generic, indirect, native and cleanup calls,
-cleanup frames' returns and the entry frame's return always take the general path. (The integrated arity guard rejects
+slot to slot into the caller's destination after releasing the frame. The loop also executes `CallIndirect` (one
+implementation, shared with the general dispatch) and the load-time-lowered `CallFast`/`ReturnFast` forms without
+returning to the general dispatch. Generic and native calls, cleanup frames' returns and the entry frame's return take
+the general path. (The integrated arity guard rejects
 any mismatch; the general path rejects only more arguments than parameters — the difference is unreachable for
 verified modules.) The storage's capacity follows an explicit
 policy: it grows only after admission, by a fallible exact reservation to twice its capacity (at least 64 slots, so a small program reserves little more than it uses),
@@ -123,9 +127,28 @@ frame records grow the same way (from 8 records, never above `max_call_depth`) a
 `CallStackUnavailable`, which leaves the frames, registers and active count unchanged (register capacity reserved by
 the same call before the refusal may remain; the run ends). Both are freed when the run ends. Capacity is retained while frames are active or until that decay runs, never beyond the end of the run; resident
 memory may stay higher than the capacity (allocator behaviour).
-`Move` is a copy / `Rc` share, not an ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-eval and runtime share
+`Move` copies an inline value; for a heap value it duplicates the handle through the heap (a validated count
+increment). It is never an ownership transfer. Arithmetic/comparison reuse `pura_bytecode::ops`, so const-eval and runtime share
 one semantics. Typed operands are checked against the value's intrinsic tag at use
 (`vm-type-safety.md`); a mismatch is a controlled `TypeError`.
+
+## Heap and ownership
+
+Heap objects (strings, records and enums with heap payloads, cells, closures, errors) live in a per-run slot table and
+are reached through **branded, generational handles** that cannot be copied. Every duplication and release is validated
+against the handle's brand, generation and liveness, so a stale or foreign handle is a deterministic integrity fault,
+not undefined behavior. An object and its payload bytes are reserved before construction against `max_objects` and
+`max_heap_bytes`, so a refused allocation constructs nothing. A count reaching zero destroys the object immediately
+through an **iterative** cascade over the dying children (no native recursion, whatever the nesting depth). An invalid
+edge **latches** an integrity fault: execution stops at the next check point (every exit of the simple-instruction loop
+checks the latch before leaving), no further effect follows, and the run ends with `HeapIntegrity`. Freed slots are
+reused lowest-first with a new generation; generations never reset.
+
+**Compact instruction stream.** Each function's verified code is lowered, per run, into a stream of 16-byte entries
+(one per instruction, the same pc): simple instructions get dedicated forms, fused sequences start at their first
+instruction's pc, and anything else is a general entry executed by the general dispatch from the original instruction.
+The stream is built from verified data only, charged to `max_decoded_bytes` before its allocation, kept alongside the
+decoded instructions, and freed when the run ends.
 
 ## Native integration
 
@@ -191,11 +214,10 @@ bit-exact on one platform, and `print` tests fix the normative classification st
 
 ## Constant materialization
 
-The constant pool is materialized **once per execution** into a `Vec<Value>`; `LoadConst` then
-**clones** the value — an `Rc` bump for a `String`, a `Copy` for scalars — rather than re-allocating
-per instruction. In a loop, each `LoadConst` of a string shares the same backing allocation.
-Materialized constants live in their register slots and are released deterministically (RAII / `Rc`
-`Drop`) on overwrite or frame destruction. No speculative optimization beyond this.
+The constant pool is materialized **once per run** into the run's heap, after the entry frame is admitted (so every
+error reported before the first instruction keeps its precedence) and charged to `max_decoded_bytes`. `LoadConst` of a
+string duplicates its heap handle (a validated count increment); a scalar is copied, and a small `Int` constant is
+carried inline by `LoadIntK`. Constants are released explicitly when the run ends.
 
 ## Failure semantics & resource safety
 
@@ -203,12 +225,15 @@ Typed `VmError`, each with `{func, pc}` where applicable: `IntOverflow`, `DivByZ
 `TypeError`, `UninitializedRegister`, `FrameTooLarge`, `TotalFrameRegistersExceeded`, `RegisterStorageUnavailable`,
 `CallStackUnavailable`,
 `CallDepthExceeded`, `StepBudgetExceeded`, `OutputWriteFailed`, `NativeNotFound`,
-`NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`. These are **controlled language failures** —
+`NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`, among others (the heap, decoded-data, equality and
+resolution limits, storage unavailability and heap integrity; the complete set is `VmError`). These are **controlled
+language failures** —
 never a Rust `panic!`, `abort`, or UB. An internal invariant break (a verifier/VM bug) would be a Rust
 panic; `abort`/process kill and true OOM are external and **not** recoverable (no universal-recovery
-promise). Frames and `Rc` values are released by RAII on **every** path (normal return, arithmetic/
-type/native/output failure, budget/limit rejection, deep recursion); the aggregate register counter is
-updated consistently on push/pop, including rejected pushes.
+promise). Values carry no drop glue: every frame, cleanup entry, constant and handle is released **explicitly** through
+the heap on every exit path (normal return, arithmetic/type/native/output failure, budget/limit rejection, deep
+recursion). After a latched heap integrity fault they are discarded without touching the heap and the run ends with
+`HeapIntegrity`. The aggregate register counter is updated consistently on push/pop, including rejected pushes.
 
 ## Resource limits (layer 4)
 
@@ -223,6 +248,9 @@ the verifier's budget, and **not** a security sandbox. Fields, provisional defau
 | `steps` | `StepPolicy::Ordinary` | `Ordinary`, or `Finite(StepBudget)` with a budget of 0 … 2^62 |
 | `max_eq_work` (per comparison) | 2^20 | 0 … 2^26 |
 | `max_resolve_work` (L13, per runtime type-resolution site) | 2^20 | 0 … 2^26 |
+| `max_objects` (live heap objects; `ObjectLimitExceeded`) | `u32::MAX` (unbounded) | any |
+| `max_heap_bytes` (heap payload bytes, charged by allocated capacity; `HeapBytesExceeded`) | `u64::MAX` (unbounded) | any |
+| `max_decoded_bytes` (per-run decoded program data: the compact instruction stream, reference-register sets and constant table, charged before each is built; `DecodedBytesExceeded`) | `u64::MAX` (unbounded) | any |
 
 plus the cleanup, error, report and handle limits of v6. Every limit is validated before the run does any other work;
 a value outside its range is `UnsupportedLimit`, never clamped. The aggregate register default is **independent** of
@@ -299,15 +327,15 @@ table and the vectors it keeps alive, not allocator overhead. A collision replac
 
 ## Function values (format v5)
 
-A plain function value is a function index, its canonical type arguments (a shared, reference-counted vector of
-type ids — no heap value) and its signature identity, which is its runtime type. `MakeFunc` costs `1 + n_targs`
+A plain function value is a function index, its signature identity (its runtime type) and an interned
+type-environment id for its canonical type arguments (no heap value). `MakeFunc` costs `1 + n_targs`
 steps, plus the resolution of its type arguments and signature (one L13 site, also charged to steps); for a
 non-generic function the signature identity was resolved once by verification. `CallIndirect` costs like `Call`:
 the argument window plus the callee's environment, charged before any argument is read; it checks every argument
 against the callee's signature identity (constant-time comparisons) before the frame exists, and the callee's own
 return check covers the result. `LoadSelf` yields the active plain function value. Equality of two plain function
-values compares the function index and then the type arguments element by element: `1 + n_targs` equality-work
-units, never an environment traversal. A function value prints as `<fn(P…) -> R>`, rendered from its type (one
+values compares the function index and the interned environment id (constant time) and is charged `1 + n_targs`
+equality-work units, never an environment traversal. A function value prints as `<fn(P…) -> R>`, rendered from its type (one
 print-work unit per rendered type node). Indirect recursion uses the VM's frame stack and is bounded by
 `max_call_depth`.
 
@@ -412,9 +440,8 @@ found violated, or execution could not start).
   are tag-checked, call boundaries are checked against the verified signatures), but it is **not** a sandbox
   (`vm-type-safety.md` and KL-0013/KL-0014 record the historical M0 v1 analysis).
 - Resource thresholds are provisional; aggregate default is redundant by construction.
-- `Rc` cannot reclaim reference cycles; the implemented subset cannot build one (no recursive composite
-  types; values are copied on write), so this is acceptable and documented.
-- Runtime **conformance homologation** for M0 (full suite, differential const-eval × runtime) was delivered in M0.4 Batch 4.
+- Reference counting does not reclaim cycles. The heap stays acyclic because a cell may hold only function-free values
+  (enforced by the verifier), records and enums are values, and errors are immutable.
 
 ## References
 

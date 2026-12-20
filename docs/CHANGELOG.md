@@ -119,7 +119,7 @@
 - **Limits are validated.** The VM's frame, register, call-depth and per-operation work limits are checked against
   supported ceilings before execution (`UnsupportedLimit`); the decoder checks its generic aggregate limits against
   the verifier's ceilings; the closure analysis limits have supported ceilings.
-- **Faster dispatch.** The VM no longer copies each instruction before executing it, and ordinary execution does no
+- **Leaner dispatch.** The VM no longer copies each instruction before executing it, and ordinary execution does no
   step accounting.
 - **Bytecode verification by basic blocks.** The verifier keeps a dataflow state only at the entry of each basic block
   and rebuilds the others by replaying the block, so the memory it holds no longer grows with the square of a
@@ -147,11 +147,12 @@
   a string literal's decoded value is kept apart and moved into the syntax tree, and the lexer no longer keeps a copy
   of every character of the source. Rare large syntax-tree payloads are boxed (an expression is 80 bytes instead of
   144, a statement 136 instead of 296), and identifier and type names share one copy of their text per distinct name
-  in a file. Together with the list changes below, the peak memory of `pura run` drops by 30-50% for most source
-  shapes and by up to 71% for large record literals.
+  in a file. Together with the list changes below, the peak memory of `pura run` dropped by 30-50% for most source
+  shapes and by up to 71% for large record literals (measured on one Linux x86-64 host; not a guarantee).
 - **Smaller syntax trees.** Every list in the syntax tree (statements, parameters, arguments, fields, arms, patterns
   and the others) gives back its spare capacity when parsing finishes, so a program's tree no longer keeps room for
-  elements it does not have. For code made of many small functions, the compiler's peak memory drops by about 30%.
+  elements it does not have. For code made of many small functions, the compiler's peak memory dropped by about 30% (same measurement
+  conditions; not a guarantee).
 
 ### Fixed (A8)
 

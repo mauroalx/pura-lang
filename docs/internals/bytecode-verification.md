@@ -446,10 +446,13 @@ comparison it has proven to hold on every execution: a direct `Call` without typ
 function to a non-generic function, where every argument's static type is exactly the callee's closed parameter type;
 a `CallIndirect` whose every argument's static type is exactly the corresponding parameter type of the callee
 register's static function type (argument initialization and arity are verified for it as well); and a `Return` of a
-non-generic function whose returned value's static type is exactly its closed return type. The evidence is one flat
-bitset over every instruction of the module (bit `start(f) + pc`), allocated once, exactly and
-fallibly, charged to the module-wide work budget, stored in the `Verified` witness of that exact module and never
-mutated. An executor may omit **only the type comparison** of a direct call or return whose bit is set (for a
+non-generic function whose returned value's static type is exactly its closed return type. The evidence is two flat
+bitsets over every instruction of the module (bit `start(f) + pc`): proven call/return boundaries, and `Move`s proven
+to read a concrete inline scalar (`Int`, `Float`, `Bool` or `Unit`). Both are allocated once, exactly and fallibly,
+charged to the module-wide work budget (one unit per 64-bit word of each bitset and one per function), stored in the
+`Verified` witness of that exact module and never mutated. Scalar-move evidence only lets the VM leave that `Move` out
+of its function's reference-register set (the registers whose values are released when a frame ends); it removes no
+runtime check. An executor may omit **only the type comparison** of a direct call or return whose bit is set (for a
 `CallIndirect`, also the argument initialization and arity checks against the static function type; the callee value's
 callability, kind and signature identity are still checked at runtime). A load-time-proven direct call may also omit
 the runtime argument initialization check, which the verifier's ordinary rules already prove for every call. Admission,

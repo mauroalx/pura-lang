@@ -1,8 +1,8 @@
 # Bytecode Encoding and Decoding
 
-**Status:** IMPLEMENTED (M0.3 step 6; the current format is **version 4**, Alpha A1.0–A1.3 implementation
-candidate, EXPERIMENTAL). Crate: `pura-bytecode` (module `encode`). The semantic **verifier** is step 7
-(IMPLEMENTED) and **execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11.
+**Status:** IMPLEMENTED; the current format is **version 7** (EXPERIMENTAL). Crate: `pura-bytecode` (module
+`encode`). The semantic **verifier** and **execution** by the VM are separate steps (`bytecode-verification.md`,
+`vm-runtime.md`). Spec: `MILESTONE_0.md` §7/§11.
 
 > **Format versions.** The sections *Format*, *Binary-format fixtures* and the fixture tests describe the
 > original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 4**
@@ -31,12 +31,20 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format version 6 (current)
+## Format version 7 (current)
+
+Version 7 keeps version 6's byte layout and instruction set unchanged and changes only the calling convention: call
+windows overlap, so arguments are passed in place (`bytecode-instruction-set.md`, "Overlapping call windows"). The
+header carries `format_version: u16 = 7`; versions 1–6 are `UnsupportedVersion`. The decoder also admits the module's
+total instruction count against the supported module-wide cap (2^22) before allocating any function's code, and a host
+refusal of memory it needs is the controlled `StorageUnavailable` error.
+
+## Format version 6
 
 Version 6 extends version 5 (described below, whose rules carry over unless stated here) for errors and native
 resources:
 
-1. **Header:** `format_version: u16 = 6`. Versions 1–5 are `UnsupportedVersion`.
+1. **Header:** `format_version: u16 = 6` (superseded by 7, whose layout is identical).
 2. **Leaves:** tag `0x0A` is the primitive `Error`; tag `0x0B` followed by a `u16` handle-type id is a native
    **handle** leaf. Both are valid wherever a primitive is (a `TypeExpr` and a closed-table argument). A handle leaf
    costs 3 metadata bytes (L10) and, where a primitive counts a node, one L5 node. Tags `0x05`, `0x08` and `≥ 0x0C`
