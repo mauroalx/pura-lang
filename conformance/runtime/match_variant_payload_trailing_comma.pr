@@ -1,0 +1,3 @@
+enum Shape { Rect(Int, Int), Dot }
+fn area(s: Shape) -> Int { return match s { Rect(w, h,) => w * h, Dot => 0 } }
+fn main() { print(area(Shape::Rect(3, 4)), area(Shape::Dot)) }

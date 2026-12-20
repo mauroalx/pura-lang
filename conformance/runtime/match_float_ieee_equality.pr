@@ -1,0 +1,10 @@
+fn zero(x: Float) -> Int { return match x { 0.0 => 1, _ => 9 } }
+fn neg_zero(x: Float) -> Int { return match x { -0.0 => 2, _ => 9 } }
+fn half(x: Float) -> Int { return match x { -1.5 => 3, 1.5 => 4, _ => 9 } }
+fn main() {
+    let z = 0.0
+    let nan = z / z
+    print(zero(0.0), zero(-0.0), neg_zero(0.0), neg_zero(-0.0))
+    print(half(-1.5), half(1.5), half(2.0))
+    print(zero(nan), neg_zero(nan), half(nan))
+}

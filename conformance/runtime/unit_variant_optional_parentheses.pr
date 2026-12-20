@@ -1,0 +1,9 @@
+enum Light { Off, On(Int) }
+fn bare(l: Light) -> Int { return match l { Off => 0, On(n) => n } }
+fn parens(l: Light) -> Int { return match l { Off() => 10, On(n) => n } }
+fn qualified(l: Light) -> Int { return match l { Light::Off() => 20, Light::On(n) => n } }
+fn main() {
+    let a = Light::Off
+    let b = Light::Off()
+    print(bare(a), bare(b), parens(a), parens(b), qualified(a), qualified(b), a == b)
+}
