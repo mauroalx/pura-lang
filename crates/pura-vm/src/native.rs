@@ -792,18 +792,19 @@ impl<'c> FmtBuf<'c> {
         (self.charge)(work.error_weight - before)
     }
 
-    /// Appends `s` quoted and escaped. The quoted length is at least `s.len() + 2`, so an oversized string is refused
-    /// before it is scanned; otherwise its exact escaped length is computed (one byte scan: only ASCII bytes are
-    /// escaped) and admitted before anything is appended. Unescaped runs are copied as slices.
+    /// Appends `s` quoted and escaped. The quoted form is at least `s.len() + 2` bytes, and that minimum is admitted
+    /// first — byte budget, then its output steps, then storage — so the escape scan of `s` (linear in `s.len()`) runs
+    /// only after the steps of the bytes it scans are paid. The escaped surplus is then admitted (charging only the
+    /// steps of the additional bytes) before anything is appended; a refusal at either point appends nothing.
     fn put_quoted(&mut self, s: &str) -> Result<(), NativeFailure> {
-        let floor = (self.text.len() as u64)
-            .saturating_add(s.len() as u64)
-            .saturating_add(2);
-        if floor > MAX_PRINT_BYTES {
-            return Err(NativeFailure::FormatLimitExceeded);
+        let floor = s.len().saturating_add(2);
+        if floor > self.fast_limit.saturating_sub(self.text.len()) {
+            self.admit(floor)?;
         }
+        #[cfg(test)]
+        SCANNED_BYTES.with(|c| c.set(c.get() + s.len() as u64));
         let extra: usize = s.bytes().map(escape_extra).sum();
-        let total = s.len() + extra + 2;
+        let total = floor + extra;
         if total > self.fast_limit.saturating_sub(self.text.len()) {
             self.admit(total)?;
         }
@@ -879,6 +880,8 @@ fn escaped_len(c: char) -> usize {
 thread_local! {
     /// Test seam: makes the next formatting-storage reservation fail (allocation-failure path).
     static FORCE_FMT_RESERVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test counter: bytes of nested strings scanned for escapes (the preliminary work of `put_quoted`).
+    static SCANNED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Writes the arguments separated by one space and a final newline, one argument at a time. A top-level `String` is
@@ -2266,6 +2269,69 @@ mod tests {
             steps, 1,
             "only the blocks admitted before the refusal were charged"
         );
+    }
+
+    /// Runs `f` and returns its result with the number of string bytes scanned for escapes meanwhile.
+    fn scanned<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        SCANNED_BYTES.with(|c| c.set(0));
+        let r = f();
+        (r, SCANNED_BYTES.with(std::cell::Cell::get))
+    }
+
+    #[test]
+    fn an_oversized_nested_string_is_refused_before_it_is_scanned() {
+        // A nested string whose raw length alone exceeds the byte budget: refused with no escape scan at all.
+        let (defs, inst) = pair_type();
+        let v = vcomp(
+            0,
+            0,
+            vec![vstr(&"\"".repeat(MAX_PRINT_BYTES as usize)), vstr("")],
+        );
+        let ((res, out, _), n) = scanned(|| print_counted(&[v], &defs, &inst, None));
+        assert_eq!(res.unwrap_err(), NativeFailure::FormatLimitExceeded);
+        assert_eq!(out, "");
+        assert_eq!(n, 0, "no byte of an oversized string is scanned");
+        // Control: a string that fits is scanned exactly once.
+        let v = vcomp(0, 0, vec![vstr("ab\"c"), vstr("")]);
+        let ((res, _, _), n) = scanned(|| print_counted(&[v], &defs, &inst, None));
+        assert!(res.is_ok());
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn a_nested_string_is_not_scanned_before_its_output_steps_are_paid() {
+        // A 1 MiB nested string under a budget of 100 output steps: the steps of its minimum length (about 16 Ki)
+        // cannot be paid, so it is refused before the scan; with an exact budget it is scanned and written.
+        let (defs, inst) = pair_type();
+        let s = "e".repeat(1 << 20);
+        let v = vcomp(0, 0, vec![vstr(&s), vstr("")]);
+        let ((res, out, steps), n) = scanned(|| print_counted(&[dup(&v)], &defs, &inst, Some(100)));
+        assert_eq!(res.unwrap_err(), NativeFailure::StepBudget);
+        assert_eq!(out, "");
+        assert_eq!(n, 0, "the scan never runs ahead of the paid steps");
+        assert!(steps <= 100);
+        // The exact budget for the whole argument (`P { a: "…", b: "" }`: 18 bytes plus the string) succeeds; one less
+        // fails, still before writing anything.
+        let need = output_steps((s.len() + 18) as u64);
+        let ((res, _, steps), _) = scanned(|| print_counted(&[dup(&v)], &defs, &inst, Some(need)));
+        assert!(res.is_ok());
+        assert_eq!(steps, need);
+        let ((res, out, _), _) = scanned(|| print_counted(&[v], &defs, &inst, Some(need - 1)));
+        assert_eq!(res.unwrap_err(), NativeFailure::StepBudget);
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn escaped_surplus_is_charged_once_on_top_of_the_minimum() {
+        // A nested string of 100 quotes renders as 200 escaped bytes: the minimum (102) and then the surplus (98) are
+        // admitted separately, and the steps match the final length exactly (no double charge).
+        let (defs, inst) = pair_type();
+        let v = vcomp(0, 0, vec![vstr(&"\"".repeat(100)), vstr("")]);
+        let (res, out, steps) = print_counted(&[v], &defs, &inst, None);
+        assert!(res.is_ok());
+        let len = (out.len() - 1) as u64;
+        assert_eq!(len, 100 * 2 + 18);
+        assert_eq!(steps, output_steps(len));
     }
 
     #[test]
