@@ -1,0 +1,19 @@
+// Records: named fields, value semantics (a copy is independent), field update on a `var`, equality and printing.
+record Point { x: Int, y: Int }
+record Segment { from_pt: Point, to_pt: Point }
+
+fn length_squared(s: Segment) -> Int {
+    let dx = s.to_pt.x - s.from_pt.x
+    let dy = s.to_pt.y - s.from_pt.y
+    return dx * dx + dy * dy
+}
+
+fn main() {
+    var a = Point { x: 1, y: 2 }
+    let b = a
+    a.x = 10
+    print(a, b)
+    print(a == b, b == Point { x: 1, y: 2 })
+    let s = Segment { from_pt: b, to_pt: Point { x: 4, y: 6 } }
+    print(length_squared(s))
+}

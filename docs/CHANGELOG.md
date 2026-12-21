@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### Changed (examples)
+
+- `examples/` now covers every implemented language area: records, enums with pattern matching, function values and
+  closures, `Option`/`Result` with `?`, and a multi-file program with modules, imports and `pub` visibility, in
+  addition to the existing programs. The showcase no longer describes itself as the first milestone's.
+- Each example has its exact expected output (`name.expected`, or `main.expected` in a multi-file example directory);
+  the example test now checks the output byte for byte, runs multi-file examples through the file-system source
+  provider, and rejects an expected output without its program.
+
 ### Changed (`print` output limits and accounting)
 
 - The formatted text of one `print` argument is limited to 16 MiB. The previous limits counted values visited and

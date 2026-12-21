@@ -1,0 +1,3 @@
+Option::Some(8) Option::None
+Result::Ok(3)
+failed: odd number
