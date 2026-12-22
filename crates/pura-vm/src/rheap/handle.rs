@@ -105,6 +105,9 @@ impl Drop for Handle {
 pub struct Reservation {
     brand: u32,
     bytes: u64,
+    /// Physical buffer bytes already allocated under this reserved amount, by every token issued for it. Never
+    /// decreases: storage dropped before commit does not restore the budget.
+    drawn: std::cell::Cell<u64>,
     _lin: Lin,
 }
 
@@ -114,8 +117,14 @@ impl Reservation {
         Reservation {
             brand,
             bytes,
+            drawn: std::cell::Cell::new(0),
             _lin: LIN,
         }
+    }
+    /// The cumulative physical-allocation counter shared by every token issued for this amount.
+    #[inline(always)]
+    pub(super) fn drawn(&self) -> &std::cell::Cell<u64> {
+        &self.drawn
     }
     /// `(brand, reserved payload bytes)`.
     #[inline(always)]
@@ -134,5 +143,78 @@ impl Drop for Reservation {
         if !std::thread::panicking() && !lenient() {
             panic!("heap reservation dropped without alloc/unreserve (lost object-limit unit): {self:?}");
         }
+    }
+}
+
+/// Admitted payload bytes not attached to any object yet (e.g. the new storage of a resizable object while its old
+/// storage is still charged). Branded with its heap; consumed only by the heap's `install` (commit) or `cancel`.
+#[derive(Debug)]
+pub struct ByteAdmission {
+    brand: u32,
+    bytes: u64,
+    /// Physical buffer bytes already allocated under this admitted amount, by every token issued for it. Never
+    /// decreases: storage dropped before commit does not restore the budget.
+    drawn: std::cell::Cell<u64>,
+    _lin: Lin,
+}
+
+impl ByteAdmission {
+    #[inline(always)]
+    pub(super) fn new(brand: u32, bytes: u64) -> ByteAdmission {
+        ByteAdmission {
+            brand,
+            bytes,
+            drawn: std::cell::Cell::new(0),
+            _lin: LIN,
+        }
+    }
+    /// The cumulative physical-allocation counter shared by every token issued for this amount.
+    #[inline(always)]
+    pub(super) fn drawn(&self) -> &std::cell::Cell<u64> {
+        &self.drawn
+    }
+    /// `(brand, admitted bytes)`.
+    #[inline(always)]
+    pub(super) fn parts(&self) -> (u32, u64) {
+        (self.brand, self.bytes)
+    }
+    /// The admitted bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    #[inline(always)]
+    pub(super) fn consume(self) {
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ByteAdmission {
+    fn drop(&mut self) {
+        if !std::thread::panicking() && !lenient() {
+            panic!("heap byte admission dropped without install/cancel (lost admitted bytes): {self:?}");
+        }
+    }
+}
+
+/// A non-owning reference to a heap object's identity: the slot index, the generation the object carries and the
+/// heap's brand. It owns no count and keeps nothing alive, so it is plain data (`Copy`); it is constructed only by the
+/// parent heap module (from a validated live [`Handle`]), never from arbitrary integers outside it. Because a slot's
+/// generation only ever increases (free, truncation floors, retirement at exhaustion), the triple names at most one
+/// object for the heap's whole lifetime: once that object is destroyed no later object can carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeakRef {
+    idx: u32,
+    gen: u32,
+    brand: u32,
+}
+
+impl WeakRef {
+    pub(super) fn new(idx: u32, gen: u32, brand: u32) -> WeakRef {
+        WeakRef { idx, gen, brand }
+    }
+
+    pub(super) fn parts(&self) -> (u32, u32, u32) {
+        (self.idx, self.gen, self.brand)
     }
 }

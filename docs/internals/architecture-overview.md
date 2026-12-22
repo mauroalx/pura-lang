@@ -1,7 +1,7 @@
 # Architecture Overview
 
 **Status:** IMPLEMENTED, EXPERIMENTAL (Alpha). The frontend (lexer, parser, AST, whole-program semantic
-analysis with modules), constant evaluation, lowering to bytecode format v7, the bytecode verifier and the
+analysis with modules), constant evaluation, lowering to bytecode format v8, the bytecode verifier and the
 register VM are implemented and run end to end by `pura run`. Concurrency, reactivity, the standard library
 beyond the built-in natives, the Desktop SDK, a public FFI and packaging are PLANNED. See the
 [status taxonomy](README.md#status-taxonomy) and [feature-matrix.md](../feature-matrix.md).
@@ -43,7 +43,7 @@ crates/
   pura-source-linux  Linux source provider: descriptor-relative, confined, bounded reads (the only external dep)
   pura-sema          Whole-program name binding, type checking and inference, SemanticModel   [frontend]
   pura-compile       Constant evaluation; lowering to bytecode; source map
-  pura-bytecode      Bytecode model (format v7), instruction set, constant pool, encoder/decoder, verifier
+  pura-bytecode      Bytecode model (format v8), instruction set, constant pool, encoder/decoder, verifier
   pura-vm            Register VM: compact runtime, per-run heap, frames, natives, errors, resource limits
   pura-cli           `pura` driver: assembles the pipeline and the VM, renders diagnostics and runtime errors
 conformance/         Implementation-independent fixtures (parser, sema, modules, pipeline, runtime, resources)
@@ -81,7 +81,7 @@ entry file + package roots (pura run)          in-memory source (run_source_with
         ▼
    pura-compile::evaluate_program_consts_with_budget ──► constant values (errors stop here)
         ▼
-   pura-compile::lower_program_with_budget ──► BytecodeModule (format v7) + SourceMap
+   pura-compile::lower_program_with_budget ──► BytecodeModule (format v8) + SourceMap
         │   stop if the shared diagnostic budget was exhausted anywhere
         ▼
    pura-bytecode::verify(&module, &registry) ──► Verified<'_> witness (or a VerifyError, exit 2)
@@ -100,8 +100,9 @@ entry file + package roots (pura run)          in-memory source (run_source_with
 - **IMPLEMENTED (EXPERIMENTAL):** the language subset described in `docs/language-reference.md` and tracked in
   `docs/feature-matrix.md` — functions, first-class function values and closures with captures, records and
   enums with nominal identity, `match`, generics with capability bounds, `Option`/`Result` and `?`, the `Error`
-  type, `defer`/`using` with deterministic cleanup and unwinding, modules and packages, checked arithmetic, and
-  the built-in natives (`print` and the `Error` natives). Native resource types with handles exist only in the
+  type, `defer`/`using` with deterministic cleanup and unwinding, modules and packages, the built-in collections
+  (`List`, `Map`, `Set` and `Weak` references, with literals, indexing, members and `for` loops), checked
+  arithmetic, and the built-in natives (`print`, the `Error` natives and the generic collection natives). Native resource types with handles exist only in the
   test-only conformance catalog (`NativeHost::conformance`), not in the language catalog used by `pura run`.
 - **PLANNED:** features specified in RFCs but not implemented — concurrency and workers, async, reactivity, the
   standard library, the Desktop SDK, a public FFI, serialization, regular expressions, package management and

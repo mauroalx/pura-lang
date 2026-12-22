@@ -366,7 +366,19 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
         | Instr::CleanupPushClosure { .. }
         | Instr::CleanupPushDispose { .. }
         | Instr::CleanupRun { .. }
-        | Instr::ErrAppend { .. } => CInstr::General,
+        | Instr::ErrAppend { .. }
+        // Format v8: every collection and weak-reference instruction runs through the general dispatch (no internal
+        // form without a measured, layout-paired benefit), so collection-free programs lower exactly as before.
+        | Instr::CollNew { .. }
+        | Instr::CollExtend { .. }
+        | Instr::IndexGet { .. }
+        | Instr::IndexSet { .. }
+        | Instr::Len { .. }
+        | Instr::IterInit { .. }
+        | Instr::IterNext { .. }
+        | Instr::MakeWeak { .. }
+        | Instr::Upgrade { .. }
+        | Instr::CallNativeT { .. } => CInstr::General,
     }
 }
 
@@ -748,7 +760,10 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
         | I::CompositeEq { dst, .. }
         | I::ValueEq { dst, .. }
         | I::ValueCmp { dst, .. }
-        | I::GetTag { dst, .. } => (*dst, true),
+        | I::GetTag { dst, .. }
+        // Format v8: a length is an `Int`; a weak reference owns nothing.
+        | I::Len { dst, .. }
+        | I::MakeWeak { dst, .. } => (*dst, true),
         I::Move { dst, .. }
         | I::Call { dst, .. }
         | I::CallNative { dst, .. }
@@ -763,7 +778,16 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
         | I::CellGet { dst, .. }
         | I::LoadSelf { dst }
         | I::CleanupRun { dst, .. }
-        | I::ErrAppend { dst, .. } => (*dst, false),
+        | I::ErrAppend { dst, .. }
+        | I::CollNew { dst, .. }
+        | I::IndexGet { dst, .. }
+        | I::Upgrade { dst, .. }
+        | I::CallNativeT { dst, .. }
+        // The first destination of an iteration step (the second: `written_second`).
+        | I::IterNext { dst, .. } => (*dst, false),
+        // An iteration state holds the collection reference in its first register (position and generation
+        // snapshot are inline).
+        I::IterInit { state, .. } => (*state, false),
         // Copy-on-write stores a fresh composite into its target register.
         I::SetField { target, .. } => (*target, false),
         // The result of an indirect call is written to its argument base.
@@ -774,8 +798,19 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
         | I::MatchDispatch { .. }
         | I::CellSet { .. }
         | I::CleanupPushClosure { .. }
-        | I::CleanupPushDispose { .. } => return None,
+        | I::CleanupPushDispose { .. }
+        | I::CollExtend { .. }
+        | I::IndexSet { .. } => return None,
     })
+}
+
+/// The second register an instruction may write a reference to (format v8: an enumerate or entries iteration step's
+/// second destination).
+fn written_second(i: &Instr) -> Option<Reg> {
+    match i {
+        Instr::IterNext { dst2, .. } => *dst2,
+        _ => None,
+    }
 }
 
 impl RefSets {
@@ -836,28 +871,37 @@ impl RefSets {
                         ))
                     )
             });
-            ref_params.chain(f.code.iter().enumerate().filter_map(move |(pc, i)| {
-                match written(i, consts) {
-                    // A direct, non-generic call whose callee declares a scalar return writes an inline value (the
-                    // result is the callee's checked return value — type-compared unless proven by verifier evidence,
-                    // the same trust as every other typed register; validated by the shadow check).
-                    Some((d, false)) if scalar_call_result(i, functions) => {
-                        let _ = d;
-                        None
+            ref_params
+                .chain(f.code.iter().enumerate().filter_map(move |(pc, i)| {
+                    match written(i, consts) {
+                        // A direct, non-generic call whose callee declares a scalar return writes an inline value (the
+                        // result is the callee's checked return value — type-compared unless proven by verifier evidence,
+                        // the same trust as every other typed register; validated by the shadow check).
+                        Some((d, false)) if scalar_call_result(i, functions) => {
+                            let _ = d;
+                            None
+                        }
+                        // A reachable Move whose source has a concrete scalar type in the verifier's joined state cannot
+                        // materialize a heap reference. Every unproved Move remains conservative; any other non-scalar
+                        // writer to the same destination is still listed and survives deduplication.
+                        Some((_, false))
+                            if matches!(i, Instr::Move { .. })
+                                && verified
+                                    .is_some_and(|v| v.scalar_move_proven(fi, pc as u32)) =>
+                        {
+                            None
+                        }
+                        Some((d, false)) if d.0 >= p && d.0 < f.num_registers => Some(d.0),
+                        _ => None,
                     }
-                    // A reachable Move whose source has a concrete scalar type in the verifier's joined state cannot
-                    // materialize a heap reference. Every unproved Move remains conservative; any other non-scalar
-                    // writer to the same destination is still listed and survives deduplication.
-                    Some((_, false))
-                        if matches!(i, Instr::Move { .. })
-                            && verified.is_some_and(|v| v.scalar_move_proven(fi, pc as u32)) =>
-                    {
-                        None
-                    }
-                    Some((d, false)) if d.0 >= p && d.0 < f.num_registers => Some(d.0),
-                    _ => None,
-                }
-            }))
+                }))
+                .chain(
+                    f.code
+                        .iter()
+                        .filter_map(written_second)
+                        .filter(move |d| d.0 >= p && d.0 < f.num_registers)
+                        .map(|d| d.0),
+                )
         }
         let nlisted: u64 = module
             .functions

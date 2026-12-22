@@ -1,6 +1,6 @@
 # VM Runtime
 
-**Status:** IMPLEMENTED for bytecode format v7 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
+**Status:** IMPLEMENTED for bytecode format v8 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
 Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
@@ -24,7 +24,7 @@ cleanup and handle tables; and a step counter that is used only under a finite s
 (strings, records/enums, cells, closures and `Error` values, with explicit reference counts). Sizes on x86-64
 (64-bit pointers): `Value` and `Slot` are 16 bytes, a frame record 40 bytes; other targets may differ, and the limits
 below are expressed in registers and frames, not bytes.
-**Register storage (format v7: overlapping windows).** A call admits the callee's frame (frame size, call depth,
+**Register storage (since format v7: overlapping windows).** A call admits the callee's frame (frame size, call depth,
 aggregate of active registers — the *logical* sum of the active frames' sizes, unchanged from v6) before anything is
 reserved. The callee's window then **starts at the caller's argument window** (`Call`/`CallIndirect` `base`): the
 arguments are passed in place (ownership moves to the callee; nothing is copied), heap references among the caller's dead
@@ -134,7 +134,8 @@ one semantics. Typed operands are checked against the value's intrinsic tag at u
 
 ## Heap and ownership
 
-Heap objects (strings, records and enums with heap payloads, cells, closures, errors) live in a per-run slot table and
+Heap objects (strings, records and enums with heap payloads, cells, closures, errors, lists, maps and sets) live in a
+per-run slot table and
 are reached through **branded, generational handles** that cannot be copied. Every duplication and release is validated
 against the handle's brand, generation and liveness, so a stale or foreign handle is a deterministic integrity fault,
 not undefined behavior. An object and its payload bytes are reserved before construction against `max_objects` and
@@ -249,8 +250,9 @@ Typed `VmError`, each with `{func, pc}` where applicable: `IntOverflow`, `DivByZ
 `TypeError`, `UninitializedRegister`, `FrameTooLarge`, `TotalFrameRegistersExceeded`, `RegisterStorageUnavailable`,
 `CallStackUnavailable`,
 `CallDepthExceeded`, `StepBudgetExceeded`, `OutputWriteFailed`, `NativeNotFound`,
-`NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`, among others (the heap, decoded-data, equality and
-resolution limits, storage unavailability and heap integrity; the complete set is `VmError`). These are **controlled
+`NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`, `IndexOutOfBounds`, `KeyNotFound`,
+`CollectionModifiedDuringIteration`, `KeyWorkLimitExceeded`, `CollectionLengthExceeded`, among others (the heap,
+decoded-data, equality, key-work and resolution limits, storage unavailability and heap integrity; the complete set is `VmError`). These are **controlled
 language failures** —
 never a Rust `panic!`, `abort`, or UB. An internal invariant break (a verifier/VM bug) would be a Rust
 panic; `abort`/process kill and true OOM are external and **not** recoverable (no universal-recovery
@@ -272,6 +274,7 @@ the verifier's budget, and **not** a security sandbox. Fields, provisional defau
 | `steps` | `StepPolicy::Ordinary` | `Ordinary`, or `Finite(StepBudget)` with a budget of 0 … 2^62 |
 | `max_eq_work` (per comparison) | 2^20 | 0 … 2^26 |
 | `max_resolve_work` (L13, per runtime type-resolution site) | 2^20 | 0 … 2^26 |
+| `max_key_work` (per keyed collection operation; `KeyWorkLimitExceeded`) | 2^20 | 0 … 2^26 |
 | `max_objects` (live heap objects; `ObjectLimitExceeded`) | `u32::MAX` (unbounded) | any |
 | `max_heap_bytes` (heap payload bytes, charged by allocated capacity; `HeapBytesExceeded`) | `u64::MAX` (unbounded) | any |
 | `max_decoded_bytes` (per-run decoded program data: the compact instruction stream, reference-register sets and constant table, charged before each is built; `DecodedBytesExceeded`) | `u64::MAX` (unbounded) | any |
@@ -454,9 +457,80 @@ column is counted once. So a report is at most about `(max_report_secondaries + 
 (plus the file name), the expanded errors (under 2 MiB) and one bounded line per other entry.
 
 **Termination classes.** Every runtime failure has a class: a **controlled panic** (e.g. arithmetic overflow, a
-failed acquisition, a stale use), a **resource-limit** termination (a finite step budget, call depth, frame registers,
-resolution work, live cleanup entries, an exhausted handle table) or an **integrity** failure (a verified contract
+failed acquisition, a stale use, an index out of bounds, an absent key, a collection modified during iteration, an
+exhausted key-work budget), a **resource-limit** termination (a finite step budget, call depth, frame registers,
+resolution work, live cleanup entries, an exhausted handle table, a collection at its element cap) or an **integrity** failure (a verified contract
 found violated, or execution could not start).
+
+## Collections and weak references (format v8)
+
+The collection instructions run through the general dispatch as one out-of-line call each (`coll_ops`), over the
+collection backend (`collections/`). The verifier has established every operand's exact type, so the VM reads only the
+object's kind from the heap; a kind other than the verified one is an integrity fault (`HeapIntegrity`).
+
+**Representation.** A `List` is an accounted buffer of values (16 bytes per element on x86-64) plus the high half of
+its 64-bit structural generation; its stored charge is the admitted capacity × 16 bytes. A `Map` or `Set` is one body
+holding **dense insertion-ordered slots** and a balanced (**AVL**) index over the canonical key order: slot `i` holds
+entry `i` and its index node. Insertion order is the order of the live slots; replacing a map value keeps the slot and
+the stored key; removal leaves a **hole** (which owns nothing) and reinsertion appends. Maintenance — compaction,
+growth and shrink — moves live slots in ascending order and relabels them without changing the tree's shape, so an
+insertion replays its recorded search path without comparing keys again. The canonical key order (`Int` numerically,
+`Bool` with `false < true`, strings bytewise, records and enums by type, variant, then fields) is internal and never
+observable.
+
+**Capacity policy.** A list grows geometrically. For a map or set, an insertion of a new key first decides its
+maintenance, before anything changes: if the holes are at least a quarter of the capacity, the table is **compacted**;
+otherwise it **grows geometrically** to the first candidate capacity whose new buffer fits the remaining heap
+byte headroom (the old buffer stays charged until the new one is installed), falling back to compaction when holes
+exist and no growth fits. Every candidate is capped at the element limit (`2^32 − 2`) and computed with checked
+arithmetic. After a removal, a table of capacity at least 16 whose live entries are at most a quarter of it is
+**shrunk** to `max(2·live, 4)` slots when the new storage can be admitted; a refused shrink is not an error.
+
+**Admission before allocation.** `CollNew` admits and allocates the storage for its `reserve` entries before any element
+of a literal is evaluated; `CollExtend` then inserts within that capacity and never grows it. Every operation follows
+plan → charge → admit → allocate → commit: a refusal (step budget, key work, element cap, object or byte limit,
+allocator) happens before any change, leaves the collection, the heap counts and every register unchanged, and hands
+any value it was given back to be released. A collection at its element cap is `CollectionLengthExceeded`; heap limits
+are the ordinary `ObjectLimitExceeded`/`HeapBytesExceeded`.
+
+**Work charging.** In metered execution an operation charges its base step at dispatch and then `⌊(U − 1)/64⌋`
+further steps for its `U` cumulative work units, each before the work it pays for (for example, the element moves of a
+list growth, the shifts of a list removal, the tree work of a keyed insertion); in ordinary execution no steps are
+charged. Independently, every keyed operation (map lookup, insertion or removal; set insertion, removal or membership)
+has a **key-work budget** of `max_key_work` units, applied in **every** execution mode: the key's structural size
+(one unit per node of its tree unfolding plus the byte length of every string) is charged before the search, and each
+comparison charges its own units before it compares. Exhaustion is `KeyWorkLimitExceeded`, before anything changes.
+
+**Ownership.** A value read from a register is duplicated before it enters a collection; a value read out of a
+collection is a new reference written to its destination (releasing the destination's previous value). An operation
+computes its result before writing any register, so a refused operation changes no register.
+
+**Iteration and structural generation.** Each collection carries a 64-bit **structural generation** that advances
+exactly once per successful structural operation — a new key or element, a removal of a present entry, a `clear` of a
+non-empty collection — and never for growth, shrink, compaction, element or value replacement, reads, or failed
+operations. `IterInit` writes the hidden state: a new reference to the collection, the position packed with the mode,
+and the generation snapshot. Each `IterNext` compares the collection's current generation with the snapshot and stops
+with `CollectionModifiedDuringIteration` if they differ; otherwise it yields the next live entry (a step over a map or
+set jumps a whole hole run in constant work). At the end it overwrites the three state registers with `Unit`, which
+releases the hidden reference. A `break` releases it by writing `Unit` over the state's collection register
+before leaving the loop.
+
+**Weak references.** `Value::Weak` holds a non-owning reference to a collection's identity: its heap slot index, the
+generation of that slot and the heap's brand. It owns no reference count, keeps nothing alive and is not charged to any
+limit. `Upgrade` yields `Some` with a new counted reference when the slot still holds an object of that generation, and
+`None` once the collection was destroyed (slot generations never repeat, so a reused slot never revives a dead weak
+reference); a reference from another heap is an integrity fault. Two weak references are equal when they name the
+same identity; a weak reference prints as `<weak>`.
+
+**Equality and printing.** `==` on collections compares contents, with no identity shortcut: lists element-wise in
+index order; maps and sets regardless of order (equal sizes, every key of one found in the other, then for a map the
+values compared), each lookup charged to the comparison's own work budget (`max_eq_work`), not to key work. Printing
+follows insertion order: a list as `[e1, e2]`, a map as `[k: v, …]` (empty: `[:]`), a set as `Set::of(e1, …)`; each
+element is one more unit of the print work budget, one level deeper.
+
+**Generic natives.** The 20 collection members that are not instructions are natives appended after the rest of the
+catalog, each with a parametric signature the verifier checks at every `CallNativeT` site; they run against the same
+backend and follow the same charging, admission and ownership rules.
 
 ## Limitations
 
@@ -464,8 +538,10 @@ found violated, or execution could not start).
   are tag-checked, call boundaries are checked against the verified signatures), but it is **not** a sandbox
   (`vm-type-safety.md` and KL-0013/KL-0014 record the historical M0 v1 analysis).
 - Resource thresholds are provisional; aggregate default is redundant by construction.
-- Reference counting does not reclaim cycles. The heap stays acyclic because a cell may hold only function-free values
-  (enforced by the verifier), records and enums are values, and errors are immutable.
+- Reference counting does not reclaim cycles. Cells may hold only function-free values (enforced by the verifier),
+  records and enums are values, and errors are immutable; collections are shared mutable objects, so a strong cycle
+  through collections is not reclaimed (weak references are the means to avoid one; see
+  [known-limitations.md](../known-limitations.md)).
 
 ## References
 

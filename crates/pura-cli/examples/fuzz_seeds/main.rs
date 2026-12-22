@@ -3,7 +3,7 @@
 //! Usage (from the repository root): `cargo run -p pura-cli --example fuzz_seeds -- <output directory>`
 //!
 //! The directory is created if needed; existing files with the same names are overwritten, nothing else
-//! is touched. The expected SHA-256 of every file is listed in `fuzz/seeds/v7-corpus.sha256`.
+//! is touched. The expected SHA-256 of every file is listed in `fuzz/seeds/v8-corpus.sha256`.
 
 mod corpus;
 

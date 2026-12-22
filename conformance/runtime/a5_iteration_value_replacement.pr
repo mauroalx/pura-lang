@@ -1,0 +1,9 @@
+fn main() {
+    let xs: List<Int> = [1, 2, 3]
+    for i, x in xs.enumerate() { xs[i] = x * 10 }
+    let m: Map<String, Int> = ["a": 1]
+    for k in m.keys() { m[k] = 5 }
+    let s: Set<Int> = Set::of(1)
+    for e in s { s.insert(1) }
+    print(xs, m, s)
+}

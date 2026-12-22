@@ -20,6 +20,9 @@ A minimal tree for the M0 subset, carrying a `Span` (location) and, since M0.3, 
   `If{cond,then_block,else_branch}`, `While`, `Return`, `Expr`.
 - `Expr`: `Int/Float/Bool/Str` literals, `Name(Ident)`, `Unary{op}`, `Binary{op}`, `Call{callee,args}`.
 - `Ident { id: NodeId, name, span }`.
+- Collections add `Expr::ListLit { elems }`, `Expr::MapLit { entries }` (each `MapEntry { key, value }`),
+  `Expr::Index { base, index }`, `Stmt::SetIndex { target, value }` (the target is an `Expr::Index`),
+  `Stmt::For(ForStmt { first, second, iterable, body })`, `Stmt::Break` and `Stmt::Continue`.
 
 ### `to_sexpr` (test oracle)
 
@@ -83,6 +86,14 @@ within one analysis.
 
 `SymbolInfo` carries `kind: SymbolKind` (`Let/Var/Const/Param`) — i.e. mutability and nature — and
 `scope: ScopeId`.
+
+For the built-in collections the model also records, by node, the resolved **collection operation** of each member
+call, associated-function path and `weak(…)` call (`coll_op`: a generic native `k`, `Len`, `Upgrade`, `MakeWeak`,
+`New` or `Of`), and the **iteration** of each `for` statement (`for_loop`: the kind — elements, enumerate, keys,
+values or entries — and whether the iterable is a view call whose receiver is the collection). `coll_native_index(k)`
+gives the native index of collection native `k` (the catalog length plus `k`), and `coll_parts(ty)` the constructor
+and type arguments of a collection or weak type. `break`/`continue` are accepted only inside a `while` or `for` body
+of the same function or closure, and never leave a `defer` body.
 
 ### Determinism (point 8)
 

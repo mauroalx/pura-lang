@@ -1744,13 +1744,13 @@ fn v6_opcodes_round_trip_and_reject_malformed_operands() {
             value: 2
         }
     );
-    // Opcode 38 is undefined.
+    // Opcode 48 is the first undefined one (38..=47 are the v8 collection forms).
     let op = find_once(&bytes, &[37, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
     let mut x = bytes;
-    x[op] = 38;
+    x[op] = 48;
     assert_eq!(
         crate::decode(&x).unwrap_err(),
-        crate::DecodeError::BadOpcode(38)
+        crate::DecodeError::BadOpcode(48)
     );
 }
 

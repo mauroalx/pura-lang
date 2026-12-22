@@ -8,8 +8,11 @@ use std::rc::Rc;
 use pura_bytecode::{ClosedArg, ClosedEntry, PrimTy, TypeDef};
 
 use super::NativeFailure;
+
+mod coll;
 use crate::limits::Limits;
 use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
+pub(crate) use coll::Kind as CollKind;
 use pura_bytecode::ValTy;
 
 use crate::value::{alloc_or_release, HObj, Heap, Value};
@@ -66,9 +69,18 @@ impl<'a> NativeCtx<'a> {
                     ClosedArg::Ref(id) => match self.instances.get(*id as usize)? {
                         ClosedEntry::Instance(_) => ValTy::Composite(*id),
                         ClosedEntry::Func(_) => ValTy::Func(*id),
+                        ClosedEntry::Coll(_) => ValTy::Coll(*id),
                     },
                 };
-                (want == found).then_some(type_idx)
+                // A collection payload carries its kind only; the element types are proven by verification.
+                let conforms = match (found, want) {
+                    (ValTy::CollKind(k), ValTy::Coll(id)) => matches!(
+                        self.instances.get(id as usize),
+                        Some(ClosedEntry::Coll(c)) if c.ctor == k
+                    ),
+                    _ => want == found,
+                };
+                conforms.then_some(type_idx)
             }
             _ => None,
         }
@@ -98,6 +110,22 @@ impl<'a> NativeCtx<'a> {
             steps,
             disposing,
             heap,
+        }
+    }
+
+    /// Whether a value's runtime type identity `found` conforms to the declared type `expected`: equal, or a collection
+    /// kind against a closed collection type of that constructor (element types are established by verification).
+    #[inline]
+    pub(crate) fn conforms(&self, found: ValTy, expected: ValTy) -> bool {
+        // The common case first (every non-collection return): exact equality.
+        if found == expected {
+            return true;
+        }
+        match (found, expected) {
+            (ValTy::CollKind(k), ValTy::Coll(id)) => {
+                matches!(self.instances.get(id as usize), Some(ClosedEntry::Coll(c)) if c.ctor == k)
+            }
+            _ => found == expected,
         }
     }
 

@@ -1,0 +1,20 @@
+fn find(xs: List<Int>, v: Int) -> Bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    return false
+}
+fn main() {
+    var a: List<Int> = [1, 2, 3]
+    let wa = weak(a)
+    for x in a { if x == 2 { break } }
+    a = []
+    var b: List<Int> = [1, 2, 3]
+    let wb = weak(b)
+    print(find(b, 2))
+    b = []
+    var c: List<Int> = [1, 2, 3]
+    let wc = weak(c)
+    for x in c { c = [] }
+    print(wa.upgrade(), wb.upgrade(), wc.upgrade())
+}

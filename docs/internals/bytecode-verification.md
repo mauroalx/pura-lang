@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
 composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
 (module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
-The only accepted format is v7; v1–v6 are rejected by the decoder (`UnsupportedVersion`).
+The only accepted format is v8; v1–v7 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -402,9 +402,63 @@ closure-generated instances.
 - **Cleanup closures stay inside their entry.** The body named by a `CleanupPushClosure` must not use `LoadSelf`, so the
   instance can never be obtained, copied or called except by running its entry.
 
-## Call windows (format v7)
+## Collections and weak references (format v8)
 
-v7 calls overlap the callee's register window with the caller's argument window (see the instruction set). The
+Collection values carry no runtime type identity, so the verifier establishes every collection operand's type exactly
+and leaves nothing to the VM's type checks.
+
+- **Types and capabilities.** A collection type is a `TypeExpr::Coll` or a closed collection entry whose argument count
+  is its constructor's (`InstanceMalformed`/`TypeArityMismatch` otherwise). A `Weak` type names a list, map or set type
+  (never a type parameter, another weak type or any other type; `BoundNotSatisfied` otherwise). A map key and a set
+  element must be `Hashable` (`BoundNotSatisfied`), checked for closed entries and, in generic code, against the
+  declared bounds. A list, map or set is `Equatable` and `Printable` as far as all its arguments are, and is never
+  `Hashable` or `Comparable`; a weak reference is `Equatable` and `Printable`. A collection type argument may not be
+  handle-bearing (`HandleConfinement`).
+- **Construction and upgrade types.** `CollNew` names a list, map or set type and `Upgrade` a closed instance or an
+  open-table entry (`CompositeContract` for the wrong kind or an index out of range); `Upgrade`'s type must be exactly
+  the module's intrinsic `Option` applied to the weak reference's target type.
+- **Exact operand types.** Every operand of `CollExtend`, `IndexGet`, `IndexSet`, `Len`, `IterInit`, `IterNext`,
+  `MakeWeak`, `Upgrade` and `CallNativeT` must be initialized and have an **exactly known** type — the closed entry
+  identity, or in generic code the canonical symbolic identity. An operand that is only `Unknown` (for example after a
+  join of different types) is rejected (`CollectionContract { what: "operand type is not exactly known" }`), as is any
+  mismatch: a list index that is not an `Int`, a key, value or element whose type differs from the collection's, an
+  index read or write on a set or weak reference, `Len` or `MakeWeak` of a weak reference, `Upgrade` of a value that
+  is not a weak reference, or an iteration mode that does not apply to the collection kind (`Elements` for a list or
+  set, `Enumerate` for a list, `Keys`/`Values`/`Entries` for a map).
+- **Windows.** A `CollExtend` appends at least one entry; its window is `count` registers for a list or set and
+  `2·count` for a map, and must fit the frame (checked with 64-bit arithmetic). An `IterInit`/`IterNext` state window
+  is three registers inside the frame; an `IterNext` exit target is in range, and its destinations lie outside the
+  state window and differ from each other.
+- **Hidden iteration state.** `IterInit` types its three state registers as iteration state bound to the collection
+  type, the mode and the slot. Iteration state meets only identical iteration state at a join (anything else poisons
+  the register like a cell merge). In a function that contains an `IterInit`, **any read of iteration state by an
+  instruction other than the `IterNext` whose own window it is** — including a `Move`, a call argument or a return —
+  is `IterStateMisuse`; this check runs centrally, before the other operand checks. `IterNext` requires its three
+  registers to hold one iteration's state, intact, on every incoming path, and its `dst2` to be present exactly for
+  the `Enumerate` and `Entries` modes.
+- **Two successor edges.** `IterNext` is a control instruction: the fall-through edge receives the yielded value
+  types in `dst` (and `dst2`), and the exit edge receives `Unit` in the three state registers with the destinations
+  unchanged. The type dataflow applies each edge's writes separately and charges them as it inserts them.
+- **Typed native calls.** The injected registry may give a native a **parametric signature** (`ParamSig`): type
+  parameters with capability bounds, one pattern per parameter and a return pattern, where a pattern (`NTy`) is a
+  primitive leaf, a type parameter, a collection type over patterns, or — in the return only — the module's intrinsic
+  `Option` over a pattern. Before any module is verified the catalog's parametric signatures are checked
+  (`NativeCatalogMalformed`): at most one per existing native; a fixed arity equal to the number of parameter
+  patterns; primitive leaves only; patterns nested at most 4 deep; every type parameter in range and bound inside a
+  collection parameter (so it never binds a bare argument such as a handle); every return type parameter occurring in a
+  parameter. At a `CallNativeT` site the native must have a parametric signature and `argc` must equal its parameter
+  count; each argument's exact type is matched against its pattern (first-order matching that binds every type
+  parameter; `NativeSignatureMismatch` otherwise), every binding must satisfy its bound (`BoundNotSatisfied`), and the
+  declared `ret` must equal the substituted return pattern (`NativeSignatureMismatch`). A native with a parametric
+  signature called through a plain `CallNative` is rejected.
+- **Charging before work.** In the read/type pass a `CollExtend` is charged `1 + 8·count` work units — its window at
+  map size (two registers per entry), for each of the four checks that read it — and a `CallNativeT` `1 + 2·argc`,
+  before the window is scanned. The window width actually used (one or two registers per entry, by the collection
+  kind) is recorded for the call-window rule.
+
+## Call windows (since format v7)
+
+Since v7, calls overlap the callee's register window with the caller's argument window (see the instruction set). The
 **call-window rule** runs per function after its structural and type analysis and rejects any reachable read of a
 register a call invalidated: `ReadAfterCallWindow { func, pc, reg }`.
 
@@ -423,6 +477,11 @@ register a call invalidated: `ReadAfterCallWindow { func, pc, reg }`.
   into a new base; at the end of a block an owned tail is stored, or flattened with the prefix once it exceeds 32
   entries — the same chain-then-flatten policy as the type dataflow's `RegMap`, so the rule has its cost class (in
   particular, chains of guard blocks under a large post-call state cost linear work, not blocks × locals).
+- **Collection instructions (format v8).** A `CollExtend` reads exactly its recorded window: `count` registers for a
+  list or set, `2·count` for a map. An `IterInit` defines its three state registers on its fall-through edge.
+  `IterNext` defines registers **per edge**: `dst` (and `dst2`) on the fall-through edge, and its three state registers
+  on the exit edge; neither set is assumed defined on the other edge. `CallNativeT`, like `CallNative`, pushes no frame
+  and invalidates no register.
 - **Work** is charged to the **module-wide** `max_fixpoint_work` counter shared with the fixpoint and the read/type pass,
   before the work: `1` per instruction for the leader pass; `1` per block visit; per instruction `1`, per read
   `1 + ceil(log2(len + 1))`, per call and per revived definition `1 + ceil(log2(len + 1))`; one unit per element copied

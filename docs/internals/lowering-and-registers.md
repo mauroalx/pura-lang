@@ -2,8 +2,8 @@
 
 **Status:** IMPLEMENTED (M0.3 steps 4–5, crate `pura-compile`, module `lower`): expression and
 statement lowering with register allocation, **control flow (`if`/`while`), short-circuit
-(`&&`/`||`), and function calls**; extended for composite types, minimal generics, functions and closures, error handling and modules (current
-bytecode format v7, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
+(`&&`/`||`), and function calls**; extended for composite types, minimal generics, functions and closures, error handling, modules
+and built-in collections (current bytecode format v8, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
 is M0.4. Spec: `MILESTONE_0.md` §7.
 
 ## Objective
@@ -181,6 +181,33 @@ literals are met (an index is reserved before the literal's body, and the litera
 body is lowered by its own lowerer: its parameters take the first registers, each captured binding is read from its
 capture slot (`GetCapture`) into a local on entry, and its own name, if any, is bound to the called instance
 (`LoadSelf`). At the literal, `MakeClosure` copies the registers holding the captured bindings, in slot order.
+
+## Collections (bytecode v8)
+
+Lowering consumes the collection resolutions recorded in the semantic model (collection operations and `for` loops);
+it never re-infers them.
+
+- **Types.** A collection type is the prelude generic application `List<T>`, `Map<K, V>`, `Set<T>` or `Weak<C>`. It is
+  emitted as a closed collection entry of the type table when closed, or as a `TypeExpr::Coll` in the function's open
+  table inside generic code.
+- **Literals.** A list literal or `Set::of(…)` lowers to `CollNew` with `reserve` = the number of elements — the
+  storage is admitted before any element is evaluated — followed, for each element in order, by the element's
+  evaluation and a one-entry `CollExtend`. A map literal is the same with each entry's key then value evaluated into a
+  two-register window (`CollExtend` with `count = 1`). The element temporaries are released after each entry.
+  `List::new()`, `Map::new()` and `Set::new()` lower to `CollNew` with `reserve = 0`.
+- **Index steps.** `e[i]` lowers the receiver, then the index, then `IndexGet`; `e[i] = v` lowers the receiver, the
+  index and the value in that order, then `IndexSet`.
+- **Members.** `len` lowers to `Len`, `upgrade` to `Upgrade` (its type operand is the result `Option` type) and
+  `weak(c)` to `MakeWeak`. Every other member or associated function is a generic native: the receiver (if any) and
+  the arguments are evaluated into one consecutive window, then `CallNativeT` names the native (its index is the
+  catalog length plus the member's position in the collection-native list) and declares the call's result type.
+- **`for`.** The collection is evaluated once — for `enumerate()`, `keys()`, `values()` and `entries()` the view's
+  receiver. `IterInit` writes three dedicated state registers that only `IterNext` reads; each iteration's `IterNext`
+  writes the binding registers (a binding captured by a closure gets a fresh cell per iteration) or, at the end, jumps
+  past the loop, which releases the state. `continue` jumps to the `IterNext`. `break` writes `Unit` over the state's
+  collection register — releasing the hidden reference — then jumps past the loop. Both run the cleanups registered
+  inside the loop first, as on any scope exit; `break`/`continue` in a `while` loop lower the same way without the
+  state release.
 
 ## References
 

@@ -1,0 +1,15 @@
+// A module: only `pub` declarations are visible to importers.
+pub record Point { x: Int, y: Int }
+
+pub fn origin() -> Point { return Point { x: 0, y: 0 } }
+
+pub fn distance_squared(a: Point, b: Point) -> Int {
+    return square(b.x - a.x) + square(b.y - a.y)
+}
+
+pub fn describe(p: Point) -> String {
+    if p.x == 0 && p.y == 0 { return "origin" }
+    return "elsewhere"
+}
+
+fn square(n: Int) -> Int { return n * n }

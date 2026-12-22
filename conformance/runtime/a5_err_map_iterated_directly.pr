@@ -1,0 +1,4 @@
+fn main() {
+    let m: Map<String, Int> = ["a": 1]
+    for k in m { }
+}

@@ -347,7 +347,7 @@ exactly its declared bound.
 
 No generic methods or classes, no default type arguments, no variance annotations, no hashing surface, no
 higher-kinded types, and no inference of a generic function's type arguments from structured parameter types
-(§12.2). User-facing `List`, `Map` and `Set` are not part of the language at this stage and are rejected; `using`
+(§12.2). The collection types `List`, `Map`, `Set` and `Weak` are described in §17; `using`
 and `defer` are described in §15; function values, closures and indirect calls are described in §13, optional and fallible values and
 the `?` operator in §14. A runnable example is
 [`examples/generics.pr`](../examples/generics.pr). See [`known-limitations.md`](known-limitations.md)
@@ -1021,6 +1021,116 @@ No package manager, manifests, lockfiles, versions or registries; library roots 
 reserved). Libraries cannot import other packages. Module identity is logical: two paths reaching one file through a
 hard link are two modules, and on case-insensitive file systems the stored case of a file name is not checked (use
 lowercase file names). See [`known-limitations.md`](known-limitations.md) (KL-A4-01 to KL-A4-06).
+
+## 17. Collections (EXPERIMENTAL)
+
+The prelude provides three typed collections and a weak reference type. They are reference types: assignment and
+argument passing share one collection, and `clone()` is the only copy (shallow). They need no import; a declaration
+with one of these names shadows the prelude type in its module (warning `semantic:E0041`).
+
+| Type | Contents | Order |
+|------|----------|-------|
+| `List<T>` | elements by position | index order |
+| `Map<K, V>` | one value per key | insertion order (replacing a value keeps the position) |
+| `Set<T>` | distinct elements | insertion order |
+| `Weak<C>` | a non-owning reference to a `List`, `Map` or `Set` | — |
+
+A map key and a set element must be `Hashable`: `Int`, `Bool`, `String`, and records and enums made only of
+`Hashable` values; `Float`, `Unit`, function values, collections and weak references are not. A collection type argument cannot be a resource type (`semantic:E0042`), and a
+record or enum cannot contain itself through a collection type argument (`semantic:E0024`). A collection is `Equatable`
+and `Printable` as far as its type arguments are, and is never `Hashable` or `Comparable`; a weak reference is
+`Equatable` (by identity) and `Printable`.
+
+### 17.1 Literals and construction
+
+```
+let xs: List<Int> = [1, 2, 3]
+let ages = ["ana": 31, "bo": 27]       // Map<String, Int>
+let none: List<String> = []
+let empty: Map<String, Int> = [:]
+let s: Set<String> = Set::of("a", "b")
+let t = Set::from([1, 1, 2])            // Set<Int>: duplicates dropped, first occurrence kept
+let n: Map<Int, Bool> = Map::new()
+```
+
+The first entry decides whether a literal is a list or a map; mixing them is `syntax:S0018`, and the empty map is
+written `[:]` (`syntax:S0019`). A literal takes its type from the expected type (an annotated binding, a parameter, a
+return, a field), otherwise from the first entry whose type does not need one; entries of other types are
+`semantic:E0055`, and a duplicate constant map key is `semantic:E0056`. `List::new()`, `Map::new()`, `Set::new()` and
+`Set::of()` need an expected type or a turbofish (`List::<Int>::new()`), else `semantic:E0031`. There is no set literal.
+
+A literal admits its storage for all entries before evaluating any entry; entries are then evaluated and inserted in
+order.
+
+### 17.2 Index steps
+
+`xs[i]` reads element `i` of a list (`Int` index; out of range is the runtime error `IndexOutOfBounds`), and `m[k]` the
+value of key `k` (absent key: `KeyNotFound`). `xs[i] = v` replaces an element (no append); `m[k] = v` inserts or
+replaces. The receiver, then the index, then the value are evaluated, then the write happens. An index step on another
+type, or with an index of the wrong type, is `semantic:E0063`. The `[` of an index step must be on the same line as its
+operand; a line starting with `[` starts a new statement. Assigning to a field of an indexed element (`xs[i].f = v`) is
+`semantic:E0064` — records are values: write the element instead (`xs[i] = P { … }`).
+
+### 17.3 Members
+
+| Member | `List<T>` | `Map<K, V>` | `Set<T>` |
+|--------|-----------|-------------|----------|
+| `len() -> Int`, `is_empty() -> Bool` | ✓ | ✓ | ✓ |
+| `clear()`, `clone()` | ✓ | ✓ | ✓ |
+| `push(x: T)` | ✓ | | |
+| `remove(i: Int) -> T` (out of range: `IndexOutOfBounds`) | ✓ | | |
+| `get(i: Int) -> Option<T>` | ✓ | | |
+| `get(k: K) -> Option<V>`, `contains_key(k: K) -> Bool` | | ✓ | |
+| `insert(k: K, v: V) -> Option<V>` (the replaced value) | | ✓ | |
+| `remove(k: K) -> Option<V>` | | ✓ | |
+| `insert(x: T) -> Bool` (whether it was absent), `remove(x: T) -> Bool`, `contains(x: T) -> Bool` | | | ✓ |
+
+A weak reference has `upgrade() -> Option<C>`. `weak(c)` creates one from a list, map or set. Any other member name is
+`semantic:E0061`; a member named without a call (`xs.len`) is `semantic:E0062`.
+
+### 17.4 Iteration
+
+```
+for x in xs { … }                  // a list in index order, a set in insertion order
+for i, x in xs.enumerate() { … }   // (Int, T)
+for k in m.keys() { … }
+for v in m.values() { … }
+for k, v in m.entries() { … }
+```
+
+A map is iterated only through `keys()`, `values()` or `entries()` (`semantic:E0059`), and these views and
+`enumerate()` are valid only as the whole iterable of a `for` header (`semantic:E0060`). The collection is evaluated
+once, and the loop holds a reference to it until the loop ends (by exhaustion, `break`, `return`, `?` or a runtime
+error). Adding or removing entries of the collection during the loop — through any alias — is the runtime error
+`CollectionModifiedDuringIteration` at the next step; replacing a value (`xs[i] = v`, `m[k] = v` for an existing key)
+is allowed. `break` leaves the innermost `while` or `for`, `continue` starts its next iteration; both take no value
+(`syntax:S0020`), are valid only inside a loop of the same function (`semantic:E0057`), and cannot leave a `defer`
+body (`semantic:E0058`). `for`, `in`, `break` and `continue` are reserved words.
+
+### 17.5 Equality, printing and weak references
+
+`==` compares collections of the same type by contents (maps and sets regardless of order); weak references compare
+by identity. Lists print as `[1, 2]`, maps as `["a": 1]` (empty: `[:]`), sets as `Set::of(1, 2)`, weak references as
+`<weak>` (printing never upgrades). `upgrade()` returns `None` once no strong reference to the collection remains; a
+collection is released at the latest when the last variable, entry or loop holding it lets it go, or when the function
+holding it returns. An upgraded reference is itself strong while it is held.
+
+### 17.6 Limits
+
+Every collection operation is bounded: collections count toward the heap byte and object limits (admitted before
+storage is allocated), each insertion or lookup of a key is bounded by a per-operation key-work limit (runtime error
+`KeyWorkLimitExceeded`), a collection has at most 2^32 − 2 entries (`CollectionLengthExceeded`), and under
+`--max-steps` collection work is charged in steps before it is done. A refused operation leaves the collection
+unchanged.
+
+### 17.7 Limitations
+
+A generic function's type arguments are not inferred from a collection argument (`fn size<T>(xs: List<T>)` is called
+as `size::<Int>(xs)`), nor from an expected return type. List `pop`, positional `insert` and `contains` are not
+provided yet. There are no first-class iterators. See [`known-limitations.md`](known-limitations.md) (KL-A5-01 to
+KL-A5-05). Runnable examples: [`examples/collections.pr`](../examples/collections.pr),
+[`examples/word_count.pr`](../examples/word_count.pr), [`examples/weak_references.pr`](../examples/weak_references.pr),
+[`examples/inventory/`](../examples/inventory/).
 
 ## References
 

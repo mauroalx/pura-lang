@@ -1,0 +1,11 @@
+fn size<T>(xs: List<T>) -> Int { return xs.len() }
+fn twice<T>(x: T) -> List<T> { return [x, x] }
+fn lookup<K: Hashable, V>(m: Map<K, V>, k: K) -> Option<V> { return m.get(k) }
+fn empty<T>() -> List<T> { return List::new() }
+fn main() {
+    print(size::<Int>([1, 2, 3]), twice("a"), lookup::<String, Int>(["a": 1], "a"))
+    let a: List<Int> = empty::<Int>()
+    let b: List<Int> = empty::<Int>()
+    a.push(1)
+    print(b.len())
+}

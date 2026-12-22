@@ -1,0 +1,6 @@
+exit=0
+["b": 2, "a": 1] 2 Option::Some(1) Option::None true
+Option::None Option::Some(2) ["b": 20, "a": 1, "c": 3]
+Option::Some(1) Option::None ["b": 20, "c": 3]
+5 ["b": 5, "c": 3, "d": 4] false
+[:] 3 false true

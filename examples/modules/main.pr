@@ -1,0 +1,9 @@
+// Modules: one file per module, `import` with an alias, selective imports, and `pub` visibility.
+import geometry
+from geometry import Point, origin
+
+fn main() {
+    let p = Point { x: 3, y: 4 }
+    print(geometry.distance_squared(origin(), p))
+    print(geometry.describe(p))
+}

@@ -1,0 +1,5 @@
+doubled is done with 7
+Result::Ok(14)
+doubled is done with x
+failed: not a digit
+goodbye

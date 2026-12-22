@@ -43,6 +43,14 @@ pub enum TokenKind {
     KwAs,
     /// `pub` (A4): public visibility.
     KwPub,
+    /// `for` (A5): a collection loop.
+    KwFor,
+    /// `in` (A5): separates a `for` loop's bindings from its iterable.
+    KwIn,
+    /// `break` (A5): leaves the innermost loop.
+    KwBreak,
+    /// `continue` (A5): starts the innermost loop's next iteration.
+    KwContinue,
     // Literals and names.
     /// An identifier; its text is the source text at the token's span.
     Ident,
@@ -59,6 +67,10 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    /// `[` (A5): a collection literal or an index suffix.
+    LBracket,
+    /// `]` (A5).
+    RBracket,
     Comma,
     Colon,
     ColonColon, // :: (enum constructor, A1.2)
@@ -314,6 +326,10 @@ impl<'a> Lexer<'a> {
             "from" => TokenKind::KwFrom,
             "as" => TokenKind::KwAs,
             "pub" => TokenKind::KwPub,
+            "for" => TokenKind::KwFor,
+            "in" => TokenKind::KwIn,
+            "break" => TokenKind::KwBreak,
+            "continue" => TokenKind::KwContinue,
             _ => TokenKind::Ident,
         };
         Some(kind)
@@ -448,6 +464,8 @@ impl<'a> Lexer<'a> {
                     ')' => TokenKind::RParen,
                     '{' => TokenKind::LBrace,
                     '}' => TokenKind::RBrace,
+                    '[' => TokenKind::LBracket,
+                    ']' => TokenKind::RBracket,
                     ',' => TokenKind::Comma,
                     ':' => TokenKind::Colon,
                     ';' => TokenKind::Semi,

@@ -29,8 +29,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::verify::{ValTy, VerifyError, VerifyLimits};
 use crate::{
-    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, FuncTypeEntry, FunctionChunk,
-    FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
+    BytecodeModule, CapabilityBits, ClosedArg, ClosedEntry, CollCtor, CollEntry, FuncTypeEntry,
+    FunctionChunk, FunctionKind, InstanceEntry, Instr, PrimTy, TypeDef, TypeExpr, TypeRef,
 };
 
 // ---- Aggregate budgets ----------------------------------------------------------------------------
@@ -146,6 +146,43 @@ pub(crate) const FUNC_CAPS: CapabilityBits =
 const COMPOSITE_CAPS: CapabilityBits = CapabilityBits(
     CapabilityBits::EQUATABLE.0 | CapabilityBits::HASHABLE.0 | CapabilityBits::PRINTABLE.0,
 );
+
+/// The capabilities a collection type can have: never `Hashable` or `Comparable` (format v8).
+const COLL_CAPS: CapabilityBits =
+    CapabilityBits(CapabilityBits::EQUATABLE.0 | CapabilityBits::PRINTABLE.0);
+
+/// The capabilities of a collection or weak type from its arguments' capabilities: a list, map or set is
+/// `{Equatable, Printable}` intersected with every argument's capabilities; a weak reference is `{Equatable,
+/// Printable}` whatever it names.
+pub(crate) fn coll_caps(ctor: CollCtor, args: &[CapabilityBits]) -> CapabilityBits {
+    match ctor {
+        CollCtor::Weak => COLL_CAPS,
+        CollCtor::List | CollCtor::Map | CollCtor::Set => {
+            CapabilityBits(args.iter().fold(COLL_CAPS.0, |a, c| a & c.0))
+        }
+    }
+}
+
+/// The capability admissibility of a collection type's arguments: a map key and a set element must be
+/// `Hashable`.
+pub(crate) fn coll_admissible(ctor: CollCtor, args: &[CapabilityBits]) -> Result<(), VerifyError> {
+    let key = match ctor {
+        CollCtor::Map | CollCtor::Set => args.first(),
+        CollCtor::List | CollCtor::Weak => None,
+    };
+    match key {
+        Some(c) if !c.contains(CapabilityBits::HASHABLE) => Err(VerifyError::BoundNotSatisfied {
+            what: "a map key or set element type is not Hashable",
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The structural admissibility of a weak type: `Weak<T>` names a list, map or set type (syntactically;
+/// never a type parameter, a weak type or any other type).
+fn weak_target_ok(t: &TypeExpr) -> bool {
+    matches!(t, TypeExpr::Coll { ctor, .. } if ctor.is_collection())
+}
 
 /// The field/payload slots of a type definition, by reference, in declaration order (all record fields, or
 /// every payload of every enum variant).
@@ -280,6 +317,16 @@ impl CapsEval {
             }
             // A function leaf provides its fixed capabilities whatever its parameter and return types.
             TypeExpr::Func { .. } => Ok(SlotCaps::Known(FUNC_CAPS)),
+            TypeExpr::Coll { ctor, args } => {
+                let mut ks = Vec::with_capacity(args.len());
+                for a in args {
+                    match self.eval_slot(defs, a, argcaps, budget)? {
+                        SlotCaps::Known(c) => ks.push(c),
+                        missing @ SlotCaps::Missing(..) => return Ok(missing),
+                    }
+                }
+                Ok(SlotCaps::Known(coll_caps(*ctor, &ks)))
+            }
         }
     }
 
@@ -336,6 +383,16 @@ impl CapsEval {
                 }
                 Ok(FUNC_CAPS)
             }
+            TypeExpr::Coll { ctor, args } => {
+                let mut ks = Vec::with_capacity(args.len());
+                for a in args {
+                    ks.push(self.type_expr(defs, a, gamma, entail, budget)?);
+                }
+                if entail {
+                    coll_admissible(*ctor, &ks)?;
+                }
+                Ok(coll_caps(*ctor, &ks))
+            }
         }
     }
 }
@@ -366,6 +423,7 @@ fn te_wire(t: &TypeExpr) -> u64 {
         TypeExpr::Param(_) => 3,
         TypeExpr::App { .. } => 7,
         TypeExpr::Func { .. } => 3,
+        TypeExpr::Coll { .. } => 1,
     }
 }
 
@@ -420,6 +478,26 @@ fn validate_te(
                     return Err(VerifyError::TooManyFunctionTypeParams);
                 }
                 for a in params.iter().chain(std::iter::once(&**ret)) {
+                    stack.push((a, depth + 1));
+                }
+            }
+            // A collection type (format v8): its argument count is fixed by the constructor (a directly built
+            // module is checked too); a weak type names a list, map or set type.
+            TypeExpr::Coll { ctor, args } => {
+                if depth >= max_depth {
+                    return Err(VerifyError::InstantiationTooDeep);
+                }
+                if args.len() != ctor.arity() {
+                    return Err(VerifyError::TypeArityMismatch {
+                        what: "collection type argument count != constructor arity",
+                    });
+                }
+                if *ctor == CollCtor::Weak && !args.first().is_some_and(weak_target_ok) {
+                    return Err(VerifyError::BoundNotSatisfied {
+                        what: "a weak type does not name a list, map or set type",
+                    });
+                }
+                for a in args {
                     stack.push((a, depth + 1));
                 }
             }
@@ -704,6 +782,90 @@ pub(crate) fn prepass(
                         }
                     }
                 },
+                // Format v8: a collection construction names a closed list/map/set entry, an upgrade a closed instance
+                // (its `Option` is checked with the operand types), or an entry of this function's table (as for a
+                // cell, also in a non-generic function, whose table is closed).
+                // A typed native call's declared return: any closed instance or collection entry, or a table entry.
+                Instr::CallNativeT { ret, .. } => match *ret {
+                    TypeRef::Instance(i) => {
+                        if !matches!(
+                            module.closed.get(i as usize),
+                            Some(ClosedEntry::Instance(_) | ClosedEntry::Coll(_))
+                        ) {
+                            return Err(VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "typed native return names a type of the wrong kind or out of range",
+                            });
+                        }
+                        let seen = inst_seen.get_mut(i as usize).ok_or(
+                            VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "construction instance index out of range",
+                            },
+                        )?;
+                        if !*seen {
+                            *seen = true;
+                            inst_roots.push(i);
+                        }
+                    }
+                    TypeRef::Open(e) => {
+                        let seen = open_seen.get_mut(e as usize).ok_or(
+                            VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "open-TypeExpr index out of range",
+                            },
+                        )?;
+                        if !*seen {
+                            *seen = true;
+                            f_opens.push(e);
+                        }
+                    }
+                },
+                Instr::CollNew { ty, .. } | Instr::Upgrade { ty, .. } => match *ty {
+                    TypeRef::Instance(i) => {
+                        let ok = match (instr, module.closed.get(i as usize)) {
+                            (Instr::CollNew { .. }, Some(ClosedEntry::Coll(c))) => {
+                                c.ctor.is_collection()
+                            }
+                            (Instr::Upgrade { .. }, Some(ClosedEntry::Instance(_))) => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "collection construction or upgrade type of the wrong kind or out of range",
+                            });
+                        }
+                        let seen = inst_seen.get_mut(i as usize).ok_or(
+                            VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "construction instance index out of range",
+                            },
+                        )?;
+                        if !*seen {
+                            *seen = true;
+                            inst_roots.push(i);
+                        }
+                    }
+                    TypeRef::Open(e) => {
+                        let seen = open_seen.get_mut(e as usize).ok_or(
+                            VerifyError::CompositeContract {
+                                func: fi32,
+                                pc: pcu,
+                                what: "open-TypeExpr index out of range",
+                            },
+                        )?;
+                        if !*seen {
+                            *seen = true;
+                            f_opens.push(e);
+                        }
+                    }
+                },
                 _ => {}
             }
         }
@@ -749,6 +911,9 @@ fn def_refs(def: &TypeDef) -> Vec<usize> {
                 stack.extend(params.iter());
                 stack.push(ret);
             }
+            // A base named inside a collection's arguments is a reference too (`List<Node>` in `Node`): recursion
+            // through a collection is rejected in A5.
+            TypeExpr::Coll { args, .. } => stack.extend(args.iter()),
             TypeExpr::Prim(_) | TypeExpr::Param(_) => {}
         }
     }
@@ -843,6 +1008,12 @@ fn app_site_edges(
                         stack.push((a, d + 1));
                     }
                 }
+                // A collection nests its arguments one level deeper, like an application.
+                TypeExpr::Coll { args: inner, .. } => {
+                    for a in inner {
+                        stack.push((a, d + 1));
+                    }
+                }
             }
         }
         for (i, depth) in best.iter().enumerate() {
@@ -882,6 +1053,7 @@ fn collect_type_apps(
                 stack.extend(params.iter());
                 stack.push(ret);
             }
+            TypeExpr::Coll { args, .. } => stack.extend(args.iter()),
             TypeExpr::Prim(_) | TypeExpr::Param(_) => {}
         }
     }
@@ -1001,13 +1173,15 @@ pub(crate) enum Canon {
     Prim(PrimTy),
     Inst(u32),
     Func(u32),
+    /// A collection or weak type (format v8).
+    Coll(u32),
 }
 
 impl Canon {
     fn to_arg(self) -> ClosedArg {
         match self {
             Canon::Prim(p) => ClosedArg::Prim(p),
-            Canon::Inst(id) | Canon::Func(id) => ClosedArg::Ref(id),
+            Canon::Inst(id) | Canon::Func(id) | Canon::Coll(id) => ClosedArg::Ref(id),
         }
     }
 }
@@ -1055,6 +1229,7 @@ pub(crate) fn entry_wire(e: &ClosedEntry) -> u64 {
     let header = match e {
         ClosedEntry::Instance(_) => 7,
         ClosedEntry::Func(_) => 3,
+        ClosedEntry::Coll(_) => 2,
     };
     header
         + e.args()
@@ -1077,7 +1252,7 @@ pub(crate) fn entry_nodes(e: &ClosedEntry) -> u64 {
 pub(crate) fn serialized_entry_nodes(e: &ClosedEntry) -> u64 {
     match e {
         ClosedEntry::Instance(_) => 0,
-        ClosedEntry::Func(_) => entry_nodes(e),
+        ClosedEntry::Func(_) | ClosedEntry::Coll(_) => entry_nodes(e),
     }
 }
 
@@ -1089,6 +1264,7 @@ impl Frozen {
             ClosedArg::Ref(j) => match self.entries.get(*j as usize) {
                 Some(ClosedEntry::Instance(_)) => Ok(Canon::Inst(*j)),
                 Some(ClosedEntry::Func(_)) => Ok(Canon::Func(*j)),
+                Some(ClosedEntry::Coll(_)) => Ok(Canon::Coll(*j)),
                 None => Err(VerifyError::InstanceMalformed {
                     what: "closed-type reference is not acyclic / topologically ordered",
                 }),
@@ -1204,6 +1380,28 @@ impl Frozen {
                         return Err(VerifyError::TooManyFunctionTypeParams);
                     }
                 }
+                // A collection (format v8): fixed arity; a weak type names an earlier list, map or set entry.
+                ClosedEntry::Coll(c) => {
+                    if c.args.len() != c.ctor.arity() {
+                        return Err(VerifyError::InstanceMalformed {
+                            what: "collection type argument count != constructor arity",
+                        });
+                    }
+                    if c.ctor == CollCtor::Weak {
+                        let ok = match c.args.first() {
+                            Some(ClosedArg::Ref(j)) if (*j as usize) < i => matches!(
+                                module.closed.get(*j as usize),
+                                Some(ClosedEntry::Coll(t)) if t.ctor.is_collection()
+                            ),
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(VerifyError::BoundNotSatisfied {
+                                what: "a weak type does not name a list, map or set type",
+                            });
+                        }
+                    }
+                }
             }
             let is_inst = matches!(e, ClosedEntry::Instance(_));
             for a in e.args() {
@@ -1296,6 +1494,20 @@ fn subst_canon(
             )?;
             Ok(Canon::Func(id))
         }
+        TypeExpr::Coll { ctor, args } => {
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args {
+                cargs.push(subst_canon(fz, a, tenv, budget)?.to_arg());
+            }
+            let id = fz.intern(
+                ClosedEntry::Coll(CollEntry {
+                    ctor: *ctor,
+                    args: cargs,
+                }),
+                budget,
+            )?;
+            Ok(Canon::Coll(id))
+        }
     }
 }
 
@@ -1329,7 +1541,7 @@ fn is_closed(te: &TypeExpr, budget: &mut Budget) -> Result<bool, VerifyError> {
         match t {
             TypeExpr::Prim(_) => {}
             TypeExpr::Param(_) => return Ok(false),
-            TypeExpr::App { args, .. } => stack.extend(args.iter()),
+            TypeExpr::App { args, .. } | TypeExpr::Coll { args, .. } => stack.extend(args.iter()),
             TypeExpr::Func { params, ret } => {
                 stack.extend(params.iter());
                 stack.push(ret);
@@ -1372,7 +1584,7 @@ impl Closure {
         // function type's components are already interned (they were canonicalized before it), so processing
         // it only schedules them.
         match c {
-            Canon::Inst(id) | Canon::Func(id) => self.push_inst(id),
+            Canon::Inst(id) | Canon::Func(id) | Canon::Coll(id) => self.push_inst(id),
             Canon::Prim(_) => {}
         }
     }
@@ -1657,6 +1869,26 @@ pub(crate) fn instance_caps(
                 out.push(FUNC_CAPS);
                 continue;
             }
+            // A collection: derived from its arguments, with the key admissibility checked here,
+            // once per closed collection type.
+            ClosedEntry::Coll(c) => {
+                budget.l9(1 + c.args.len() as u64)?;
+                let mut ks = Vec::with_capacity(c.args.len());
+                for a in &c.args {
+                    ks.push(match a {
+                        ClosedArg::Prim(p) => prim_caps(*p),
+                        ClosedArg::Ref(j) => {
+                            *out.get(*j as usize).ok_or(VerifyError::InstanceMalformed {
+                                what:
+                                    "closed-type reference is not acyclic / topologically ordered",
+                            })?
+                        }
+                    });
+                }
+                coll_admissible(c.ctor, &ks)?;
+                out.push(coll_caps(c.ctor, &ks));
+                continue;
+            }
         };
         budget.l9(1 + inst.args.len() as u64)?;
         let bounds = def_at(defs, inst.base)?.params();
@@ -1693,6 +1925,8 @@ pub(crate) fn instance_caps(
 /// definition. Indexed by `TypeInstanceId`.
 pub(crate) struct Universe {
     pub(crate) frozen: Frozen,
+    /// Collection entries (format v8): the constructor and the resolved argument types (`None` otherwise).
+    pub(crate) colls: Vec<Option<(CollCtor, Vec<ValTy>)>>,
     /// Instances: the base definition (`u32::MAX` for a function-type entry).
     pub(crate) base: Vec<u32>,
     /// Function-type entries: the resolved parameter and return types (`None` for an instance).
@@ -1725,7 +1959,11 @@ fn prim_of(v: ValTy) -> Option<PrimTy> {
         ValTy::Str => Some(PrimTy::Str),
         ValTy::Error => Some(PrimTy::Error),
         ValTy::Handle(id) => Some(PrimTy::Handle(id)),
-        ValTy::Composite(_) | ValTy::Func(_) | ValTy::Cell => None,
+        ValTy::Composite(_)
+        | ValTy::Func(_)
+        | ValTy::Coll(_)
+        | ValTy::CollKind(_)
+        | ValTy::Cell => None,
     }
 }
 
@@ -1734,6 +1972,7 @@ fn canon_val(c: Canon) -> ValTy {
         Canon::Prim(p) => val_ty_of_prim(p),
         Canon::Inst(id) => ValTy::Composite(id),
         Canon::Func(id) => ValTy::Func(id),
+        Canon::Coll(id) => ValTy::Coll(id),
     }
 }
 
@@ -1789,6 +2028,22 @@ fn resolve_lookup(
                     what: "function type not present in the frozen universe",
                 })
         }
+        TypeExpr::Coll { ctor, args } => {
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args {
+                cargs.push(resolve_lookup(fz, a, tenv, budget)?.to_arg());
+            }
+            let key = ClosedEntry::Coll(CollEntry {
+                ctor: *ctor,
+                args: cargs,
+            });
+            fz.ids
+                .get(&key)
+                .map(|&id| Canon::Coll(id))
+                .ok_or(VerifyError::InstanceMalformed {
+                    what: "collection type not present in the frozen universe",
+                })
+        }
     }
 }
 
@@ -1803,7 +2058,22 @@ pub(crate) fn build_universe(
     let mut funcs = Vec::with_capacity(n);
     let mut fields = Vec::with_capacity(n);
     let mut variants = Vec::with_capacity(n);
+    let mut colls = Vec::with_capacity(n);
     for e in &frozen.entries {
+        if let ClosedEntry::Coll(c) = e {
+            let mut ts = Vec::with_capacity(c.args.len());
+            for a in &c.args {
+                budget.l7(1)?;
+                ts.push(canon_val(frozen.canon_of(a)?));
+            }
+            base.push(u32::MAX);
+            funcs.push(None);
+            fields.push(Vec::new());
+            variants.push(Vec::new());
+            colls.push(Some((c.ctor, ts)));
+            continue;
+        }
+        colls.push(None);
         let inst = match e {
             ClosedEntry::Func(f) => {
                 // A function type's components are earlier entries: resolve each by its kind.
@@ -1821,6 +2091,7 @@ pub(crate) fn build_universe(
                 continue;
             }
             ClosedEntry::Instance(inst) => inst,
+            ClosedEntry::Coll(_) => unreachable!("handled above"),
         };
         let mut tenv: Vec<Canon> = Vec::with_capacity(inst.args.len());
         for a in &inst.args {
@@ -1853,6 +2124,7 @@ pub(crate) fn build_universe(
     }
     Ok(Universe {
         frozen,
+        colls,
         base,
         funcs,
         fields,
@@ -1899,15 +2171,26 @@ impl VTy {
 /// One arena node, with canonical components: `base<args…>`, or a function type `fn(params…) -> ret`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum SymNode {
-    App { base: u32, args: Vec<VTy> },
-    Func { params: Vec<VTy>, ret: VTy },
+    App {
+        base: u32,
+        args: Vec<VTy>,
+    },
+    Func {
+        params: Vec<VTy>,
+        ret: VTy,
+    },
+    /// A collection or weak type with at least one symbolic argument (format v8).
+    Coll {
+        ctor: CollCtor,
+        args: Vec<VTy>,
+    },
 }
 
 impl SymNode {
     /// The node's components, in order (an application's arguments; a function type's parameters, then its return).
     fn components(&self) -> impl Iterator<Item = &VTy> {
         let (a, r): (&[VTy], Option<&VTy>) = match self {
-            SymNode::App { args, .. } => (args, None),
+            SymNode::App { args, .. } | SymNode::Coll { args, .. } => (args, None),
             SymNode::Func { params, ret } => (params, Some(ret)),
         };
         a.iter().chain(r)
@@ -1990,6 +2273,13 @@ impl<'m, 'l> Gen<'m, 'l> {
                 let cret = self.canon(sc, ret, env)?;
                 self.mk_func(sc, cparams, cret)
             }
+            TypeExpr::Coll { ctor, args } => {
+                let mut cargs = Vec::with_capacity(args.len());
+                for a in args {
+                    cargs.push(self.canon(sc, a, env)?);
+                }
+                self.mk_coll(sc, *ctor, cargs)
+            }
         }
     }
 
@@ -1998,7 +2288,9 @@ impl<'m, 'l> Gen<'m, 'l> {
         match v {
             VTy::C(v) => Ok(Some(match (prim_of(v), v) {
                 (Some(p), _) => ClosedArg::Prim(p),
-                (None, ValTy::Composite(id) | ValTy::Func(id)) => ClosedArg::Ref(id),
+                (None, ValTy::Composite(id) | ValTy::Func(id) | ValTy::Coll(id)) => {
+                    ClosedArg::Ref(id)
+                }
                 (None, _) => {
                     return Err(VerifyError::InstanceMalformed {
                         what: "non-canonical closed argument",
@@ -2052,7 +2344,9 @@ impl<'m, 'l> Gen<'m, 'l> {
                 if let VTy::C(v) = a {
                     ia.push(match (prim_of(*v), v) {
                         (Some(p), _) => ClosedArg::Prim(p),
-                        (None, ValTy::Composite(id) | ValTy::Func(id)) => ClosedArg::Ref(*id),
+                        (None, ValTy::Composite(id) | ValTy::Func(id) | ValTy::Coll(id)) => {
+                            ClosedArg::Ref(*id)
+                        }
                         (None, _) => {
                             return Err(VerifyError::InstanceMalformed {
                                 what: "non-canonical instance argument",
@@ -2072,6 +2366,73 @@ impl<'m, 'l> Gen<'m, 'l> {
             });
         }
         self.mk_sym(sc, SymNode::App { base, args }, 7)
+    }
+
+    /// The canonical representation of a collection type `ctor<args…>` (format v8): the frozen entry when every
+    /// argument is concrete and it exists; otherwise an arena node (generic scopes only).
+    fn mk_coll(
+        &mut self,
+        sc: &mut Scope,
+        ctor: CollCtor,
+        args: Vec<VTy>,
+    ) -> Result<VTy, VerifyError> {
+        let mut closed = Vec::with_capacity(args.len());
+        for a in &args {
+            match Self::concrete_arg(*a)? {
+                Some(c) => closed.push(c),
+                None => break,
+            }
+        }
+        if closed.len() == args.len() {
+            let key = ClosedEntry::Coll(CollEntry { ctor, args: closed });
+            if let Some(&id) = self.uni.frozen.ids.get(&key) {
+                return Ok(VTy::C(ValTy::Coll(id)));
+            }
+        }
+        if !sc.generic {
+            return Err(VerifyError::InstanceMalformed {
+                what: "collection type absent from the frozen universe",
+            });
+        }
+        self.mk_sym(sc, SymNode::Coll { ctor, args }, 1)
+    }
+
+    /// The canonical application `base<args…>` in this scope (frozen when it exists, else an arena node).
+    pub(crate) fn mk_app_ty(
+        &mut self,
+        sc: &mut Scope,
+        base: u32,
+        args: Vec<VTy>,
+    ) -> Result<VTy, VerifyError> {
+        self.budget.l7(1 + args.len() as u64)?;
+        self.mk_app(sc, base, args)
+    }
+
+    /// The constructor and argument types of a collection or weak type (concrete or arena node), or `None` for
+    /// any other type.
+    pub(crate) fn coll_parts(&self, sc: &Scope, t: VTy) -> Option<(CollCtor, Vec<VTy>)> {
+        match t {
+            VTy::C(ValTy::Coll(id)) => {
+                let (c, ts) = self.uni.colls.get(id as usize)?.as_ref()?;
+                Some((*c, ts.iter().map(|v| VTy::C(*v)).collect()))
+            }
+            VTy::Sym(s) => match sc.arena.nodes.get(s as usize)? {
+                SymNode::Coll { ctor, args } => Some((*ctor, args.clone())),
+                SymNode::App { .. } | SymNode::Func { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The canonical collection type `ctor<args…>` in this scope (frozen when it exists, else an arena node).
+    pub(crate) fn mk_coll_ty(
+        &mut self,
+        sc: &mut Scope,
+        ctor: CollCtor,
+        args: Vec<VTy>,
+    ) -> Result<VTy, VerifyError> {
+        self.budget.l7(1 + args.len() as u64)?;
+        self.mk_coll(sc, ctor, args)
     }
 
     /// Intern an arena node (header `header` wire bytes): an existing structure returns its id; a new one checks L4
@@ -2150,15 +2511,15 @@ impl<'m, 'l> Gen<'m, 'l> {
         t: VTy,
     ) -> Result<CapabilityBits, VerifyError> {
         match t {
-            VTy::C(ValTy::Composite(id)) => {
-                self.uni
-                    .caps
-                    .get(id as usize)
-                    .copied()
-                    .ok_or(VerifyError::InstanceMalformed {
-                        what: "instance id out of range",
-                    })
-            }
+            // A closed composite or collection type: its derived capabilities, computed once per frozen entry.
+            VTy::C(ValTy::Composite(id) | ValTy::Coll(id)) => self
+                .uni
+                .caps
+                .get(id as usize)
+                .copied()
+                .ok_or(VerifyError::InstanceMalformed {
+                    what: "instance id out of range",
+                }),
             VTy::C(ValTy::Func(_)) => Ok(FUNC_CAPS),
             VTy::C(v) => Ok(prim_of(v).map(prim_caps).unwrap_or_default()),
             VTy::Param(k) => {
@@ -2186,6 +2547,15 @@ impl<'m, 'l> Gen<'m, 'l> {
                         sc.arena.caps[s as usize] = Some(FUNC_CAPS);
                         return Ok(FUNC_CAPS);
                     }
+                    SymNode::Coll { ctor, args } => {
+                        let mut ks = Vec::with_capacity(args.len());
+                        for a in &args {
+                            ks.push(self.caps_of(sc, *a)?);
+                        }
+                        let c = coll_caps(ctor, &ks);
+                        sc.arena.caps[s as usize] = Some(c);
+                        return Ok(c);
+                    }
                 };
                 let mut ks = Vec::with_capacity(args.len());
                 for a in &args {
@@ -2205,7 +2575,7 @@ impl<'m, 'l> Gen<'m, 'l> {
             VTy::C(ValTy::Composite(id)) => *self.uni.base.get(id as usize)?,
             VTy::Sym(s) => match sc.arena.nodes.get(s as usize)? {
                 SymNode::App { base, .. } => *base,
-                SymNode::Func { .. } => return None,
+                SymNode::Func { .. } | SymNode::Coll { .. } => return None,
             },
             _ => return None,
         };
@@ -2232,7 +2602,7 @@ impl<'m, 'l> Gen<'m, 'l> {
             }
             VTy::Sym(s) => match sc.arena.nodes.get(s as usize)? {
                 SymNode::Func { params, ret } => Some((params.clone(), *ret)),
-                SymNode::App { .. } => None,
+                SymNode::App { .. } | SymNode::Coll { .. } => None,
             },
             _ => None,
         }
@@ -2268,7 +2638,7 @@ impl<'m, 'l> Gen<'m, 'l> {
                 }
                 let (base, args) = match sc.arena.nodes.get(s as usize) {
                     Some(SymNode::App { base, args }) => (*base, args.clone()),
-                    Some(SymNode::Func { .. }) | None => return Ok(None),
+                    Some(SymNode::Func { .. } | SymNode::Coll { .. }) | None => return Ok(None),
                 };
                 let te = match (self.defs.get(base as usize), variant) {
                     (Some(TypeDef::Record { fields, .. }), u32::MAX) => {

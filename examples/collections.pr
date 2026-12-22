@@ -1,0 +1,31 @@
+// Collections: typed lists, maps and sets — literals, indexing, members, iteration and printing.
+fn main() {
+    let primes: List<Int> = [2, 3, 5, 7]
+    primes.push(11)
+    print(primes, primes.len(), primes[0], primes.get(10))
+
+    let ages: Map<String, Int> = ["ana": 31, "bo": 27]
+    ages["cy"] = 45
+    ages["bo"] = 28
+    print(ages, ages.get("dee"), ages.contains_key("ana"))
+
+    let tags: Set<String> = Set::of("red", "blue", "red")
+    print(tags)
+    let added = tags.insert("green")
+    let again = tags.insert("blue")
+    print(added, again, tags.len())
+
+    var total = 0
+    for p in primes {
+        total = total + p
+    }
+    print("sum", total)
+
+    for i, p in primes.enumerate() {
+        if i == 2 { break }
+        print(i, p)
+    }
+    for name, age in ages.entries() {
+        print(name, age)
+    }
+}

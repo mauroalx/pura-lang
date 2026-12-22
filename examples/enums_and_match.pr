@@ -1,0 +1,28 @@
+// Enums with payloads and exhaustive pattern matching: variant patterns, literal patterns, `_` and arm values.
+enum Shape {
+    Circle(Int),
+    Rect(Int, Int),
+    Empty,
+}
+
+fn area(s: Shape) -> Int {
+    return match s {
+        Shape::Circle(r) => 3 * r * r
+        Shape::Rect(w, h) => w * h
+        Shape::Empty => 0
+    }
+}
+
+fn describe(n: Int) -> String {
+    return match n {
+        0 => "zero"
+        1 => "one"
+        _ => "many"
+    }
+}
+
+fn main() {
+    print(area(Shape::Circle(2)), area(Shape::Rect(3, 4)), area(Shape::Empty))
+    print(describe(0), describe(1), describe(7))
+    print(Shape::Rect(1, 2))
+}

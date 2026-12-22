@@ -83,6 +83,15 @@ pub enum NativeFailure {
     HeapBytes,
     HeapStorage,
     HeapIntegrity,
+    /// A keyed collection operation exceeded the key-work limit (format v8).
+    KeyWork,
+    /// A list index out of range where that is an error (`remove(i)`; format v8).
+    IndexOutOfBounds {
+        index: i64,
+        len: u64,
+    },
+    /// A collection would exceed the element cap (format v8).
+    CollectionLength,
 }
 
 impl NativeFailure {
@@ -96,6 +105,7 @@ impl NativeFailure {
     }
 }
 
+mod collections;
 mod ctx;
 pub use ctx::NativeCtx;
 
@@ -108,6 +118,8 @@ struct NativeEntry {
     sig: NativeSig,
     /// The fixed parameter types (the leading ones of a variadic native).
     params: Vec<ValTy>,
+    /// The parametric signature of a generic native (format v8), called only with `CallNativeT`.
+    param_sig: Option<pura_bytecode::ParamSig>,
     func: Box<NativeFn>,
 }
 
@@ -287,6 +299,30 @@ impl NativeHost {
             name,
             sig,
             params: Vec::new(),
+            param_sig: None,
+            func: Box::new(func),
+        });
+        self.entries.len() - 1
+    }
+
+    /// Appends a generic native with a parametric signature (format v8; fixed arity = its parameter patterns).
+    pub(crate) fn push_param(
+        &mut self,
+        name: &'static str,
+        param_sig: pura_bytecode::ParamSig,
+        func: impl Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure> + 'static,
+    ) -> usize {
+        let n = u16::try_from(param_sig.params.len()).expect("a native has few parameters");
+        self.entries.push(NativeEntry {
+            name,
+            // The return is the site's declared type; this leaf is never used (an ordinary call is rejected).
+            sig: NativeSig {
+                arity: NativeArity::Fixed(n),
+                ret: NativeRet::Val(ValTy::Unit),
+                arg_caps: CapabilityBits::empty(),
+            },
+            params: Vec::new(),
+            param_sig: Some(param_sig),
             func: Box::new(func),
         });
         self.entries.len() - 1
@@ -330,6 +366,7 @@ impl NativeHost {
             self.handles.clone(),
         )
         .with_param_types(self.entries.iter().map(|e| e.params.clone()).collect())
+        .with_param_sigs(self.entries.iter().map(|e| e.param_sig.clone()).collect())
     }
 
     #[must_use]
@@ -361,7 +398,7 @@ impl NativeHost {
             // The return contract is the native's declared return type resolved for this module (v6); every heap
             // object a native returns was built by a typed constructor, so its type identity is frozen (O(1) check).
             match v.ty(ctx.view()) {
-                Ok(t) if t == expected => Ok(v),
+                Ok(t) if ctx.conforms(t, expected) => Ok(v),
                 Ok(found) => {
                     ctx.discard(v);
                     Err(NativeFailure::ReturnContract { expected, found })
@@ -953,6 +990,8 @@ fn format_nested(
         Value::Float(x) => buf.put(&format!("{x}"))?,
         Value::Bool(b) => buf.put(if *b { "true" } else { "false" })?,
         Value::Unit => buf.put("()")?,
+        // A weak reference prints opaquely and is never upgraded by printing.
+        Value::Weak(_) => buf.put("<weak>")?,
         // A handle is not printable (verified); defensively, a controlled failure.
         Value::Handle(h) => {
             return Err(NativeFailure::NotPrintable {
@@ -963,6 +1002,57 @@ fn format_nested(
             HObj::Str(s) => buf.put_quoted(s)?,
             // A cell is never printed (verified); defensively, a controlled failure.
             HObj::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
+            // Collections: `[e1, e2]`, `[k: v]` / `[:]`, `Set::of(e1)` / `Set::of()`, in insertion order.
+            // The format follows the object's kind; elements are values that render themselves, so no element type
+            // is needed. Each element is one more visited value (work) one level deeper (depth).
+            HObj::List { items, .. } => {
+                buf.put_char('[')?;
+                for (i, x) in items.as_slice().iter().enumerate() {
+                    if i > 0 {
+                        buf.put(", ")?;
+                    }
+                    format_nested(x, heap, type_defs, instances, depth + 1, work, buf)?;
+                }
+                buf.put_char(']')?;
+            }
+            HObj::Map(body) => {
+                let t = body.first().ok_or(NativeFailure::HeapIntegrity)?;
+                if t.live() == 0 {
+                    buf.put("[:]")?;
+                } else {
+                    buf.put_char('[')?;
+                    let mut pos = t.next_live(0);
+                    let mut first = true;
+                    while let Some(p) = pos {
+                        let e = t.entry(p).ok_or(NativeFailure::HeapIntegrity)?;
+                        if !first {
+                            buf.put(", ")?;
+                        }
+                        first = false;
+                        format_nested(&e.key, heap, type_defs, instances, depth + 1, work, buf)?;
+                        buf.put(": ")?;
+                        format_nested(&e.value, heap, type_defs, instances, depth + 1, work, buf)?;
+                        pos = t.next_live(p + 1);
+                    }
+                    buf.put_char(']')?;
+                }
+            }
+            HObj::Set(body) => {
+                let t = body.first().ok_or(NativeFailure::HeapIntegrity)?;
+                buf.put("Set::of(")?;
+                let mut pos = t.next_live(0);
+                let mut first = true;
+                while let Some(p) = pos {
+                    let e = t.entry(p).ok_or(NativeFailure::HeapIntegrity)?;
+                    if !first {
+                        buf.put(", ")?;
+                    }
+                    first = false;
+                    format_nested(e, heap, type_defs, instances, depth + 1, work, buf)?;
+                    pos = t.next_live(p + 1);
+                }
+                buf.put_char(')')?;
+            }
             // A nested `Error` renders as `Error(…)`, precharged against the same per-call work.
             HObj::Error(e) => {
                 buf.precharge_error(e, work)?;
@@ -1139,6 +1229,23 @@ fn render_closed_arg(
                     }
                     buf.put_char('>')?;
                 }
+            }
+            // A collection type renders as `List<E>`, `Map<K, V>`, `Set<T>`, `Weak<T>`.
+            Some(ClosedEntry::Coll(c)) => {
+                buf.put(match c.ctor {
+                    pura_bytecode::CollCtor::List => "List",
+                    pura_bytecode::CollCtor::Map => "Map",
+                    pura_bytecode::CollCtor::Set => "Set",
+                    pura_bytecode::CollCtor::Weak => "Weak",
+                })?;
+                buf.put_char('<')?;
+                for (i, x) in c.args.iter().enumerate() {
+                    if i > 0 {
+                        buf.put(", ")?;
+                    }
+                    render_closed_arg(x, type_defs, entries, depth + 1, work, buf)?;
+                }
+                buf.put_char('>')?;
             }
             None => {
                 return Err(NativeFailure::NotPrintable {

@@ -1,0 +1,2 @@
+fn count(m: Map<String, Int>) -> Int { return m.len() }
+fn main() { print(count(["a": 1, "b": 2])) }

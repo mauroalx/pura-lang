@@ -26,6 +26,8 @@ authors = ["mauroalx"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"          # M0: no unsafe (MILESTONE_0 §17)
+# `pura_bench`: set only when building measurement binaries (test-only path counters are compiled out).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(pura_bench)"] }
 
 [workspace.lints.clippy]
 all = "warn"

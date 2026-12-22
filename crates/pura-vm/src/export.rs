@@ -138,6 +138,9 @@ impl Walk<'_> {
             Value::Bool(x) => EVal::Bool(*x),
             Value::Unit => EVal::Unit,
             Value::Handle(h) => EVal::Handle(*h),
+            // Collections and weak references are not exported in A5 (no exported form; fail closed, like a
+            // collection object below).
+            Value::Weak(_) => return Err(VmError::HeapIntegrity),
             Value::Func(f) => EVal::Func {
                 func: f.func,
                 sig: f.sig,
@@ -198,6 +201,8 @@ pub(crate) fn export(v: &Value, heap: &Heap, tenvs: &TypeEnvs) -> Result<Exporte
                 fields: w.vals(fields)?,
             },
             HObj::Cell(c) => ENode::Cell(w.val(c)?),
+            // Collections cannot be created by a program yet (no instruction builds one); fail closed.
+            HObj::List { .. } | HObj::Map(_) | HObj::Set(_) => return Err(VmError::HeapIntegrity),
             HObj::Closure {
                 func,
                 sig,

@@ -275,7 +275,8 @@ fn main() {
         NativeHost::conformance()
     } else {
         NativeHost::standard()
-    };
+    }
+    .with_collections();
     let registry = host.registry();
     println!(
         "{{\"type\":\"header\",\"dir\":{:?},\"iters\":{},\"warmup\":{},\"step_policy\":\"{}\",\"conformance\":{},\"stages\":\"{}\",\"peak_reset_supported\":{},\"modules\":{},\"source_bytes\":{}}}",

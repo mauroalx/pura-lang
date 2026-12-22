@@ -36,12 +36,13 @@ pub use encode::{
 
 pub mod verify;
 pub use verify::{
-    first_generic_construct, verify, verify_with_limits, HandleTypeSig, NativeArity,
-    NativeRegistry, NativeRet, NativeSig, TypeResolver, ValTy, Verified, VerifyError, VerifyLimits,
-    VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_CLEANUP_DEPTH,
-    MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, MAX_SUPPORTED_FIXPOINT_WORK,
-    MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, MAX_SUPPORTED_GENERIC_METADATA_BYTES,
-    MAX_SUPPORTED_STATE_ENTRIES, MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+    first_generic_construct, verify, verify_with_limits, HandleTypeSig, NTy, NativeArity,
+    NativeRegistry, NativeRet, NativeSig, ParamSig, TypeResolver, ValTy, Verified, VerifyError,
+    VerifyLimits, VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK,
+    MAX_SUPPORTED_CLEANUP_DEPTH, MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
+    MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_FUNCTION_INSTANTIATIONS,
+    MAX_SUPPORTED_GENERIC_METADATA_BYTES, MAX_SUPPORTED_STATE_ENTRIES,
+    MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
     MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
 mod function_free;
@@ -95,8 +96,15 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// except the call's result register, until it is written again; the verifier rejects a read of an invalidated
 /// register ([`VerifyError::ReadAfterCallWindow`]). `CallNative` is unaffected. A v6 module may read such registers (v6
 /// copied the arguments and left the caller's window intact), so v6 is **not** reinterpreted: the active pipeline
-/// accepts **only v7** and rejects every earlier version (`UnsupportedVersion`); there is no dual runtime.
-pub const BYTECODE_FORMAT_VERSION: u16 = 7;
+/// is not reinterpreted.
+///
+/// **v8 (collections and weak references):** v7's layout, calling convention and instructions, plus the type tags
+/// `0x0C..=0x0F` (`List<E>`, `Map<K, V>`, `Set<T>`, `Weak<T>`; the argument count is implied by the tag), the closed
+/// type-table kind `0x02` (a collection or weak type), and opcodes 38–47 (`CollNew`, `CollExtend`, `IndexGet`,
+/// `IndexSet`, `Len`, `IterInit`, `IterNext`, `MakeWeak`, `Upgrade`, `CallNativeT`). Existing encodings are unchanged
+/// byte for byte. The active pipeline accepts **only v8** and rejects every earlier version (`UnsupportedVersion`);
+/// there is no dual runtime: a v7 module is recompiled.
+pub const BYTECODE_FORMAT_VERSION: u16 = 8;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -474,6 +482,159 @@ pub enum Instr {
         primary: Reg,
         secondary: Reg,
     },
+
+    // ---- Collections and weak references (bytecode v8; A5) ---------------------------------------------
+    /// `dst := ` a new, **empty** collection of type `ty` (opcode 38) whose storage for `reserve` entries is admitted
+    /// and allocated before anything else (the construction protocol: no element expression runs before it). Writes
+    /// `dst`.
+    CollNew { dst: Reg, ty: TypeRef, reserve: u32 },
+    /// Appends the register window `[base, base + w)` to the collection in `coll` (opcode 39): `w = count` for a list
+    /// or set, `2·count` for a map (key, value interleaved, key first); each entry is applied as a single insertion
+    /// (a map keeps the first position of a repeated key and takes the later value; a set ignores a later duplicate),
+    /// atomically: all `count ≥ 1` entries or none. Window registers keep their values (they are duplicated).
+    CollExtend { coll: Reg, base: Reg, count: u16 },
+    /// `dst := coll[key]` (opcode 40): a list element (`key: Int`, out of range → controlled error) or a map value
+    /// (absent key → controlled error). Writes `dst`.
+    IndexGet { dst: Reg, coll: Reg, key: Reg },
+    /// `coll[key] := src` (opcode 41): replaces a list element in range (not structural), or inserts or replaces a
+    /// map entry (structural when the key is new).
+    IndexSet { coll: Reg, key: Reg, src: Reg },
+    /// `dst := ` the number of entries of a list, map or set (opcode 42). Writes `dst` with an `Int`.
+    Len { dst: Reg, coll: Reg },
+    /// Starts an iteration over `coll` (opcode 43) in `mode` ([`IterMode`]): writes the hidden state window
+    /// `[state, state + 3)` (the collection, the position, the generation snapshot), readable only by
+    /// [`Instr::IterNext`].
+    IterInit {
+        state: Reg,
+        coll: Reg,
+        mode: IterMode,
+    },
+    /// Advances the iteration in `state` (opcode 44): writes the next value into `dst` (and the second value of an
+    /// enumerate or entries iteration into `dst2`) and falls through, or, at the end, releases the state and jumps
+    /// to `exit`. A structural change of the collection since `IterInit` is a controlled error.
+    IterNext {
+        state: Reg,
+        dst: Reg,
+        dst2: Option<Reg>,
+        exit: CodeOffset,
+    },
+    /// `dst := ` a weak reference to the collection in `src` (opcode 45). Owns no count.
+    MakeWeak { dst: Reg, src: Reg },
+    /// `dst := ` `Some(collection)` if the weak reference in `src` still names a live object, else `None`
+    /// (opcode 46). `ty` names the `Option` instance of the result.
+    Upgrade { dst: Reg, src: Reg, ty: TypeRef },
+    /// Call a generic native whose return type depends on its arguments (opcode 47): as [`Instr::CallNative`],
+    /// with `ret` declaring the return type at this site (checked by the verifier against the native's parametric
+    /// signature, never trusted).
+    CallNativeT {
+        native: NativeIdx,
+        base: Reg,
+        argc: u16,
+        dst: Reg,
+        ret: TypeRef,
+    },
+}
+
+/// The view an iteration yields (bytecode v8). Wire values `0..=4`; any other is rejected at decode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum IterMode {
+    /// List or set elements.
+    Elements,
+    /// List `(index, element)` pairs.
+    Enumerate,
+    /// Map keys.
+    Keys,
+    /// Map values.
+    Values,
+    /// Map `(key, value)` pairs.
+    Entries,
+}
+
+impl IterMode {
+    /// The wire byte.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            IterMode::Elements => 0,
+            IterMode::Enumerate => 1,
+            IterMode::Keys => 2,
+            IterMode::Values => 3,
+            IterMode::Entries => 4,
+        }
+    }
+
+    /// The mode for a wire byte, or `None`.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<IterMode> {
+        Some(match b {
+            0 => IterMode::Elements,
+            1 => IterMode::Enumerate,
+            2 => IterMode::Keys,
+            3 => IterMode::Values,
+            4 => IterMode::Entries,
+            _ => return None,
+        })
+    }
+
+    /// Whether the iteration yields two values per step.
+    #[must_use]
+    pub const fn yields_pair(self) -> bool {
+        matches!(self, IterMode::Enumerate | IterMode::Entries)
+    }
+}
+
+/// A built-in collection type constructor (bytecode v8). Its argument count is fixed by the constructor (and by its
+/// wire tag), so an arity mismatch is unrepresentable.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum CollCtor {
+    /// `List<E>`.
+    List,
+    /// `Map<K, V>`.
+    Map,
+    /// `Set<T>`.
+    Set,
+    /// `Weak<T>` (`T` a list, map or set type).
+    Weak,
+}
+
+impl CollCtor {
+    /// The fixed number of type arguments.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            CollCtor::Map => 2,
+            CollCtor::List | CollCtor::Set | CollCtor::Weak => 1,
+        }
+    }
+
+    /// The constructor's index `0..=3` (the closed-entry byte; the open tag is `0x0C + index`).
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            CollCtor::List => 0,
+            CollCtor::Map => 1,
+            CollCtor::Set => 2,
+            CollCtor::Weak => 3,
+        }
+    }
+
+    /// The constructor for an index `0..=3`, or `None`.
+    #[must_use]
+    pub const fn from_index(b: u8) -> Option<CollCtor> {
+        Some(match b {
+            0 => CollCtor::List,
+            1 => CollCtor::Map,
+            2 => CollCtor::Set,
+            3 => CollCtor::Weak,
+            _ => return None,
+        })
+    }
+
+    /// Whether values of this type are collections (not weak references).
+    #[must_use]
+    pub const fn is_collection(self) -> bool {
+        !matches!(self, CollCtor::Weak)
+    }
 }
 
 // ---- Module / function model -----------------------------------------------------------
@@ -694,6 +855,9 @@ pub enum TypeExpr {
         params: Vec<TypeExpr>,
         ret: Box<TypeExpr>,
     },
+    /// A built-in collection or weak type (format v8): `args.len() == ctor.arity()` (the wire tag implies the count;
+    /// the decoder never reads one). It adds one nesting level, shared with `App`, for the depth limit.
+    Coll { ctor: CollCtor, args: Vec<TypeExpr> },
 }
 
 /// A **closed, canonical** argument of a [`ClosedEntry`] (format v5): a primitive, or a reference to a
@@ -737,6 +901,16 @@ pub struct FuncTypeEntry {
 pub enum ClosedEntry {
     Instance(InstanceEntry),
     Func(FuncTypeEntry),
+    /// A closed collection or weak type (format v8, kind `0x02`): `args.len() == ctor.arity()`.
+    Coll(CollEntry),
+}
+
+/// A closed built-in collection or weak type (an entry of the closed type table, format v8).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CollEntry {
+    pub ctor: CollCtor,
+    /// Ordered closed arguments (`len == ctor.arity()`).
+    pub args: Vec<ClosedArg>,
 }
 
 impl ClosedEntry {
@@ -745,7 +919,7 @@ impl ClosedEntry {
     pub fn as_instance(&self) -> Option<&InstanceEntry> {
         match self {
             ClosedEntry::Instance(e) => Some(e),
-            ClosedEntry::Func(_) => None,
+            ClosedEntry::Func(_) | ClosedEntry::Coll(_) => None,
         }
     }
 
@@ -754,7 +928,16 @@ impl ClosedEntry {
     pub fn as_func(&self) -> Option<&FuncTypeEntry> {
         match self {
             ClosedEntry::Func(f) => Some(f),
-            ClosedEntry::Instance(_) => None,
+            ClosedEntry::Instance(_) | ClosedEntry::Coll(_) => None,
+        }
+    }
+
+    /// The collection-type view (format v8), or `None`.
+    #[must_use]
+    pub fn as_coll(&self) -> Option<&CollEntry> {
+        match self {
+            ClosedEntry::Coll(c) => Some(c),
+            ClosedEntry::Instance(_) | ClosedEntry::Func(_) => None,
         }
     }
 
@@ -764,6 +947,7 @@ impl ClosedEntry {
         let (a, r): (&[ClosedArg], Option<&ClosedArg>) = match self {
             ClosedEntry::Instance(e) => (&e.args, None),
             ClosedEntry::Func(f) => (&f.params, Some(&f.ret)),
+            ClosedEntry::Coll(c) => (&c.args, None),
         };
         a.iter().chain(r)
     }
@@ -772,6 +956,12 @@ impl ClosedEntry {
 impl From<InstanceEntry> for ClosedEntry {
     fn from(e: InstanceEntry) -> Self {
         ClosedEntry::Instance(e)
+    }
+}
+
+impl From<CollEntry> for ClosedEntry {
+    fn from(c: CollEntry) -> Self {
+        ClosedEntry::Coll(c)
     }
 }
 
@@ -1121,11 +1311,11 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v7 (v6's layout and instruction set; overlapping call windows). Historical identities are
+        // Current format is v8 (v7's layout and instruction set plus the collection forms). Historical identities are
         // preserved in the Git history of this test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 7);
-        assert_eq!(BytecodeModule::new().format_version, 7);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 8);
+        assert_eq!(BytecodeModule::new().format_version, 8);
     }
 
     #[test]

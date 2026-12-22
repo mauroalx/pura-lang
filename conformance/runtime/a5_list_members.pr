@@ -1,0 +1,11 @@
+fn main() {
+    let xs: List<Int> = [3, 1, 2]
+    xs.push(4)
+    print(xs, xs.len(), xs.is_empty())
+    print(xs.remove(0), xs)
+    print(xs.get(0), xs.get(9), xs[2])
+    xs[0] = 7
+    let ys = xs.clone()
+    ys.clear()
+    print(xs, ys, ys.is_empty(), xs == [7, 2, 4], xs != ys)
+}

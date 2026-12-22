@@ -25,14 +25,14 @@ use pura_ast::{
 };
 use pura_bytecode::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
-    CodeOffset, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind,
-    InstanceEntry, Instr, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    CodeOffset, CollCtor, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk,
+    FunctionKind, InstanceEntry, Instr, IterMode, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
 use pura_sema::{
-    Callable, ClosedTypeRef, ClosureInfo, FieldTy, FuncTypeData, FuncValueRef, GenericBase,
-    GenericFuncDef, OpenAppData, SemanticModel, SymbolId, Ty,
+    Callable, ClosedTypeRef, ClosureInfo, CollKind, CollOp, FieldTy, FuncTypeData, FuncValueRef,
+    GenericBase, GenericFuncDef, OpenAppData, SemanticModel, SymbolId, Ty,
 };
 use pura_span::Span;
 
@@ -40,6 +40,30 @@ use crate::source_map::{FunctionSpans, SourceMap};
 use crate::{cmp_op, codes, num_op, ConstValues};
 
 /// The primitive leaf a primitive semantic type denotes.
+/// The bytecode constructor of a prelude collection kind.
+fn coll_ctor(k: CollKind) -> CollCtor {
+    match k {
+        CollKind::List => CollCtor::List,
+        CollKind::Map => CollCtor::Map,
+        CollKind::Set => CollCtor::Set,
+        CollKind::Weak => CollCtor::Weak,
+    }
+}
+
+/// The type expression of an application of `base` to `args`: a collection application is `Coll`, any other `App`.
+fn app_expr(base: GenericBase, args: Vec<TypeExpr>, base_idx: u32) -> TypeExpr {
+    match base {
+        GenericBase::Coll(k) => TypeExpr::Coll {
+            ctor: coll_ctor(k),
+            args,
+        },
+        _ => TypeExpr::App {
+            base: base_idx,
+            args,
+        },
+    }
+}
+
 fn prim_of(ty: Ty) -> Option<PrimTy> {
     match ty {
         Ty::Unit => Some(PrimTy::Unit),
@@ -438,9 +462,11 @@ impl<'a> TypeMap<'a> {
         self.records + self.enums
     }
 
-    /// The type-definition index of a generic base.
+    /// The type-definition index of a generic base (a collection has no definition: its applications are built by
+    /// [`coll_ctor`] as `TypeExpr::Coll`; the index past the table makes any misuse fail verification).
     fn base_idx(&self, b: GenericBase) -> u32 {
         match b {
+            GenericBase::Coll(_) => u32::MAX,
             GenericBase::Record(g) => self.records + self.enums + g,
             // A definition that is not emitted is never the base of an emitted type (every such type marks its base
             // as emitted); an index past the table makes any violation fail verification instead of aliasing.
@@ -498,10 +524,7 @@ impl<'a> TypeMap<'a> {
                 for a in &d.args {
                     args.push(self.build_ty_expr(*a, open_apps)?);
                 }
-                Some(TypeExpr::App {
-                    base: self.base_idx(d.base),
-                    args,
-                })
+                Some(app_expr(d.base, args, self.base_idx(d.base)))
             }
             Ty::Func(f) => {
                 let d = self.model.func_types().get(f as usize)?;
@@ -522,10 +545,7 @@ impl<'a> TypeMap<'a> {
                 for a in &d.args {
                     args.push(self.build_ty_expr(*a, open_apps)?);
                 }
-                Some(TypeExpr::App {
-                    base: self.base_idx(d.base),
-                    args,
-                })
+                Some(app_expr(d.base, args, self.base_idx(d.base)))
             }
             Ty::OpenFunc(j) => {
                 let d = open_apps.funcs.get(j as usize)?;
@@ -563,10 +583,7 @@ impl<'a> TypeMap<'a> {
                 for x in xs {
                     args.push(self.build_field_expr(x)?);
                 }
-                Some(TypeExpr::App {
-                    base: self.base_idx(*b),
-                    args,
-                })
+                Some(app_expr(*b, args, self.base_idx(*b)))
             }
             FieldTy::Func(ps, r) => {
                 let mut params = Vec::with_capacity(ps.len());
@@ -664,8 +681,9 @@ fn closed_entry_nodes(e: &ClosedEntry) -> u64 {
     match e {
         // A serialized instance charges no L5 node (the v4 rule; it is bounded by L3 and L10).
         ClosedEntry::Instance(_) => 0,
-        // A function type charges `1 + p` (`p` = primitive parameters and return).
-        ClosedEntry::Func(_) => {
+        // A function type charges `1 + p` (`p` = primitive parameters and return); a collection type (format v8) the
+        // same with its arguments.
+        ClosedEntry::Func(_) | ClosedEntry::Coll(_) => {
             1 + e.args().filter(|a| matches!(a, ClosedArg::Prim(_))).count() as u64
         }
     }
@@ -928,10 +946,16 @@ pub(crate) fn lower_units_with_budgets(
                     .iter()
                     .map(|a| arg(*a))
                     .collect::<Option<Vec<_>>>()?;
-                Some(ClosedEntry::Instance(InstanceEntry {
-                    base: tm.base_idx(inst.base),
-                    args,
-                }))
+                Some(match inst.base {
+                    GenericBase::Coll(k) => ClosedEntry::Coll(pura_bytecode::CollEntry {
+                        ctor: coll_ctor(k),
+                        args,
+                    }),
+                    b => ClosedEntry::Instance(InstanceEntry {
+                        base: tm.base_idx(b),
+                        args,
+                    }),
+                })
             }),
             ClosedTypeRef::Func(f) => model.func_types().get(f as usize).and_then(|ft| {
                 let params = ft
@@ -1153,6 +1177,17 @@ struct Lowerer<'a> {
     /// The declared return type of the function or closure being lowered, once a cleanup entry recorded it (needed to
     /// build the `Err` of an exit that a fallible cleanup turned into an error).
     fn_ret: Option<Ty>,
+    /// The enclosing `while`/`for` loops of the body being lowered, innermost last (`break`/`continue` targets).
+    loops: Vec<LoopCtx>,
+}
+
+/// A loop being lowered: where `continue` goes, the `break` jumps to patch to its end, how many cleanup entries were
+/// registered outside it (a `break`/`continue` runs the ones above), and a `for` loop's iteration-state register.
+struct LoopCtx {
+    continue_target: CodeOffset,
+    breaks: Vec<usize>,
+    cleanup_floor: usize,
+    state: Option<Reg>,
 }
 
 /// The body of a closure-body function: a closure literal's block, or a `defer` body.
@@ -1199,6 +1234,7 @@ impl<'a> Lowerer<'a> {
             closure_charges: Charges::default(),
             cleanup: Vec::new(),
             fn_ret: None,
+            loops: Vec::new(),
         }
     }
 
@@ -1305,7 +1341,9 @@ impl<'a> Lowerer<'a> {
             return;
         }
         match &mut self.code[idx] {
-            Instr::Jump { target: t } | Instr::JumpIfFalse { target: t, .. } => *t = target,
+            Instr::Jump { target: t }
+            | Instr::JumpIfFalse { target: t, .. }
+            | Instr::IterNext { exit: t, .. } => *t = target,
             _ => unreachable!("patch target is not a jump"),
         }
         if target.0 as usize == self.code.len() {
@@ -1456,7 +1494,7 @@ impl<'a> Lowerer<'a> {
                     let def = self.model.generic_records().get(g as usize)?;
                     Some((def.fields().len(), def.field_position(name)))
                 }
-                GenericBase::Enum(_) => None,
+                GenericBase::Enum(_) | GenericBase::Coll(_) => None,
             },
         }
     }
@@ -1481,7 +1519,7 @@ impl<'a> Lowerer<'a> {
                     .generic_enums()
                     .get(g as usize)?
                     .variant_position(name),
-                GenericBase::Record(_) => None,
+                GenericBase::Record(_) | GenericBase::Coll(_) => None,
             },
         }?;
         u16::try_from(position).ok()
@@ -1841,6 +1879,14 @@ impl<'a> Lowerer<'a> {
                 value,
                 span,
             } => self.lower_set_field(target, value, *span),
+            Stmt::SetIndex {
+                target,
+                value,
+                span,
+            } => self.lower_set_index(target, value, *span),
+            Stmt::For(f) => self.lower_for(f),
+            Stmt::Break { span } => self.lower_break_continue(true, *span),
+            Stmt::Continue { span } => self.lower_break_continue(false, *span),
             Stmt::Return { value, span } => {
                 let (src, ty) = match value {
                     Some(e) => (Some(self.lower_expr(e)?), self.model.expr_type(e.id())?),
@@ -2001,12 +2047,341 @@ impl<'a> Lowerer<'a> {
         let loop_start = self.here();
         let rc = self.lower_expr(cond)?;
         let jf = self.emit_jump_if_false(rc, span);
-        self.lower_block(body)?;
+        self.loops.push(LoopCtx {
+            continue_target: loop_start,
+            breaks: Vec::new(),
+            cleanup_floor: self.cleanup.iter().map(Vec::len).sum(),
+            state: None,
+        });
+        let body_ok = self.lower_block(body);
+        let ctx = self.loops.pop()?;
+        body_ok?;
         // The back edge is a synthetic jump: attribute it to the `while` statement.
         self.emit(Instr::Jump { target: loop_start }, span);
         let end = self.here();
         self.patch(jf, end);
+        for b in ctx.breaks {
+            self.patch(b, end);
+        }
         self.hoisted.truncate(mark);
+        Some(())
+    }
+
+    /// Lowers a `for` loop (A5): the collection is evaluated once (a view's receiver for `enumerate`/`keys`/`values`/
+    /// `entries`), `IterInit` fills three dedicated state registers that only `IterNext` reads, and each iteration
+    /// steps into the binding registers or leaves at the end (which releases the state). `continue` jumps to the
+    /// step; `break` releases the hidden reference by overwriting the state's collection register, then jumps to the
+    /// end; `return`, `?` and errors release it with the frame.
+    fn lower_for(&mut self, f: &pura_ast::ForStmt) -> Option<()> {
+        let fl = self.model.for_loop(f.id)?;
+        let coll_expr: &Expr = if fl.view {
+            match &f.iterable {
+                Expr::Apply { callee, .. } => match &**callee {
+                    Expr::Field { base, .. } => base,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        } else {
+            &f.iterable
+        };
+        let mark = self.hoisted.len();
+        if self.hoist {
+            for c in loop_constants(&f.iterable, &f.body) {
+                if self.hoisted.iter().any(|(h, _)| *h == c) {
+                    continue;
+                }
+                let r = self.alloc_local();
+                let k = self.pool.intern(c.clone());
+                self.emit(Instr::LoadConst { dst: r, k }, f.span);
+                self.hoisted.push((c, r));
+                self.nest_loaded_constants = true;
+            }
+        }
+        let rc = self.lower_expr(coll_expr)?;
+        let state = self.alloc_local();
+        self.alloc_local();
+        self.alloc_local();
+        let mode = match fl.kind {
+            pura_sema::IterKind::Elements => IterMode::Elements,
+            pura_sema::IterKind::Enumerate => IterMode::Enumerate,
+            pura_sema::IterKind::Keys => IterMode::Keys,
+            pura_sema::IterKind::Values => IterMode::Values,
+            pura_sema::IterKind::Entries => IterMode::Entries,
+        };
+        self.emit(
+            Instr::IterInit {
+                state,
+                coll: rc,
+                mode,
+            },
+            f.span,
+        );
+        // The binding registers (a captured binding lives in a fresh cell per iteration).
+        let mut binds: Vec<(pura_ast::NodeId, Reg, Option<Reg>)> = Vec::new();
+        for b in std::iter::once(&f.first).chain(f.second.as_ref()) {
+            let sym = self.model.decl_symbol(b.id)?;
+            let raw = self.alloc_local();
+            let cell = if self.model.is_cell(sym) {
+                let c = self.alloc_local();
+                self.reg_of.insert(sym, c);
+                Some(c)
+            } else {
+                self.reg_of.insert(sym, raw);
+                None
+            };
+            binds.push((b.id, raw, cell));
+        }
+        let top = self.here();
+        let step = self.code.len();
+        self.emit(
+            Instr::IterNext {
+                state,
+                dst: binds[0].1,
+                dst2: binds.get(1).map(|b| b.1),
+                exit: CodeOffset(0),
+            },
+            f.span,
+        );
+        for &(id, raw, cell) in &binds {
+            if let Some(c) = cell {
+                let sym = self.model.decl_symbol(id)?;
+                let ty = self.cell_type_ref(self.model.symbol(sym).ty)?;
+                self.emit(
+                    Instr::CellNew {
+                        dst: c,
+                        src: raw,
+                        ty,
+                    },
+                    f.span,
+                );
+            }
+        }
+        self.loops.push(LoopCtx {
+            continue_target: top,
+            breaks: Vec::new(),
+            cleanup_floor: self.cleanup.iter().map(Vec::len).sum(),
+            state: Some(state),
+        });
+        let body_ok = self.lower_block(&f.body);
+        let ctx = self.loops.pop()?;
+        body_ok?;
+        self.emit(Instr::Jump { target: top }, f.span);
+        let end = self.here();
+        self.patch(step, end);
+        for b in ctx.breaks {
+            self.patch(b, end);
+        }
+        self.hoisted.truncate(mark);
+        Some(())
+    }
+
+    /// Lowers `break`/`continue`: the cleanups registered inside the loop run first (as on any scope exit), then a
+    /// `break` out of a `for` overwrites the iteration state's collection register (releasing the hidden strong
+    /// reference) and jumps to the loop's end; a `continue` jumps to the loop's step or condition.
+    fn lower_break_continue(&mut self, is_break: bool, span: Span) -> Option<()> {
+        let (floor, state, target) = {
+            let ctx = self.loops.last()?;
+            (ctx.cleanup_floor, ctx.state, ctx.continue_target)
+        };
+        let all: Vec<bool> = self.cleanup.iter().flatten().copied().collect();
+        if all.len() > floor {
+            self.emit_cleanup_exit(&all, floor, None, None, span)?;
+        }
+        if is_break {
+            if let Some(s) = state {
+                let k = self.pool.intern(Const::Unit);
+                self.emit(Instr::LoadConst { dst: s, k }, span);
+            }
+            let j = self.code.len();
+            self.emit(
+                Instr::Jump {
+                    target: CodeOffset(0),
+                },
+                span,
+            );
+            self.loops.last_mut()?.breaks.push(j);
+        } else {
+            self.emit(Instr::Jump { target }, span);
+        }
+        Some(())
+    }
+
+    /// The bytecode type operand of a value type (closed: its table entry; otherwise this function's open table).
+    fn value_type_ref(&mut self, ty: Ty) -> Option<TypeRef> {
+        self.cell_type_ref(ty)
+    }
+
+    /// Lowers a list literal or `Set::of(…)`: `CollNew` admits the storage for every element before any element is
+    /// evaluated, then each element is evaluated and inserted in order (its checks complete before the next element
+    /// is evaluated).
+    fn lower_seq_construction(&mut self, ty: Ty, elems: &[Expr], span: Span) -> Option<Reg> {
+        let tr = self.value_type_ref(ty)?;
+        let reserve = u32::try_from(elems.len()).ok()?;
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::CollNew {
+                dst,
+                ty: tr,
+                reserve,
+            },
+            span,
+        );
+        for x in elems {
+            let mark = self.temp_top;
+            let r = self.lower_expr(x)?;
+            self.emit(
+                Instr::CollExtend {
+                    coll: dst,
+                    base: r,
+                    count: 1,
+                },
+                x.span(),
+            );
+            self.temp_top = mark;
+        }
+        Some(dst)
+    }
+
+    /// Lowers a map literal: as [`FnLowerer::lower_seq_construction`], each entry's key then value evaluated into a
+    /// two-register window and inserted.
+    fn lower_map_lit(&mut self, ty: Ty, entries: &[pura_ast::MapEntry], span: Span) -> Option<Reg> {
+        let tr = self.value_type_ref(ty)?;
+        let reserve = u32::try_from(entries.len()).ok()?;
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::CollNew {
+                dst,
+                ty: tr,
+                reserve,
+            },
+            span,
+        );
+        for en in entries {
+            let base = self.temp_top;
+            self.temp_top = base + 2;
+            self.bump_max();
+            let rk = self.lower_expr(&en.key)?;
+            self.move_into_local(Reg(base), rk, en.key.span());
+            self.temp_top = base + 2;
+            self.bump_max();
+            let rv = self.lower_expr(&en.value)?;
+            self.move_into_local(Reg(base + 1), rv, en.value.span());
+            self.emit(
+                Instr::CollExtend {
+                    coll: dst,
+                    base: Reg(base),
+                    count: 1,
+                },
+                en.key.span().to(en.value.span()),
+            );
+            self.temp_top = base;
+        }
+        Some(dst)
+    }
+
+    /// Lowers a collection native call: the receiver (if any) and the arguments into one window, then `CallNativeT`
+    /// with the call's result type declared.
+    fn lower_coll_native(
+        &mut self,
+        id: pura_ast::NodeId,
+        k: u16,
+        recv: Option<&Expr>,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
+        let ret_ty = self.model.expr_type(id)?;
+        let ret = self.value_type_ref(ret_ty)?;
+        let all: Vec<&Expr> = recv.into_iter().chain(args.iter()).collect();
+        let argc = u16::try_from(all.len()).ok()?;
+        let base = self.temp_top;
+        for (i, a) in all.iter().enumerate() {
+            self.temp_top = base + u32::from(argc);
+            self.bump_max();
+            let r = self.lower_expr(a)?;
+            self.move_into_local(Reg(base + i as u32), r, a.span());
+        }
+        self.temp_top = base;
+        let dst = self.alloc_temp();
+        self.emit(
+            Instr::CallNativeT {
+                native: NativeIdx(self.model.coll_native_index(k)),
+                base: Reg(base),
+                argc,
+                dst,
+                ret,
+            },
+            span,
+        );
+        Some(dst)
+    }
+
+    /// Lowers a resolved collection operation at node `id` (a member call, an associated-function path or `weak`).
+    fn lower_coll_op(
+        &mut self,
+        id: pura_ast::NodeId,
+        op: CollOp,
+        recv: Option<&Expr>,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
+        match op {
+            CollOp::Native(k) => self.lower_coll_native(id, k, recv, args, span),
+            CollOp::Len => {
+                let r = self.lower_expr(recv?)?;
+                let dst = self.alloc_temp();
+                self.emit(Instr::Len { dst, coll: r }, span);
+                Some(dst)
+            }
+            CollOp::Upgrade => {
+                let r = self.lower_expr(recv?)?;
+                let ty = self.value_type_ref(self.model.expr_type(id)?)?;
+                let dst = self.alloc_temp();
+                self.emit(Instr::Upgrade { dst, src: r, ty }, span);
+                Some(dst)
+            }
+            CollOp::MakeWeak => {
+                let r = self.lower_expr(args.first()?)?;
+                let dst = self.alloc_temp();
+                self.emit(Instr::MakeWeak { dst, src: r }, span);
+                Some(dst)
+            }
+            CollOp::New => {
+                let ty = self.value_type_ref(self.model.expr_type(id)?)?;
+                let dst = self.alloc_temp();
+                self.emit(
+                    Instr::CollNew {
+                        dst,
+                        ty,
+                        reserve: 0,
+                    },
+                    span,
+                );
+                Some(dst)
+            }
+            CollOp::Of => {
+                let ty = self.model.expr_type(id)?;
+                self.lower_seq_construction(ty, args, span)
+            }
+        }
+    }
+
+    /// Lowers `receiver[index] = value`: receiver, index, value, then the write.
+    fn lower_set_index(&mut self, target: &Expr, value: &Expr, span: Span) -> Option<()> {
+        let Expr::Index { base, index, .. } = target else {
+            return None;
+        };
+        let rc = self.lower_expr(base)?;
+        let rk = self.lower_expr(index)?;
+        let rv = self.lower_expr(value)?;
+        self.emit(
+            Instr::IndexSet {
+                coll: rc,
+                key: rk,
+                src: rv,
+            },
+            span,
+        );
         Some(())
     }
 
@@ -2019,6 +2394,48 @@ impl<'a> Lowerer<'a> {
             return self.lower_spine(e);
         }
         match e {
+            Expr::ListLit { id, elems, span } => {
+                let ty = self.model.expr_type(*id)?;
+                self.lower_seq_construction(ty, elems, *span)
+            }
+            Expr::MapLit { id, entries, span } => {
+                let ty = self.model.expr_type(*id)?;
+                self.lower_map_lit(ty, entries, *span)
+            }
+            Expr::Index {
+                base, index, span, ..
+            } => {
+                let rc = self.lower_expr(base)?;
+                let rk = self.lower_expr(index)?;
+                let dst = self.alloc_temp();
+                self.emit(
+                    Instr::IndexGet {
+                        dst,
+                        coll: rc,
+                        key: rk,
+                    },
+                    *span,
+                );
+                Some(dst)
+            }
+            Expr::Apply {
+                id,
+                callee,
+                args,
+                span,
+            } if self.model.coll_op(*id).is_some() => {
+                let op = self.model.coll_op(*id)?;
+                let Expr::Field { base, .. } = &**callee else {
+                    return None;
+                };
+                self.lower_coll_op(*id, op, Some(base), args, *span)
+            }
+            Expr::Call { id, args, span, .. } | Expr::EnumCtor { id, args, span, .. }
+                if self.model.coll_op(*id).is_some() =>
+            {
+                let op = self.model.coll_op(*id)?;
+                self.lower_coll_op(*id, op, None, args, *span)
+            }
             Expr::Int { value, span, .. } => self.load_const(Const::Int(*value), *span),
             Expr::Float { value, span, .. } => {
                 self.load_const(Const::Float(FloatBits::from_f64(*value)), *span)
@@ -3211,6 +3628,11 @@ impl<'a> Lowerer<'a> {
                     Ty::Float => Instr::FloatCmp { op: cmp, dst, a, b },
                     Ty::Bool => Instr::BoolEq { ne, dst, a, b },
                     Ty::Str => Instr::StrEq { ne, dst, a, b },
+                    // A5: collections (structural, metered) and weak references (identity) compare through the
+                    // value-polymorphic opcode, which the verifier admits for them.
+                    Ty::Instance(_) if self.model.coll_parts(lty).is_some() => {
+                        Instr::ValueEq { ne, dst, a, b }
+                    }
                     // Composite structural equality (A1.2): the fallible, resource-bounded engine —
                     // for a concrete composite, generic instances included.
                     Ty::Record(_) | Ty::Enum(_) | Ty::Instance(_) => {
@@ -3363,6 +3785,10 @@ fn loop_constants(cond: &Expr, body: &Block) -> Vec<Const> {
                 }
                 Stmt::Return { value: Some(v), .. } => stack.push(Node::E(v)),
                 Stmt::Expr(e) => stack.push(Node::E(e)),
+                Stmt::SetIndex { target, value, .. } => {
+                    stack.push(Node::E(value));
+                    stack.push(Node::E(target));
+                }
                 // Nested loops load their own constants; the others hold no expression evaluated here.
                 _ => {}
             },
@@ -3395,6 +3821,17 @@ fn loop_constants(cond: &Expr, body: &Block) -> Vec<Const> {
                     }
                     Expr::RecordLit { fields, .. } => {
                         stack.extend(fields.iter().rev().map(|f| Node::E(&f.value)));
+                    }
+                    Expr::ListLit { elems, .. } => stack.extend(elems.iter().rev().map(Node::E)),
+                    Expr::MapLit { entries, .. } => {
+                        for en in entries.iter().rev() {
+                            stack.push(Node::E(&en.value));
+                            stack.push(Node::E(&en.key));
+                        }
+                    }
+                    Expr::Index { base, index, .. } => {
+                        stack.push(Node::E(index));
+                        stack.push(Node::E(base));
                     }
                     Expr::Match {
                         scrutinee, arms, ..

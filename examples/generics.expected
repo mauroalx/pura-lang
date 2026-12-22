@@ -1,0 +1,7 @@
+Pair { first: 1, second: "one" }
+Pair { first: "one", second: 1 }
+8
+pear
+some
+none
+Pair { first: Opt::Some(true), second: 2.5 }

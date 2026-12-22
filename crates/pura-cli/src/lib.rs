@@ -265,11 +265,13 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
     drop(diags);
 
     // Verification + execution. The host is the single source of native contracts.
+    // The collection member natives follow the catalog (their indices are the catalog length plus their position).
     let host = if options.conformance_catalog {
         NativeHost::conformance()
     } else {
         NativeHost::standard()
-    };
+    }
+    .with_collections();
     let registry = host.registry();
     let verified = match verify(&low.module, &registry) {
         Ok(v) => v,
@@ -691,6 +693,11 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
         | E::NotPrintable { func, pc, .. }
         | E::FormatLimitExceeded { func, pc }
         | E::EqLimitExceeded { func, pc }
+        | E::IndexOutOfBounds { func, pc, .. }
+        | E::KeyNotFound { func, pc }
+        | E::CollectionModifiedDuringIteration { func, pc }
+        | E::KeyWorkLimitExceeded { func, pc, .. }
+        | E::CollectionLengthExceeded { func, pc }
         | E::AcquisitionFailed { func, pc }
         | E::ResourceStale { func, pc }
         | E::ResourceTableExhausted { func, pc }

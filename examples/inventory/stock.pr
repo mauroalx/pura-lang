@@ -1,0 +1,28 @@
+// The stock module: items keyed by name.
+pub record Item { name: String, qty: Int }
+
+pub fn new_shelf() -> Map<String, Item> {
+    return [:]
+}
+
+pub fn add(shelf: Map<String, Item>, item: Item) {
+    shelf[item.name] = item
+}
+
+pub fn names(shelf: Map<String, Item>) -> List<String> {
+    let out: List<String> = []
+    for name in shelf.keys() {
+        out.push(name)
+    }
+    return out
+}
+
+pub fn missing(shelf: Map<String, Item>) -> List<String> {
+    let out: List<String> = []
+    for item in shelf.values() {
+        if item.qty == 0 {
+            out.push(item.name)
+        }
+    }
+    return out
+}

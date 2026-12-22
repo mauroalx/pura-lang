@@ -1,13 +1,14 @@
 # Bytecode Encoding and Decoding
 
-**Status:** IMPLEMENTED; the current format is **version 7** (EXPERIMENTAL). Crate: `pura-bytecode` (module
+**Status:** IMPLEMENTED; the current format is **version 8** (EXPERIMENTAL). Crate: `pura-bytecode` (module
 `encode`). The semantic **verifier** and **execution** by the VM are separate steps (`bytecode-verification.md`,
 `vm-runtime.md`). Spec: `MILESTONE_0.md` §7/§11.
 
 > **Format versions.** The sections *Format*, *Binary-format fixtures* and the fixture tests describe the
-> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 4**
-> (§ *Format version 4* below); versions 1–3 are rejected with `UnsupportedVersion`. The safe-decoding rules,
-> resource bounds, fallible encoder and limit layers apply unchanged to version 4.
+> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 8**
+> (§ *Format version 8* below, which builds on the layouts of versions 4–7 described after it); versions 1–7 are
+> rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible encoder and limit layers apply
+> unchanged to version 8.
 
 ## Objective
 
@@ -31,13 +32,53 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format version 7 (current)
+## Format version 8 (current)
+
+Version 8 extends version 7 (whose rules carry over unless stated here) for the built-in collections and weak
+references. Every encoding of version 7 is unchanged byte for byte; the additions are:
+
+1. **Header:** `format_version: u16 = 8`. Versions 1–7 are `UnsupportedVersion`; there is no dual decoder.
+2. **`TypeExpr` collection tags:** `0x0C` `List<E>`, `0x0D` `Map<K, V>`, `0x0E` `Set<T>`, `0x0F` `Weak<T>`. The tag
+   implies the argument count (1, 2, 1, 1), so no count is encoded and an arity mismatch cannot be represented; the
+   arguments follow as `TypeExpr`s. A collection node charges one L5 node and 1 byte of L10, and adds one nesting level
+   for L4 (shared with applications and function types), checked before its arguments are read. Tags `0x05`, `0x08`
+   and `≥ 0x10` remain `UnknownTypeExprTag`.
+3. **Closed type table:** kind `0x02` is a closed **collection or weak type**: a constructor byte (`0` `List`, `1`
+   `Map`, `2` `Set`, `3` `Weak`; any other value is `BadTag { what: "collection constructor" }`) followed by exactly
+   that constructor's number of closed arguments (a primitive, or `0x08` + `u32` naming an **earlier** entry, as for
+   the other kinds). The header charges 2 bytes of L10 and one L5 node before the arguments are read; each argument
+   is charged as read (primitive: 1 byte and one node; reference: 5 bytes). Whether a `Weak` entry names a list, map
+   or set entry, and the capability admissibility of the arguments, are checked by the verifier.
+4. **Instructions (opcodes 38–47).** Registers are `u32`, as everywhere; a `TypeRef` is encoded as in version 4
+   (`0x00` + `u32` closed-table id, or `0x01` + `u32` open-table entry).
+
+   | Opcode | Instruction | Operands, in wire order |
+   |---|---|---|
+   | 38 | `CollNew` | `dst`, `ty: TypeRef`, `reserve: u32` |
+   | 39 | `CollExtend` | `coll`, `base`, `count: u16` |
+   | 40 | `IndexGet` | `dst`, `coll`, `key` |
+   | 41 | `IndexSet` | `coll`, `key`, `src` |
+   | 42 | `Len` | `dst`, `coll` |
+   | 43 | `IterInit` | `state`, `coll`, `mode: u8` (`0` elements, `1` enumerate, `2` keys, `3` values, `4` entries; any other value is `BadTag`) |
+   | 44 | `IterNext` | `state`, `dst`, a flag byte (`0` no second destination, `1` followed by `dst2`; any other value is `BadTag`), `exit: u32` |
+   | 45 | `MakeWeak` | `dst`, `src` |
+   | 46 | `Upgrade` | `dst`, `src`, `ty: TypeRef` |
+   | 47 | `CallNativeT` | `native: u32`, `base`, `argc: u16`, `dst`, `ret: TypeRef` |
+
+   Opcodes `≥ 48` are `BadOpcode`. The decoder's same-module well-formedness pass does not resolve these operands:
+   the `TypeRef`s, the `IterNext` exit target, the window ranges and the native index are checked by the verifier
+   (`bytecode-verification.md`).
+
+The parametric signatures of the generic collection natives are part of the host's native registry, not of the
+encoded module; a module names those natives by index only.
+
+## Format version 7 (previous)
 
 Version 7 keeps version 6's byte layout and instruction set unchanged and changes only the calling convention: call
-windows overlap, so arguments are passed in place (`bytecode-instruction-set.md`, "Overlapping call windows"). The
-header carries `format_version: u16 = 7`; versions 1–6 are `UnsupportedVersion`. The decoder also admits the module's
-total instruction count against the supported module-wide cap (2^22) before allocating any function's code, and a host
-refusal of memory it needs is the controlled `StorageUnavailable` error.
+windows overlap, so arguments are passed in place (`bytecode-instruction-set.md`, "Overlapping call windows"). Its
+header carried `format_version: u16 = 7`. The decoder also admits the module's total instruction count against the
+supported module-wide cap (2^22) before allocating any function's code, and a host refusal of memory it needs is the
+controlled `StorageUnavailable` error; both rules carry over to version 8.
 
 ## Format version 6
 
@@ -252,8 +293,6 @@ are **ratified provisionally for M0** (revisable per milestone), and nothing her
 3; VM → layer 4. A successful `decode` means *structurally sound and within load limits*, **not**
 *admissible for execution* (that is the verifier) and **not** *safe to run unbounded* (that is the
 VM).
-
-## Well-formedness vs. the verifier (scope boundary)
 
 ## Well-formedness vs. the verifier (scope boundary)
 

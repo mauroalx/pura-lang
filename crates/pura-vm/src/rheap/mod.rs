@@ -27,11 +27,97 @@
 // Some items are exercised only by the unit tests.
 #![allow(dead_code)]
 
+mod accounted;
 mod handle;
 
+pub(crate) use accounted::{growth_target, Body, MAX_ELEMENTS};
+// The accounted buffer is the storage of resizable object bodies; no object kind uses it yet, only the tests.
+#[allow(unused_imports)]
+pub(crate) use accounted::AccountedBuf;
+#[cfg(test)]
+pub(crate) use accounted::NoCoverageCheck;
 #[cfg(test)]
 pub(crate) use handle::{lenient_scope, LenientScope};
-pub(crate) use handle::{Handle, Reservation};
+pub(crate) use handle::{ByteAdmission, Handle, Reservation, WeakRef};
+
+/// Proof that a capacity change was admitted and committed by the heap: only this module can construct it, and an
+/// accounted buffer changes its admitted capacity only when given one, so the stored charge of an object can change
+/// only together with the heap's byte count.
+///
+/// A token is bound to the admission or reservation it was issued for (it borrows it, so the admission can be neither
+/// cancelled nor installed while the token lives), and draws from that admission's single cumulative byte counter:
+/// every physical buffer allocation made with any token of the admission first draws its bytes and is refused if the
+/// total would exceed the admitted amount. Reissuing a token does not restore drawn bytes, and dropping storage before
+/// commit does not refund them. Only this module issues tokens, after checking the admission's heap identity.
+pub(crate) struct CapacityToken<'a> {
+    budget: Budget<'a>,
+}
+
+/// Where a token's bytes are drawn from.
+enum Budget<'a> {
+    /// The cumulative counter of an admission or reservation, shared by every token issued for it, so reissuing a
+    /// token never restores bytes already drawn.
+    Shared { drawn: &'a Cell<u64>, limit: u64 },
+    /// A heap-internal one-shot amount (a growth or shrink step the heap admitted itself; zero for installs).
+    Local(Cell<u64>),
+}
+
+impl CapacityToken<'_> {
+    /// A heap-internal token for one physical step of `budget` bytes.
+    fn with_budget(budget: u64) -> CapacityToken<'static> {
+        CapacityToken {
+            budget: Budget::Local(Cell::new(budget)),
+        }
+    }
+
+    /// Draws `bytes` from the token's budget, or refuses (drawing nothing). For an admission or reservation the
+    /// draw is cumulative over every token ever issued for it.
+    pub(crate) fn draw(&self, bytes: u64) -> Result<(), ()> {
+        match &self.budget {
+            Budget::Shared { drawn, limit } => {
+                let total = drawn
+                    .get()
+                    .checked_add(bytes)
+                    .filter(|t| t <= limit)
+                    .ok_or(())?;
+                drawn.set(total);
+            }
+            Budget::Local(left) => left.set(left.get().checked_sub(bytes).ok_or(())?),
+        }
+        Ok(())
+    }
+}
+
+/// The outcome of [`Heap::grow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grow {
+    /// The admitted capacity already holds the requested length; nothing changed.
+    Kept,
+    /// The admitted capacity grew from `from` to `to` elements; the heap's byte count grew by `(to − from) × e`.
+    Grown { from: u64, to: u64 },
+}
+
+/// The outcome of [`Heap::shrink`] (advisory: never an error).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shrink {
+    /// The shrink policy does not apply (capacity below 16, or more than a quarter in use); nothing changed.
+    NotNeeded,
+    /// The allocator refused the smaller storage; the old storage and every count are kept.
+    Refused,
+    /// The admitted capacity shrank from `from` to `to` elements, and the byte count by `(from − to) × e`.
+    Shrunk { from: u64, to: u64 },
+}
+
+/// The state of a weak reference's target, as seen by [`Heap::probe`] (which never latches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeakProbe {
+    /// The object the reference names is alive.
+    Live,
+    /// The object was destroyed (its slot is free, reused at a later generation, truncated or retired).
+    Dead,
+    /// The reference was made by another heap.
+    Foreign,
+}
 
 /// Storage-only teardown of one handle (its heap is being discarded): consumes it without touching any count. A
 /// misuse can only leak (never underflow, forge or duplicate), and it is used only by run teardown.
@@ -83,6 +169,16 @@ pub(crate) struct HeapStats {
     pub retired: u64,
     pub shrinks: u64,
     pub shrink_refusals: u64,
+    /// Accounted-buffer resizes, by outcome (path discrimination for tests and evidence).
+    pub buf_grows: u64,
+    pub buf_grow_byte_refusals: u64,
+    pub buf_grow_storage_refusals: u64,
+    pub buf_shrinks: u64,
+    /// Shrinks refused by the allocator.
+    pub buf_shrink_refusals: u64,
+    /// Shrinks refused because the new buffer did not fit beside the old one.
+    pub buf_shrink_byte_refusals: u64,
+    pub buf_releases: u64,
 }
 
 const NONE: u32 = u32::MAX;
@@ -281,6 +377,9 @@ pub(crate) struct Heap<P: Payload> {
     covered: usize,
     #[cfg(test)]
     fail_growth_step: Option<u8>,
+    /// Test seam: the next physical resize of an accounted buffer is refused (allocator-failure path).
+    #[cfg(test)]
+    fail_buf_physical: bool,
 }
 
 impl<P: Payload> Heap<P> {
@@ -304,6 +403,8 @@ impl<P: Payload> Heap<P> {
             covered: 0,
             #[cfg(test)]
             fail_growth_step: None,
+            #[cfg(test)]
+            fail_buf_physical: false,
         })
     }
 
@@ -351,6 +452,8 @@ impl<P: Payload> Heap<P> {
     /// Reserves one object slot and `bytes` payload bytes. Admission and all table growth happen here; a refusal
     /// changes nothing.
     pub(crate) fn reserve(&mut self, bytes: u64) -> Result<Reservation, HeapError> {
+        #[cfg(test)]
+        self.check_coverage("reserve");
         let objects = self
             .live
             .checked_add(self.reserved)
@@ -431,6 +534,22 @@ impl<P: Payload> Heap<P> {
     }
 
     /// Returns an unused reservation. A foreign reservation is an integrity fault and changes no count.
+    /// Test instrumentation: every live accounted buffer is covered by charged or reserved bytes. Checked at each
+    /// admission decision and after each cancel or unreserve (single-heap tests; see `accounted::COVERAGE_CHECK`).
+    #[cfg(test)]
+    fn check_coverage(&self, at: &str) {
+        if accounted::COVERAGE_CHECK.with(|c| c.get()) {
+            let live = accounted::LIVE_BUF_BYTES.with(|l| l.get());
+            let covered = self.bytes.saturating_add(self.reserved_bytes);
+            assert!(
+                live <= covered,
+                "{at}: live accounted storage {live} B exceeds charged + reserved {covered} B"
+            );
+        }
+    }
+
+    /// Returns an unused reservation. Contract: storage built with a token of `r` is committed (by `alloc`, which
+    /// consumes `r`) or dropped before `r` is returned (checked in test builds, as for `cancel`).
     pub(crate) fn unreserve(&mut self, r: Reservation) {
         let (brand, bytes) = r.parts();
         r.consume();
@@ -440,6 +559,8 @@ impl<P: Payload> Heap<P> {
         }
         self.reserved -= 1;
         self.reserved_bytes -= bytes;
+        #[cfg(test)]
+        self.check_coverage("unreserve");
     }
 
     /// Allocates `payload` into the slot guaranteed by `r`. Cannot fail for lack of storage. A foreign reservation, or
@@ -575,6 +696,10 @@ impl<P: Payload> Heap<P> {
         }
     }
 
+    // Inlined into its callers: out of line, the result is returned through memory as three 32-bit stores and a
+    // caller that reads two of them as one 64-bit load stalls on a blocked store-to-load forward (measured on every
+    // native call that duplicates a string argument).
+    #[inline(always)]
     pub(crate) fn dup(&mut self, h: &Handle) -> Result<Handle, HeapError> {
         let i = self.slot_of(h)?;
         let s = &mut self.slots[i];
@@ -656,6 +781,418 @@ impl<P: Payload> Heap<P> {
         }
     }
 
+    /// Grows the accounted buffer that `pick` selects inside the live object `h` so that it admits at least `need`
+    /// elements. Order, each step before any effect of the next:
+    ///
+    /// 1. `h` is resolved once (an invalid handle latches the fault: `Integrity`); `pick` must select a buffer, and
+    ///    `need` must not exceed [`MAX_ELEMENTS`] (the caller checks the structural length bound first); either
+    ///    violation is a latched `Integrity` fault with nothing changed.
+    /// 2. Logical admission: the first of the geometric candidates of [`growth_target`] whose new buffer fits while the
+    ///    old one is still charged (`bytes + reserved_bytes + c × e ≤ max_bytes`, checked arithmetic). None fits:
+    ///    `ByteLimit`, nothing changed.
+    /// 3. Physical allocation, fallible (`try_reserve_exact`): a refusal is `Storage`, nothing changed (the buffer is
+    ///    intact and nothing was charged); there is no retry with a smaller candidate.
+    /// 4. Commit: the buffer records the new admitted capacity (with the heap's [`CapacityToken`]) and the byte count
+    ///    moves by `(c − L) × e`, so the object's stored charge and the heap's byte count change together.
+    pub(crate) fn grow(
+        &mut self,
+        h: &Handle,
+        need: u64,
+        pick: impl FnOnce(&mut P) -> Option<&mut dyn Body>,
+    ) -> Result<Grow, HeapError> {
+        #[cfg(test)]
+        self.check_coverage("grow");
+        let i = self.slot_of(h)?;
+        let room = self.headroom();
+        #[cfg(test)]
+        let refuse_physical = std::mem::take(&mut self.fail_buf_physical);
+        #[cfg(not(test))]
+        let refuse_physical = false;
+        let bytes = self.bytes;
+        let payload = self.slots[i].payload.as_mut().expect("validated live slot");
+        let outcome = match pick(payload) {
+            None => Err(HeapError::Integrity),
+            Some(body) => {
+                let (l, e) = (body.admitted(), body.elem_bytes());
+                if need <= l {
+                    Ok(Grow::Kept)
+                } else if need > MAX_ELEMENTS {
+                    Err(HeapError::Integrity)
+                } else {
+                    match growth_target(l, need, e, room) {
+                        None => Err(HeapError::ByteLimit),
+                        Some(c) => {
+                            // `l × e` is part of `bytes` (it was admitted), and `c × e ≤ room ≤ max_bytes`.
+                            let next = l
+                                .checked_mul(e)
+                                .and_then(|old| bytes.checked_sub(old))
+                                .and_then(|b| c.checked_mul(e).and_then(|new| b.checked_add(new)));
+                            match next {
+                                None => Err(HeapError::Integrity),
+                                Some(next) => {
+                                    // The test seam stands in for an allocator refusal on the same path.
+                                    let token = CapacityToken::with_budget(c.saturating_mul(e));
+                                    let physical = if refuse_physical {
+                                        Err(())
+                                    } else {
+                                        body.try_reserve_physical(c, &token)
+                                    };
+                                    match physical {
+                                        Err(()) => Err(HeapError::Storage),
+                                        Ok(()) => {
+                                            body.set_admitted(c, &token);
+                                            Ok((Grow::Grown { from: l, to: c }, next))
+                                        }
+                                    }
+                                }
+                            }
+                            .map(|(g, next)| {
+                                self.bytes = next;
+                                g
+                            })
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok(Grow::Grown { .. }) => self.stats.buf_grows += 1,
+            Err(HeapError::ByteLimit) => self.stats.buf_grow_byte_refusals += 1,
+            Err(HeapError::Storage) => self.stats.buf_grow_storage_refusals += 1,
+            Err(HeapError::Integrity) => self.latch(),
+            _ => {}
+        }
+        outcome
+    }
+
+    /// Bytes still admissible: `max_bytes − bytes − reserved_bytes`. The saturation only ever yields 0 when the counts
+    /// already exceed the limit (unreachable: every admission is checked), which refuses every further admission
+    /// (fail closed); it never makes room that does not exist.
+    pub(crate) fn headroom(&self) -> u64 {
+        self.limits
+            .max_bytes
+            .saturating_sub(self.bytes)
+            .saturating_sub(self.reserved_bytes)
+    }
+
+    /// Advisory shrink of the accounted buffer that `pick` selects inside `h`: when the admitted capacity `L` is at least
+    /// 16 and at most a quarter of it is used, the elements move into a new buffer of `c = max(2 × len, 4)` elements (at
+    /// most half). Order, each step before any effect of the next:
+    ///
+    /// 1. `h` is resolved once; `pick` must select a buffer (otherwise a latched `Integrity` fault, nothing changed).
+    /// 2. Accounting: the new buffer's bytes `c × e` and the committed byte count `bytes − (L − c) × e` are computed with
+    ///    checked arithmetic; an inconsistency is a latched `Integrity` fault before any change.
+    /// 3. Logical admission: the new buffer coexists with the old one until the move completes, so it must fit within
+    ///    the headroom (`bytes + reserved_bytes + c × e ≤ max_bytes`, outstanding reservations and every other live
+    ///    object included). If it does not, the shrink is refused: `Shrink::Refused`, nothing changed, nothing latched.
+    /// 4. Physical allocation, fallible; a refusal is also `Shrink::Refused` with the old storage and contents kept.
+    /// 5. Commit: the admitted capacity and the byte count change together.
+    ///
+    /// A refused shrink is never an error: the old storage stays valid and charged.
+    pub(crate) fn shrink(
+        &mut self,
+        h: &Handle,
+        pick: impl FnOnce(&mut P) -> Option<&mut dyn Body>,
+    ) -> Result<Shrink, HeapError> {
+        #[cfg(test)]
+        self.check_coverage("shrink");
+        enum Step {
+            Fault,
+            NotNeeded,
+            ByteRefused,
+            StorageRefused,
+            Shrunk { from: u64, to: u64, bytes: u64 },
+        }
+        let i = self.slot_of(h)?;
+        let room = self.headroom();
+        let bytes = self.bytes;
+        #[cfg(test)]
+        let refuse_physical = std::mem::take(&mut self.fail_buf_physical);
+        #[cfg(not(test))]
+        let refuse_physical = false;
+        let payload = self.slots[i].payload.as_mut().expect("validated live slot");
+        let step = match pick(payload) {
+            None => Step::Fault,
+            Some(body) => {
+                let (l, n, e) = (body.admitted(), body.len(), body.elem_bytes());
+                if l < 16 || n > l / 4 {
+                    Step::NotNeeded
+                } else {
+                    // `n ≤ l / 4`, so `c = max(2n, 4) ≤ l / 2 < l`.
+                    let c = n.saturating_mul(2).max(4);
+                    let new_buf = c.checked_mul(e);
+                    let next = (l - c)
+                        .checked_mul(e)
+                        .and_then(|freed| bytes.checked_sub(freed));
+                    match (new_buf, next) {
+                        (Some(new_buf), Some(next)) => {
+                            if new_buf > room {
+                                Step::ByteRefused
+                            } else {
+                                let token = CapacityToken::with_budget(c.saturating_mul(e));
+                                // The test seam stands in for an allocator refusal on the same path.
+                                let physical = if refuse_physical {
+                                    Err(())
+                                } else {
+                                    body.try_shrink_physical(c, &token)
+                                };
+                                match physical {
+                                    Err(()) => Step::StorageRefused,
+                                    Ok(()) => {
+                                        body.set_admitted(c, &token);
+                                        Step::Shrunk {
+                                            from: l,
+                                            to: c,
+                                            bytes: next,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => Step::Fault,
+                    }
+                }
+            }
+        };
+        match step {
+            Step::Fault => {
+                self.latch();
+                Err(HeapError::Integrity)
+            }
+            Step::NotNeeded => Ok(Shrink::NotNeeded),
+            Step::ByteRefused => {
+                self.stats.buf_shrink_byte_refusals += 1;
+                Ok(Shrink::Refused)
+            }
+            Step::StorageRefused => {
+                self.stats.buf_shrink_refusals += 1;
+                Ok(Shrink::Refused)
+            }
+            Step::Shrunk { from, to, bytes } => {
+                self.bytes = bytes;
+                self.stats.buf_shrinks += 1;
+                Ok(Shrink::Shrunk { from, to })
+            }
+        }
+    }
+
+    /// Releases all storage of the empty accounted buffer that `pick` selects inside `h` (the caller has released the
+    /// elements first). Allocates nothing and cannot fail for lack of storage; the byte count falls by `L × e`, computed
+    /// and checked before the storage is dropped. A non-empty buffer, an unresolvable `h`, no selection or an
+    /// accounting inconsistency is a latched `Integrity` fault with nothing changed.
+    pub(crate) fn release_capacity(
+        &mut self,
+        h: &Handle,
+        pick: impl FnOnce(&mut P) -> Option<&mut dyn Body>,
+    ) -> Result<u64, HeapError> {
+        let i = self.slot_of(h)?;
+        let bytes = self.bytes;
+        let payload = self.slots[i].payload.as_mut().expect("validated live slot");
+        let released = match pick(payload) {
+            Some(body) if body.len() == 0 => {
+                let accounted = body
+                    .admitted()
+                    .checked_mul(body.elem_bytes())
+                    .and_then(|freed| bytes.checked_sub(freed).map(|next| (freed, next)));
+                if accounted.is_some() {
+                    body.release_physical(&CapacityToken::with_budget(0));
+                }
+                accounted
+            }
+            _ => None,
+        };
+        let Some((freed, next)) = released else {
+            self.latch();
+            return Err(HeapError::Integrity);
+        };
+        self.bytes = next;
+        self.stats.buf_releases += 1;
+        Ok(freed)
+    }
+
+    /// Admits `bytes` of payload storage that will coexist with everything currently charged (new storage of an
+    /// existing object, built before its old storage is released): `bytes + reserved_bytes + bytes ≤ max_bytes`, with
+    /// checked arithmetic. A refusal is `ByteLimit` and changes nothing. The admission adds to the reserved bytes until it
+    /// is installed ([`Heap::install`]) or cancelled ([`Heap::cancel`]); it admits no object.
+    pub(crate) fn admit_bytes(&mut self, bytes: u64) -> Result<ByteAdmission, HeapError> {
+        #[cfg(test)]
+        self.check_coverage("admit_bytes");
+        if bytes > self.headroom() {
+            return Err(HeapError::ByteLimit);
+        }
+        self.reserved_bytes += bytes;
+        Ok(ByteAdmission::new(self.brand, bytes))
+    }
+
+    /// Returns an unused byte admission. A foreign admission is an integrity fault and changes no count.
+    ///
+    /// Contract: storage built with a token of `a` is installed (by `install`, which consumes `a`) or dropped before
+    /// `a` is cancelled; buffers do not borrow the admission, so this order is the caller's obligation (checked in
+    /// test builds at every admission decision and at each cancel and unreserve).
+    pub(crate) fn cancel(&mut self, a: ByteAdmission) {
+        let (brand, bytes) = a.parts();
+        a.consume();
+        if brand != self.brand {
+            self.latch();
+            return;
+        }
+        self.reserved_bytes -= bytes;
+        #[cfg(test)]
+        self.check_coverage("cancel");
+    }
+
+    /// A capacity token for building the storage of an object whose bytes `r` reserved (before `alloc`, which checks
+    /// that the payload's stored charge fits the reservation).
+    /// The token borrows `r` and its budget is the reserved bytes. A reservation of another heap gets an empty token
+    /// (every allocation with it is refused) and latches an integrity fault.
+    pub(crate) fn token_for_reservation<'r>(&self, r: &'r Reservation) -> CapacityToken<'r> {
+        let (brand, bytes) = r.parts();
+        if brand != self.brand {
+            self.latch();
+            return CapacityToken::with_budget(0);
+        }
+        CapacityToken {
+            budget: Budget::Shared {
+                drawn: r.drawn(),
+                limit: bytes,
+            },
+        }
+    }
+
+    /// A capacity token for building storage that `a` admitted (only before it is installed or cancelled).
+    /// The token borrows `a` (so `a` can be neither cancelled nor installed while it lives) and its budget is the
+    /// admitted bytes. An admission of another heap gets an empty token and latches an integrity fault.
+    pub(crate) fn token_for<'a>(&self, a: &'a ByteAdmission) -> CapacityToken<'a> {
+        let (brand, bytes) = a.parts();
+        if brand != self.brand {
+            self.latch();
+            return CapacityToken::with_budget(0);
+        }
+        CapacityToken {
+            budget: Budget::Shared {
+                drawn: a.drawn(),
+                limit: bytes,
+            },
+        }
+    }
+
+    /// Commits a change of the live object `h`'s storage that `a` admitted: runs `f` on the payload (which may swap in
+    /// storage built under `a`, detach or release storage, and move entries; it must not fail), then reconciles the
+    /// byte count with the payload's stored charge, `bytes − before + after`, where the new charge may exceed the old
+    /// by at most the admitted bytes. The admission is consumed. An unresolvable `h`, a foreign admission, or a charge
+    /// that grew beyond the admission is a latched integrity fault; in the first two cases `f` does not run. On a fault
+    /// after `f` ran, its result is handed back with the error, so the caller can still release what it owns; the byte
+    /// count always follows the stored charges.
+    pub(crate) fn install<R>(
+        &mut self,
+        h: &Handle,
+        a: ByteAdmission,
+        f: impl FnOnce(&mut P, &CapacityToken<'_>) -> R,
+    ) -> Result<R, (HeapError, Option<R>)> {
+        let (brand, admitted) = a.parts();
+        if brand != self.brand {
+            a.consume();
+            self.latch();
+            return Err((HeapError::Integrity, None));
+        }
+        let i = match self.slot_of(h) {
+            Ok(i) => i,
+            Err(e) => {
+                self.cancel(a);
+                return Err((e, None));
+            }
+        };
+        a.consume();
+        self.reserved_bytes -= admitted;
+        let payload = self.slots[i].payload.as_mut().expect("validated live slot");
+        let before = payload.charged_bytes();
+        // `f` only installs storage built beforehand under the admission: its token allows no allocation.
+        let r = f(payload, &CapacityToken::with_budget(0));
+        let after = payload.charged_bytes();
+        // The byte count always follows the stored charges, so accounting stays exact even if the postcondition fails;
+        // a charge that grew beyond the admission is then a latched integrity fault (the run stops).
+        let next = self
+            .bytes
+            .checked_sub(before)
+            .and_then(|b| b.checked_add(after));
+        match next {
+            Some(b) => self.bytes = b,
+            None => {
+                self.latch();
+                return Err((HeapError::Integrity, Some(r)));
+            }
+        }
+        if after > before.saturating_add(admitted) {
+            self.latch();
+            return Err((HeapError::Integrity, Some(r)));
+        }
+        Ok(r)
+    }
+
+    /// A weak reference to the live object behind `h` (validated: an invalid handle latches the fault). It owns no count
+    /// and is not charged to any limit.
+    pub(crate) fn downgrade(&self, h: &Handle) -> Result<WeakRef, HeapError> {
+        self.slot_of(h)?;
+        let (idx, gen, brand) = h.parts();
+        Ok(WeakRef::new(idx, gen, brand))
+    }
+
+    /// The state of `w`'s target. Never latches: a destroyed target is an ordinary outcome, and a foreign reference is
+    /// reported as such (the caller decides; [`Heap::upgrade`] treats it as an integrity fault).
+    pub(crate) fn probe(&self, w: &WeakRef) -> WeakProbe {
+        let (idx, gen, brand) = w.parts();
+        if brand != self.brand {
+            return WeakProbe::Foreign;
+        }
+        match self.slots.get(idx as usize) {
+            Some(s) if s.gen == gen && s.payload.is_some() => WeakProbe::Live,
+            _ => WeakProbe::Dead,
+        }
+    }
+
+    /// A counted reference to `w`'s target if it is alive (+1, validated), `None` if it was destroyed. A count
+    /// overflow is `CountOverflow` with nothing changed; a foreign reference is a latched `Integrity` fault.
+    pub(crate) fn upgrade(&mut self, w: &WeakRef) -> Result<Option<Handle>, HeapError> {
+        match self.probe(w) {
+            WeakProbe::Dead => Ok(None),
+            WeakProbe::Foreign => {
+                self.latch();
+                Err(HeapError::Integrity)
+            }
+            WeakProbe::Live => {
+                let (idx, gen, brand) = w.parts();
+                let s = &mut self.slots[idx as usize];
+                s.rc = s.rc.checked_add(1).ok_or(HeapError::CountOverflow)?;
+                Ok(Some(Handle::new(idx, gen, brand)))
+            }
+        }
+    }
+
+    /// Test seam: makes the next physical resize of an accounted buffer fail (allocator refusal).
+    #[cfg(test)]
+    pub(crate) fn refuse_next_buf_resize_for_test(&mut self) {
+        self.fail_buf_physical = true;
+    }
+
+    /// Test seam: sets the count of the live object behind `h` (defect injection, e.g. a count at its maximum).
+    #[cfg(test)]
+    pub(crate) fn force_rc_for_test(&mut self, h: &Handle, rc: u32) {
+        let i = self.slot_of(h).expect("live handle");
+        self.slots[i].rc = rc;
+    }
+
+    /// Accounting audit (tests and evidence): the byte count equals the sum of the live objects' stored charges.
+    #[cfg(test)]
+    pub(crate) fn accounting_holds(&self) -> bool {
+        let sum: u64 = self
+            .slots
+            .iter()
+            .filter_map(|s| s.payload.as_ref())
+            .map(Payload::charged_bytes)
+            .sum();
+        sum == self.bytes
+    }
+
     /// Idle reclamation: truncates the free tail of the table (raising the generation floors of the truncated
     /// blocks) and shrinks the table's capacity by the same hysteresis as register storage (only when at most a
     /// quarter is in use; fallible — a refused shrink keeps the storage). Never runs with reservations outstanding.
@@ -715,5 +1252,13 @@ impl<P: Payload> Drop for Heap<P> {
     }
 }
 
+/// The size of one heap slot for the interpreter's object type (tests).
+#[cfg(test)]
+pub(crate) fn slot_size_for_test() -> usize {
+    std::mem::size_of::<Slot<crate::value::HObj>>()
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_accounted;

@@ -1,0 +1,22 @@
+// Counting with a map: `get` returns an `Option`, so a missing key is handled explicitly; iteration follows
+// insertion order.
+fn count_words(words: List<String>) -> Map<String, Int> {
+    let counts: Map<String, Int> = [:]
+    for w in words {
+        let seen = match counts.get(w) {
+            Some(n) => n
+            None => 0
+        }
+        counts[w] = seen + 1
+    }
+    return counts
+}
+
+fn main() {
+    let counts = count_words(["the", "cat", "saw", "the", "dog", "the"])
+    for word, n in counts.entries() {
+        print(word, n)
+    }
+    let distinct = Set::from(["the", "cat", "saw", "the"])
+    print(distinct.len(), distinct)
+}

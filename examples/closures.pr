@@ -1,0 +1,21 @@
+// Function values and closures: functions as arguments, closures capturing variables (shared cells for `var`).
+fn apply_twice(f: fn(Int) -> Int, x: Int) -> Int {
+    return f(f(x))
+}
+
+fn make_adder(n: Int) -> fn(Int) -> Int {
+    return fn(x: Int) -> Int { return x + n }
+}
+
+fn square(x: Int) -> Int { return x * x }
+
+fn main() {
+    print(apply_twice(square, 3))
+    let add5 = make_adder(5)
+    print(add5(1), apply_twice(add5, 0))
+    var count = 0
+    let bump = fn() { count = count + 1 }
+    bump()
+    bump()
+    print(count)
+}

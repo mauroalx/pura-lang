@@ -19,7 +19,8 @@ deliberate, documented trade-off, not a performance claim.
 
 - The lexer walks the source with a byte cursor kept at character boundaries; `offset()` is that cursor.
 - `lex(src) -> Lexed { tokens, strings, diagnostics }`; the stream always ends with `Eof`.
-- Token kinds (`TokenKind`): keywords (`fn/let/var/const/if/else/while/return/true/false`),
+- Token kinds (`TokenKind`): keywords (`fn/let/var/const/if/else/while/return/true/false`, and among the later
+  additions `for/in/break/continue` and `import/from/as/pub`),
   `Ident`, `Int(i64)`, `IntMinMag`, `Float(f64)`, `Str(index)`, punctuation/operators, `Eof`. Tokens are small and
   copyable: an identifier's text is the source text at its span, and a string literal's decoded value (escapes
   resolved) is `Lexed::strings[index]`, which the parser moves into the syntax tree.
@@ -76,7 +77,17 @@ diagnostic once (the parse is then in error) instead of panicking or wrapping. S
 `S0001` non-item at top level · `S0002` identifier expected · `S0003` expected token · `S0004`
 expression expected · `S0005` missing statement terminator · `S0006` type expected · `S0007`
 maximum syntax depth exceeded · `S0008` program too large (AST node-id space exhausted) · `S0012` closure literal
-called directly (parenthesize it) · `S0013` statement starting with `fn` (nested function items are not supported).
+called directly (parenthesize it) · `S0013` statement starting with `fn` (nested function items are not supported) ·
+`S0018` list and map entries mixed in one literal · `S0019` malformed empty map literal (write `[:]`) · `S0020`
+`break`/`continue` followed by a value or label · `S0021` malformed `for` header.
+
+**Collections.** A collection literal is `[]`, `[:]`, `[e, …]` or `[k: v, …]` (trailing comma allowed; the first
+entry decides list or map), with record literals unrestricted inside the brackets. An index suffix `e[i]` binds like
+a call suffix and holds one syntax-depth level; it must start on the same line as its operand (a line-initial `[`
+starts a new statement). `e[i] = v` is the statement `SetIndex`. `for x in e { … }` and `for a, b in e { … }` parse
+the iterable with record literals restricted, as an `if`/`while` head; `break` and `continue` take no value and no
+label. `from` is a keyword everywhere except as the member name of a type path, where it is admitted as an identifier
+so that the prelude associated function `Set::from` can be written.
 
 A closure literal is parsed in expression position. Its nesting counts against the syntax-depth guard through its
 body's block, like any other block-bodied construct inside an expression.

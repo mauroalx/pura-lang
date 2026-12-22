@@ -66,6 +66,11 @@ impl FfEval {
                 match t {
                     TypeExpr::Prim(_) | TypeExpr::Param(_) => {}
                     TypeExpr::Func { .. } => top.free = false,
+                    // A collection is function-free iff its arguments are (format v8).
+                    TypeExpr::Coll { args, .. } => {
+                        budget.l9(args.len() as u64)?;
+                        top.pending.extend(args.iter());
+                    }
                     TypeExpr::App { base, args } => {
                         budget.l9(args.len() as u64)?; // child references
                         top.pending.extend(args.iter());
@@ -123,6 +128,10 @@ impl FfEval {
             match t {
                 TypeExpr::Prim(_) => {}
                 TypeExpr::Param(_) | TypeExpr::Func { .. } => return Ok(false),
+                TypeExpr::Coll { args, .. } => {
+                    budget.l9(args.len() as u64)?;
+                    stack.extend(args.iter());
+                }
                 TypeExpr::App { base, args } => {
                     budget.l9(args.len() as u64)?;
                     if !self.sff(defs, *base as usize, budget)? {
@@ -175,6 +184,8 @@ impl FfEval {
                     continue;
                 }
                 ClosedEntry::Instance(inst) => (&inst.args, Some(inst.base)),
+                // A collection is function-free iff its arguments are (format v8).
+                ClosedEntry::Coll(c) => (&c.args, None),
             };
             // Any referenced entry not evaluated yet is evaluated first (its own charges apply when it is).
             if let Some(next) = args.iter().find_map(|a| match a {

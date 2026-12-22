@@ -294,6 +294,9 @@ impl<'a> Parser<'a> {
                 | TokenKind::KwReturn
                 | TokenKind::KwUsing
                 | TokenKind::KwDefer
+                | TokenKind::KwFor
+                | TokenKind::KwBreak
+                | TokenKind::KwContinue
                 | TokenKind::KwImport
                 | TokenKind::KwFrom
                 | TokenKind::KwPub => return,
@@ -1154,6 +1157,8 @@ impl<'a> Parser<'a> {
             TokenKind::KwDefer => self.parse_defer(),
             TokenKind::KwUsing => self.parse_using(),
             TokenKind::KwFn => self.parse_nested_fn_item(),
+            TokenKind::KwFor => self.parse_for(),
+            TokenKind::KwBreak | TokenKind::KwContinue => self.parse_break_continue(),
             _ => self.parse_assign_or_expr(),
         }
     }
@@ -1245,6 +1250,78 @@ impl<'a> Parser<'a> {
         let body = self.parse_block()?;
         let span = start.to(body.span);
         Some(Stmt::While { cond, body, span })
+    }
+
+    /// `for x in e { … }` or `for a, b in e { … }` (A5). The iterable is parsed with record literals restricted, as an
+    /// `if`/`while` head. A malformed header (a pattern, a third binding, a missing `in`) is `S0021`.
+    fn parse_for(&mut self) -> Option<Stmt> {
+        let start = self.peek_span();
+        self.bump(); // for
+        let header_error = |p: &mut Self| {
+            p.error(
+                "S0021",
+                "malformed `for` header: expected `for x in …` or `for a, b in …`",
+                p.peek_span(),
+            );
+        };
+        if !matches!(self.peek(), TokenKind::Ident) {
+            header_error(self);
+            return None;
+        }
+        let first = self.expect_ident("S0021")?;
+        let second = if self.eat(&TokenKind::Comma) {
+            if !matches!(self.peek(), TokenKind::Ident) {
+                header_error(self);
+                return None;
+            }
+            Some(self.expect_ident("S0021")?)
+        } else {
+            None
+        };
+        if !self.eat(&TokenKind::KwIn) {
+            header_error(self);
+            return None;
+        }
+        let iterable = self.parse_cond()?;
+        let body = self.parse_block()?;
+        let span = start.to(body.span);
+        let id = self.fresh();
+        Some(Stmt::For(Box::new(pura_ast::ForStmt {
+            id,
+            first,
+            second,
+            iterable,
+            body,
+            span,
+        })))
+    }
+
+    /// `break` / `continue` (A5): no value, no label; a token on the same line other than `;`, `}` or end of file is
+    /// `S0020` (reserves `break value`).
+    fn parse_break_continue(&mut self) -> Option<Stmt> {
+        let span = self.peek_span();
+        let is_break = matches!(self.peek(), TokenKind::KwBreak);
+        self.bump();
+        if !self.eat(&TokenKind::Semi)
+            && !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
+            && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
+        {
+            self.error(
+                "S0020",
+                if is_break {
+                    "`break` takes no value or label"
+                } else {
+                    "`continue` takes no value or label"
+                },
+                self.peek_span(),
+            );
+            return None;
+        }
+        Some(if is_break {
+            Stmt::Break { span }
+        } else {
+            Stmt::Continue { span }
+        })
     }
 
     fn parse_return(&mut self) -> Option<Stmt> {
@@ -1346,6 +1423,11 @@ impl<'a> Parser<'a> {
                     span,
                 }),
                 Expr::Field { .. } => Some(Stmt::SetField {
+                    target: Box::new(e),
+                    value,
+                    span,
+                }),
+                Expr::Index { .. } => Some(Stmt::SetIndex {
                     target: Box::new(e),
                     value,
                     span,
@@ -1532,6 +1614,41 @@ impl<'a> Parser<'a> {
                     expr: Box::new(inner),
                     span,
                 };
+            } else if matches!(self.peek(), TokenKind::LBracket)
+                && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
+            {
+                // `e[i]` (A5) — on the same line as its operand (a line-initial `[` starts a new statement), and one
+                // syntax-depth level per suffix, like a call suffix. Record literals are unrestricted inside.
+                if !self.enter() {
+                    return None;
+                }
+                *held += 1;
+                self.bump(); // [
+                let saved = self.restrict_record_lit;
+                self.restrict_record_lit = false;
+                let index = self.parse_expr();
+                self.restrict_record_lit = saved;
+                let index = index?;
+                let end = self.peek_span();
+                if !self.expect(&TokenKind::RBracket, "S0003", "]") {
+                    return None;
+                }
+                let span = e.span().to(end);
+                let id = self.fresh();
+                let base = std::mem::replace(
+                    e,
+                    Expr::Name(Ident {
+                        id,
+                        name: self.intern(""),
+                        span,
+                    }),
+                );
+                *e = Expr::Index {
+                    id,
+                    base: Box::new(base),
+                    index: Box::new(index),
+                    span,
+                };
             } else {
                 return Some(());
             }
@@ -1644,6 +1761,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::KwMatch => self.parse_match(),
             TokenKind::KwFn => self.parse_closure_atom(),
+            TokenKind::LBracket => self.parse_coll_lit(),
             TokenKind::LParen => {
                 self.bump();
                 // Inside parentheses, record literals are unambiguous again (NA-04).
@@ -1660,6 +1778,113 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    /// A collection literal (A5): `[]`, `[:]` (three tokens), `[e, …]` or `[k: v, …]`, trailing comma allowed. The first
+    /// entry decides list or map; mixing is `S0018`; a malformed empty map (`[::]`, `[:` not followed by `]`) is `S0019`.
+    /// Record literals are unrestricted inside the brackets.
+    fn parse_coll_lit(&mut self) -> Option<Expr> {
+        let saved = self.restrict_record_lit;
+        self.restrict_record_lit = false;
+        let r = self.parse_coll_lit_inner();
+        self.restrict_record_lit = saved;
+        r
+    }
+
+    fn parse_coll_lit_inner(&mut self) -> Option<Expr> {
+        let start = self.peek_span();
+        self.bump(); // [
+        let empty_map_error = |p: &mut Self, at: Span| {
+            p.error("S0019", "malformed empty map literal; write `[:]`", at);
+        };
+        if matches!(self.peek(), TokenKind::ColonColon) {
+            empty_map_error(self, self.peek_span());
+            return None;
+        }
+        if self.eat(&TokenKind::Colon) {
+            let end = self.peek_span();
+            if !self.eat(&TokenKind::RBracket) {
+                empty_map_error(self, end);
+                return None;
+            }
+            let id = self.fresh();
+            return Some(Expr::MapLit {
+                id,
+                entries: Box::new([]),
+                span: start.to(end),
+            });
+        }
+        if matches!(self.peek(), TokenKind::RBracket) {
+            let end = self.peek_span();
+            self.bump();
+            let id = self.fresh();
+            return Some(Expr::ListLit {
+                id,
+                elems: Box::new([]),
+                span: start.to(end),
+            });
+        }
+        let first = self.parse_expr()?;
+        let is_map = matches!(self.peek(), TokenKind::Colon);
+        let mixed = |p: &mut Self| {
+            p.error(
+                "S0018",
+                "list elements and map entries mixed in one collection literal",
+                p.peek_span(),
+            );
+        };
+        if is_map {
+            self.bump(); // :
+            let value = self.parse_expr()?;
+            let mut entries = vec![pura_ast::MapEntry { key: first, value }];
+            while self.eat(&TokenKind::Comma) {
+                if matches!(self.peek(), TokenKind::RBracket) {
+                    break;
+                }
+                let key = self.parse_expr()?;
+                if !self.eat(&TokenKind::Colon) {
+                    mixed(self);
+                    return None;
+                }
+                let value = self.parse_expr()?;
+                entries.push(pura_ast::MapEntry { key, value });
+            }
+            let end = self.peek_span();
+            if matches!(self.peek(), TokenKind::Colon) {
+                mixed(self);
+                return None;
+            }
+            if !self.expect(&TokenKind::RBracket, "S0003", "]") {
+                return None;
+            }
+            let id = self.fresh();
+            return Some(Expr::MapLit {
+                id,
+                entries: entries.into_boxed_slice(),
+                span: start.to(end),
+            });
+        }
+        let mut elems = vec![first];
+        while self.eat(&TokenKind::Comma) {
+            if matches!(self.peek(), TokenKind::RBracket) {
+                break;
+            }
+            elems.push(self.parse_expr()?);
+            if matches!(self.peek(), TokenKind::Colon) {
+                mixed(self);
+                return None;
+            }
+        }
+        let end = self.peek_span();
+        if !self.expect(&TokenKind::RBracket, "S0003", "]") {
+            return None;
+        }
+        let id = self.fresh();
+        Some(Expr::ListLit {
+            id,
+            elems: elems.into_boxed_slice(),
+            span: start.to(end),
+        })
     }
 
     fn parse_call(&mut self, callee: Ident, type_args: Vec<TypeRef>) -> Option<Expr> {
@@ -1710,7 +1935,19 @@ impl<'a> Parser<'a> {
     /// already been consumed (the variant name is the current token). `type_args` carries any turbofish
     /// type arguments from `EnumName::<…>::Variant`. A nullary variant has no parentheses.
     fn parse_enum_ctor_tail(&mut self, enum_name: Ident, type_args: Vec<TypeRef>) -> Option<Expr> {
-        let variant = self.expect_ident("S0002")?;
+        // The member name of a type path is an identifier; the one keyword admitted there is `from`, the name of the
+        // prelude associated function `Set::from` (a reserved word everywhere else).
+        let variant = if matches!(self.peek(), TokenKind::KwFrom) {
+            let span = self.peek_span();
+            self.bump();
+            Ident {
+                id: self.fresh(),
+                name: self.intern("from"),
+                span,
+            }
+        } else {
+            self.expect_ident("S0002")?
+        };
         let mut args = Vec::new();
         let mut end = variant.span;
         if matches!(self.peek(), TokenKind::LParen) {
@@ -2037,7 +2274,11 @@ fn stmt_span(s: &Stmt) -> Span {
         | Stmt::SetField { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
-        | Stmt::Return { span, .. } => *span,
+        | Stmt::Return { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::SetIndex { span, .. } => *span,
+        Stmt::For(f) => f.span,
         Stmt::Const(c) => c.span,
         Stmt::Expr(e) => e.span(),
         Stmt::Defer(d) => d.span,
@@ -2827,5 +3068,7 @@ mod tests {
 
 #[cfg(test)]
 mod a4_tests;
+#[cfg(test)]
+mod a5_tests;
 #[cfg(test)]
 mod capacity_tests;

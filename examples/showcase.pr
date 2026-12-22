@@ -1,4 +1,4 @@
-// Pura-Lang M0 Showcase — demonstrates the approved, implemented M0 features.
+// Pura-Lang showcase — constants, functions, recursion, strings, loops and short-circuit operators.
 
 // Global constant (evaluated at compile time).
 const LIMIT = 5 + 5
@@ -16,7 +16,7 @@ fn fib(n: Int) -> Int {
 
 fn main() {
   // Printing multiple types: Int, Float, Bool, String (space-separated, newline).
-  print("=== Pura-Lang M0 Showcase ===")
+  print("=== Pura-Lang showcase ===")
   print("ints:", 42, abs(-7))
   print("floats:", 1.5, 3.0 / 2.0)
   print("bools:", true, 1 < 2)

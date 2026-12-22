@@ -8,7 +8,7 @@ use pura_vm::NativeHost;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(module) = decode(data) {
-        let reg = NativeHost::conformance().registry();
+        let reg = NativeHost::conformance().with_collections().registry();
         let _ = verify(&module, &reg);
     }
 });

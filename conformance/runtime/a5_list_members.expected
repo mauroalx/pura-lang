@@ -1,0 +1,5 @@
+exit=0
+[3, 1, 2, 4] 4 false
+3 [1, 2, 4]
+Option::Some(1) Option::None 4
+[7, 2, 4] [] true true true

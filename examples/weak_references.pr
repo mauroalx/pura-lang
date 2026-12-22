@@ -1,0 +1,17 @@
+// Weak references: `weak(c)` observes a collection without keeping it alive. `upgrade()` returns the collection while
+// some strong reference to it exists, and `None` once the last one is gone. An upgraded reference is itself strong while
+// it is held, so liveness is checked in a function whose temporaries end with its call.
+fn alive(w: Weak<List<String>>) -> Bool {
+    return match w.upgrade() {
+        Some(c) => true
+        None => false
+    }
+}
+
+fn main() {
+    var cache: List<String> = ["a", "b"]
+    let w = weak(cache)
+    print(w, alive(w))
+    cache = []
+    print(alive(w))
+}

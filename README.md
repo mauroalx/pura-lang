@@ -120,9 +120,10 @@ Pura-Lang is in **active Alpha**. The exact, versioned status of each feature â€
   subset (generic records, enums and functions with capability bounds); first-class functions and closures; the
   error model (`Option`, `Result`, `Error`, the `?` operator, deterministic cleanup with `defer`/`using`, unwinding on
   panics); modules with imports, visibility and stable type identity; an optional step budget and enforced resource
-  limits; and the bytecode format, verifier, deterministic compilation and source-mapped diagnostics. The native
+  limits; typed collections (`List`, `Map`, `Set`) with `for` loops and weak references; and the bytecode format,
+  verifier, deterministic compilation and source-mapped diagnostics. The native
   catalog declares no resource type yet (files and other resources come with the standard library).
-- **Specified but not implemented:** collections, the standard library, reactivity, concurrency, persistence, and the
+- **Specified but not implemented:** the standard library, reactivity, concurrency, persistence, and the
   Desktop SDK are **specified in the RFCs** and tracked in the feature matrix. *Specified does not mean implemented.*
   The milestone plan is in [docs/MILESTONES.md](docs/MILESTONES.md).
 

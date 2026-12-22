@@ -1,4 +1,4 @@
-//! The format-v7 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
+//! The format-v8 bytecode seed corpus for the `decode`, `verify` and `exec` fuzz targets: a fixed list of
 //! public conformance programs, compiled with the production pipeline and encoded. Generation is
 //! deterministic (the compiler is), so the corpus is reproduced from source instead of being stored as
 //! binary files. Shared by the `fuzz_seeds` example (which writes the files) and its integration test.
@@ -66,13 +66,13 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Seed file name for a program path: `v7_<file stem>.bc`.
+/// Seed file name for a program path: `v8_<file stem>.bc`.
 pub fn seed_name(program: &str) -> String {
     let stem = Path::new(program)
         .file_stem()
         .and_then(|s| s.to_str())
         .expect("program path has a UTF-8 file stem");
-    format!("v7_{stem}.bc")
+    format!("v8_{stem}.bc")
 }
 
 /// Compiles one program to encoded bytecode. The module is named by its file name only, so the bytes do
@@ -114,6 +114,7 @@ pub fn generate() -> Result<Vec<(String, Vec<u8>)>, String> {
         .map(|p| Ok((seed_name(p), compile_seed(p)?)))
         .collect::<Result<_, String>>()?;
     out.extend(malformed().into_iter().map(|(n, b, _)| (n, b)));
+    out.extend(collections().into_iter().map(|(n, b, _)| (n, b)));
     Ok(out)
 }
 
@@ -238,7 +239,7 @@ fn shared_closed_dag() -> BytecodeModule {
     m
 }
 
-/// The malformed and boundary families of the v7 corpus, with their required outcome.
+/// The malformed and boundary families of the v8 corpus, with their required outcome.
 pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
     let ret = Instr::Return { src: None };
     let load = Instr::LoadConst {
@@ -626,7 +627,7 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         Expect::Run("AmbiguousEntryPoint"),
     ));
     out.into_iter()
-        .map(|(n, b, e)| (format!("v7m_{n}.bc"), b, e))
+        .map(|(n, b, e)| (format!("v8m_{n}.bc"), b, e))
         .collect()
 }
 
@@ -779,4 +780,320 @@ fn v6_families() -> Vec<(&'static str, Vec<u8>, Expect)> {
         Expect::Verify("NativeReturnUnresolved"),
     ));
     out
+}
+
+// ---- Format-v8 collection seeds --------------------------------------------------------------------------------------
+
+/// What a collection seed must produce on the conformance catalog extended with the generic collection natives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollExpect {
+    /// Verifies and runs to completion.
+    Ok,
+    /// Verifies, then stops with this controlled error variant.
+    RunErr(&'static str),
+    /// Rejected by the verifier with this error variant.
+    Verify(&'static str),
+    /// Rejected by the decoder with this error variant.
+    Decode(&'static str),
+}
+
+/// Collection seeds (format v8), hand-built because no source program produces collections yet: construction,
+/// index reads and writes, iteration in every mode, weak references, the typed generic natives, and the controlled
+/// refusals and verifier rejections that the decoder, verifier and execution fuzz targets should start from.
+pub fn collections() -> Vec<(String, Vec<u8>, CollExpect)> {
+    use pura_bytecode::{CodeOffset, CollCtor, CollEntry, IterMode};
+    const PRINT: u32 = 0;
+    // Native indices of the conformance catalog extended with the collection natives: appended after its 15.
+    const LIST_PUSH: u32 = 15;
+    const LIST_GET: u32 = 17;
+    const MAP_INSERT: u32 = 22;
+    const SET_FROM: u32 = 31;
+    let r = Reg;
+    let ret = || Instr::Return { src: None };
+    let load = |d: u32, k: u32| Instr::LoadConst {
+        dst: Reg(d),
+        k: ConstIdx(k),
+    };
+    let new = |d: u32, ty: u32, reserve: u32| Instr::CollNew {
+        dst: Reg(d),
+        ty: TypeRef::Instance(ty),
+        reserve,
+    };
+    let extend = |c: u32, b: u32, n: u16| Instr::CollExtend {
+        coll: Reg(c),
+        base: Reg(b),
+        count: n,
+    };
+    let print = |b: u32, n: u16| Instr::CallNative {
+        native: NativeIdx(PRINT),
+        base: Reg(b),
+        argc: n,
+        dst: Reg(31),
+    };
+    let callt = |n: u32, b: u32, argc: u16, d: u32, ret: TypeRef| Instr::CallNativeT {
+        native: NativeIdx(n),
+        base: Reg(b),
+        argc,
+        dst: Reg(d),
+        ret,
+    };
+    // Closed table: 0 Option<Int>, 1 List<Int>, 2 Map<Int, Str>, 3 Set<Int>, 4 Weak<List<Int>>, 5 Option<List<Int>>,
+    // 6 Option<Str>; open table of main: 0 Bool, 1 Unit.
+    let base = |code: Vec<Instr>| {
+        let mut m = BytecodeModule::new();
+        m.type_defs = intrinsic_defs();
+        let p = ClosedArg::Prim;
+        let opt = |a: ClosedArg| {
+            ClosedEntry::Instance(InstanceEntry {
+                base: 0,
+                args: vec![a],
+            })
+        };
+        let coll = |ctor, args| ClosedEntry::Coll(CollEntry { ctor, args });
+        m.closed = vec![
+            opt(p(PrimTy::Int)),
+            coll(CollCtor::List, vec![p(PrimTy::Int)]),
+            coll(CollCtor::Map, vec![p(PrimTy::Int), p(PrimTy::Str)]),
+            coll(CollCtor::Set, vec![p(PrimTy::Int)]),
+            coll(CollCtor::Weak, vec![ClosedArg::Ref(1)]),
+            opt(ClosedArg::Ref(1)),
+            opt(p(PrimTy::Str)),
+        ];
+        let mut f = main_with(code, 32);
+        f.type_exprs = vec![TypeExpr::Prim(PrimTy::Bool), TypeExpr::Prim(PrimTy::Unit)];
+        m.functions = vec![f];
+        for c in [
+            Const::Int(1),
+            Const::Int(2),
+            Const::Int(0),
+            Const::Str("a".into()),
+            Const::Int(-1),
+        ] {
+            m.consts.intern(c);
+        }
+        m
+    };
+    let out: Vec<(&str, BytecodeModule, CollExpect)> = vec![
+        // A list literal, then an index write one past the end: the controlled `IndexOutOfBounds`.
+        (
+            "list_index_write_out_of_range",
+            base(vec![
+                new(0, 1, 2),
+                load(1, 0),
+                load(2, 1),
+                extend(0, 1, 2),
+                Instr::IndexSet {
+                    coll: r(0),
+                    key: r(2), // index 2 of a 2-element list
+                    src: r(1),
+                },
+                ret(),
+            ]),
+            CollExpect::RunErr("IndexOutOfBounds"),
+        ),
+        (
+            "list_enumerate_and_upgrade",
+            base(vec![
+                new(0, 1, 2),
+                load(1, 0),
+                load(2, 1),
+                extend(0, 1, 2),
+                Instr::IterInit {
+                    state: r(3),
+                    coll: r(0),
+                    mode: IterMode::Enumerate,
+                }, // 4
+                Instr::IterNext {
+                    state: r(3),
+                    dst: r(6),
+                    dst2: Some(r(7)),
+                    exit: CodeOffset(8),
+                }, // 5
+                print(6, 2), // 6
+                Instr::Jump {
+                    target: CodeOffset(5),
+                }, // 7
+                Instr::MakeWeak {
+                    dst: r(8),
+                    src: r(0),
+                }, // 8
+                Instr::Upgrade {
+                    dst: r(9),
+                    src: r(8),
+                    ty: TypeRef::Instance(5),
+                },
+                Instr::Len {
+                    dst: r(10),
+                    coll: r(0),
+                },
+                print(10, 1),
+                ret(),
+            ]),
+            CollExpect::Ok,
+        ),
+        // A map literal with a repeated key, iterated over entries, read, then an absent key read.
+        (
+            "map_literal_entries_and_missing_key",
+            base(vec![
+                new(0, 2, 2),
+                load(1, 0),
+                load(2, 3),
+                load(3, 0),
+                load(4, 3),
+                extend(0, 1, 2),
+                Instr::IterInit {
+                    state: r(5),
+                    coll: r(0),
+                    mode: IterMode::Entries,
+                }, // 6
+                Instr::IterNext {
+                    state: r(5),
+                    dst: r(8),
+                    dst2: Some(r(9)),
+                    exit: CodeOffset(10),
+                }, // 7
+                print(8, 2), // 8
+                Instr::Jump {
+                    target: CodeOffset(7),
+                }, // 9
+                load(10, 1), // 10
+                Instr::IndexGet {
+                    dst: r(11),
+                    coll: r(0),
+                    key: r(10),
+                },
+                ret(),
+            ]),
+            CollExpect::RunErr("KeyNotFound"),
+        ),
+        // A set literal iterated while it grows: invalidated at the next step.
+        (
+            "set_modified_during_iteration",
+            base(vec![
+                new(0, 3, 2),
+                load(1, 0),
+                extend(0, 1, 1),
+                Instr::IterInit {
+                    state: r(2),
+                    coll: r(0),
+                    mode: IterMode::Elements,
+                }, // 3
+                Instr::IterNext {
+                    state: r(2),
+                    dst: r(5),
+                    dst2: None,
+                    exit: CodeOffset(8),
+                }, // 4
+                load(6, 1),
+                extend(0, 6, 1),
+                Instr::Jump {
+                    target: CodeOffset(4),
+                }, // 7
+                ret(), // 8
+            ]),
+            CollExpect::RunErr("CollectionModifiedDuringIteration"),
+        ),
+        // The typed generic natives: push (growth), get (None), Map.insert, Set.from, equality and printing.
+        (
+            "generic_natives_and_equality",
+            base(vec![
+                new(0, 1, 0),
+                Instr::Move {
+                    dst: r(1),
+                    src: r(0),
+                },
+                load(2, 0),
+                callt(LIST_PUSH, 1, 2, 3, TypeRef::Open(1)),
+                Instr::Move {
+                    dst: r(1),
+                    src: r(0),
+                },
+                load(2, 1),
+                callt(LIST_PUSH, 1, 2, 3, TypeRef::Open(1)),
+                Instr::Move {
+                    dst: r(1),
+                    src: r(0),
+                },
+                load(2, 4),
+                callt(LIST_GET, 1, 2, 4, TypeRef::Instance(0)),
+                new(5, 2, 0),
+                Instr::Move {
+                    dst: r(6),
+                    src: r(5),
+                },
+                load(7, 0),
+                load(8, 3),
+                callt(MAP_INSERT, 6, 3, 9, TypeRef::Instance(6)),
+                Instr::Move {
+                    dst: r(1),
+                    src: r(0),
+                },
+                callt(SET_FROM, 1, 1, 10, TypeRef::Instance(3)),
+                Instr::Move {
+                    dst: r(11),
+                    src: r(10),
+                },
+                Instr::ValueEq {
+                    ne: false,
+                    dst: r(12),
+                    a: r(10),
+                    b: r(11),
+                },
+                print(0, 1),
+                print(5, 1),
+                print(10, 1),
+                print(12, 1),
+                ret(),
+            ]),
+            CollExpect::Ok,
+        ),
+        // Key work bounded in ordinary execution is reached by the execution target's tight limit; here, the verifier
+        // rejections: an element of the wrong type, hidden iteration state read by a move, a typed native call with a
+        // wrong declared return.
+        (
+            "element_of_wrong_type",
+            base(vec![new(0, 1, 1), load(1, 3), extend(0, 1, 1), ret()]),
+            CollExpect::Verify("CollectionContract"),
+        ),
+        (
+            "iteration_state_read",
+            base(vec![
+                new(0, 1, 0),
+                Instr::IterInit {
+                    state: r(1),
+                    coll: r(0),
+                    mode: IterMode::Elements,
+                },
+                Instr::Move {
+                    dst: r(5),
+                    src: r(1),
+                },
+                ret(),
+            ]),
+            CollExpect::Verify("IterStateMisuse"),
+        ),
+        (
+            "typed_native_wrong_return",
+            base(vec![
+                new(0, 1, 0),
+                load(1, 0),
+                callt(LIST_GET, 0, 2, 3, TypeRef::Instance(6)),
+                ret(),
+            ]),
+            CollExpect::Verify("NativeSignatureMismatch"),
+        ),
+    ];
+    let mut seeds: Vec<(String, Vec<u8>, CollExpect)> = out
+        .into_iter()
+        .map(|(n, m, e)| (format!("v8c_{n}.bc"), enc(&m), e))
+        .collect();
+    // A decoder rejection: a collection type tag whose constructor needs more arguments than the input holds.
+    let mut trunc = enc(&base(vec![ret()]));
+    trunc.truncate(trunc.len() - 1);
+    seeds.push((
+        "v8c_truncated.bc".into(),
+        trunc,
+        CollExpect::Decode("UnexpectedEof"),
+    ));
+    seeds
 }

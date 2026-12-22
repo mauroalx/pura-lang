@@ -45,6 +45,16 @@ pub(crate) enum HObj {
     },
     /// An immutable `Error` value (no handles inside; export is an `Rc` clone).
     Error(Rc<ErrorObj>),
+    /// A list: accounted element storage and the high half of its structural generation (the low half is the
+    /// storage's owner word, keeping this variant within the object size).
+    List {
+        items: crate::rheap::AccountedBuf<Value>,
+        gen_hi: u32,
+    },
+    /// A map: its body (slots and key index) in a one-element vector.
+    Map(Vec<crate::collections::table::Table<crate::collections::table::MapEntry>>),
+    /// A set: its body in a one-element vector.
+    Set(Vec<crate::collections::table::Table<Value>>),
 }
 
 impl Payload for HObj {
@@ -61,6 +71,14 @@ impl Payload for HObj {
                     .saturating_mul(std::mem::size_of::<crate::resources::ErrorObj>() as u64),
             ),
             HObj::Closure { caps, .. } => caps.capacity() as u64 * v,
+            // Collections: the stored charge of their accounted storage (and the body header).
+            HObj::List { items, .. } => items.charge(),
+            HObj::Map(b) => b
+                .first()
+                .map_or(0, crate::collections::table::Table::charge),
+            HObj::Set(b) => b
+                .first()
+                .map_or(0, crate::collections::table::Table::charge),
         }
     }
     fn release_children(self, sink: &mut dyn FnMut(Handle)) {
@@ -75,6 +93,9 @@ impl Payload for HObj {
             HObj::Comp { fields, .. } => fields.into_iter().rev().for_each(&mut give),
             HObj::Closure { caps, .. } => caps.into_iter().rev().for_each(&mut give),
             HObj::Cell(v) => give(v),
+            HObj::List { items, .. } => items.into_items().into_iter().rev().for_each(&mut give),
+            HObj::Map(b) => b.into_iter().for_each(|t| t.into_values(&mut give)),
+            HObj::Set(b) => b.into_iter().for_each(|t| t.into_values(&mut give)),
         }
     }
 }
@@ -98,6 +119,9 @@ pub enum Value {
     Func(PlainFunc),
     /// An opaque native handle (v6), confined by verification to registers, native boundaries and disposal entries.
     Handle(crate::resources::Handle),
+    /// A weak reference to a collection (format v8): its identity `(index, generation, brand)`. Owns no count and
+    /// keeps nothing alive.
+    Weak(crate::rheap::WeakRef),
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -131,6 +155,7 @@ impl Value {
             Value::Obj(_) => return None,
             Value::Func(f) => Value::Func(*f),
             Value::Handle(h) => Value::Handle(*h),
+            Value::Weak(w) => Value::Weak(*w),
             Value::Int(x) => Value::Int(*x),
             Value::Float(x) => Value::Float(*x),
             Value::Bool(b) => Value::Bool(*b),
@@ -195,6 +220,7 @@ impl Value {
             Value::Unit => ValTy::Unit,
             Value::Func(f) => ValTy::Func(f.sig),
             Value::Handle(h) => ValTy::Handle(h.ty),
+            Value::Weak(_) => ValTy::CollKind(pura_bytecode::CollCtor::Weak),
             Value::Obj(_) => return None,
         })
     }
@@ -207,12 +233,17 @@ impl Value {
             Value::Unit => ValTy::Unit,
             Value::Func(f) => ValTy::Func(f.sig),
             Value::Handle(h) => ValTy::Handle(h.ty),
+            Value::Weak(_) => ValTy::CollKind(pura_bytecode::CollCtor::Weak),
             Value::Obj(h) => match heap.get(h)? {
                 HObj::Str(_) => ValTy::Str,
                 HObj::Comp { type_idx, .. } => ValTy::Composite(*type_idx),
                 HObj::Cell(_) => ValTy::Cell,
                 HObj::Closure { sig, .. } => ValTy::Func(*sig),
                 HObj::Error(_) => ValTy::Error,
+                // A collection carries its kind only: its element types are proven by verification.
+                HObj::List { .. } => ValTy::CollKind(pura_bytecode::CollCtor::List),
+                HObj::Map(_) => ValTy::CollKind(pura_bytecode::CollCtor::Map),
+                HObj::Set(_) => ValTy::CollKind(pura_bytecode::CollCtor::Set),
             },
         })
     }
@@ -281,6 +312,7 @@ impl PartialEq for Value {
             (Value::Unit, Value::Unit) => true,
             (Value::Func(a), Value::Func(b)) => a == b,
             (Value::Handle(a), Value::Handle(b)) => a == b,
+            (Value::Weak(a), Value::Weak(b)) => a == b,
             (Value::Obj(a), Value::Obj(b)) => a.same_object(b),
             _ => false,
         }
@@ -633,10 +665,82 @@ fn eq_pair<'h>(
             (HObj::Closure { .. }, HObj::Closure { .. }) | (HObj::Cell(_), HObj::Cell(_)) => {
                 Ok(p.same_object(q))
             }
+            // Collections: no identity shortcut. A list compares element-wise in index order.
+            (HObj::List { items: a, .. }, HObj::List { items: b, .. }) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                work.push((a.as_slice(), b.as_slice()));
+                Ok(true)
+            }
+            // A map or set compares order-independently: equal sizes, and every key of one found in the other (then, for
+            // a map, the values compared). Each lookup is charged to this comparison's budget, never to key work.
+            (HObj::Map(a), HObj::Map(b)) => {
+                let (ta, tb) = (first(a)?, first(b)?);
+                if ta.live() != tb.live() {
+                    return Ok(false);
+                }
+                let mut pos = ta.next_live(0);
+                while let Some(i) = pos {
+                    let e = ta.entry(i).ok_or(CmpFail::Integrity)?;
+                    match lookup_charged(tb, &e.key, heap, budget)? {
+                        Some(j) => {
+                            let f = tb.entry(u64::from(j)).ok_or(CmpFail::Integrity)?;
+                            work.push((
+                                std::slice::from_ref(&e.value),
+                                std::slice::from_ref(&f.value),
+                            ));
+                        }
+                        None => return Ok(false),
+                    }
+                    pos = ta.next_live(i + 1);
+                }
+                Ok(true)
+            }
+            (HObj::Set(a), HObj::Set(b)) => {
+                let (ta, tb) = (first(a)?, first(b)?);
+                if ta.live() != tb.live() {
+                    return Ok(false);
+                }
+                let mut pos = ta.next_live(0);
+                while let Some(i) = pos {
+                    let e = ta.entry(i).ok_or(CmpFail::Integrity)?;
+                    if lookup_charged(tb, e, heap, budget)?.is_none() {
+                        return Ok(false);
+                    }
+                    pos = ta.next_live(i + 1);
+                }
+                Ok(true)
+            }
             _ => Ok(false),
         },
+        // A weak reference is equal to another naming the same object (identity, stable after the target's death).
+        (Value::Weak(p), Value::Weak(q)) => Ok(p == q),
         _ => Ok(false),
     }
+}
+
+/// The single table of a map or set body.
+fn first<E>(
+    body: &[crate::collections::table::Table<E>],
+) -> Result<&crate::collections::table::Table<E>, CmpFail> {
+    body.first().ok_or(CmpFail::Integrity)
+}
+
+/// The slot of key `k` in `t`, its work charged to the comparison budget before it is done: the key's unfolded size
+/// (walked, unit by unit), then `h(live) · (H(k) + 1)` for the search, which bounds every comparison it makes.
+fn lookup_charged<E: crate::collections::table::Entry>(
+    t: &crate::collections::table::Table<E>,
+    k: &Value,
+    heap: &Heap,
+    budget: &mut CmpBudget,
+) -> Result<Option<u32>, CmpFail> {
+    let h = crate::collections::keys::walk_charged(k, heap, &mut |n| budget.charge(n))
+        .map_err(|_| CmpFail::Integrity)??;
+    let search =
+        crate::collections::keys::avl_height_bound(t.live()).saturating_mul(h.saturating_add(1));
+    budget.charge(search)?;
+    crate::collections::table::find_slot(t, k, heap).map_err(|_| CmpFail::Integrity)
 }
 
 #[cfg(test)]

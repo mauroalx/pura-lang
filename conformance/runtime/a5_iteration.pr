@@ -1,0 +1,17 @@
+fn main() {
+    let xs: List<String> = ["a", "b", "c"]
+    for x in xs { print(x) }
+    for i, x in xs.enumerate() { print(i, x) }
+    let m: Map<Int, String> = [2: "two", 1: "one"]
+    for k in m.keys() { print(k) }
+    for v in m.values() { print(v) }
+    for k, v in m.entries() { print(k, v) }
+    for e in Set::of(9, 8) { print(e) }
+    var n = 0
+    for i in [1, 2, 3, 4, 5] {
+        if i == 2 { continue }
+        if i == 4 { break }
+        n = n + i
+    }
+    print(n)
+}
