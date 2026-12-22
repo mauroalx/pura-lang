@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+### Added (collections, EXPERIMENTAL)
+
+- Typed collections in the language: `List<T>`, `Map<K, V>`, `Set<T>` and weak references `Weak<C>`, with literals
+  (`[…]`, `[k: v]`, `[]`, `[:]`), index steps and index assignment, members, `Set::of`/`Set::from`, `weak(…)`,
+  `for` loops (with `enumerate`, `keys`, `values`, `entries`), and `break`/`continue`
+  ([language reference](language-reference.md) §17).
+- New diagnostics `syntax:S0018`–`S0021` and `semantic:E0055`–`E0064`; runtime errors `IndexOutOfBounds`,
+  `KeyNotFound`, `CollectionModifiedDuringIteration`, `KeyWorkLimitExceeded` and `CollectionLengthExceeded`.
+- Bytecode format v8 (collection types and instructions); earlier formats are rejected.
+
+Compatibility:
+
+- `for`, `in`, `break` and `continue` are now reserved words: a program using one of them as a name no longer
+  compiles (`syntax:S0002`).
+- A program declaring a type or function named `List`, `Map`, `Set`, `Weak` or `weak` still compiles; it now shadows the
+  prelude item in its module (warning `semantic:E0041`).
+- Bytecode compiled by earlier versions must be recompiled.
+
 ### Changed (examples)
 
 - `examples/` now covers every implemented language area: records, enums with pattern matching, function values and

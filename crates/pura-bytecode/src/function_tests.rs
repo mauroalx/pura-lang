@@ -289,10 +289,11 @@ fn decoder_rejects_malformed_kinds_and_slots() {
     let count_at = (0..empty.len()).find(|&i| empty[i] != inst[i]).unwrap();
     let kind_at = count_at + 4;
     assert_eq!(inst[kind_at], 0x00);
-    bad[kind_at] = 0x02;
+    // `0x02` is the v8 collection kind; the first undefined kind is `0x03`.
+    bad[kind_at] = 0x03;
     assert_eq!(
         decode(&bad).unwrap_err(),
-        DecodeError::UnknownClosedKind { value: 2 }
+        DecodeError::UnknownClosedKind { value: 3 }
     );
 }
 

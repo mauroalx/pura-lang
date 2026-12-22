@@ -79,6 +79,12 @@ pub enum ValTy {
     Error,
     /// An opaque native handle of the catalog's handle type `id` (v6).
     Handle(u16),
+    /// A collection or weak-reference type (v8), identified by its canonical closed-table id.
+    Coll(u32),
+    /// **Runtime only** (never a static type): the identity of a collection or weak value, which carries no element
+    /// types (they are established by verification). It conforms to every closed collection type of the same constructor
+    /// ([`Verified::conforms`]); the element types are established by verification.
+    CollKind(crate::CollCtor),
 }
 
 impl ValTy {
@@ -94,6 +100,7 @@ impl ValTy {
             ValTy::Cell => "cell",
             ValTy::Error => "Error",
             ValTy::Handle(_) => "handle",
+            ValTy::Coll(_) | ValTy::CollKind(_) => "collection",
         }
     }
 
@@ -156,6 +163,31 @@ pub enum NativeRet {
     Result(ValTy, ValTy),
 }
 
+/// A type pattern of a parametric native signature (format v8): a fixed leaf, a type parameter, a collection type
+/// over patterns, or (return only) the module's intrinsic `Option` over a pattern.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum NTy {
+    /// A fixed primitive leaf (`Int`, `Float`, `Bool`, `Str` or `Unit`).
+    Leaf(ValTy),
+    /// The `k`-th type parameter of the signature.
+    TParam(u8),
+    /// A collection or weak type over patterns (`args.len() == ctor.arity()`).
+    Coll(crate::CollCtor, Vec<NTy>),
+    /// `Option<pattern>` of the module's intrinsic `Option` (return position only).
+    Option(Box<NTy>),
+}
+
+/// A parametric native signature (format v8): type parameters with their capability bounds, the parameter patterns
+/// (one per argument) and the return pattern. A call site's argument types bind every type parameter (first-order
+/// matching: no unification of two unknowns); the return is the substitution of the return pattern, which the call
+/// site declares (`CallNativeT.ret`) and the verifier checks. Host-registered and identity-checked, not encoded.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ParamSig {
+    pub tparams: Vec<CapabilityBits>,
+    pub params: Vec<NTy>,
+    pub ret: NTy,
+}
+
 /// The contract of one handle type of the native catalog (v6), indexed by its handle-type id: the native that
 /// disposes it (`fn(Handle) -> Unit` or `fn(Handle) -> Result<Unit, Error>`), and whether that disposal is fallible.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +210,9 @@ pub struct NativeRegistry {
     /// The fixed parameter types of every native (v6), when the catalog declares them. Without them the verifier cannot
     /// check a handle argument against its parameter, so it rejects every handle-bearing native argument (fail closed).
     params: Option<Vec<Vec<ValTy>>>,
+    /// The parametric signatures (format v8), by native index (`None`: an ordinary native). A parametric native is
+    /// called only with `CallNativeT`; an ordinary one only with `CallNative`.
+    param_sigs: Vec<Option<ParamSig>>,
 }
 
 impl NativeRegistry {
@@ -193,6 +228,7 @@ impl NativeRegistry {
             sigs,
             handles: Vec::new(),
             params: None,
+            param_sigs: Vec::new(),
         }
     }
 
@@ -203,6 +239,7 @@ impl NativeRegistry {
             sigs,
             handles,
             params: None,
+            param_sigs: Vec::new(),
         }
     }
 
@@ -212,6 +249,23 @@ impl NativeRegistry {
     pub fn with_param_types(mut self, params: Vec<Vec<ValTy>>) -> Self {
         self.params = Some(params);
         self
+    }
+
+    /// Declares the parametric signatures (format v8), by native index.
+    #[must_use]
+    pub fn with_param_sigs(mut self, mut sigs: Vec<Option<ParamSig>>) -> Self {
+        // Canonical form (registries are compared for identity): trailing ordinary natives are not listed.
+        while matches!(sigs.last(), Some(None)) {
+            sigs.pop();
+        }
+        self.param_sigs = sigs;
+        self
+    }
+
+    /// The parametric signature of native `idx`, if it is a parametric native.
+    #[must_use]
+    pub fn param_sig(&self, idx: usize) -> Option<&ParamSig> {
+        self.param_sigs.get(idx)?.as_ref()
     }
 
     /// The declared fixed parameter types of native `idx`, if the catalog declares parameter types.
@@ -421,6 +475,21 @@ pub enum VerifyError {
     /// A cell (an internal reference) used anywhere but as a `CellGet`/`CellSet` cell, a `Move` source, a cell capture
     /// operand of `MakeClosure` or a cell capture read — or a register that merges a cell with a non-cell.
     CellMisuse { func: u32, pc: u32 },
+    /// Hidden iteration state (the `IterInit` state window) read by any instruction other than `IterNext`, or an
+    /// `IterNext` whose state window does not hold one iteration's state on every incoming path (format v8).
+    IterStateMisuse { func: u32, pc: u32 },
+    /// A typed native call does not match the native's parametric signature (format v8).
+    NativeSignatureMismatch {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
+    /// A collection or weak-reference instruction violated its operand contract (format v8; `what` names it).
+    CollectionContract {
+        func: u32,
+        pc: u32,
+        what: &'static str,
+    },
     /// A closure instruction violated its operand contract (`what` names it).
     ClosureContract {
         func: u32,
@@ -774,6 +843,16 @@ impl fmt::Display for VerifyError {
                 f,
                 "function {func} instr {pc}: a cell is used where only a value is allowed"
             ),
+            E::IterStateMisuse { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: hidden iteration state is used outside its IterNext"
+            ),
+            E::NativeSignatureMismatch { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: native signature mismatch: {what}")
+            }
+            E::CollectionContract { func, pc, what } => {
+                write!(f, "function {func} instr {pc}: collection contract: {what}")
+            }
             E::ClosureContract { func, pc, what } => {
                 write!(f, "function {func} instr {pc}: closure contract violated ({what})")
             }
@@ -1129,6 +1208,19 @@ impl<'a> Verified<'a> {
         self.instruction_evidence.get(func, pc)
     }
 
+    /// Whether a runtime type identity `found` conforms to the expected closed type `expected`: equal, or a collection
+    /// or weak value's kind against a closed collection type of that constructor (its element types are proven by
+    /// verification and never re-scanned at a boundary).
+    #[must_use]
+    pub fn conforms(&self, found: ValTy, expected: ValTy) -> bool {
+        match (found, expected) {
+            (ValTy::CollKind(k), ValTy::Coll(id)) => {
+                matches!(self.frozen.get(id as usize), Some(ClosedEntry::Coll(c)) if c.ctor == k)
+            }
+            _ => found == expected,
+        }
+    }
+
     /// Whether the verifier proved that this reachable Move reads a concrete inline scalar type. This is evidence for
     /// the VM's internal reference-register set only; it does not change bytecode semantics or a boundary check.
     #[doc(hidden)]
@@ -1164,6 +1256,15 @@ impl<'a> Verified<'a> {
     pub fn type_resolver(&self) -> TypeResolver {
         TypeResolver::from_instances(&self.frozen)
     }
+
+    /// The constructor of frozen closed type `id` when it is a collection or weak type (format v8), else `None`.
+    #[must_use]
+    pub fn coll_ctor(&self, id: u32) -> Option<crate::CollCtor> {
+        match self.frozen.get(id as usize)? {
+            ClosedEntry::Coll(c) => Some(c.ctor),
+            ClosedEntry::Instance(_) | ClosedEntry::Func(_) => None,
+        }
+    }
 }
 
 // ---- Abstract state ---------------------------------------------------------------------
@@ -1185,6 +1286,13 @@ enum AbsTy {
     /// (v6): poisoned — every read of it is rejected (`HandleConfinement`). It keeps the handle's provenance through
     /// joins, so `Unknown` never stands for a value that may be handle-bearing.
     HandleConflict,
+    /// Hidden iteration state (format v8): slot `slot` (0 the collection, 1 the position, 2 the generation snapshot)
+    /// of an `IterInit` state window over a collection of type `coll` in `mode`. Only `IterNext` may read it.
+    Iter {
+        coll: VTy,
+        mode: crate::IterMode,
+        slot: u8,
+    },
 }
 
 /// The meet of two abstract register types. `bearing` tells whether a known type is handle-bearing. Equal types meet
@@ -1196,6 +1304,9 @@ fn absty_meet(a: AbsTy, b: AbsTy, bearing: &dyn Fn(VTy) -> bool) -> AbsTy {
     match (a, b) {
         (AbsTy::Ty(p), AbsTy::Ty(q)) if p == q => AbsTy::Ty(p),
         (AbsTy::Cell(p), AbsTy::Cell(q)) if p == q => AbsTy::Cell(p),
+        // Iteration state meets only the identical state; with anything else it is poisoned like a cell merge.
+        (AbsTy::Iter { .. }, _) | (_, AbsTy::Iter { .. }) if a == b => a,
+        (AbsTy::Iter { .. }, _) | (_, AbsTy::Iter { .. }) => AbsTy::CellConflict,
         (AbsTy::Cell(_) | AbsTy::CellConflict, _) | (_, AbsTy::Cell(_) | AbsTy::CellConflict) => {
             AbsTy::CellConflict
         }
@@ -1213,6 +1324,7 @@ fn absty_name(t: AbsTy) -> &'static str {
         AbsTy::Cell(_) => "cell",
         AbsTy::CellConflict => "cell merged with a non-cell",
         AbsTy::HandleConflict => "handle-bearing value merged with another type",
+        AbsTy::Iter { .. } => "iteration state",
     }
 }
 
@@ -1224,7 +1336,17 @@ fn is_cellish(t: Option<AbsTy>) -> bool {
 /// The registers an instruction **reads** as values, where a cell is never allowed. The cell positions — a
 /// `CellGet`/`CellSet` cell, a `Move` source, a `MakeClosure` operand (checked against its slot kind) and the
 /// `CellSet` source (checked separately) — are not listed.
-fn value_reads(instr: &Instr) -> Vec<u32> {
+/// The registers per entry of a `CollExtend` window: 1 for a list or set, 2 for a map (key, value). The structural
+/// passes do not know the collection's kind: the type pass records it per instruction (`0` = not known, and then the
+/// map-sized window is assumed — never fewer registers than the instruction may read).
+pub(crate) fn extend_entry_width(widths: &[u8], pc: usize) -> u32 {
+    match widths.get(pc) {
+        Some(1) => 1,
+        _ => 2,
+    }
+}
+
+fn value_reads(instr: &Instr, per_entry: u32) -> Vec<u32> {
     let window = |base: crate::Reg, argc: u16| (0..u32::from(argc)).map(move |i| base.0 + i);
     match instr {
         Instr::LoadConst { .. }
@@ -1271,6 +1393,17 @@ fn value_reads(instr: &Instr) -> Vec<u32> {
         Instr::ErrAppend {
             primary, secondary, ..
         } => vec![primary.0, secondary.0],
+        Instr::CollNew { .. } => Vec::new(),
+        // The window is `count` entries of `per_entry` registers (2 for a map).
+        Instr::CollExtend { coll, base, count } => std::iter::once(coll.0)
+            .chain((0..u32::from(*count) * per_entry).map(|i| base.0.saturating_add(i)))
+            .collect(),
+        Instr::IndexGet { coll, key, .. } => vec![coll.0, key.0],
+        Instr::IndexSet { coll, key, src } => vec![coll.0, key.0, src.0],
+        Instr::Len { coll, .. } | Instr::IterInit { coll, .. } => vec![coll.0],
+        Instr::IterNext { state, .. } => window(*state, 3).collect(),
+        Instr::MakeWeak { src, .. } | Instr::Upgrade { src, .. } => vec![src.0],
+        Instr::CallNativeT { base, argc, .. } => window(*base, *argc).collect(),
     }
 }
 
@@ -1434,9 +1567,10 @@ fn vty_handle_bearing(entries: &[ClosedEntry], t: VTy) -> bool {
 /// Every register an instruction reads, in any position (values, cells, `Move` sources, capture operands). A
 /// `HandleConflict` register may not be read in any of them. (Collected from [`for_each_read`], the single
 /// definition.)
-fn all_reads(instr: &Instr) -> Vec<u32> {
+#[cfg(test)]
+fn all_reads(instr: &Instr, per_entry: u32) -> Vec<u32> {
     let mut v = Vec::new();
-    let _ = for_each_read::<()>(instr, &mut |r| {
+    let _ = for_each_read::<()>(instr, per_entry, &mut |r| {
         v.push(r);
         Ok(())
     });
@@ -1446,7 +1580,11 @@ fn all_reads(instr: &Instr) -> Vec<u32> {
 /// Visits every register an instruction reads, in the order [`all_reads`] lists them (value operands first, as
 /// [`value_reads`]; then `Move`/`CellSet` sources, cell operands and capture operands), without allocating. Stops at the
 /// first error the visitor returns.
-fn for_each_read<E>(instr: &Instr, f: &mut impl FnMut(u32) -> Result<(), E>) -> Result<(), E> {
+fn for_each_read<E>(
+    instr: &Instr,
+    per_entry: u32,
+    f: &mut impl FnMut(u32) -> Result<(), E>,
+) -> Result<(), E> {
     let window = |base: crate::Reg, argc: u16| (0..u32::from(argc)).map(move |i| base.0 + i);
     match instr {
         Instr::LoadConst { .. }
@@ -1520,6 +1658,36 @@ fn for_each_read<E>(instr: &Instr, f: &mut impl FnMut(u32) -> Result<(), E>) -> 
             f(primary.0)?;
             f(secondary.0)?;
         }
+        Instr::CollNew { .. } => {}
+        Instr::CollExtend { coll, base, count } => {
+            f(coll.0)?;
+            for i in 0..u32::from(*count) * per_entry {
+                f(base.0.saturating_add(i))?;
+            }
+        }
+        Instr::IndexGet { coll, key, .. } => {
+            f(coll.0)?;
+            f(key.0)?;
+        }
+        Instr::IndexSet { coll, key, src } => {
+            f(coll.0)?;
+            f(key.0)?;
+            f(src.0)?;
+        }
+        Instr::Len { coll, .. } | Instr::IterInit { coll, .. } => f(coll.0)?,
+        // The state window is read by `IterNext` (listed so the call-window rule sees it; the hidden-state check
+        // exempts exactly these reads).
+        Instr::IterNext { state, .. } => {
+            for r in window(*state, 3) {
+                f(r)?;
+            }
+        }
+        Instr::MakeWeak { src, .. } | Instr::Upgrade { src, .. } => f(src.0)?,
+        Instr::CallNativeT { base, argc, .. } => {
+            for r in window(*base, *argc) {
+                f(r)?;
+            }
+        }
     }
     match instr {
         Instr::Move { src, .. } | Instr::CellSet { src, .. } => f(src.0)?,
@@ -1538,9 +1706,9 @@ fn for_each_read<E>(instr: &Instr, f: &mut impl FnMut(u32) -> Result<(), E>) -> 
 }
 
 /// The number of registers an instruction reads ([`for_each_read`]'s visits), without allocating.
-fn read_count(instr: &Instr) -> u64 {
+fn read_count(instr: &Instr, per_entry: u32) -> u64 {
     let mut n = 0u64;
-    let _ = for_each_read::<()>(instr, &mut |_| {
+    let _ = for_each_read::<()>(instr, per_entry, &mut |_| {
         n += 1;
         Ok(())
     });
@@ -1930,15 +2098,20 @@ fn verify_generic_and_functions(
             natives,
             native_rets: &native_rets,
         };
-        if let Err(e) = verify_function(&ctx, &mut gen, &mut work, obligations, evidence) {
-            res = Err(e);
-            break;
-        }
+        let widths = match verify_function(&ctx, &mut gen, &mut work, obligations, evidence) {
+            Ok(w) => w,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        };
         // v7 (overlapping register windows): after a call, every caller register at or above the call's argument
         // window base is dead except the call's result. Runs after the function's structural and type analysis (its
         // registers are range-checked; that analysis's states are released) and charges the same module-wide work
         // counter.
-        if let Err(e) = check_call_window_rule(func, fi as u32, gen.budget.limits(), &mut work) {
+        if let Err(e) =
+            check_call_window_rule(func, fi as u32, &widths, gen.budget.limits(), &mut work)
+        {
             res = Err(e);
             break;
         }
@@ -2021,6 +2194,18 @@ pub fn first_generic_construct(module: &BytecodeModule) -> Option<&'static str> 
                 | Instr::NewEnum {
                     ty: TypeRef::Open(_),
                     ..
+                }
+                | Instr::CollNew {
+                    ty: TypeRef::Open(_),
+                    ..
+                }
+                | Instr::Upgrade {
+                    ty: TypeRef::Open(_),
+                    ..
+                }
+                | Instr::CallNativeT {
+                    ret: TypeRef::Open(_),
+                    ..
                 } => return Some("open-TypeRef construction"),
                 _ => {}
             }
@@ -2042,6 +2227,8 @@ fn open_type_expr(te: &TypeExpr) -> Option<&'static str> {
             .iter()
             .chain(std::iter::once(&**ret))
             .find_map(open_type_expr),
+        // A collection type is generic exactly when one of its arguments is.
+        TypeExpr::Coll { args, .. } => args.iter().find_map(open_type_expr),
     }
 }
 
@@ -2052,7 +2239,7 @@ fn open_type_expr(te: &TypeExpr) -> Option<&'static str> {
 fn resolve_closed(
     te: &TypeExpr,
     frozen: &HashMap<ClosedEntry, u32>,
-    kinds: &[bool],
+    kinds: &[EntryKind],
 ) -> Result<ValTy, VerifyError> {
     match te {
         TypeExpr::Prim(p) => Ok(crate::verify_generic::val_ty_of_prim(*p)),
@@ -2086,9 +2273,51 @@ fn resolve_closed(
                     what: "function type not present in the frozen universe",
                 })
         }
+        TypeExpr::Coll { ctor, args } => {
+            let mut ca = Vec::with_capacity(args.len());
+            for a in args {
+                ca.push(closed_arg(a, frozen, kinds)?);
+            }
+            let key = ClosedEntry::Coll(crate::CollEntry {
+                ctor: *ctor,
+                args: ca,
+            });
+            frozen
+                .get(&key)
+                .map(|id| ValTy::Coll(*id))
+                .ok_or(VerifyError::InstanceMalformed {
+                    what: "collection type not present in the frozen universe",
+                })
+        }
         TypeExpr::Param(_) => Err(VerifyError::InstanceMalformed {
             what: "open type in a closed resolution",
         }),
+    }
+}
+
+/// The kind of a closed-table entry: the `ValTy` family its id denotes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntryKind {
+    Instance,
+    Func,
+    Coll,
+}
+
+impl EntryKind {
+    pub(crate) fn of(e: &ClosedEntry) -> EntryKind {
+        match e {
+            ClosedEntry::Instance(_) => EntryKind::Instance,
+            ClosedEntry::Func(_) => EntryKind::Func,
+            ClosedEntry::Coll(_) => EntryKind::Coll,
+        }
+    }
+
+    pub(crate) fn val_ty(self, id: u32) -> ValTy {
+        match self {
+            EntryKind::Instance => ValTy::Composite(id),
+            EntryKind::Func => ValTy::Func(id),
+            EntryKind::Coll => ValTy::Coll(id),
+        }
     }
 }
 
@@ -2099,8 +2328,8 @@ fn resolve_closed(
 /// `None`.
 pub struct TypeResolver {
     frozen: HashMap<ClosedEntry, u32>,
-    /// Whether each closed id names a function type (`true`) or an instance (`false`).
-    kinds: Vec<bool>,
+    /// The kind of each closed id.
+    kinds: Vec<EntryKind>,
 }
 
 impl TypeResolver {
@@ -2120,10 +2349,7 @@ impl TypeResolver {
             .enumerate()
             .map(|(i, e)| (e.clone(), i as u32))
             .collect();
-        let kinds = entries
-            .iter()
-            .map(|e| matches!(e, ClosedEntry::Func(_)))
-            .collect();
+        let kinds = entries.iter().map(EntryKind::of).collect();
         TypeResolver { frozen, kinds }
     }
 
@@ -2140,10 +2366,7 @@ impl TypeResolver {
     pub fn arg_ty(&self, a: &ClosedArg) -> Option<ValTy> {
         match a {
             ClosedArg::Prim(p) => Some(crate::verify_generic::val_ty_of_prim(*p)),
-            ClosedArg::Ref(id) => match self.kinds.get(*id as usize)? {
-                true => Some(ValTy::Func(*id)),
-                false => Some(ValTy::Composite(*id)),
-            },
+            ClosedArg::Ref(id) => Some(self.kinds.get(*id as usize)?.val_ty(*id)),
         }
     }
 
@@ -2159,16 +2382,18 @@ impl TypeResolver {
 fn closed_arg(
     te: &TypeExpr,
     frozen: &HashMap<ClosedEntry, u32>,
-    kinds: &[bool],
+    kinds: &[EntryKind],
 ) -> Result<ClosedArg, VerifyError> {
     match te {
         TypeExpr::Prim(p) => Ok(ClosedArg::Prim(*p)),
-        TypeExpr::App { .. } | TypeExpr::Func { .. } => match resolve_closed(te, frozen, kinds)? {
-            ValTy::Composite(id) | ValTy::Func(id) => Ok(ClosedArg::Ref(id)),
-            _ => Err(VerifyError::InstanceMalformed {
-                what: "non-composite instance argument",
-            }),
-        },
+        TypeExpr::App { .. } | TypeExpr::Func { .. } | TypeExpr::Coll { .. } => {
+            match resolve_closed(te, frozen, kinds)? {
+                ValTy::Composite(id) | ValTy::Func(id) | ValTy::Coll(id) => Ok(ClosedArg::Ref(id)),
+                _ => Err(VerifyError::InstanceMalformed {
+                    what: "non-composite instance argument",
+                }),
+            }
+        }
         TypeExpr::Param(_) => Err(VerifyError::InstanceMalformed {
             what: "open type in a closed resolution",
         }),
@@ -2186,8 +2411,8 @@ fn closed_arg_of(v: ValTy) -> Result<ClosedArg, VerifyError> {
         ValTy::Unit => ClosedArg::Prim(crate::PrimTy::Unit),
         ValTy::Error => ClosedArg::Prim(crate::PrimTy::Error),
         ValTy::Handle(id) => ClosedArg::Prim(crate::PrimTy::Handle(id)),
-        ValTy::Composite(id) | ValTy::Func(id) => ClosedArg::Ref(id),
-        ValTy::Cell => {
+        ValTy::Composite(id) | ValTy::Func(id) | ValTy::Coll(id) => ClosedArg::Ref(id),
+        ValTy::Cell | ValTy::CollKind(_) => {
             return Err(VerifyError::InstanceMalformed {
                 what: "a cell has no closed type",
             })
@@ -2219,6 +2444,11 @@ struct FnStatic<'a> {
 /// declared return type in that scope, the substituted signature of each call to a generic callee, and the
 /// canonical type of each open construction operand.
 struct FnTypes<'m> {
+    /// Per instruction: the registers per entry of a `CollExtend` (1 or 2; 0 = not a known collection extension),
+    /// recorded by the read/type pass for the structural call-window rule.
+    extend_width: Vec<u8>,
+    /// The function contains an `IterInit` (the only creator of iteration state); recorded by the structural pass.
+    has_iter: bool,
     sc: Scope<'m>,
     params: Vec<VTy>,
     ret: VTy,
@@ -2354,7 +2584,12 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
             .flatten()
             .map(|id| VTy::C(ValTy::Func(id)))
     };
+    // Built by `verify_function` when its structural pass found a collection extension (else empty: an absent entry
+    // means the map-sized window).
+    let extend_width: Vec<u8> = Vec::new();
     Ok(FnTypes {
+        extend_width,
+        has_iter: false,
         sc,
         params,
         ret,
@@ -2374,7 +2609,7 @@ fn verify_function<'m>(
     work: &mut u64,
     obligations: &mut Vec<VmObligation>,
     evidence: &mut InstructionEvidence,
-) -> Result<(), VerifyError> {
+) -> Result<Vec<u8>, VerifyError> {
     let func = st.func;
     let fi = st.fi;
     let n = func.code.len();
@@ -2383,8 +2618,15 @@ fn verify_function<'m>(
     }
     let nreg = func.num_registers;
 
-    // (1) Structural validity of every instruction, including unreachable ones.
+    // (1) Structural validity of every instruction, including unreachable ones. The same single pass records the two
+    // structural facts the later passes specialize on (no additional traversal of the code).
+    let (mut has_iter, mut has_extend) = (false, false);
     for (pc, instr) in func.code.iter().enumerate() {
+        match instr {
+            Instr::IterInit { .. } => has_iter = true,
+            Instr::CollExtend { .. } => has_extend = true,
+            _ => {}
+        }
         check_structural(
             instr,
             fi,
@@ -2416,6 +2658,16 @@ fn verify_function<'m>(
 
     // (3)+(4) Function-scoped types, definite initialization (fixpoint, budgeted) and static type checks.
     let mut ft = fn_types(st, gen)?;
+    ft.has_iter = has_iter;
+    if has_extend {
+        // One byte per instruction (the code length is bounded by the decoded module).
+        ft.extend_width
+            .try_reserve_exact(n)
+            .map_err(|_| VerifyError::ResourceLimitExceeded {
+                what: "verifier allocation",
+            })?;
+        ft.extend_width.resize(n, 0);
+    }
     for (pc, fallible) in run_kinds {
         let t = if fallible {
             let def = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Result).ok_or(
@@ -2458,7 +2710,8 @@ fn verify_function<'m>(
         obligations,
         evidence,
     )?;
-    Ok(())
+    // The per-instruction collection-extension widths, for the call-window rule.
+    Ok(std::mem::take(&mut ft.extend_width))
 }
 
 /// The cleanup kind a cleanup push registers (v6): `Some(true)` fallible, `Some(false)` infallible, `None` not a push.
@@ -2651,6 +2904,77 @@ fn intrinsic_def(defs: &[TypeDef], k: crate::Intrinsic) -> Option<u32> {
 /// are module-relative and never a native contract) and a `Handle` leaf names a declared handle type. Every handle
 /// type's disposer is a declared native taking exactly one argument and returning `Unit` (infallible) or
 /// `Result<Unit, Error>` (fallible), as its declared fallibility says.
+/// Well-formedness of the parametric signatures (format v8), before any module is verified: one per native at most;
+/// fixed arity equal to the parameter count; leaves are primitives; patterns nest at most 4 deep; every type parameter
+/// is bound inside a collection parameter (so it never binds a bare argument such as a handle) and every one in the
+/// return occurs in a parameter (the return is derivable); `Option` only in the return.
+fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
+    let bad = |what| Err(VerifyError::NativeCatalogMalformed { what });
+    if natives.param_sigs.len() > natives.len() {
+        return bad("parametric signatures for natives that do not exist");
+    }
+    // A bitset over every possible type-parameter index (`TParam` holds a `u8`): no allocation per signature, no cap.
+    struct Seen {
+        n: usize,
+        bound_in_coll: [u64; 4],
+        out_of_range: bool,
+    }
+    fn walk(t: &NTy, depth: u32, in_coll: bool, ret: bool, seen: &mut Seen) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        match t {
+            NTy::Leaf(v) => matches!(
+                v,
+                ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit
+            ),
+            NTy::TParam(k) => {
+                if usize::from(*k) >= seen.n {
+                    seen.out_of_range = true;
+                } else if in_coll && !ret {
+                    seen.bound_in_coll[usize::from(*k >> 6)] |= 1 << (*k & 63);
+                }
+                true
+            }
+            NTy::Coll(c, args) => {
+                args.len() == c.arity() && args.iter().all(|a| walk(a, depth + 1, true, ret, seen))
+            }
+            NTy::Option(a) => ret && walk(a, depth + 1, in_coll, ret, seen),
+        }
+    }
+    for (i, ps) in natives.param_sigs.iter().enumerate() {
+        let Some(ps) = ps else { continue };
+        match natives.get(i).map(|s| s.arity) {
+            Some(NativeArity::Fixed(n)) if usize::from(n) == ps.params.len() => {}
+            _ => return bad("a parametric native's arity differs from its parameter patterns"),
+        }
+        let n = ps.tparams.len();
+        let mut seen = Seen {
+            n,
+            bound_in_coll: [0; 4],
+            out_of_range: false,
+        };
+        for p in &ps.params {
+            if !walk(p, 0, false, false, &mut seen) {
+                return bad("a parametric native's parameter pattern is malformed");
+            }
+        }
+        if !walk(&ps.ret, 0, false, true, &mut seen) {
+            return bad("a parametric native's return pattern is malformed");
+        }
+        // Every declared type parameter must be bound (more than 256 can never all be: a `TParam` names at most 256).
+        let all_bound =
+            (0..n).all(|k| k < 256 && seen.bound_in_coll[k >> 6] & (1 << (k & 63)) != 0);
+        if !all_bound {
+            return bad("a type parameter is not bound inside a collection parameter");
+        }
+        if seen.out_of_range {
+            return bad("a type parameter index is out of range");
+        }
+    }
+    Ok(())
+}
+
 fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
     let n_handles = natives.handle_type_count();
     if n_handles > usize::from(u16::MAX) + 1 {
@@ -2661,7 +2985,11 @@ fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
     let leaf_ok = |v: ValTy| match v {
         ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit | ValTy::Error => true,
         ValTy::Handle(id) => usize::from(id) < n_handles,
-        ValTy::Composite(_) | ValTy::Func(_) | ValTy::Cell => false,
+        ValTy::Composite(_)
+        | ValTy::Func(_)
+        | ValTy::Coll(_)
+        | ValTy::CollKind(_)
+        | ValTy::Cell => false,
     };
     for i in 0..natives.len() {
         let Some(sig) = natives.get(i) else { continue };
@@ -2675,6 +3003,7 @@ fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
             });
         }
     }
+    check_param_sigs(natives)?;
     if let Some(params) = &natives.params {
         if params.len() != natives.len() {
             return Err(VerifyError::NativeCatalogMalformed {
@@ -2682,6 +3011,15 @@ fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
             });
         }
         for (i, ps) in params.iter().enumerate() {
+            // A parametric native's parameters are its patterns (checked above); it lists no leaf types.
+            if natives.param_sig(i).is_some() {
+                if !ps.is_empty() {
+                    return Err(VerifyError::NativeCatalogMalformed {
+                        what: "a parametric native also lists leaf parameter types",
+                    });
+                }
+                continue;
+            }
             let n = match natives.get(i).map(|s| s.arity) {
                 Some(NativeArity::Fixed(n) | NativeArity::AtLeast(n)) => usize::from(n),
                 None => 0,
@@ -2772,7 +3110,9 @@ fn mentions_handle(t: &TypeExpr) -> bool {
     match t {
         TypeExpr::Prim(p) => p.is_handle(),
         TypeExpr::Param(_) => false,
-        TypeExpr::App { args, .. } => args.iter().any(mentions_handle),
+        TypeExpr::App { args, .. } | TypeExpr::Coll { args, .. } => {
+            args.iter().any(mentions_handle)
+        }
         TypeExpr::Func { params, ret } => {
             params.iter().any(mentions_handle) || mentions_handle(ret)
         }
@@ -2829,6 +3169,13 @@ fn check_confinement(module: &BytecodeModule) -> Result<(), VerifyError> {
                     .any(|a| matches!(a, ClosedArg::Ref(_)) && arg_hb(a));
                 if bad_param || arg_hb(&f.ret) {
                     return reject("a function type carries a handle-bearing value other than a handle parameter");
+                }
+                (false, false)
+            }
+            // Collections may not hold handle-bearing values in A5 (handle confinement extends to their arguments).
+            ClosedEntry::Coll(c) => {
+                if c.args.iter().any(arg_hb) {
+                    return reject("a collection type argument is handle-bearing");
                 }
                 (false, false)
             }
@@ -3028,6 +3375,58 @@ fn check_structural(
                 None => return Err(VerifyError::NativeIndexOutOfRange { func: fi, pc }),
                 Some(sig) => check_native_arity(sig, argc, fi, pc)?,
             }
+            if natives.param_sig(native.0 as usize).is_some() {
+                return Err(VerifyError::CollectionContract {
+                    func: fi,
+                    pc,
+                    what: "a parametric native is called only with a typed native call",
+                });
+            }
+            check_arg_range(base.0, argc, nreg, fi, pc)?;
+        }
+        // Format v8. A collection window holds at least one entry and fits the frame (a map's second half is checked
+        // with its type); an iteration state window is three registers that the destinations stay out of.
+        Instr::CollExtend { base, count, .. } => {
+            if count == 0 {
+                return Err(VerifyError::CollectionContract {
+                    func: fi,
+                    pc,
+                    what: "an extension appends at least one entry",
+                });
+            }
+            check_arg_range(base.0, count, nreg, fi, pc)?;
+        }
+        Instr::IterInit { state, .. } => check_arg_range(state.0, 3, nreg, fi, pc)?,
+        Instr::IterNext {
+            state,
+            dst,
+            dst2,
+            exit,
+        } => {
+            check_arg_range(state.0, 3, nreg, fi, pc)?;
+            if !offset_in_range(exit, code_len) {
+                return Err(VerifyError::JumpTargetOutOfRange {
+                    func: fi,
+                    pc,
+                    target: exit.0,
+                });
+            }
+            let in_state = |r: crate::Reg| r.0 >= state.0 && r.0 - state.0 < 3;
+            if in_state(dst) || dst2.is_some_and(in_state) || dst2 == Some(dst) {
+                return Err(VerifyError::CollectionContract {
+                    func: fi,
+                    pc,
+                    what: "iteration destinations overlap each other or the state window",
+                });
+            }
+        }
+        Instr::CallNativeT {
+            native, base, argc, ..
+        } => {
+            match natives.get(native.0 as usize) {
+                None => return Err(VerifyError::NativeIndexOutOfRange { func: fi, pc }),
+                Some(sig) => check_native_arity(sig, argc, fi, pc)?,
+            }
             check_arg_range(base.0, argc, nreg, fi, pc)?;
         }
         _ => {}
@@ -3105,7 +3504,15 @@ fn defined_register(instr: &Instr) -> Option<u32> {
         | Instr::CellGet { dst, .. }
         | Instr::LoadSelf { dst }
         | Instr::CleanupRun { dst, .. }
-        | Instr::ErrAppend { dst, .. } => Some(dst.0),
+        | Instr::ErrAppend { dst, .. }
+        | Instr::CollNew { dst, .. }
+        | Instr::IndexGet { dst, .. }
+        | Instr::Len { dst, .. }
+        | Instr::MakeWeak { dst, .. }
+        | Instr::Upgrade { dst, .. }
+        | Instr::CallNativeT { dst, .. } => Some(dst.0),
+        // The first register of the state window (the other two: [`defined_registers`]).
+        Instr::IterInit { state, .. } => Some(state.0),
         // The result of an indirect call lands in its window base.
         Instr::CallIndirect { base, .. } => Some(base.0),
         Instr::Jump { .. }
@@ -3115,7 +3522,24 @@ fn defined_register(instr: &Instr) -> Option<u32> {
         | Instr::MatchDispatch { .. }
         | Instr::CellSet { .. }
         | Instr::CleanupPushClosure { .. }
-        | Instr::CleanupPushDispose { .. } => None,
+        | Instr::CleanupPushDispose { .. }
+        | Instr::CollExtend { .. }
+        | Instr::IndexSet { .. }
+        | Instr::IterNext { .. } => None,
+    }
+}
+
+/// Every register an instruction writes on its fall-through edge, for the call-window rule: [`defined_register`] plus
+/// the rest of an `IterInit` state window. (`IterNext` writes its destinations on one edge only and is listed as
+/// defining nothing: conservative.)
+fn defined_registers(instr: &Instr) -> [Option<u32>; 3] {
+    match instr {
+        Instr::IterInit { state, .. } => [
+            Some(state.0),
+            state.0.checked_add(1),
+            state.0.checked_add(2),
+        ],
+        _ => [defined_register(instr), None, None],
     }
 }
 
@@ -3167,10 +3591,11 @@ fn invalidating_call_base(instr: &Instr) -> Option<u32> {
 fn check_call_window_rule(
     f: &FunctionChunk,
     fi: u32,
+    widths: &[u8],
     limits: &VerifyLimits,
     work: &mut u64,
 ) -> Result<(), VerifyError> {
-    call_window_rule(f, fi, limits, work).map(|_| ())
+    call_window_rule_with(f, fi, widths, limits, work).map(|_| ())
 }
 
 /// The call-window rule's state measurements, in units: the peak (stored + the temporaries checked on top) and the
@@ -3198,13 +3623,7 @@ fn call_free_call_window_work(m: &BytecodeModule) -> u64 {
         let mut leader = vec![false; n];
         leader[0] = true;
         for (pc, i) in f.code.iter().enumerate() {
-            if matches!(
-                i,
-                Instr::Jump { .. }
-                    | Instr::JumpIfFalse { .. }
-                    | Instr::MatchDispatch { .. }
-                    | Instr::Return { .. }
-            ) {
+            if is_control(i) {
                 for s in successors(i, pc) {
                     if s < n {
                         leader[s] = true;
@@ -3230,7 +3649,7 @@ fn call_free_call_window_work(m: &BytecodeModule) -> u64 {
                     invalidating_call_base(i).is_none(),
                     "oracle is for call-free modules"
                 );
-                total += 1 + all_reads(i).len() as u64;
+                total += 1 + all_reads(i, 2).len() as u64;
                 let succ = successors(i, pc);
                 let ends = succ.len() != 1 || succ[0] != pc + 1 || pc + 1 >= n || leader[pc + 1];
                 if ends {
@@ -3301,9 +3720,57 @@ fn evidence_words(m: &BytecodeModule) -> u64 {
 /// of a block an owned tail is stored: as a new tail if it is short, otherwise flattened with the prefix into a new base
 /// — the same chain-then-flatten policy as `RegMap`. A join merges both views into a new base when the set changes.
 #[allow(clippy::too_many_lines)]
+/// [`call_window_rule_with`] without recorded extension widths (every `CollExtend` window map-sized: never fewer
+/// registers than it may read). Used by the rule's own tests.
+#[cfg(test)]
 fn call_window_rule(
     f: &FunctionChunk,
     fi: u32,
+    limits: &VerifyLimits,
+    work: &mut u64,
+) -> Result<CwStats, VerifyError> {
+    call_window_rule_with(f, fi, &[], limits, work)
+}
+
+/// Whether an instruction transfers control other than to the next instruction only (it ends a basic block and its
+/// targets start one): the jumps, a dispatch, a return, and an iteration step (fall through or exit).
+fn is_control(instr: &Instr) -> bool {
+    matches!(
+        instr,
+        Instr::Jump { .. }
+            | Instr::JumpIfFalse { .. }
+            | Instr::MatchDispatch { .. }
+            | Instr::Return { .. }
+            | Instr::IterNext { .. }
+    )
+}
+
+/// The registers an instruction defines on its `k`-th successor edge only (beyond [`defined_registers`], which holds
+/// on every edge): an iteration step writes its destinations on the fall-through edge (`k = 0`) and the three state
+/// registers (with `Unit`) on the exit edge (`k = 1`).
+fn edge_defined_registers(instr: &Instr, k: usize) -> [Option<u32>; 3] {
+    match *instr {
+        Instr::IterNext {
+            state, dst, dst2, ..
+        } => {
+            if k == 0 {
+                [Some(dst.0), dst2.map(|d| d.0), None]
+            } else {
+                [
+                    Some(state.0),
+                    state.0.checked_add(1),
+                    state.0.checked_add(2),
+                ]
+            }
+        }
+        _ => [None, None, None],
+    }
+}
+
+fn call_window_rule_with(
+    f: &FunctionChunk,
+    fi: u32,
+    widths: &[u8],
     limits: &VerifyLimits,
     work: &mut u64,
 ) -> Result<CwStats, VerifyError> {
@@ -3416,13 +3883,7 @@ fn call_window_rule(
     charge(work, n as u64)?;
     leader[0] = true;
     for (pc, instr) in f.code.iter().enumerate() {
-        if matches!(
-            instr,
-            Instr::Jump { .. }
-                | Instr::JumpIfFalse { .. }
-                | Instr::MatchDispatch { .. }
-                | Instr::Return { .. }
-        ) {
+        if is_control(instr) {
             for_each_successor(instr, pc, &mut |t| {
                 if t < n {
                     leader[t] = true;
@@ -3470,11 +3931,14 @@ fn call_window_rule(
                     part(&arena, tail, tlen)
                 };
                 let len = bp.len() + tp.len();
+                let per_entry = extend_entry_width(widths, pc);
                 charge(
                     work,
-                    1u64.saturating_add(read_count(instr).saturating_mul(1 + search(len))),
+                    1u64.saturating_add(
+                        read_count(instr, per_entry).saturating_mul(1 + search(len)),
+                    ),
                 )?;
-                for_each_read(instr, &mut |r| {
+                for_each_read(instr, per_entry, &mut |r| {
                     if u64::from(r) < floor
                         || bp.binary_search(&r).is_ok()
                         || tp.binary_search(&r).is_ok()
@@ -3506,7 +3970,7 @@ fn call_window_rule(
                     plen = part(&arena, base, plen).partition_point(|&r| r < b) as u32;
                 }
             }
-            if let Some(w) = defined_register(instr) {
+            for w in defined_registers(instr).into_iter().flatten() {
                 if u64::from(w) >= floor {
                     let bp = part(&arena, base, plen);
                     let tp_len = if owned { own.len() } else { tlen as usize };
@@ -3645,12 +4109,53 @@ fn call_window_rule(
             let own_bytes = own.capacity() as u64 * ENTRY;
             let olen = u64::from(plen) + u64::from(tlen);
             let mut failure: Option<VerifyError> = None;
+            let mut edge = 0usize;
             for_each_successor(instr, pc, &mut |succ| {
+                let k = edge;
+                edge += 1;
                 if failure.is_some() || succ >= n {
                     // A reachable fallthrough past the end was rejected structurally.
                     return;
                 }
                 let step = (|| -> Result<bool, VerifyError> {
+                    // An edge-specific definition (an iteration step's destinations on its fall-through edge, its
+                    // state on its exit edge) gives this edge its own state: the block's set plus the registers at
+                    // or above the floor that it defines, as a new stored vector (charged like a join).
+                    let mut extra: Vec<u32> = edge_defined_registers(instr, k)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&w| u64::from(w) >= out.floor)
+                        .collect();
+                    let (out, olen) = if extra.is_empty() {
+                        (out, olen)
+                    } else {
+                        let (ob, ot) = (
+                            part(&arena, out.base, out.plen),
+                            part(&arena, out.tail, out.tlen),
+                        );
+                        let total = ob.len() + ot.len() + extra.len();
+                        charge(work, total as u64)?;
+                        check(stored, own_bytes + total as u64 * ENTRY)?;
+                        let mut nv: Vec<u32> = Vec::new();
+                        cw_reserve(&mut nv, total).map_err(oom)?;
+                        nv.extend_from_slice(ob);
+                        nv.extend_from_slice(ot);
+                        nv.append(&mut extra);
+                        nv.sort_unstable();
+                        nv.dedup();
+                        let len = nv.len() as u32;
+                        let id = push_arena(&mut arena, &mut stored, &mut check, own_bytes, nv)?;
+                        (
+                            St {
+                                floor: out.floor,
+                                base: id,
+                                plen: len,
+                                tail: NONE,
+                                tlen: 0,
+                            },
+                            u64::from(len),
+                        )
+                    };
                     match entry[succ] {
                         None => {
                             // Adoption shares the vectors: O(1).
@@ -3786,6 +4291,11 @@ fn for_each_successor(instr: &Instr, pc: usize, f: &mut impl FnMut(usize)) {
         Instr::JumpIfFalse { target, .. } => {
             f(pc + 1);
             f(target.0 as usize);
+        }
+        // Format v8: an iteration step continues with the loop body or leaves at `exit`.
+        Instr::IterNext { exit, .. } => {
+            f(pc + 1);
+            f(exit.0 as usize);
         }
         Instr::MatchDispatch { arms, default, .. } => {
             for (_, t) in arms {
@@ -3991,7 +4501,11 @@ fn init_fixpoint<'m>(
                 "defined_register disagrees with transfer_write at pc {pc}: {:?}",
                 func.code[pc]
             );
+            let extra = extra_writes(gen, ft, &func.code[pc], &state);
             if let Some((r, v)) = write {
+                charged_insert(&mut state, r, v, meter)?;
+            }
+            for (r, v) in extra.into_iter().flatten() {
                 charged_insert(&mut state, r, v, meter)?;
             }
         }
@@ -3999,15 +4513,31 @@ fn init_fixpoint<'m>(
         // (later adoptions share it); until then it is a temporary of every join it takes part in. A join that changes
         // a successor's state is charged by the size it stores (see `meet_into`).
         let mut fresh = state.take_fresh() as u64;
-        for s in successors(&func.code[last], last) {
+        let is_iter_next = matches!(func.code[last], Instr::IterNext { .. });
+        for (k, s) in successors(&func.code[last], last).into_iter().enumerate() {
             if s >= n || !blocks.reachable[s] {
                 continue;
             }
+            // An iteration step's two edges carry different writes (format v8).
+            let mut edge_fresh = 0u64;
+            let edge = if is_iter_next {
+                let mut e = iter_next_edge(gen, ft, &func.code[last], &state, k == 0, meter)?;
+                edge_fresh = e.take_fresh() as u64;
+                Some(e)
+            } else {
+                None
+            };
+            let mut fresh_here = fresh.saturating_add(edge_fresh);
+            let out = edge.as_ref().unwrap_or(&state);
             let entries: &[ClosedEntry] = &gen.uni.frozen.entries;
             let (changed, _) = meet_into(
                 &mut in_states[s],
-                &state,
-                &mut fresh,
+                out,
+                if is_iter_next {
+                    &mut fresh_here
+                } else {
+                    &mut fresh
+                },
                 &ft.params,
                 &|t| vty_handle_bearing(entries, t),
                 meter,
@@ -4020,6 +4550,199 @@ fn init_fixpoint<'m>(
         }
     }
     Ok(in_states)
+}
+
+/// The abstract type of slot `slot` of an iteration state started over register `coll` in `mode`: the iteration
+/// state when `coll` holds a collection the mode applies to, else a poisoned merge (every later read rejected; the
+/// `IterInit` itself is rejected by the read pass).
+fn iter_slot(
+    gen: &Gen<'_, '_>,
+    ft: &FnTypes<'_>,
+    in_map: &FrameMap,
+    coll: u32,
+    mode: crate::IterMode,
+    slot: u8,
+) -> AbsTy {
+    match classify(in_map, coll, &ft.params) {
+        Some(AbsTy::Ty(t)) if iter_mode_ok(gen.coll_parts(&ft.sc, t).map(|(c, _)| c), mode) => {
+            AbsTy::Iter {
+                coll: t,
+                mode,
+                slot,
+            }
+        }
+        _ => AbsTy::CellConflict,
+    }
+}
+
+/// The type a `TypeRef` names in this function: a closed entry (of its kind) or an entry of the function's table.
+fn typeref_vty(gen: &Gen<'_, '_>, ft: &FnTypes<'_>, ty: TypeRef) -> Option<VTy> {
+    match ty {
+        TypeRef::Instance(i) => {
+            let e = gen.uni.frozen.entries.get(i as usize)?;
+            Some(VTy::C(EntryKind::of(e).val_ty(i)))
+        }
+        TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+    }
+}
+
+/// First-order matching of a native parameter pattern against an argument's exact type, binding each type
+/// parameter once (a second occurrence must be equal).
+fn match_nty(
+    gen: &Gen<'_, '_>,
+    sc: &crate::verify_generic::Scope<'_>,
+    p: &NTy,
+    t: VTy,
+    bind: &mut [Option<VTy>],
+) -> bool {
+    match p {
+        NTy::Leaf(v) => t == VTy::C(*v),
+        NTy::TParam(k) => match bind.get_mut(usize::from(*k)) {
+            Some(slot @ None) => {
+                *slot = Some(t);
+                true
+            }
+            Some(Some(b)) => *b == t,
+            None => false,
+        },
+        NTy::Coll(c, ps) => match gen.coll_parts(sc, t) {
+            Some((tc, ts)) if tc == *c && ts.len() == ps.len() => ps
+                .iter()
+                .zip(ts)
+                .all(|(p, t)| match_nty(gen, sc, p, t, bind)),
+            _ => false,
+        },
+        NTy::Option(_) => false,
+    }
+}
+
+/// The substitution of a return pattern under the bindings.
+fn subst_nty(
+    gen: &mut Gen<'_, '_>,
+    sc: &mut crate::verify_generic::Scope<'_>,
+    p: &NTy,
+    bind: &[Option<VTy>],
+    option: Option<u32>,
+) -> Result<Option<VTy>, VerifyError> {
+    Ok(match p {
+        NTy::Leaf(v) => Some(VTy::C(*v)),
+        NTy::TParam(k) => bind.get(usize::from(*k)).copied().flatten(),
+        NTy::Coll(c, ps) => {
+            let mut args = Vec::with_capacity(ps.len());
+            for q in ps {
+                match subst_nty(gen, sc, q, bind, option)? {
+                    Some(t) => args.push(t),
+                    None => return Ok(None),
+                }
+            }
+            Some(gen.mk_coll_ty(sc, *c, args)?)
+        }
+        NTy::Option(q) => match (option, subst_nty(gen, sc, q, bind, option)?) {
+            (Some(o), Some(t)) => Some(gen.mk_app_ty(sc, o, vec![t])?),
+            _ => None,
+        },
+    })
+}
+
+/// Whether an iteration mode applies to a collection kind.
+fn iter_mode_ok(ctor: Option<crate::CollCtor>, mode: crate::IterMode) -> bool {
+    use crate::{CollCtor as C, IterMode as M};
+    matches!(
+        (ctor, mode),
+        (Some(C::List | C::Set), M::Elements)
+            | (Some(C::List), M::Enumerate)
+            | (Some(C::Map), M::Keys | M::Values | M::Entries)
+    )
+}
+
+/// The writes an instruction makes beyond [`transfer_write`]'s single one: the second and third registers of an
+/// `IterInit` state window.
+fn extra_writes(
+    gen: &Gen<'_, '_>,
+    ft: &FnTypes<'_>,
+    instr: &Instr,
+    in_map: &FrameMap,
+) -> [Option<(u32, AbsTy)>; 2] {
+    match *instr {
+        Instr::IterInit { state, coll, mode } => [
+            state
+                .0
+                .checked_add(1)
+                .map(|r| (r, iter_slot(gen, ft, in_map, coll.0, mode, 1))),
+            state
+                .0
+                .checked_add(2)
+                .map(|r| (r, iter_slot(gen, ft, in_map, coll.0, mode, 2))),
+        ],
+        _ => [None, None],
+    }
+}
+
+/// The types an iteration yields per step: `(first, second)` for a state over `coll` in `mode`.
+fn iter_yield(
+    gen: &Gen<'_, '_>,
+    sc: &crate::verify_generic::Scope<'_>,
+    coll: VTy,
+    mode: crate::IterMode,
+) -> Option<(VTy, Option<VTy>)> {
+    use crate::IterMode as M;
+    let (_, a) = gen.coll_parts(sc, coll)?;
+    let first = *a.first()?;
+    Some(match mode {
+        M::Elements | M::Keys => (first, None),
+        M::Values => (*a.get(1)?, None),
+        M::Enumerate => (VTy::C(ValTy::Int), Some(first)),
+        M::Entries => (first, Some(*a.get(1)?)),
+    })
+}
+
+/// The state on one edge of an `IterNext` at the end of a block (the state the block ends with, `state`): on the
+/// fall-through edge the destinations hold the yielded values; on the `exit` edge the state window holds `Unit` (the
+/// runtime writes it when the iteration ends) and the destinations are unchanged. An invalid state window gives the
+/// fall-through destinations `Unknown` (the read pass rejects the instruction).
+fn iter_next_edge(
+    gen: &Gen<'_, '_>,
+    ft: &FnTypes<'_>,
+    instr: &Instr,
+    state: &FrameMap,
+    fallthrough: bool,
+    meter: &mut Meter<'_>,
+) -> Result<FrameMap, VerifyError> {
+    let mut edge = state.clone();
+    let Instr::IterNext {
+        state: sw,
+        dst,
+        dst2,
+        ..
+    } = *instr
+    else {
+        return Ok(edge);
+    };
+    if fallthrough {
+        let y = match classify(state, sw.0, &ft.params) {
+            Some(AbsTy::Iter {
+                coll,
+                mode,
+                slot: 0,
+            }) => iter_yield(gen, &ft.sc, coll, mode),
+            _ => None,
+        };
+        let (a, b) = match y {
+            Some((a, b)) => (AbsTy::Ty(a), b.map(AbsTy::Ty)),
+            None => (AbsTy::Unknown, Some(AbsTy::Unknown)),
+        };
+        charged_insert(&mut edge, dst.0, a, meter)?;
+        if let Some(d2) = dst2 {
+            charged_insert(&mut edge, d2.0, b.unwrap_or(AbsTy::Unknown), meter)?;
+        }
+    } else {
+        for i in 0..3u32 {
+            if let Some(r) = sw.0.checked_add(i) {
+                charged_insert(&mut edge, r, AbsTy::Ty(VTy::C(ValTy::Unit)), meter)?;
+            }
+        }
+    }
+    Ok(edge)
 }
 
 /// The write an instruction makes to the frame state: its destination register (if any) and the result type it is
@@ -4106,6 +4829,72 @@ fn transfer_write<'m>(
         Instr::ErrAppend { dst, .. } => {
             write = Some((dst.0, known(VTy::C(ValTy::Error))));
         }
+        // Format v8. An operand that does not have the required shape gives `Unknown` (or a poisoned iteration
+        // state); the read pass rejects the instruction.
+        Instr::CollNew { dst, ty, .. } => {
+            let t = match ty {
+                TypeRef::Instance(i) => Some(VTy::C(ValTy::Coll(i))),
+                TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+            };
+            let ok = t
+                .and_then(|t| gen.coll_parts(&ft.sc, t))
+                .is_some_and(|(c, _)| c.is_collection());
+            write = Some((
+                dst.0,
+                if ok {
+                    t.map_or(AbsTy::Unknown, known)
+                } else {
+                    AbsTy::Unknown
+                },
+            ));
+        }
+        Instr::IndexGet { dst, coll, .. } => {
+            let ty = match classify(in_map, coll.0, &ft.params) {
+                Some(AbsTy::Ty(t)) => match gen.coll_parts(&ft.sc, t) {
+                    Some((crate::CollCtor::List, a)) => {
+                        a.first().copied().map_or(AbsTy::Unknown, known)
+                    }
+                    Some((crate::CollCtor::Map, a)) => {
+                        a.get(1).copied().map_or(AbsTy::Unknown, known)
+                    }
+                    _ => AbsTy::Unknown,
+                },
+                _ => AbsTy::Unknown,
+            };
+            write = Some((dst.0, ty));
+        }
+        Instr::Len { dst, .. } => write = Some((dst.0, known(VTy::C(ValTy::Int)))),
+        Instr::IterInit { state, coll, mode } => {
+            write = Some((state.0, iter_slot(gen, ft, in_map, coll.0, mode, 0)));
+        }
+        Instr::MakeWeak { dst, src } => {
+            let ty = match classify(in_map, src.0, &ft.params) {
+                Some(AbsTy::Ty(t))
+                    if gen
+                        .coll_parts(&ft.sc, t)
+                        .is_some_and(|(c, _)| c.is_collection()) =>
+                {
+                    known(gen.mk_coll_ty(&mut ft.sc, crate::CollCtor::Weak, vec![t])?)
+                }
+                _ => AbsTy::Unknown,
+            };
+            write = Some((dst.0, ty));
+        }
+        Instr::Upgrade { dst, ty, .. } => {
+            let t = match ty {
+                TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
+                TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
+            };
+            write = Some((dst.0, t.map_or(AbsTy::Unknown, known)));
+        }
+        // The declared return (the read pass checks it against the native's signature at this site).
+        Instr::CallNativeT { dst, ret, .. } => {
+            write = Some((
+                dst.0,
+                typeref_vty(gen, ft, ret).map_or(AbsTy::Unknown, known),
+            ));
+        }
+        Instr::CollExtend { .. } | Instr::IndexSet { .. } | Instr::IterNext { .. } => {}
         Instr::CleanupPushClosure { .. } | Instr::CleanupPushDispose { .. } => {}
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
         Instr::NewRecord { dst, ty, .. } | Instr::NewEnum { dst, ty, .. } => {
@@ -4172,10 +4961,8 @@ fn transfer_write<'m>(
             write = Some((dst.0, ty));
         }
         Instr::CellNew { dst, ty, .. } => {
-            let elem = match ty {
-                TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
-                TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
-            };
+            // A closed entry is typed by its kind (a composite or a collection; cells are function-free).
+            let elem = typeref_vty(gen, ft, ty);
             write = Some((dst.0, elem.map_or(AbsTy::CellConflict, AbsTy::Cell)));
         }
         Instr::CellGet { dst, cell } => {
@@ -4445,6 +5232,7 @@ fn check_reads_and_types<'m>(
     let func = st.func;
     let fi = st.fi;
     let reachable = &blocks.reachable;
+    let has_iter = ft.has_iter;
     // Positive boundary evidence: this function's bits in the module's flat bitset (allocated before the functions are
     // verified), indexed by the function's own start, so a bit cannot attach to another function; set only where the
     // evidence predicate below holds.
@@ -4463,7 +5251,11 @@ fn check_reads_and_types<'m>(
         let instr_cost = 1 + match *instr {
             Instr::Call { argc, .. }
             | Instr::CallNative { argc, .. }
-            | Instr::CallIndirect { argc, .. } => 2 * u64::from(argc),
+            | Instr::CallIndirect { argc, .. }
+            | Instr::CallNativeT { argc, .. } => 2 * u64::from(argc),
+            // A collection extension's window (at most two registers per entry: charged map-sized, before the kind is
+            // known) is read by four checks: cells, hidden iteration state, handle conflicts, and the entry types.
+            Instr::CollExtend { count, .. } => 8 * u64::from(count),
             // Each capture operand is checked once for initialization and once for its slot type.
             Instr::MakeClosure { ref caps, .. } | Instr::CleanupPushClosure { ref caps, .. } => {
                 2 * caps.len() as u64
@@ -4484,8 +5276,12 @@ fn check_reads_and_types<'m>(
             let before = working.as_ref().ok_or(incomplete.clone())?;
             meter.work(1)?;
             let write = transfer_write(st, gen, ft, prev, &func.code[prev], before)?;
+            let extra = extra_writes(gen, ft, &func.code[prev], before);
+            let w = working.as_mut().ok_or(incomplete)?;
             if let Some((r, v)) = write {
-                let w = working.as_mut().ok_or(incomplete)?;
+                charged_insert(w, r, v, meter)?;
+            }
+            for (r, v) in extra.into_iter().flatten() {
                 charged_insert(w, r, v, meter)?;
             }
         }
@@ -4495,22 +5291,58 @@ fn check_reads_and_types<'m>(
         })?;
         let pcu = pc as u32;
         let generic = ft.generic();
+        // A collection extension reads `per_entry` registers per entry, by the kind of the collection operand (map:
+        // 2); recorded for the structural call-window rule. An operand that is not a known collection keeps the
+        // map-sized window (the instruction is rejected below in any case).
+        let per_entry = match *instr {
+            Instr::CollExtend { coll, .. } => {
+                let w = match classify(state, coll.0, &ft.params) {
+                    Some(AbsTy::Ty(t)) => match gen.coll_parts(&ft.sc, t) {
+                        Some((crate::CollCtor::List | crate::CollCtor::Set, _)) => 1u8,
+                        _ => 2,
+                    },
+                    _ => 2,
+                };
+                if let Some(slot) = ft.extend_width.get_mut(pc) {
+                    *slot = w;
+                }
+                u32::from(w)
+            }
+            _ => 2,
+        };
         // A cell is an internal reference: no instruction may read one as a value (one central check, before every
         // other check, so a misuse is always reported as such). The cell positions are checked below.
-        for r in value_reads(instr) {
+        for r in value_reads(instr, per_entry) {
             if is_cellish(classify(state, r, &ft.params)) {
                 return Err(VerifyError::CellMisuse { func: fi, pc: pcu });
             }
         }
+        // v8: hidden iteration state is read only by its `IterNext` (one central check, before every other).
+        let iter_state = match instr {
+            Instr::IterNext { state, .. } => Some(state.0),
+            _ => None,
+        };
+        // Hidden state exists only in a function that contains an `IterInit` (the only instruction that creates it;
+        // parameters and captures are never iteration state): a structural fact of the code being verified.
+        if has_iter {
+            for_each_read(instr, per_entry, &mut |r| {
+                let own = iter_state.is_some_and(|s| r >= s && r - s < 3);
+                if !own && matches!(classify(state, r, &ft.params), Some(AbsTy::Iter { .. })) {
+                    return Err(VerifyError::IterStateMisuse { func: fi, pc: pcu });
+                }
+                Ok(())
+            })?;
+        }
         // v6: a register that merges a handle-bearing value with another type may not be read in any position (one
         // central check, so a later check never sees a value whose handle provenance was lost in a join).
-        for r in all_reads(instr) {
+        for_each_read(instr, per_entry, &mut |r| {
             if matches!(classify(state, r, &ft.params), Some(AbsTy::HandleConflict)) {
                 return Err(VerifyError::HandleConfinement {
                     what: "a register that merges a handle-bearing value with another type is read",
                 });
             }
-        }
+            Ok(())
+        })?;
         // Composite ops (v3) carry operand vectors → checked by a dedicated helper (by reference).
         if matches!(
             instr,
@@ -4524,6 +5356,22 @@ fn check_reads_and_types<'m>(
                 | Instr::CompositeEq { .. }
         ) {
             check_composite_op(gen, ft, instr, state, fi, pcu)?;
+            continue;
+        }
+        if matches!(
+            instr,
+            Instr::CollNew { .. }
+                | Instr::CollExtend { .. }
+                | Instr::IndexGet { .. }
+                | Instr::IndexSet { .. }
+                | Instr::Len { .. }
+                | Instr::IterInit { .. }
+                | Instr::IterNext { .. }
+                | Instr::MakeWeak { .. }
+                | Instr::Upgrade { .. }
+                | Instr::CallNativeT { .. }
+        ) {
+            check_collection_op(st, gen, ft, instr, state, fi, pcu)?;
             continue;
         }
         let params = &ft.params;
@@ -4995,10 +5843,7 @@ fn check_reads_and_types<'m>(
             // above; an unknown value fails closed).
             Instr::CellNew { src, ty, .. } => {
                 require_init(state, params, src.0, fi, pcu)?;
-                let elem = match ty {
-                    TypeRef::Instance(i) => Some(VTy::C(ValTy::Composite(i))),
-                    TypeRef::Open(e) => ft.open_tys.get(&e).copied(),
-                };
+                let elem = typeref_vty(gen, ft, ty);
                 match (elem, classify(state, src.0, params)) {
                     (Some(e), Some(AbsTy::Ty(t))) if t == e => {}
                     (_, found) => {
@@ -5051,7 +5896,230 @@ fn check_reads_and_types<'m>(
             | Instr::GetPayload { .. }
             | Instr::MatchDispatch { .. }
             | Instr::CompositeEq { .. } => {}
+            // Format v8: checked by `check_collection_op` before this match; they never reach here.
+            Instr::CollNew { .. }
+            | Instr::CollExtend { .. }
+            | Instr::IndexGet { .. }
+            | Instr::IndexSet { .. }
+            | Instr::Len { .. }
+            | Instr::IterInit { .. }
+            | Instr::IterNext { .. }
+            | Instr::MakeWeak { .. }
+            | Instr::Upgrade { .. }
+            | Instr::CallNativeT { .. } => {}
         }
+    }
+    Ok(())
+}
+
+/// Checks a collection or weak-reference instruction's operands (format v8): every operand is initialized and has
+/// **exactly** the required type (closed: entry identity; generic: canonical symbolic identity) — collection values
+/// carry no runtime type identity, so an unknown type is never accepted and nothing is left to the VM.
+#[allow(clippy::too_many_lines)]
+fn check_collection_op<'m>(
+    st: &FnStatic<'m>,
+    gen: &mut Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
+    instr: &Instr,
+    state: &FrameMap,
+    fi: u32,
+    pc: u32,
+) -> Result<(), VerifyError> {
+    use crate::CollCtor as C;
+    let err = |what| VerifyError::CollectionContract { func: fi, pc, what };
+    // The exact known type of an initialized register.
+    let ty_of = |r: u32| -> Result<VTy, VerifyError> {
+        require_init(state, &ft.params, r, fi, pc)?;
+        match classify(state, r, &ft.params) {
+            Some(AbsTy::Ty(t)) => Ok(t),
+            Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                Err(VerifyError::CellMisuse { func: fi, pc })
+            }
+            Some(AbsTy::Iter { .. }) => Err(VerifyError::IterStateMisuse { func: fi, pc }),
+            Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
+                what: "a register that merges a handle-bearing value with another type is read",
+            }),
+            Some(AbsTy::Unknown) | None => Err(err("operand type is not exactly known")),
+        }
+    };
+    let expect = |r: u32, want: VTy, what| -> Result<(), VerifyError> {
+        if ty_of(r)? == want {
+            Ok(())
+        } else {
+            Err(err(what))
+        }
+    };
+    let coll_of = |r: u32| -> Result<(C, Vec<VTy>), VerifyError> {
+        let t = ty_of(r)?;
+        gen.coll_parts(&ft.sc, t)
+            .ok_or_else(|| err("operand is not a collection"))
+    };
+    let int = VTy::C(ValTy::Int);
+    match *instr {
+        Instr::CollNew { ty, .. } => {
+            let t = match ty {
+                TypeRef::Instance(i) => VTy::C(ValTy::Coll(i)),
+                TypeRef::Open(e) => *ft
+                    .open_tys
+                    .get(&e)
+                    .ok_or_else(|| err("open-TypeExpr index out of range"))?,
+            };
+            match gen.coll_parts(&ft.sc, t) {
+                Some((c, _)) if c.is_collection() => {}
+                _ => return Err(err("construction type is not a list, map or set type")),
+            }
+        }
+        Instr::CollExtend { coll, base, count } => {
+            let (c, a) = coll_of(coll.0)?;
+            let n = u32::from(count);
+            let regs = |i: u32| base.0.checked_add(i).ok_or_else(|| err("window overflows"));
+            match c {
+                C::List | C::Set => {
+                    for i in 0..n {
+                        expect(regs(i)?, a[0], "element type differs from the collection's")?;
+                    }
+                }
+                C::Map => {
+                    // The map window is `2·count` registers (key, value interleaved): it must fit the frame.
+                    if u64::from(base.0) + 2 * u64::from(n) > u64::from(st.func.num_registers) {
+                        return Err(VerifyError::ArgRangeOutOfFrame { func: fi, pc });
+                    }
+                    for i in 0..n {
+                        expect(regs(2 * i)?, a[0], "key type differs from the map's")?;
+                        expect(regs(2 * i + 1)?, a[1], "value type differs from the map's")?;
+                    }
+                }
+                C::Weak => return Err(err("a weak reference is not extensible")),
+            }
+        }
+        Instr::IndexGet { coll, key, .. } => match coll_of(coll.0)? {
+            (C::List, _) => expect(key.0, int, "list index is not an Int")?,
+            (C::Map, a) => expect(key.0, a[0], "key type differs from the map's")?,
+            _ => return Err(err("index read on a set or weak reference")),
+        },
+        Instr::IndexSet { coll, key, src } => match coll_of(coll.0)? {
+            (C::List, a) => {
+                expect(key.0, int, "list index is not an Int")?;
+                expect(src.0, a[0], "element type differs from the list's")?;
+            }
+            (C::Map, a) => {
+                expect(key.0, a[0], "key type differs from the map's")?;
+                expect(src.0, a[1], "value type differs from the map's")?;
+            }
+            _ => return Err(err("index write on a set or weak reference")),
+        },
+        Instr::Len { coll, .. } if !coll_of(coll.0)?.0.is_collection() => {
+            return Err(err("length of a weak reference"));
+        }
+        Instr::IterInit { coll, mode, .. } => {
+            let (c, _) = coll_of(coll.0)?;
+            if !iter_mode_ok(Some(c), mode) {
+                return Err(err("iteration mode does not apply to the collection kind"));
+            }
+        }
+        Instr::IterNext {
+            state: sw, dst2, ..
+        } => {
+            // The three state registers hold one iteration's state, intact, on every incoming path.
+            let slot = |i: u32| classify(state, sw.0 + i, &ft.params);
+            let Some(AbsTy::Iter {
+                coll,
+                mode,
+                slot: 0,
+            }) = slot(0)
+            else {
+                return Err(VerifyError::IterStateMisuse { func: fi, pc });
+            };
+            for i in 1..3u8 {
+                if slot(u32::from(i))
+                    != Some(AbsTy::Iter {
+                        coll,
+                        mode,
+                        slot: i,
+                    })
+                {
+                    return Err(VerifyError::IterStateMisuse { func: fi, pc });
+                }
+            }
+            if mode.yields_pair() != dst2.is_some() {
+                return Err(err("second destination present iff the mode yields pairs"));
+            }
+        }
+        Instr::MakeWeak { src, .. } if !coll_of(src.0)?.0.is_collection() => {
+            return Err(err("a weak reference names a list, map or set"));
+        }
+        Instr::Upgrade { src, ty, .. } => {
+            let (c, a) = coll_of(src.0)?;
+            if c != C::Weak {
+                return Err(err("upgrade of a value that is not a weak reference"));
+            }
+            let declared = match ty {
+                TypeRef::Instance(i) => VTy::C(ValTy::Composite(i)),
+                TypeRef::Open(e) => *ft
+                    .open_tys
+                    .get(&e)
+                    .ok_or_else(|| err("open-TypeExpr index out of range"))?,
+            };
+            let option = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Option)
+                .ok_or_else(|| err("the module declares no Option intrinsic"))?;
+            let want = gen.mk_app_ty(&mut ft.sc, option, vec![a[0]])?;
+            if declared != want {
+                return Err(err(
+                    "upgrade result type is not Option of the weak reference's target",
+                ));
+            }
+        }
+        Instr::CallNativeT {
+            native,
+            base,
+            argc,
+            ret,
+            ..
+        } => {
+            let ps = st.natives.param_sig(native.0 as usize).ok_or_else(|| {
+                err("a typed native call names a native without a parametric signature")
+            })?;
+            if usize::from(argc) != ps.params.len() {
+                return Err(err(
+                    "argument count differs from the native's parametric signature",
+                ));
+            }
+            // Every argument exactly typed, then matched against its pattern.
+            let mut tys = Vec::with_capacity(ps.params.len());
+            for i in 0..u32::from(argc) {
+                tys.push(ty_of(base.0 + i)?);
+            }
+            let mut bind = vec![None; ps.tparams.len()];
+            for (p, t) in ps.params.iter().zip(&tys) {
+                if !match_nty(gen, &ft.sc, p, *t, &mut bind) {
+                    return Err(VerifyError::NativeSignatureMismatch {
+                        func: fi,
+                        pc,
+                        what: "an argument does not match the native's parameter pattern",
+                    });
+                }
+            }
+            for (k, need) in ps.tparams.iter().enumerate() {
+                let t = bind[k].ok_or_else(|| err("a type parameter is not bound at this site"))?;
+                if !gen.caps_of(&mut ft.sc, t)?.contains(*need) {
+                    return Err(VerifyError::BoundNotSatisfied {
+                        what: "a native type argument does not satisfy its bound",
+                    });
+                }
+            }
+            let option = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Option);
+            let want = subst_nty(gen, &mut ft.sc, &ps.ret, &bind, option)?
+                .ok_or_else(|| err("the native's return type cannot be formed in this module"))?;
+            if typeref_vty(gen, ft, ret) != Some(want) {
+                return Err(VerifyError::NativeSignatureMismatch {
+                    func: fi,
+                    pc,
+                    what:
+                        "the declared return type differs from the native's signature at this site",
+                });
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -5094,6 +6162,7 @@ fn check_return(
             Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
                 Err(VerifyError::CellMisuse { func: fi, pc })
             }
+            Some(AbsTy::Iter { .. }) => Err(VerifyError::IterStateMisuse { func: fi, pc }),
             // Rejected earlier by the central read check; kept explicit (defense in depth).
             Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
                 what: "a register that merges a handle-bearing value with another type is read",
@@ -5114,7 +6183,7 @@ fn check_return(
             // Returned value's type not statically known (a join conflict): in a non-generic function the
             // VM checks it against the concrete declared return at runtime; in a generic body it is rejected.
             Some(AbsTy::Unknown) => match ret {
-                VTy::C(expected) if !generic => {
+                VTy::C(expected) if !generic && !matches!(expected, ValTy::Coll(_)) => {
                     obligations.push(VmObligation::DynamicTypeCheck {
                         func: fi,
                         pc,
@@ -5167,6 +6236,7 @@ fn check_call_arg_types(
             Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
                 return Err(VerifyError::CellMisuse { func: fi, pc })
             }
+            Some(AbsTy::Iter { .. }) => return Err(VerifyError::IterStateMisuse { func: fi, pc }),
             Some(AbsTy::HandleConflict) => {
                 return Err(VerifyError::HandleConfinement {
                     what: "a register that merges a handle-bearing value with another type is read",
@@ -5184,7 +6254,7 @@ fn check_call_arg_types(
                 }
             }
             Some(AbsTy::Unknown) => {
-                if generic || !matches!(expected, VTy::C(_)) {
+                if generic || !matches!(expected, VTy::C(v) if !matches!(v, ValTy::Coll(_))) {
                     return Err(conflicting_join());
                 }
                 any_unknown = true;
@@ -5259,6 +6329,7 @@ fn require_ty(
 ) -> Result<(), VerifyError> {
     match classify(state, r, params) {
         Some(AbsTy::Cell(_) | AbsTy::CellConflict) => Err(VerifyError::CellMisuse { func: fi, pc }),
+        Some(AbsTy::Iter { .. }) => Err(VerifyError::IterStateMisuse { func: fi, pc }),
         Some(AbsTy::HandleConflict) => Err(VerifyError::HandleConfinement {
             what: "a register that merges a handle-bearing value with another type is read",
         }),
@@ -5274,9 +6345,10 @@ fn require_ty(
                 })
             }
         }
-        // Initialized but type not statically known (a join conflict).
+        // Initialized but type not statically known (a join conflict). A collection type cannot be checked at run
+        // time (no element types are carried), so a join against one is rejected.
         Some(AbsTy::Unknown) => {
-            if generic {
+            if generic || matches!(want, ValTy::Coll(_)) {
                 return Err(conflicting_join());
             }
             obligations.push(VmObligation::DynamicTypeCheck {
@@ -5363,6 +6435,21 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
             primary,
             secondary,
         } => vec![dst.0, primary.0, secondary.0],
+        Instr::CollNew { dst, .. } => vec![dst.0],
+        Instr::CollExtend { coll, base, .. } => vec![coll.0, base.0],
+        Instr::IndexGet { dst, coll, key } => vec![dst.0, coll.0, key.0],
+        Instr::IndexSet { coll, key, src } => vec![coll.0, key.0, src.0],
+        Instr::Len { dst, coll } => vec![dst.0, coll.0],
+        Instr::IterInit { state, coll, .. } => vec![state.0, coll.0],
+        Instr::IterNext {
+            state, dst, dst2, ..
+        } => {
+            let mut v = vec![state.0, dst.0];
+            v.extend(dst2.iter().map(|r| r.0));
+            v
+        }
+        Instr::MakeWeak { dst, src } | Instr::Upgrade { dst, src, .. } => vec![dst.0, src.0],
+        Instr::CallNativeT { dst, base, .. } => vec![dst.0, base.0],
     }
 }
 
@@ -5413,6 +6500,153 @@ mod tests {
             ret: NativeRet::Val(ValTy::Unit),
             arg_caps: CapabilityBits::PRINTABLE,
         }])
+    }
+
+    /// A parametric-signature catalog is validated exactly: every malformed shape is refused for its own reason, a
+    /// well-formed one is accepted (the check runs on every verification and is allocation-free).
+    #[test]
+    fn parametric_native_catalogs_are_validated_exactly() {
+        use crate::CollCtor as C;
+        let list = |t: NTy| NTy::Coll(C::List, vec![t]);
+        let one = |sig: ParamSig, arity: u16| {
+            NativeRegistry::from_sigs(vec![NativeSig {
+                arity: NativeArity::Fixed(arity),
+                ret: NativeRet::Val(ValTy::Unit),
+                arg_caps: CapabilityBits::empty(),
+            }])
+            .with_param_sigs(vec![Some(sig)])
+        };
+        let sig = |n: usize, params: Vec<NTy>, ret: NTy| ParamSig {
+            tparams: vec![CapabilityBits::empty(); n],
+            params,
+            ret,
+        };
+        let why = |r: NativeRegistry| match check_native_catalog(&r) {
+            Err(VerifyError::NativeCatalogMalformed { what }) => what,
+            other => panic!("expected a malformed catalog, got {other:?}"),
+        };
+        // Accepted: `fn<T>(List<T>, T) -> Option<T>`, and two parameters bound in a map.
+        assert_eq!(
+            check_native_catalog(&one(
+                sig(
+                    1,
+                    vec![list(NTy::TParam(0)), NTy::TParam(0)],
+                    NTy::Option(Box::new(NTy::TParam(0)))
+                ),
+                2
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            check_native_catalog(&one(
+                sig(
+                    2,
+                    vec![NTy::Coll(C::Map, vec![NTy::TParam(0), NTy::TParam(1)])],
+                    NTy::Leaf(ValTy::Int)
+                ),
+                1
+            )),
+            Ok(())
+        );
+        assert!(why(one(
+            sig(1, vec![list(NTy::TParam(0))], NTy::Leaf(ValTy::Unit)),
+            2
+        ))
+        .contains("arity differs"));
+        assert!(why(one(
+            sig(
+                1,
+                vec![NTy::Option(Box::new(NTy::TParam(0)))],
+                NTy::Leaf(ValTy::Unit)
+            ),
+            1
+        ))
+        .contains("parameter pattern is malformed"));
+        assert!(why(one(
+            sig(0, vec![NTy::Leaf(ValTy::Int)], NTy::Coll(C::List, vec![])),
+            1
+        ))
+        .contains("return pattern is malformed"));
+        // `T` occurs only bare, never inside a collection parameter: not bound.
+        assert!(
+            why(one(sig(1, vec![NTy::TParam(0)], NTy::Leaf(ValTy::Unit)), 1))
+                .contains("not bound inside")
+        );
+        // `T` bound only in the return: not bound either.
+        assert!(why(one(
+            sig(1, vec![NTy::Leaf(ValTy::Int)], list(NTy::TParam(0))),
+            1
+        ))
+        .contains("not bound inside"));
+        // An index past the signature's type parameters, in a parameter and in the return.
+        assert!(why(one(
+            sig(
+                1,
+                vec![list(NTy::TParam(0)), list(NTy::TParam(1))],
+                NTy::Leaf(ValTy::Unit)
+            ),
+            2
+        ))
+        .contains("out of range"));
+        assert!(
+            why(one(sig(1, vec![list(NTy::TParam(0))], NTy::TParam(3)), 1))
+                .contains("out of range")
+        );
+        // Nesting past the depth bound.
+        let deep = list(list(list(list(list(NTy::TParam(0))))));
+        assert!(why(one(sig(1, vec![deep], NTy::Leaf(ValTy::Unit)), 1))
+            .contains("parameter pattern is malformed"));
+    }
+
+    /// Type-parameter counts around every word boundary of the binding check (63, 64, 65, 127, 128, 255, 256) are
+    /// accepted when each parameter is bound inside a collection parameter; 257 can never be (a `TParam` names at most
+    /// 256); an index one past the declared count is out of range at each boundary.
+    #[test]
+    fn parametric_signatures_have_no_type_parameter_cap_below_the_index_range() {
+        use crate::CollCtor as C;
+        let reg = |tparams: usize, params: Vec<NTy>| {
+            NativeRegistry::from_sigs(vec![NativeSig {
+                arity: NativeArity::Fixed(params.len() as u16),
+                ret: NativeRet::Val(ValTy::Unit),
+                arg_caps: CapabilityBits::empty(),
+            }])
+            .with_param_sigs(vec![Some(ParamSig {
+                tparams: vec![CapabilityBits::empty(); tparams],
+                params,
+                ret: NTy::Leaf(ValTy::Unit),
+            })])
+        };
+        let bound = |n: usize| {
+            (0..n)
+                .map(|k| NTy::Coll(C::List, vec![NTy::TParam(k as u8)]))
+                .collect::<Vec<_>>()
+        };
+        for n in [1usize, 63, 64, 65, 127, 128, 255, 256] {
+            assert_eq!(
+                check_native_catalog(&reg(n, bound(n))),
+                Ok(()),
+                "{n} bound type parameters"
+            );
+            // One fewer bound: the last parameter is not bound.
+            assert!(
+                matches!(check_native_catalog(&reg(n, bound(n - 1))),
+                    Err(VerifyError::NativeCatalogMalformed { what }) if what.contains("not bound")),
+                "{n} declared, {} bound",
+                n - 1
+            );
+            if n < 256 {
+                let mut ps = bound(n);
+                ps.push(NTy::Coll(C::List, vec![NTy::TParam(n as u8)]));
+                assert!(
+                    matches!(check_native_catalog(&reg(n, ps)),
+                        Err(VerifyError::NativeCatalogMalformed { what }) if what.contains("out of range")),
+                    "index {n} with {n} declared"
+                );
+            }
+        }
+        // 257 declared: at most 256 can be named, so one is never bound.
+        assert!(matches!(check_native_catalog(&reg(257, bound(256))),
+            Err(VerifyError::NativeCatalogMalformed { what }) if what.contains("not bound")));
     }
 
     fn empty_registry() -> NativeRegistry {

@@ -1,0 +1,2 @@
+fn has(s: Set<Int>) -> Bool { return s.contains(2) }
+fn main() { print(has(Set::of(1, 2)), has(Set::new())) }

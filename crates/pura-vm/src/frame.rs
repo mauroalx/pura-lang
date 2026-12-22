@@ -610,6 +610,19 @@ pub(crate) fn release_owned(heap: &mut Heap, old: Slot) {
 impl FrameMut<'_> {
     typed_reads!();
 
+    /// The heap object handle in register `reg` together with the heap (disjoint borrows), for an operation on the
+    /// object that does not take a new reference to it. Not a heap reference: an integrity fault.
+    pub(crate) fn obj_and_heap(
+        &mut self,
+        reg: Reg,
+        pc: u32,
+    ) -> Result<(&crate::rheap::Handle, &mut Heap), VmError> {
+        match read_slot(self.rec.func, self.regs, reg, pc)? {
+            Value::Obj(h) => Ok((h, &mut *self.heap)),
+            _ => Err(VmError::HeapIntegrity),
+        }
+    }
+
     /// Writes (materializes / substitutes) a value into a register of this frame's window (a register outside the
     /// window is ignored). Any previous value in the slot is dropped (its `Rc` released) deterministically.
     pub fn write(&mut self, reg: Reg, value: Value) {

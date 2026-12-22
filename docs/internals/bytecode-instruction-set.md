@@ -1,7 +1,7 @@
 # Bytecode Instruction Set and Model
 
-**Status:** IMPLEMENTED (M0; extended through bytecode **v4** — composite and generic opcodes, Alpha A1.1–A1.3
-implementation candidate, EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
+**Status:** IMPLEMENTED (M0; extended through bytecode **v8** — composite and generic opcodes, function values,
+cleanup and native resources, overlapping call windows, collections and weak references; EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
 (M0.3 step 2, crate `pura-bytecode`); **encoding/decoding** (step 6), the **verifier** (step 7),
 **source mapping** (step 8), and **execution** (the register VM, M0.4) are all implemented.
 Spec: `MILESTONE_0.md` §7, RFC-0002.
@@ -15,7 +15,7 @@ without the lexer/parser/sema (MILESTONE_0 §12).
 
 ## Format identity (NORMATIVE)
 
-- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION` (`1` at M0; `6` currently — see
+- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION` (`1` at M0; `8` currently, the only version accepted — see
   [bytecode-encoding.md](bytecode-encoding.md)).
 - The **format version** is distinct from the **language version**, the **edition**, and the
   **compiler version**. The same language version may emit different format versions over time; a
@@ -27,7 +27,7 @@ without the lexer/parser/sema (MILESTONE_0 §12).
   **register allocation in the compiler** (step 4), not by this model.
 - Calling convention (`Call`/`CallNative`): arguments occupy consecutive registers
   `[base, base + argc)`; the result is written to `dst`.
-- **Overlapping call windows (format v7).** For `Call` and `CallIndirect` the callee's register window begins at the
+- **Overlapping call windows (since format v7).** For `Call` and `CallIndirect` the callee's register window begins at the
   caller's register `base`: the callee's parameter `i` *is* caller register `base + i` (arguments are passed in place,
   not copied). After the call returns, every caller register `r >= base` is **invalidated** — its value is gone — except
   the call's result register (`dst` for `Call`, `base` for `CallIndirect`), until `r` is written again. Registers
@@ -108,11 +108,40 @@ the entry, never in a register) or the disposal of a handle by its type's dispos
 Type definitions may be marked as the intrinsic `Option` or `Result`: natives whose contract returns `Option`/`Result`
 are resolved against the marked definitions of the module being verified.
 
+### Collections and weak references (format v8)
+
+Three collection value kinds and a weak reference are added. `List<E>`, `Map<K, V>` and `Set<T>` are heap objects
+(reference types: a `Move` shares the object); `Weak<C>` (`C` a list, map or set type) is a non-owning reference to
+one. A collection type appears as a `TypeExpr::Coll` (open) or a closed-table collection entry; its constructor fixes
+its argument count. Collection values carry **no runtime type identity**: every operand's exact type is established by
+the verifier, and the VM reads only the object's kind. In metered execution each instruction charges its base step,
+and the work it does beyond that is charged before it is done (see [vm-runtime.md](vm-runtime.md)).
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 38 | `CollNew dst, ty, reserve` | `dst :=` a new, **empty** list, map or set of the type `ty` (a `TypeRef` naming a list, map or set type), whose storage for `reserve` entries is admitted and allocated before anything else. A literal is lowered as `CollNew` followed by its elements, so a construction that would exceed a limit is refused before any element expression runs. |
+| 39 | `CollExtend coll, base, count` | Appends the register window starting at `base` to the collection under construction in `coll`. The window is `count` registers for a list or set and `2·count` for a map (key, value interleaved, key first); `count ≥ 1`. Each entry is applied as one insertion against the capacity admitted by `CollNew` (it never grows the storage): a map keeps the first position of a repeated key and takes the later value; a set keeps the first of equal elements. The window registers keep their values. |
+| 40 | `IndexGet dst, coll, key` | `dst := coll[key]`: a list element (`key: Int`; outside `0 ≤ key < len` is the runtime error `IndexOutOfBounds`) or a map value (an absent key is `KeyNotFound`). Not defined for a set or weak reference. |
+| 41 | `IndexSet coll, key, src` | `coll[key] := src`: replaces a list element in range (not structural; out of range is `IndexOutOfBounds`), or inserts or replaces a map entry (structural only when the key is new). Not defined for a set or weak reference. |
+| 42 | `Len dst, coll` | `dst :=` the number of entries of a list, map or set, as an `Int`. |
+| 43 | `IterInit state, coll, mode` | Starts an iteration over `coll` and writes the **hidden iteration state** — the three registers `[state, state + 3)`: a new reference to the collection, the position (with the mode), and a snapshot of the collection's structural generation. `mode` is `Elements` (list or set), `Enumerate` (list: index and element), `Keys`, `Values` or `Entries` (map: key and value). The state registers can be read only by `IterNext`. |
+| 44 | `IterNext state, dst, dst2, exit` | Advances the iteration held in `state`. It has **two successor edges**: if an entry remains, it writes the yielded value into `dst` (and, for `Enumerate`/`Entries`, the second value into `dst2`, present exactly for those modes), updates the position and falls through; at the end it writes `Unit` over the three state registers — releasing the hidden reference — and jumps to `exit`. A structural change of the collection since `IterInit` is the runtime error `CollectionModifiedDuringIteration`. The destinations lie outside the state window and differ from each other. |
+| 45 | `MakeWeak dst, src` | `dst :=` a weak reference to the list, map or set in `src`. It owns no reference count and keeps nothing alive. |
+| 46 | `Upgrade dst, src, ty` | `dst := Some(c)` if the weak reference in `src` still names a live collection `c` (a new strong reference), else `None`. `ty` names the result type, which must be the module's intrinsic `Option` applied to the weak reference's target type. |
+| 47 | `CallNativeT native, base, argc, dst, ret` | Calls a generic native whose return type depends on its argument types: as `CallNative` (arguments in `[base, base + argc)`, result in `dst`, no frame pushed, no caller register invalidated), with `ret` declaring the return type at this site. The declaration is checked by the verifier against the native's parametric signature, never trusted. A native with a parametric signature can be called only by `CallNativeT`. |
+
+The collection members that are not instructions are **20 generic natives** appended to the native catalog after its
+other entries, in this order: `List.push`, `List.remove`, `List.get`, `List.is_empty`, `List.clear`, `List.clone`,
+`Map.get`, `Map.insert`, `Map.remove`, `Map.contains_key`, `Map.is_empty`, `Map.clear`, `Map.clone`, `Set.insert`,
+`Set.remove`, `Set.contains`, `Set.from`, `Set.is_empty`, `Set.clear`, `Set.clone`. Each has a parametric signature and
+is called through `CallNativeT`. `len` is the `Len` instruction, `upgrade` is `Upgrade`, and indexing is
+`IndexGet`/`IndexSet`.
+
 ## Module model
 
 - `BytecodeModule { format_version, consts: ConstPool, type_defs, instances, functions: Vec<FunctionChunk> }` —
   `type_defs` are record/enum definitions (with type parameters and their capability bounds); `instances` is
-  the closed canonical instance table.
+  the closed canonical type table: generic instances, function types and (format v8) collection and weak types.
 - `FunctionChunk { name, arity, num_registers, generic_params, params_ty, ret_ty, type_exprs, code: Vec<Instr> }`
   — the signature is authoritative; `type_exprs` is the function's open-type table.
 

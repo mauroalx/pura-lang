@@ -1,0 +1,2 @@
+fn f(m: Map<String, TestFile>) { }
+fn main() { }

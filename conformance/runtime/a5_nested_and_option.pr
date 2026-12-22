@@ -1,0 +1,20 @@
+record P { x: Int }
+enum Slot { Empty, Has(List<Int>) }
+fn first(xs: List<Option<Int>>) -> Option<Int> {
+    let v = xs[0]?
+    return Some(v + 1)
+}
+fn main() {
+    let grid: List<List<Int>> = [[1, 2], [3]]
+    grid[1].push(4)
+    let byname: Map<String, P> = ["p": P { x: 1 }]
+    byname["p"] = P { x: 2 }
+    let slots: List<Slot> = [Slot::Empty, Slot::Has([7])]
+    for s in slots {
+        match s {
+            Slot::Empty => print("empty")
+            Slot::Has(v) => print(v)
+        }
+    }
+    print(grid, byname["p"].x, first([Some(1)]), first([None]))
+}

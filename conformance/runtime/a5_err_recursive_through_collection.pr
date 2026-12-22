@@ -1,0 +1,2 @@
+record Node { kids: List<Node> }
+fn main() { }

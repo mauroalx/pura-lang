@@ -76,6 +76,21 @@ pub enum VmError {
     /// A structural-equality comparison (`CompositeEq`) exceeded its work budget (`MAX_EQ_WORK`, A1.2).
     /// Controlled: raised for **both** `==` and `!=`, so resource exhaustion is never silently equal/unequal.
     EqLimitExceeded { func: u32, pc: u32 },
+    /// A list index outside `0..len` (format v8). Controlled.
+    IndexOutOfBounds {
+        func: u32,
+        pc: u32,
+        index: i64,
+        len: u64,
+    },
+    /// A map index read of an absent key (format v8). Controlled.
+    KeyNotFound { func: u32, pc: u32 },
+    /// A collection changed structurally during an iteration over it (format v8). Controlled.
+    CollectionModifiedDuringIteration { func: u32, pc: u32 },
+    /// A keyed collection operation exceeded `max_key_work` (format v8). Controlled (the class of `EqLimitExceeded`).
+    KeyWorkLimitExceeded { func: u32, pc: u32, max: u64 },
+    /// A collection would exceed the element cap (format v8). Resource limit.
+    CollectionLengthExceeded { func: u32, pc: u32 },
     /// A composite-type instruction hit a runtime condition the verifier guarantees cannot occur in a
     /// *verified* module (e.g. an operand that is not a composite, a field/payload index out of range,
     /// or a `GetPayload` whose value holds a different variant than named). Defense in depth: reported
@@ -278,6 +293,10 @@ impl VmError {
             | E::RemByZero { .. }
             | E::OutputWriteFailed { .. }
             | E::EqLimitExceeded { .. }
+            | E::IndexOutOfBounds { .. }
+            | E::KeyNotFound { .. }
+            | E::CollectionModifiedDuringIteration { .. }
+            | E::KeyWorkLimitExceeded { .. }
             | E::FormatLimitExceeded { .. }
             | E::AcquisitionFailed { .. }
             | E::ResourceStale { .. } => TerminationClass::ControlledPanic,
@@ -289,6 +308,7 @@ impl VmError {
             | E::HeapStorageUnavailable
             | E::ObjectLimitExceeded { .. }
             | E::HeapBytesExceeded { .. }
+            | E::CollectionLengthExceeded { .. }
             | E::DecodedBytesExceeded { .. }
             | E::HeapIdentityExhausted
             | E::FrameTooLarge { .. }
@@ -349,6 +369,7 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Cell => "cell",
         ValTy::Error => "Error",
         ValTy::Handle(_) => "handle",
+        ValTy::Coll(_) | ValTy::CollKind(_) => "collection",
     }
 }
 
@@ -429,6 +450,28 @@ impl fmt::Display for VmError {
             E::EqLimitExceeded { func, pc } => write!(
                 f,
                 "function {func} instr {pc}: structural equality exceeded the work limit"
+            ),
+            E::IndexOutOfBounds {
+                func,
+                pc,
+                index,
+                len,
+            } => write!(
+                f,
+                "function {func} instr {pc}: index {index} out of bounds for length {len}"
+            ),
+            E::KeyNotFound { func, pc } => write!(f, "function {func} instr {pc}: key not found"),
+            E::CollectionModifiedDuringIteration { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: collection modified during iteration"
+            ),
+            E::KeyWorkLimitExceeded { func, pc, max } => write!(
+                f,
+                "function {func} instr {pc}: key work exceeded the limit of {max} units"
+            ),
+            E::CollectionLengthExceeded { func, pc } => write!(
+                f,
+                "function {func} instr {pc}: collection length limit exceeded"
             ),
             E::CompositeRuntime { func, pc, what } => {
                 write!(f, "function {func} instr {pc}: composite runtime error ({what})")

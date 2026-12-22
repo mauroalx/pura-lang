@@ -96,6 +96,11 @@ pub struct Limits {
     /// comparison); under a finite step policy the same units are also charged to the step budget, which is
     /// whole-execution.
     pub max_eq_work: u64,
+    /// Maximum work units of one keyed collection operation (and of each construction entry): one per value node of
+    /// the unfolded argument key, plus its string bytes, plus every unit of every key comparison, cumulatively, in
+    /// ordinary and finite execution. Exceeding it is the controlled `VmError::KeyWorkLimitExceeded`, charged before
+    /// the work; supported range `0..=MAX_SUPPORTED_OPERATION_WORK`.
+    pub max_key_work: u64,
     /// **L13** — maximum work of a **single** runtime type-resolution site execution (a generic `Call`
     /// resolving its type arguments and parameter types, an open `NewRecord`/`NewEnum` construction, or the
     /// return-type check of a generic function): one unit per type-expression node substituted and one per
@@ -146,6 +151,7 @@ impl Default for Limits {
             // Default: 1 << 20 work units per structural-equality comparison, mirroring
             // `MAX_PRINT_WORK`. Bounds time and the equality worklist (aux memory ≤ ~16 MiB worst case).
             max_eq_work: crate::value::MAX_EQ_WORK,
+            max_key_work: crate::collections::MAX_KEY_WORK,
             max_resolve_work: 1 << 20,
             max_cleanup_entries: 65_536,
             max_error_secondaries: 64,
@@ -166,7 +172,7 @@ impl Limits {
     /// # Errors
     /// [`crate::VmError::UnsupportedLimit`] naming the first out-of-range limit.
     pub fn validate(&self) -> Result<(), crate::VmError> {
-        let checks: [(&'static str, u64, u64, u64); 10] = [
+        let checks: [(&'static str, u64, u64, u64); 11] = [
             (
                 "max_frame_registers",
                 u64::from(self.max_frame_registers),
@@ -188,6 +194,12 @@ impl Limits {
             (
                 "max_eq_work",
                 self.max_eq_work,
+                0,
+                MAX_SUPPORTED_OPERATION_WORK,
+            ),
+            (
+                "max_key_work",
+                self.max_key_work,
                 0,
                 MAX_SUPPORTED_OPERATION_WORK,
             ),

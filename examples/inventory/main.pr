@@ -1,0 +1,16 @@
+// A small inventory: records stored in a map, generic helpers over lists, and a module boundary.
+import stock
+from stock import Item
+
+fn main() {
+    let shelf = stock.new_shelf()
+    stock.add(shelf, Item { name: "bolt", qty: 40 })
+    stock.add(shelf, Item { name: "nut", qty: 0 })
+    stock.add(shelf, Item { name: "gear", qty: 3 })
+    print(stock.names(shelf))
+    print(stock.missing(shelf))
+    match shelf.get("gear") {
+        Some(item) => print(item.name, item.qty)
+        None => print("no gear")
+    }
+}

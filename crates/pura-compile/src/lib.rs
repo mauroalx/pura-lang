@@ -301,6 +301,15 @@ impl Evaluator<'_> {
                 self.eval_nested_consts(&u.init);
                 self.eval_block_consts(&u.body);
             }
+            Stmt::For(f) => {
+                self.eval_nested_consts(&f.iterable);
+                self.eval_block_consts(&f.body);
+            }
+            Stmt::SetIndex { target, value, .. } => {
+                self.eval_nested_consts(target);
+                self.eval_nested_consts(value);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 
@@ -334,6 +343,8 @@ impl Evaluator<'_> {
             Expr::Closure(_) => None,
             // The `?` operator is not a constant expression (sema rejects it, E0020).
             Expr::Try { .. } => None,
+            // Collection literals and index steps are not constant expressions (sema rejects them, E0020).
+            Expr::ListLit { .. } | Expr::MapLit { .. } | Expr::Index { .. } => None,
         }
     }
 
@@ -362,6 +373,17 @@ impl Evaluator<'_> {
                 }
                 Expr::RecordLit { fields, .. } => stack.extend(fields.iter().map(|f| &f.value)),
                 Expr::Field { base, .. } => stack.push(base),
+                Expr::ListLit { elems, .. } => stack.extend(elems.iter()),
+                Expr::MapLit { entries, .. } => {
+                    for en in entries.iter() {
+                        stack.push(&en.key);
+                        stack.push(&en.value);
+                    }
+                }
+                Expr::Index { base, index, .. } => {
+                    stack.push(base);
+                    stack.push(index);
+                }
                 Expr::Match {
                     scrutinee, arms, ..
                 } => {

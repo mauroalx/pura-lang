@@ -11,6 +11,8 @@
 //! **Type safety.** Values carry an intrinsic tag checked at each typed instruction; see
 //! `docs/internals/vm-type-safety.md` for why this is sufficient without format signatures.
 
+mod coll_ops;
+mod collections;
 mod compact;
 pub mod error;
 pub mod exec;
@@ -31,7 +33,13 @@ mod generic_tests;
 #[cfg(test)]
 mod integrated_call_tests;
 #[cfg(test)]
+mod source_coll_tests;
+#[cfg(test)]
 mod v6_tests;
+#[cfg(test)]
+mod v8_tests;
+#[cfg(test)]
+mod weak_release_tests;
 
 pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;

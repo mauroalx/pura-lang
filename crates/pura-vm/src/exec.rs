@@ -120,6 +120,20 @@ pub(crate) fn resolve_arg(
                 .map(ClosedArg::Ref)
                 .ok_or_else(|| meter.not_found())
         }
+        TypeExpr::Coll { ctor, args } => {
+            let mut cargs = Vec::with_capacity(args.len());
+            for a in args {
+                cargs.push(resolve_arg(a, tenv, resolver, meter, steps, limits)?);
+            }
+            meter.charge(steps, limits)?; // the frozen-table lookup
+            resolver
+                .lookup(&ClosedEntry::Coll(pura_bytecode::CollEntry {
+                    ctor: *ctor,
+                    args: cargs,
+                }))
+                .map(ClosedArg::Ref)
+                .ok_or_else(|| meter.not_found())
+        }
     }
 }
 
@@ -229,6 +243,18 @@ fn native_fail_to_vm(e: NativeFailure, func: u32, pc: u32, limits: &Limits) -> V
         },
         NativeFailure::HeapStorage => VmError::HeapStorageUnavailable,
         NativeFailure::HeapIntegrity => VmError::HeapIntegrity,
+        NativeFailure::KeyWork => VmError::KeyWorkLimitExceeded {
+            func,
+            pc,
+            max: limits.max_key_work,
+        },
+        NativeFailure::IndexOutOfBounds { index, len } => VmError::IndexOutOfBounds {
+            func,
+            pc,
+            index,
+            len,
+        },
+        NativeFailure::CollectionLength => VmError::CollectionLengthExceeded { func, pc },
     }
 }
 
@@ -558,6 +584,44 @@ fn execute_mode<const METERED: bool>(
                             // invariant of this loop, not a property of the program.
                             unreachable!("a simple instruction reached the general dispatch")
                         }
+                        // Format v8: each collection instruction is one out-of-line call (`coll_ops`), so the general
+                        // dispatch keeps its own register pressure.
+                        Instr::CollNew { dst, ty, reserve } => {
+                            let ctor = collection_type(
+                                verified, &resolver, &mut state, ty, func_id, pcu, limits,
+                            )?;
+                            crate::coll_ops::coll_new(
+                                &mut state, dst, ctor, reserve, func_id, pcu, limits,
+                            )?;
+                        }
+                        Instr::Upgrade { dst, src, ty } => {
+                            let option = construction_type(
+                                module, &resolver, &mut state, ty, func_id, pcu, limits,
+                            )?;
+                            crate::coll_ops::upgrade(&mut state, dst, src, option, pcu, limits)?;
+                        }
+                        Instr::CollExtend { .. }
+                        | Instr::IndexGet { .. }
+                        | Instr::IndexSet { .. }
+                        | Instr::Len { .. }
+                        | Instr::IterInit { .. }
+                        | Instr::IterNext { .. }
+                        | Instr::MakeWeak { .. } => {
+                            crate::coll_ops::exec(&mut state, instr, func_id, pcu, limits)?;
+                        }
+                        // A typed native call: as `CallNative` (argument window charged and duplicated first), with the
+                        // return type the site declares, resolved for this activation (metered when open).
+                        // Out of line (one call per general instruction, keeping the dispatch's register pressure).
+                        Instr::CallNativeT {
+                            native,
+                            base,
+                            argc,
+                            dst,
+                            ret,
+                        } => call_native_typed(
+                            host, verified, module, instances, &resolver, &mut state, out, limits,
+                            native.0, base, argc, dst, ret, func_id, pcu,
+                        )?,
                         Instr::StrEq { ne, dst, a, b } => {
                             let f = state.top();
                             let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
@@ -791,7 +855,9 @@ fn execute_mode<const METERED: bool>(
                                 };
                                 if let Some(expected) = expected {
                                     let found = v.vty_fast(caller.heap)?;
-                                    if found != expected {
+                                    // A collection value carries its kind; its element types are proven by
+                                    // verification (equality first: the kind check runs only on a mismatch).
+                                    if found != expected && !verified.conforms(found, expected) {
                                         return Err(VmError::ArgTypeMismatch {
                                             func: func_id,
                                             pc: pcu,
@@ -955,7 +1021,7 @@ fn execute_mode<const METERED: bool>(
                                 ),
                             };
                             if let Some(ret_ty) = ret_ty {
-                                if result_ty != ret_ty {
+                                if result_ty != ret_ty && !verified.conforms(result_ty, ret_ty) {
                                     return Err(VmError::ReturnTypeMismatch {
                                         func: func_id,
                                         pc: pcu,
@@ -2308,7 +2374,7 @@ fn check_call_args(
                 unreachable!("arg_window checked every slot initialized")
             };
             let found = v.vty_fast(caller.heap)?;
-            if found != expected {
+            if found != expected && !verified.conforms(found, expected) {
                 assert!(
                     !proven,
                     "positive evidence contradicted at function {func_id} instruction {pcu} argument {i}: a verifier \
@@ -2355,7 +2421,7 @@ fn check_return(
                 pc: pcu,
             })?
             .1;
-        if found != expected {
+        if found != expected && !verified.conforms(found, expected) {
             assert!(
                 !proven,
                 "positive evidence contradicted at function {func_id} instruction {pcu} (return): a verifier defect, \
@@ -2513,7 +2579,7 @@ fn call_indirect(
                 unreachable!("arg_window checked every slot initialized")
             };
             let found = v.vty_fast(caller.heap)?;
-            if found != *expected {
+            if found != *expected && !verified.conforms(found, *expected) {
                 return Err(VmError::ArgTypeMismatch {
                     func: func_id,
                     pc: pcu,
@@ -2984,6 +3050,114 @@ fn invoke_cleanup_closure(
     )
 }
 
+/// Executes `CallNativeT` (out of line from the general dispatch): as `CallNative` (argument window charged and
+/// duplicated first), with the return type the site declares, resolved for this activation (metered when open).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_native_typed(
+    host: &NativeHost,
+    verified: &Verified,
+    module: &BytecodeModule,
+    instances: &[ClosedEntry],
+    resolver: &TypeResolver,
+    state: &mut ExecState,
+    out: &mut dyn Write,
+    limits: &Limits,
+    native: u32,
+    base: Reg,
+    argc: u16,
+    dst: Reg,
+    ret: TypeRef,
+    func_id: u32,
+    pcu: u32,
+) -> Result<(), VmError> {
+    charge_steps(&mut state.steps, limits, u64::from(argc))?;
+    let declared = match ret {
+        TypeRef::Instance(i) => arg_ty(&ClosedArg::Ref(i), resolver, func_id, pcu)?,
+        TypeRef::Open(e) => {
+            let te = module
+                .functions
+                .get(func_id as usize)
+                .and_then(|f| f.type_exprs.get(e as usize))
+                .ok_or(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc: pcu,
+                    what: "open-TypeExpr index out of range",
+                })?;
+            let (tenv, steps) = state.top_tenv_and_steps();
+            let mut meter = ResolveMeter::new(func_id, pcu);
+            let a = resolve_arg(te, tenv, resolver, &mut meter, steps, limits)?;
+            arg_ty(&a, resolver, func_id, pcu)?
+        }
+    };
+    let mut argvals: Vec<Value> = Vec::with_capacity(argc as usize);
+    {
+        let mut f = top(state);
+        for i in 0..u32::from(argc) {
+            match f.dup_reg(Reg(base.0 + i), pcu) {
+                Ok(v) => argvals.push(v),
+                Err(e) => {
+                    for v in argvals {
+                        v.release(f.heap);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let _ = verified;
+    let result = call_native_with_ret(
+        host, module, instances, state, out, limits, native, &argvals, func_id, pcu, None, declared,
+    );
+    for v in argvals {
+        v.release(&mut state.heap);
+    }
+    let result = result?;
+    let mut f = top(state);
+    f.write(dst, result);
+    f.pc += 1;
+    Ok(())
+}
+
+/// The collection kind a `CollNew` type operand names: a closed collection entry, or an open expression resolved
+/// under this activation's type environment (metered like any open construction).
+#[inline(never)]
+fn collection_type(
+    verified: &pura_bytecode::Verified,
+    resolver: &TypeResolver,
+    state: &mut ExecState,
+    ty: TypeRef,
+    func_id: u32,
+    pc: u32,
+    limits: &Limits,
+) -> Result<pura_bytecode::CollCtor, VmError> {
+    let id = match ty {
+        TypeRef::Instance(i) => i,
+        TypeRef::Open(e) => {
+            let te = verified
+                .module()
+                .functions
+                .get(func_id as usize)
+                .and_then(|f| f.type_exprs.get(e as usize))
+                .ok_or(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc,
+                    what: "open-TypeExpr index out of range",
+                })?;
+            let (tenv, steps) = state.top_tenv_and_steps();
+            let mut meter = ResolveMeter::new(func_id, pc);
+            match resolve_arg(te, tenv, resolver, &mut meter, steps, limits)? {
+                ClosedArg::Ref(id) => id,
+                ClosedArg::Prim(_) => return Err(VmError::HeapIntegrity),
+            }
+        }
+    };
+    match verified.coll_ctor(id) {
+        Some(c) if c.is_collection() => Ok(c),
+        _ => Err(VmError::HeapIntegrity),
+    }
+}
+
 /// The `TypeInstanceId` a construction operand names: a frozen instance directly, or the lookup of the
 /// function's open expression under the current activation's environment (one L13 site, also charged to
 /// a finite step budget). The result must be a composite instance.
@@ -3050,6 +3224,31 @@ fn call_native(
             pc: pcu,
             native: idx,
         })?;
+    call_native_with_ret(
+        host, module, instances, state, out, limits, idx, args, func_id, pcu, disposing, ret,
+    )
+}
+
+/// [`call_native`] with the return contract already known: an ordinary native's registered return resolved for this
+/// module, or a typed native call's declared return (verified against the native's parametric signature). Kept as
+/// one body shared by both, with `call_native`'s signature unchanged (its call sites are on the native-call path of
+/// every program).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn call_native_with_ret(
+    host: &NativeHost,
+    module: &BytecodeModule,
+    instances: &[ClosedEntry],
+    state: &mut ExecState,
+    out: &mut dyn Write,
+    limits: &Limits,
+    idx: u32,
+    args: &[Value],
+    func_id: u32,
+    pcu: u32,
+    disposing: Option<Box<dyn std::any::Any>>,
+    ret: ValTy,
+) -> Result<Value, VmError> {
     // Integrity check point before any native effect: output, OS effects, disposal.
     if state.heap.fault() {
         return Err(VmError::HeapIntegrity);
@@ -3377,7 +3576,17 @@ mod tests {
             | Instr::CleanupPushClosure { .. }
             | Instr::CleanupPushDispose { .. }
             | Instr::CleanupRun { .. }
-            | Instr::ErrAppend { .. } => false,
+            | Instr::ErrAppend { .. }
+            | Instr::CollNew { .. }
+            | Instr::CollExtend { .. }
+            | Instr::IndexGet { .. }
+            | Instr::IndexSet { .. }
+            | Instr::Len { .. }
+            | Instr::IterInit { .. }
+            | Instr::IterNext { .. }
+            | Instr::MakeWeak { .. }
+            | Instr::Upgrade { .. }
+            | Instr::CallNativeT { .. } => false,
         }
     }
 

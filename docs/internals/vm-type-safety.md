@@ -1,7 +1,7 @@
 # VM Type Safety — tag strategy sufficiency (historical analysis of the original bytecode format)
 
 > **Historical scope.** This document records the M0 analysis of the signatureless version-1 format. The current
-> pipeline accepts only bytecode **version 7**, whose function signatures are authoritative: the verifier types
+> pipeline accepts only bytecode **version 8**, whose function signatures are authoritative: the verifier types
 > parameters and call results from them and the VM checks call boundaries (see
 > [bytecode-verification.md](bytecode-verification.md) and [vm-runtime.md](vm-runtime.md)). The VM is still
 > **not** a sandbox. The rest of this document is kept unchanged as the record of that original analysis.

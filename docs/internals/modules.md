@@ -9,7 +9,7 @@ A program can span several modules. Three stages handle them.
 | Semantic analysis | `pura-sema` | the modules and their scopes | one semantic model for the whole program |
 
 The resolver never touches a filesystem. `pura run` reads every source, the entry file included, through the
-[source provider](source-provider.md). The modules are then lowered together into one bytecode module (format v6):
+[source provider](source-provider.md). The modules are then lowered together into one bytecode module (format v8):
 declarations outside the entry module are named `<canonical module>.<name>`, and only a plain function named `main`
 can be the application entry point (more than one is rejected as ambiguous; a generic `main` is rejected).
 

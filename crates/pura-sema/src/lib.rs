@@ -34,10 +34,14 @@ use pura_span::{SourceFile, Span};
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
 /// fail-closed id allocator. Additive internal infrastructure (no public language surface yet);
 /// see the module docs. Not wired into M0 analysis — consumed by later Alpha batches and tests.
+mod collections;
 mod defs;
 mod ff;
 pub mod generics;
+pub use collections::{CollOp, ForLoop, IterKind, COLL_NATIVES};
 pub use defs::{EnumDef, GenericEnumDef, GenericRecordDef, MemberIndex, RecordDef};
+#[cfg(test)]
+mod a5_sema_tests;
 pub mod identity;
 #[cfg(test)]
 mod member_index_tests;
@@ -162,6 +166,26 @@ pub mod codes {
     /// Checking a `match` for exhaustiveness exceeded its work budget (`MAX_EXHAUSTIVENESS_WORK`); the match is
     /// rejected, never assumed exhaustive.
     pub const EXHAUSTIVENESS_LIMIT: &str = "E0054";
+    /// A5: collection literal entries (elements, keys or values) of incompatible types.
+    pub const COLL_LIT_TYPE: &str = "E0055";
+    /// A5: a duplicate constant key in one map literal.
+    pub const COLL_DUP_KEY: &str = "E0056";
+    /// A5: `break`/`continue` outside a `while`/`for` body of the same function.
+    pub const LOOP_CONTROL_OUTSIDE: &str = "E0057";
+    /// A5: `break`/`continue` that would leave a `defer` body.
+    pub const LOOP_CONTROL_DEFER: &str = "E0058";
+    /// A5: a value that is not iterable, a wrong binding count, or a `Map` iterated directly.
+    pub const NOT_ITERABLE: &str = "E0059";
+    /// A5: an iteration view used other than as the whole iterable of a `for` header.
+    pub const VIEW_POSITION: &str = "E0060";
+    /// A5: no method or associated function of that name on the type.
+    pub const NO_MEMBER: &str = "E0061";
+    /// A5: a method or associated function named without a call.
+    pub const MEMBER_WITHOUT_CALL: &str = "E0062";
+    /// A5: an index step on a type other than `List`/`Map`, or an index of the wrong type.
+    pub const INDEX_STEP: &str = "E0063";
+    /// A5: assignment through an indexed collection element of record type.
+    pub const INDEXED_FIELD_WRITE: &str = "E0064";
 }
 
 /// The default limit on the number of parameters of one function type (`fn(P₁, …, Pₙ) -> R`), the same
@@ -473,6 +497,52 @@ pub struct GenericFuncDef {
 pub enum GenericBase {
     Record(u32),
     Enum(u32),
+    /// A prelude collection or weak type constructor (A5): `List<T>`, `Map<K, V>`, `Set<T>`, `Weak<T>`.
+    Coll(CollKind),
+}
+
+/// The prelude collection type constructors (A5). Their instances are ordinary generic applications (interned,
+/// depth- and count-limited like any other); they have no declaration, no fields and no variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CollKind {
+    List,
+    Map,
+    Set,
+    Weak,
+}
+
+impl CollKind {
+    /// The source name of the constructor.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            CollKind::List => "List",
+            CollKind::Map => "Map",
+            CollKind::Set => "Set",
+            CollKind::Weak => "Weak",
+        }
+    }
+
+    /// The number of type arguments.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            CollKind::Map => 2,
+            _ => 1,
+        }
+    }
+
+    /// The constructor named `name`, if any.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<CollKind> {
+        match name {
+            "List" => Some(CollKind::List),
+            "Map" => Some(CollKind::Map),
+            "Set" => Some(CollKind::Set),
+            "Weak" => Some(CollKind::Weak),
+            _ => None,
+        }
+    }
 }
 
 /// A structural function type (A2): ordered parameter types and a return type, structurally interned so equal
@@ -1046,6 +1116,12 @@ pub struct GenericCallResolution {
 /// mutability, scopes and spans — without any re-resolution.
 #[derive(Clone, Debug, Default)]
 pub struct SemanticModel {
+    /// A5: the resolved collection operation of a member call, associated-function path or `weak(…)` call, by node.
+    coll_ops: HashMap<NodeId, CollOp>,
+    /// A5: the iteration of each `for` statement, by node.
+    for_loops: HashMap<NodeId, ForLoop>,
+    /// A5: the native index of the first collection member native ([`COLL_NATIVES`] follow the catalog in order).
+    coll_native_base: u32,
     /// Closure literals (by literal node): captures, self binding, signature and escape sites.
     closures: HashMap<NodeId, ClosureInfo>,
     /// The `var` bindings captured by some closure: each is stored in a cell from its declaration.
@@ -1264,6 +1340,36 @@ impl SemanticModel {
     pub fn instance(&self, index: u32) -> &InstanceData {
         &self.instances[index as usize]
     }
+    /// The collection operation resolved at node `id` (a member call, an associated-function path or `weak(…)`).
+    #[must_use]
+    pub fn coll_op(&self, id: NodeId) -> Option<CollOp> {
+        self.coll_ops.get(&id).copied()
+    }
+
+    /// The iteration of the `for` statement `id`.
+    #[must_use]
+    pub fn for_loop(&self, id: NodeId) -> Option<ForLoop> {
+        self.for_loops.get(&id).copied()
+    }
+
+    /// The native index of collection member native `k` (an index into [`COLL_NATIVES`]).
+    #[must_use]
+    pub fn coll_native_index(&self, k: u16) -> u32 {
+        self.coll_native_base + u32::from(k)
+    }
+
+    /// The collection constructor and type arguments of the closed type `ty`, if it is a collection or weak type
+    /// (an open application in a generic body is resolved through that function's open table, [`OpenAppData`]).
+    #[must_use]
+    pub fn coll_parts(&self, ty: Ty) -> Option<(CollKind, &[Ty])> {
+        let Ty::Instance(i) = ty else { return None };
+        let d = self.instances.get(i as usize)?;
+        match d.base {
+            GenericBase::Coll(k) => Some((k, d.args.as_slice())),
+            _ => None,
+        }
+    }
+
     /// The resolved `(generic function, concrete type arguments)` at a generic call node `id`, if any.
     #[must_use]
     pub fn generic_call(&self, id: NodeId) -> Option<&GenericCallResolution> {
@@ -1432,6 +1538,8 @@ struct ClosureFrame {
     over_limit: bool,
     /// The frame is a `defer` body (no `return` or `?` may leave it).
     is_defer: bool,
+    /// The loop depth of the enclosing body when this closure or `defer` body was entered (restored on exit).
+    outer_loops: u32,
 }
 
 /// Semantic analyzer over a parsed program. Call [`analyze`] (or [`check_source`]).
@@ -1464,6 +1572,12 @@ struct Analyzer {
     /// The expected type of the enum constructor being inferred (A3 expected-type completion), set by
     /// [`Analyzer::infer_expr_expecting`] around that one constructor and taken at its entry.
     expected_ctor: Option<Ty>,
+    /// A5: the expected type of the collection literal or collection associated-function path being inferred (set by
+    /// [`Analyzer::infer_expr_expecting`] around that one expression and taken at its entry).
+    expected_coll: Option<Ty>,
+    /// A5: the number of `while`/`for` loops of the current function or closure body enclosing the statement being
+    /// checked (a closure or `defer` body starts at zero; see [`ClosureFrame::outer_loops`]).
+    loop_depth: u32,
     /// Memo of [`Analyzer::ctor_needs_expected`] by constructor node, so nested constructor chains are examined once.
     ctor_need_memo: std::cell::RefCell<HashMap<NodeId, bool>>,
     /// A3 prelude: the available constructor shorthands (`Some`, `None`, `Ok`, `Err`) → their prelude enum.
@@ -1838,6 +1952,8 @@ impl Analyzer {
             ff_rejected: std::collections::HashSet::new(),
             expected_fn: None,
             expected_ctor: None,
+            expected_coll: None,
+            loop_depth: 0,
             ctor_need_memo: std::cell::RefCell::new(HashMap::new()),
             prelude_shorthands: HashMap::new(),
             prelude_enums: Vec::new(),
@@ -1967,6 +2083,7 @@ impl Analyzer {
     /// handle types. Replaces any previous registration (the catalog is chosen by the analysis options).
     fn register_natives(&mut self) {
         self.catalog = native_catalog(self.options.conformance_catalog);
+        self.model.coll_native_base = self.catalog.len() as u32;
         self.handle_types = handle_catalog(self.options.conformance_catalog);
         self.model.natives.clear();
         self.native_ids.clear();
@@ -2253,7 +2370,11 @@ impl Analyzer {
     /// (`generic_enum_emitted`). A constructor shorthand is available only if its enum is registered and no top-level
     /// item has the shorthand's name. Every top-level item named like a prelude item is reported (warning E0041).
     fn register_prelude(&mut self, units: &[UnitInput<'_>]) {
-        const PRELUDE_NAMES: [&str; 7] = ["Option", "Result", "Some", "None", "Ok", "Err", "Error"];
+        // A5 adds the collection type constructors and the `weak` function.
+        const PRELUDE_NAMES: [&str; 12] = [
+            "Option", "Result", "Some", "None", "Ok", "Err", "Error", "List", "Map", "Set", "Weak",
+            "weak",
+        ];
         // A module shadows a prelude item with any strong name of that spelling (a declaration or an explicit
         // import, in either namespace), in that module only (A4). A weak name of that spelling is ambiguous with the
         // prelude at use: it also makes the prelude item unavailable there, without shadowing it.
@@ -3045,7 +3166,142 @@ impl Analyzer {
                 .then(|| self.generic_records[g as usize].name.clone()),
             GenericBase::Enum(g) => (!self.generic_enum_owner[g as usize].1)
                 .then(|| self.generic_enums[g as usize].name.clone()),
+            GenericBase::Coll(_) => None,
         }
+    }
+
+    /// The capability bounds of a generic base's type parameters (a collection's are checked by
+    /// [`Analyzer::check_coll_args`], which also checks well-formedness; here: none).
+    fn base_bounds(&self, base: GenericBase) -> Vec<crate::identity::CapabilitySet> {
+        match base {
+            GenericBase::Record(r) => self.generic_records[r as usize].params.clone(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize].params.clone(),
+            GenericBase::Coll(k) => vec![crate::identity::CapabilitySet::EMPTY; k.arity()],
+        }
+    }
+
+    /// The source name of a generic base.
+    fn base_name(&self, base: GenericBase) -> String {
+        match base {
+            GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
+            GenericBase::Coll(k) => k.name().to_string(),
+        }
+    }
+
+    /// The open slot types of a generic base (substituted with an application's arguments to get its components):
+    /// a record's fields, every variant payload of an enum, and a collection's type arguments.
+    fn base_slots(&self, base: GenericBase) -> Vec<FieldTy> {
+        match base {
+            GenericBase::Record(r) => self.generic_records[r as usize]
+                .fields()
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect(),
+            GenericBase::Enum(e) => self.generic_enums[e as usize]
+                .variants()
+                .iter()
+                .flat_map(|(_, payloads)| payloads.iter().cloned())
+                .collect(),
+            GenericBase::Coll(k) => (0..k.arity() as u32).map(FieldTy::Param).collect(),
+        }
+    }
+
+    /// The collection constructor of a type, if it is a collection or weak type (closed or open).
+    fn coll_kind_of(&self, ty: Ty) -> Option<CollKind> {
+        let base = match ty {
+            Ty::Instance(i) => self.instances.get(i as usize)?.base,
+            Ty::OpenApp(j) => self.open_apps.get(j as usize)?.base,
+            _ => return None,
+        };
+        match base {
+            GenericBase::Coll(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The collection constructor and type arguments of a type, if it is a collection or weak type.
+    fn coll_parts(&self, ty: Ty) -> Option<(CollKind, Vec<Ty>)> {
+        let (base, args) = match ty {
+            Ty::Instance(i) => {
+                let d = self.instances.get(i as usize)?;
+                (d.base, d.args.clone())
+            }
+            Ty::OpenApp(j) => {
+                let d = self.open_apps.get(j as usize)?;
+                (d.base, d.args.clone())
+            }
+            _ => return None,
+        };
+        match base {
+            GenericBase::Coll(k) => Some((k, args)),
+            _ => None,
+        }
+    }
+
+    /// Checks a collection application's type arguments (E0031): a map key and a set element are `Hashable`;
+    /// a weak reference's target is a collection type. Returns whether they are admissible.
+    fn check_coll_args(&mut self, k: CollKind, args: &[Ty], span: Span) -> bool {
+        use crate::identity::Capability;
+        let mut ok = true;
+        // A native resource never lives in a collection.
+        for &a in args {
+            if a != Ty::Error && self.resource_bearing(a) {
+                self.error(
+                    codes::RESOURCE_TYPE_POSITION,
+                    format!(
+                        "a native resource type cannot be a type argument of `{}` (`{}`)",
+                        k.name(),
+                        self.ty_display(a)
+                    ),
+                    span,
+                );
+                ok = false;
+            }
+        }
+        match k {
+            CollKind::Map | CollKind::Set => {
+                let a = args[0];
+                if a != Ty::Error && !self.ty_capabilities(a).contains(Capability::Hashable) {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "type argument `{}` of `{}` must be Hashable (it is used as a {})",
+                            self.ty_display(a),
+                            k.name(),
+                            if k == CollKind::Map {
+                                "key"
+                            } else {
+                                "set element"
+                            }
+                        ),
+                        span,
+                    );
+                    ok = false;
+                }
+            }
+            CollKind::Weak => {
+                let a = args[0];
+                if a != Ty::Error
+                    && !matches!(
+                        self.coll_kind_of(a),
+                        Some(CollKind::List | CollKind::Map | CollKind::Set)
+                    )
+                {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "`Weak<{}>`: a weak reference's target must be a `List`, `Map` or `Set` type",
+                            self.ty_display(a)
+                        ),
+                        span,
+                    );
+                    ok = false;
+                }
+            }
+            CollKind::List => {}
+        }
+        ok
     }
 
     /// Marks a generic base as emitted: every type with that base (concrete instance or open application) is
@@ -3686,9 +3942,12 @@ impl Analyzer {
         // One node per function type too: a definition naming a function type reaches the bases named in its
         // parameter and return types (no recursion through a function type is accepted).
         let n = n_defs + n_inst + self.func_types.len();
+        // A collection constructor has no definition node: an edge through it goes to its type arguments, so a
+        // definition reaching itself through a collection or weak type argument is a cycle (E0024, provisional).
         let base_node = |b: GenericBase| match b {
-            GenericBase::Record(r) => n_r + n_e + r as usize,
-            GenericBase::Enum(e) => n_r + n_e + n_gr + e as usize,
+            GenericBase::Record(r) => Some(n_r + n_e + r as usize),
+            GenericBase::Enum(e) => Some(n_r + n_e + n_gr + e as usize),
+            GenericBase::Coll(_) => None,
         };
         let ty_node = |t: &Ty| match t {
             Ty::Record(j) => Some(*j as usize),
@@ -3706,7 +3965,7 @@ impl Analyzer {
                     FieldTy::Param(_) => {}
                     FieldTy::Closed(t) => out.extend(ty_node(t)),
                     FieldTy::App(b, args) => {
-                        out.push(base_node(*b));
+                        out.extend(base_node(*b));
                         stack.extend(args.iter());
                     }
                     FieldTy::Func(ps, r) => {
@@ -3739,7 +3998,7 @@ impl Analyzer {
             ));
         }
         for inst in &self.instances {
-            let mut out = vec![base_node(inst.base)];
+            let mut out: Vec<usize> = base_node(inst.base).into_iter().collect();
             out.extend(inst.args.iter().filter_map(ty_node));
             adj.push(out);
         }
@@ -3783,6 +4042,7 @@ impl Analyzer {
                                     None
                                 } else if k >= n_defs {
                                     Some(self.instances[k - n_defs].base)
+                                        .filter(|b| !matches!(b, GenericBase::Coll(_)))
                                 } else if k >= n_r + n_e + n_gr {
                                     Some(GenericBase::Enum((k - n_r - n_e - n_gr) as u32))
                                 } else if k >= n_r + n_e {
@@ -4697,6 +4957,23 @@ impl Analyzer {
         }
         // Resolve arguments (closed; nested applications resolve recursively).
         let args: Vec<Ty> = t.args.iter().map(|a| self.resolve_type(a)).collect();
+        // A5: a prelude collection or weak type (unless a declaration or type parameter has its name).
+        if let Some(k) = self.coll_ctor_named(&t.name) {
+            if args.len() != k.arity() {
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "generic type `{}` expects {} type argument(s), found {}",
+                        t.name,
+                        k.arity(),
+                        args.len()
+                    ),
+                    t.span,
+                );
+                return Ty::Error;
+            }
+            return self.coll_ty(k, args, t.span);
+        }
         let (base, bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
             (
                 GenericBase::Record(gid),
@@ -4778,14 +5055,12 @@ impl Analyzer {
     fn validate_deferred_bounds(&mut self) {
         let checks = std::mem::take(&mut self.deferred_bound_checks);
         for (base, args, span) in checks {
-            let bounds = match base {
-                GenericBase::Record(r) => self.generic_records[r as usize].params.clone(),
-                GenericBase::Enum(e) => self.generic_enums[e as usize].params.clone(),
-            };
-            let name = match base {
-                GenericBase::Record(r) => self.generic_records[r as usize].name.clone(),
-                GenericBase::Enum(e) => self.generic_enums[e as usize].name.clone(),
-            };
+            if let GenericBase::Coll(k) = base {
+                self.check_coll_args(k, &args, span);
+                continue;
+            }
+            let bounds = self.base_bounds(base);
+            let name = self.base_name(base);
             for (i, (&arg, &need)) in args.iter().zip(bounds.iter()).enumerate() {
                 if arg == Ty::Error {
                     continue;
@@ -4946,7 +5221,37 @@ impl Analyzer {
         param_map: &HashMap<String, u32>,
         encl_bounds: &[crate::identity::CapabilitySet],
     ) -> FieldTy {
-        let (base, base_bounds) = if let Some(&gid) = self.generic_record_index.get(&t.name) {
+        let (base, base_bounds) = if let Some(k) = self.coll_ctor_named(&t.name) {
+            // A5: a prelude collection. A map key or set element must be Hashable (a deferred bound, as for a
+            // declared bound); a weak reference's target must be a collection type (syntactically, as the verifier).
+            let mut b = vec![crate::identity::CapabilitySet::EMPTY; k.arity()];
+            if matches!(k, CollKind::Map | CollKind::Set) {
+                b[0] = crate::identity::CapabilitySet::from_slice(&[
+                    crate::identity::Capability::Hashable,
+                ]);
+            }
+            if k == CollKind::Weak {
+                let target_is_coll = t.args.first().is_some_and(|a| {
+                    !a.args.is_empty()
+                        && matches!(
+                            self.coll_ctor_named(&a.name),
+                            Some(CollKind::List | CollKind::Map | CollKind::Set)
+                        )
+                });
+                if !target_is_coll {
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        format!(
+                            "`{}`: a weak reference's target must be a `List`, `Map` or `Set` type",
+                            t.render()
+                        ),
+                        t.span,
+                    );
+                    return FieldTy::Closed(Ty::Error);
+                }
+            }
+            (GenericBase::Coll(k), b)
+        } else if let Some(&gid) = self.generic_record_index.get(&t.name) {
             (
                 GenericBase::Record(gid),
                 self.generic_records[gid as usize].params.clone(),
@@ -5125,18 +5430,7 @@ impl Analyzer {
     fn open_app_component_types(&mut self, id: u32) -> Vec<Ty> {
         let base = self.open_apps[id as usize].base;
         let args = self.open_apps[id as usize].args.clone();
-        let slots: Vec<FieldTy> = match base {
-            GenericBase::Record(r) => self.generic_records[r as usize]
-                .fields()
-                .iter()
-                .map(|(_, f)| f.clone())
-                .collect(),
-            GenericBase::Enum(e) => self.generic_enums[e as usize]
-                .variants()
-                .iter()
-                .flat_map(|(_, payloads)| payloads.iter().cloned())
-                .collect(),
-        };
+        let slots: Vec<FieldTy> = self.base_slots(base);
         slots
             .iter()
             .map(|f| self.subst_field_open(f, &args, Span::point(0)))
@@ -5254,8 +5548,21 @@ impl Analyzer {
                 components.insert(ty, comps);
             } else {
                 on_path.remove(&ty);
-                let mut result = composite_supported;
-                for comp in components.get(&ty).into_iter().flatten() {
+                // A collection is Equatable and Printable as far as its type arguments are, never Hashable;
+                // a weak reference is Equatable and Printable whatever its target.
+                let coll = self.coll_kind_of(ty);
+                let mut result = if coll.is_some() {
+                    CapabilitySet::from_slice(&[Capability::Equatable, Capability::Printable])
+                } else {
+                    composite_supported
+                };
+                let comps_matter = coll != Some(CollKind::Weak);
+                for comp in components
+                    .get(&ty)
+                    .into_iter()
+                    .flatten()
+                    .filter(|_| comps_matter)
+                {
                     let cc = self
                         .caps_memo
                         .get(comp)
@@ -5463,6 +5770,7 @@ impl Analyzer {
             Ty::Instance(id) => match self.instances[id as usize].base {
                 GenericBase::Record(r) => self.generic_records[r as usize].fields().len() as u64,
                 GenericBase::Enum(e) => self.generic_enum_occurs_cost[e as usize],
+                GenericBase::Coll(k) => k.arity() as u64,
             },
             _ => 0,
         }
@@ -5568,7 +5876,9 @@ impl Analyzer {
         while id < self.instances.len() {
             if self.type_is_infinite(Ty::Instance(id as u32)) {
                 let base = self.instances[id].base;
-                if !seen_bases.contains(&base) {
+                // A collection is never the offending definition: a cycle through one is reported at the record or
+                // enum that reaches itself (the definition-level recursion check).
+                if !matches!(base, GenericBase::Coll(_)) && !seen_bases.contains(&base) {
                     seen_bases.push(base);
                 }
             }
@@ -5589,6 +5899,7 @@ impl Analyzer {
                     self.generic_enum_spans[e as usize],
                     self.generic_enums[e as usize].name.clone(),
                 ),
+                GenericBase::Coll(_) => continue,
             };
             self.error(
                 codes::RECURSIVE_RECORD,
@@ -5609,18 +5920,7 @@ impl Analyzer {
         let args = self.instances[id as usize].args.clone();
         // Clone the open slots out first (dropping the immutable borrow of `self`), then substitute —
         // substitution needs `&mut self` to intern nested closed applications.
-        let slots: Vec<FieldTy> = match base {
-            GenericBase::Record(r) => self.generic_records[r as usize]
-                .fields()
-                .iter()
-                .map(|(_, f)| f.clone())
-                .collect(),
-            GenericBase::Enum(e) => self.generic_enums[e as usize]
-                .variants()
-                .iter()
-                .flat_map(|(_, payloads)| payloads.iter().cloned())
-                .collect(),
-        };
+        let slots: Vec<FieldTy> = self.base_slots(base);
         slots
             .iter()
             .map(|f| self.subst_field(f, &args, Span::point(0)))
@@ -6027,6 +6327,22 @@ impl Analyzer {
                 self.check_set_field(target, value);
                 false
             }
+            Stmt::SetIndex { target, value, .. } => {
+                self.check_set_index(target, value);
+                false
+            }
+            Stmt::For(f) => {
+                self.check_for(f);
+                false
+            }
+            Stmt::Break { span } => {
+                self.check_break_continue(true, *span);
+                true
+            }
+            Stmt::Continue { span } => {
+                self.check_break_continue(false, *span);
+                true
+            }
             Stmt::If { .. } => {
                 // An `else if` chain may be arbitrarily long: it is checked by a loop, not recursion, in the
                 // recursive order (each condition, then its block). The chain terminates (every path returns)
@@ -6059,7 +6375,9 @@ impl Analyzer {
             }
             Stmt::While { cond, body, .. } => {
                 self.check_condition(cond);
+                self.loop_depth += 1;
                 self.check_block(body);
+                self.loop_depth -= 1;
                 false
             }
             Stmt::Return { value, span } => {
@@ -6121,6 +6439,7 @@ impl Analyzer {
             index: HashMap::new(),
             over_limit: false,
             is_defer: true,
+            outer_loops: std::mem::take(&mut self.loop_depth),
         });
         self.push_scope();
         let body_ty = match &d.body {
@@ -6132,6 +6451,7 @@ impl Analyzer {
         };
         self.pop_scope();
         let frame = self.closure_frames.pop().expect("pushed above");
+        self.loop_depth = frame.outer_loops;
         self.current_ret = outer_ret;
         let fallible = self.is_result_unit_error(body_ty);
         if body_ty != Ty::Unit && body_ty != Ty::Error && !fallible {
@@ -6294,6 +6614,23 @@ impl Analyzer {
     /// a mutation of the binding (RFC-0003 C-ALPHA-TYPE-1; mutability is binding-level, enforced here in
     /// semantic analysis, not in the bytecode verifier).
     fn check_set_field(&mut self, target: &Expr, value: &Expr) {
+        // A5 (E0064): a field write through an indexed collection element (`xs[i].f = v`, `m[k].f = v`, at any
+        // depth of the field chain) is rejected: records are values, and the element would need a write-back.
+        let mut cur = target;
+        while let Expr::Field { base, .. } = cur {
+            if let Expr::Index { span, .. } = &**base {
+                self.error(
+                    codes::INDEXED_FIELD_WRITE,
+                    "cannot assign to a field of an indexed collection element; records are values: write the \
+                     element instead (`xs[i] = P { … }`)",
+                    *span,
+                );
+                self.infer_expr(target);
+                self.infer_expr(value);
+                return;
+            }
+            cur = base;
+        }
         // A generic function used as a value takes its type arguments from the field's type, so the lvalue is
         // inferred first in that case only.
         let (value_ty, target_ty) = if self.takes_expected(value) {
@@ -6464,6 +6801,17 @@ impl Analyzer {
                 type_args,
                 args,
                 ..
+            } if type_args.is_empty() && self.weak_is_prelude(&callee.name) => {
+                let t = self.infer_weak_call(*id, callee, args);
+                self.note_escapes(args, EscapeKind::PassedAsArgument);
+                t
+            }
+            Expr::Call {
+                id,
+                callee,
+                type_args,
+                args,
+                ..
             } => {
                 let t = self.infer_call(*id, callee, type_args, args);
                 let kind = if self.model.prelude_ctors.contains(id) {
@@ -6475,11 +6823,68 @@ impl Analyzer {
                 t
             }
             Expr::Apply {
-                callee, args, span, ..
+                id,
+                callee,
+                args,
+                span,
             } => {
+                // A5: a member call on a collection or weak value is resolved statically on the receiver's type.
+                if let Expr::Field {
+                    base,
+                    field,
+                    span: fspan,
+                    ..
+                } = &**callee
+                {
+                    let bt = self.infer_expr(base);
+                    if self.coll_parts(bt).is_some() {
+                        return self.infer_coll_method(*id, bt, field, args, *span);
+                    }
+                    let ct = self.infer_field(bt, field, *fspan);
+                    self.model.expr_types.insert(callee.id(), ct);
+                    self.check_intrinsic_use(ct, callee.span());
+                    let t = self.infer_apply_typed(callee, ct, args, *span);
+                    self.note_escapes(args, EscapeKind::PassedAsArgument);
+                    return t;
+                }
                 let t = self.infer_apply(callee, args, *span);
                 self.note_escapes(args, EscapeKind::PassedAsArgument);
                 t
+            }
+            Expr::ListLit { elems, span, .. } => {
+                if self.const_depth > 0 {
+                    self.error(
+                        codes::NON_CONST,
+                        "a collection literal is not a constant expression",
+                        *span,
+                    );
+                    return Ty::Error;
+                }
+                self.infer_list_lit(elems, *span)
+            }
+            Expr::MapLit { entries, span, .. } => {
+                if self.const_depth > 0 {
+                    self.error(
+                        codes::NON_CONST,
+                        "a collection literal is not a constant expression",
+                        *span,
+                    );
+                    return Ty::Error;
+                }
+                self.infer_map_lit(entries, *span)
+            }
+            Expr::Index {
+                base, index, span, ..
+            } => {
+                if self.const_depth > 0 {
+                    self.error(
+                        codes::NON_CONST,
+                        "an index step is not a constant expression",
+                        *span,
+                    );
+                    return Ty::Error;
+                }
+                self.infer_index(base, index, *span)
             }
             Expr::GenericName {
                 id,
@@ -6509,6 +6914,19 @@ impl Analyzer {
                     self.note_escape(&f.value, EscapeKind::StoredInComposite);
                 }
                 t
+            }
+            Expr::EnumCtor {
+                id,
+                enum_name,
+                type_args,
+                variant,
+                args,
+                span,
+            } if self.coll_ctor_named(&enum_name.name).is_some() => {
+                let k = self
+                    .coll_ctor_named(&enum_name.name)
+                    .expect("checked by the guard");
+                self.infer_coll_assoc(*id, k, type_args, variant, args, *span)
             }
             Expr::EnumCtor {
                 enum_name,
@@ -6612,6 +7030,7 @@ impl Analyzer {
             index: HashMap::new(),
             over_limit: false,
             is_defer: false,
+            outer_loops: std::mem::take(&mut self.loop_depth),
         });
         self.push_scope(); // the literal's own name
         let self_symbol = name.and_then(|n| {
@@ -6636,6 +7055,7 @@ impl Analyzer {
         self.pop_scope();
         self.pop_scope();
         let frame = self.closure_frames.pop().expect("pushed above");
+        self.loop_depth = frame.outer_loops;
         self.current_ret = saved_ret;
         self.model.closures.insert(
             id,
@@ -7340,8 +7760,9 @@ impl Analyzer {
             Ty::Instance(id) => {
                 let inst = &self.instances[id as usize];
                 let base = match inst.base {
-                    GenericBase::Record(g) => &self.generic_records[g as usize].name,
-                    GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
+                    GenericBase::Record(g) => self.generic_records[g as usize].name.as_str(),
+                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.as_str(),
+                    GenericBase::Coll(k) => k.name(),
                 };
                 r.push(base);
                 self.ty_display_list(&inst.args, "<", ">", r);
@@ -7349,8 +7770,9 @@ impl Analyzer {
             Ty::OpenApp(id) => {
                 let open = &self.open_apps[id as usize];
                 let base = match open.base {
-                    GenericBase::Record(g) => &self.generic_records[g as usize].name,
-                    GenericBase::Enum(e) => &self.generic_enums[e as usize].name,
+                    GenericBase::Record(g) => self.generic_records[g as usize].name.as_str(),
+                    GenericBase::Enum(e) => self.generic_enums[e as usize].name.as_str(),
+                    GenericBase::Coll(k) => k.name(),
                 };
                 r.push(base);
                 self.ty_display_list(&open.args, "<", ">", r);
@@ -7407,6 +7829,9 @@ impl Analyzer {
     /// a record (or generic instance) that declares `field`; the result is the field's type (substituted, for an
     /// instance).
     fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
+        if self.coll_parts(base_ty).is_some() {
+            return self.coll_field_misuse(base_ty, field);
+        }
         match base_ty {
             Ty::Record(idx) => {
                 let def = &self.records[idx as usize];
@@ -7531,17 +7956,20 @@ impl Analyzer {
             self.expected_fn = Some(expected);
         } else if self.ctor_needs_expected(e) {
             self.expected_ctor = Some(expected);
+        } else if self.is_coll_expr(e) {
+            self.expected_coll = Some(expected);
         }
         let ty = self.infer_expr(e);
         self.expected_fn = None;
         self.expected_ctor = None;
+        self.expected_coll = None;
         ty
     }
 
     /// Whether `e` takes an expected type from its context: a generic function used as a value (A2), or an enum
     /// constructor that needs expected-type completion (A3).
     fn takes_expected(&self, e: &Expr) -> bool {
-        self.denotes_generic_fn_value(e) || self.ctor_needs_expected(e)
+        self.denotes_generic_fn_value(e) || self.ctor_needs_expected(e) || self.is_coll_expr(e)
     }
 
     /// The parameter types of a direct call's callee when they are known without inference: a binding of function
@@ -7959,6 +8387,11 @@ impl Analyzer {
     /// type; the arguments must match its parameters; the result is its return type.
     fn infer_apply(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
         let callee_ty = self.infer_expr(callee);
+        self.infer_apply_typed(callee, callee_ty, args, span)
+    }
+
+    /// [`Analyzer::infer_apply`] with the callee already typed.
+    fn infer_apply_typed(&mut self, callee: &Expr, callee_ty: Ty, args: &[Expr], span: Span) -> Ty {
         let expected = self.func_parts(callee_ty).map(|(ps, _)| ps);
         let arg_tys: Vec<Ty> = args
             .iter()
@@ -9148,7 +9581,11 @@ fn stmt_span(st: &Stmt) -> Span {
         | Stmt::SetField { span, .. }
         | Stmt::If { span, .. }
         | Stmt::While { span, .. }
-        | Stmt::Return { span, .. } => *span,
+        | Stmt::Return { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::SetIndex { span, .. } => *span,
+        Stmt::For(f) => f.span,
         Stmt::Const(c) => c.span,
         Stmt::Expr(e) => e.span(),
         Stmt::Defer(d) => d.span,
@@ -10365,8 +10802,13 @@ mod tests {
         // enforces; accepting the declaration here let the program fail only at verification. Exactly one
         // E0024, at the declaration.
         assert_eq!(
-            ids("record List<T> { head: T, tail: List<T> }\nfn main() {}"),
+            ids("record Chain<T> { head: T, tail: Chain<T> }\nfn main() {}"),
             vec!["semantic:E0024".to_string()]
+        );
+        // The same declaration named after a prelude collection also shadows it (A5).
+        assert_eq!(
+            ids("record List<T> { head: T, tail: List<T> }\nfn main() {}"),
+            vec!["semantic:E0041".to_string(), "semantic:E0024".to_string()]
         );
     }
 
@@ -11689,6 +12131,26 @@ mod tests {
                     }
                     walk_block(&c.body, out);
                 }
+                Expr::ListLit { id, elems, .. } => {
+                    out.push(*id);
+                    for a in elems.iter() {
+                        walk_expr(a, out);
+                    }
+                }
+                Expr::MapLit { id, entries, .. } => {
+                    out.push(*id);
+                    for en in entries.iter() {
+                        walk_expr(&en.key, out);
+                        walk_expr(&en.value, out);
+                    }
+                }
+                Expr::Index {
+                    id, base, index, ..
+                } => {
+                    out.push(*id);
+                    walk_expr(base, out);
+                    walk_expr(index, out);
+                }
             }
         }
         fn walk_pattern(p: &Pattern, out: &mut Vec<NodeId>) {
@@ -11781,6 +12243,20 @@ mod tests {
                     walk_expr(&u.init, out);
                     walk_block(&u.body, out);
                 }
+                Stmt::For(f) => {
+                    out.push(f.id);
+                    out.push(f.first.id);
+                    if let Some(b) = &f.second {
+                        out.push(b.id);
+                    }
+                    walk_expr(&f.iterable, out);
+                    walk_block(&f.body, out);
+                }
+                Stmt::SetIndex { target, value, .. } => {
+                    walk_expr(target, out);
+                    walk_expr(value, out);
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
             }
         }
         let mut out = Vec::new();

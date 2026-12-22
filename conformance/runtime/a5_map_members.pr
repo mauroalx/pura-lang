@@ -1,0 +1,12 @@
+fn main() {
+    let m: Map<String, Int> = ["b": 2, "a": 1]
+    print(m, m.len(), m.get("a"), m.get("z"), m.contains_key("b"))
+    print(m.insert("c", 3), m.insert("b", 20), m)
+    print(m.remove("a"), m.remove("a"), m)
+    m["d"] = 4
+    m["b"] = 5
+    print(m["b"], m, m.is_empty())
+    let n = m.clone()
+    m.clear()
+    print(m, n.len(), m == n, n == ["b": 5, "c": 3, "d": 4])
+}

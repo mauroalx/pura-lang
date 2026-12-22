@@ -1,0 +1,10 @@
+fn main() {
+    var acc: List<Int> = []
+    let add = fn(v: Int) { acc.push(v) }
+    defer { print("done", acc) }
+    for i in [1, 2, 3] {
+        defer { print("step", i) }
+        if i == 2 { continue }
+        add(i)
+    }
+}

@@ -1,0 +1,6 @@
+fn sum(xs: List<Int>) -> Int {
+    var t = 0
+    for x in xs { t = t + x }
+    return t
+}
+fn main() { print(sum([1, 2, 3])) }

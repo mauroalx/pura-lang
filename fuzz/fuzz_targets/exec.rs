@@ -9,7 +9,8 @@ use pura_vm::{run, Limits, NativeHost};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(module) = decode(data) else { return };
-    let host = NativeHost::conformance();
+    // The conformance catalog with the generic collection natives (format v8), so typed native calls are reached.
+    let host = NativeHost::conformance().with_collections();
     let reg = host.registry();
     let Ok(verified) = verify(&module, &reg) else { return };
     let limits = Limits {
@@ -18,6 +19,8 @@ fuzz_target!(|data: &[u8]| {
         max_frame_registers: 1024,
         max_total_registers: 16_384,
         max_eq_work: 20_000,
+        // Tight key work, so keyed collection operations reach their refusal path too.
+        max_key_work: 20_000,
         max_resolve_work: 20_000,
         max_cleanup_entries: 64,
         max_error_secondaries: 8,

@@ -22,10 +22,10 @@
 use std::fmt;
 
 use crate::{
-    BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp, Const,
-    ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk, FunctionKind,
-    InstanceEntry, Instr, Intrinsic, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef,
-    BYTECODE_FORMAT_VERSION, MAGIC,
+    BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
+    CollCtor, CollEntry, Const, ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry,
+    FunctionChunk, FunctionKind, InstanceEntry, Instr, Intrinsic, IterMode, NativeIdx, NumBinOp,
+    PrimTy, Reg, TypeDef, TypeExpr, TypeRef, BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -415,14 +415,28 @@ mod op {
     pub const CLEANUP_PUSH_DISPOSE: u8 = 35;
     pub const CLEANUP_RUN: u8 = 36;
     pub const ERR_APPEND: u8 = 37;
+    // Format v8 (A5): collections and weak references.
+    pub const COLL_NEW: u8 = 38;
+    pub const COLL_EXTEND: u8 = 39;
+    pub const INDEX_GET: u8 = 40;
+    pub const INDEX_SET: u8 = 41;
+    pub const LEN: u8 = 42;
+    pub const ITER_INIT: u8 = 43;
+    pub const ITER_NEXT: u8 = 44;
+    pub const MAKE_WEAK: u8 = 45;
+    pub const UPGRADE: u8 = 46;
+    pub const CALL_NATIVE_T: u8 = 47;
 }
 
-/// `TypeExpr` wire tags (format v6). `0x00..=0x04` and `0x0A` (`Error`) primitives, `0x0B` + `u16` a handle leaf,
-/// `0x06` `Param`, `0x07` `App`, `0x09` `Func`. `0x05`, `0x08` and `≥0x0C` are rejected.
+/// `TypeExpr` wire tags (format v8). `0x00..=0x04` and `0x0A` (`Error`) primitives, `0x0B` + `u16` a handle leaf,
+/// `0x06` `Param`, `0x07` `App`, `0x09` `Func`, `0x0C..=0x0F` `List`/`Map`/`Set`/`Weak` (the tag implies the argument
+/// count). `0x05`, `0x08` and `≥0x10` are rejected.
 mod te {
     pub const PARAM: u8 = 0x06;
     pub const APP: u8 = 0x07;
     pub const FUNC: u8 = 0x09;
+    pub const COLL_FIRST: u8 = 0x0C;
+    pub const COLL_LAST: u8 = 0x0F;
 }
 
 /// Closed-argument wire tags (format v5): `0x00..=0x04` primitives, `0x08` reference.
@@ -434,6 +448,8 @@ mod ia {
 mod ck {
     pub const INSTANCE: u8 = 0x00;
     pub const FUNC_TYPE: u8 = 0x01;
+    /// Format v8: a collection or weak type (`u8 ctor` `0..=3`, then exactly `arity(ctor)` closed arguments).
+    pub const COLL: u8 = 0x02;
 }
 
 /// Function kinds and capture-slot kinds (format v5).
@@ -705,6 +721,19 @@ fn enc_type_expr(w: &mut Writer, t: &TypeExpr) -> Result<(), EncodeError> {
             }
             enc_type_expr(w, ret)?;
         }
+        TypeExpr::Coll { ctor, args } => {
+            if args.len() != ctor.arity() {
+                return Err(EncodeError::FieldTooLarge {
+                    what: "collection type argument count",
+                    value: args.len() as u64,
+                    max: ctor.arity() as u64,
+                });
+            }
+            w.u8(te::COLL_FIRST + ctor.index());
+            for a in args {
+                enc_type_expr(w, a)?;
+            }
+        }
     }
     Ok(())
 }
@@ -747,6 +776,20 @@ fn enc_closed_entry(w: &mut Writer, e: &ClosedEntry) -> Result<(), EncodeError> 
                 enc_closed_arg(w, a);
             }
             enc_closed_arg(w, &f.ret);
+        }
+        ClosedEntry::Coll(c) => {
+            if c.args.len() != c.ctor.arity() {
+                return Err(EncodeError::FieldTooLarge {
+                    what: "collection type argument count",
+                    value: c.args.len() as u64,
+                    max: c.ctor.arity() as u64,
+                });
+            }
+            w.u8(ck::COLL);
+            w.u8(c.ctor.index());
+            for a in &c.args {
+                enc_closed_arg(w, a);
+            }
         }
     }
     Ok(())
@@ -1168,6 +1211,84 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
             w.reg(primary);
             w.reg(secondary);
         }
+        Instr::CollNew { dst, ty, reserve } => {
+            w.u8(op::COLL_NEW);
+            w.reg(dst);
+            enc_type_ref(w, ty);
+            w.u32(reserve);
+        }
+        Instr::CollExtend { coll, base, count } => {
+            w.u8(op::COLL_EXTEND);
+            w.reg(coll);
+            w.reg(base);
+            w.u16(count);
+        }
+        Instr::IndexGet { dst, coll, key } => {
+            w.u8(op::INDEX_GET);
+            w.reg(dst);
+            w.reg(coll);
+            w.reg(key);
+        }
+        Instr::IndexSet { coll, key, src } => {
+            w.u8(op::INDEX_SET);
+            w.reg(coll);
+            w.reg(key);
+            w.reg(src);
+        }
+        Instr::Len { dst, coll } => {
+            w.u8(op::LEN);
+            w.reg(dst);
+            w.reg(coll);
+        }
+        Instr::IterInit { state, coll, mode } => {
+            w.u8(op::ITER_INIT);
+            w.reg(state);
+            w.reg(coll);
+            w.u8(mode.to_byte());
+        }
+        Instr::IterNext {
+            state,
+            dst,
+            dst2,
+            exit,
+        } => {
+            w.u8(op::ITER_NEXT);
+            w.reg(state);
+            w.reg(dst);
+            match dst2 {
+                None => w.u8(0),
+                Some(d) => {
+                    w.u8(1);
+                    w.reg(d);
+                }
+            }
+            w.u32(exit.0);
+        }
+        Instr::MakeWeak { dst, src } => {
+            w.u8(op::MAKE_WEAK);
+            w.reg(dst);
+            w.reg(src);
+        }
+        Instr::Upgrade { dst, src, ty } => {
+            w.u8(op::UPGRADE);
+            w.reg(dst);
+            w.reg(src);
+            enc_type_ref(w, ty);
+        }
+        Instr::CallNativeT {
+            native,
+            base,
+            argc,
+            dst,
+            ret,
+        } => {
+            w.u8(op::CALL_NATIVE_T);
+            w.u32(native.0);
+            w.reg(base);
+            w.u16(argc);
+            w.reg(dst);
+            enc_type_ref(w, ret);
+        }
         // Handled by reference at the top of the function (non-Copy operands).
         Instr::CleanupPushClosure { .. }
         | Instr::NewRecord { .. }
@@ -1537,7 +1658,7 @@ fn mentions_param(te: &TypeExpr) -> bool {
         match t {
             TypeExpr::Prim(_) => {}
             TypeExpr::Param(_) => return true,
-            TypeExpr::App { args, .. } => stack.extend(args.iter()),
+            TypeExpr::App { args, .. } | TypeExpr::Coll { args, .. } => stack.extend(args.iter()),
             TypeExpr::Func { params, ret } => {
                 stack.extend(params.iter());
                 stack.push(ret);
@@ -1597,8 +1718,33 @@ fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeE
                 ret: Box::new(ret),
             })
         }
+        te::COLL_FIRST..=te::COLL_LAST => dec_coll_type_expr(r, acct, depth, tag),
         other => Err(DecodeError::UnknownTypeExprTag { value: other }),
     }
+}
+
+/// Decodes a collection type expression (format v8; `tag` already read): the tag implies the argument count, which is
+/// never read. Kept out of line so the recursive decoder's frame does not grow with this arm (the decoder's stack
+/// use at the supported maximum depth is part of its contract).
+#[inline(never)]
+fn dec_coll_type_expr(
+    r: &mut Reader,
+    acct: &mut GenAcct,
+    depth: u32,
+    tag: u8,
+) -> Result<TypeExpr, DecodeError> {
+    acct.te_node(1)?;
+    // L4: one nesting level, shared with `App`; reject before descending.
+    if depth >= acct.limits.max_instantiation_depth {
+        return Err(DecodeError::InstantiationTooDeep);
+    }
+    let ctor = CollCtor::from_index(tag - te::COLL_FIRST)
+        .ok_or(DecodeError::UnknownTypeExprTag { value: tag })?;
+    let mut args = Vec::with_capacity(ctor.arity());
+    for _ in 0..ctor.arity() {
+        args.push(dec_type_expr(r, acct, depth + 1)?);
+    }
+    Ok(TypeExpr::Coll { ctor, args })
 }
 
 /// Decode one closed argument of the entry at serialized index `self_idx`: a primitive, or a reference to a
@@ -1697,6 +1843,19 @@ fn dec_closed_entry(
             }
             let ret = dec_closed_arg(r, acct, self_idx, true)?;
             Ok(ClosedEntry::Func(FuncTypeEntry { params, ret }))
+        }
+        ck::COLL => {
+            acct.te_node(2)?; // kind + ctor byte
+            let b = r.u8()?;
+            let ctor = CollCtor::from_index(b).ok_or(DecodeError::BadTag {
+                what: "collection constructor",
+                value: b,
+            })?;
+            let mut args = Vec::new();
+            for _ in 0..ctor.arity() {
+                args.push(dec_closed_arg(r, acct, self_idx, true)?);
+            }
+            Ok(ClosedEntry::Coll(CollEntry { ctor, args }))
         }
         other => Err(DecodeError::UnknownClosedKind { value: other }),
     }
@@ -2227,6 +2386,71 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
             dst: r.reg()?,
             primary: r.reg()?,
             secondary: r.reg()?,
+        },
+        op::COLL_NEW => Instr::CollNew {
+            dst: r.reg()?,
+            ty: dec_type_ref(r)?,
+            reserve: r.u32()?,
+        },
+        op::COLL_EXTEND => Instr::CollExtend {
+            coll: r.reg()?,
+            base: r.reg()?,
+            count: r.u16()?,
+        },
+        op::INDEX_GET => Instr::IndexGet {
+            dst: r.reg()?,
+            coll: r.reg()?,
+            key: r.reg()?,
+        },
+        op::INDEX_SET => Instr::IndexSet {
+            coll: r.reg()?,
+            key: r.reg()?,
+            src: r.reg()?,
+        },
+        op::LEN => Instr::Len {
+            dst: r.reg()?,
+            coll: r.reg()?,
+        },
+        op::ITER_INIT => {
+            let state = r.reg()?;
+            let coll = r.reg()?;
+            let b = r.u8()?;
+            let mode = IterMode::from_byte(b).ok_or(DecodeError::BadTag {
+                what: "iteration mode",
+                value: b,
+            })?;
+            Instr::IterInit { state, coll, mode }
+        }
+        op::ITER_NEXT => {
+            let state = r.reg()?;
+            let dst = r.reg()?;
+            let dst2 = if dec_bool(r.u8()?, "iteration second-destination flag")? {
+                Some(r.reg()?)
+            } else {
+                None
+            };
+            Instr::IterNext {
+                state,
+                dst,
+                dst2,
+                exit: crate::CodeOffset(r.u32()?),
+            }
+        }
+        op::MAKE_WEAK => Instr::MakeWeak {
+            dst: r.reg()?,
+            src: r.reg()?,
+        },
+        op::UPGRADE => Instr::Upgrade {
+            dst: r.reg()?,
+            src: r.reg()?,
+            ty: dec_type_ref(r)?,
+        },
+        op::CALL_NATIVE_T => Instr::CallNativeT {
+            native: NativeIdx(r.u32()?),
+            base: r.reg()?,
+            argc: r.u16()?,
+            dst: r.reg()?,
+            ret: dec_type_ref(r)?,
         },
         other => return Err(DecodeError::BadOpcode(other)),
     };
@@ -2778,7 +3002,7 @@ mod tests {
         // MAGIC + version(7) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x07, 0x00, // format version = 7 (u16 LE)
+            0x08, 0x00, // format version = 8 (u16 LE)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
@@ -2806,7 +3030,8 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x07, 0x00, // version 7 (overlapping call windows; layout as v6)
+            0x08,
+            0x00, // version 8 (v7 layout and instruction set extended by the collection forms)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3148,8 +3373,8 @@ mod tests {
             intrinsic: None,
         });
         let bytes = enc(&m);
-        let back = decode(&bytes).expect("v7 module with type-defs decodes");
-        assert_eq!(back.format_version, 7);
+        let back = decode(&bytes).expect("v8 module with type-defs decodes");
+        assert_eq!(back.format_version, 8);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -3236,11 +3461,10 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v6_are_rejected_only_v7_accepted() {
-        // The active pipeline accepts only v7: v1 through v6 headers are UnsupportedVersion. v6 in particular is
-        // rejected, never reinterpreted: its calling convention (copied argument windows) differs from v7's
-        // (overlapping windows), so a v6 module is not executed under v7 rules.
-        for bad in [0u16, 1, 2, 3, 4, 5, 6, 8, u16::MAX] {
+    fn v1_to_v7_are_rejected_only_v8_accepted() {
+        // The active pipeline accepts only v8: v1 through v7 headers are UnsupportedVersion (no dual runtime; a v7
+        // module is recompiled). v6 in particular is never reinterpreted (copied argument windows).
+        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 9, u16::MAX] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -3251,7 +3475,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 7,
+                    expected: 8,
                 },
                 "version {bad} must be rejected"
             );

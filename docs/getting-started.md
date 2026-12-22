@@ -2,8 +2,8 @@
 
 > Pura-Lang is **EXPERIMENTAL** and in its Alpha stage. This guide covers building the toolchain and running a
 > program. The implemented language subset (composite types, generics, functions and closures, error handling,
-> modules) is described in the [language reference](language-reference.md) and the [feature matrix](feature-matrix.md);
-> collections and the standard library are not implemented yet (see [MILESTONES.md](MILESTONES.md)).
+> modules, collections) is described in the [language reference](language-reference.md) and the
+> [feature matrix](feature-matrix.md); the standard library is not implemented yet (see [MILESTONES.md](MILESTONES.md)).
 
 ## Prerequisites
 
@@ -80,7 +80,7 @@ before publication.
 
 ## What is not available yet
 
-Strings beyond literals, collections, a standard library (including resources such as files and `@std` modules), a
+Strings beyond literals, a standard library (including resources such as files and `@std` modules), a
 package manager, the Desktop SDK, concurrency, and persistence are **specified but not implemented**; see the
 [feature matrix](feature-matrix.md) for what is available. If a
 program uses an unsupported construct, you get an explicit diagnostic — never silently wrong behavior.

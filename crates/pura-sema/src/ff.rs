@@ -208,6 +208,9 @@ impl Analyzer {
                 .variants()
                 .iter()
                 .flat_map(|(_, ps)| ps.iter().map(|f| Item::Field(f.clone())))
+                .collect(), // A collection's function-freedom follows its type arguments.
+            DefKey::Generic(GenericBase::Coll(k)) => (0..k.arity() as u32)
+                .map(|i| Item::Field(FieldTy::Param(i)))
                 .collect(),
         })
     }

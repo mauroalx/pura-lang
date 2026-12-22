@@ -370,6 +370,41 @@ pub enum Stmt {
     Defer(Box<DeferStmt>),
     /// `using name = init { body }` (A3): acquires a native resource owned by `body`'s scope.
     Using(Box<UsingStmt>),
+    /// `for x in iterable { body }` or `for a, b in iterable { body }` (A5).
+    For(Box<ForStmt>),
+    /// `break` (A5): leaves the innermost `while`/`for` loop.
+    Break {
+        span: Span,
+    },
+    /// `continue` (A5): starts the next iteration of the innermost `while`/`for` loop.
+    Continue {
+        span: Span,
+    },
+    /// Index assignment `receiver[index] = value` (A5). `target` is an [`Expr::Index`]; the receiver, the index
+    /// and the value are evaluated in that order, then the element is written.
+    SetIndex {
+        target: Box<Expr>,
+        value: Expr,
+        span: Span,
+    },
+}
+
+/// A `for` loop (A5): one or two bindings, the iterable expression and the body.
+#[derive(Clone, Debug)]
+pub struct ForStmt {
+    pub id: NodeId,
+    pub first: Ident,
+    pub second: Option<Ident>,
+    pub iterable: Expr,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// One `key: value` entry of a map literal (A5).
+#[derive(Clone, Debug)]
+pub struct MapEntry {
+    pub key: Expr,
+    pub value: Expr,
 }
 
 /// A `defer` statement. Its body runs when the enclosing scope exits (by any exit), after the cleanups registered
@@ -515,6 +550,26 @@ pub enum Expr {
         expr: Box<Expr>,
         span: Span,
     },
+    /// A list literal `[e1, …, en]` or `[]` (A5): its type comes from the expected type, else from the first
+    /// element whose type does not need one.
+    ListLit {
+        id: NodeId,
+        elems: Box<[Expr]>,
+        span: Span,
+    },
+    /// A map literal `[k1: v1, …]` or `[:]` (A5).
+    MapLit {
+        id: NodeId,
+        entries: Box<[MapEntry]>,
+        span: Span,
+    },
+    /// An index step `base[index]` (A5): `List<T>` by `Int`, `Map<K, V>` by `K`.
+    Index {
+        id: NodeId,
+        base: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
 }
 
 /// A closure literal `fn [name](params) [-> R] { body }` (A2). Each evaluation creates a new closure instance.
@@ -642,7 +697,10 @@ impl Expr {
             | Expr::Field { span, .. }
             | Expr::EnumCtor { span, .. }
             | Expr::Match { span, .. }
-            | Expr::Try { span, .. } => *span,
+            | Expr::Try { span, .. }
+            | Expr::ListLit { span, .. }
+            | Expr::MapLit { span, .. }
+            | Expr::Index { span, .. } => *span,
             Expr::Closure(c) => c.span,
             Expr::Name(id) => id.span,
         }
@@ -665,7 +723,10 @@ impl Expr {
             | Expr::Field { id, .. }
             | Expr::EnumCtor { id, .. }
             | Expr::Match { id, .. }
-            | Expr::Try { id, .. } => *id,
+            | Expr::Try { id, .. }
+            | Expr::ListLit { id, .. }
+            | Expr::MapLit { id, .. }
+            | Expr::Index { id, .. } => *id,
             Expr::Closure(c) => c.id,
             Expr::Name(ident) => ident.id,
         }
@@ -709,6 +770,11 @@ fn detach_boxed_children(e: &mut Expr, work: &mut Vec<Expr>) {
         Expr::Field { base, .. } => take(base),
         Expr::Match { scrutinee, .. } => take(scrutinee),
         Expr::Try { expr, .. } => take(expr),
+        Expr::Index { base, index, .. } => {
+            take(base);
+            take(index);
+        }
+        Expr::ListLit { .. } | Expr::MapLit { .. } => {}
         Expr::Int { .. }
         | Expr::Float { .. }
         | Expr::Bool { .. }
@@ -731,6 +797,7 @@ fn has_boxed_children(e: &Expr) -> bool {
             | Expr::Field { .. }
             | Expr::Match { .. }
             | Expr::Try { .. }
+            | Expr::Index { .. }
     )
 }
 
@@ -1103,6 +1170,26 @@ fn stmt_sexpr(st: &Stmt, s: &mut String) {
             block_sexpr(&u.body, s);
             s.push(')');
         }
+        Stmt::For(f) => {
+            s.push_str(&format!("(for {}", f.first.name));
+            if let Some(b) = &f.second {
+                s.push_str(&format!(" {}", b.name));
+            }
+            s.push(' ');
+            expr_sexpr(&f.iterable, s);
+            s.push(' ');
+            block_sexpr(&f.body, s);
+            s.push(')');
+        }
+        Stmt::Break { .. } => s.push_str("(break)"),
+        Stmt::Continue { .. } => s.push_str("(continue)"),
+        Stmt::SetIndex { target, value, .. } => {
+            s.push_str("(set-index ");
+            expr_sexpr(target, s);
+            s.push(' ');
+            expr_sexpr(value, s);
+            s.push(')');
+        }
     }
 }
 
@@ -1173,6 +1260,32 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
         Expr::Try { expr, .. } => {
             s.push_str("(try ");
             expr_sexpr(expr, s);
+            s.push(')');
+        }
+        Expr::ListLit { elems, .. } => {
+            s.push_str("(list");
+            for a in elems {
+                s.push(' ');
+                expr_sexpr(a, s);
+            }
+            s.push(')');
+        }
+        Expr::MapLit { entries, .. } => {
+            s.push_str("(map");
+            for en in entries {
+                s.push_str(" (");
+                expr_sexpr(&en.key, s);
+                s.push(' ');
+                expr_sexpr(&en.value, s);
+                s.push(')');
+            }
+            s.push(')');
+        }
+        Expr::Index { base, index, .. } => {
+            s.push_str("(index ");
+            expr_sexpr(base, s);
+            s.push(' ');
+            expr_sexpr(index, s);
             s.push(')');
         }
         Expr::Apply { callee, args, .. } => {

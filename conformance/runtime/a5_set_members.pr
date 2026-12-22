@@ -1,0 +1,12 @@
+fn main() {
+    let s: Set<Int> = Set::of(3, 1, 3, 2)
+    print(s, s.len(), s.contains(1), s.contains(9))
+    print(s.insert(4), s.insert(1), s.remove(3), s.remove(3), s)
+    let e: Set<String> = Set::new()
+    let f = Set::from([5, 5, 6])
+    let g: Set<Int> = Set::of()
+    print(e, e.is_empty(), f, g)
+    let c = f.clone()
+    f.clear()
+    print(f, c, c == Set::of(6, 5))
+}

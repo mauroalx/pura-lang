@@ -1,0 +1,7 @@
+fn t(s: String) -> Int { print(s); return 0 }
+fn main() {
+    let xs: List<Int> = [5]
+    xs[t("i")] = t("v")
+    let m: Map<Int, Int> = [0: 1]
+    print(m[t("k")])
+}

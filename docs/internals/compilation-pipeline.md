@@ -1,7 +1,7 @@
 # Compilation Pipeline
 
 **Status:** IMPLEMENTED (EXPERIMENTAL) — lexing, parsing, semantic analysis with modules, bytecode lowering,
-encoding (format v7), verification, and execution.
+encoding (format v8), verification, and execution.
 
 ## Objective
 
@@ -13,8 +13,8 @@ the **phase gating** that stops the pipeline on errors.
 | # | Phase | Crate | Input | Output | Diagnostics |
 |---|-------|-------|-------|--------|-------------|
 | 1 | Lexing | `pura-lexer` | UTF-8 source | tokens (ends with `Eof`) | `lexical:L0001..L0008` |
-| 2 | Parsing | `pura-parser` | tokens | AST (`Program`, with `NodeId`) | `syntax:S0001..S0007` |
-| 3 | Semantic analysis | `pura-sema` | AST | `Analysis { diagnostics, model }` | `semantic:E0001..E0022` |
+| 2 | Parsing | `pura-parser` | tokens | AST (`Program`, with `NodeId`) | `syntax:S0001..S0021` |
+| 3 | Semantic analysis | `pura-sema` | AST | `Analysis { diagnostics, model }` | `semantic:E0001..E0064` |
 | 4 | Lowering → bytecode | `pura-compile` | AST + `SemanticModel` | bytecode | IMPLEMENTED (M0.3) |
 | 5 | Verification | `pura-bytecode` | bytecode | verified bytecode | IMPLEMENTED (M0.3) |
 | 6 | Execution | `pura-vm` | bytecode | result / runtime error | IMPLEMENTED (M0.4) |
@@ -56,8 +56,10 @@ iteration order never influences output.
 
 ## Known limitations
 
-- No execution yet: `2 + 2 → 4` end-to-end and constant evaluation are M0.3/M0.4 (`KL`-tracked where
-  applicable). Nothing here is presented as executable that is not.
+- The implemented language subset and its limitations are tracked in `docs/known-limitations.md`. Built-in
+  collections (prelude `List`/`Map`/`Set`/`Weak` types, literals, index steps, members, `for` with
+  `break`/`continue`) pass through every phase above: parsed into dedicated AST nodes, resolved and recorded in the
+  semantic model, lowered to the format-v8 collection instructions, checked by the verifier and executed by the VM.
 
 ## References
 

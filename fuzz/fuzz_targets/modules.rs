@@ -130,7 +130,7 @@ fuzz_target!(|data: &[u8]| {
                 return;
             }
             // The compiler's output must always verify.
-            let host = pura_vm::NativeHost::standard();
+            let host = pura_vm::NativeHost::standard().with_collections();
             let reg = host.registry();
             let v = pura_bytecode::verify(&low.module, &reg).expect("compiler output verifies");
             let limits = pura_vm::Limits {

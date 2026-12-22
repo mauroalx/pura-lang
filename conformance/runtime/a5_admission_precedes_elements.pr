@@ -1,0 +1,6 @@
+fn loud(v: Int) -> Int { print(v); return v }
+fn main() {
+    let xs: List<Int> = [loud(1), loud(2)]
+    let m: Map<Int, Int> = [loud(3): loud(4)]
+    print(xs, m)
+}

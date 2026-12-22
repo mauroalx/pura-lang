@@ -184,6 +184,10 @@ fn ref_subst(te: &TypeExpr, args: &[TypeExpr]) -> TypeExpr {
             params: params.iter().map(|a| ref_subst(a, args)).collect(),
             ret: Box::new(ref_subst(ret, args)),
         },
+        TypeExpr::Coll { ctor, args: inner } => TypeExpr::Coll {
+            ctor: *ctor,
+            args: inner.iter().map(|a| ref_subst(a, args)).collect(),
+        },
     }
 }
 
@@ -195,6 +199,17 @@ fn ref_caps(defs: &[TypeDef], te: &TypeExpr, gamma: &[CapabilityBits]) -> Capabi
         TypeExpr::Param(k) => gamma[*k as usize],
         TypeExpr::Func { .. } => {
             CapabilityBits(CapabilityBits::EQUATABLE.0 | CapabilityBits::PRINTABLE.0)
+        }
+        // Reference model of the collection rule: a weak reference is {Equatable, Printable}; a list, map or set is
+        // that set intersected with every argument's capabilities.
+        TypeExpr::Coll { ctor, args } => {
+            let mut acc = caps(&[EQ, PRINT]);
+            if *ctor != crate::CollCtor::Weak {
+                for a in args {
+                    acc = acc.intersect(ref_caps(defs, a, gamma));
+                }
+            }
+            acc
         }
         TypeExpr::App { base, args } => {
             let def = &defs[*base as usize];
@@ -2137,8 +2152,9 @@ fn acceptance_every_truncation_of_a_generic_module_is_a_controlled_error() {
 
 #[test]
 fn acceptance_reserved_type_expression_tags_are_rejected() {
-    // (C) a TypeExpr tag outside the defined set (`0x05`, `0x08`, `0x0C..=0xFF`; `0x09` is the v5 function
-    // type, `0x0A` the v6 `Error` leaf and `0x0B` the v6 handle leaf) is `UnknownTypeExprTag`. The tag is located by encoding a parameter type of Int against one of Bool
+    // (C) a TypeExpr tag outside the defined set (`0x05`, `0x08`, `0x10..=0xFF`; `0x09` is the v5 function
+    // type, `0x0A` the v6 `Error` leaf, `0x0B` the v6 handle leaf, `0x0C..=0x0F` the v8 collection types) is
+    // `UnknownTypeExprTag`. The tag is located by encoding a parameter type of Int against one of Bool
     // (they differ in exactly that byte).
     let sig = |t: TypeExpr| {
         crate::encode(&module(
@@ -2150,7 +2166,7 @@ fn acceptance_reserved_type_expression_tags_are_rejected() {
     let (a, b) = (sig(int()), sig(boolean()));
     let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
     assert_eq!(diffs.len(), 1);
-    for tag in [0x05u8, 0x08, 0x0c, 0x7f, 0xff] {
+    for tag in [0x05u8, 0x08, 0x10, 0x7f, 0xff] {
         let mut x = a.clone();
         x[diffs[0]] = tag;
         assert_eq!(

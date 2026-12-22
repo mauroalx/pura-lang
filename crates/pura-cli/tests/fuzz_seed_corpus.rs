@@ -82,7 +82,7 @@ fn every_generated_seed_matches_its_manifest_digest() {
     // bytes without regenerating the manifest fails here.
     let generated = corpus::generate().expect("every corpus program compiles");
     let manifest: std::collections::HashMap<String, String> =
-        manifest_entries("fuzz/seeds/v7-corpus.sha256")
+        manifest_entries("fuzz/seeds/v8-corpus.sha256")
             .into_iter()
             .map(|(h, n)| (n, h))
             .collect();
@@ -94,7 +94,7 @@ fn every_generated_seed_matches_its_manifest_digest() {
         assert_eq!(
             &sha256::hex_digest(bytes),
             want,
-            "{name}: regenerate fuzz/seeds/v7-corpus.sha256"
+            "{name}: regenerate fuzz/seeds/v8-corpus.sha256"
         );
     }
 }
@@ -109,12 +109,12 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
     sorted.sort();
     assert_eq!(
         sorted,
-        manifest_names("fuzz/seeds/v7-corpus.sha256"),
+        manifest_names("fuzz/seeds/v8-corpus.sha256"),
         "manifest lists exactly the generated seeds"
     );
     assert_eq!(
         names.len(),
-        corpus::PROGRAMS.len() + corpus::malformed().len()
+        corpus::PROGRAMS.len() + corpus::malformed().len() + corpus::collections().len()
     );
 }
 
@@ -131,7 +131,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     let programs = corpus::generate()
         .unwrap()
         .into_iter()
-        .filter(|(n, _)| n.starts_with("v7_"));
+        .filter(|(n, _)| n.starts_with("v8_"));
     for (name, bytes) in programs {
         let m = decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode {e:?}"));
         assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
@@ -218,7 +218,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
         let reg = host.registry();
         match verify(&m, &reg) {
             Err(e) => {
-                assert_eq!(name, "v7_generic_prohibited_growth.bc", "{name}: {e}");
+                assert_eq!(name, "v8_generic_prohibited_growth.bc", "{name}: {e}");
                 rejected += 1;
             }
             Ok(v) => {
@@ -298,9 +298,10 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
 
 /// The historical generated corpora are retained as rejection seeds, stored as hex text (`<seed>.bc.hex`,
 /// materialized with `xxd -r -p`; each original manifest lists the binary files): format v4 in
-/// `fuzz/seeds/v4-rejection/`, format v5 (the program seeds) in `fuzz/seeds/v5-rejection/` and format v6 (the
-/// program seeds) in `fuzz/seeds/v6-rejection/`. The active pipeline accepts only v7, so every one of them stops at
-/// the version check with the exact found version (v6 modules are never reinterpreted under v7's calling convention).
+/// `fuzz/seeds/v4-rejection/`, format v5 (the program seeds) in `fuzz/seeds/v5-rejection/`, format v6 (the
+/// program seeds) in `fuzz/seeds/v6-rejection/` and format v7 (the program seeds) in `fuzz/seeds/v7-rejection/`. The
+/// active pipeline accepts only v8, so every one of them stops at the version check with the exact found version
+/// (no earlier module is reinterpreted under v8).
 fn assert_retained_seeds_rejected(dir: &str, manifest: &str, version: u16, count: usize) {
     let dir = corpus::repo_root().join(dir);
     let mut names: Vec<String> = std::fs::read_dir(&dir)
@@ -363,6 +364,16 @@ fn retained_v6_seeds_are_rejected_by_version() {
 }
 
 #[test]
+fn retained_v7_seeds_are_rejected_by_version() {
+    assert_retained_seeds_rejected(
+        "fuzz/seeds/v7-rejection",
+        "fuzz/seeds/v7-rejection/v7-corpus.sha256",
+        7,
+        42,
+    );
+}
+
+#[test]
 fn retained_v5_seeds_are_rejected_by_version() {
     assert_retained_seeds_rejected(
         "fuzz/seeds/v5-rejection",
@@ -370,4 +381,38 @@ fn retained_v5_seeds_are_rejected_by_version() {
         5,
         28,
     );
+}
+
+/// Every collection seed (format v8) reaches its intended outcome on the conformance catalog extended with the
+/// generic collection natives (the catalog of the decoder, verifier and execution fuzz targets): it runs to
+/// completion, stops with its controlled error, or is rejected by the verifier or the decoder for its reason.
+#[test]
+fn collection_seeds_reach_their_intended_outcome() {
+    let host = NativeHost::conformance().with_collections();
+    let reg = host.registry();
+    let seeds = corpus::collections();
+    assert_eq!(seeds.len(), 9);
+    for (name, bytes, expect) in seeds {
+        match (decode(&bytes), expect) {
+            (Err(e), corpus::CollExpect::Decode(want)) => {
+                assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}");
+            }
+            (Ok(m), corpus::CollExpect::Verify(want)) => {
+                assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
+                let e = verify(&m, &reg).expect_err(&name);
+                assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}");
+            }
+            (Ok(m), corpus::CollExpect::Ok) => {
+                let v = verify(&m, &reg).unwrap_or_else(|e| panic!("{name}: verify {e:?}"));
+                run(&v, &host, &mut std::io::sink(), &Limits::default())
+                    .unwrap_or_else(|e| panic!("{name}: run {e:?}"));
+            }
+            (Ok(m), corpus::CollExpect::RunErr(want)) => {
+                let v = verify(&m, &reg).unwrap_or_else(|e| panic!("{name}: verify {e:?}"));
+                let e = run(&v, &host, &mut std::io::sink(), &Limits::default()).expect_err(&name);
+                assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}");
+            }
+            (got, want) => panic!("{name}: {:?} for {want:?}", got.map(|_| "decoded")),
+        }
+    }
 }

@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 
-METHODOLOGY_VERSION = 3  # v3: interleaved paired comparison (`interleave`); v2: peak RSS from GNU time
+METHODOLOGY_VERSION = 4  # v4: a workload's step budget applies in every mode (before: only the stage timer); v3: interleaved paired comparison (`interleave`); v2: peak RSS from GNU time
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HARNESS_DIR)
 TIMER_REL = "crates/pura-cli/examples/bench_stages/main.rs"
@@ -162,6 +162,14 @@ def build(candidate, cache):
         a = timer_src.index("// BEGIN STEP-POLICY API")
         b = timer_src.index("// END STEP-POLICY API")
         timer_src = timer_src[:a] + "// LEGACY STEP API (candidate predates StepPolicy)\n" + LEGACY_STEP_API + timer_src[b:]
+    # A candidate that predates the collection natives has no `NativeHost::with_collections`: the timer's host is then
+    # the catalog alone (exactly what that candidate's own `pura run` uses).
+    no_collections = "fn with_collections" not in open(os.path.join(ov, "crates/pura-vm/src/native/collections.rs")).read() \
+        if os.path.exists(os.path.join(ov, "crates/pura-vm/src/native/collections.rs")) else True
+    if no_collections:
+        if timer_src.count("\n    .with_collections();") != 1:
+            raise SystemExit("stage timer: collection-host line not found for a candidate without collections")
+        timer_src = timer_src.replace("\n    .with_collections();", ";", 1)
     open(os.path.join(ov, TIMER_REL), "w").write(timer_src)
     manifest = os.path.join(ov, "crates/pura-cli/Cargo.toml")
     text = open(manifest).read()
@@ -176,7 +184,7 @@ def build(candidate, cache):
         "cargo_lock_sha256": sha256_file(os.path.join(src, "Cargo.lock")),
         "pura_sha256": sha256_file(pura), "bench_stages_sha256": sha256_file(timer),
         "timer_overlay": {"source": TIMER_REL, "manifest_line_added": overlaid_manifest,
-                          "legacy_step_api": legacy_api},
+                          "legacy_step_api": legacy_api, "host_without_collections": no_collections},
         "built_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(), "reused": False,
     }
     json.dump(stamp, open(stamp_p, "w"), indent=1)
@@ -221,10 +229,16 @@ def perf_events(cpu):
             for e in PERF_EVENTS]
 
 
-def run_perf(pura, wdir, cpu, mem, out_path):
+def step_args(m):
+    """The `pura run` options of a workload: its finite step budget, when it has one (in every mode)."""
+    return ["--max-steps", str(m["max_steps"])] if m["max_steps"] else []
+
+
+def run_perf(pura, wdir, cpu, mem, out_path, extra=()):
     evs = perf_events(cpu)
     with open(out_path, "wb") as out:
-        r = subprocess.run(wrapped(["perf", "stat", "-x", ",", "-e", ",".join(evs), "--", pura, "run", "main.pr"], cpu, mem),
+        r = subprocess.run(wrapped(["perf", "stat", "-x", ",", "-e", ",".join(evs), "--", pura, "run", "main.pr",
+                                    *extra], cpu, mem),
                            cwd=wdir, stdout=out, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True)
     counters = {}
     for line in r.stderr.splitlines():
@@ -306,7 +320,7 @@ def cmd_run(a):
             for k, kind in enumerate(plan):
                 op = os.path.join(out, "raw", f"{w}.cli.{k}.out")
                 t0 = time.time()
-                s = run_cli(pura, wdir, a.cpu, a.mem, op)
+                s = run_cli(pura, wdir, a.cpu, a.mem, op, step_args(m))
                 order.append(["cli", w, t0])
                 s["output_correct"] = open(op, "rb").read() == expected
                 s["kind"] = kind
@@ -328,7 +342,7 @@ def cmd_run(a):
             samples = []
             for k in range(a.perf_iters):
                 op = os.path.join(out, "raw", f"{w}.perf.{k}.out")
-                samples.append(run_perf(pura, wdir, a.cpu, a.mem, op))
+                samples.append(run_perf(pura, wdir, a.cpu, a.mem, op, step_args(m)))
                 os.remove(op)
             with open(os.path.join(out, "raw", f"{w}.perf.jsonl"), "w") as f:
                 for s in samples:
@@ -422,7 +436,8 @@ def cmd_interleave(a):
             order = cands[r % len(cands):] + cands[:r % len(cands)]
             for c in order:
                 op = os.path.join(out, "raw", f"{w}.{c['label']}.out")
-                s = run_cli(c["pura"], wdir, a.cpu, a.mem, op, c["extra"])
+                # A candidate's explicit `steps=` option overrides the workload's own budget.
+                s = run_cli(c["pura"], wdir, a.cpu, a.mem, op, c["extra"] or step_args(metas[w]))
                 s["output_correct"] = open(op, "rb").read() == expected
                 pf = op + ".perf"
                 pr = subprocess.run(wrapped(["perf", "stat", "-x", ",", "-o", pf, "-e", ",".join(evs), "--",

@@ -1,2 +1,0 @@
-fn sum(xs: List<Int>) -> Int { return 0 }
-fn main() { print(1) }

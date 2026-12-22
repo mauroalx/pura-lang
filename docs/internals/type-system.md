@@ -75,6 +75,20 @@ Exactly one `fn main()`, no parameters, returning `Unit` (`E0001`/`E0002`/`E0003
 - A primary error poisons its result (`Ty::Error`) to avoid cascades (a single root error yields a
   single diagnostic).
 
+## Collections
+
+The built-in collections are prelude generic types: `List<T>`, `Map<K, V>`, `Set<T>` and `Weak<C>` (`C` a list, map
+or set type). They are represented as generic applications over a built-in collection base (`GenericBase::Coll`), so
+the existing type rules — application depth and count, handle confinement, function-freedom, capability derivation —
+apply to them as to user generic instances. A declaration with the same name shadows the prelude constructor. A map
+key and a set element must be `Hashable`; a collection type argument cannot be a resource type; a record or enum
+cannot contain itself through a collection type argument. A list, map or set is `Equatable` and `Printable` as far as
+its type arguments are, and is never `Hashable` or `Comparable`; a weak reference is `Equatable` and `Printable`.
+Literals take their element types from their entries or the expected type; `xs[i]` on `List<T>` requires an `Int`
+index and yields `T`, `m[k]` on `Map<K, V>` requires `K` and yields `V`. Member calls, associated functions
+(`List::new`, `Map::new`, `Set::new`, `Set::of`, `Set::from`), `weak(…)` and `for` loops are resolved by `pura-sema` (module `collections`) and recorded
+in the semantic model for lowering. The user-facing rules are in `docs/language-reference.md` §17.
+
 ## Known limitations
 
 `KL-0002` (no `Int`↔`Float` conversion), `KL-0003` (const source-order), `KL-0005` (conservative
