@@ -1296,3 +1296,195 @@ fn a_new_table_body_draws_its_header_and_both_buffers_from_the_reservation() {
     }
     assert!(!h.fault());
 }
+
+// ---- key-work accounting of the bounded `Int` search ----------------------------------------------------------------
+
+/// One read entry point: (heap, map, key, key budget) → whether the key was found.
+type IntRead = fn(&mut Heap, &Handle, i64, &mut KeyBudget) -> Result<bool, CollError>;
+
+/// The three read entry points that can take the bounded `Int` search, on a map: `get` and `contains` (through
+/// `lookup`) and `find_in` (a resolved body).
+fn int_reads() -> [(&'static str, IntRead); 3] {
+    [
+        ("get", |h, m, k, kb| {
+            let (mut st, l) = (0u64, ordinary());
+            table::get(
+                h,
+                m,
+                &Value::Int(k),
+                kb,
+                &mut Meter::start(&mut st, &l).unwrap(),
+            )
+            .map(|v| v.is_some())
+        }),
+        ("contains", |h, m, k, kb| {
+            let (mut st, l) = (0u64, ordinary());
+            table::contains::<MapEntry>(
+                h,
+                m,
+                &Value::Int(k),
+                kb,
+                &mut Meter::start(&mut st, &l).unwrap(),
+            )
+        }),
+        ("find_in", |h, m, k, kb| {
+            let (mut st, l) = (0u64, ordinary());
+            let t = table::body::<MapEntry>(h, m)?;
+            table::find_in(
+                t,
+                h,
+                &Value::Int(k),
+                kb,
+                &mut Meter::start(&mut st, &l).unwrap(),
+            )
+            .map(|s| s.is_some())
+        }),
+    ]
+}
+
+fn int_map(h: &mut Heap, n: i64) -> Handle {
+    let m = new_map(h, 0);
+    for i in 0..n {
+        minsert(h, &m, Value::Int(2 * i), Value::Int(i)).unwrap();
+    }
+    m
+}
+
+/// An `Int` lookup uses exactly the key work of the comparisons it makes (one unit each) on top of the key's pre-walk,
+/// whichever search runs: the budget's `used` after the operation is `pre-walk + comparisons` for present and absent
+/// keys, through every read entry point.
+#[test]
+fn an_int_lookup_uses_exactly_the_key_work_of_its_comparisons() {
+    let mut h = heap();
+    let empty = int_map(&mut h, 0);
+    let m = int_map(&mut h, 1000);
+    for (name, read) in int_reads() {
+        // Pre-walk alone: an empty map makes no comparison.
+        reset();
+        let mut kb0 = kb();
+        assert_eq!(read(&mut h, &empty, 7, &mut kb0), Ok(false), "{name}");
+        assert_eq!(reset().comparisons, 0, "{name}: empty map");
+        let prewalk = kb0.used();
+        assert!(
+            prewalk >= 1,
+            "{name}: the pre-walk of an Int key is charged"
+        );
+        let mut deepest = 0;
+        for k in (-3..2003).step_by(7) {
+            reset();
+            let mut b = kb();
+            let found = read(&mut h, &m, k, &mut b).unwrap();
+            let c = reset().comparisons;
+            assert_eq!(
+                found,
+                (0..2000).contains(&k) && k % 2 == 0,
+                "{name} key {k}"
+            );
+            assert!(c >= 1, "{name} key {k}: a non-empty map is compared");
+            assert_eq!(
+                b.used(),
+                prewalk + c,
+                "{name} key {k}: used = pre-walk + comparisons"
+            );
+            deepest = deepest.max(c);
+        }
+        assert!(
+            deepest >= 9,
+            "{name}: deep paths were exercised ({deepest})"
+        );
+    }
+    h.release(m);
+    h.release(empty);
+}
+
+/// The bounded search runs only when the budget has room for every comparison a valid tree can need. With less room
+/// the comparisons are charged one by one **before** each is made: the operation stops at the first comparison its
+/// budget cannot pay, at every room from zero to the bound, and it is refused exactly when the path needs more.
+#[test]
+fn an_int_lookup_never_compares_beyond_the_room_of_its_key_budget() {
+    let mut h = heap();
+    let m = int_map(&mut h, 1000);
+    let bound = avl_height_bound(1000);
+    for (name, read) in int_reads() {
+        let mut b0 = kb();
+        read(&mut h, &m, 1, &mut b0).unwrap();
+        // The work of the unconstrained operation, for an absent key at the end of the longest probe found.
+        let (mut key, mut needed) = (0i64, 0u64);
+        for k in (-1..2001).step_by(2) {
+            reset();
+            read(&mut h, &m, k, &mut kb()).unwrap();
+            let c = reset().comparisons;
+            if c > needed {
+                (key, needed) = (k, c);
+            }
+        }
+        assert!(
+            needed >= 9 && needed <= bound,
+            "{name}: needed {needed}, bound {bound}"
+        );
+        reset();
+        let mut probe = kb();
+        read(&mut h, &m, key, &mut probe).unwrap();
+        let prewalk = probe.used() - reset().comparisons;
+        let mut refused = 0;
+        for room in 0..=bound + 1 {
+            reset();
+            let mut b = KeyBudget::new(prewalk + room);
+            let r = read(&mut h, &m, key, &mut b);
+            let c = reset().comparisons;
+            assert!(
+                b.used() <= prewalk + room,
+                "{name} room {room}: used beyond the maximum"
+            );
+            if room >= needed {
+                assert_eq!(r, Ok(false), "{name} room {room}");
+                assert_eq!(
+                    (c, b.used()),
+                    (needed, prewalk + needed),
+                    "{name} room {room}"
+                );
+            } else {
+                assert_eq!(r, Err(CollError::KeyWork), "{name} room {room}");
+                // The counter records a comparison when it is attempted, before its charge: `room` were paid and
+                // made, the next one was refused at its charge, and nothing ran after the refusal.
+                assert_eq!(
+                    c,
+                    room + 1,
+                    "{name} room {room}: stopped at the first comparison the budget could not pay"
+                );
+                refused += 1;
+            }
+        }
+        assert_eq!(
+            refused, needed,
+            "{name}: refused at every room below the need"
+        );
+    }
+    h.release(m);
+}
+
+/// A path deeper than `h(live)` is a corrupted table: the bounded search refuses it at exactly that depth (it does not
+/// run one level further and report the key as absent).
+#[test]
+fn the_bounded_int_search_refuses_a_path_one_level_deeper_than_the_height_bound() {
+    use super::table::{corrupt_link_for_test as corrupt, links_for_test as links};
+    for (name, read) in int_reads() {
+        let mut h = heap();
+        let m = new_map(&mut h, 0);
+        for i in [10i64, 20, 30] {
+            minsert(&mut h, &m, Value::Int(i), Value::Int(i)).unwrap();
+        }
+        assert_eq!(avl_height_bound(3), 2);
+        assert_eq!(read(&mut h, &m, 99, &mut kb()), Ok(false), "{name}: intact");
+        // root 20, left 10, right 30. Hang 10 under 30's right: the probe for 99 now walks 20 → 30 → 10, three levels.
+        let (root, _) = links::<MapEntry>(&h, &m, None);
+        let (left, right) = links::<MapEntry>(&h, &m, Some(root));
+        corrupt::<MapEntry>(&mut h, &m, Some(right), true, left);
+        assert_eq!(
+            read(&mut h, &m, 99, &mut kb()),
+            Err(CollError::Integrity),
+            "{name}: three levels where the bound is two"
+        );
+        std::mem::forget(m); // the table is corrupted: not destroyed
+    }
+}

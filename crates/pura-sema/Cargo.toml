@@ -13,6 +13,7 @@ pura-span = { path = "../pura-span" }
 pura-diagnostics = { path = "../pura-diagnostics" }
 pura-ast = { path = "../pura-ast" }
 pura-parser = { path = "../pura-parser" }
+pura-natives = { path = "../pura-natives" }
 
 [dev-dependencies]
 pura-modules = { path = "../pura-modules" }

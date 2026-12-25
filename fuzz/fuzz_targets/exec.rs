@@ -22,6 +22,31 @@ fuzz_target!(|data: &[u8]| {
         // Tight key work, so keyed collection operations reach their refusal path too.
         max_key_work: 20_000,
         max_resolve_work: 20_000,
+        // Far above what a 16 KiB module needs, so preparation is admitted and execution is reached — except for
+        // one input in sixteen, selected by a hash of the WHOLE input (not by one structural byte: the bytecode format
+        // fixes the trailing bytes, so a byte-based choice selected almost every seed), whose budget stops preparation
+        // inside a phase chosen by the hash: the units charged before that phase (sizing: functions; resolver: closed
+        // entries; catalog: natives; reference sets and lowering: instructions each; constants: constants) plus a part
+        // of the phase's own units. Every phase's refusal path is reached; the other inputs keep the high budget.
+        max_prepare_work: {
+            let h = data.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+            if h % 16 == 0 {
+                let instrs: u64 = module.functions.iter().map(|f| f.code.len() as u64).sum();
+                let costs = [
+                    module.functions.len() as u64,
+                    verified.frozen_instances().len() as u64,
+                    host.len() as u64,
+                    instrs,
+                    instrs,
+                    module.consts.entries().len() as u64,
+                ];
+                let phase = ((h >> 8) % costs.len() as u64) as usize;
+                let before: u64 = costs[..phase].iter().sum();
+                before + (h >> 16) % costs[phase].max(1)
+            } else {
+                1 << 20
+            }
+        },
         max_cleanup_entries: 64,
         max_error_secondaries: 8,
         max_error_weight: 256,
@@ -33,5 +58,11 @@ fuzz_target!(|data: &[u8]| {
         // Finite decoded-data limit so the per-run instruction-stream refusal path is exercised too.
         max_decoded_bytes: 1 << 20,
     };
-    let _ = run(&verified, &host, &mut std::io::sink(), &limits);
+    let outcome = run(&verified, &host, &mut std::io::sink(), &limits);
+    // Path report for reachability checks: with PURA_FUZZ_PATH_REPORT set, each executed input
+    // prints whether preparation was refused by the budget. Off by default (no effect on normal fuzzing).
+    if std::env::var_os("PURA_FUZZ_PATH_REPORT").is_some() {
+        let refused = matches!(outcome, Err(pura_vm::VmError::PrepareWorkExceeded { .. }));
+        eprintln!("PURA_PATH prepare_refused={refused} budget={}", limits.max_prepare_work);
+    }
 });

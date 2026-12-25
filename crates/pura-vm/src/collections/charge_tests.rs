@@ -395,3 +395,33 @@ fn list_members_charge_exactly_their_contract() {
     h.release(li);
     assert_eq!((h.live(), h.bytes()), (0, 0));
 }
+
+/// The table form of `h(n)` equals the recurrence at every small `n`, at every threshold and its neighbours up to
+/// the largest admissible element count (2^32 − 2) and far beyond.
+#[test]
+fn the_height_bound_table_equals_the_recurrence() {
+    use super::keys::avl_height_bound_recurrence as rec;
+    for n in 0..=200_000u64 {
+        assert_eq!(avl_height_bound(n), rec(n), "n={n}");
+    }
+    let (mut a, mut b) = (1u64, 1u64);
+    while let Some(next) = a.checked_add(b) {
+        let t = next - 1;
+        if t > (1u64 << 62) {
+            break;
+        }
+        for n in [t.saturating_sub(1), t, t + 1] {
+            assert_eq!(avl_height_bound(n), rec(n), "n={n}");
+        }
+        a = b;
+        b = next;
+    }
+    for n in [
+        (1u64 << 32) - 2,
+        (1u64 << 32) - 1,
+        1u64 << 32,
+        (1u64 << 40) + 7,
+    ] {
+        assert_eq!(avl_height_bound(n), rec(n), "n={n}");
+    }
+}

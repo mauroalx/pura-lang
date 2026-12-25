@@ -1,0 +1,15 @@
+fn main() {
+    let m: Map<Int, Int> = [0: 7, 1: 8, 2: 9, 5: 1]
+    let st: Set<Int> = Set::of()
+    var s = 0
+    var i = 0
+    while i < 30 {
+        if m.contains_key(i % 7) { s = s + m[i % 7] }
+        if st.contains(i % 4) { s = s + 1 }
+        s = s + m.len() + st.len()
+        if m.is_empty() { s = 0 }
+        if st.is_empty() { s = s + 2 }
+        i = i + 1
+    }
+    print(s)
+}

@@ -114,7 +114,10 @@ fn corpus_generation_is_deterministic_and_matches_the_manifest() {
     );
     assert_eq!(
         names.len(),
-        corpus::PROGRAMS.len() + corpus::malformed().len() + corpus::collections().len()
+        corpus::PROGRAMS.len()
+            + corpus::EXEC_PROGRAMS.len()
+            + corpus::malformed().len()
+            + corpus::collections().len()
     );
 }
 

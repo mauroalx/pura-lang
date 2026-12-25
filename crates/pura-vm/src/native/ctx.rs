@@ -13,6 +13,7 @@ mod coll;
 use crate::limits::Limits;
 use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
 pub(crate) use coll::Kind as CollKind;
+pub(crate) use coll::{member, Member};
 use pura_bytecode::ValTy;
 
 use crate::value::{alloc_or_release, HObj, Heap, Value};
@@ -32,7 +33,9 @@ pub struct NativeCtx<'a> {
     steps: &'a mut u64,
     /// For a disposer call: the resource state the VM released from the handle table before the call (`None` when the
     /// handle was already stale). A disposer reaches its resource only through this, so it is released at most once.
-    disposing: Option<Box<dyn std::any::Any>>,
+    // A disposer call lends the slot it owns; an ordinary call has no slot (`None`), so the context and the ordinary
+    // call path own nothing that needs dropping (checked below): building and leaving a context runs no drop code.
+    disposing: Option<&'a mut Option<Box<dyn std::any::Any>>>,
     /// The run's heap: natives read arguments and construct results only through it (typed construction).
     heap: &'a mut Heap,
     /// The authoritative declared return type (private: construction and the return check use it, so a native cannot
@@ -42,6 +45,9 @@ pub struct NativeCtx<'a> {
     /// result is rejected (an argument handle the program still holds is never freed).
     handle_epoch: u64,
 }
+
+// The native-call context holds only borrows and plain values: constructing and leaving it runs no drop code.
+const _: () = assert!(!std::mem::needs_drop::<NativeCtx<'static>>());
 
 impl<'a> NativeCtx<'a> {
     /// The instance id `wrap` may build for `variant` with a payload of type `payload` (`None`: no payload), or `None`
@@ -96,7 +102,7 @@ impl<'a> NativeCtx<'a> {
         handles: &'a mut HandleTable,
         limits: &'a Limits,
         steps: &'a mut u64,
-        disposing: Option<Box<dyn std::any::Any>>,
+        disposing: Option<&'a mut Option<Box<dyn std::any::Any>>>,
         heap: &'a mut Heap,
     ) -> Self {
         NativeCtx {
@@ -216,19 +222,19 @@ impl<'a> NativeCtx<'a> {
     #[must_use]
     #[cfg(test)]
     pub(crate) fn is_disposing(&self) -> bool {
-        self.disposing.is_some()
+        matches!(self.disposing, Some(Some(_)))
     }
 
     /// For a disposer call: the resource state released before the call, by reference.
     #[must_use]
     #[cfg(test)]
     pub(crate) fn disposing_state(&self) -> Option<&dyn std::any::Any> {
-        self.disposing.as_deref()
+        self.disposing.as_deref().and_then(|d| d.as_deref())
     }
 
     /// For a disposer call: takes the resource state released before the call (at most once).
     pub(crate) fn take_disposing(&mut self) -> Option<Box<dyn std::any::Any>> {
-        self.disposing.take()
+        self.disposing.as_deref_mut().and_then(Option::take)
     }
 
     /// Test-only: the context's heap, to build a nested context over the same heap.
@@ -371,5 +377,62 @@ impl StepCharger<'_> {
     /// The step budget is exhausted.
     pub(super) fn charge(&mut self, n: u64) -> Result<(), NativeFailure> {
         crate::exec::charge_steps(self.steps, self.limits, n).map_err(|_| NativeFailure::StepBudget)
+    }
+}
+
+/// The capability of a **leaf** native: typed reads of the run's heap, typed construction, and
+/// the context's collection operations (which charge the run's step counter and respect its limits) — and nothing else:
+/// no output sink, no resource table, no disposal state, no frame, code or interpreter access. A leaf implementation
+/// receives only this, so a leaf that reaches the embedder does not compile. Built only by the host's dispatch.
+pub(crate) struct LeafCtx<'c, 'a>(&'c mut NativeCtx<'a>);
+
+impl<'c, 'a> LeafCtx<'c, 'a> {
+    pub(super) fn new(ctx: &'c mut NativeCtx<'a>) -> Self {
+        LeafCtx(ctx)
+    }
+    pub(crate) fn view(&self) -> &Heap {
+        self.0.view()
+    }
+    pub(crate) fn new_str(&mut self, s: Rc<str>) -> Result<Value, NativeFailure> {
+        self.0.new_str(s)
+    }
+    pub(crate) fn new_error_obj(&mut self, e: Rc<ErrorObj>) -> Result<Value, NativeFailure> {
+        self.0.new_error_obj(e)
+    }
+    pub(super) fn wrap(
+        &mut self,
+        variant: u32,
+        payload: Option<Value>,
+    ) -> Result<Value, NativeFailure> {
+        self.0.wrap(variant, payload)
+    }
+    pub(crate) fn coll_clear(&mut self, c: &Value, k: CollKind) -> Result<Value, NativeFailure> {
+        self.0.coll_clear(c, k)
+    }
+    pub(crate) fn coll_clone(&mut self, c: &Value, k: CollKind) -> Result<Value, NativeFailure> {
+        self.0.coll_clone(c, k)
+    }
+    pub(crate) fn list_remove(&mut self, xs: &Value, i: &Value) -> Result<Value, NativeFailure> {
+        self.0.list_remove(xs, i)
+    }
+    pub(crate) fn list_get(&mut self, xs: &Value, i: &Value) -> Result<Value, NativeFailure> {
+        self.0.list_get(xs, i)
+    }
+    pub(crate) fn map_get(&mut self, mv: &Value, k: &Value) -> Result<Value, NativeFailure> {
+        self.0.map_get(mv, k)
+    }
+    pub(crate) fn map_insert(
+        &mut self,
+        mv: &Value,
+        k: &Value,
+        v: &Value,
+    ) -> Result<Value, NativeFailure> {
+        self.0.map_insert(mv, k, v)
+    }
+    pub(crate) fn map_remove(&mut self, mv: &Value, k: &Value) -> Result<Value, NativeFailure> {
+        self.0.map_remove(mv, k)
+    }
+    pub(crate) fn set_from(&mut self, xs: &Value) -> Result<Value, NativeFailure> {
+        self.0.set_from(xs)
     }
 }

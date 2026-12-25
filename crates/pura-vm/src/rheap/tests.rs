@@ -647,3 +647,77 @@ fn over_allocated_slot_capacity_is_not_reservation_backing() {
     }
     assert_eq!(h.live(), 0);
 }
+
+/// The actual destruction order of a cascade (observed through the test-only log, not inferred from the live
+/// count). Rule of the iterative cascade: the object whose count reached zero is destroyed first (its slot freed,
+/// generation advanced), then its children are released in the order its payload yields them; each child whose count
+/// reaches zero is pushed on the pending list, which is LIFO — so with this payload (kids yielded in reverse) the order is
+/// depth-first, parent before children, children in declaration order. A shared child is not destroyed while another
+/// owner holds it, and every object is destroyed exactly once.
+#[test]
+fn cascade_destruction_order_is_parent_first_depth_first_and_each_object_once() {
+    let mut h = heap(64);
+    let a1 = obj(&mut h, vec![]);
+    let ia1 = parts(&a1).0;
+    let shared = obj(&mut h, vec![]);
+    let ish = parts(&shared).0;
+    let a = obj(&mut h, vec![a1]);
+    let ia = parts(&a).0;
+    let s2 = h.dup(&shared).unwrap();
+    let b = obj(&mut h, vec![s2]);
+    let ib = parts(&b).0;
+    let c = obj(&mut h, vec![]);
+    let ic = parts(&c).0;
+    let root = obj(&mut h, vec![a, b, c]);
+    let iroot = parts(&root).0;
+    DESTROYED.with(|d| d.borrow_mut().clear());
+    h.release(root);
+    let order = DESTROYED.with(|d| d.borrow().clone());
+    assert_eq!(
+        order,
+        vec![iroot, ia, ia1, ib, ic],
+        "parent first, depth-first, children in order; shared kept"
+    );
+    assert_eq!(
+        h.rc(&shared),
+        Ok(1),
+        "the shared child keeps its other owner"
+    );
+    assert!(!order.contains(&ish));
+    DESTROYED.with(|d| d.borrow_mut().clear());
+    h.release(shared);
+    assert_eq!(
+        DESTROYED.with(|d| d.borrow().clone()),
+        vec![ish],
+        "destroyed exactly once, when its last owner releases it"
+    );
+    assert_eq!((h.live(), h.stats().frees), (0, 6));
+    assert!(!h.fault());
+}
+
+/// A reference-count transition never destroys early: with k owners, releases 1..k-1 destroy nothing and the k-th
+/// destroys the object (boundaries 1, k-1, k).
+#[test]
+fn an_object_is_destroyed_exactly_at_its_last_release() {
+    for k in [1u32, 2, 5] {
+        let mut h = heap(16);
+        let x = obj(&mut h, vec![]);
+        let mut owners = vec![x];
+        for _ in 1..k {
+            let d = h.dup(&owners[0]).unwrap();
+            owners.push(d);
+        }
+        DESTROYED.with(|d| d.borrow_mut().clear());
+        for (n, o) in owners.into_iter().enumerate() {
+            let last = n as u32 + 1 == k;
+            h.release(o);
+            assert_eq!(
+                DESTROYED.with(|d| d.borrow().len()),
+                usize::from(last),
+                "k {k}: release {} of {k}",
+                n + 1
+            );
+        }
+        assert_eq!(h.live(), 0);
+    }
+}

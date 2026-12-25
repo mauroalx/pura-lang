@@ -156,8 +156,24 @@ pub(crate) fn exec(
     pc: u32,
     limits: &Limits,
 ) -> Result<(), VmError> {
-    let err = |e| vm_err(e, func, pc, limits);
     let (mut f, steps) = state.top_mut_and_steps();
+    exec_on(&mut f, steps, instr, func, pc, limits)
+}
+
+/// The single semantic implementation of the collection instructions, on the top frame's view and the step counter: run
+/// by the general dispatch (through [`exec`]) and by the extension tier (`ext`, for `IndexGet`, `IndexSet` and `Len`).
+/// Advances the frame's pc (or jumps, for `IterNext`) exactly as the general dispatch expects; a caller that keeps its
+/// own pc (the simple loop) overwrites it.
+#[inline(never)]
+pub(crate) fn exec_on(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    instr: &Instr,
+    func: u32,
+    pc: u32,
+    limits: &Limits,
+) -> Result<(), VmError> {
+    let err = |e| vm_err(e, func, pc, limits);
     match *instr {
         Instr::CollExtend { coll, base, count } => {
             let kind = {
@@ -234,112 +250,29 @@ pub(crate) fn exec(
             f.pc += 1;
         }
         Instr::IndexGet { dst, coll, key } => {
-            let i = f.read_int(key, pc);
-            let k = f.dup_reg(key, pc)?;
-            let (h, heap) = match f.obj_and_heap(coll, pc) {
-                Ok(x) => x,
-                Err(e) => {
-                    k.release(f.heap);
-                    return Err(e);
-                }
-            };
-            let r = match kind_of(heap, h) {
-                Ok(CollCtor::List) => {
-                    let i = i?;
-                    list::len(heap, h)
-                        .map_err(err)
-                        .and_then(|len| list_index(i, len, func, pc))
-                        .and_then(|idx| list::get(heap, h, idx).map_err(err))
-                }
-                Ok(CollCtor::Map) => {
-                    let mut m = Meter::after_base(steps, limits);
-                    let mut kb = KeyBudget::new(limits.max_key_work);
-                    table::get(heap, h, &k, &mut kb, &mut m)
-                        .map_err(err)
-                        .and_then(|v| v.ok_or(VmError::KeyNotFound { func, pc }))
-                }
-                Ok(CollCtor::Set | CollCtor::Weak) => Err(VmError::HeapIntegrity),
-                Err(e) => Err(e),
-            };
-            k.release(heap);
-            f.write(dst, r?);
+            index_get(
+                &mut crate::ext::OpCtx::new(f, steps, limits, func, pc),
+                dst,
+                coll,
+                key,
+            )?;
             f.pc += 1;
         }
         Instr::IndexSet { coll, key, src } => {
-            let i = f.read_int(key, pc);
-            let k = f.dup_reg(key, pc)?;
-            let v = match f.dup_reg(src, pc) {
-                Ok(v) => v,
-                Err(e) => {
-                    k.release(f.heap);
-                    return Err(e);
-                }
-            };
-            let (h, heap) = match f.obj_and_heap(coll, pc) {
-                Ok(x) => x,
-                Err(e) => {
-                    k.release(f.heap);
-                    v.release(f.heap);
-                    return Err(e);
-                }
-            };
-            let r = match kind_of(heap, h) {
-                Ok(CollCtor::List) => {
-                    k.release(heap);
-                    match i.and_then(|i| {
-                        list::len(heap, h)
-                            .map_err(err)
-                            .and_then(|len| list_index(i, len, func, pc))
-                    }) {
-                        Ok(idx) => list::set(heap, h, idx, v).map_err(|(e, v)| {
-                            v.release(heap);
-                            err(e)
-                        }),
-                        Err(e) => {
-                            v.release(heap);
-                            Err(e)
-                        }
-                    }
-                }
-                Ok(CollCtor::Map) => {
-                    let mut m = Meter::after_base(steps, limits);
-                    let mut kb = KeyBudget::new(limits.max_key_work);
-                    match table::insert::<MapEntry>(heap, h, k, v, &mut kb, &mut m, None) {
-                        Ok((Inserted::New, _)) => Ok(()),
-                        // Replacement: the old value is released after the map is consistent.
-                        Ok((Inserted::Present(old), _)) => {
-                            if let Some(old) = old {
-                                old.release(heap);
-                            }
-                            Ok(())
-                        }
-                        Err((e, k, v)) => {
-                            k.release(heap);
-                            v.release(heap);
-                            Err(err(e))
-                        }
-                    }
-                }
-                Ok(CollCtor::Set | CollCtor::Weak) | Err(_) => {
-                    k.release(heap);
-                    v.release(heap);
-                    Err(VmError::HeapIntegrity)
-                }
-            };
-            r?;
+            index_set(
+                &mut crate::ext::OpCtx::new(f, steps, limits, func, pc),
+                coll,
+                key,
+                src,
+            )?;
             f.pc += 1;
         }
         Instr::Len { dst, coll } => {
-            let n = {
-                let (h, heap) = f.obj_and_heap(coll, pc)?;
-                match kind_of(heap, h)? {
-                    CollCtor::List => list::len(heap, h).map_err(err)?,
-                    CollCtor::Map => table::body::<MapEntry>(heap, h).map_err(err)?.live(),
-                    CollCtor::Set => table::body::<Value>(heap, h).map_err(err)?.live(),
-                    CollCtor::Weak => return Err(VmError::HeapIntegrity),
-                }
-            };
-            f.write_int(dst, i64::try_from(n).map_err(|_| VmError::HeapIntegrity)?);
+            len(
+                &mut crate::ext::OpCtx::new(f, steps, limits, func, pc),
+                dst,
+                coll,
+            )?;
             f.pc += 1;
         }
         Instr::IterInit {
@@ -486,4 +419,159 @@ fn step(
         },
         CollCtor::Weak => Err(CollError::Integrity),
     }
+}
+
+/// The single semantic owner of `index_get` (run by the general dispatch through [`exec_on`] and by the extension tier).
+/// Does not advance the pc.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_get(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    dst: Reg,
+    coll: Reg,
+    key: Reg,
+) -> Result<(), VmError> {
+    let (f, steps, func, pc, limits) = (&mut *cx.f, &mut *cx.steps, cx.func, cx.pc, cx.limits);
+    let err = |e| vm_err(e, func, pc, limits);
+    let _ = (&steps, &err);
+    // One resolution of the collection handle; the key is borrowed (a read needs no owned key). An inline
+    // result is copied from the resolved body; a heap-valued one is duplicated through the heap afterwards.
+    // Flat locals only (no enum carrying a `Value` between the phases).
+    let i = f.read_int(key, pc);
+    let (h, k, heap) = f.coll_key_and_heap(coll, key, pc)?;
+    let mut v = Value::Unit;
+    let mut dup_list = u64::MAX;
+    let mut dup_map = u32::MAX;
+    match heap.get(h).map_err(|_| VmError::HeapIntegrity)? {
+        HObj::List { items, .. } => {
+            let idx = list_index(i?, items.len() as u64, func, pc)?;
+            match items.get(idx as usize).and_then(Value::inline_copy) {
+                Some(x) => v = x,
+                None => dup_list = idx,
+            }
+        }
+        obj @ HObj::Map(_) => {
+            let t = <MapEntry as table::Kind>::body(obj).ok_or(VmError::HeapIntegrity)?;
+            let mut m = Meter::after_base(steps, limits);
+            let mut kb = KeyBudget::new(limits.max_key_work);
+            let r = table::find_in(t, heap, k, &mut kb, &mut m)
+                .map_err(err)?
+                .ok_or(VmError::KeyNotFound { func, pc })?;
+            match table::value_at(t, r).map_err(err)?.inline_copy() {
+                Some(x) => v = x,
+                None => dup_map = r,
+            }
+        }
+        _ => return Err(VmError::HeapIntegrity),
+    }
+    if dup_list != u64::MAX {
+        v = list::get(heap, h, dup_list).map_err(err)?;
+    } else if dup_map != u32::MAX {
+        v = table::dup_value(heap, h, dup_map as usize).map_err(err)?;
+    }
+    f.write(dst, v);
+    Ok(())
+}
+
+/// The single semantic owner of `index_set` (run by the general dispatch through [`exec_on`] and by the extension tier).
+/// Does not advance the pc.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn index_set(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    coll: Reg,
+    key: Reg,
+    src: Reg,
+) -> Result<(), VmError> {
+    let (f, steps, func, pc, limits) = (&mut *cx.f, &mut *cx.steps, cx.func, cx.pc, cx.limits);
+    let err = |e| vm_err(e, func, pc, limits);
+    let _ = (&steps, &err);
+    let i = f.read_int(key, pc);
+    let k = f.dup_reg(key, pc)?;
+    let v = match f.dup_reg(src, pc) {
+        Ok(v) => v,
+        Err(e) => {
+            k.release(f.heap);
+            return Err(e);
+        }
+    };
+    let (h, heap) = match f.obj_and_heap(coll, pc) {
+        Ok(x) => x,
+        Err(e) => {
+            k.release(f.heap);
+            v.release(f.heap);
+            return Err(e);
+        }
+    };
+    let r = match kind_of(heap, h) {
+        Ok(CollCtor::List) => {
+            k.release(heap);
+            match i.and_then(|i| {
+                list::len(heap, h)
+                    .map_err(err)
+                    .and_then(|len| list_index(i, len, func, pc))
+            }) {
+                Ok(idx) => list::set(heap, h, idx, v).map_err(|(e, v)| {
+                    v.release(heap);
+                    err(e)
+                }),
+                Err(e) => {
+                    v.release(heap);
+                    Err(e)
+                }
+            }
+        }
+        Ok(CollCtor::Map) => {
+            let mut m = Meter::after_base(steps, limits);
+            let mut kb = KeyBudget::new(limits.max_key_work);
+            match table::insert::<MapEntry>(heap, h, k, v, &mut kb, &mut m, None) {
+                Ok((Inserted::New, _)) => Ok(()),
+                // Replacement: the old value is released after the map is consistent.
+                Ok((Inserted::Present(old), _)) => {
+                    if let Some(old) = old {
+                        old.release(heap);
+                    }
+                    Ok(())
+                }
+                Err((e, k, v)) => {
+                    k.release(heap);
+                    v.release(heap);
+                    Err(err(e))
+                }
+            }
+        }
+        Ok(CollCtor::Set | CollCtor::Weak) | Err(_) => {
+            k.release(heap);
+            v.release(heap);
+            Err(VmError::HeapIntegrity)
+        }
+    };
+    r?;
+    Ok(())
+}
+
+/// The single semantic owner of `len` (run by the general dispatch through [`exec_on`] and by the extension tier).
+/// Does not advance the pc.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn len(cx: &mut crate::ext::OpCtx<'_, '_>, dst: Reg, coll: Reg) -> Result<(), VmError> {
+    let (f, steps, func, pc, limits) = (&mut *cx.f, &mut *cx.steps, cx.func, cx.pc, cx.limits);
+    let err = |e| vm_err(e, func, pc, limits);
+    let _ = (&steps, &err);
+    // One resolution of the collection handle.
+    let n = {
+        let (h, heap) = f.obj_and_heap(coll, pc)?;
+        match heap.get(h).map_err(|_| VmError::HeapIntegrity)? {
+            HObj::List { items, .. } => items.len() as u64,
+            obj @ HObj::Map(_) => <MapEntry as table::Kind>::body(obj)
+                .ok_or(VmError::HeapIntegrity)?
+                .live(),
+            obj @ HObj::Set(_) => <Value as table::Kind>::body(obj)
+                .ok_or(VmError::HeapIntegrity)?
+                .live(),
+            _ => return Err(VmError::HeapIntegrity),
+        }
+    };
+    f.write_int(dst, i64::try_from(n).map_err(|_| VmError::HeapIntegrity)?);
+    Ok(())
 }

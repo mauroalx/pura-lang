@@ -79,6 +79,9 @@ dependencies = [
 [[package]]
 name = "pura-bytecode"
 version = "0.0.0"
+dependencies = [
+ "pura-natives",
+]
 
 [[package]]
 name = "pura-compile"
@@ -87,6 +90,7 @@ dependencies = [
  "pura-ast",
  "pura-bytecode",
  "pura-diagnostics",
+ "pura-natives",
  "pura-sema",
  "pura-span",
 ]
@@ -131,6 +135,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pura-natives"
+version = "0.0.0"
+
+[[package]]
 name = "pura-parser"
 version = "0.0.0"
 dependencies = [
@@ -146,6 +154,7 @@ version = "0.0.0"
 dependencies = [
  "pura-ast",
  "pura-diagnostics",
+ "pura-natives",
  "pura-parser",
  "pura-span",
 ]
@@ -159,6 +168,7 @@ name = "pura-vm"
 version = "0.0.0"
 dependencies = [
  "pura-bytecode",
+ "pura-natives",
 ]
 
 [[package]]

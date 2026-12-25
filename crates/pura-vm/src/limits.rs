@@ -129,6 +129,16 @@ pub struct Limits {
     /// and constant table), charged before each is built (`VmError::DecodedBytesExceeded`). Default `u64::MAX`
     /// (unbounded: the default refuses no program).
     pub max_decoded_bytes: u64,
+    /// Maximum **preparation work** of one run: the work done on the verified module before its first instruction
+    /// executes, in units charged **before** each phase does its work (`VmError::PrepareWorkExceeded`):
+    /// one unit per function (sizing), one per closed type of the verified universe (the run's single type
+    /// resolver), one per native of the host catalog (its agreement with the verified registry), one per instruction
+    /// for the reference-register sets, one per instruction for the internal instruction stream, and one per
+    /// constant. Each phase makes a bounded number of passes over what it was charged for, so a run's preparation
+    /// work is linear in those five sizes and never a product of two of them. It is separate from the step budget
+    /// (execution), from `max_decoded_bytes` (retained bytes) and from the verifier's own budgets. Default `u64::MAX`
+    /// (unbounded: the default refuses no program).
+    pub max_prepare_work: u64,
 }
 
 /// Supported ceilings of the v6 VM limits (configuration above them is refused before execution, never clamped).
@@ -161,6 +171,7 @@ impl Default for Limits {
             max_objects: u32::MAX,
             max_heap_bytes: u64::MAX,
             max_decoded_bytes: u64::MAX,
+            max_prepare_work: u64::MAX,
         }
     }
 }

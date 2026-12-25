@@ -17,6 +17,7 @@ mod compact;
 pub mod error;
 pub mod exec;
 mod export;
+mod ext;
 pub mod frame;
 pub mod limits;
 pub mod native;
@@ -24,6 +25,8 @@ pub mod resources;
 mod rheap;
 pub mod value;
 
+#[cfg(test)]
+mod ext_tier_structure_tests;
 #[cfg(test)]
 mod function_tests;
 #[cfg(test)]
@@ -33,7 +36,17 @@ mod generic_tests;
 #[cfg(test)]
 mod integrated_call_tests;
 #[cfg(test)]
+mod metering_tests;
+#[cfg(test)]
+mod ownership_paths_tests;
+#[cfg(test)]
+mod prep_fault_tests;
+#[cfg(test)]
+mod prepare_tests;
+#[cfg(test)]
 mod source_coll_tests;
+#[cfg(test)]
+mod tier_equiv_tests;
 #[cfg(test)]
 mod v6_tests;
 #[cfg(test)]

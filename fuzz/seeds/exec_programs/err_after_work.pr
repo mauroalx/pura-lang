@@ -1,0 +1,16 @@
+fn main() {
+    let outer: List<List<Int>> = []
+    var i = 0
+    while i < 4 {
+        let t: List<Int> = [i, i]
+        outer.push(t)
+        print(outer.len())
+        i = i + 1
+    }
+    let m: Map<Int, List<Int>> = [:]
+    m[1] = outer[0]
+    m[2] = outer[1]
+    print(m.len())
+    outer[9] = outer[0]
+    print("unreachable")
+}

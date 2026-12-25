@@ -40,6 +40,9 @@ dependencies = [
 [[package]]
 name = "pura-bytecode"
 version = "0.0.0"
+dependencies = [
+ "pura-natives",
+]
 
 [[package]]
 name = "pura-cli"
@@ -50,6 +53,7 @@ dependencies = [
  "pura-diagnostics",
  "pura-lexer",
  "pura-modules",
+ "pura-natives",
  "pura-parser",
  "pura-sema",
  "pura-source-linux",
@@ -64,6 +68,7 @@ dependencies = [
  "pura-ast",
  "pura-bytecode",
  "pura-diagnostics",
+ "pura-natives",
  "pura-parser",
  "pura-sema",
  "pura-span",
@@ -95,6 +100,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pura-natives"
+version = "0.0.0"
+
+[[package]]
 name = "pura-parser"
 version = "0.0.0"
 dependencies = [
@@ -111,6 +120,7 @@ dependencies = [
  "pura-ast",
  "pura-diagnostics",
  "pura-modules",
+ "pura-natives",
  "pura-parser",
  "pura-span",
 ]
@@ -134,6 +144,7 @@ version = "0.0.0"
 dependencies = [
  "pura-bytecode",
  "pura-compile",
+ "pura-natives",
  "pura-parser",
  "pura-sema",
 ]

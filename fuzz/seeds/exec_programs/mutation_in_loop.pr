@@ -1,0 +1,14 @@
+fn main() {
+    let xs: List<Int> = []
+    let m: Map<Int, Int> = [:]
+    let st: Set<Int> = Set::of()
+    var i = 0
+    while i < 25 {
+        xs.push(i)
+        m[i % 5] = xs.len()
+        if st.insert(i % 6) { xs[0] = xs[0] + 1 }
+        if st.contains(i % 4) { m[i % 5] = m[i % 5] + xs[i] }
+        i = i + 1
+    }
+    print(xs.len(), m.len(), st.len(), xs[0], m[4])
+}

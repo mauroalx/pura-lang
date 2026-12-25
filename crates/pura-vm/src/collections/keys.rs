@@ -41,6 +41,12 @@ impl KeyBudget {
         self.used
     }
 
+    /// The units that can still be charged without exceeding the limit.
+    #[inline]
+    pub(crate) fn room(&self) -> u64 {
+        self.max.saturating_sub(self.used)
+    }
+
     /// Charges `n` units; refuses (charging nothing) if the total would exceed the limit.
     #[inline]
     pub(crate) fn charge(&mut self, n: u64) -> Result<(), CollError> {
@@ -114,7 +120,26 @@ fn charge_walk(budget: &mut KeyBudget, m: &mut Meter<'_>, n: u64) -> Result<(), 
 /// The pre-walk of the argument key (phase 1): visits the unfolded key depth-first, charging each node's unit (and a
 /// string's length) to the key budget and to the step room before visiting it, and returns `H(k)`, the units walked.
 /// It stops at the first charge that exceeds either ceiling, so it never does more than `max_key_work` units of work.
+#[inline]
 pub(crate) fn prewalk(
+    k: &Value,
+    heap: &Heap,
+    budget: &mut KeyBudget,
+    m: &mut Meter<'_>,
+) -> Result<u64, CollError> {
+    // Scalar `Int`/`Bool` keys (the common case) inline at the call site: one unit, no traversal stack.
+    if let Value::Int(_) | Value::Bool(_) = k {
+        charge_walk(budget, m, 1)?;
+        #[cfg(all(test, not(pura_bench)))]
+        super::tests::count(|c| c.prewalk_nodes += 1);
+        return Ok(1);
+    }
+    prewalk_general(k, heap, budget, m)
+}
+
+/// [`prewalk`] for every key that is not an `Int` or `Bool` (out of line: strings and composites).
+#[inline(never)]
+fn prewalk_general(
     k: &Value,
     heap: &Heap,
     budget: &mut KeyBudget,
@@ -259,13 +284,58 @@ pub(crate) fn cmp(
     Ok(Ordering::Equal)
 }
 
-/// `h(n)`: the largest height of an AVL tree with `n` nodes (minimum node count of height `h` is `F(h+2) − 1`).
-pub(crate) fn avl_height_bound(n: u64) -> u64 {
+/// `MIN_NODES[h]` = `F(h+3) − 1`, the minimum node count of an AVL tree of height `h + 1` (Fibonacci numbers below
+/// 2^64; `F(93)` is the last one).
+const MIN_NODES: [u64; 91] = {
+    let mut t = [0u64; 91];
     let (mut a, mut b) = (1u64, 1u64); // F(1), F(2)
+    let mut h = 0;
+    while h < 91 {
+        let next = a + b; // F(h+3)
+        t[h] = next - 1;
+        a = b;
+        b = next;
+        h += 1;
+    }
+    t
+};
+
+/// `h(n)`: the largest height of an AVL tree with `n` nodes (minimum node count of height `h` is `F(h+2) − 1`): the
+/// number of heights `h' ≥ 1` whose minimum node count is at most `n`. A precomputed table and a binary search
+/// (at most 7 comparisons) replace a per-call Fibonacci recurrence; the value is identical for every `n`.
+pub(crate) fn avl_height_bound(n: u64) -> u64 {
+    // Start at the bound of the smallest number with `n`'s bit length (precomputed), then step up: within one bit
+    // length the bound grows by at most 2 (a factor 2 of nodes is less than φ², the growth of two heights).
+    let mut h = FROM_BITS[(u64::BITS - n.leading_zeros()) as usize] as usize;
+    while h < MIN_NODES.len() && MIN_NODES[h] <= n {
+        h += 1;
+    }
+    h as u64
+}
+
+/// `FROM_BITS[b]` = `h(2^(b−1))` (and `h(0)` for `b = 0`): the bound at the smallest number of bit length `b`.
+const FROM_BITS: [u8; 65] = {
+    let mut t = [0u8; 65];
+    let mut b = 1;
+    while b <= 64 {
+        let n = 1u64 << (b - 1);
+        let mut h = 0;
+        while h < MIN_NODES.len() && MIN_NODES[h] <= n {
+            h += 1;
+        }
+        t[b] = h as u8;
+        b += 1;
+    }
+    t
+};
+
+/// The former recurrence, kept to prove [`avl_height_bound`] identical (tests only).
+#[cfg(test)]
+pub(crate) fn avl_height_bound_recurrence(n: u64) -> u64 {
+    let (mut a, mut b) = (1u64, 1u64);
     let mut h = 0u64;
     loop {
-        // min nodes for height h+1 is F(h+3) − 1.
-        let next = a + b; // F(h+3)
+        let next = a + b;
         if next - 1 > n {
             return h;
         }

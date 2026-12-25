@@ -266,14 +266,8 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
 
     // Verification + execution. The host is the single source of native contracts.
     // The collection member natives follow the catalog (their indices are the catalog length plus their position).
-    let host = if options.conformance_catalog {
-        NativeHost::conformance()
-    } else {
-        NativeHost::standard()
-    }
-    .with_collections();
-    let registry = host.registry();
-    let verified = match verify(&low.module, &registry) {
+    let host = NativeHost::of_catalog(pura_natives::Catalog::language(options.conformance_catalog));
+    let verified = match verify(&low.module, host.registry_ref()) {
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(err, "error: bytecode verification failed: {e}");

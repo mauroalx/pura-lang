@@ -37,20 +37,23 @@ pub use encode::{
 pub mod verify;
 pub use verify::{
     first_generic_construct, verify, verify_with_limits, HandleTypeSig, NTy, NativeArity,
-    NativeRegistry, NativeRet, NativeSig, ParamSig, TypeResolver, ValTy, Verified, VerifyError,
-    VerifyLimits, VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK,
+    NativeRegistry, NativeRet, NativeSig, ParamSig, ResolverBuildError, TypeResolver, ValTy,
+    Verified, VerifyError, VerifyLimits, VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK,
     MAX_SUPPORTED_CLEANUP_DEPTH, MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
     MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_FUNCTION_INSTANTIATIONS,
     MAX_SUPPORTED_GENERIC_METADATA_BYTES, MAX_SUPPORTED_STATE_ENTRIES,
     MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
     MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
+mod catalog;
 mod function_free;
 mod regmap;
 mod verify_generic;
 
 #[cfg(test)]
 mod function_tests;
+#[cfg(test)]
+mod resolver_fault_tests;
 #[cfg(test)]
 mod v6_tests;
 

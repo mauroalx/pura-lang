@@ -10,8 +10,8 @@
     {"name": "windows-sys", "version": "0.61.2", "checksum": "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc", "status": "locked-inactive", "direct_owner": null, "features": []},
     {"name": "windows-link", "version": "0.2.1", "checksum": "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5", "status": "locked-inactive", "direct_owner": null, "features": []}
   ],
-  "workspace": ["pura-span", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules", "pura-source-linux", "pura-cli"],
-  "core": ["pura-span", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules"],
+  "workspace": ["pura-span", "pura-natives", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules", "pura-source-linux", "pura-cli"],
+  "core": ["pura-span", "pura-natives", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules"],
   "provider": "pura-source-linux",
   "transitive_consumers": {"pura-cli": "pura-source-linux"},
   "targets": {

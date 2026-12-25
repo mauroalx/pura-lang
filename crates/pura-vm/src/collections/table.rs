@@ -652,6 +652,7 @@ enum Found {
 }
 
 /// Searches `k`, charging each comparison to `kb`; records the path (present: it ends at the slot).
+#[inline]
 fn search<E: Entry, T: Trail>(
     t: &Table<E>,
     k: &Value,
@@ -952,6 +953,7 @@ pub(crate) fn find_slot<E: Entry>(
 }
 
 /// A read-only lookup: the table is resolved once and the search keeps no path. Charges exactly as [`find`].
+#[inline]
 fn lookup<'h, E: Kind>(
     heap: &'h Heap,
     h: &Handle,
@@ -961,8 +963,51 @@ fn lookup<'h, E: Kind>(
 ) -> Result<(&'h Table<E>, Found), CollError> {
     let t = tbl::<E>(heap, h)?;
     let hk = prewalk(k, heap, kb, m)?;
-    m.units(avl_height_bound(t.live()).saturating_mul(hk.saturating_add(1)))?;
+    let bound = avl_height_bound(t.live());
+    m.units(bound.saturating_mul(hk.saturating_add(1)))?;
+    // `Int` key with room for every comparison a valid tree can need (`h(live)`, one unit each): the search runs
+    // without per-level charges and its exact comparison count is charged after — that charge cannot fail, so the
+    // refusal decision and the key work used are those of the per-level path. Otherwise the per-level path.
+    if let Value::Int(key) = k {
+        if kb.room() >= bound {
+            let (found, compared) = search_int_bounded(t, *key, bound)?;
+            kb.charge(compared)?;
+            return Ok((t, found));
+        }
+    }
     Ok((t, search(t, k, heap, kb, &mut Depth(0))?))
+}
+
+/// A read-only search for an `Int` key in a valid tree: at most `bound` = `h(live)` levels (a deeper path is a
+/// corrupted table: fail closed). Returns the outcome and the number of comparisons made.
+#[inline]
+fn search_int_bounded<E: Entry>(
+    t: &Table<E>,
+    key: i64,
+    bound: u64,
+) -> Result<(Found, u64), CollError> {
+    let (entries, nodes) = (t.entries.as_slice(), t.nodes.as_slice());
+    let mut x = t.root;
+    let mut d = 0u64;
+    while x != NIL {
+        if d == bound {
+            return Err(CollError::Integrity);
+        }
+        d += 1;
+        #[cfg(all(test, not(pura_bench)))]
+        super::tests::count(|c| c.comparisons += 1);
+        let e = entries.get(x as usize).ok_or(CollError::Integrity)?;
+        let Value::Int(stored) = e.key() else {
+            return Err(CollError::Integrity);
+        };
+        let n = nodes.get(x as usize).ok_or(CollError::Integrity)?;
+        // As the per-level path for `Int` keys: the child is selected without a branch (no misprediction).
+        if key == *stored {
+            return Ok((Found::Present(x), d));
+        }
+        x = if key > *stored { n.right } else { n.left };
+    }
+    Ok((Found::Absent, d))
 }
 
 /// Whether `k` is present.
@@ -977,6 +1022,47 @@ pub(crate) fn contains<E: Kind>(
         lookup::<E>(heap, h, k, kb, m)?.1,
         Found::Present(_)
     ))
+}
+
+/// The slot of key `k` in a map body the caller has already resolved from its handle (one resolution per operation),
+/// or `None`: the same pre-walk, charges and search as [`lookup`]. The outcome is flat (`Option<u32>`): a nested
+/// outcome carrying a `Value` is moved through misaligned stack copies whose reloads fail store forwarding.
+#[inline]
+pub(crate) fn find_in(
+    t: &Table<MapEntry>,
+    heap: &Heap,
+    k: &Value,
+    kb: &mut KeyBudget,
+    m: &mut Meter<'_>,
+) -> Result<Option<u32>, CollError> {
+    let hk = prewalk(k, heap, kb, m)?;
+    let bound = avl_height_bound(t.live());
+    m.units(bound.saturating_mul(hk.saturating_add(1)))?;
+    let found = if let (Value::Int(key), true) = (k, kb.room() >= bound) {
+        let (found, compared) = search_int_bounded(t, *key, bound)?;
+        kb.charge(compared)?;
+        found
+    } else {
+        search(t, k, heap, kb, &mut Depth(0))?
+    };
+    Ok(match found {
+        Found::Present(r) => Some(r),
+        Found::Absent => None,
+    })
+}
+
+/// The value of the live map entry in slot `r` of a resolved body.
+#[inline]
+pub(crate) fn value_at(t: &Table<MapEntry>, r: u32) -> Result<&Value, CollError> {
+    t.entries
+        .get(r as usize)
+        .and_then(|e| e.value())
+        .ok_or(CollError::Integrity)
+}
+
+/// A new reference to the heap value in slot `r` of the map `h` (found by [`find_in`]).
+pub(crate) fn dup_value(heap: &mut Heap, h: &Handle, r: usize) -> Result<Value, CollError> {
+    dup_part::<MapEntry>(heap, h, r, true)
 }
 
 /// A new reference to the value of `k` in the map `h` (`None`: absent).

@@ -1,0 +1,36 @@
+fn alive(w: Weak<List<Int>>) -> Bool {
+    return match w.upgrade() {
+        Some(l) => true
+        None => false
+    }
+}
+
+fn main() {
+    var a: List<Int> = [1]
+    let wa = weak(a)
+    let outer: List<List<Int>> = []
+    let empty: List<Int> = []
+    outer.push(a)
+    a = empty
+    print(alive(wa), outer.len())
+    var got: List<Int> = outer[0]
+    let fresh: List<Int> = [2]
+    let wf = weak(fresh)
+    outer[0] = fresh
+    print(alive(wa), alive(wf), got.len())
+    got = empty
+    print(alive(wa), alive(wf))
+    outer[0] = empty
+    print(alive(wa), alive(wf))
+    var i = 0
+    while i < 3 {
+        var t: List<Int> = [i]
+        let wt = weak(t)
+        outer.push(t)
+        t = empty
+        print(alive(wt), outer.len(), outer.is_empty())
+        outer[outer.len() - 1] = empty
+        print(alive(wt))
+        i = i + 1
+    }
+}

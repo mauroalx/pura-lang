@@ -2003,3 +2003,876 @@ fn a_typed_native_call_window_is_charged_by_the_read_pass() {
         "read-pass charge of 100 more typed-call steps"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lending a typed native's argument window (no duplication): arity 0..=4 lent, wider windows
+// duplicated; destination overlap; reference arguments; a stale argument refused before anything is lent.
+
+use crate::native::NativeFailure;
+use pura_bytecode::{NTy, ParamSig, ValTy};
+
+/// A host with the print native, the collection natives and the test natives: `sum{k}` (k `Int`s → their sum, k =
+/// 0..=5) and `lists{k}` (k `List<Int>`s → how many are non-empty, k = 1..=5). Returns (host, sum indices, lists indices).
+fn lending_host() -> (NativeHost, Vec<u32>, Vec<u32>) {
+    let mut host = NativeHost::with_print().with_collections();
+    let int = || NTy::Leaf(ValTy::Int);
+    let list = || NTy::Coll(CollCtor::List, vec![NTy::Leaf(ValTy::Int)]);
+    let names_s = ["t.sum0", "t.sum1", "t.sum2", "t.sum3", "t.sum4", "t.sum5"];
+    let names_l = [
+        "t.lists0", "t.lists1", "t.lists2", "t.lists3", "t.lists4", "t.lists5",
+    ];
+    let mut sums = Vec::new();
+    let mut lists = Vec::new();
+    for k in 0..=5usize {
+        let i = host.push_param(
+            names_s[k],
+            ParamSig {
+                tparams: vec![],
+                params: vec![int(); k],
+                ret: int(),
+            },
+            |a, _c| {
+                let mut s = 0i64;
+                for v in a {
+                    let Value::Int(x) = v else {
+                        return Err(NativeFailure::HeapIntegrity);
+                    };
+                    s += x;
+                }
+                Ok(Value::Int(s))
+            },
+        );
+        host.declare_leaf_for_test(i);
+        sums.push(i as u32);
+        let i = host.push_param(
+            names_l[k],
+            ParamSig {
+                tparams: vec![],
+                params: vec![list(); k],
+                ret: int(),
+            },
+            |a, c| {
+                let mut n = 0i64;
+                for v in a {
+                    if c.coll_is_empty(v, crate::native::CollKindForTest::List)?
+                        == Value::Bool(false)
+                    {
+                        n += 1;
+                    }
+                }
+                Ok(Value::Int(n))
+            },
+        );
+        host.declare_leaf_for_test(i);
+        lists.push(i as u32);
+    }
+    (host, sums, lists)
+}
+
+fn run_host(m: &BytecodeModule, host: &NativeHost) -> (Result<Value, VmError>, String) {
+    let reg = host.registry();
+    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let mut out: Vec<u8> = Vec::new();
+    crate::exec::test_hooks::LAST_LIVE.with(|l| l.set(None));
+    let res = crate::exec::execute_value(&v, host, FuncIdx(0), &[], &mut out, &Limits::default());
+    (res, String::from_utf8(out).expect("utf-8"))
+}
+
+fn lent_calls() -> u64 {
+    crate::exec::test_hooks::LENT_CALLS.with(std::cell::Cell::get)
+}
+
+fn tcall(native: u32, base: u32, argc: u16, dst: u32) -> Instr {
+    Instr::CallNativeT {
+        native: NativeIdx(native),
+        base: r(base),
+        argc,
+        dst: r(dst),
+        ret: TypeRef::Open(2),
+    }
+}
+
+#[test]
+fn a_typed_native_window_of_0_to_4_is_lent_and_a_wider_one_duplicated_with_the_same_result() {
+    let (host, sums, _) = lending_host();
+    for k in 0..=5u32 {
+        for overlap in [false, true] {
+            if overlap && k == 0 {
+                continue;
+            }
+            // r1..=rk = 10, 20, ...; the result goes to r(k+1) (separate) or r1 (overlapping the window).
+            let mut code: Vec<Instr> = (0..k).map(|i| load(1 + i, i)).collect();
+            let dst = if overlap { 1 } else { k + 1 };
+            code.push(tcall(sums[k as usize], 1, k as u16, dst));
+            let shown = if overlap { k } else { k + 1 };
+            code.push(print(1, shown as u16, 9));
+            code.push(ret());
+            let consts = (0..5).map(|i| Const::Int(10 * (i + 1))).collect();
+            let m = module(vec![main_fn(10, code)], consts);
+            let before = lent_calls();
+            let (res, out) = run_host(&m, &host);
+            assert!(res.is_ok(), "k={k} overlap={overlap}: {res:?}");
+            let sum: i64 = (1..=i64::from(k)).map(|i| 10 * i).sum();
+            let mut want: Vec<String> = (1..=k).map(|i| (10 * i).to_string()).collect();
+            if overlap {
+                want[0] = sum.to_string();
+            } else {
+                want.push(sum.to_string());
+            }
+            assert_eq!(
+                out,
+                want.join(" ") + "\n",
+                "k={k} overlap={overlap}: arguments intact, result written"
+            );
+            assert_eq!(
+                lent_calls() - before,
+                u64::from(k <= 4),
+                "k={k}: lent iff k <= 4"
+            );
+            assert_eq!(
+                crate::exec::test_hooks::last_live(),
+                0,
+                "k={k}: every object released"
+            );
+        }
+    }
+}
+
+/// Lists as arguments (reference values), the same list in several positions (aliases), the result written over the
+/// receiver: every argument survives the call with its count unchanged and the run ends with nothing alive.
+#[test]
+fn lent_reference_arguments_and_aliases_keep_their_counts() {
+    let (host, _, lists) = lending_host();
+    for k in 1..=5u32 {
+        // r1 = [7]; r2..=rk alias r1 or are fresh empty lists (alternating).
+        let mut code = vec![new(1, LIST_INT, 1), load(8, 0), extend(1, 8, 1)];
+        for i in 1..k {
+            if i % 2 == 1 {
+                code.push(Instr::Move {
+                    dst: r(1 + i),
+                    src: r(1),
+                });
+            } else {
+                code.push(new(1 + i, LIST_INT, 0));
+            }
+        }
+        code.push(tcall(lists[k as usize], 1, k as u16, 7));
+        code.push(print(7, 1, 9));
+        code.push(print(1, 1, 9));
+        code.push(tcall(lists[k as usize], 1, k as u16, 1)); // destination = the receiver register
+        code.push(print(1, 1, 9));
+        code.push(ret());
+        let m = module(vec![main_fn(10, code)], vec![Const::Int(7)]);
+        let (res, out) = run_host(&m, &host);
+        assert!(res.is_ok(), "k={k}: {res:?}");
+        let n = 1 + (1..k).filter(|i| i % 2 == 1).count();
+        assert_eq!(out, format!("{n}\n[7]\n{n}\n"), "k={k}");
+        assert_eq!(
+            crate::exec::test_hooks::last_live(),
+            0,
+            "k={k}: every object released"
+        );
+    }
+}
+
+/// A stale reference in any position of the window is refused with `HeapIntegrity` before anything is lent (the same
+/// refusal duplication makes), for lent and duplicated widths alike.
+#[test]
+fn a_stale_argument_is_refused_before_the_window_is_lent() {
+    let (host, _, lists) = lending_host();
+    for k in 1..=5u32 {
+        for j in 0..k {
+            let mut code = Vec::new();
+            for i in 0..k {
+                code.push(new(1 + i, LIST_INT, 0));
+            }
+            code.push(tcall(lists[k as usize], 1, k as u16, 7));
+            code.push(ret());
+            let m = module(vec![main_fn(10, code)], vec![]);
+            crate::exec::test_hooks::stale_arg_at_next_native(j);
+            let before = lent_calls();
+            let (res, _) = run_host(&m, &host);
+            assert!(
+                matches!(res, Err(VmError::HeapIntegrity)),
+                "k={k} j={j}: {res:?}"
+            );
+            assert_eq!(lent_calls(), before, "k={k} j={j}: nothing lent");
+        }
+    }
+}
+
+// ---- the extension tier against the general dispatch, at bytecode level ---------------------------------------------
+
+/// One run of `m` with collection members either lowered (extension tier) or not (general dispatch): the result, the
+/// output, and the extension tier's (entered, completed) counts of the member family.
+fn run_tier(
+    m: &BytecodeModule,
+    general: bool,
+    limits: &Limits,
+    before: impl FnOnce(),
+) -> (String, String, [u64; 2], [u64; 2]) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::ext::GENERAL_ONLY.with(|g| g.set(false));
+        }
+    }
+    let _restore = Restore;
+    crate::ext::GENERAL_ONLY.with(|g| g.set(general));
+    let host = NativeHost::with_print().with_collections();
+    let reg = host.registry();
+    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let mut out: Vec<u8> = Vec::new();
+    crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
+    crate::ext::COMPLETED.with(|c| c.set([0; crate::ext::FAMILIES]));
+    before();
+    let res = crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, limits);
+    let e = crate::ext::EXECUTED.with(std::cell::Cell::get);
+    let c = crate::ext::COMPLETED.with(std::cell::Cell::get);
+    let (co, me) = (
+        usize::from(crate::ext::FAM_COLL),
+        usize::from(crate::ext::FAM_MEMBER),
+    );
+    (
+        format!("{res:?}"),
+        String::from_utf8(out).expect("utf-8"),
+        [e[co], c[co]],
+        [e[me], c[me]],
+    )
+}
+
+fn steps(n: u64) -> Limits {
+    Limits {
+        steps: crate::StepPolicy::Finite(crate::StepBudget::new(n).expect("supported budget")),
+        ..Limits::default()
+    }
+}
+
+/// A stale reference in the receiver or in the argument of a collection member is refused with `HeapIntegrity`
+/// **before the member's own step**, by the same window check, in both tiers: at every step budget the two tiers give
+/// the same result, and with the budget that reaches the call exactly, the fault (not the budget) is reported. The
+/// window registers hold the only reference here, so the injected decrement makes the reference stale at the call.
+#[test]
+fn a_stale_member_argument_is_refused_before_the_members_step_in_both_tiers() {
+    let code = vec![
+        new(1, LIST_LIST, 0),
+        new(2, LIST_INT, 0),
+        callt(nat::LIST_PUSH, 1, 2, 3, UNIT_RET),
+        ret(),
+    ];
+    let m = module(vec![main_fn(6, code)], vec![]);
+    // Without injection: the member runs in the tier asked for, and completes.
+    let (r, _, _, member) = run_tier(&m, false, &Limits::default(), || ());
+    assert!(r.starts_with("Ok"), "{r}");
+    assert_eq!(member, [1, 1], "lowered: entered and completed");
+    let (r, _, _, member) = run_tier(&m, true, &Limits::default(), || ());
+    assert!(r.starts_with("Ok"), "{r}");
+    assert_eq!(member, [0, 0], "general: the extension tier is not entered");
+    let fault = format!("{:?}", Err::<Value, _>(VmError::HeapIntegrity));
+    for j in 0..2u32 {
+        let inject = || crate::exec::test_hooks::stale_arg_at_next_native(j);
+        let (r, _, _, member) = run_tier(&m, false, &Limits::default(), inject);
+        assert_eq!(r, fault, "j={j}: extension tier");
+        assert_eq!(member, [1, 0], "j={j}: entered, refused before completing");
+        let (r, _, _, _) = run_tier(&m, true, &Limits::default(), inject);
+        assert_eq!(r, fault, "j={j}: general dispatch");
+        let mut fault_seen_at = None;
+        for budget in 0..=12u64 {
+            let (re, oe, _, _) = run_tier(&m, false, &steps(budget), inject);
+            // a run refused before the call leaves the injection armed: disarm it before the next run
+            let _ = crate::exec::test_hooks::take_stale_arg_for_test();
+            let (rg, og, _, _) = run_tier(&m, true, &steps(budget), inject);
+            let _ = crate::exec::test_hooks::take_stale_arg_for_test();
+            assert_eq!((&re, &oe), (&rg, &og), "j={j} budget={budget}");
+            if re == fault && fault_seen_at.is_none() {
+                fault_seen_at = Some(budget);
+            }
+        }
+        // The fault is reported from the first budget that reaches the call's window check; one step fewer is a
+        // budget refusal. The member's own step is never needed to see the fault.
+        let at = fault_seen_at.expect("the fault is reported under some budget");
+        let (below, _, _, _) = run_tier(&m, false, &steps(at - 1), inject);
+        let _ = crate::exec::test_hooks::take_stale_arg_for_test();
+        assert!(below.contains("StepBudgetExceeded"), "j={j}: {below}");
+        let (clean_ok, _, _, _) = run_tier(&m, false, &steps(at), || ());
+        assert!(
+            clean_ok.contains("StepBudgetExceeded"),
+            "j={j}: without the fault, budget {at} does not cover the member's own step ({clean_ok})"
+        );
+    }
+}
+
+/// The extension tier advances the pc by exactly one. Straight-line code (no back edge, so the test terminates whatever
+/// the pc does): a constant is reloaded after each lowered instruction, and the last one loaded is printed. Skipping an
+/// instruction prints an earlier constant and changes the exact step count.
+#[test]
+fn an_extension_instruction_advances_the_pc_by_exactly_one() {
+    // Constants: 0 Int 10, 1 Int 20, 2 Int 30.
+    let code = vec![
+        new(0, LIST_INT, 0),
+        load(1, 0),
+        Instr::Len {
+            dst: r(2),
+            coll: r(0),
+        },
+        load(1, 1),
+        Instr::Move {
+            dst: r(3),
+            src: r(0),
+        },
+        callt(nat::LIST_IS_EMPTY, 3, 1, 4, BOOL_RET),
+        load(1, 2),
+        print(1, 1, 5),
+        ret(),
+    ];
+    let m = module(
+        vec![main_fn(8, code)],
+        vec![Const::Int(10), Const::Int(20), Const::Int(30)],
+    );
+    for general in [false, true] {
+        let (r, out, coll, member) = run_tier(&m, general, &Limits::default(), || ());
+        assert!(r.starts_with("Ok"), "general={general}: {r}");
+        assert_eq!(
+            out, "30\n",
+            "general={general}: every instruction ran, in order"
+        );
+        let want = if general { [0, 0] } else { [1, 1] };
+        assert_eq!((coll, member), (want, want), "general={general}: tier used");
+    }
+    // The exact step boundary is the same in both tiers, and one step fewer is refused.
+    let boundary = |general: bool| {
+        (0..64u64)
+            .find(|n| run_tier(&m, general, &steps(*n), || ()).0.starts_with("Ok"))
+            .expect("completes within 64 steps")
+    };
+    let b = boundary(false);
+    assert_eq!(b, boundary(true), "the same step boundary in both tiers");
+    for general in [false, true] {
+        let (r, _, _, _) = run_tier(&m, general, &steps(b - 1), || ());
+        assert!(r.contains("StepBudgetExceeded"), "general={general}: {r}");
+    }
+}
+
+/// The extension tier checks a member's result against its declared type and reports a violation as the general call
+/// does (`NativeReturnContract` with the expected and the found type), before anything is written.
+#[test]
+fn a_member_result_of_another_type_is_a_return_contract_violation_in_the_extension_tier() {
+    let code = vec![
+        new(1, LIST_INT, 0),
+        callt(nat::LIST_IS_EMPTY, 1, 1, 4, BOOL_RET),
+        ret(),
+    ];
+    let m = module(vec![main_fn(6, code)], vec![]);
+    let (ok, _, _, member) = run_tier(&m, false, &Limits::default(), || ());
+    assert!(ok.starts_with("Ok"), "{ok}");
+    assert_eq!(member, [1, 1]);
+    let (r, _, _, member) = run_tier(&m, false, &Limits::default(), || {
+        crate::exec::test_hooks::forge_next_member_result();
+    });
+    let want = format!(
+        "{:?}",
+        Err::<Value, _>(VmError::NativeReturnContract {
+            func: 0,
+            pc: 1,
+            expected: ValTy::Bool,
+            found: ValTy::Int,
+        })
+    );
+    assert_eq!(r, want);
+    assert_eq!(
+        member,
+        [1, 0],
+        "entered, refused before the result was written"
+    );
+}
+
+/// [`run_tier`], also returning the errors as the interpreter raised them (before unwinding or teardown could replace
+/// them): error, step counter, function, pc and live objects at the instant each was raised.
+fn run_tier_raised(
+    m: &BytecodeModule,
+    general: bool,
+    limits: &Limits,
+    before: impl FnOnce(),
+) -> (String, Vec<crate::exec::test_hooks::Raised>) {
+    let _ = crate::exec::test_hooks::take_raised();
+    let (r, _, _, _) = run_tier(m, general, limits, before);
+    (r, crate::exec::test_hooks::take_raised())
+}
+
+/// A stale collection-member argument at the exact step boundaries, stated outcome by outcome.
+///
+/// The run's result is `HeapIntegrity` whenever the call is reached, whichever check found the fault first: a fault
+/// latched at any point, teardown included, ends the run as an integrity error. So the final result cannot tell the
+/// tiers apart. What can is the error the instruction itself raised: the general call refuses a stale argument when
+/// it checks the window, before the member's own step; the extension tier must raise the same error at the same step
+/// count, not a budget refusal from the member's step.
+///
+/// With `B` = the steps charged before the member's own step (here 6: two constructions, the call, two arguments, one
+/// resolution):
+/// - budget `B - 1`, any stale position: the call's own charges are refused; nothing is injected; `StepBudgetExceeded`
+///   is raised and is the result, in both tiers;
+/// - budget `B` (the member's own step is NOT affordable), stale receiver or stale argument: `HeapIntegrity` is raised,
+///   at step count `B`, at the call's pc, in both tiers;
+/// - budget `B + 1` and unlimited: the same.
+#[test]
+fn a_stale_member_argument_raises_the_same_error_at_the_same_step_in_both_tiers() {
+    let code = vec![
+        new(1, LIST_LIST, 0),
+        new(2, LIST_INT, 0),
+        callt(nat::LIST_PUSH, 1, 2, 3, UNIT_RET),
+        ret(),
+    ];
+    let m = module(vec![main_fn(6, code)], vec![]);
+    const B: u64 = 6;
+    let integrity = format!("{:?}", VmError::HeapIntegrity);
+    let integrity_result = format!("{:?}", Err::<Value, _>(VmError::HeapIntegrity));
+    for j in 0..2u32 {
+        let inject = || crate::exec::test_hooks::stale_arg_at_next_native(j);
+        for general in [false, true] {
+            let tier = if general { "general" } else { "extension" };
+            // B - 1: refused before the member is reached.
+            let (r, raised) = run_tier_raised(&m, general, &steps(B - 1), inject);
+            assert_eq!(
+                crate::exec::test_hooks::take_stale_arg_for_test(),
+                Some(j),
+                "j={j} {tier}: the injection point was not reached under B - 1"
+            );
+            let budget = format!("{:?}", VmError::StepBudgetExceeded { max: B - 1 });
+            assert_eq!(r, format!("Err({budget})"), "j={j} {tier} at B - 1");
+            assert_eq!(raised.len(), 1, "j={j} {tier} at B - 1: {raised:?}");
+            assert_eq!(raised[0].error, budget, "j={j} {tier} at B - 1");
+            // B, B + 1 and unlimited: the fault is what the instruction raises, at step count B, at the call.
+            for limits in [steps(B), steps(B + 1), Limits::default()] {
+                let finite = matches!(limits.steps, crate::StepPolicy::Finite(_));
+                let (r, raised) = run_tier_raised(&m, general, &limits, inject);
+                assert_eq!(r, integrity_result, "j={j} {tier}");
+                assert!(!raised.is_empty(), "j={j} {tier}: an error was raised");
+                assert_eq!(raised[0].error, integrity, "j={j} {tier}: first raised");
+                assert_eq!(
+                    (raised[0].func, raised[0].pc),
+                    (0, 2),
+                    "j={j} {tier}: at the call"
+                );
+                if finite {
+                    assert_eq!(
+                        raised[0].steps, B,
+                        "j={j} {tier}: before the member's own step"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Argument windows are lent only to natives that are leaves by contract. A native without that class receives
+/// duplicated arguments whatever the window's width (the registers keep their values during the call), with the same
+/// result and the same step boundary as when it is declared a leaf.
+#[test]
+fn an_unclassified_native_is_never_lent_its_argument_window() {
+    let build = |leaf: bool| {
+        let mut host = NativeHost::with_print().with_collections();
+        let i = host.push_param(
+            "t.count",
+            ParamSig {
+                tparams: vec![],
+                params: vec![
+                    NTy::Coll(CollCtor::List, vec![NTy::Leaf(ValTy::Int)]),
+                    NTy::Leaf(ValTy::Int),
+                ],
+                ret: NTy::Leaf(ValTy::Int),
+            },
+            |a, c| {
+                let empty = c.coll_is_empty(&a[0], crate::native::CollKindForTest::List)?;
+                let Value::Int(x) = a[1] else {
+                    return Err(NativeFailure::HeapIntegrity);
+                };
+                Ok(Value::Int(if empty == Value::Bool(true) { x } else { -x }))
+            },
+        );
+        if leaf {
+            host.declare_leaf_for_test(i);
+        }
+        (host, i as u32)
+    };
+    let mut outcomes = Vec::new();
+    for leaf in [true, false] {
+        let (host, native) = build(leaf);
+        let code = vec![
+            new(1, LIST_INT, 0),
+            load(2, 0),
+            tcall(native, 1, 2, 3),
+            print(3, 1, 4),
+            ret(),
+        ];
+        let m = module(vec![main_fn(6, code)], vec![Const::Int(41)]);
+        let before = lent_calls();
+        let (r, out) = run_host(&m, &host);
+        let lent = lent_calls() - before;
+        assert!(r.is_ok(), "leaf={leaf}: {r:?}");
+        assert_eq!(out, "41\n", "leaf={leaf}");
+        assert_eq!(lent, u64::from(leaf), "leaf={leaf}: windows lent");
+        // The exact step boundary does not depend on how the arguments are passed.
+        let reg = host.registry();
+        let v = verify(&m, &reg).expect("verifies");
+        let boundary = (0..64u64)
+            .find(|n| {
+                let mut o: Vec<u8> = Vec::new();
+                crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut o, &steps(*n)).is_ok()
+            })
+            .expect("completes within 64 steps");
+        outcomes.push(boundary);
+    }
+    assert_eq!(
+        outcomes[0], outcomes[1],
+        "the same step boundary, lent or duplicated"
+    );
+}
+
+/// Every native of the standard and conformance catalogs that receives a lent window is a leaf in the catalog, and
+/// the natives that reach the embedder (output, resources) are not.
+#[test]
+fn the_catalog_classes_decide_which_natives_are_lent_to() {
+    for host in [
+        NativeHost::standard().with_collections(),
+        NativeHost::conformance().with_collections(),
+    ] {
+        for (i, native) in host.catalog().natives().enumerate() {
+            assert_eq!(
+                host.is_leaf(i as u32),
+                native.class() == pura_natives::Class::Leaf,
+                "{}",
+                native.name()
+            );
+        }
+        let print = host
+            .catalog()
+            .natives()
+            .position(|n| n.name() == "print")
+            .expect("print is in the catalog");
+        assert!(!host.is_leaf(print as u32), "print reaches the output sink");
+        assert!(
+            !host.is_leaf(host.len() as u32),
+            "an index outside the host is not a leaf"
+        );
+    }
+}
+
+/// A leaf test native over two `List<Int>`: pushes `7` onto the first, then reports whether the second is empty; with
+/// `fail`, it then fails with an index error (after the mutation).
+fn mutating_host(fail: bool) -> (NativeHost, u32) {
+    let mut host = NativeHost::with_print().with_collections();
+    let list = || NTy::Coll(CollCtor::List, vec![NTy::Leaf(ValTy::Int)]);
+    let i = host.push_param(
+        "t.push_then_probe",
+        ParamSig {
+            tparams: vec![],
+            params: vec![list(), list()],
+            ret: NTy::Leaf(ValTy::Bool),
+        },
+        move |a, c| {
+            c.member(crate::native::CollMember::ListPush, &a[0], &Value::Int(7))?;
+            let empty = c.coll_is_empty(&a[1], crate::native::CollKindForTest::List)?;
+            if fail {
+                return Err(NativeFailure::IndexOutOfBounds { index: 9, len: 1 });
+            }
+            Ok(empty)
+        },
+    );
+    host.declare_leaf_for_test(i);
+    (host, i as u32)
+}
+
+/// A lent window whose two registers hold the SAME list, given to a native that mutates through the first and reads
+/// through the second: the native sees its own mutation through the alias, both registers hold the list again after
+/// the call (the mutation is visible through each), and nothing is leaked or released twice.
+#[test]
+fn a_mutating_leaf_native_sees_its_mutation_through_an_aliased_lent_argument() {
+    let (host, native) = mutating_host(false);
+    let code = vec![
+        new(1, LIST_INT, 0),
+        Instr::Move {
+            dst: r(2),
+            src: r(1),
+        },
+        callt(native, 1, 2, 3, BOOL_RET),
+        print(3, 1, 9),
+        print(1, 1, 9),
+        print(2, 1, 9),
+        // A distinct second list: the mutation of the first is not seen through it.
+        new(2, LIST_INT, 0),
+        callt(native, 1, 2, 3, BOOL_RET),
+        print(3, 1, 9),
+        print(1, 1, 9),
+        print(2, 1, 9),
+        ret(),
+    ];
+    let m = module(vec![main_fn(10, code)], vec![]);
+    let before = lent_calls();
+    let (res, out) = run_host(&m, &host);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "false\n[7]\n[7]\ntrue\n[7, 7]\n[]\n");
+    assert_eq!(lent_calls() - before, 2, "both windows were lent");
+    assert_eq!(crate::exec::test_hooks::last_live(), 0);
+}
+
+/// The result of a lent call written over the first, the middle or the last register of its own window: the argument
+/// that was there is released exactly once, the others keep their values, and nothing stays alive.
+#[test]
+fn a_lent_calls_result_may_overwrite_any_register_of_its_window() {
+    let (host, _, lists) = lending_host();
+    for dst in 1..=3u32 {
+        let mut code = vec![
+            new(1, LIST_INT, 0),
+            new(2, LIST_INT, 1),
+            load(8, 0),
+            extend(2, 8, 1),
+            new(3, LIST_INT, 0),
+        ];
+        code.push(tcall(lists[3], 1, 3, dst));
+        for reg in 1..=3u32 {
+            code.push(print(reg, 1, 9));
+        }
+        code.push(ret());
+        let m = module(vec![main_fn(10, code)], vec![Const::Int(5)]);
+        let (res, out) = run_host(&m, &host);
+        assert!(res.is_ok(), "dst={dst}: {res:?}");
+        // `lists3` counts its non-empty arguments: one (the second list).
+        let shown = |reg: u32| {
+            if reg == dst {
+                "1"
+            } else if reg == 2 {
+                "[5]"
+            } else {
+                "[]"
+            }
+        };
+        assert_eq!(
+            out,
+            format!("{}\n{}\n{}\n", shown(1), shown(2), shown(3)),
+            "dst={dst}"
+        );
+        assert_eq!(crate::exec::test_hooks::last_live(), 0, "dst={dst}");
+    }
+}
+
+/// A leaf native that fails AFTER mutating a lent argument: the error is the native's, the lent values are back in
+/// their registers (each released exactly once at teardown: nothing alive, no integrity fault), and the mutation it
+/// made before failing is not undone.
+#[test]
+fn a_leaf_native_failing_after_a_mutation_leaves_the_lent_window_restored() {
+    let (host, native) = mutating_host(true);
+    let code = vec![
+        new(1, LIST_INT, 0),
+        new(2, LIST_INT, 0),
+        callt(native, 1, 2, 3, BOOL_RET),
+        ret(),
+    ];
+    let m = module(vec![main_fn(10, code)], vec![]);
+    let _ = crate::exec::test_hooks::take_raised();
+    let before = lent_calls();
+    let (res, _) = run_host(&m, &host);
+    assert_eq!(lent_calls() - before, 1, "the window was lent");
+    let want = VmError::IndexOutOfBounds {
+        func: 0,
+        pc: 2,
+        index: 9,
+        len: 1,
+    };
+    assert_eq!(res, Err(want.clone()));
+    let raised = crate::exec::test_hooks::take_raised();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].error, format!("{want:?}"));
+    assert_eq!((raised[0].func, raised[0].pc), (0, 2));
+    // Both lists are alive in their registers when the error is raised (the first holds the pushed element).
+    assert_eq!(
+        raised[0].live, 2,
+        "the lent lists were put back before the error left the call"
+    );
+    assert_eq!(
+        crate::exec::test_hooks::last_live(),
+        0,
+        "released exactly once at teardown"
+    );
+}
+
+/// An integrity fault latched while a window is lent: the call ends as `HeapIntegrity`, and the registers were given
+/// their values back first (the lists are still accounted as live objects when the fault is raised).
+#[test]
+fn a_fault_latched_while_a_window_is_lent_is_an_integrity_error_after_restoration() {
+    let (host, _, lists) = lending_host();
+    let code = vec![
+        new(1, LIST_INT, 0),
+        new(2, LIST_INT, 0),
+        tcall(lists[2], 1, 2, 3),
+        ret(),
+    ];
+    let m = module(vec![main_fn(10, code)], vec![]);
+    let _ = crate::exec::test_hooks::take_raised();
+    let before = lent_calls();
+    crate::exec::test_hooks::latch_after_first_native();
+    let (res, _) = run_host(&m, &host);
+    assert_eq!(lent_calls() - before, 1, "the window was lent");
+    assert_eq!(res, Err(VmError::HeapIntegrity));
+    let raised = crate::exec::test_hooks::take_raised();
+    assert!(!raised.is_empty());
+    assert_eq!(raised[0].error, format!("{:?}", VmError::HeapIntegrity));
+    assert_eq!(
+        raised[0].live, 2,
+        "both lent lists are in their registers again"
+    );
+}
+
+/// Every row of the operation table that no operation owns refuses: an entry carrying any of those slots is an
+/// integrity error raised by the operation step itself — entered, not completed, nothing printed — and never another
+/// operation's behaviour. All 245 unowned slots are run; the owned slot of the instruction itself is the control.
+#[test]
+fn an_entry_with_a_slot_no_operation_owns_is_an_integrity_error() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::ext::FORGED_SLOT.with(|f| f.set(None));
+        }
+    }
+    let _reset = Reset;
+    // Constant 0: Int 7.
+    let code = vec![
+        new(0, LIST_INT, 0),
+        Instr::Len {
+            dst: r(2),
+            coll: r(0),
+        },
+        load(1, 0),
+        print(1, 1, 5),
+        ret(),
+    ];
+    let m = module(vec![main_fn(8, code)], vec![Const::Int(7)]);
+    let run = |slot: u8| {
+        run_tier(&m, false, &Limits::default(), || {
+            crate::ext::FORGED_SLOT.with(|f| f.set(Some(slot)))
+        })
+    };
+    let (res, out, coll, _) = run(crate::ext::SLOT_LEN_FOR_TEST);
+    assert!(res.starts_with("Ok"), "control: {res}");
+    assert_eq!(
+        (out.as_str(), coll),
+        ("7\n", [1, 1]),
+        "control: the operation ran and completed"
+    );
+    let mut unowned = 0;
+    for slot in 0..=u8::MAX {
+        if crate::ext::slot_is_assigned(slot) {
+            continue;
+        }
+        unowned += 1;
+        let (res, out, coll, member) = run(slot);
+        assert_eq!(res, "Err(HeapIntegrity)", "slot {slot}");
+        assert_eq!(out, "", "slot {slot}: nothing ran after the refused entry");
+        assert_eq!(
+            (coll, member),
+            ([1, 0], [0, 0]),
+            "slot {slot}: entered, not completed"
+        );
+    }
+    assert_eq!(
+        unowned, 245,
+        "3 collection slots and 8 member slots are owned"
+    );
+}
+
+/// The lowering lowers a member call only when the member agrees with the call site. With a native bound to a member
+/// of another arity, and with one bound to a member of another result type (bindings the catalog never produces, so
+/// the verified signature and the member disagree), the call is not lowered: no member operation is entered, and the
+/// program ends exactly as it does with nothing lowered. The correctly bound native is the control: it is lowered.
+#[test]
+fn a_member_that_disagrees_with_its_call_site_is_not_lowered() {
+    use crate::native::CollMember as M;
+    fn run(
+        m: &BytecodeModule,
+        rebind: Option<(u32, M)>,
+        general: bool,
+    ) -> (String, String, [u64; 2]) {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::ext::GENERAL_ONLY.with(|g| g.set(false));
+            }
+        }
+        let _restore = Restore;
+        crate::ext::GENERAL_ONLY.with(|g| g.set(general));
+        let mut host = NativeHost::with_print().with_collections();
+        if let Some((native, member)) = rebind {
+            host.rebind_member_for_test(native as usize, member);
+        }
+        let reg = host.registry();
+        let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+        let mut out: Vec<u8> = Vec::new();
+        crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
+        crate::ext::COMPLETED.with(|c| c.set([0; crate::ext::FAMILIES]));
+        let res =
+            crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default());
+        let me = usize::from(crate::ext::FAM_MEMBER);
+        (
+            format!("{res:?}"),
+            String::from_utf8(out).expect("utf-8"),
+            [
+                crate::ext::EXECUTED.with(std::cell::Cell::get)[me],
+                crate::ext::COMPLETED.with(std::cell::Cell::get)[me],
+            ],
+        )
+    }
+    // Constant 0: Int 7.
+    let consts = || vec![Const::Int(7)];
+    // One argument at the call site, `List.is_empty`: a member of arity 2 bound to it disagrees on the arity.
+    let arity = module(
+        vec![main_fn(
+            8,
+            vec![
+                new(0, LIST_INT, 0),
+                callt(nat::LIST_IS_EMPTY, 0, 1, 4, BOOL_RET),
+                ret(),
+            ],
+        )],
+        consts(),
+    );
+    // Two arguments and a `Bool` result at the call site, `Set.insert`: a member of arity 2 with a `Unit` result
+    // bound to it agrees on the arity and disagrees on the result.
+    let result = module(
+        vec![main_fn(
+            8,
+            vec![
+                new(0, SET_INT, 0),
+                load(1, 0),
+                callt(nat::SET_INSERT, 0, 2, 4, BOOL_RET),
+                ret(),
+            ],
+        )],
+        consts(),
+    );
+    // Each rebinding disagrees with its site in exactly one respect, so each check is the only one that stops it:
+    // `Set.contains` has arity 2 and a `Bool` result (the one-argument site declares `Bool`); `List.push` has arity 2
+    // and a `Unit` result (the two-argument site declares `Bool`).
+    for (what, m, native, other) in [
+        ("arity", &arity, nat::LIST_IS_EMPTY, M::SetContains),
+        ("result", &result, nat::SET_INSERT, M::ListPush),
+    ] {
+        let (res, _, member) = run(m, None, false);
+        assert!(res.starts_with("Ok"), "{what} control: {res}");
+        assert_eq!(
+            member,
+            [1, 1],
+            "{what} control: the catalog's binding is lowered and completes"
+        );
+        let (res, out, member) = run(m, Some((native, other)), false);
+        assert_eq!(
+            member,
+            [0, 0],
+            "{what}: a disagreeing member is not lowered ({res})"
+        );
+        let (res_g, out_g, _) = run(m, Some((native, other)), true);
+        assert_eq!(
+            (res, out),
+            (res_g, out_g),
+            "{what}: the program ends as with nothing lowered"
+        );
+    }
+}

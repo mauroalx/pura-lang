@@ -200,8 +200,30 @@ pub(crate) enum CInstr {
     Return {
         src: Option<Reg>,
     },
+    /// A `NewRecord` whose record type is named directly (`TypeRef::Instance`, resolved at load time) with at most four
+    /// field registers, each below 2^16. The simple loop leaves at it (like `CallIndirect`) and the driver runs it through
+    /// one out-of-line helper performing exactly the general path's steps (duplicate the fields in order, allocate,
+    /// store), with the same charge, errors and failing pc, without the general dispatch's decode.
+    NewRecK {
+        dst: u16,
+        n: u8,
+        f: [u16; 4],
+        ty: u32,
+    },
     /// Any other instruction: run by the general dispatch from the original [`Instr`] at the same pc.
     General,
+    /// An extension-tier operation: the simple loop stops at it through one fixed arm, and the driver runs it through
+    /// the out-of-line `ext::step`; the operation is identified by its `op` slot (the `label` carries its family and the
+    /// contained-loop mark) and its operands are inline (the entry is its own fixed-size load-time descriptor). Produced
+    /// only by `lower_fast` from verified code.
+    Ext {
+        label: ExtLabel,
+        op: u8,
+        x: u8,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
 }
 
 /// The compact instruction size (verified on the real compiled type).
@@ -267,11 +289,199 @@ pub(crate) fn mark_regions(out: &mut [CInstr]) {
 }
 const _: () = assert!(std::mem::size_of::<CInstr>() == CINSTR_BYTES);
 
+/// The label of an extension operation, one byte: its family (a label of the lowering, `0..=127`) and whether the
+/// operation lies in a contained loop — a loop whose every instruction runs in the simple loop or is an extension
+/// operation. The mark is set only by [`mark_contained_loops`]; it is advice on how execution continues after the
+/// operation, and what the operation does does not depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtLabel(u8);
+
+impl ExtLabel {
+    const CONTAINED: u8 = 0x80;
+
+    /// The unmarked label of `family`; `None` for an id that does not fit beside the mark.
+    pub(crate) const fn new(family: u8) -> Option<ExtLabel> {
+        if family & Self::CONTAINED == 0 {
+            Some(ExtLabel(family))
+        } else {
+            None
+        }
+    }
+
+    /// Read by tests only: execution never depends on the family.
+    #[cfg(test)]
+    pub(crate) const fn family(self) -> u8 {
+        self.0 & !Self::CONTAINED
+    }
+
+    pub(crate) const fn in_contained_loop(self) -> bool {
+        self.0 & Self::CONTAINED != 0
+    }
+
+    fn mark(&mut self) {
+        self.0 |= Self::CONTAINED;
+    }
+}
+
+/// Whether the simple loop stops at `e` for something other than an extension operation: a call, a return or an
+/// instruction of the general dispatch. Exhaustive on purpose (no wildcard): a new entry does not compile until it is
+/// classified here.
+fn leaves_simple_loop(e: &CInstr) -> bool {
+    match e {
+        CInstr::Call { .. }
+        | CInstr::CallFast { .. }
+        | CInstr::ReturnFast { .. }
+        | CInstr::CallIndirect { .. }
+        | CInstr::Return { .. }
+        | CInstr::General => true,
+        CInstr::NewRecK { .. }
+        | CInstr::LoadConst { .. }
+        | CInstr::LoadIntK { .. }
+        | CInstr::LoadIntKR { .. }
+        | CInstr::Move { .. }
+        | CInstr::MoveR { .. }
+        | CInstr::IntArith { .. }
+        | CInstr::IntAdd { .. }
+        | CInstr::IntSub { .. }
+        | CInstr::IntLt { .. }
+        | CInstr::IntLe { .. }
+        | CInstr::FloatArith { .. }
+        | CInstr::NegInt { .. }
+        | CInstr::NegFloat { .. }
+        | CInstr::Not { .. }
+        | CInstr::IntCmp { .. }
+        | CInstr::FloatCmp { .. }
+        | CInstr::BoolEq { .. }
+        | CInstr::Jump { .. }
+        | CInstr::JumpIfFalse { .. }
+        | CInstr::GetField { .. }
+        | CInstr::SetField { .. }
+        | CInstr::IntOpK { .. }
+        | CInstr::IntCmpKJf { .. }
+        | CInstr::IntCmpJf { .. }
+        | CInstr::Move2 { .. }
+        | CInstr::Ext { .. } => false,
+    }
+}
+
+/// The target of the jump an entry may take (a fused compare-and-jump included).
+fn jump_target(e: &CInstr) -> Option<u32> {
+    match *e {
+        CInstr::Jump { target } | CInstr::JumpIfFalse { target, .. } => Some(target.0),
+        CInstr::IntCmpKJf { target, .. } | CInstr::IntCmpJf { target, .. } => Some(target),
+        _ => None,
+    }
+}
+
+/// Which extension operations [`mark_contained_loops`] marks (test seam: the two extremes run every program through
+/// one continuation only, so the differential tests compare them).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Marking {
+    /// The production rule.
+    Loops,
+    /// No operation is marked.
+    Never,
+    /// Every operation is marked.
+    Always,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MARKING: std::cell::Cell<Marking> = const { std::cell::Cell::new(Marking::Loops) };
+}
+
+/// Marks, in one function's compact stream, the extension operations of contained loops: an entry is marked when it
+/// lies in the range `[target, pc]` of a backward jump at `pc` and no entry of that range leaves the simple loop for
+/// a call, a return or the general dispatch (ranges may nest and overlap; the union is marked). Such a loop runs
+/// without returning to the driver, so its extension operations continue in the out-of-line stretch; every other
+/// extension operation runs alone. Two linear passes and one temporary `u32` per entry, only for a function that has
+/// an extension operation; every entry keeps its pc and its operation.
+///
+/// `room` is the number of decoded bytes the run may still use. The temporary (4 bytes per entry, released on
+/// return) is taken only if it fits in `room` and the host grants it; otherwise nothing is marked. That is not an
+/// error: an unmarked operation runs alone with the same result, so the temporary never raises the run's peak
+/// decoded memory above its limit and never changes which programs are admitted.
+///
+/// Returns whether the pass ran (`false`: the temporary did not fit or was refused, and nothing is marked).
+pub(crate) fn mark_contained_loops(out: &mut [CInstr], room: u64) -> bool {
+    let mark = |e: &mut CInstr| {
+        if let CInstr::Ext { label, .. } = e {
+            label.mark();
+        }
+    };
+    #[cfg(test)]
+    match MARKING.with(std::cell::Cell::get) {
+        Marking::Loops => {}
+        Marking::Never => return true,
+        Marking::Always => {
+            out.iter_mut().for_each(mark);
+            return true;
+        }
+    }
+    if !out.iter().any(|e| matches!(e, CInstr::Ext { .. })) {
+        return true;
+    }
+    // `reach[t]`: one past the last entry of the widest contained backward range that starts at `t` (0: none).
+    let fits = (out.len() as u64)
+        .checked_mul(MARK_TEMP_BYTES_PER_ENTRY)
+        .is_some_and(|bytes| bytes <= room);
+    let mut reach: Vec<u32> = Vec::new();
+    if !fits || reach.try_reserve_exact(out.len()).is_err() {
+        return false;
+    }
+    reach.resize(out.len(), 0);
+    let mut last_leave: Option<usize> = None;
+    for (pc, e) in out.iter().enumerate() {
+        if leaves_simple_loop(e) {
+            last_leave = Some(pc);
+        }
+        let Some(t) = jump_target(e).map(|t| t as usize) else {
+            continue;
+        };
+        if t <= pc && last_leave.is_none_or(|l| l < t) {
+            if let Ok(end) = u32::try_from(pc + 1) {
+                reach[t] = reach[t].max(end);
+            }
+        }
+    }
+    let mut end = 0usize;
+    for (pc, e) in out.iter_mut().enumerate() {
+        end = end.max(reach[pc] as usize);
+        if pc < end {
+            mark(e);
+        }
+    }
+    true
+}
+
+/// The bytes of [`mark_contained_loops`]'s temporary per stream entry.
+const MARK_TEMP_BYTES_PER_ENTRY: u64 = std::mem::size_of::<u32>() as u64;
+
 /// Lowers one verified instruction. Exhaustive on purpose (no wildcard): a new instruction does not compile until it
 /// is classified here.
 #[must_use]
 pub(crate) fn lower(i: &Instr) -> CInstr {
     match *i {
+        Instr::NewRecord {
+            dst,
+            ty: pura_bytecode::TypeRef::Instance(ty),
+            ref field_regs,
+        } if field_regs.len() <= 4
+            && u16::try_from(dst.0).is_ok()
+            && field_regs.iter().all(|r| u16::try_from(r.0).is_ok()) =>
+        {
+            let mut f = [0u16; 4];
+            for (slot, r) in f.iter_mut().zip(field_regs) {
+                *slot = r.0 as u16;
+            }
+            CInstr::NewRecK {
+                dst: dst.0 as u16,
+                n: field_regs.len() as u8,
+                f,
+                ty,
+            }
+        }
         Instr::LoadConst { dst, k } => CInstr::LoadConst { dst, k },
         Instr::Move { dst, src } => CInstr::Move { dst, src },
         Instr::IntArith {
@@ -399,11 +609,16 @@ impl CompactCode {
     /// the host refuses the memory. Nothing is retained on failure.
     pub(crate) fn build(
         module: &BytecodeModule,
-        verified: Option<&pura_bytecode::Verified>,
+        ctx: Option<&crate::ext::LowerCtx<'_>>,
         refsets: Option<&RefSets>,
         limits: &Limits,
         already: &mut u64,
     ) -> Result<CompactCode, VmError> {
+        // The witness must be the witness of this very module: lowering reads the module's code with the witness's
+        // evidence (fail closed; the single production caller passes `verified.module()`).
+        if ctx.is_some_and(|c| !std::ptr::eq(c.verified().module(), module)) {
+            return Err(VmError::HeapIntegrity);
+        }
         let funcs = module.functions.len();
         let instrs: u64 = module.functions.iter().map(|f| f.code.len() as u64).sum();
         let bytes = Self::bytes_for(instrs, funcs as u64);
@@ -417,20 +632,26 @@ impl CompactCode {
         let n = usize::try_from(instrs).map_err(|_| VmError::HeapStorageUnavailable)?;
         let mut flat: Vec<CInstr> = Vec::new();
         let mut starts: Vec<u32> = Vec::new();
-        flat.try_reserve_exact(n)
+        flat.try_reserve_exact(crate::exec::prep_len(n))
             .map_err(|_| VmError::HeapStorageUnavailable)?;
         starts
-            .try_reserve_exact(funcs + 1)
+            .try_reserve_exact(crate::exec::prep_len(funcs + 1))
             .map_err(|_| VmError::HeapStorageUnavailable)?;
         for (fi, f) in module.functions.iter().enumerate() {
             starts.push(u32::try_from(flat.len()).map_err(|_| VmError::HeapStorageUnavailable)?);
             let start = flat.len();
-            flat.extend(f.code.iter().enumerate().map(|(pc, i)| match verified {
-                Some(v) => lower_fast(module, v, refsets, limits, fi as u32, pc as u32, i),
+            flat.extend(f.code.iter().enumerate().map(|(pc, i)| match ctx {
+                Some(c) => lower_fast(module, c, refsets, limits, fi as u32, pc as u32, i),
                 None => lower(i),
             }));
-            if verified.is_some() {
+            if ctx.is_some() {
                 fuse(&f.code, &module.consts, &mut flat[start..]);
+                // The retained stream is charged in full above (`total`); the pass's temporary must fit in what
+                // the limit leaves beyond it.
+                mark_contained_loops(
+                    &mut flat[start..],
+                    limits.max_decoded_bytes.saturating_sub(total),
+                );
             }
         }
         starts.push(u32::try_from(flat.len()).map_err(|_| VmError::HeapStorageUnavailable)?);
@@ -663,13 +884,17 @@ pub(crate) fn residues_flag(
 /// verifier's evidence proves the boundary checks redundant. Everything else is [`lower`].
 fn lower_fast(
     module: &BytecodeModule,
-    verified: &pura_bytecode::Verified,
+    ctx: &crate::ext::LowerCtx<'_>,
     refsets: Option<&RefSets>,
     limits: &Limits,
     func: u32,
     pc: u32,
     i: &Instr,
 ) -> CInstr {
+    let verified = ctx.verified();
+    if let Some(e) = crate::ext::lower(module, ctx, func, i) {
+        return e;
+    }
     match *i {
         Instr::Call {
             func: callee,
@@ -930,10 +1155,10 @@ impl RefSets {
         let nlisted = usize::try_from(nlisted).map_err(|_| VmError::HeapStorageUnavailable)?;
         let mut regs: Vec<u32> = Vec::new();
         let mut starts: Vec<(u32, u32)> = Vec::new();
-        regs.try_reserve_exact(nlisted)
+        regs.try_reserve_exact(crate::exec::prep_len(nlisted))
             .map_err(|_| VmError::HeapStorageUnavailable)?;
         starts
-            .try_reserve_exact(module.functions.len() + 1)
+            .try_reserve_exact(crate::exec::prep_len(module.functions.len() + 1))
             .map_err(|_| VmError::HeapStorageUnavailable)?;
         for (fi, f) in module.functions.iter().enumerate() {
             let s = regs.len();

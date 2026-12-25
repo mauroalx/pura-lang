@@ -1,0 +1,15 @@
+[package]
+name = "pura-natives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The declarative native catalog: the one authority for native identities, names, signatures, execution classes and handle types."
+
+# No dependency of any kind: this crate sits below the analyser, the bytecode crate and the VM.
+[dependencies]
+
+[lints]
+workspace = true

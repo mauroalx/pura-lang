@@ -14,6 +14,7 @@ pura-diagnostics = { path = "../pura-diagnostics" }
 pura-ast = { path = "../pura-ast" }
 pura-sema = { path = "../pura-sema" }
 pura-bytecode = { path = "../pura-bytecode" }
+pura-natives = { path = "../pura-natives" }
 
 [dev-dependencies]
 pura-parser = { path = "../pura-parser" }
