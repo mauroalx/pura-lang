@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### Changed (VM internals, no observable behavior change)
+
+- A `NewRecord` that names its record type directly with at most four field registers is lowered at load time to a
+  compact form run by one out-of-line helper instead of the general dispatch (same steps, charges, errors and pc).
+- A load-time-proven return moves its result by exchanging the two register slots when the destination owns nothing and
+  the callee window needs no reference visit.
+
 ### Added (collections, EXPERIMENTAL)
 
 - Typed collections in the language: `List<T>`, `Map<K, V>`, `Set<T>` and weak references `Weak<C>`, with literals
@@ -54,6 +61,52 @@ Compatibility:
   (`ceil((len - 64) / 64)` per argument); output of at most 64 bytes per argument needs exactly the same steps. Without
   `--max-steps` nothing is charged.
 - Output of every program that prints within these limits is unchanged, byte for byte.
+
+### Added (VM preparation limit and fallible type resolver)
+
+- `Limits::max_prepare_work` bounds the work a run does between verification and its first instruction (sizing, the
+  run's type resolver, the host catalog check, reference-register sets, the compact instruction stream and the
+  constants), charged before each phase; exceeding it is the new runtime error `PrepareWorkExceeded`. The default is
+  unbounded, so no program is refused by default.
+- `pura-bytecode`: `TypeResolver::try_from_instances`, `Verified::try_type_resolver` and `ResolverBuildError`, a
+  type-resolver construction whose every reservation is fallible. The VM builds its resolver this way, so a refused
+  reservation is the controlled `HeapStorageUnavailable` before any instruction runs.
+
+### Changed (native catalog and native calls)
+
+- Every native is declared once, in the new dependency-free crate `pura-natives`; the verifier's registry
+  (`NativeRegistry::of_catalog`), semantic analysis and the VM's host (`NativeHost::of_catalog`) are derived from it.
+  Native indices and contracts are unchanged, and a test pins the whole catalog. `pura-sema` identifies natives by
+  their catalog key (`native_index`, `native_catalog`); `COLL_NATIVES`, `coll_native_index` and the free
+  `native_catalog` and `handle_catalog` functions were removed.
+- Natives that run to completion without running program code are classified `Leaf` and implemented against a narrower
+  capability, checked at compile time. A typed call of a leaf native with at most four arguments lends the argument
+  registers instead of duplicating them; reference counts and results are unchanged. The native-call context runs no
+  drop code.
+
+Compatibility (Rust API of the workspace crates; programs and bytecode are unaffected):
+
+- `pura-sema`, removed: `COLL_NATIVES` (and its re-export), `coll_native_index`, the free functions `native_catalog` and
+  `handle_catalog`, and the types `NativeReturn`, `NativeLeaf`, `NativeDef` and `HandleTypeDef` (their information now
+  comes from `pura-natives`).
+- `pura-sema`, changed: `SemanticModel::native` returns `Option<NativeInfo>` instead of `&NativeInfo`; `NativeInfo`
+  carries the catalog entry in `native` instead of the fields `name` and `ret`; `CollOp::Native` holds a
+  `pura_natives::Native` instead of a `u16` index.
+- `pura-vm`, changed: `VmError` has the new variant `PrepareWorkExceeded` and `Limits` the new field
+  `max_prepare_work`, so exhaustive matches on `VmError` and struct literals of `Limits` must be updated.
+- Added: the crate `pura-natives`; in `pura-bytecode`, `NativeRegistry::of_catalog`, `push_generic`, `set_param_types`,
+  `set_handle_disposer` and `handle_types`; in `pura-vm`, `NativeHost::of_catalog`, `catalog`, `has_registry` and
+  `registry_ref`.
+
+### Changed (VM extension tier and dispatch shape)
+
+- Collection indexing (`IndexGet`, `IndexSet`, `Len`) and typed calls of eight collection members with an inline result
+  can be lowered at load time to extension entries, which the simple-instruction loop reaches through one fixed arm
+  and runs out of line, through the same implementation as the general dispatch. Step charges, errors and their
+  locations, reference counts and step-budget failure points are unchanged. No bytecode format or verifier change; the
+  compact instruction size is unchanged.
+- Each continuing arm of the simple-instruction loop fetches the next instruction itself, the loops of homogeneous
+  regions are unrolled by two, and the `Error` value's destruction is available for inlining. Behavior is unchanged.
 
 ### Changed (VM dispatch of homogeneous instruction runs)
 

@@ -16,10 +16,9 @@ use std::io::Write;
 
 use std::rc::Rc;
 
-use pura_bytecode::{
-    CapabilityBits, ClosedArg, ClosedEntry, HandleTypeSig, NativeArity, NativeRegistry, NativeRet,
-    NativeSig, TypeDef, ValTy,
-};
+#[cfg(test)]
+use pura_bytecode::{CapabilityBits, NativeArity, NativeRet, NativeSig};
+use pura_bytecode::{ClosedArg, ClosedEntry, HandleTypeSig, NativeRegistry, TypeDef, ValTy};
 
 use crate::resources::{ErrorObj, Handle, HandleFault};
 use crate::value::{HObj, Heap, HeapError, Value};
@@ -107,29 +106,185 @@ impl NativeFailure {
 
 mod collections;
 mod ctx;
+#[cfg(test)]
+pub(crate) use ctx::CollKind as CollKindForTest;
 pub use ctx::NativeCtx;
+pub(crate) use ctx::{member as coll_member, Member as CollMember};
 
-type NativeFn = dyn Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
+use pura_natives::{Catalog, HandleType, Native};
 
-/// One native: its name (for diagnostics only — never used for dispatch), its contract, and its
-/// implementation.
+/// The implementation of a native as a plain function.
+type NativeFn = fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
+
+// Structural guarantees of every native implementation (checked at compile time). A native receives its
+// arguments as a SHARED borrow of values that are neither `Copy` nor `Clone`, and a context with no path to frames,
+// code or the interpreter loop; so it cannot release, move or overwrite a lent argument (it can only `dup`, which counts
+// the new reference), and it cannot run program code, push or pop a frame, suspend or re-enter the VM. The leaf lending
+// path (`exec.rs`, `host.is_leaf`) relies on these properties; the assertions below make a change that would break them
+// fail to compile instead of relying on review.
+const _: () = {
+    /// Ambiguous exactly when `T: Clone` (two applicable impls), so the use below does not compile if `Value` became
+    /// `Clone` (or `Copy`, which implies `Clone`).
+    trait ValueMustNotBeClone<A> {
+        fn check() {}
+    }
+    impl<T> ValueMustNotBeClone<()> for T {}
+    impl<T: Clone> ValueMustNotBeClone<u8> for T {}
+    let _ = <Value as ValueMustNotBeClone<_>>::check;
+};
+/// The native implementation type is exactly "shared argument slice + context": a change to `&mut [Value]` (which would
+/// let a native replace a lent register value) or to a type with interpreter access does not coerce here.
+type ExpectedNativeFn = fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
+const _: fn(NativeFn) -> ExpectedNativeFn = |f| f;
+
+/// An implementation with captured state (test hosts only).
+#[cfg(test)]
+type BoxedFn = dyn Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
+
+/// What runs when a native is called.
+enum Impl {
+    /// A plain function.
+    Function(NativeFn),
+    /// A collection member: the context-free implementation `ctx::member`, which the VM may also call directly
+    /// (load-time specialization of the typed native call). One implementation, whoever calls it.
+    Member(ctx::Member),
+    /// A function with captured state (test hosts only).
+    #[cfg(test)]
+    Boxed(Box<BoxedFn>),
+}
+
+impl From<Binding> for Impl {
+    fn from(b: Binding) -> Impl {
+        match b {
+            Binding::Function(f) => Impl::Function(f),
+            Binding::Leaf(f) => Impl::Function(f.entry()),
+            Binding::Member(m) => Impl::Member(m),
+        }
+    }
+}
+
+/// The implementation the catalog binding gives a native: a plain function or a collection member.
+#[derive(Clone, Copy)]
+enum Binding {
+    Function(NativeFn),
+    Leaf(leaf_entries::LeafEntry),
+    Member(ctx::Member),
+}
+
+/// The implementation of every native of the catalog. This `match` is the only place where a native is bound to
+/// code: it is exhaustive, so a native without an implementation does not compile, and each binding is one line.
+const fn implementation(native: Native) -> Binding {
+    use ctx::Member as M;
+    match native {
+        Native::Print => Binding::Function(print_native),
+        Native::Error => Binding::Leaf(leaf_entries::ERROR),
+        Native::ErrorMessage => Binding::Leaf(leaf_entries::ERRORMESSAGE),
+        Native::ErrorSecondaryCount => Binding::Leaf(leaf_entries::ERRORSECONDARYCOUNT),
+        Native::ErrorSecondary => Binding::Leaf(leaf_entries::ERRORSECONDARY),
+        Native::ErrorOmittedCount => Binding::Leaf(leaf_entries::ERROROMITTEDCOUNT),
+        Native::TestOpen => Binding::Function(test_open),
+        Native::TestOpenOpt => Binding::Function(test_open_opt),
+        Native::TestOpenRaw => Binding::Function(test_open_raw),
+        Native::TestWrite => Binding::Function(test_write),
+        Native::TestClose => Binding::Function(test_close),
+        Native::TestLock => Binding::Function(test_lock),
+        Native::TestUnlock => Binding::Function(test_unlock),
+        Native::TestLockOpt => Binding::Function(test_lock_opt),
+        Native::TestTouch => Binding::Function(test_touch),
+        Native::ListPush => Binding::Member(M::ListPush),
+        Native::ListRemove => Binding::Leaf(leaf_entries::LISTREMOVE),
+        Native::ListGet => Binding::Leaf(leaf_entries::LISTGET),
+        Native::ListIsEmpty => Binding::Member(M::ListIsEmpty),
+        Native::ListClear => Binding::Leaf(leaf_entries::LISTCLEAR),
+        Native::ListClone => Binding::Leaf(leaf_entries::LISTCLONE),
+        Native::MapGet => Binding::Leaf(leaf_entries::MAPGET),
+        Native::MapInsert => Binding::Leaf(leaf_entries::MAPINSERT),
+        Native::MapRemove => Binding::Leaf(leaf_entries::MAPREMOVE),
+        Native::MapContainsKey => Binding::Member(M::MapContainsKey),
+        Native::MapIsEmpty => Binding::Member(M::MapIsEmpty),
+        Native::MapClear => Binding::Leaf(leaf_entries::MAPCLEAR),
+        Native::MapClone => Binding::Leaf(leaf_entries::MAPCLONE),
+        Native::SetInsert => Binding::Member(M::SetInsert),
+        Native::SetRemove => Binding::Member(M::SetRemove),
+        Native::SetContains => Binding::Member(M::SetContains),
+        Native::SetFrom => Binding::Leaf(leaf_entries::SETFROM),
+        Native::SetIsEmpty => Binding::Member(M::SetIsEmpty),
+        Native::SetClear => Binding::Leaf(leaf_entries::SETCLEAR),
+        Native::SetClone => Binding::Leaf(leaf_entries::SETCLONE),
+    }
+}
+
+// A member is bound to the native it implements and to no other: for every member `m`, the native `m.native()` is
+// bound to `m`; and a native bound to a member is that member's native. So binding a native to another member (even
+// one of the same signature) does not compile, and no member is bound twice.
+const _: () = {
+    let mut c = 0u8;
+    while c < ctx::Member::COUNT {
+        let Some(m) = ctx::Member::from_code(c) else {
+            panic!("a member code below COUNT has no member");
+        };
+        match implementation(m.native()) {
+            Binding::Member(bound) => assert!(bound as u8 == m as u8),
+            Binding::Function(_) | Binding::Leaf(_) => {
+                panic!("a member's native is not bound to the member")
+            }
+        }
+        c += 1;
+    }
+    let mut i = 0;
+    while i < Native::COUNT {
+        if let Binding::Member(m) = implementation(Native::ALL[i]) {
+            assert!(m.native() as u16 == Native::ALL[i] as u16);
+        }
+        i += 1;
+    }
+};
+
+// A native is classified `Leaf` in the catalog exactly when its implementation receives only the leaf
+// capability (`Binding::Leaf`) or is a context-free member. Checked at compile time over the whole catalog, so a
+// reclassification without the matching binding, or a leaf bound to the general context, does not compile.
+const _: () = {
+    let mut i = 0;
+    while i < Native::COUNT {
+        let leaf_class = matches!(Native::ALL[i].class(), pura_natives::Class::Leaf);
+        let leaf_binding = matches!(
+            implementation(Native::ALL[i]),
+            Binding::Leaf(_) | Binding::Member(_)
+        );
+        assert!(
+            leaf_class == leaf_binding,
+            "catalog class Leaf <=> leaf-capability binding"
+        );
+        i += 1;
+    }
+};
+
+/// One native of a host: its name (for diagnostics only — never used for dispatch) and its implementation. Its
+/// contract is the host registry's entry of the same index.
 struct NativeEntry {
     name: &'static str,
-    sig: NativeSig,
-    /// The fixed parameter types (the leading ones of a variadic native).
-    params: Vec<ValTy>,
-    /// The parametric signature of a generic native (format v8), called only with `CallNativeT`.
-    param_sig: Option<pura_bytecode::ParamSig>,
-    func: Box<NativeFn>,
+    func: Impl,
+    /// What the native may do while it runs (from the catalog; a native added outside a catalog is unclassified).
+    class: pura_natives::Class,
 }
 
 /// The runtime table of native implementations, indexed by `NativeIdx` exactly like the verifier's
 /// [`NativeRegistry`].
-#[derive(Default)]
+///
+/// A host is built from a native [`Catalog`] and from nothing else: its entries are the catalog's natives in index
+/// order, each bound by [`implementation`], and its registry is the catalog's. The registry is built once, when the
+/// host is built, and is the one a module run on this host must have been verified against.
 pub struct NativeHost {
+    catalog: Catalog,
     entries: Vec<NativeEntry>,
-    /// The catalog's handle types (v6), indexed by handle-type id.
-    pub(crate) handles: Vec<HandleTypeSig>,
+    /// The contracts of `entries`, by index, and the handle types: built once with the host.
+    registry: NativeRegistry,
+}
+
+impl Default for NativeHost {
+    fn default() -> Self {
+        Self::of_catalog(Catalog::EMPTY)
+    }
 }
 
 impl std::fmt::Debug for NativeHost {
@@ -144,69 +299,41 @@ impl std::fmt::Debug for NativeHost {
 }
 
 impl NativeHost {
+    /// The host of `catalog`: one entry per native of the catalog, at the native's index, bound to its
+    /// implementation; the registry is the catalog's.
+    #[must_use]
+    pub fn of_catalog(catalog: Catalog) -> Self {
+        let entries = catalog
+            .natives()
+            .map(|native| NativeEntry {
+                name: native.name(),
+                func: implementation(native).into(),
+                class: native.class(),
+            })
+            .collect();
+        NativeHost {
+            catalog,
+            entries,
+            registry: NativeRegistry::of_catalog(catalog),
+        }
+    }
+
     /// An empty host (for modules that call no natives).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::of_catalog(Catalog::EMPTY)
     }
 
     /// The M0 host: `print` at index 0 only.
     #[must_use]
     pub fn with_print() -> Self {
-        let mut host = Self::new();
-        host.push(
-            "print",
-            NativeSig {
-                arity: NativeArity::AtLeast(0),
-                ret: NativeRet::Val(ValTy::Unit),
-                // An argument of an abstract (generic) static type must be statically `Printable`.
-                arg_caps: CapabilityBits::PRINTABLE,
-            },
-            print_native,
-        );
-        host
+        Self::of_catalog(Catalog::PRINT)
     }
 
-    /// The standard host of the language (v6): `print`, then the `Error` natives, in the order semantic analysis
-    /// assigns native identities (`print`, `error`, `error_message`, `error_secondary_count`, `error_secondary`,
-    /// `error_omitted_count`).
+    /// The standard host of the language (v6): `print`, then the `Error` natives.
     #[must_use]
     pub fn standard() -> Self {
-        let mut host = Self::with_print();
-        let fixed = |n: u16, ret: NativeRet| NativeSig {
-            arity: NativeArity::Fixed(n),
-            ret,
-            arg_caps: CapabilityBits::empty(),
-        };
-        host.push("error", fixed(1, NativeRet::Val(ValTy::Error)), error_new);
-        host.push(
-            "error_message",
-            fixed(1, NativeRet::Val(ValTy::Str)),
-            error_message,
-        );
-        host.push(
-            "error_secondary_count",
-            fixed(1, NativeRet::Val(ValTy::Int)),
-            error_secondary_count,
-        );
-        host.push(
-            "error_secondary",
-            fixed(2, NativeRet::Option(ValTy::Error)),
-            error_secondary,
-        );
-        host.push(
-            "error_omitted_count",
-            fixed(1, NativeRet::Val(ValTy::Int)),
-            error_omitted_count,
-        );
-        host.declare_params(&[
-            ("error", &[ValTy::Str]),
-            ("error_message", &[ValTy::Error]),
-            ("error_secondary_count", &[ValTy::Error]),
-            ("error_secondary", &[ValTy::Error, ValTy::Int]),
-            ("error_omitted_count", &[ValTy::Error]),
-        ]);
-        host
+        Self::of_catalog(Catalog::STANDARD)
     }
 
     /// The conformance host (v6): the standard host plus the **test-only** resource catalog used by the conformance
@@ -216,79 +343,35 @@ impl NativeHost {
     /// `fail-close` makes that operation fail. Every effective operation writes one line to the output.
     #[must_use]
     pub fn conformance() -> Self {
-        let mut host = Self::standard();
-        let fixed = |n: u16, ret: NativeRet| NativeSig {
-            arity: NativeArity::Fixed(n),
-            ret,
-            arg_caps: CapabilityBits::empty(),
-        };
-        let file = ValTy::Handle(TEST_FILE);
-        let lock = ValTy::Handle(TEST_LOCK);
-        host.push(
-            "test_open",
-            fixed(1, NativeRet::Result(file, ValTy::Error)),
-            test_open,
-        );
-        host.push(
-            "test_open_opt",
-            fixed(1, NativeRet::Option(file)),
-            test_open_opt,
-        );
-        host.push(
-            "test_open_raw",
-            fixed(1, NativeRet::Val(file)),
-            test_open_raw,
-        );
-        host.push(
-            "test_write",
-            fixed(2, NativeRet::Result(ValTy::Unit, ValTy::Error)),
-            test_write,
-        );
-        let close = host.push(
-            "test_close",
-            fixed(1, NativeRet::Result(ValTy::Unit, ValTy::Error)),
-            test_close,
-        );
-        host.push("test_lock", fixed(1, NativeRet::Val(lock)), test_lock);
-        let unlock = host.push(
-            "test_unlock",
-            fixed(1, NativeRet::Val(ValTy::Unit)),
-            test_unlock,
-        );
-        host.push(
-            "test_lock_opt",
-            fixed(1, NativeRet::Option(lock)),
-            test_lock_opt,
-        );
-        host.push(
-            "test_touch",
-            fixed(1, NativeRet::Val(ValTy::Unit)),
-            test_touch,
-        );
-        host.handles.push(HandleTypeSig {
-            disposer: close as u32,
-            fallible: true,
-        });
-        host.handles.push(HandleTypeSig {
-            disposer: unlock as u32,
-            fallible: false,
-        });
-        host.declare_params(&[
-            ("test_open", &[ValTy::Str]),
-            ("test_open_opt", &[ValTy::Str]),
-            ("test_open_raw", &[ValTy::Str]),
-            ("test_write", &[file, ValTy::Str]),
-            ("test_close", &[file]),
-            ("test_lock", &[ValTy::Str]),
-            ("test_unlock", &[lock]),
-            ("test_lock_opt", &[ValTy::Str]),
-            ("test_touch", &[lock]),
-        ]);
-        host
+        Self::of_catalog(Catalog::CONFORMANCE)
     }
 
-    /// Appends a native (contract + implementation). The embedder builds the host this way; it is the
-    /// single way natives are registered (no per-native dispatcher change).
+    /// The host of this host's catalog followed by the generic collection natives (format v8): the members of
+    /// `List`, `Map` and `Set` that are not instructions. They follow the catalog's other natives, so existing native
+    /// indices are unchanged. A host that already has them is returned as it is.
+    ///
+    /// # Panics
+    /// In a test host that was extended beyond its catalog (the extension would not survive).
+    #[must_use]
+    pub fn with_collections(self) -> Self {
+        assert!(
+            self.entries.len() == self.catalog.len(),
+            "a host extended beyond its catalog cannot change catalog"
+        );
+        if self.catalog == self.catalog.with_collections() {
+            return self;
+        }
+        Self::of_catalog(self.catalog.with_collections())
+    }
+
+    /// The catalog this host was built from.
+    #[must_use]
+    pub fn catalog(&self) -> Catalog {
+        self.catalog
+    }
+
+    /// Appends a native (contract + implementation) after the catalog's natives: test hosts only.
+    #[cfg(test)]
     pub(crate) fn push(
         &mut self,
         name: &'static str,
@@ -297,58 +380,69 @@ impl NativeHost {
     ) -> usize {
         self.entries.push(NativeEntry {
             name,
-            sig,
-            params: Vec::new(),
-            param_sig: None,
-            func: Box::new(func),
+            func: Impl::Boxed(Box::new(func)),
+            class: pura_natives::Class::Unclassified,
         });
-        self.entries.len() - 1
+        let i = self.registry.push(sig);
+        assert_eq!(i, self.entries.len() - 1);
+        i
     }
 
-    /// Appends a generic native with a parametric signature (format v8; fixed arity = its parameter patterns).
+    /// Appends a generic native with a parametric signature after the catalog's natives: test hosts only.
+    #[cfg(test)]
     pub(crate) fn push_param(
         &mut self,
         name: &'static str,
         param_sig: pura_bytecode::ParamSig,
         func: impl Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure> + 'static,
     ) -> usize {
-        let n = u16::try_from(param_sig.params.len()).expect("a native has few parameters");
         self.entries.push(NativeEntry {
             name,
-            // The return is the site's declared type; this leaf is never used (an ordinary call is rejected).
-            sig: NativeSig {
-                arity: NativeArity::Fixed(n),
-                ret: NativeRet::Val(ValTy::Unit),
-                arg_caps: CapabilityBits::empty(),
-            },
-            params: Vec::new(),
-            param_sig: Some(param_sig),
-            func: Box::new(func),
+            func: Impl::Boxed(Box::new(func)),
+            class: pura_natives::Class::Unclassified,
         });
-        self.entries.len() - 1
+        let i = self.registry.push_generic(param_sig);
+        assert_eq!(i, self.entries.len() - 1);
+        i
     }
 
-    /// Declares the fixed parameter types of the natives named in `table` (the registry states them, so the verifier
-    /// checks handle arguments statically).
+    /// Declares the fixed parameter types of the natives named in `table`: test hosts only.
+    ///
+    /// # Panics
+    /// If a name is not a native of the host.
+    #[cfg(test)]
     pub(crate) fn declare_params(&mut self, table: &[(&str, &[ValTy])]) {
         for (name, ps) in table {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.name == *name) {
-                e.params = ps.to_vec();
-            }
+            let i = self
+                .entries
+                .iter()
+                .position(|e| e.name == *name)
+                .unwrap_or_else(|| panic!("no native named {name}"));
+            assert!(self.registry.set_param_types(i, ps.to_vec()));
         }
+    }
+
+    /// Makes native `disposer` the disposer of handle type `id`: test hosts only.
+    #[cfg(test)]
+    pub(crate) fn set_disposer(&mut self, id: u16, disposer: usize) {
+        let disposer = u32::try_from(disposer).expect("a native index");
+        assert!(self.registry.set_handle_disposer(id, disposer));
     }
 
     /// The catalog's handle-type contract `id` (its disposer native and fallibility), if declared.
     #[must_use]
     pub fn handle_type(&self, id: u16) -> Option<HandleTypeSig> {
-        self.handles.get(usize::from(id)).copied()
+        self.registry.handle_type(id).copied()
     }
 
     /// Whether native `idx` is the disposer of some handle type (the VM then releases the handle's slot itself before
     /// calling it).
     #[must_use]
     pub fn is_disposer(&self, idx: u32) -> bool {
-        self.handles.iter().any(|h| h.disposer == idx)
+        self.registry
+            .handle_types()
+            .iter()
+            .any(|h| h.disposer == idx)
     }
 
     /// The name of native `idx` (diagnostics only).
@@ -357,16 +451,25 @@ impl NativeHost {
         self.entries.get(idx).map(|e| e.name)
     }
 
-    /// The [`NativeRegistry`] (contracts) to verify a module against — the single source shared with
-    /// the verifier, so the executed implementation and the verified contract cannot diverge.
+    /// A copy of the [`NativeRegistry`] (contracts) to verify a module against. See
+    /// [`registry_ref`](NativeHost::registry_ref), which does not copy.
     #[must_use]
     pub fn registry(&self) -> NativeRegistry {
-        NativeRegistry::from_parts(
-            self.entries.iter().map(|e| e.sig).collect(),
-            self.handles.clone(),
-        )
-        .with_param_types(self.entries.iter().map(|e| e.params.clone()).collect())
-        .with_param_sigs(self.entries.iter().map(|e| e.param_sig.clone()).collect())
+        self.registry.clone()
+    }
+
+    /// The [`NativeRegistry`] (contracts) to verify a module against — the single source shared with the verifier, so
+    /// the executed implementation and the verified contract cannot diverge. Built once with the host.
+    #[must_use]
+    pub fn registry_ref(&self) -> &NativeRegistry {
+        &self.registry
+    }
+
+    /// Whether `verified` is the registry a module must have been verified against to run on this host: this
+    /// host's own registry (the same object), or one equal to it contract by contract.
+    #[must_use]
+    pub fn has_registry(&self, verified: &NativeRegistry) -> bool {
+        std::ptr::eq(&self.registry, verified) || self.registry == *verified
     }
 
     #[must_use]
@@ -377,6 +480,29 @@ impl NativeHost {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Whether native `idx` is a leaf by contract: it runs to completion inside its call, never runs program code,
+    /// never pushes or pops a frame, never suspends and never re-enters the VM. Only such a native may be handed
+    /// values moved out of the caller's registers; an unknown index is not a leaf.
+    pub(crate) fn is_leaf(&self, idx: u32) -> bool {
+        self.entries
+            .get(idx as usize)
+            .is_some_and(|e| e.class == pura_natives::Class::Leaf)
+    }
+
+    /// Declares the test native `idx` (added with `push`/`push_param`) a leaf.
+    #[cfg(test)]
+    pub(crate) fn declare_leaf_for_test(&mut self, idx: usize) {
+        self.entries[idx].class = pura_natives::Class::Leaf;
+    }
+
+    /// The collection member native `idx` implements, if it is one the VM may call directly.
+    pub(crate) fn member_of(&self, idx: u32) -> Option<ctx::Member> {
+        match self.entries.get(idx as usize)?.func {
+            Impl::Member(m) => Some(m),
+            _ => None,
+        }
     }
 
     /// Dispatches a native by index, **enforcing its return contract**: the value the Rust
@@ -394,7 +520,12 @@ impl NativeHost {
             // The expected return type is the context's private declared type: a native cannot change what it is
             // checked against (the context's fields that wrap and this check depend on are private).
             let expected = ctx.declared_ret();
-            let v = (e.func)(args, ctx)?;
+            let v = match &e.func {
+                Impl::Function(f) => f(args, ctx)?,
+                Impl::Member(m) => call_member(*m, args, ctx)?,
+                #[cfg(test)]
+                Impl::Boxed(f) => f(args, ctx)?,
+            };
             // The return contract is the native's declared return type resolved for this module (v6); every heap
             // object a native returns was built by a typed constructor, so its type identity is frozen (O(1) check).
             match v.ty(ctx.view()) {
@@ -412,9 +543,27 @@ impl NativeHost {
     }
 }
 
-/// The handle-type ids of the conformance catalog.
-const TEST_FILE: u16 = 0;
-const TEST_LOCK: u16 = 1;
+/// The general call of collection member `m`: its receiver, and its second argument when it has one.
+fn call_member(m: ctx::Member, a: &[Value], c: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+    let recv = a.first().ok_or(NativeFailure::ArgumentContract)?;
+    let unit = Value::Unit;
+    let second = if m.arity() == 2 {
+        a.get(1).ok_or(NativeFailure::ArgumentContract)?
+    } else {
+        &unit
+    };
+    c.member(m, recv, second)
+}
+
+/// The id of a handle type in the conformance catalog (the catalog that has the resource natives below).
+const fn conformance_handle_id(h: HandleType) -> u16 {
+    match Catalog::CONFORMANCE.handle_id(h) {
+        Some(id) => id,
+        None => panic!("the conformance catalog has the handle types of its resource natives"),
+    }
+}
+const TEST_FILE: u16 = conformance_handle_id(HandleType::TestFile);
+const TEST_LOCK: u16 = conformance_handle_id(HandleType::TestLock);
 
 /// `print` with output accounting. Under a finite step policy every argument charges its output volume beyond the first
 /// `PRINT_BYTES_PER_STEP` bytes (see [`output_steps`]) and the weight of each `Error` it contains, each charge made
@@ -456,31 +605,37 @@ fn int_of(n: u64) -> Value {
 }
 
 /// `error(message: String) -> Error`.
-fn error_new(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+fn error_new(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     let msg = arg_str(args, 0, ctx.view())?;
     ctx.new_error_obj(Rc::new(ErrorObj::new(msg)))
 }
 
 /// `error_message(e: Error) -> String`.
-fn error_message(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+fn error_message(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     let m = Rc::clone(arg_error(args, 0, ctx.view())?.message());
     ctx.new_str(m)
 }
 
 /// `error_secondary_count(e: Error) -> Int` (stored secondaries).
-fn error_secondary_count(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+fn error_secondary_count(
+    args: &[Value],
+    ctx: &mut ctx::LeafCtx<'_, '_>,
+) -> Result<Value, NativeFailure> {
     Ok(int_of(
         arg_error(args, 0, ctx.view())?.secondaries().len() as u64
     ))
 }
 
 /// `error_omitted_count(e: Error) -> Int` (secondaries not stored because of a limit, at this node).
-fn error_omitted_count(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+fn error_omitted_count(
+    args: &[Value],
+    ctx: &mut ctx::LeafCtx<'_, '_>,
+) -> Result<Value, NativeFailure> {
     Ok(int_of(u64::from(arg_error(args, 0, ctx.view())?.omitted())))
 }
 
 /// `error_secondary(e: Error, i: Int) -> Option<Error>`: `Some` of the `i`-th stored secondary, `None` out of range.
-fn error_secondary(args: &[Value], ctx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+fn error_secondary(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     let e = arg_error(args, 0, ctx.view())?;
     let Some(Value::Int(i)) = args.get(1) else {
         return Err(NativeFailure::ArgumentContract);
@@ -1388,6 +1543,15 @@ pub fn render_error_for_report(e: &ErrorObj, budget: &mut ReportBudget) -> Strin
         &msg[..cut],
         e.weight(),
     )
+}
+
+#[cfg(test)]
+impl NativeHost {
+    /// Test-only: binds native `idx` to collection member `m`, whatever its signature (a binding the catalog never
+    /// produces), to exercise the checks that compare a member with the call site.
+    pub(crate) fn rebind_member_for_test(&mut self, idx: usize, m: ctx::Member) {
+        self.entries[idx].func = Impl::Member(m);
+    }
 }
 
 #[cfg(test)]
@@ -2750,7 +2914,7 @@ mod tests {
     #[test]
     fn a_native_cannot_change_its_checked_return_type() {
         let mut host = NativeHost::with_print();
-        let sig = host.entries[0].sig;
+        let sig = *host.registry.get(0).expect("native 0");
         let idx = host.push("forger", sig, |_args, ctx| ctx.new_str(Rc::from("forged")));
         let mut sink = std::io::sink();
         let mut handles = HandleTable::new(0);
@@ -2776,7 +2940,7 @@ mod tests {
                 found: ValTy::Str
             })
         );
-        drop(ctx);
+        let _ = &ctx; // last use of the context (it has no drop glue; the borrow ends here)
         assert_eq!(heap.live(), 0, "the rejected result was released");
     }
 
@@ -3067,7 +3231,7 @@ mod tests {
         // End to end through the return check: a native returning a raw handle where `Unit` is declared.
         {
             let mut host = NativeHost::with_print();
-            let sig = host.entries[0].sig;
+            let sig = *host.registry.get(0).expect("native 0");
             let d = dropped.clone();
             let idx = host.push("leaky", sig, move |_args, ctx| {
                 let r = ctx.handle_reserve().unwrap();
@@ -3115,7 +3279,7 @@ mod tests {
                 &mut heap,
             );
             assert!(ctx.wrap(1, Some(Value::Handle(h))).is_err());
-            drop(ctx);
+            let _ = &ctx; // last use of the context (it has no drop glue; the borrow ends here)
             assert_eq!(handles.live(), 1, "pre-existing handle kept");
             let _ = handles.release(h);
         }
@@ -3125,7 +3289,7 @@ mod tests {
         let h = occupy(&mut handles, 0);
         {
             let mut host = NativeHost::with_print();
-            let sig = host.entries[0].sig;
+            let sig = *host.registry.get(0).expect("native 0");
             let idx = host.push("echo", sig, |args, _ctx| match args[0] {
                 Value::Handle(h) => Ok(Value::Handle(h)),
                 _ => Ok(Value::Unit),
@@ -3228,7 +3392,7 @@ mod tests {
         let h = occupy(&mut handles);
         {
             let mut host = NativeHost::with_print();
-            let sig = host.entries[0].sig;
+            let sig = *host.registry.get(0).expect("native 0");
             let idx = host.push("echo", sig, |args, _ctx| match args[0] {
                 Value::Handle(h) => Ok(Value::Handle(h)),
                 _ => Ok(Value::Unit),
@@ -3358,4 +3522,54 @@ mod tests {
         );
         assert!(NativeHost::new().registry().is_empty());
     }
+}
+
+/// The entries of the leaf natives. Each leaf implementation takes only the leaf capability
+/// (`&mut LeafCtx`); its entry is a trampoline with the plain native signature, so the host dispatches leaf and plain
+/// natives through the same `Impl::Function` arm (no extra dispatch arm on the call path). `LeafEntry`'s field is
+/// private to this module and the only constructor is the `leaf!` macro below, which type-checks its argument as a leaf
+/// implementation: outside this module a general function cannot be bound as a leaf.
+mod leaf_entries {
+    use super::collections as c;
+    use super::{ctx, NativeCtx, NativeFailure, NativeFn, Value};
+    #[allow(unused_imports)]
+    use super::{
+        error_message, error_new, error_omitted_count, error_secondary, error_secondary_count,
+    };
+
+    /// A leaf native's entry point (constructed only by `leaf!`).
+    #[derive(Clone, Copy)]
+    pub(super) struct LeafEntry(NativeFn);
+    impl LeafEntry {
+        pub(super) const fn entry(self) -> NativeFn {
+            self.0
+        }
+    }
+    macro_rules! leaf {
+        ($name:ident, $f:path) => {
+            pub(super) const $name: LeafEntry = {
+                fn entry(args: &[Value], cx: &mut NativeCtx<'_>) -> Result<Value, NativeFailure> {
+                    $f(args, &mut ctx::LeafCtx::new(cx))
+                }
+                LeafEntry(entry)
+            };
+        };
+    }
+    leaf!(ERROR, error_new);
+    leaf!(ERRORMESSAGE, error_message);
+    leaf!(ERRORSECONDARYCOUNT, error_secondary_count);
+    leaf!(ERRORSECONDARY, error_secondary);
+    leaf!(ERROROMITTEDCOUNT, error_omitted_count);
+    leaf!(LISTREMOVE, c::list_remove);
+    leaf!(LISTGET, c::list_get);
+    leaf!(LISTCLEAR, c::list_clear);
+    leaf!(LISTCLONE, c::list_clone);
+    leaf!(MAPGET, c::map_get);
+    leaf!(MAPINSERT, c::map_insert);
+    leaf!(MAPREMOVE, c::map_remove);
+    leaf!(MAPCLEAR, c::map_clear);
+    leaf!(MAPCLONE, c::map_clone);
+    leaf!(SETFROM, c::set_from);
+    leaf!(SETCLEAR, c::set_clear);
+    leaf!(SETCLONE, c::set_clone);
 }

@@ -129,6 +129,12 @@ pub(crate) fn discard_handle(h: Handle) {
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the slot indices destroyed by cascades on this thread, in destruction order.
+    pub(crate) static DESTROYED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// An object payload: what one heap slot holds.
 pub(crate) trait Payload: Sized {
     /// Payload bytes charged to the heap's byte budget (allocated capacity, not logical length).
@@ -737,6 +743,8 @@ impl<P: Payload> Heap<P> {
         self.slots[first].next_dying = NONE;
         while head != NONE {
             let cur = head as usize;
+            #[cfg(test)]
+            DESTROYED.with(|d| d.borrow_mut().push(cur as u32));
             head = self.slots[cur].next_dying;
             let payload = self.slots[cur]
                 .payload

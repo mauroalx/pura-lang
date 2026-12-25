@@ -134,6 +134,9 @@ impl ErrorObj {
 
 impl Drop for ErrorObj {
     /// Iterative destruction: uniquely owned secondaries are moved to a worklist instead of being dropped recursively.
+    // Available for inlining in every codegen unit, so the destruction chain's code does not depend on which codegen
+    // unit the partitioner assigns this function to.
+    #[inline]
     fn drop(&mut self) {
         let mut work: Vec<Rc<ErrorObj>> = std::mem::take(&mut self.secondaries);
         while let Some(e) = work.pop() {

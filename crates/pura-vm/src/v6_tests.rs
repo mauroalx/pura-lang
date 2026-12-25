@@ -1245,7 +1245,7 @@ fn the_vm_releases_the_slot_before_any_disposer_runs() {
         },
     );
     host.declare_params(&[("careless_unlock", &[pura_bytecode::ValTy::Handle(1)])]);
-    host.handles[1].disposer = careless as u32;
+    host.set_disposer(1, careless);
     const TOUCH: u32 = 14;
     let m = module(
         vec![func(
@@ -1301,7 +1301,7 @@ fn a_disposer_of_another_handle_type_releases_and_transfers_nothing() {
         },
     );
     host.declare_params(&[("careless_unlock", &[pura_bytecode::ValTy::Handle(LOCK_TY)])]);
-    host.handles[usize::from(LOCK_TY)].disposer = careless as u32;
+    host.set_disposer(LOCK_TY, careless);
     let m = module(vec![func("main", unit(), 1, vec![ret_unit()])], &[]);
     let reg = host.registry();
     let v = verify(&m, &reg).expect("verifies");
@@ -1424,8 +1424,8 @@ fn no_verified_execution_route_reaches_a_mismatched_disposal() {
         },
         |_args, _ctx| Ok(Value::Unit),
     );
-    other.handles[usize::from(FILE)].disposer = recorder as u32;
-    other.handles[usize::from(LOCK_TY)].disposer = CLOSE;
+    other.set_disposer(FILE, recorder);
+    other.set_disposer(LOCK_TY, CLOSE as usize);
     for (what, m, expect_ok) in [
         ("direct disposer call", &direct, true),
         ("CleanupRun of a disposal entry", &entry, true),

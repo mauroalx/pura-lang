@@ -89,7 +89,8 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
         return Err(format!("{program}: parse errors"));
     }
     let options = pura_sema::AnalysisOptions {
-        conformance_catalog: program.starts_with("conformance/resources/"),
+        conformance_catalog: program.starts_with("conformance/resources/")
+            || program.starts_with("fuzz/seeds/exec_programs/"),
     };
     let model = pura_sema::analyze_with_options(
         &parsed.program,
@@ -106,13 +107,40 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
     pura_bytecode::encode(&low.module).map_err(|e| format!("{program}: encode: {e:?}"))
 }
 
-/// The whole corpus, as `(seed file name, bytes)`: the compiled programs in [`PROGRAMS`] order, then the malformed
-/// and boundary families ([`malformed`]).
+/// Programs that reach the extension tier of the `exec` target on the conformance catalog with the collection
+/// natives (loops over collections, failures inside loops, ownership of collections, step budget inside a stretch).
+/// Compiled with the conformance catalog, written as `x_<file stem>.bc`. Each was first produced as an external
+/// corrective seed and is kept byte-identical to it (checked by the manifest).
+pub const EXEC_PROGRAMS: &[&str] = &[
+    "fuzz/seeds/exec_programs/budget_in_stretch.pr",
+    "fuzz/seeds/exec_programs/contained_list.pr",
+    "fuzz/seeds/exec_programs/contained_map_set.pr",
+    "fuzz/seeds/exec_programs/err_after_work.pr",
+    "fuzz/seeds/exec_programs/index_error_in_loop.pr",
+    "fuzz/seeds/exec_programs/loop_with_call.pr",
+    "fuzz/seeds/exec_programs/missing_key_in_loop.pr",
+    "fuzz/seeds/exec_programs/mutation_in_loop.pr",
+    "fuzz/seeds/exec_programs/nested_loops.pr",
+    "fuzz/seeds/exec_programs/own_list.pr",
+    "fuzz/seeds/exec_programs/own_map.pr",
+    "fuzz/seeds/exec_programs/probe_ext.pr",
+];
+
+/// Seed file name of an [`EXEC_PROGRAMS`] entry: `x_<file stem>.bc`.
+pub fn exec_seed_name(program: &str) -> String {
+    format!("x_{}", &seed_name(program)[3..])
+}
+
+/// The whole corpus, as `(seed file name, bytes)`: the compiled programs in [`PROGRAMS`] order, the extension-tier
+/// programs in [`EXEC_PROGRAMS`] order, then the malformed and boundary families ([`malformed`]).
 pub fn generate() -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut out: Vec<(String, Vec<u8>)> = PROGRAMS
         .iter()
         .map(|p| Ok((seed_name(p), compile_seed(p)?)))
         .collect::<Result<_, String>>()?;
+    for p in EXEC_PROGRAMS {
+        out.push((exec_seed_name(p), compile_seed(p)?));
+    }
     out.extend(malformed().into_iter().map(|(n, b, _)| (n, b)));
     out.extend(collections().into_iter().map(|(n, b, _)| (n, b)));
     Ok(out)

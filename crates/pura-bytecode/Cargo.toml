@@ -9,6 +9,8 @@ authors.workspace = true
 description = "Bytecode model, instruction set, and constant pool for the Pura-Lang M0 subset (no frontend dependency)."
 
 [dependencies]
+# The declarative native catalog (no dependency of its own): the registry of a catalog is derived from it.
+pura-natives = { path = "../pura-natives" }
 
 [lints]
 workspace = true

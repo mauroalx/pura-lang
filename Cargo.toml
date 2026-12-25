@@ -3,6 +3,7 @@
 resolver = "2"
 members = [
     "crates/pura-span",
+    "crates/pura-natives",
     "crates/pura-diagnostics",
     "crates/pura-ast",
     "crates/pura-lexer",

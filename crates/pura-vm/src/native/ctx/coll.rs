@@ -11,9 +11,10 @@
 use crate::collections::keys::KeyBudget;
 use crate::collections::table::{self, Inserted, MapEntry};
 use crate::collections::{list, CollError, Meter};
+use crate::limits::Limits;
 use crate::native::NativeFailure;
 use crate::rheap::{Handle as ObjHandle, Reservation};
-use crate::value::{HObj, Value};
+use crate::value::{HObj, Heap, Value};
 
 use super::NativeCtx;
 
@@ -51,22 +52,228 @@ pub(crate) enum Kind {
     Set,
 }
 
+/// The collection handle of an argument of kind `k` (verified; anything else is a contract or integrity fault).
+fn coll_handle<'v>(heap: &Heap, v: &'v Value, k: Kind) -> Result<&'v ObjHandle, NativeFailure> {
+    let Value::Obj(h) = v else {
+        return Err(NativeFailure::ArgumentContract);
+    };
+    let found = match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
+        HObj::List { .. } => Kind::List,
+        HObj::Map(_) => Kind::Map,
+        HObj::Set(_) => Kind::Set,
+        _ => return Err(NativeFailure::HeapIntegrity),
+    };
+    if found != k {
+        return Err(NativeFailure::HeapIntegrity);
+    }
+    Ok(h)
+}
+
+/// The collection members whose result is an inline `Bool` or `Unit` and that need nothing of the native context but
+/// the heap, the step counter and the limits. They have one implementation, [`member`], used by the registered native
+/// (through its context) and by the VM's load-time specialized call of the same native (no context): the same
+/// checks, charges and effects in the same order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Member {
+    ListPush = 0,
+    ListIsEmpty,
+    MapIsEmpty,
+    SetIsEmpty,
+    MapContainsKey,
+    SetInsert,
+    SetRemove,
+    SetContains,
+}
+
+impl Member {
+    /// The number of members (codes are `0..COUNT`).
+    pub(crate) const COUNT: u8 = 8;
+
+    /// The member with this code, if any. An exhaustive mapping checked at compile time against the discriminants
+    /// (see the assertion below): it cannot drift from the enum.
+    pub(crate) const fn from_code(c: u8) -> Option<Member> {
+        Some(match c {
+            0 => Member::ListPush,
+            1 => Member::ListIsEmpty,
+            2 => Member::MapIsEmpty,
+            3 => Member::SetIsEmpty,
+            4 => Member::MapContainsKey,
+            5 => Member::SetInsert,
+            6 => Member::SetRemove,
+            7 => Member::SetContains,
+            _ => return None,
+        })
+    }
+
+    /// The native of the catalog this member implements.
+    pub(crate) const fn native(self) -> pura_natives::Native {
+        use pura_natives::Native as N;
+        match self {
+            Member::ListPush => N::ListPush,
+            Member::ListIsEmpty => N::ListIsEmpty,
+            Member::MapIsEmpty => N::MapIsEmpty,
+            Member::SetIsEmpty => N::SetIsEmpty,
+            Member::MapContainsKey => N::MapContainsKey,
+            Member::SetInsert => N::SetInsert,
+            Member::SetRemove => N::SetRemove,
+            Member::SetContains => N::SetContains,
+        }
+    }
+
+    /// The catalog name of the native this member implements.
+    #[cfg(test)]
+    pub(crate) const fn name(self) -> &'static str {
+        self.native().name()
+    }
+
+    /// Its argument count (the receiver included).
+    pub(crate) const fn arity(self) -> u16 {
+        match self {
+            Member::ListIsEmpty | Member::MapIsEmpty | Member::SetIsEmpty => 1,
+            _ => 2,
+        }
+    }
+
+    /// The type of its result.
+    pub(crate) const fn result(self) -> pura_bytecode::ValTy {
+        match self {
+            Member::ListPush => pura_bytecode::ValTy::Unit,
+            _ => pura_bytecode::ValTy::Bool,
+        }
+    }
+}
+
+// Every code maps to the member whose discriminant it is, and nothing lies beyond `COUNT`.
+const _: () = {
+    let mut c = 0u8;
+    while c < Member::COUNT {
+        match Member::from_code(c) {
+            Some(m) => assert!(m as u8 == c),
+            None => panic!("a member code below COUNT has no member"),
+        }
+        c += 1;
+    }
+    assert!(Member::from_code(Member::COUNT).is_none());
+};
+
+// What a member's implementation assumes about its call is what the catalog declares for its native: the argument
+// count, and an inline `Bool` or `Unit` result. A catalog signature that disagrees does not compile.
+const _: () = {
+    use pura_natives::{Arity, Leaf, Pat, Signature};
+    let mut c = 0u8;
+    while c < Member::COUNT {
+        let Some(m) = Member::from_code(c) else {
+            panic!("a member code below COUNT has no member");
+        };
+        match m.native().arity() {
+            Arity::Exactly(n) => assert!(n == m.arity() && (n == 1 || n == 2)),
+            Arity::AtLeast(_) => panic!("a member has a fixed arity"),
+        }
+        let Signature::Generic { ret, .. } = m.native().signature() else {
+            panic!("a member's native is generic");
+        };
+        match (ret, m.result()) {
+            (Pat::Leaf(Leaf::Bool), pura_bytecode::ValTy::Bool)
+            | (Pat::Leaf(Leaf::Unit), pura_bytecode::ValTy::Unit) => {}
+            _ => panic!("a member's result is the catalog's"),
+        }
+        c += 1;
+    }
+};
+
+/// Executes `m` on `a` (the receiver) and `b` (the second argument; `Value::Unit` for a one-argument member).
+pub(crate) fn member(
+    m: Member,
+    heap: &mut Heap,
+    steps: &mut u64,
+    limits: &Limits,
+    a: &Value,
+    b: &Value,
+) -> Result<Value, NativeFailure> {
+    match m {
+        Member::ListPush => {
+            let h = coll_handle(heap, a, Kind::List)?;
+            let mut mt = Meter::start(steps, limits).map_err(fail)?;
+            let v = b.dup(heap).map_err(NativeFailure::from_heap)?;
+            list::push(heap, h, v, &mut mt).map_err(|(e, v)| {
+                v.release(heap);
+                fail(e)
+            })?;
+            Ok(Value::Unit)
+        }
+        Member::ListIsEmpty | Member::MapIsEmpty | Member::SetIsEmpty => {
+            let k = match m {
+                Member::ListIsEmpty => Kind::List,
+                Member::MapIsEmpty => Kind::Map,
+                _ => Kind::Set,
+            };
+            let h = coll_handle(heap, a, k)?;
+            Meter::start(steps, limits).map_err(fail)?;
+            let n = match k {
+                Kind::List => list::len(heap, h),
+                Kind::Map => table::body::<MapEntry>(heap, h).map(|t| t.live()),
+                Kind::Set => table::body::<Value>(heap, h).map(|t| t.live()),
+            }
+            .map_err(fail)?;
+            Ok(Value::Bool(n == 0))
+        }
+        Member::MapContainsKey => {
+            let h = coll_handle(heap, a, Kind::Map)?;
+            let mut kb = KeyBudget::new(limits.max_key_work);
+            let mut mt = Meter::start(steps, limits).map_err(fail)?;
+            table::contains::<MapEntry>(heap, h, b, &mut kb, &mut mt)
+                .map(Value::Bool)
+                .map_err(fail)
+        }
+        Member::SetInsert => {
+            let h = coll_handle(heap, a, Kind::Set)?;
+            let mut kb = KeyBudget::new(limits.max_key_work);
+            let mut mt = Meter::start(steps, limits).map_err(fail)?;
+            let key = b.dup(heap).map_err(NativeFailure::from_heap)?;
+            match table::insert::<Value>(heap, h, key, Value::Unit, &mut kb, &mut mt, None) {
+                Ok((Inserted::New, _)) => Ok(Value::Bool(true)),
+                Ok((Inserted::Present(_), _)) => Ok(Value::Bool(false)),
+                Err((e, x, y)) => {
+                    x.release(heap);
+                    y.release(heap);
+                    Err(fail(e))
+                }
+            }
+        }
+        Member::SetRemove => {
+            let h = coll_handle(heap, a, Kind::Set)?;
+            let mut kb = KeyBudget::new(limits.max_key_work);
+            let mut mt = Meter::start(steps, limits).map_err(fail)?;
+            let (out, _) =
+                table::remove::<Value>(heap, h, b, &mut kb, &mut mt, None).map_err(fail)?;
+            Ok(Value::Bool(out.is_some()))
+        }
+        Member::SetContains => {
+            let h = coll_handle(heap, a, Kind::Set)?;
+            let mut kb = KeyBudget::new(limits.max_key_work);
+            let mut mt = Meter::start(steps, limits).map_err(fail)?;
+            table::contains::<Value>(heap, h, b, &mut kb, &mut mt)
+                .map(Value::Bool)
+                .map_err(fail)
+        }
+    }
+}
+
 impl<'a> NativeCtx<'a> {
     /// The collection handle of an argument of kind `k`.
     fn coll<'v>(&self, v: &'v Value, k: Kind) -> Result<&'v ObjHandle, NativeFailure> {
-        let Value::Obj(h) = v else {
-            return Err(NativeFailure::ArgumentContract);
-        };
-        let found = match self.heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
-            HObj::List { .. } => Kind::List,
-            HObj::Map(_) => Kind::Map,
-            HObj::Set(_) => Kind::Set,
-            _ => return Err(NativeFailure::HeapIntegrity),
-        };
-        if found != k {
-            return Err(NativeFailure::HeapIntegrity);
-        }
-        Ok(h)
+        coll_handle(self.heap, v, k)
+    }
+
+    /// A member with one implementation shared with the VM's specialized call (see [`member`]).
+    pub(crate) fn member(
+        &mut self,
+        m: Member,
+        a: &Value,
+        b: &Value,
+    ) -> Result<Value, NativeFailure> {
+        member(m, self.heap, self.steps, self.limits, a, b)
     }
 
     fn key_budget(&self) -> KeyBudget {
@@ -124,16 +331,14 @@ impl<'a> NativeCtx<'a> {
     // ---- shared members ----------------------------------------------------------------------------------------
 
     /// `c.is_empty()`: one step.
+    #[cfg(test)]
     pub(crate) fn coll_is_empty(&mut self, c: &Value, k: Kind) -> Result<Value, NativeFailure> {
-        let h = self.coll(c, k)?;
-        Meter::start(&mut *self.steps, self.limits).map_err(fail)?;
-        let n = match k {
-            Kind::List => list::len(self.heap, h),
-            Kind::Map => table::body::<MapEntry>(self.heap, h).map(|t| t.live()),
-            Kind::Set => table::body::<Value>(self.heap, h).map(|t| t.live()),
-        }
-        .map_err(fail)?;
-        Ok(Value::Bool(n == 0))
+        let m = match k {
+            Kind::List => Member::ListIsEmpty,
+            Kind::Map => Member::MapIsEmpty,
+            Kind::Set => Member::SetIsEmpty,
+        };
+        self.member(m, c, &Value::Unit)
     }
 
     /// `c.clear()`: `1 + n` steps first; entries released after the collection is consistent.
@@ -163,18 +368,6 @@ impl<'a> NativeCtx<'a> {
     }
 
     // ---- List ---------------------------------------------------------------------------------------------------
-
-    /// `xs.push(x)`.
-    pub(crate) fn list_push(&mut self, xs: &Value, x: &Value) -> Result<Value, NativeFailure> {
-        let h = self.coll(xs, Kind::List)?;
-        let mut m = Meter::start(&mut *self.steps, self.limits).map_err(fail)?;
-        let v = x.dup(self.heap).map_err(NativeFailure::from_heap)?;
-        list::push(self.heap, h, v, &mut m).map_err(|(e, v)| {
-            v.release(self.heap);
-            fail(e)
-        })?;
-        Ok(Value::Unit)
-    }
 
     /// `xs.remove(i)`: the element, transferred to the caller; out of range is the controlled `IndexOutOfBounds`.
     pub(crate) fn list_remove(&mut self, xs: &Value, i: &Value) -> Result<Value, NativeFailure> {
@@ -215,20 +408,6 @@ impl<'a> NativeCtx<'a> {
             Some(v) => self.wrap(1, Some(v)),
             None => self.wrap(0, None),
         }
-    }
-
-    /// `m.contains_key(k)`.
-    pub(crate) fn map_contains_key(
-        &mut self,
-        mv: &Value,
-        k: &Value,
-    ) -> Result<Value, NativeFailure> {
-        let h = self.coll(mv, Kind::Map)?;
-        let mut kb = self.key_budget();
-        let mut m = Meter::start(&mut *self.steps, self.limits).map_err(fail)?;
-        table::contains::<MapEntry>(self.heap, h, k, &mut kb, &mut m)
-            .map(Value::Bool)
-            .map_err(fail)
     }
 
     /// `m.insert(k, v)`: the previous value (`Some`) or `None`; the result is reserved before the map changes.
@@ -285,43 +464,6 @@ impl<'a> NativeCtx<'a> {
     }
 
     // ---- Set ----------------------------------------------------------------------------------------------------
-
-    /// `s.insert(x)`: whether `x` was new.
-    pub(crate) fn set_insert(&mut self, sv: &Value, x: &Value) -> Result<Value, NativeFailure> {
-        let h = self.coll(sv, Kind::Set)?;
-        let mut kb = self.key_budget();
-        let mut m = Meter::start(&mut *self.steps, self.limits).map_err(fail)?;
-        let key = x.dup(self.heap).map_err(NativeFailure::from_heap)?;
-        match table::insert::<Value>(self.heap, h, key, Value::Unit, &mut kb, &mut m, None) {
-            Ok((Inserted::New, _)) => Ok(Value::Bool(true)),
-            Ok((Inserted::Present(_), _)) => Ok(Value::Bool(false)),
-            Err((e, a, b)) => {
-                a.release(self.heap);
-                b.release(self.heap);
-                Err(fail(e))
-            }
-        }
-    }
-
-    /// `s.remove(x)`: whether `x` was present.
-    pub(crate) fn set_remove(&mut self, sv: &Value, x: &Value) -> Result<Value, NativeFailure> {
-        let h = self.coll(sv, Kind::Set)?;
-        let mut kb = self.key_budget();
-        let mut m = Meter::start(&mut *self.steps, self.limits).map_err(fail)?;
-        let (out, _) =
-            table::remove::<Value>(self.heap, h, x, &mut kb, &mut m, None).map_err(fail)?;
-        Ok(Value::Bool(out.is_some()))
-    }
-
-    /// `s.contains(x)`.
-    pub(crate) fn set_contains(&mut self, sv: &Value, x: &Value) -> Result<Value, NativeFailure> {
-        let h = self.coll(sv, Kind::Set)?;
-        let mut kb = self.key_budget();
-        let mut m = Meter::start(&mut *self.steps, self.limits).map_err(fail)?;
-        table::contains::<Value>(self.heap, h, x, &mut kb, &mut m)
-            .map(Value::Bool)
-            .map_err(fail)
-    }
 
     /// `Set::from(xs)`: a new set of the list's elements in list order, the first occurrence kept.
     pub(crate) fn set_from(&mut self, xs: &Value) -> Result<Value, NativeFailure> {

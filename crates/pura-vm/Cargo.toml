@@ -15,9 +15,11 @@ shadow-evidence = []
 
 [dependencies]
 pura-bytecode = { path = "../pura-bytecode" }
+pura-natives = { path = "../pura-natives" }
 
 # Frontend crates are DEV-only: used to compile real programs for execution tests. The production
-# crate depends on pura-bytecode alone (verified by `cargo tree`), preserving VM independence.
+# crate depends only on pura-bytecode and the dependency-free native catalog pura-natives (verified by
+# `cargo tree`), preserving VM independence from the frontend.
 [dev-dependencies]
 pura-parser = { path = "../pura-parser" }
 pura-sema = { path = "../pura-sema" }

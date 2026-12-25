@@ -1,158 +1,51 @@
-//! The generic collection natives (format v8): the members of `List`, `Map` and `Set` that are not instructions, each
-//! with a parametric signature (its return type follows from its argument types and is declared at the call site) and
-//! implemented over the native context's collection operations. Registered by [`NativeHost::with_collections`],
-//! appended after a catalog's existing natives, so existing native indices are unchanged.
-
-use pura_bytecode::{CapabilityBits, CollCtor, NTy, ParamSig, ValTy};
+//! The generic collection natives (format v8) that are plain functions: the members of `List`, `Map` and `Set` that
+//! are neither instructions nor context-free members, each implemented over the native context's collection
+//! operations. Which native each function implements is stated once, in the binding of the native catalog.
 
 use super::ctx::CollKind;
-use super::{NativeFailure, NativeHost};
+use super::ctx::LeafCtx;
+use super::NativeFailure;
 use crate::value::Value;
 
-fn t() -> NTy {
-    NTy::TParam(0)
-}
-fn v() -> NTy {
-    NTy::TParam(1)
-}
-fn list(e: NTy) -> NTy {
-    NTy::Coll(CollCtor::List, vec![e])
-}
-fn map(k: NTy, v: NTy) -> NTy {
-    NTy::Coll(CollCtor::Map, vec![k, v])
-}
-fn set(e: NTy) -> NTy {
-    NTy::Coll(CollCtor::Set, vec![e])
-}
-fn leaf(v: ValTy) -> NTy {
-    NTy::Leaf(v)
-}
-fn opt(p: NTy) -> NTy {
-    NTy::Option(Box::new(p))
-}
-fn sig(tparams: Vec<CapabilityBits>, params: Vec<NTy>, ret: NTy) -> ParamSig {
-    ParamSig {
-        tparams,
-        params,
-        ret,
-    }
-}
+type R = Result<Value, NativeFailure>;
 
 fn arg(args: &[Value], i: usize) -> Result<&Value, NativeFailure> {
     args.get(i).ok_or(NativeFailure::ArgumentContract)
 }
 
-impl NativeHost {
-    /// Appends the generic collection natives (format v8) to this catalog. Their names are diagnostics only.
-    #[must_use]
-    pub fn with_collections(mut self) -> Self {
-        let any = || vec![CapabilityBits::empty()];
-        let hashable = || vec![CapabilityBits::HASHABLE];
-        let kv = || vec![CapabilityBits::HASHABLE, CapabilityBits::empty()];
-        let (int, bool_, unit) = (leaf(ValTy::Int), leaf(ValTy::Bool), leaf(ValTy::Unit));
-
-        self.push_param(
-            "List.push",
-            sig(any(), vec![list(t()), t()], unit.clone()),
-            |a, c| c.list_push(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "List.remove",
-            sig(any(), vec![list(t()), int.clone()], t()),
-            |a, c| c.list_remove(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "List.get",
-            sig(any(), vec![list(t()), int], opt(t())),
-            |a, c| c.list_get(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "List.is_empty",
-            sig(any(), vec![list(t())], bool_.clone()),
-            |a, c| c.coll_is_empty(arg(a, 0)?, CollKind::List),
-        );
-        self.push_param(
-            "List.clear",
-            sig(any(), vec![list(t())], unit.clone()),
-            |a, c| c.coll_clear(arg(a, 0)?, CollKind::List),
-        );
-        self.push_param(
-            "List.clone",
-            sig(any(), vec![list(t())], list(t())),
-            |a, c| c.coll_clone(arg(a, 0)?, CollKind::List),
-        );
-
-        self.push_param(
-            "Map.get",
-            sig(kv(), vec![map(t(), v()), t()], opt(v())),
-            |a, c| c.map_get(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "Map.insert",
-            sig(kv(), vec![map(t(), v()), t(), v()], opt(v())),
-            |a, c| c.map_insert(arg(a, 0)?, arg(a, 1)?, arg(a, 2)?),
-        );
-        self.push_param(
-            "Map.remove",
-            sig(kv(), vec![map(t(), v()), t()], opt(v())),
-            |a, c| c.map_remove(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "Map.contains_key",
-            sig(kv(), vec![map(t(), v()), t()], bool_.clone()),
-            |a, c| c.map_contains_key(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "Map.is_empty",
-            sig(kv(), vec![map(t(), v())], bool_.clone()),
-            |a, c| c.coll_is_empty(arg(a, 0)?, CollKind::Map),
-        );
-        self.push_param(
-            "Map.clear",
-            sig(kv(), vec![map(t(), v())], unit.clone()),
-            |a, c| c.coll_clear(arg(a, 0)?, CollKind::Map),
-        );
-        self.push_param(
-            "Map.clone",
-            sig(kv(), vec![map(t(), v())], map(t(), v())),
-            |a, c| c.coll_clone(arg(a, 0)?, CollKind::Map),
-        );
-
-        self.push_param(
-            "Set.insert",
-            sig(hashable(), vec![set(t()), t()], bool_.clone()),
-            |a, c| c.set_insert(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "Set.remove",
-            sig(hashable(), vec![set(t()), t()], bool_.clone()),
-            |a, c| c.set_remove(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "Set.contains",
-            sig(hashable(), vec![set(t()), t()], bool_.clone()),
-            |a, c| c.set_contains(arg(a, 0)?, arg(a, 1)?),
-        );
-        self.push_param(
-            "Set.from",
-            sig(hashable(), vec![list(t())], set(t())),
-            |a, c| c.set_from(arg(a, 0)?),
-        );
-        self.push_param(
-            "Set.is_empty",
-            sig(hashable(), vec![set(t())], bool_),
-            |a, c| c.coll_is_empty(arg(a, 0)?, CollKind::Set),
-        );
-        self.push_param(
-            "Set.clear",
-            sig(hashable(), vec![set(t())], unit),
-            |a, c| c.coll_clear(arg(a, 0)?, CollKind::Set),
-        );
-        self.push_param(
-            "Set.clone",
-            sig(hashable(), vec![set(t())], set(t())),
-            |a, c| c.coll_clone(arg(a, 0)?, CollKind::Set),
-        );
-        self
-    }
+pub(super) fn list_remove(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.list_remove(arg(a, 0)?, arg(a, 1)?)
+}
+pub(super) fn list_get(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.list_get(arg(a, 0)?, arg(a, 1)?)
+}
+pub(super) fn list_clear(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.coll_clear(arg(a, 0)?, CollKind::List)
+}
+pub(super) fn list_clone(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.coll_clone(arg(a, 0)?, CollKind::List)
+}
+pub(super) fn map_get(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.map_get(arg(a, 0)?, arg(a, 1)?)
+}
+pub(super) fn map_insert(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.map_insert(arg(a, 0)?, arg(a, 1)?, arg(a, 2)?)
+}
+pub(super) fn map_remove(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.map_remove(arg(a, 0)?, arg(a, 1)?)
+}
+pub(super) fn map_clear(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.coll_clear(arg(a, 0)?, CollKind::Map)
+}
+pub(super) fn map_clone(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.coll_clone(arg(a, 0)?, CollKind::Map)
+}
+pub(super) fn set_from(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.set_from(arg(a, 0)?)
+}
+pub(super) fn set_clear(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.coll_clear(arg(a, 0)?, CollKind::Set)
+}
+pub(super) fn set_clone(a: &[Value], c: &mut LeafCtx<'_, '_>) -> R {
+    c.coll_clone(arg(a, 0)?, CollKind::Set)
 }

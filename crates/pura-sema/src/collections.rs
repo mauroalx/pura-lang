@@ -12,39 +12,16 @@
 use pura_ast::{Expr, ForStmt, Ident, MapEntry, NodeId};
 use pura_span::Span;
 
-use crate::{codes, Analyzer, CollKind, EscapeKind, GenericBase, SymbolKind, Ty};
+use pura_natives::{Coll, Native, Pat, Signature};
 
-/// The collection members implemented by natives, in native-catalog order: the native index of member `k` is the
-/// catalog length plus `k` ([`crate::SemanticModel::coll_native_index`]). The runtime registers them in this order.
-pub const COLL_NATIVES: [&str; 20] = [
-    "List.push",
-    "List.remove",
-    "List.get",
-    "List.is_empty",
-    "List.clear",
-    "List.clone",
-    "Map.get",
-    "Map.insert",
-    "Map.remove",
-    "Map.contains_key",
-    "Map.is_empty",
-    "Map.clear",
-    "Map.clone",
-    "Set.insert",
-    "Set.remove",
-    "Set.contains",
-    "Set.from",
-    "Set.is_empty",
-    "Set.clear",
-    "Set.clone",
-];
+use crate::{codes, Analyzer, CollKind, EscapeKind, GenericBase, SymbolKind, Ty};
 
 /// A resolved collection operation (recorded by node for lowering).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollOp {
-    /// A member or associated function implemented by collection native `k` ([`COLL_NATIVES`]); a member's
-    /// receiver is the first argument.
-    Native(u16),
+    /// A member or associated function implemented by this native of the catalog; a member's receiver is the
+    /// first argument.
+    Native(Native),
     /// `c.len()`.
     Len,
     /// `w.upgrade()`.
@@ -94,24 +71,13 @@ pub struct ForLoop {
 /// The views: valid only as the whole iterable of a `for` header.
 const VIEWS: [&str; 4] = ["enumerate", "keys", "values", "entries"];
 
-/// The members of a collection kind, by name (instruction-backed and native-backed; views excluded).
-fn member_names(k: CollKind) -> &'static [&'static str] {
+/// The catalog's collection kind of `k` (a weak reference has no natives).
+fn native_coll(k: CollKind) -> Option<Coll> {
     match k {
-        CollKind::List => &["push", "remove", "get", "len", "is_empty", "clear", "clone"],
-        CollKind::Map => &[
-            "get",
-            "insert",
-            "remove",
-            "contains_key",
-            "len",
-            "is_empty",
-            "clear",
-            "clone",
-        ],
-        CollKind::Set => &[
-            "insert", "remove", "contains", "len", "is_empty", "clear", "clone",
-        ],
-        CollKind::Weak => &["upgrade"],
+        CollKind::List => Some(Coll::List),
+        CollKind::Map => Some(Coll::Map),
+        CollKind::Set => Some(Coll::Set),
+        CollKind::Weak => None,
     }
 }
 
@@ -503,53 +469,99 @@ impl Analyzer {
         name: &str,
         span: Span,
     ) -> Option<Member> {
-        let m = |params: Vec<Ty>, ret: Ty, op: CollOp, stores: bool| {
-            Some(Member {
-                params,
-                ret,
-                op,
-                stores,
-            })
-        };
-        let n = |k: u16| CollOp::Native(k);
+        // The instruction-backed members; every other member is a native of the catalog.
         match (k, name) {
-            (_, "len") if k != CollKind::Weak => m(vec![], Ty::Int, CollOp::Len, false),
-            (CollKind::List, "push") => m(vec![a[0]], Ty::Unit, n(0), true),
-            (CollKind::List, "remove") => m(vec![Ty::Int], a[0], n(1), false),
-            (CollKind::List, "get") => {
-                let r = self.option_of("get", a[0], span);
-                m(vec![Ty::Int], r, n(2), false)
-            }
-            (CollKind::List, "is_empty") => m(vec![], Ty::Bool, n(3), false),
-            (CollKind::List, "clear") => m(vec![], Ty::Unit, n(4), false),
-            (CollKind::List, "clone") => m(vec![], recv, n(5), false),
-            (CollKind::Map, "get") => {
-                let r = self.option_of("get", a[1], span);
-                m(vec![a[0]], r, n(6), false)
-            }
-            (CollKind::Map, "insert") => {
-                let r = self.option_of("insert", a[1], span);
-                m(vec![a[0], a[1]], r, n(7), true)
-            }
-            (CollKind::Map, "remove") => {
-                let r = self.option_of("remove", a[1], span);
-                m(vec![a[0]], r, n(8), false)
-            }
-            (CollKind::Map, "contains_key") => m(vec![a[0]], Ty::Bool, n(9), false),
-            (CollKind::Map, "is_empty") => m(vec![], Ty::Bool, n(10), false),
-            (CollKind::Map, "clear") => m(vec![], Ty::Unit, n(11), false),
-            (CollKind::Map, "clone") => m(vec![], recv, n(12), false),
-            (CollKind::Set, "insert") => m(vec![a[0]], Ty::Bool, n(13), true),
-            (CollKind::Set, "remove") => m(vec![a[0]], Ty::Bool, n(14), false),
-            (CollKind::Set, "contains") => m(vec![a[0]], Ty::Bool, n(15), false),
-            (CollKind::Set, "is_empty") => m(vec![], Ty::Bool, n(17), false),
-            (CollKind::Set, "clear") => m(vec![], Ty::Unit, n(18), false),
-            (CollKind::Set, "clone") => m(vec![], recv, n(19), false),
             (CollKind::Weak, "upgrade") => {
-                let r = self.option_of("upgrade", a[0], span);
-                m(vec![], r, CollOp::Upgrade, false)
+                let ret = self.option_of("upgrade", a[0], span);
+                return Some(Member {
+                    params: vec![],
+                    ret,
+                    op: CollOp::Upgrade,
+                    stores: false,
+                });
             }
-            _ => None,
+            (CollKind::Weak, _) => return None,
+            (_, "len") => {
+                return Some(Member {
+                    params: vec![],
+                    ret: Ty::Int,
+                    op: CollOp::Len,
+                    stores: false,
+                });
+            }
+            _ => {}
+        }
+        let (native, stores) = self.catalog.method(native_coll(k)?, name)?;
+        // A method's signature is generic, its first parameter is the receiver (the collection applied to the
+        // signature's type parameters in order, so they are the receiver's type arguments `a`), and no type
+        // parameter lies beyond them: the catalog is built only if that holds.
+        let Signature::Generic {
+            tparams,
+            params,
+            ret,
+        } = native.signature()
+        else {
+            return None;
+        };
+        let (receiver, rest) = params.split_first()?;
+        if tparams.len() != a.len() {
+            return None;
+        }
+        let mut tys = Vec::with_capacity(rest.len());
+        for p in rest {
+            tys.push(self.pattern_ty(p, receiver, a, recv, name, span)?);
+        }
+        let ret = self.pattern_ty(ret, receiver, a, recv, name, span)?;
+        Some(Member {
+            params: tys,
+            ret,
+            op: CollOp::Native(native),
+            stores,
+        })
+    }
+
+    /// The semantic type of pattern `p` of the signature of member `what`, whose receiver pattern is `receiver`, whose
+    /// type parameters are bound to `a` and whose receiver has type `recv`. `None` for a type parameter that is not
+    /// bound (never for a catalog method).
+    fn pattern_ty(
+        &mut self,
+        p: &Pat,
+        receiver: &Pat,
+        a: &[Ty],
+        recv: Ty,
+        what: &str,
+        span: Span,
+    ) -> Option<Ty> {
+        if p == receiver {
+            return Some(recv);
+        }
+        Some(match p {
+            Pat::Leaf(l) => self.native_leaf_ty(*l),
+            Pat::Param(i) => *a.get(usize::from(*i))?,
+            Pat::Coll(c, args) => {
+                let k = match c {
+                    Coll::List => CollKind::List,
+                    Coll::Map => CollKind::Map,
+                    Coll::Set => CollKind::Set,
+                };
+                let mut tys = Vec::with_capacity(args.len());
+                for x in *args {
+                    tys.push(self.pattern_ty(x, receiver, a, recv, what, span)?);
+                }
+                self.coll_ty(k, tys, span)
+            }
+            Pat::Option(x) => {
+                let t = self.pattern_ty(x, receiver, a, recv, what, span)?;
+                self.option_of(what, t, span)
+            }
+        })
+    }
+
+    /// Whether `name` is a member of collection kind `k` (instruction-backed or a native method; views excluded).
+    fn is_member_name(&self, k: CollKind, name: &str) -> bool {
+        match native_coll(k) {
+            None => name == "upgrade",
+            Some(c) => name == "len" || self.catalog.method(c, name).is_some(),
         }
     }
 
@@ -643,7 +655,7 @@ impl Analyzer {
             return Ty::Error;
         };
         let shown = self.ty_display(base_ty);
-        if member_names(k).contains(&field.name.as_str()) || VIEWS.contains(&field.name.as_str()) {
+        if self.is_member_name(k, &field.name) || VIEWS.contains(&field.name.as_str()) {
             self.error(
                 codes::MEMBER_WITHOUT_CALL,
                 format!(
@@ -696,10 +708,13 @@ impl Analyzer {
             );
             return Ty::Error;
         }
-        let op = match (k, variant.name.as_str()) {
-            (CollKind::List | CollKind::Map | CollKind::Set, "new") => CollOp::New,
-            (CollKind::Set, "of") => CollOp::Of,
-            (CollKind::Set, "from") => CollOp::Native(16),
+        // An associated function that is a native is resolved by the catalog. The typing below is written for
+        // `Set::from` (its type argument flows from the argument to the result), so no other one is accepted.
+        let native = native_coll(k).and_then(|c| self.catalog.associated(c, &variant.name));
+        let op = match (k, variant.name.as_str(), native) {
+            (CollKind::List | CollKind::Map | CollKind::Set, "new", _) => CollOp::New,
+            (CollKind::Set, "of", _) => CollOp::Of,
+            (_, _, Some(Native::SetFrom)) => CollOp::Native(Native::SetFrom),
             _ => {
                 for x in args {
                     self.infer_expr(x);

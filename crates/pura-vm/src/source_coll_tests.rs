@@ -406,3 +406,59 @@ fn collection_equality_has_exact_work_boundaries() {
     assert_eq!(crate::value::MAX_EQ_WORK, 1 << 20);
     assert_eq!(crate::limits::MAX_SUPPORTED_OPERATION_WORK, 1 << 26);
 }
+
+/// The extension tier runs `m[k]`, `xs[i]`, `xs[i] = v`, `len` (collection family) and the inline-result members
+/// (member family), and its observable behavior equals the general dispatch's: the exact minimal step budget (20776,
+/// the value an interpreter without the extension tier reports for this program), the refusal one step below, the
+/// output, and the family path counters (the operations really ran in the extension tier).
+#[test]
+fn the_extension_tier_runs_members_and_indexing_with_the_baseline_step_boundary() {
+    let src = "fn main() {\n    let xs: List<Int> = []\n    let m: Map<Int, Int> = [:]\n    let s: Set<Int> = Set::of()\n    var i = 0\n    var c = 0\n    while i < 300 {\n        xs.push(i)\n        m[i % 37] = i\n        if s.insert(i % 41) { c = c + 1 }\n        if m.contains_key(i % 53) { c = c + 2 }\n        if s.contains(i % 29) { c = c + 3 }\n        if s.remove(i % 31) { c = c + 5 }\n        if xs.is_empty() { c = c + 7 }\n        if m.is_empty() { c = c + 11 }\n        if s.is_empty() { c = c + 13 }\n        i = i + 1\n    }\n    print(c, xs.len(), m.len(), s.len())\n}\n";
+    let m = compile(src);
+    crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
+    let (r, out) = run(src);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(out, "2546 300 37 23\n");
+    let ran = crate::ext::EXECUTED.with(std::cell::Cell::get);
+    assert!(
+        ran[usize::from(crate::ext::FAM_COLL)] >= 300,
+        "collection family ran: {ran:?}"
+    );
+    assert!(
+        ran[usize::from(crate::ext::FAM_MEMBER)] >= 300 * 7,
+        "member family ran: {ran:?}"
+    );
+    assert_eq!(
+        threshold(&m, 1 << 40, |l, x| l.steps = finite(x)),
+        20776,
+        "the baseline's exact step boundary"
+    );
+    let l = Limits {
+        steps: finite(20775),
+        ..Limits::default()
+    };
+    let (r, _) = run_with(&m, &l);
+    assert!(
+        matches!(r, Err(VmError::StepBudgetExceeded { .. })),
+        "{r:?}"
+    );
+}
+
+/// Natives that share a signature are told apart by what they do: `Map.get` and `Map.remove` (key → `Option` of the
+/// value), and `Set.insert`, `Set.remove` and `Set.contains` (element → `Bool`). The catalog can only check that a
+/// native is bound to a function of the right shape; binding one of these to a sibling's function changes at least
+/// one line of this output, whichever two are exchanged.
+#[test]
+fn collection_natives_with_one_signature_are_distinguished_by_their_behaviour() {
+    let src = "fn show(o: Option<Int>) -> Int {\n    return match o {\n        Some(v) => v\n        None => -1\n    }\n}\n\
+fn main() {\n    let m: Map<Int, Int> = [1: 10, 2: 20]\n    print(show(m.get(1)), m.len())\n    print(show(m.get(1)), m.len())\n    \
+print(show(m.remove(1)), m.len())\n    print(show(m.remove(1)), m.len())\n    print(show(m.get(1)), m.len())\n    \
+let s: Set<Int> = Set::of()\n    print(s.contains(5), s.len())\n    print(s.insert(5), s.len())\n    print(s.insert(5), s.len())\n    \
+print(s.contains(5), s.len())\n    print(s.remove(5), s.len())\n    print(s.remove(5), s.len())\n    print(s.contains(5), s.len())\n}\n";
+    let (res, out) = run(src);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(
+        out,
+        "10 2\n10 2\n10 1\n-1 1\n-1 1\nfalse 0\ntrue 1\nfalse 1\ntrue 1\ntrue 0\nfalse 0\nfalse 0\n"
+    );
+}

@@ -49,6 +49,8 @@ fn raise(c: &CInstr) -> Option<Instr> {
             src,
             field_idx,
         },
+        // Produced only by `lower_fast` (extension tier), never by `lower`.
+        CInstr::Ext { .. } => return None,
         CInstr::SetField {
             target,
             field_idx,
@@ -93,6 +95,14 @@ fn raise(c: &CInstr) -> Option<Instr> {
         | CInstr::LoadIntK { .. }
         | CInstr::LoadIntKR { .. }
         | CInstr::MoveR { .. } => return None,
+        CInstr::NewRecK { dst, n, f, ty } => Instr::NewRecord {
+            dst: Reg(u32::from(dst)),
+            ty: TypeRef::Instance(ty),
+            field_regs: f[..usize::from(n)]
+                .iter()
+                .map(|r| Reg(u32::from(*r)))
+                .collect(),
+        },
         CInstr::General => return None,
     })
 }
@@ -330,9 +340,21 @@ fn lowering_preserves_every_operand_and_marks_the_rest_general() {
             }
         }
     }
+    // A `NewRecord` naming its type directly with at most four field registers below 2^16 is also represented.
+    let new_rec = samples()
+        .iter()
+        .filter(|i| {
+            matches!(i, Instr::NewRecord { dst, ty: TypeRef::Instance(_), field_regs }
+                if field_regs.len() <= 4 && dst.0 <= 0xFFFF && field_regs.iter().all(|r| r.0 <= 0xFFFF))
+        })
+        .count();
+    assert!(
+        new_rec >= 1,
+        "the samples include a representable NewRecord"
+    );
     assert_eq!(
         represented,
-        4 * 18,
+        4 * 18 + new_rec,
         "every represented sample at every extreme"
     );
     assert_eq!(std::mem::size_of::<CInstr>(), 16);
@@ -1113,4 +1135,259 @@ fn load_int_specialization_is_exact_at_the_i32_boundaries() {
     assert_eq!(as_k(&out[2]), None);
     assert_eq!(as_k(&out[3]), None);
     assert_eq!(as_k(&out[4]), Some(0));
+}
+
+/// A stream for the marking pass: `x` an extension operation, `s` a simple instruction, `c` a call, `g` an
+/// instruction of the general dispatch, `r` a return, and a digit `d` a jump to entry `d` (`J` after a digit: the
+/// fused compare-and-jump form).
+fn stream(spec: &str) -> Vec<CInstr> {
+    let r = Reg(0);
+    let mut out = Vec::new();
+    for ch in spec.chars() {
+        let entry = match ch {
+            'x' => CInstr::Ext {
+                label: ExtLabel::new(5).expect("a family id"),
+                op: 0,
+                x: 0,
+                a: r,
+                b: r,
+                c: r,
+            },
+            's' => CInstr::Move { dst: r, src: r },
+            'c' => CInstr::Call {
+                func: pura_bytecode::FuncIdx(0),
+                base: r,
+                argc: 0,
+                dst: r,
+            },
+            'f' => CInstr::CallFast {
+                func: pura_bytecode::FuncIdx(0),
+                nregs: 1,
+                base: 0,
+                argc: 0,
+                dst: 0,
+                residues: false,
+            },
+            'i' => CInstr::CallIndirect {
+                base: r,
+                argc: 0,
+                callee: r,
+            },
+            'g' => CInstr::General,
+            'r' => CInstr::Return { src: None },
+            'q' => CInstr::ReturnFast {
+                src: None,
+                refs: false,
+            },
+            'J' => {
+                let Some(CInstr::Jump { target }) = out.pop() else {
+                    panic!("`J` follows a digit");
+                };
+                CInstr::IntCmpJf {
+                    le: false,
+                    dst: 0,
+                    a: 0,
+                    b: 0,
+                    target: target.0,
+                }
+            }
+            d => CInstr::Jump {
+                target: CodeOffset(d.to_digit(10).expect("a digit")),
+            },
+        };
+        out.push(entry);
+    }
+    out
+}
+
+/// The entries the pass marked, as a string over the stream: `X` marked, `x` an unmarked extension operation, `.`
+/// anything else (which must be unchanged).
+fn marked(spec: &str) -> String {
+    let before = stream(spec);
+    let mut after = before.clone();
+    assert!(mark_contained_loops(&mut after, u64::MAX), "the pass ran");
+    assert_eq!(before.len(), after.len());
+    before
+        .iter()
+        .zip(&after)
+        .map(|(b, a)| match (*b, *a) {
+            (
+                CInstr::Ext {
+                    label: before,
+                    op,
+                    x,
+                    a,
+                    b,
+                    c,
+                },
+                CInstr::Ext {
+                    label,
+                    op: o2,
+                    x: x2,
+                    a: a2,
+                    b: b2,
+                    c: c2,
+                },
+            ) => {
+                assert!(!before.in_contained_loop());
+                assert_eq!(
+                    (label.family(), o2, x2, a2, b2, c2),
+                    (before.family(), op, x, a, b, c),
+                    "marking changes only the mark"
+                );
+                if label.in_contained_loop() {
+                    'X'
+                } else {
+                    'x'
+                }
+            }
+            _ => {
+                assert_eq!(b, a, "only extension operations change");
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// The marking rule at its boundaries: exactly the extension operations inside a backward jump's range that holds no
+/// call, return or general-dispatch instruction are marked; the entry just before the range and the jump's own
+/// position are the edges.
+#[test]
+fn only_the_extension_operations_of_contained_loops_are_marked() {
+    // No loop, a forward jump, an empty stream: nothing.
+    assert_eq!(marked(""), "");
+    assert_eq!(marked("xsx"), "x.x");
+    assert_eq!(marked("x3sxs"), "x..x.");
+    // A contained loop [1, 4]: its operations are marked, the ones before and after it are not.
+    assert_eq!(marked("xsxx1x"), "x.XX.x");
+    // The range's first entry is inside it; a leaving entry one position before the range does not matter.
+    assert_eq!(marked("cxs1"), ".X..");
+    assert_eq!(marked("xcs0"), "x...");
+    // Each form that leaves the simple loop, anywhere in the range, keeps the loop unmarked.
+    for leave in ['c', 'f', 'i', 'g', 'r', 'q'] {
+        assert_eq!(
+            marked(&format!("x{leave}x0")),
+            "x.x.",
+            "first/middle: {leave}"
+        );
+        assert_eq!(
+            marked(&format!("{leave}xx0")),
+            ".xx.",
+            "at the target: {leave}"
+        );
+        assert_eq!(
+            marked(&format!("xx{leave}0")),
+            "xx..",
+            "just before the jump: {leave}"
+        );
+    }
+    // The fused compare-and-jump closes a loop like a jump.
+    assert_eq!(marked("sxs1J"), ".X..");
+    // A jump to itself is a range of one entry (the jump): nothing to mark, nothing else touched.
+    assert_eq!(marked("x1x"), "x.x");
+    // Nested: a contained inner loop [2, 4] inside an outer loop [0, 7] that calls.
+    assert_eq!(marked("xsxs2cx0"), "x.X...x.");
+    // Nested, both contained: the union.
+    assert_eq!(marked("xsxs2sx0x"), "X.X...X.x");
+    // Overlapping contained ranges [0, 3] and [2, 5]: the union; and two ranges from one target: the widest.
+    assert_eq!(marked("xsx0x2x"), "X.X.X.x");
+    assert_eq!(marked("xs0x0x"), "X..X.x");
+    // A contained loop after a calling loop, and the reverse.
+    assert_eq!(marked("xc0xs3"), "x..X..");
+    assert_eq!(marked("xs0xc3"), "X..x..");
+}
+
+/// The seam's extremes mark nothing and everything, whatever the loops are.
+#[test]
+fn the_marking_seam_marks_nothing_or_everything() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MARKING.with(|c| c.set(Marking::Loops));
+        }
+    }
+    let _reset = Reset;
+    MARKING.with(|c| c.set(Marking::Never));
+    assert_eq!(marked("xsxx1xcx"), "x.xx.x.x");
+    MARKING.with(|c| c.set(Marking::Always));
+    assert_eq!(marked("xsxx1xcx"), "X.XX.X.X");
+}
+
+/// The label keeps the family beside the mark at both ends of the id range and refuses an id that would collide with
+/// the mark.
+#[test]
+fn an_extension_label_keeps_its_family_beside_the_mark() {
+    for family in [0u8, 1, 126, 127] {
+        let mut l = ExtLabel::new(family).expect("fits");
+        assert_eq!((l.family(), l.in_contained_loop()), (family, false));
+        l.mark();
+        assert_eq!((l.family(), l.in_contained_loop()), (family, true));
+        l.mark();
+        assert_eq!((l.family(), l.in_contained_loop()), (family, true));
+    }
+    for family in [128u8, 129, 255] {
+        assert_eq!(ExtLabel::new(family), None);
+    }
+}
+
+/// The marking pass's temporary stays inside the decoded-byte room it is given, at the exact boundary: with 4 bytes
+/// per entry of room the loop is marked; with one byte less, and with none, the pass reports that it did not run and
+/// the stream is untouched (every operation then runs alone). A stream without an extension operation needs no
+/// temporary, so it "runs" with no room at all.
+#[test]
+fn the_marking_temporary_fits_the_decoded_byte_room_or_nothing_is_marked() {
+    let spec = "xsxx1x";
+    let need = 4 * spec.len() as u64;
+    let run = |room: u64| {
+        let before = stream(spec);
+        let mut after = before.clone();
+        let ran = mark_contained_loops(&mut after, room);
+        (ran, after != before)
+    };
+    assert_eq!(run(need), (true, true), "exactly enough room");
+    assert_eq!(run(need + 1), (true, true));
+    assert_eq!(run(u64::MAX), (true, true));
+    assert_eq!(
+        run(need - 1),
+        (false, false),
+        "one byte short: nothing is marked"
+    );
+    assert_eq!(run(1), (false, false));
+    assert_eq!(run(0), (false, false));
+    let mut plain = stream("ss0");
+    assert!(
+        mark_contained_loops(&mut plain, 0),
+        "no extension operation: no temporary"
+    );
+    assert_eq!(plain, stream("ss0"));
+}
+
+/// The `NewRecK` form at its boundaries — field count 0, 4 (represented) and 5 (general); registers 0xFFFF
+/// (represented) and 0x10000 (general, destination and field); an open type (general).
+#[test]
+fn new_record_lowering_boundaries() {
+    let rec = |dst: u32, ty: TypeRef, regs: Vec<u32>| Instr::NewRecord {
+        dst: Reg(dst),
+        ty,
+        field_regs: regs.into_iter().map(Reg).collect(),
+    };
+    let inst = TypeRef::Instance(u32::MAX);
+    for i in [
+        rec(0, inst, vec![]),
+        rec(0xFFFF, inst, vec![0xFFFF, 0, 1, 0xFFFE]),
+        rec(3, TypeRef::Instance(0), vec![7]),
+    ] {
+        let c = lower(&i);
+        assert!(matches!(c, CInstr::NewRecK { .. }), "{i:?}");
+        assert_eq!(raise(&c), Some(i.clone()), "round trip of {i:?}");
+    }
+    for i in [
+        rec(0, inst, vec![1, 2, 3, 4, 5]),
+        rec(0x1_0000, inst, vec![1]),
+        rec(0, inst, vec![1, 0x1_0000]),
+        rec(0, TypeRef::Open(0), vec![1]),
+    ] {
+        assert!(matches!(lower(&i), CInstr::General), "{i:?} stays general");
+    }
+    assert_eq!(std::mem::size_of::<CInstr>(), 16);
 }

@@ -29,6 +29,7 @@ use pura_ast::{
     Pattern, Program, Stmt, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
+use pura_natives::{Bound, Catalog, HandleType, Leaf, Native, Ret, Signature};
 use pura_span::{SourceFile, Span};
 
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
@@ -38,7 +39,7 @@ mod collections;
 mod defs;
 mod ff;
 pub mod generics;
-pub use collections::{CollOp, ForLoop, IterKind, COLL_NATIVES};
+pub use collections::{CollOp, ForLoop, IterKind};
 pub use defs::{EnumDef, GenericEnumDef, GenericRecordDef, MemberIndex, RecordDef};
 #[cfg(test)]
 mod a5_sema_tests;
@@ -850,149 +851,6 @@ struct FuncSig {
     ret: Ty,
 }
 
-/// A leaf type of a native contract: module-independent (no composite or function identity).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NativeLeaf {
-    Int,
-    Str,
-    Unit,
-    /// The prelude `Error`.
-    Error,
-    /// The handle type with this catalog id.
-    Handle(u16),
-}
-
-/// The return contract of a native: a leaf, or the prelude `Option`/`Result` applied to leaves.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NativeReturn {
-    Leaf(NativeLeaf),
-    Option(NativeLeaf),
-    Result(NativeLeaf, NativeLeaf),
-}
-
-/// One entry of the native catalog (RFC-0019): the single source of the native contracts semantic analysis checks
-/// calls against. The table order is the native **identity** order shared with the VM host (a mismatch is detected
-/// by the cross-layer agreement test and, at run time, by the registry comparison).
-#[derive(Clone, Copy, Debug)]
-pub struct NativeDef {
-    pub name: &'static str,
-    /// Fixed parameter types, checked positionally.
-    pub params: &'static [NativeLeaf],
-    /// When true, the native also accepts any number of trailing *printable* arguments (`print`, MILESTONE_0 §9).
-    pub variadic_printable: bool,
-    pub ret: NativeReturn,
-    /// A test-only native, present only in the conformance catalog.
-    pub conformance_only: bool,
-}
-
-/// A handle type of the native catalog: its source name, its disposer native and whether disposal can fail.
-#[derive(Clone, Copy, Debug)]
-pub struct HandleTypeDef {
-    pub name: &'static str,
-    pub disposer: &'static str,
-    pub fallible: bool,
-}
-
-const fn native(
-    name: &'static str,
-    params: &'static [NativeLeaf],
-    ret: NativeReturn,
-    conformance_only: bool,
-) -> NativeDef {
-    NativeDef {
-        name,
-        params,
-        variadic_printable: false,
-        ret,
-        conformance_only,
-    }
-}
-
-/// The native catalog, in identity order: the language natives, then the conformance-only resource natives.
-const NATIVES: &[NativeDef] = {
-    use NativeLeaf as L;
-    use NativeReturn as R;
-    &[
-        // `print(...)`: variadic over printable types, returns `Unit` (MILESTONE_0 §9).
-        NativeDef {
-            name: "print",
-            params: &[],
-            variadic_printable: true,
-            ret: R::Leaf(L::Unit),
-            conformance_only: false,
-        },
-        native("error", &[L::Str], R::Leaf(L::Error), false),
-        native("error_message", &[L::Error], R::Leaf(L::Str), false),
-        native("error_secondary_count", &[L::Error], R::Leaf(L::Int), false),
-        native(
-            "error_secondary",
-            &[L::Error, L::Int],
-            R::Option(L::Error),
-            false,
-        ),
-        native("error_omitted_count", &[L::Error], R::Leaf(L::Int), false),
-        native(
-            "test_open",
-            &[L::Str],
-            R::Result(L::Handle(0), L::Error),
-            true,
-        ),
-        native("test_open_opt", &[L::Str], R::Option(L::Handle(0)), true),
-        native("test_open_raw", &[L::Str], R::Leaf(L::Handle(0)), true),
-        native(
-            "test_write",
-            &[L::Handle(0), L::Str],
-            R::Result(L::Unit, L::Error),
-            true,
-        ),
-        native(
-            "test_close",
-            &[L::Handle(0)],
-            R::Result(L::Unit, L::Error),
-            true,
-        ),
-        native("test_lock", &[L::Str], R::Leaf(L::Handle(1)), true),
-        native("test_unlock", &[L::Handle(1)], R::Leaf(L::Unit), true),
-        native("test_lock_opt", &[L::Str], R::Option(L::Handle(1)), true),
-        native("test_touch", &[L::Handle(1)], R::Leaf(L::Unit), true),
-    ]
-};
-
-/// The conformance-only handle-type catalog, in id order.
-const HANDLE_TYPES: &[HandleTypeDef] = &[
-    HandleTypeDef {
-        name: "TestFile",
-        disposer: "test_close",
-        fallible: true,
-    },
-    HandleTypeDef {
-        name: "TestLock",
-        disposer: "test_unlock",
-        fallible: false,
-    },
-];
-
-/// The native catalog semantic analysis uses: the language natives, plus the conformance-only natives when
-/// `conformance` is set. Identity order (a native's position is its identity).
-#[must_use]
-pub fn native_catalog(conformance: bool) -> Vec<NativeDef> {
-    NATIVES
-        .iter()
-        .filter(|n| conformance || !n.conformance_only)
-        .copied()
-        .collect()
-}
-
-/// The handle-type catalog semantic analysis uses (empty unless `conformance` is set), in id order.
-#[must_use]
-pub fn handle_catalog(conformance: bool) -> Vec<HandleTypeDef> {
-    if conformance {
-        HANDLE_TYPES.to_vec()
-    } else {
-        Vec::new()
-    }
-}
-
 /// Options of a semantic analysis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnalysisOptions {
@@ -1068,12 +926,23 @@ pub struct FuncInfo {
     pub decl_span: Span,
 }
 
-/// A resolved native function identity and its return contract (the VM host holds the implementation).
-#[derive(Clone, Debug)]
+/// A free native of the active catalog as the analyser types it: its identity and its plain signature, taken from
+/// the catalog when it is registered.
+#[derive(Clone, Copy)]
+struct FreeNative {
+    id: NativeId,
+    params: &'static [Leaf],
+    /// The bound of the arguments after the declared ones, when the native is variadic.
+    rest: Option<Bound>,
+    ret: Ret,
+}
+
+/// A resolved native function identity (the VM host holds the implementation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeInfo {
     pub id: NativeId,
-    pub name: String,
-    pub ret: NativeReturn,
+    /// The native's key in the native catalog (its name, signature and execution class are the catalog's).
+    pub native: Native,
 }
 
 /// What a call resolves to: a Pura function or a native function. The compiler lowers each
@@ -1120,8 +989,8 @@ pub struct SemanticModel {
     coll_ops: HashMap<NodeId, CollOp>,
     /// A5: the iteration of each `for` statement, by node.
     for_loops: HashMap<NodeId, ForLoop>,
-    /// A5: the native index of the first collection member native ([`COLL_NATIVES`] follow the catalog in order).
-    coll_native_base: u32,
+    /// The native catalog the program was analysed against (a native's index is its position in this catalog).
+    catalog: Catalog,
     /// Closure literals (by literal node): captures, self binding, signature and escape sites.
     closures: HashMap<NodeId, ClosureInfo>,
     /// The `var` bindings captured by some closure: each is stored in a cell from its declaration.
@@ -1133,7 +1002,6 @@ pub struct SemanticModel {
     func_decls: HashMap<NodeId, FuncId>,
     symbols: Vec<SymbolInfo>,
     functions: Vec<FuncInfo>,
-    natives: Vec<NativeInfo>,
     scopes: Vec<ScopeInfo>,
     /// Record type definitions, in declaration order (index = `Ty::Record(index)`). Lowering turns
     /// these into the bytecode type-definition section (A1.1).
@@ -1291,9 +1159,12 @@ impl SemanticModel {
     pub fn function(&self, id: FuncId) -> &FuncInfo {
         &self.functions[id.0 as usize]
     }
+    /// The native with identity `id` in the catalog the program was analysed against, or `None`.
     #[must_use]
-    pub fn native(&self, id: NativeId) -> &NativeInfo {
-        &self.natives[id.0 as usize]
+    pub fn native(&self, id: NativeId) -> Option<NativeInfo> {
+        self.catalog
+            .native_at(id.0)
+            .map(|native| NativeInfo { id, native })
     }
     /// All symbols, ordered by `SymbolId` (deterministic).
     #[must_use]
@@ -1352,10 +1223,17 @@ impl SemanticModel {
         self.for_loops.get(&id).copied()
     }
 
-    /// The native index of collection member native `k` (an index into [`COLL_NATIVES`]).
+    /// The native catalog the program was analysed against.
     #[must_use]
-    pub fn coll_native_index(&self, k: u16) -> u32 {
-        self.coll_native_base + u32::from(k)
+    pub fn native_catalog(&self) -> Catalog {
+        self.catalog
+    }
+
+    /// The index of `native` in the catalog the program was analysed against (the identifier a native call
+    /// instruction carries), or `None` when that catalog does not have it.
+    #[must_use]
+    pub fn native_index(&self, native: Native) -> Option<u32> {
+        self.catalog.index_of(native)
     }
 
     /// The collection constructor and type arguments of the closed type `ty`, if it is a collection or weak type
@@ -1589,13 +1467,12 @@ struct Analyzer {
     diags: Diagnostics,
     functions: names::NameMap<Rc<FuncSig>>,
     func_ids: names::NameMap<FuncId>,
-    native_ids: HashMap<String, NativeId>,
+    /// The free natives of the active catalog, by source name (built from the catalog when it is registered).
+    native_ids: HashMap<&'static str, FreeNative>,
     /// The analysis options (the native catalog in use).
     options: AnalysisOptions,
-    /// The active native catalog, in identity order.
-    catalog: Vec<NativeDef>,
-    /// The active handle-type catalog, in id order.
-    handle_types: Vec<HandleTypeDef>,
+    /// The active native catalog: the one authority for natives and handle types.
+    catalog: Catalog,
     /// Expressions in a position where a resource value is allowed (a `using` initializer, or a borrow argument
     /// reading a resource binding for a parameter of exactly its handle type). A static property of each node.
     resource_ok: std::collections::HashSet<NodeId>,
@@ -1963,8 +1840,7 @@ impl Analyzer {
             func_ids: names::NameMap::default(),
             native_ids: HashMap::new(),
             options: AnalysisOptions::default(),
-            catalog: Vec::new(),
-            handle_types: Vec::new(),
+            catalog: Catalog::EMPTY,
             resource_ok: std::collections::HashSet::new(),
             inst_res: Vec::new(),
             func_res: Vec::new(),
@@ -2079,41 +1955,65 @@ impl Analyzer {
             .push(Diagnostic::warning(Category::Semantic, code, msg, span));
     }
 
-    /// Registers the active native catalog as identities in the model (identity = catalog position) and its
-    /// handle types. Replaces any previous registration (the catalog is chosen by the analysis options).
+    /// Registers the active native catalog (chosen by the analysis options) and its free natives by name, each with
+    /// its index in the catalog. Replaces any previous registration.
+    ///
+    /// A free native is registered only when the analyser can type it: its signature is plain and every handle type
+    /// it names belongs to the catalog. Any other free native stays unknown to programs (a call of it is an unknown
+    /// function), never typed loosely.
     fn register_natives(&mut self) {
-        self.catalog = native_catalog(self.options.conformance_catalog);
-        self.model.coll_native_base = self.catalog.len() as u32;
-        self.handle_types = handle_catalog(self.options.conformance_catalog);
-        self.model.natives.clear();
+        self.catalog = Catalog::language(self.options.conformance_catalog);
+        self.model.catalog = self.catalog;
         self.native_ids.clear();
-        for (i, d) in self.catalog.iter().enumerate() {
-            let id = NativeId(i as u32);
-            self.model.natives.push(NativeInfo {
-                id,
-                name: d.name.to_string(),
-                ret: d.ret,
-            });
-            self.native_ids.insert(d.name.to_string(), id);
+        for native in self.catalog.functions() {
+            let (Some(index), Signature::Plain { params, rest, ret }) =
+                (self.catalog.index_of(native), native.signature())
+            else {
+                continue;
+            };
+            let known = |l: &Leaf| match l {
+                Leaf::Handle(h) => self.catalog.handle_id(*h).is_some(),
+                _ => true,
+            };
+            let ret_known = match ret {
+                Ret::Val(a) | Ret::Option(a) => known(a),
+                Ret::Result(a, b) => known(a) && known(b),
+            };
+            if !params.iter().all(known) || !ret_known {
+                continue;
+            }
+            self.native_ids.insert(
+                native.name(),
+                FreeNative {
+                    id: NativeId(index),
+                    params,
+                    rest: *rest,
+                    ret: *ret,
+                },
+            );
         }
     }
 
-    /// The catalog contract of the native named `name`, if the active catalog has one.
-    fn native_def(&self, name: &str) -> Option<NativeDef> {
-        self.native_ids
-            .get(name)
-            .and_then(|id| self.catalog.get(id.0 as usize))
-            .copied()
+    /// The free native named `name`, if the active catalog has one.
+    fn native_def(&self, name: &str) -> Option<FreeNative> {
+        self.native_ids.get(name).copied()
+    }
+
+    /// The semantic type of handle type `h` of the active catalog. The error type when the catalog does not have it,
+    /// which no registered native reaches (see [`Analyzer::register_natives`]).
+    fn handle_ty(&self, h: HandleType) -> Ty {
+        self.catalog.handle_id(h).map_or(Ty::Error, Ty::Handle)
     }
 
     /// The semantic type of a native leaf.
-    fn native_leaf_ty(leaf: NativeLeaf) -> Ty {
+    fn native_leaf_ty(&self, leaf: Leaf) -> Ty {
         match leaf {
-            NativeLeaf::Int => Ty::Int,
-            NativeLeaf::Str => Ty::Str,
-            NativeLeaf::Unit => Ty::Unit,
-            NativeLeaf::Error => Ty::ErrorValue,
-            NativeLeaf::Handle(id) => Ty::Handle(id),
+            Leaf::Int => Ty::Int,
+            Leaf::Bool => Ty::Bool,
+            Leaf::Str => Ty::Str,
+            Leaf::Unit => Ty::Unit,
+            Leaf::Error => Ty::ErrorValue,
+            Leaf::Handle(h) => self.handle_ty(h),
         }
     }
 
@@ -2129,13 +2029,13 @@ impl Analyzer {
 
     /// The semantic return type of a native call: a leaf, or the prelude `Option`/`Result` instance (interned, so it
     /// is emitted). When the program shadows the needed prelude enum the native cannot be used: reported at `span`.
-    fn native_ret_ty(&mut self, name: &str, ret: NativeReturn, span: Span) -> Ty {
+    fn native_ret_ty(&mut self, name: &str, ret: Ret, span: Span) -> Ty {
         let (enum_name, args) = match ret {
-            NativeReturn::Leaf(l) => return Self::native_leaf_ty(l),
-            NativeReturn::Option(a) => ("Option", vec![Self::native_leaf_ty(a)]),
-            NativeReturn::Result(a, b) => (
+            Ret::Val(l) => return self.native_leaf_ty(l),
+            Ret::Option(a) => ("Option", vec![self.native_leaf_ty(a)]),
+            Ret::Result(a, b) => (
                 "Result",
-                vec![Self::native_leaf_ty(a), Self::native_leaf_ty(b)],
+                vec![self.native_leaf_ty(a), self.native_leaf_ty(b)],
             ),
         };
         let Some(g) = self.prelude_geid(enum_name) else {
@@ -4738,9 +4638,9 @@ impl Analyzer {
                 } else if other == "Error" && !self.error_shadowed {
                     // The prelude error type (A3); a user type of that name shadows it (above).
                     Ty::ErrorValue
-                } else if let Some(h) = self.handle_types.iter().position(|h| h.name == other) {
+                } else if let Some(h) = self.catalog.handle_type_named(other) {
                     // A handle type of the active native catalog (conformance only in A3).
-                    Ty::Handle(h as u16)
+                    self.handle_ty(h)
                 } else {
                     if !self.name_failure(other, t.span, Ns::Type) {
                         self.error(
@@ -5583,6 +5483,17 @@ impl Analyzer {
     fn ty_is_printable(&mut self, ty: Ty) -> bool {
         self.ty_capabilities(ty)
             .contains(crate::identity::Capability::Printable)
+    }
+
+    /// Whether `ty` has the capability a native catalog bound requires.
+    fn ty_has_bound(&mut self, ty: Ty, bound: Bound) -> bool {
+        match bound {
+            Bound::Any => true,
+            Bound::Printable => self.ty_is_printable(ty),
+            Bound::Hashable => self
+                .ty_capabilities(ty)
+                .contains(crate::identity::Capability::Hashable),
+        }
     }
 
     fn ty_is_comparable(&mut self, ty: Ty) -> bool {
@@ -6515,10 +6426,13 @@ impl Analyzer {
         let Some(Callable::Native(nid)) = self.model.calls.get(id) else {
             return None;
         };
-        match (self.catalog.get(nid.0 as usize)?.ret, tried) {
-            (NativeReturn::Leaf(NativeLeaf::Handle(h)), false)
-            | (NativeReturn::Result(NativeLeaf::Handle(h), NativeLeaf::Error), true)
-            | (NativeReturn::Option(NativeLeaf::Handle(h)), true) => Some(h),
+        let Signature::Plain { ret, .. } = self.model.native(*nid)?.native.signature() else {
+            return None;
+        };
+        match (*ret, tried) {
+            (Ret::Val(Leaf::Handle(h)), false)
+            | (Ret::Result(Leaf::Handle(h), Leaf::Error), true)
+            | (Ret::Option(Leaf::Handle(h)), true) => self.catalog.handle_id(h),
             _ => None,
         }
     }
@@ -6540,9 +6454,9 @@ impl Analyzer {
         match handle {
             Some(h) => {
                 let fallible = self
-                    .handle_types
-                    .get(h as usize)
-                    .is_some_and(|d| d.fallible);
+                    .catalog
+                    .handle_type_at(h)
+                    .is_some_and(|d| d.def().fallible);
                 if fallible
                     && self.current_ret != Ty::Error
                     && !self.is_result_with_error(self.current_ret)
@@ -7797,8 +7711,8 @@ impl Analyzer {
                 Some(n) => r.push(n),
                 None => r.push(&format!("<type parameter {k}>")),
             },
-            Ty::Handle(h) => match self.handle_types.get(h as usize) {
-                Some(d) => r.push(d.name),
+            Ty::Handle(h) => match self.catalog.handle_type_at(h) {
+                Some(d) => r.push(d.def().name),
                 None => r.push("handle"),
             },
             other => r.push(other.name()),
@@ -9137,7 +9051,7 @@ impl Analyzer {
                 self.native_def(&callee.name).map_or_else(Vec::new, |d| {
                     d.params
                         .iter()
-                        .map(|l| matches!(l, NativeLeaf::Handle(_)))
+                        .map(|l| matches!(l, Leaf::Handle(_)))
                         .collect()
                 })
             } else {
@@ -9273,10 +9187,10 @@ impl Analyzer {
             return Ty::Error;
         }
         if let Some(sig) = self.native_def(&callee.name) {
-            let uses_error = |l: &NativeLeaf| *l == NativeLeaf::Error;
+            let uses_error = |l: &Leaf| *l == Leaf::Error;
             let ret_uses_error = match sig.ret {
-                NativeReturn::Leaf(a) | NativeReturn::Option(a) => uses_error(&a),
-                NativeReturn::Result(a, b) => uses_error(&a) || uses_error(&b),
+                Ret::Val(a) | Ret::Option(a) => uses_error(&a),
+                Ret::Result(a, b) => uses_error(&a) || uses_error(&b),
             };
             if self.error_shadowed && (sig.params.iter().any(uses_error) || ret_uses_error) {
                 self.error(
@@ -9290,7 +9204,7 @@ impl Analyzer {
                 return Ty::Error;
             }
             self.check_native_call(&callee.name, &sig, args, &arg_tys);
-            let nid = self.native_ids[callee.name.as_str()];
+            let nid = sig.id;
             self.model.calls.insert(call_id, Callable::Native(nid));
             self.model.calls.insert(callee.id, Callable::Native(nid));
             return self.native_ret_ty(&callee.name, sig.ret, callee.span);
@@ -9468,12 +9382,12 @@ impl Analyzer {
         self.subst_field(&ret, &targs, Span::point(0))
     }
 
-    /// Checks a call against a native-builtin signature (the one place native argument rules
-    /// live). Fixed parameters are checked positionally; a variadic-printable builtin then
-    /// accepts any number of trailing printable arguments.
-    fn check_native_call(&mut self, name: &str, sig: &NativeDef, args: &[Expr], arg_tys: &[Ty]) {
+    /// Checks a call against a free native's signature (the one place native argument rules
+    /// live). Declared parameters are checked positionally; a variadic native then accepts any
+    /// number of trailing arguments that have its bound (`print`: printable).
+    fn check_native_call(&mut self, name: &str, sig: &FreeNative, args: &[Expr], arg_tys: &[Ty]) {
         let fixed = sig.params.len();
-        let arity_ok = if sig.variadic_printable {
+        let arity_ok = if sig.rest.is_some() {
             arg_tys.len() >= fixed
         } else {
             arg_tys.len() == fixed
@@ -9483,11 +9397,7 @@ impl Analyzer {
                 codes::ARITY,
                 format!(
                     "native `{name}` expects {}{} argument(s), found {}",
-                    if sig.variadic_printable {
-                        "at least "
-                    } else {
-                        ""
-                    },
+                    if sig.rest.is_some() { "at least " } else { "" },
                     fixed,
                     arg_tys.len()
                 ),
@@ -9496,7 +9406,7 @@ impl Analyzer {
             return;
         }
         for (i, leaf) in sig.params.iter().enumerate() {
-            let expected = &Self::native_leaf_ty(*leaf);
+            let expected = &self.native_leaf_ty(*leaf);
             let got = arg_tys[i];
             if *expected != Ty::Error && got != Ty::Error && *expected != got {
                 self.error(
@@ -9511,9 +9421,9 @@ impl Analyzer {
                 );
             }
         }
-        if sig.variadic_printable {
+        if let Some(bound) = sig.rest {
             for (i, got) in arg_tys.iter().enumerate().skip(fixed) {
-                if *got != Ty::Error && !self.ty_is_printable(*got) {
+                if *got != Ty::Error && !self.ty_has_bound(*got, bound) {
                     self.error(
                         codes::ARG_TYPE,
                         format!(

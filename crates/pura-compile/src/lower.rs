@@ -2285,11 +2285,13 @@ impl<'a> Lowerer<'a> {
     fn lower_coll_native(
         &mut self,
         id: pura_ast::NodeId,
-        k: u16,
+        native: pura_natives::Native,
         recv: Option<&Expr>,
         args: &[Expr],
         span: Span,
     ) -> Option<Reg> {
+        // The native's index in the catalog the program was analysed against (a lowering failure if it has none).
+        let index = self.model.native_index(native)?;
         let ret_ty = self.model.expr_type(id)?;
         let ret = self.value_type_ref(ret_ty)?;
         let all: Vec<&Expr> = recv.into_iter().chain(args.iter()).collect();
@@ -2305,7 +2307,7 @@ impl<'a> Lowerer<'a> {
         let dst = self.alloc_temp();
         self.emit(
             Instr::CallNativeT {
-                native: NativeIdx(self.model.coll_native_index(k)),
+                native: NativeIdx(index),
                 base: Reg(base),
                 argc,
                 dst,

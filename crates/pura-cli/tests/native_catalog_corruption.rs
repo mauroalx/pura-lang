@@ -1,0 +1,316 @@
+//! What happens to a native catalog that disagrees with the host a module runs on. A host is built only from the
+//! declarative catalog, so a host cannot disagree with its own catalog; what can still be presented is a module
+//! verified against **another** registry. Each case below alters the registry of a catalog in one way and checks that
+//! the run is refused before execution with the exact error (`NativeRegistryMismatch`), or that the registry is
+//! refused by the verifier (`NativeCatalogMalformed`) — and names the one alteration the registry cannot see.
+
+use pura_bytecode::{
+    verify, BytecodeModule, FunctionChunk, HandleTypeSig, Instr, NativeRegistry, NativeSig,
+    ParamSig, PrimTy, TypeExpr, ValTy, VerifyError,
+};
+use pura_natives::{Catalog, Native};
+use pura_vm::{run, Limits, NativeHost, VmError};
+
+fn trivial_module() -> BytecodeModule {
+    let mut f = FunctionChunk::new("main", 0);
+    f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
+    f.num_registers = 1;
+    f.code = vec![Instr::Return { src: None }];
+    let mut m = BytecodeModule::new();
+    m.functions.push(f);
+    m
+}
+
+type Row = (NativeSig, Vec<ValTy>, Option<ParamSig>);
+
+/// The contracts of `reg`, one row per native, and its handle types.
+fn rows(reg: &NativeRegistry) -> (Vec<Row>, Vec<HandleTypeSig>) {
+    let rows = (0..reg.len())
+        .map(|i| {
+            (
+                *reg.get(i).unwrap(),
+                reg.param_types(i).unwrap().to_vec(),
+                reg.param_sig(i).cloned(),
+            )
+        })
+        .collect();
+    let handles = (0..reg.handle_type_count())
+        .map(|id| *reg.handle_type(id as u16).unwrap())
+        .collect();
+    (rows, handles)
+}
+
+fn registry(rows: Vec<Row>, handles: Vec<HandleTypeSig>) -> NativeRegistry {
+    let (mut sigs, mut params, mut psigs) = (Vec::new(), Vec::new(), Vec::new());
+    for (s, p, ps) in rows {
+        sigs.push(s);
+        params.push(p);
+        psigs.push(ps);
+    }
+    NativeRegistry::from_parts(sigs, handles)
+        .with_param_types(params)
+        .with_param_sigs(psigs)
+}
+
+/// How an altered registry is refused.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// By the verifier's catalog check, before any module is examined.
+    Malformed,
+    /// By the host, before execution: the module was verified against other contracts.
+    Mismatch,
+}
+
+/// The refusal of the trivial module verified against `reg` and run on `host`; `None` when it runs.
+fn refusal(reg: &NativeRegistry, host: &NativeHost) -> Option<Refused> {
+    match verify(&trivial_module(), reg) {
+        Err(VerifyError::NativeCatalogMalformed { .. }) => Some(Refused::Malformed),
+        Err(e) => panic!("unexpected verification error: {e:?}"),
+        Ok(_) => match run_against(reg, host) {
+            Ok(()) => None,
+            Err(VmError::NativeRegistryMismatch) => Some(Refused::Mismatch),
+            Err(e) => panic!("unexpected run error: {e:?}"),
+        },
+    }
+}
+
+/// Runs the trivial module, verified against `reg`, on `host`.
+fn run_against(reg: &NativeRegistry, host: &NativeHost) -> Result<(), VmError> {
+    let m = trivial_module();
+    let v = verify(&m, reg).expect("the altered registry is well-formed");
+    let mut out = Vec::new();
+    let r = run(&v, host, &mut out, &Limits::default()).map(|_| ());
+    assert!(out.is_empty(), "nothing is written by a refused run");
+    r
+}
+
+fn at(c: Catalog, n: Native) -> usize {
+    c.index_of(n).unwrap() as usize
+}
+
+/// How a registry of `c` whose natives are shifted by one index is refused.
+fn shifted(c: Catalog) -> Refused {
+    if c.handle_type_count() > 0 {
+        Refused::Malformed
+    } else {
+        Refused::Mismatch
+    }
+}
+
+const HOSTS: [Catalog; 4] = [
+    Catalog::STANDARD,
+    Catalog::CONFORMANCE,
+    Catalog::STANDARD.with_collections(),
+    Catalog::CONFORMANCE.with_collections(),
+];
+
+/// The unaltered registry, rebuilt from its rows, is the host's: the cases below fail because of their alteration.
+#[test]
+fn the_rebuilt_registry_of_a_catalog_runs_on_its_host() {
+    for c in HOSTS {
+        let host = NativeHost::of_catalog(c);
+        let (r, h) = rows(host.registry_ref());
+        let same = registry(r, h);
+        assert_eq!(&same, host.registry_ref());
+        assert_eq!(run_against(&same, &host), Ok(()), "{c:?}");
+    }
+}
+
+#[test]
+fn a_missing_entry_is_refused() {
+    for c in HOSTS {
+        let host = NativeHost::of_catalog(c);
+        // The last native removed (the limit minus one), and the first.
+        let (mut r, h) = rows(host.registry_ref());
+        r.pop();
+        // A handle type's disposer may now be out of range only if it was the last native: it is not.
+        assert_eq!(
+            run_against(&registry(r, h), &host),
+            Err(VmError::NativeRegistryMismatch),
+            "{c:?}"
+        );
+        // The first native removed: every later index shifts. With handle types, their disposers now name
+        // natives of another shape, which the verifier's catalog check refuses first.
+        let (mut r, h) = rows(host.registry_ref());
+        r.remove(0);
+        assert_eq!(refusal(&registry(r, h), &host), Some(shifted(c)), "{c:?}");
+    }
+}
+
+#[test]
+fn a_duplicated_entry_is_refused() {
+    for c in HOSTS {
+        let host = NativeHost::of_catalog(c);
+        // The last native listed twice (the limit plus one), and the first native listed twice.
+        let (mut r, h) = rows(host.registry_ref());
+        r.push(r.last().unwrap().clone());
+        assert_eq!(
+            run_against(&registry(r, h), &host),
+            Err(VmError::NativeRegistryMismatch),
+            "{c:?}"
+        );
+        let (mut r, h) = rows(host.registry_ref());
+        r.insert(0, r[0].clone());
+        assert_eq!(refusal(&registry(r, h), &host), Some(shifted(c)), "{c:?}");
+    }
+}
+
+/// Two natives of different contracts exchanged: refused. (`error` returns `Error`, `error_message` a `String`.)
+#[test]
+fn reordered_entries_of_different_contracts_are_refused() {
+    for c in HOSTS {
+        let host = NativeHost::of_catalog(c);
+        let (mut r, h) = rows(host.registry_ref());
+        r.swap(at(c, Native::Error), at(c, Native::ErrorMessage));
+        assert_eq!(
+            run_against(&registry(r, h), &host),
+            Err(VmError::NativeRegistryMismatch),
+            "{c:?}"
+        );
+    }
+    // Two collection natives of different parametric signatures.
+    let c = Catalog::language(false);
+    let host = NativeHost::of_catalog(c);
+    let (mut r, h) = rows(host.registry_ref());
+    r.swap(at(c, Native::ListPush), at(c, Native::ListGet));
+    assert_eq!(
+        run_against(&registry(r, h), &host),
+        Err(VmError::NativeRegistryMismatch)
+    );
+}
+
+/// A contract of the same shape with one different fact: a type-parameter bound, a result leaf, a parameter leaf,
+/// the variadic bound, a handle type's disposer or fallibility. Each is refused.
+#[test]
+fn a_wrong_signature_of_the_same_shape_is_refused() {
+    use pura_bytecode::{CapabilityBits, NTy, NativeRet};
+    let c = Catalog::language(true);
+    let host = NativeHost::of_catalog(c);
+    let altered = |f: &dyn Fn(&mut Vec<Row>, &mut Vec<HandleTypeSig>)| {
+        let (mut r, mut h) = rows(host.registry_ref());
+        f(&mut r, &mut h);
+        registry(r, h)
+    };
+    let cases: Vec<(&str, NativeRegistry)> = vec![
+        (
+            "Set.insert without its Hashable bound",
+            altered(&|r, _| {
+                r[at(c, Native::SetInsert)].2.as_mut().unwrap().tparams[0] =
+                    CapabilityBits::empty();
+            }),
+        ),
+        (
+            "Set.contains returning Unit",
+            altered(&|r, _| {
+                r[at(c, Native::SetContains)].2.as_mut().unwrap().ret = NTy::Leaf(ValTy::Unit);
+            }),
+        ),
+        (
+            "List.remove indexed by Bool",
+            altered(&|r, _| {
+                r[at(c, Native::ListRemove)].2.as_mut().unwrap().params[1] = NTy::Leaf(ValTy::Bool);
+            }),
+        ),
+        (
+            "error_message returning Int",
+            altered(&|r, _| {
+                r[at(c, Native::ErrorMessage)].0.ret = NativeRet::Val(ValTy::Int);
+            }),
+        ),
+        (
+            "error taking an Int",
+            altered(&|r, _| r[at(c, Native::Error)].1 = vec![ValTy::Int]),
+        ),
+        (
+            "print without the Printable bound",
+            altered(&|r, _| r[at(c, Native::Print)].0.arg_caps = CapabilityBits::empty()),
+        ),
+        (
+            "the two handle types exchanged",
+            altered(&|_, h| h.swap(0, 1)),
+        ),
+    ];
+    for (what, reg) in &cases[..6] {
+        assert_ne!(reg, host.registry_ref(), "{what}");
+        assert_eq!(
+            run_against(reg, &host),
+            Err(VmError::NativeRegistryMismatch),
+            "{what}"
+        );
+    }
+    // Exchanged handle types: each disposer no longer takes its own handle type, which the verifier's catalog check
+    // refuses before any module is examined.
+    let (what, reg) = &cases[6];
+    assert!(
+        matches!(
+            verify(&trivial_module(), reg),
+            Err(VerifyError::NativeCatalogMalformed { .. })
+        ),
+        "{what}"
+    );
+}
+
+/// A handle type whose declared fallibility is not its disposer's is refused by the verifier's catalog check, and a
+/// handle type whose disposer is another native of the same shape is refused by the host.
+#[test]
+fn a_wrong_handle_type_is_refused() {
+    let c = Catalog::CONFORMANCE;
+    let host = NativeHost::of_catalog(c);
+    let (r, mut h) = rows(host.registry_ref());
+    h[1].fallible = true;
+    assert!(matches!(
+        verify(&trivial_module(), &registry(r, h)),
+        Err(VerifyError::NativeCatalogMalformed { .. })
+    ));
+    // `test_touch` has the shape of `test_unlock` (one `TestLock`, returns `Unit`): a well-formed catalog that names
+    // it as the disposer is not the host's.
+    let (r, mut h) = rows(host.registry_ref());
+    assert_eq!(h[1].disposer as usize, at(c, Native::TestUnlock));
+    h[1].disposer = c.index_of(Native::TestTouch).unwrap();
+    assert_eq!(
+        run_against(&registry(r, h), &host),
+        Err(VmError::NativeRegistryMismatch)
+    );
+}
+
+/// A module verified for one catalog does not run on the host of another: standard against conformance, with
+/// against without the collection natives, in both directions.
+#[test]
+fn a_module_verified_for_another_catalog_is_refused() {
+    for a in HOSTS {
+        for b in HOSTS {
+            let host = NativeHost::of_catalog(b);
+            let reg = NativeRegistry::of_catalog(a);
+            let expected = if a == b {
+                Ok(())
+            } else {
+                Err(VmError::NativeRegistryMismatch)
+            };
+            assert_eq!(run_against(&reg, &host), expected, "{a:?} on {b:?}");
+        }
+    }
+}
+
+/// What a registry cannot see: natives of one contract exchanged (`Set.insert`/`Set.remove`, `Map.get`/`Map.remove`,
+/// `error_secondary_count`/`error_omitted_count`). The registries are equal, so nothing can be refused — which is
+/// why no layer orders natives or binds implementations by position: the order is the declarative catalog's, each
+/// layer selects by key, and the names at each index are frozen (see `native_catalog_frozen.rs`).
+#[test]
+fn natives_of_one_contract_are_indistinguishable_in_a_registry() {
+    let c = Catalog::language(false);
+    let host = NativeHost::of_catalog(c);
+    for (x, y) in [
+        (Native::SetInsert, Native::SetRemove),
+        (Native::SetRemove, Native::SetContains),
+        (Native::MapGet, Native::MapRemove),
+        (Native::ErrorSecondaryCount, Native::ErrorOmittedCount),
+    ] {
+        let (mut r, h) = rows(host.registry_ref());
+        r.swap(at(c, x), at(c, y));
+        assert_eq!(&registry(r, h), host.registry_ref(), "{x:?} {y:?}");
+        // The host's own order is the catalog's: each name is at its key's index.
+        assert_eq!(host.name(at(c, x)), Some(x.name()));
+        assert_eq!(host.name(at(c, y)), Some(y.name()));
+        assert_ne!(x.name(), y.name());
+    }
+}

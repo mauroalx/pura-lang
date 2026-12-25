@@ -1,0 +1,288 @@
+//! The registry of a native catalog: the contracts the verifier checks native calls against, derived from the
+//! declarative catalog (`pura_natives`). Nothing about a native is written here; this module only translates the
+//! catalog's vocabulary into the verifier's (`NativeSig`, `ParamSig`, `HandleTypeSig`), native by native, in the
+//! catalog's index order.
+
+use pura_natives::{Arity, Bound, Catalog, Coll, HandleType, Leaf, Native, Pat, Ret, Signature};
+
+use crate::verify::{
+    HandleTypeSig, NTy, NativeArity, NativeRegistry, NativeRet, NativeSig, ParamSig, ValTy,
+};
+use crate::{CapabilityBits, CollCtor};
+
+fn caps(b: Bound) -> CapabilityBits {
+    match b {
+        Bound::Any => CapabilityBits::empty(),
+        Bound::Hashable => CapabilityBits::HASHABLE,
+        Bound::Printable => CapabilityBits::PRINTABLE,
+    }
+}
+
+fn ctor(c: Coll) -> CollCtor {
+    match c {
+        Coll::List => CollCtor::List,
+        Coll::Map => CollCtor::Map,
+        Coll::Set => CollCtor::Set,
+    }
+}
+
+/// The id of `h` in `catalog`.
+///
+/// # Panics
+/// Never for a native of `catalog`: a native names only handle types of its own group (checked when the catalog
+/// crate is built), and a catalog that has a group has that group's handle types.
+fn handle_id(catalog: Catalog, h: HandleType) -> u16 {
+    catalog
+        .handle_id(h)
+        .expect("a catalog has the handle types its natives name")
+}
+
+fn leaf(catalog: Catalog, l: Leaf) -> ValTy {
+    match l {
+        Leaf::Int => ValTy::Int,
+        Leaf::Bool => ValTy::Bool,
+        Leaf::Str => ValTy::Str,
+        Leaf::Unit => ValTy::Unit,
+        Leaf::Error => ValTy::Error,
+        Leaf::Handle(h) => ValTy::Handle(handle_id(catalog, h)),
+    }
+}
+
+fn pattern(catalog: Catalog, p: &Pat) -> NTy {
+    match p {
+        Pat::Leaf(l) => NTy::Leaf(leaf(catalog, *l)),
+        Pat::Param(i) => NTy::TParam(*i),
+        Pat::Coll(c, args) => {
+            NTy::Coll(ctor(*c), args.iter().map(|a| pattern(catalog, a)).collect())
+        }
+        Pat::Option(a) => NTy::Option(Box::new(pattern(catalog, a))),
+    }
+}
+
+fn arity(native: Native) -> NativeArity {
+    match native.arity() {
+        Arity::Exactly(n) => NativeArity::Fixed(n),
+        Arity::AtLeast(n) => NativeArity::AtLeast(n),
+    }
+}
+
+impl NativeRegistry {
+    /// The registry of `catalog`: one contract per native, at the native's index in the catalog, and the catalog's
+    /// handle types with their disposers' indices. Two calls with one catalog return equal registries.
+    #[must_use]
+    pub fn of_catalog(catalog: Catalog) -> NativeRegistry {
+        let n = catalog.len();
+        let mut sigs = Vec::with_capacity(n);
+        let mut params = Vec::with_capacity(n);
+        let mut param_sigs = Vec::with_capacity(n);
+        for native in catalog.natives() {
+            match native.signature() {
+                Signature::Plain {
+                    params: ps,
+                    rest,
+                    ret,
+                } => {
+                    sigs.push(NativeSig {
+                        arity: arity(native),
+                        ret: match *ret {
+                            Ret::Val(a) => NativeRet::Val(leaf(catalog, a)),
+                            Ret::Option(a) => NativeRet::Option(leaf(catalog, a)),
+                            Ret::Result(a, b) => {
+                                NativeRet::Result(leaf(catalog, a), leaf(catalog, b))
+                            }
+                        },
+                        // An argument of an abstract (generic) static type must statically have the bound.
+                        arg_caps: rest.map_or(CapabilityBits::empty(), caps),
+                    });
+                    params.push(ps.iter().map(|l| leaf(catalog, *l)).collect());
+                    param_sigs.push(None);
+                }
+                Signature::Generic {
+                    tparams,
+                    params: ps,
+                    ret,
+                } => {
+                    sigs.push(NativeSig {
+                        arity: arity(native),
+                        // The result is the call site's declared type; this leaf is never used (an ordinary call
+                        // of a generic native is rejected).
+                        ret: NativeRet::Val(ValTy::Unit),
+                        arg_caps: CapabilityBits::empty(),
+                    });
+                    params.push(Vec::new());
+                    param_sigs.push(Some(ParamSig {
+                        tparams: tparams.iter().map(|b| caps(*b)).collect(),
+                        params: ps.iter().map(|p| pattern(catalog, p)).collect(),
+                        ret: pattern(catalog, ret),
+                    }));
+                }
+            }
+        }
+        let handles = catalog
+            .handle_types()
+            .map(|h| {
+                let def = h.def();
+                HandleTypeSig {
+                    // A handle type's disposer belongs to the type's group (checked when the catalog crate is
+                    // built), so the catalog that has the type has the disposer.
+                    disposer: catalog
+                        .index_of(def.disposer)
+                        .expect("a catalog has the disposers of its handle types"),
+                    fallible: def.fallible,
+                }
+            })
+            .collect();
+        NativeRegistry::from_parts(sigs, handles)
+            .with_param_types(params)
+            .with_param_sigs(param_sigs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{verify, BytecodeModule, FunctionChunk, Instr, PrimTy, TypeExpr};
+
+    const CATALOGS: [Catalog; 8] = [
+        Catalog::EMPTY,
+        Catalog::PRINT,
+        Catalog::STANDARD,
+        Catalog::CONFORMANCE,
+        Catalog::EMPTY.with_collections(),
+        Catalog::PRINT.with_collections(),
+        Catalog::STANDARD.with_collections(),
+        Catalog::CONFORMANCE.with_collections(),
+    ];
+
+    fn trivial_module() -> BytecodeModule {
+        let mut f = FunctionChunk::new("main", 0);
+        f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
+        f.num_registers = 1;
+        f.code = vec![Instr::Return { src: None }];
+        let mut m = BytecodeModule::new();
+        m.functions.push(f);
+        m
+    }
+
+    /// Every catalog's registry has one contract per native and passes the verifier's own catalog check.
+    #[test]
+    fn the_registry_of_every_catalog_is_well_formed() {
+        for c in CATALOGS {
+            let reg = NativeRegistry::of_catalog(c);
+            assert_eq!(reg.len(), c.len(), "{c:?}");
+            assert_eq!(reg.handle_type_count(), c.handle_type_count(), "{c:?}");
+            assert!(verify(&trivial_module(), &reg).is_ok(), "{c:?}");
+            assert_eq!(reg, NativeRegistry::of_catalog(c));
+        }
+    }
+
+    /// Distinct catalogs have distinct registries: a registry equal to a catalog's registry identifies the catalog.
+    #[test]
+    fn distinct_catalogs_have_distinct_registries() {
+        for (i, a) in CATALOGS.iter().enumerate() {
+            for b in &CATALOGS[i + 1..] {
+                assert_ne!(
+                    NativeRegistry::of_catalog(*a),
+                    NativeRegistry::of_catalog(*b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    /// The translation, native by native, against contracts written here by hand.
+    #[test]
+    fn the_contracts_are_the_catalogs() {
+        let c = Catalog::CONFORMANCE.with_collections();
+        let reg = NativeRegistry::of_catalog(c);
+        let at = |n: Native| c.index_of(n).unwrap() as usize;
+        let fixed = |n: u16, ret: NativeRet| NativeSig {
+            arity: NativeArity::Fixed(n),
+            ret,
+            arg_caps: CapabilityBits::empty(),
+        };
+        // `print`: variadic, each argument printable, no declared parameter.
+        assert_eq!(
+            reg.get(at(Native::Print)),
+            Some(&NativeSig {
+                arity: NativeArity::AtLeast(0),
+                ret: NativeRet::Val(ValTy::Unit),
+                arg_caps: CapabilityBits::PRINTABLE,
+            })
+        );
+        assert_eq!(reg.param_types(at(Native::Print)), Some(&[][..]));
+        assert!(reg.param_sig(at(Native::Print)).is_none());
+        // A plain native with an `Option` result and two parameters.
+        assert_eq!(
+            reg.get(at(Native::ErrorSecondary)),
+            Some(&fixed(2, NativeRet::Option(ValTy::Error)))
+        );
+        assert_eq!(
+            reg.param_types(at(Native::ErrorSecondary)),
+            Some(&[ValTy::Error, ValTy::Int][..])
+        );
+        // Handle types are stated by their id in the catalog.
+        assert_eq!(
+            reg.get(at(Native::TestOpen)),
+            Some(&fixed(1, NativeRet::Result(ValTy::Handle(0), ValTy::Error)))
+        );
+        assert_eq!(
+            reg.param_types(at(Native::TestUnlock)),
+            Some(&[ValTy::Handle(1)][..])
+        );
+        assert_eq!(
+            reg.handle_type(0),
+            Some(&HandleTypeSig {
+                disposer: 10,
+                fallible: true
+            })
+        );
+        assert_eq!(
+            reg.handle_type(1),
+            Some(&HandleTypeSig {
+                disposer: 12,
+                fallible: false
+            })
+        );
+        assert_eq!(reg.handle_type(2), None);
+        // A generic native: its parametric signature, and the placeholder contract of the ordinary call.
+        let t = || NTy::TParam(0);
+        let v = || NTy::TParam(1);
+        let map = || NTy::Coll(CollCtor::Map, vec![t(), v()]);
+        assert_eq!(
+            reg.param_sig(at(Native::MapInsert)),
+            Some(&ParamSig {
+                tparams: vec![CapabilityBits::HASHABLE, CapabilityBits::empty()],
+                params: vec![map(), t(), v()],
+                ret: NTy::Option(Box::new(v())),
+            })
+        );
+        assert_eq!(
+            reg.get(at(Native::MapInsert)),
+            Some(&fixed(3, NativeRet::Val(ValTy::Unit)))
+        );
+        assert_eq!(reg.param_types(at(Native::MapInsert)), Some(&[][..]));
+        assert_eq!(
+            reg.param_sig(at(Native::SetFrom)),
+            Some(&ParamSig {
+                tparams: vec![CapabilityBits::HASHABLE],
+                params: vec![NTy::Coll(CollCtor::List, vec![t()])],
+                ret: NTy::Coll(CollCtor::Set, vec![t()]),
+            })
+        );
+        assert_eq!(
+            reg.param_sig(at(Native::ListPush)),
+            Some(&ParamSig {
+                tparams: vec![CapabilityBits::empty()],
+                params: vec![NTy::Coll(CollCtor::List, vec![t()]), t()],
+                ret: NTy::Leaf(ValTy::Unit),
+            })
+        );
+        // Without the collection natives no parametric signature is listed (the canonical form).
+        let plain = NativeRegistry::of_catalog(Catalog::CONFORMANCE);
+        for i in 0..plain.len() {
+            assert!(plain.param_sig(i).is_none());
+        }
+        assert_eq!(NativeRegistry::of_catalog(Catalog::EMPTY).len(), 0);
+    }
+}

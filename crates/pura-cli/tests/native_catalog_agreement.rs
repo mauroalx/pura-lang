@@ -1,10 +1,12 @@
-//! The native catalog is one contract across the layers: semantic analysis types calls against it (identity =
-//! position), the compiler states it as a bytecode registry, and the VM host implements it. For both the language
-//! catalog and the conformance catalog, the host's registry must equal the compiler's (arity, return contracts,
-//! capability requirements and the handle-type catalog), the names must agree position by position, and the catalog
-//! must pass the verifier's own consistency check.
+//! The native catalog is one contract across the layers: semantic analysis resolves names in it, the compiler and the
+//! verifier state it as a bytecode registry, and the VM host implements it. All of them are derived from the
+//! declarative catalog; this test checks the derivations against each other for the language catalog and the
+//! conformance catalog, with and without the collection natives.
 
-use pura_bytecode::{verify, BytecodeModule, FunctionChunk, Instr, PrimTy, TypeExpr};
+use pura_bytecode::{
+    verify, BytecodeModule, FunctionChunk, Instr, NativeRegistry, PrimTy, TypeExpr,
+};
+use pura_natives::{Catalog, Native};
 use pura_vm::NativeHost;
 
 fn trivial_module() -> BytecodeModule {
@@ -13,47 +15,107 @@ fn trivial_module() -> BytecodeModule {
     f.num_registers = 1;
     f.code = vec![Instr::Return { src: None }];
     let mut m = BytecodeModule::new();
-    m.functions = vec![f];
+    m.functions.push(f);
     m
 }
 
-fn check(conformance: bool, host: &NativeHost) {
-    let compiled = pura_compile::native_registry(conformance);
-    assert_eq!(
-        host.registry(),
-        compiled,
-        "host registry = compiler registry"
-    );
-    let catalog = pura_sema::native_catalog(conformance);
+/// The host of `catalog` has the catalog's registry and names, native by native, and the registry passes the
+/// verifier's own catalog check.
+fn check(catalog: Catalog, host: &NativeHost) {
+    assert_eq!(host.catalog(), catalog);
+    let registry = NativeRegistry::of_catalog(catalog);
+    assert_eq!(host.registry(), registry);
+    assert_eq!(host.registry_ref(), &registry);
+    assert!(host.has_registry(&registry));
     assert_eq!(host.len(), catalog.len());
-    for (i, d) in catalog.iter().enumerate() {
-        assert_eq!(host.name(i), Some(d.name), "native {i}");
+    for (i, native) in catalog.natives().enumerate() {
+        assert_eq!(host.name(i), Some(native.name()), "native {i}");
+        assert_eq!(catalog.index_of(native), Some(i as u32));
     }
-    let handles = pura_sema::handle_catalog(conformance);
-    assert_eq!(compiled.handle_type_count(), handles.len());
-    for (id, h) in handles.iter().enumerate() {
-        let sig = host.handle_type(id as u16).expect("declared handle type");
-        assert_eq!(
-            host.name(sig.disposer as usize),
-            Some(h.disposer),
-            "{}",
-            h.name
-        );
-        assert_eq!(sig.fallible, h.fallible, "{}", h.name);
+    assert_eq!(host.name(catalog.len()), None);
+    for (id, h) in catalog.handle_types().enumerate() {
+        let sig = host.handle_type(id as u16).expect("a handle type");
+        assert_eq!(Some(sig.disposer), catalog.index_of(h.def().disposer));
+        assert_eq!(sig.fallible, h.def().fallible);
+        assert!(host.is_disposer(sig.disposer));
     }
-    assert!(host.handle_type(handles.len() as u16).is_none());
-    // The catalog passes the verifier's consistency check (checked before any module work).
-    assert!(verify(&trivial_module(), &compiled).is_ok());
+    assert!(host
+        .handle_type(catalog.handle_type_count() as u16)
+        .is_none());
+    verify(&trivial_module(), &registry).expect("the catalog is well-formed");
 }
 
 #[test]
-fn the_language_catalog_agrees_across_layers() {
-    let host = NativeHost::standard();
-    check(false, &host);
-    let names: Vec<&str> = pura_sema::native_catalog(false)
-        .iter()
-        .map(|d| d.name)
-        .collect();
+fn every_host_is_its_catalog() {
+    check(Catalog::EMPTY, &NativeHost::new());
+    check(Catalog::PRINT, &NativeHost::with_print());
+    check(Catalog::STANDARD, &NativeHost::standard());
+    check(Catalog::CONFORMANCE, &NativeHost::conformance());
+    check(
+        Catalog::EMPTY.with_collections(),
+        &NativeHost::new().with_collections(),
+    );
+    check(
+        Catalog::PRINT.with_collections(),
+        &NativeHost::with_print().with_collections(),
+    );
+    check(
+        Catalog::language(false),
+        &NativeHost::standard().with_collections(),
+    );
+    check(
+        Catalog::language(true),
+        &NativeHost::conformance().with_collections(),
+    );
+    check(
+        Catalog::language(true),
+        &NativeHost::of_catalog(Catalog::language(true)),
+    );
+}
+
+/// The compiler's registry is the registry of the language catalog without the collection natives.
+#[test]
+fn the_compilers_registry_is_the_hosts() {
+    assert_eq!(
+        pura_compile::native_registry(false),
+        NativeHost::standard().registry()
+    );
+    assert_eq!(
+        pura_compile::native_registry(true),
+        NativeHost::conformance().registry()
+    );
+}
+
+/// A module verified against one catalog's registry does not belong to a host of another catalog: no two hosts
+/// have equal registries.
+#[test]
+fn hosts_of_distinct_catalogs_do_not_share_a_registry() {
+    let hosts = [
+        NativeHost::new(),
+        NativeHost::with_print(),
+        NativeHost::standard(),
+        NativeHost::conformance(),
+        NativeHost::new().with_collections(),
+        NativeHost::with_print().with_collections(),
+        NativeHost::standard().with_collections(),
+        NativeHost::conformance().with_collections(),
+    ];
+    for (i, a) in hosts.iter().enumerate() {
+        for (j, b) in hosts.iter().enumerate() {
+            assert_eq!(a.has_registry(b.registry_ref()), i == j, "{i} {j}");
+        }
+    }
+}
+
+/// The conformance catalog only adds natives after the language natives, and the collection natives follow.
+#[test]
+fn the_conformance_catalog_extends_the_language_catalog() {
+    let lang: Vec<Native> = Catalog::STANDARD.natives().collect();
+    let conf: Vec<Native> = Catalog::CONFORMANCE.natives().collect();
+    assert_eq!(lang.len(), 6);
+    assert_eq!(conf.len(), 15);
+    assert_eq!(&conf[..lang.len()], &lang[..]);
+    let names: Vec<&str> = lang.iter().map(|n| n.name()).collect();
     assert_eq!(
         names,
         [
@@ -65,31 +127,5 @@ fn the_language_catalog_agrees_across_layers() {
             "error_omitted_count"
         ]
     );
-    assert!(pura_sema::handle_catalog(false).is_empty());
-}
-
-#[test]
-fn the_conformance_catalog_agrees_across_layers() {
-    check(true, &NativeHost::conformance());
-    // The conformance catalog extends the language catalog: same identities for the shared prefix.
-    let lang = pura_sema::native_catalog(false);
-    let conf = pura_sema::native_catalog(true);
-    assert!(conf.len() > lang.len());
-    for (a, b) in lang.iter().zip(&conf) {
-        assert_eq!(a.name, b.name);
-    }
-    assert!(conf[lang.len()..].iter().all(|d| d.conformance_only));
-}
-
-#[test]
-fn the_two_catalogs_are_distinct_registries() {
-    // A module verified against one catalog cannot run on the other host (the runtime registry comparison).
-    assert_ne!(
-        NativeHost::standard().registry(),
-        pura_compile::native_registry(true)
-    );
-    assert_ne!(
-        NativeHost::conformance().registry(),
-        pura_compile::native_registry(false)
-    );
+    assert_eq!(Catalog::STANDARD.handle_type_count(), 0);
 }

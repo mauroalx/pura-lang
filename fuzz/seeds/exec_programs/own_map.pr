@@ -1,0 +1,28 @@
+fn alive(w: Weak<List<Int>>) -> Bool {
+    return match w.upgrade() {
+        Some(l) => true
+        None => false
+    }
+}
+
+fn main() {
+    let empty: List<Int> = []
+    var v: List<Int> = [1]
+    let wv = weak(v)
+    let m: Map<Int, List<Int>> = [:]
+    m[7] = v
+    v = empty
+    print(alive(wv), m.len(), m.contains_key(7), m.is_empty())
+    var got: List<Int> = m[7]
+    var r: List<Int> = [2]
+    let wr = weak(r)
+    m[7] = r
+    r = empty
+    print(alive(wv), alive(wr), got.len(), m.len())
+    got = empty
+    print(alive(wv), alive(wr))
+    m[7] = empty
+    print(alive(wv), alive(wr))
+    let s: Set<Int> = Set::of()
+    print(s.insert(3), s.insert(3), s.contains(3), s.remove(3), s.remove(3), s.is_empty())
+}

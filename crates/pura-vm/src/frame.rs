@@ -356,6 +356,41 @@ impl FrameMut<'_> {
     /// A new owned reference to a register's value (`+1` for a heap object; scalars are copied), requiring the register
     /// initialized. A count overflow or an invalid handle is a heap integrity error (defense in depth).
     #[inline]
+    /// Checks that each of the `n` registers from `base` holds a value whose heap reference (if any) is live — the
+    /// checks a duplication would make — without changing anything. Lending the window (see `take_checked`) happens
+    /// only after this succeeds, so a failed check leaves every register untouched.
+    ///
+    /// # Errors
+    /// [`VmError::UninitializedRegister`] for the first uninitialized register; [`VmError::HeapIntegrity`] for the
+    /// first stale reference (as `dup_reg` reports it).
+    pub(crate) fn check_window(&self, base: Reg, n: u32, pc: u32) -> Result<(), VmError> {
+        for i in 0..n {
+            if let Value::Obj(h) = read_slot(self.rec.func, self.regs, Reg(base.0 + i), pc)? {
+                self.heap.index_of(h).map_err(|_| VmError::HeapIntegrity)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the value out of `reg` (checked by [`FrameMut::check_window`]), leaving it uninitialized until
+    /// [`FrameMut::put_back`] restores it (no reference count changes).
+    pub(crate) fn take_checked(&mut self, reg: Reg) -> Value {
+        match std::mem::replace(&mut self.regs[reg.0 as usize], Slot::Uninitialized) {
+            Slot::Value(v) => v,
+            Slot::Uninitialized => unreachable!("the window was checked"),
+        }
+    }
+
+    /// Restores a value taken by [`FrameMut::take_checked`] into its (uninitialized) register.
+    pub(crate) fn put_back(&mut self, reg: Reg, v: Value) {
+        let slot = &mut self.regs[reg.0 as usize];
+        debug_assert!(
+            matches!(slot, Slot::Uninitialized),
+            "put_back into an initialized register"
+        );
+        *slot = Slot::Value(v);
+    }
+
     pub(crate) fn dup_reg(&mut self, reg: Reg, pc: u32) -> Result<Value, VmError> {
         let v = read_slot(self.rec.func, self.regs, reg, pc)?;
         v.dup(self.heap).map_err(|_| VmError::HeapIntegrity)
@@ -612,6 +647,38 @@ impl FrameMut<'_> {
 
     /// The heap object handle in register `reg` together with the heap (disjoint borrows), for an operation on the
     /// object that does not take a new reference to it. Not a heap reference: an integrity fault.
+    /// The values of `argc` (1 or 2) argument registers from `base` and the heap, borrowed together (the second is
+    /// `None` when `argc` is 1). An uninitialized register is the controlled fault.
+    pub(crate) fn args2_and_heap(
+        &mut self,
+        base: Reg,
+        argc: u8,
+        pc: u32,
+    ) -> Result<(&Value, Option<&Value>, &mut Heap), VmError> {
+        let a = read_slot(self.rec.func, self.regs, base, pc)?;
+        let b = if argc >= 2 {
+            Some(read_slot(self.rec.func, self.regs, Reg(base.0 + 1), pc)?)
+        } else {
+            None
+        };
+        Ok((a, b, &mut *self.heap))
+    }
+
+    /// The handle in `coll`, the value in `key` (borrowed, not duplicated) and the heap, together. The key is read first
+    /// (as a duplication read it), then the collection.
+    pub(crate) fn coll_key_and_heap(
+        &mut self,
+        coll: Reg,
+        key: Reg,
+        pc: u32,
+    ) -> Result<(&crate::rheap::Handle, &Value, &mut Heap), VmError> {
+        let k = read_slot(self.rec.func, self.regs, key, pc)?;
+        match read_slot(self.rec.func, self.regs, coll, pc)? {
+            Value::Obj(h) => Ok((h, k, &mut *self.heap)),
+            _ => Err(VmError::HeapIntegrity),
+        }
+    }
+
     pub(crate) fn obj_and_heap(
         &mut self,
         reg: Reg,
@@ -1988,6 +2055,32 @@ impl ExecState {
         let n = self.stack.len();
         let rec = &self.stack[n - 1];
         let dst = rec.return_dst;
+        // The common case: a register result, a window with no reference to visit, and a destination that owns
+        // nothing. The result then moves by exchanging the two whole slots (`slice::swap`: one 16-byte copy each way)
+        // instead of being moved out and back in, which LLVM lowered as the tag plus the slot's other 15 bytes copied
+        // through a stack temporary in two overlapping 8-byte halves (a reload that cannot be store-forwarded). Same
+        // effects as the general path below, whose order matters only when the window is visited: the callee's
+        // register is left uninitialized, the destination holds the result, the destination's previous content (it
+        // owns nothing) is discarded without a release, and the frame's accounting is released and the frame popped.
+        if let Some(r) = src {
+            if !(refs || crate::exec::shadow_evidence()) {
+                let from = rec.base + r.0 as usize;
+                let to = self.stack[n - 2].base + dst.0 as usize;
+                if self.regs[to].owns_nothing() {
+                    debug_assert!(matches!(self.regs[from], Slot::Value(_)));
+                    // `from == to`: the result is already in place (taking it and storing it back changes nothing).
+                    if from != to {
+                        self.regs.swap(from, to);
+                        self.regs[from] = Slot::Uninitialized;
+                    }
+                    let rec = &self.stack[n - 1];
+                    self.logical_active -= u64::from(rec.size);
+                    self.extent = rec.prev_len as usize;
+                    self.stack.truncate(n - 1);
+                    return;
+                }
+            }
+        }
         let result = match src {
             Some(r) => {
                 std::mem::replace(&mut self.regs[rec.base + r.0 as usize], Slot::Uninitialized)

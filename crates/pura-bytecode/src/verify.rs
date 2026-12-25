@@ -289,7 +289,60 @@ impl NativeRegistry {
     /// Appends a native, returning its index.
     pub fn push(&mut self, sig: NativeSig) -> usize {
         self.sigs.push(sig);
+        if let Some(params) = &mut self.params {
+            // A catalog that declares parameter types declares them for every native: none for the new one.
+            params.push(Vec::new());
+        }
         self.sigs.len() - 1
+    }
+
+    /// Appends a generic native with the parametric signature `sig` (fixed arity = its parameter count), returning
+    /// its index.
+    ///
+    /// # Panics
+    /// If the signature has more parameters than an arity can state.
+    pub fn push_generic(&mut self, sig: ParamSig) -> usize {
+        let n = u16::try_from(sig.params.len()).expect("a native has few parameters");
+        let idx = self.push(NativeSig {
+            arity: NativeArity::Fixed(n),
+            // The result is the call site's declared type; this leaf is never used.
+            ret: NativeRet::Val(ValTy::Unit),
+            arg_caps: crate::CapabilityBits::empty(),
+        });
+        self.param_sigs.resize(idx, None);
+        self.param_sigs.push(Some(sig));
+        idx
+    }
+
+    /// Declares the fixed parameter types of native `idx`; `false` (and no change) when the catalog has no such
+    /// native. A catalog that declared no parameter types then declares none for every other native.
+    pub fn set_param_types(&mut self, idx: usize, types: Vec<ValTy>) -> bool {
+        if idx >= self.sigs.len() {
+            return false;
+        }
+        let n = self.sigs.len();
+        let params = self.params.get_or_insert_with(Vec::new);
+        params.resize(n, Vec::new());
+        params[idx] = types;
+        true
+    }
+
+    /// Makes native `disposer` the disposer of handle type `id`; `false` (and no change) when the catalog has no
+    /// such handle type. The catalog check of the next verification decides whether the native is a valid disposer.
+    pub fn set_handle_disposer(&mut self, id: u16, disposer: u32) -> bool {
+        match self.handles.get_mut(usize::from(id)) {
+            Some(h) => {
+                h.disposer = disposer;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The handle types the catalog declares, by id.
+    #[must_use]
+    pub fn handle_types(&self) -> &[HandleTypeSig] {
+        &self.handles
     }
 
     #[must_use]
@@ -1255,6 +1308,11 @@ impl<'a> Verified<'a> {
     #[must_use]
     pub fn type_resolver(&self) -> TypeResolver {
         TypeResolver::from_instances(&self.frozen)
+    }
+
+    /// Fallible form of [`Verified::type_resolver`] (see [`TypeResolver::try_from_instances`]).
+    pub fn try_type_resolver(&self) -> Result<TypeResolver, ResolverBuildError> {
+        TypeResolver::try_from_instances(&self.frozen)
     }
 
     /// The constructor of frozen closed type `id` when it is a collection or weak type (format v8), else `None`.
@@ -2353,6 +2411,33 @@ impl TypeResolver {
         TypeResolver { frozen, kinds }
     }
 
+    /// Fallible form of [`TypeResolver::from_instances`]: every allocation of the resolver (the identity map, the kind
+    /// table and the owned copy of each entry's argument list) is a `try_reserve`/`try_reserve_exact`, so a refused
+    /// reservation returns [`ResolverBuildError::Storage`] and no partially built resolver exists (everything already
+    /// built is dropped). An entry index that does not fit a closed id (`u32`) returns
+    /// [`ResolverBuildError::IdOverflow`] before any allocation. Allocations of the global allocator outside these
+    /// reservations are not covered (none are made here).
+    pub fn try_from_instances(entries: &[ClosedEntry]) -> Result<Self, ResolverBuildError> {
+        if u32::try_from(entries.len()).is_err() {
+            return Err(ResolverBuildError::IdOverflow);
+        }
+        let mut frozen: HashMap<ClosedEntry, u32> = HashMap::new();
+        frozen
+            .try_reserve(resolver_len(entries.len()))
+            .map_err(|_| ResolverBuildError::Storage)?;
+        let mut kinds: Vec<EntryKind> = Vec::new();
+        kinds
+            .try_reserve_exact(resolver_len(entries.len()))
+            .map_err(|_| ResolverBuildError::Storage)?;
+        for (i, e) in entries.iter().enumerate() {
+            let id = u32::try_from(i).map_err(|_| ResolverBuildError::IdOverflow)?;
+            // Capacity was reserved for every entry: these inserts and pushes do not allocate.
+            frozen.insert(try_clone_entry(e)?, id);
+            kinds.push(EntryKind::of(e));
+        }
+        Ok(TypeResolver { frozen, kinds })
+    }
+
     /// Look a canonical closed entry up: its id, or `None` when absent. Lookup only — the resolver has no
     /// operation that adds an entry.
     #[must_use]
@@ -2376,6 +2461,79 @@ impl TypeResolver {
     pub fn resolve(&self, te: &TypeExpr) -> Option<ValTy> {
         resolve_closed(te, &self.frozen, &self.kinds).ok()
     }
+}
+
+/// Why a fallible type-resolver construction failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ResolverBuildError {
+    /// A reservation was refused by the allocator.
+    Storage,
+    /// The closed table has more entries than closed ids (`u32`) can name.
+    IdOverflow,
+}
+
+/// The length one reservation of [`TypeResolver::try_from_instances`] asks for: `n`, except under test when this is the
+/// fault point selected by `resolver_fault::fail_at` — then an impossible length (`usize::MAX`), so the REAL
+/// `try_reserve` call is refused by the allocator API and its own error path runs (deterministic fault injection).
+fn resolver_len(n: usize) -> usize {
+    #[cfg(test)]
+    {
+        if resolver_fault::hit() {
+            return usize::MAX;
+        }
+    }
+    n
+}
+
+#[cfg(test)]
+pub(crate) mod resolver_fault {
+    use std::cell::Cell;
+    thread_local! {
+        static S: Cell<(u32, Option<u32>)> = const { Cell::new((0, None)) };
+    }
+    /// The `k`-th reservation point of the next constructions fails; `None` disables. Resets the counter.
+    pub(crate) fn fail_at(k: Option<u32>) {
+        S.with(|c| c.set((0, k)));
+    }
+    pub(crate) fn points() -> u32 {
+        S.with(|c| c.get().0)
+    }
+    pub(super) fn hit() -> bool {
+        S.with(|c| {
+            let (n, k) = c.get();
+            c.set((n + 1, k));
+            k == Some(n + 1)
+        })
+    }
+}
+
+/// An owned copy of a closed argument list, allocated with `try_reserve_exact`.
+fn try_clone_args(args: &[ClosedArg]) -> Result<Vec<ClosedArg>, ResolverBuildError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(resolver_len(args.len()))
+        .map_err(|_| ResolverBuildError::Storage)?;
+    v.extend_from_slice(args);
+    Ok(v)
+}
+
+/// An owned copy of a closed entry whose only allocations are fallible (`ClosedArg` and the scalar fields are
+/// copied without allocating).
+fn try_clone_entry(e: &ClosedEntry) -> Result<ClosedEntry, ResolverBuildError> {
+    Ok(match e {
+        ClosedEntry::Instance(x) => ClosedEntry::Instance(crate::InstanceEntry {
+            base: x.base,
+            args: try_clone_args(&x.args)?,
+        }),
+        ClosedEntry::Func(x) => ClosedEntry::Func(crate::FuncTypeEntry {
+            params: try_clone_args(&x.params)?,
+            ret: x.ret.clone(),
+        }),
+        ClosedEntry::Coll(x) => ClosedEntry::Coll(crate::CollEntry {
+            ctor: x.ctor,
+            args: try_clone_args(&x.args)?,
+        }),
+    })
 }
 
 /// Canonicalize a closed `TypeExpr` argument into a `ClosedArg` (for the frozen-table key).

@@ -1,0 +1,18 @@
+fn step(x: Int) -> Int {
+    return (x * 75 + 74) % 65537
+}
+
+fn main() {
+    let xs: List<Int> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let m: Map<Int, Int> = [1: 5, 2: 6]
+    var x = 1
+    var s = 0
+    var i = 0
+    while i < 50 {
+        x = step(x)
+        s = s + xs[x % 8] + xs.len()
+        if m.contains_key(x % 3) { s = s + m[x % 3] }
+        i = i + 1
+    }
+    print(s)
+}

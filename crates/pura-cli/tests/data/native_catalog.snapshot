@@ -1,0 +1,236 @@
+host.standard len=6 handles=0
+host.standard 0 name=print sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+host.standard 1 name=error sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.standard 2 name=error_message sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.standard 3 name=error_secondary_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.standard 4 name=error_secondary sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
+host.standard 5 name=error_omitted_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.standard+collections len=26 handles=0
+host.standard+collections 0 name=print sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+host.standard+collections 1 name=error sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.standard+collections 2 name=error_message sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.standard+collections 3 name=error_secondary_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.standard+collections 4 name=error_secondary sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
+host.standard+collections 5 name=error_omitted_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.standard+collections 6 name=List.push sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), TParam(0)], ret: Leaf(Unit) })
+host.standard+collections 7 name=List.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: TParam(0) })
+host.standard+collections 8 name=List.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: Option(TParam(0)) })
+host.standard+collections 9 name=List.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Bool) })
+host.standard+collections 10 name=List.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Unit) })
+host.standard+collections 11 name=List.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Coll(List, [TParam(0)]) })
+host.standard+collections 12 name=Map.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.standard+collections 13 name=Map.insert sig=Some(NativeSig { arity: Fixed(3), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0), TParam(1)], ret: Option(TParam(1)) })
+host.standard+collections 14 name=Map.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.standard+collections 15 name=Map.contains_key sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Leaf(Bool) })
+host.standard+collections 16 name=Map.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Bool) })
+host.standard+collections 17 name=Map.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Unit) })
+host.standard+collections 18 name=Map.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Coll(Map, [TParam(0), TParam(1)]) })
+host.standard+collections 19 name=Set.insert sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.standard+collections 20 name=Set.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.standard+collections 21 name=Set.contains sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.standard+collections 22 name=Set.from sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(List, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.standard+collections 23 name=Set.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Bool) })
+host.standard+collections 24 name=Set.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Unit) })
+host.standard+collections 25 name=Set.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.conformance len=15 handles=2
+host.conformance 0 name=print sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+host.conformance 1 name=error sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance 2 name=error_message sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.conformance 3 name=error_secondary_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.conformance 4 name=error_secondary sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
+host.conformance 5 name=error_omitted_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.conformance 6 name=test_open sig=Some(NativeSig { arity: Fixed(1), ret: Result(Handle(0), Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance 7 name=test_open_opt sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance 8 name=test_open_raw sig=Some(NativeSig { arity: Fixed(1), ret: Val(Handle(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance 9 name=test_write sig=Some(NativeSig { arity: Fixed(2), ret: Result(Unit, Error), arg_caps: CapabilityBits(0) }) params=Some([Handle(0), Str]) psig=None
+host.conformance 10 name=test_close sig=Some(NativeSig { arity: Fixed(1), ret: Result(Unit, Error), arg_caps: CapabilityBits(0) }) params=Some([Handle(0)]) psig=None
+host.conformance 11 name=test_lock sig=Some(NativeSig { arity: Fixed(1), ret: Val(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance 12 name=test_unlock sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
+host.conformance 13 name=test_lock_opt sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance 14 name=test_touch sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
+host.conformance handle 0 Some(HandleTypeSig { disposer: 10, fallible: true })
+host.conformance handle 1 Some(HandleTypeSig { disposer: 12, fallible: false })
+host.conformance+collections len=35 handles=2
+host.conformance+collections 0 name=print sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+host.conformance+collections 1 name=error sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance+collections 2 name=error_message sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.conformance+collections 3 name=error_secondary_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.conformance+collections 4 name=error_secondary sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
+host.conformance+collections 5 name=error_omitted_count sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+host.conformance+collections 6 name=test_open sig=Some(NativeSig { arity: Fixed(1), ret: Result(Handle(0), Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance+collections 7 name=test_open_opt sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance+collections 8 name=test_open_raw sig=Some(NativeSig { arity: Fixed(1), ret: Val(Handle(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance+collections 9 name=test_write sig=Some(NativeSig { arity: Fixed(2), ret: Result(Unit, Error), arg_caps: CapabilityBits(0) }) params=Some([Handle(0), Str]) psig=None
+host.conformance+collections 10 name=test_close sig=Some(NativeSig { arity: Fixed(1), ret: Result(Unit, Error), arg_caps: CapabilityBits(0) }) params=Some([Handle(0)]) psig=None
+host.conformance+collections 11 name=test_lock sig=Some(NativeSig { arity: Fixed(1), ret: Val(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance+collections 12 name=test_unlock sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
+host.conformance+collections 13 name=test_lock_opt sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+host.conformance+collections 14 name=test_touch sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
+host.conformance+collections 15 name=List.push sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), TParam(0)], ret: Leaf(Unit) })
+host.conformance+collections 16 name=List.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: TParam(0) })
+host.conformance+collections 17 name=List.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: Option(TParam(0)) })
+host.conformance+collections 18 name=List.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Bool) })
+host.conformance+collections 19 name=List.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Unit) })
+host.conformance+collections 20 name=List.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Coll(List, [TParam(0)]) })
+host.conformance+collections 21 name=Map.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.conformance+collections 22 name=Map.insert sig=Some(NativeSig { arity: Fixed(3), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0), TParam(1)], ret: Option(TParam(1)) })
+host.conformance+collections 23 name=Map.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.conformance+collections 24 name=Map.contains_key sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Leaf(Bool) })
+host.conformance+collections 25 name=Map.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Bool) })
+host.conformance+collections 26 name=Map.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Unit) })
+host.conformance+collections 27 name=Map.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Coll(Map, [TParam(0), TParam(1)]) })
+host.conformance+collections 28 name=Set.insert sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.conformance+collections 29 name=Set.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.conformance+collections 30 name=Set.contains sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.conformance+collections 31 name=Set.from sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(List, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.conformance+collections 32 name=Set.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Bool) })
+host.conformance+collections 33 name=Set.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Unit) })
+host.conformance+collections 34 name=Set.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.conformance+collections handle 0 Some(HandleTypeSig { disposer: 10, fallible: true })
+host.conformance+collections handle 1 Some(HandleTypeSig { disposer: 12, fallible: false })
+host.print len=1 handles=0
+host.print 0 name=print sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+host.empty len=0 handles=0
+host.print+collections len=21 handles=0
+host.print+collections 0 name=print sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+host.print+collections 1 name=List.push sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), TParam(0)], ret: Leaf(Unit) })
+host.print+collections 2 name=List.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: TParam(0) })
+host.print+collections 3 name=List.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: Option(TParam(0)) })
+host.print+collections 4 name=List.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Bool) })
+host.print+collections 5 name=List.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Unit) })
+host.print+collections 6 name=List.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Coll(List, [TParam(0)]) })
+host.print+collections 7 name=Map.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.print+collections 8 name=Map.insert sig=Some(NativeSig { arity: Fixed(3), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0), TParam(1)], ret: Option(TParam(1)) })
+host.print+collections 9 name=Map.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.print+collections 10 name=Map.contains_key sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Leaf(Bool) })
+host.print+collections 11 name=Map.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Bool) })
+host.print+collections 12 name=Map.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Unit) })
+host.print+collections 13 name=Map.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Coll(Map, [TParam(0), TParam(1)]) })
+host.print+collections 14 name=Set.insert sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.print+collections 15 name=Set.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.print+collections 16 name=Set.contains sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.print+collections 17 name=Set.from sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(List, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.print+collections 18 name=Set.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Bool) })
+host.print+collections 19 name=Set.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Unit) })
+host.print+collections 20 name=Set.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.empty+collections len=20 handles=0
+host.empty+collections 0 name=List.push sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), TParam(0)], ret: Leaf(Unit) })
+host.empty+collections 1 name=List.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: TParam(0) })
+host.empty+collections 2 name=List.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)]), Leaf(Int)], ret: Option(TParam(0)) })
+host.empty+collections 3 name=List.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Bool) })
+host.empty+collections 4 name=List.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Leaf(Unit) })
+host.empty+collections 5 name=List.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(0)], params: [Coll(List, [TParam(0)])], ret: Coll(List, [TParam(0)]) })
+host.empty+collections 6 name=Map.get sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.empty+collections 7 name=Map.insert sig=Some(NativeSig { arity: Fixed(3), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0), TParam(1)], ret: Option(TParam(1)) })
+host.empty+collections 8 name=Map.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Option(TParam(1)) })
+host.empty+collections 9 name=Map.contains_key sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)]), TParam(0)], ret: Leaf(Bool) })
+host.empty+collections 10 name=Map.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Bool) })
+host.empty+collections 11 name=Map.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Leaf(Unit) })
+host.empty+collections 12 name=Map.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2), CapabilityBits(0)], params: [Coll(Map, [TParam(0), TParam(1)])], ret: Coll(Map, [TParam(0), TParam(1)]) })
+host.empty+collections 13 name=Set.insert sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.empty+collections 14 name=Set.remove sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.empty+collections 15 name=Set.contains sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)]), TParam(0)], ret: Leaf(Bool) })
+host.empty+collections 16 name=Set.from sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(List, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+host.empty+collections 17 name=Set.is_empty sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Bool) })
+host.empty+collections 18 name=Set.clear sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Leaf(Unit) })
+host.empty+collections 19 name=Set.clone sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [CapabilityBits(2)], params: [Coll(Set, [TParam(0)])], ret: Coll(Set, [TParam(0)]) })
+compile.standard len=6 handles=0
+compile.standard 0 name=- sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+compile.standard 1 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.standard 2 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+compile.standard 3 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+compile.standard 4 name=- sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
+compile.standard 5 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+compile.conformance len=15 handles=2
+compile.conformance 0 name=- sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
+compile.conformance 1 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 2 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+compile.conformance 3 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+compile.conformance 4 name=- sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
+compile.conformance 5 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
+compile.conformance 6 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Result(Handle(0), Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 7 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 8 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Handle(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 9 name=- sig=Some(NativeSig { arity: Fixed(2), ret: Result(Unit, Error), arg_caps: CapabilityBits(0) }) params=Some([Handle(0), Str]) psig=None
+compile.conformance 10 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Result(Unit, Error), arg_caps: CapabilityBits(0) }) params=Some([Handle(0)]) psig=None
+compile.conformance 11 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 12 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
+compile.conformance 13 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 14 name=- sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
+compile.conformance handle 0 Some(HandleTypeSig { disposer: 10, fallible: true })
+compile.conformance handle 1 Some(HandleTypeSig { disposer: 12, fallible: false })
+sema.standard 0 print(..printable) -> Unit conformance_only=false
+sema.standard 1 error(String) -> Error conformance_only=false
+sema.standard 2 error_message(Error) -> String conformance_only=false
+sema.standard 3 error_secondary_count(Error) -> Int conformance_only=false
+sema.standard 4 error_secondary(Error, Int) -> Option<Error> conformance_only=false
+sema.standard 5 error_omitted_count(Error) -> Int conformance_only=false
+sema.conformance 0 print(..printable) -> Unit conformance_only=false
+sema.conformance 1 error(String) -> Error conformance_only=false
+sema.conformance 2 error_message(Error) -> String conformance_only=false
+sema.conformance 3 error_secondary_count(Error) -> Int conformance_only=false
+sema.conformance 4 error_secondary(Error, Int) -> Option<Error> conformance_only=false
+sema.conformance 5 error_omitted_count(Error) -> Int conformance_only=false
+sema.conformance 6 test_open(String) -> Result<Handle(0), Error> conformance_only=true
+sema.conformance 7 test_open_opt(String) -> Option<Handle(0)> conformance_only=true
+sema.conformance 8 test_open_raw(String) -> Handle(0) conformance_only=true
+sema.conformance 9 test_write(Handle(0), String) -> Result<Unit, Error> conformance_only=true
+sema.conformance 10 test_close(Handle(0)) -> Result<Unit, Error> conformance_only=true
+sema.conformance 11 test_lock(String) -> Handle(1) conformance_only=true
+sema.conformance 12 test_unlock(Handle(1)) -> Unit conformance_only=true
+sema.conformance 13 test_lock_opt(String) -> Option<Handle(1)> conformance_only=true
+sema.conformance 14 test_touch(Handle(1)) -> Unit conformance_only=true
+sema.conformance handle 0 TestFile disposer=test_close fallible=true
+sema.conformance handle 1 TestLock disposer=test_unlock fallible=false
+emit.standard site print -> 0
+emit.standard site error -> 1
+emit.standard site error_message -> 1,2
+emit.standard site error_secondary_count -> 1,3
+emit.standard site error_secondary -> 1,4
+emit.standard site error_omitted_count -> 1,5
+emit.standard site List.push -> T6
+emit.standard site List.remove -> T7
+emit.standard site List.get -> T8
+emit.standard site List.is_empty -> T9
+emit.standard site List.clear -> T10
+emit.standard site List.clone -> T11
+emit.standard site Map.get -> T12
+emit.standard site Map.insert -> T13
+emit.standard site Map.remove -> T14
+emit.standard site Map.contains_key -> T15
+emit.standard site Map.is_empty -> T16
+emit.standard site Map.clear -> T17
+emit.standard site Map.clone -> T18
+emit.standard site Set.insert -> T19
+emit.standard site Set.remove -> T20
+emit.standard site Set.contains -> T21
+emit.standard site Set.from -> T22
+emit.standard site Set.is_empty -> T23
+emit.standard site Set.clear -> T24
+emit.standard site Set.clone -> T25
+emit.conformance site print -> 0
+emit.conformance site error -> 1
+emit.conformance site error_message -> 1,2
+emit.conformance site error_secondary_count -> 1,3
+emit.conformance site error_secondary -> 1,4
+emit.conformance site error_omitted_count -> 1,5
+emit.conformance site List.push -> T15
+emit.conformance site List.remove -> T16
+emit.conformance site List.get -> T17
+emit.conformance site List.is_empty -> T18
+emit.conformance site List.clear -> T19
+emit.conformance site List.clone -> T20
+emit.conformance site Map.get -> T21
+emit.conformance site Map.insert -> T22
+emit.conformance site Map.remove -> T23
+emit.conformance site Map.contains_key -> T24
+emit.conformance site Map.is_empty -> T25
+emit.conformance site Map.clear -> T26
+emit.conformance site Map.clone -> T27
+emit.conformance site Set.insert -> T28
+emit.conformance site Set.remove -> T29
+emit.conformance site Set.contains -> T30
+emit.conformance site Set.from -> T31
+emit.conformance site Set.is_empty -> T32
+emit.conformance site Set.clear -> T33
+emit.conformance site Set.clone -> T34

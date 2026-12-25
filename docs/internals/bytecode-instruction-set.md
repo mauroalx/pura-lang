@@ -10,8 +10,8 @@ Spec: `MILESTONE_0.md` §7, RFC-0002.
 
 Define *what a compiled module is*: a versioned format identity, a deduplicated constant pool, and a
 register-based instruction set — independently of how modules are produced, encoded, verified, or
-executed. The crate has **no frontend dependency** (only `std`), so the future `pura-vm` consumes it
-without the lexer/parser/sema (MILESTONE_0 §12).
+executed. The crate has **no frontend dependency** (only `std` and the dependency-free native catalog
+`pura-natives`), so `pura-vm` consumes it without the lexer/parser/sema (MILESTONE_0 §12).
 
 ## Format identity (NORMATIVE)
 
@@ -165,7 +165,9 @@ is called through `CallNativeT`. `len` is the `Len` instruction, `upgrade` is `U
 - **Source mapping** (step 8): instruction → span; distinguishes synthetic (lowering-produced)
   instructions — see [source-mapping.md](source-mapping.md).
 - **Execution** (M0.4): the register VM, value representation, reference counting, native binding —
-  see [vm-runtime.md](vm-runtime.md).
+  see [vm-runtime.md](vm-runtime.md). The VM's per-run instruction forms (the compact stream, fused sequences and
+  extension entries) are built at load time from verified instructions and are **not** part of the bytecode
+  format: they never change an opcode, its encoding or what the verifier accepts.
 
 ## Testing
 

@@ -5,9 +5,10 @@ Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
 
-- `pura-vm` depends on **`pura-bytecode` only** (verified by `cargo tree`); it does **not** depend on
-  the frontend/compiler. Execution is reachable **only** through [`run`](../../crates/pura-vm/src/exec.rs),
-  which takes a `Verified` witness — there is no public path to run unverified bytecode.
+- `pura-vm` depends only on **`pura-bytecode`** and **`pura-natives`** (the declarative native catalog, which has
+  no dependency of its own; verified by `cargo tree`); it does **not** depend on the frontend/compiler. Execution is
+  reachable **only** through [`run`](../../crates/pura-vm/src/exec.rs), which takes a `Verified` witness — there is
+  no public path to run unverified bytecode.
 - `pura-cli` is the **outer coordination layer**: it assembles Source → … → Verification → VM, holds
   the **source map**, and maps a runtime error (`func`/`pc`) to a source span. The VM never touches
   the frontend or the terminal directly.
@@ -69,7 +70,8 @@ with the move at its pc), start: the entry becomes the marked form of its own in
 of its run in a separate, out-of-line function instead of returning to the main indirect dispatch for every
 instruction; the intent is to keep long runs of identical instructions from exhausting the history of hardware
 indirect-branch predictors (a processor-dependent effect observed on the development host), and to keep
-the region loop from affecting the main loop's register allocation. Inside a region each instruction is still charged,
+the region loop from affecting the main loop's register allocation. Each region loop is unrolled by two (the same
+element step twice per iteration, halving its backward branches). Inside a region each instruction is still charged,
 executed and advanced at its own pc, exactly as at the dispatch: a step budget that runs out stops at that
 instruction; a move whose source is a heap reference, or cannot be read, ends the region before it is charged and is
 executed by the dispatch (duplication, release and error order unchanged). Interior entries of a run are marked as
@@ -82,10 +84,19 @@ the bytecode format, the verifier or resource admission.
 non-inlined functions, so each gets its own register allocation; the reference paths of `Move` and `LoadConst`
 (duplicating a heap reference) are separate cold functions, keeping the scalar paths free of their register
 pressure.
+
+**Dispatch shape.** The loop body is one `match` on a reference to the current entry. Every arm that continues in the
+loop ends, after all of its effects, by fetching its successor itself (`ins = &code[pc]`, a bounds-checked index; the
+verifier rejects code that can fall through past its end), so there is no shared fetch block before the dispatch and
+each arm loads only its own operand fields. An arm that leaves the loop fetches nothing and stores the pc into the frame
+first: toward the driver through `leave!` (after the integrity-latch check described next), with an error through `ok!`,
+or at the integrity check point of a backward jump. The semantics are those of a single fetch at the loop head; the
+shape is an implementation detail chosen for the machine code it produces, not a guarantee.
+
 **Exits and field reads.** The heap's integrity latch is checked at each exit of the simple-instruction loop (call,
-return, general instruction), before the exit is taken, so no effect follows a latched fault; a field read resolves
-the composite's handle once (kind, index range and an inline field), resolving again only to duplicate a heap-valued
-field, with generation and payload validation unchanged.
+return, extension operation, general instruction), before the exit is taken, so no effect follows a latched fault; a
+field read resolves the composite's handle once (kind, index range and an inline field), resolving again only to
+duplicate a heap-valued field, with generation and payload validation unchanged.
 A refused call (admission, uninitialized argument, storage or record reservation) is checked entirely before any change
 and leaves the frames, their registers and the active count unchanged; capacity reserved before a later refusal may
 remain, and a refused push of a cleanup or entry frame may already have trimmed an owning-nothing tail above the active
@@ -104,7 +115,17 @@ unless covered by evidence, then the cleanup structure) — reads its operands f
 re-acquires the frame from the stack after any storage change (indices, never a stale slice). A return moves the result
 slot to slot into the caller's destination after releasing the frame. The loop also executes `CallIndirect` (one
 implementation, shared with the general dispatch) and the load-time-lowered `CallFast`/`ReturnFast` forms without
-returning to the general dispatch. Generic and native calls, cleanup frames' returns and the entry frame's return take
+returning to the general dispatch. A `ReturnFast` whose destination owns nothing and whose callee window needs no
+reference visit moves the result by exchanging the two whole register slots (the callee's slot is then left
+uninitialized, exactly as when the result is taken out of it); otherwise it takes the general return order. The effects
+are those of the general return; the exchange is an implementation detail.
+
+**Direct record construction.** At load time, a `NewRecord` whose record type is named directly (`TypeRef::Instance`)
+with at most four field registers, each below 2^16, becomes the compact form `NewRecK` (any other `NewRecord` stays
+`General`). The loop leaves at it through `leave!` like `CallIndirect`, and the driver charges the instruction's one step
+and runs one out-of-line helper that performs exactly the general path's steps — the fields duplicated in order (a fault
+releases the duplicates), the record allocated and stored in the destination (its old value released) — with the same
+errors and failing pc, without the general dispatch's decode of the original instruction. Generic and native calls, cleanup frames' returns and the entry frame's return take
 the general path. (The integrated arity guard rejects
 any mismatch; the general path rejects only more arguments than parameters — the difference is unreachable for
 verified modules.) The storage's capacity follows an explicit
@@ -151,16 +172,75 @@ instruction's pc, and anything else is a general entry executed by the general d
 The stream is built from verified data only, charged to `max_decoded_bytes` before its allocation, kept alongside the
 decoded instructions, and freed when the run ends.
 
+**Extension tier.** Non-scalar operations that run often do not get arms of their own in the simple-instruction loop.
+Load-time lowering (`ext::lower`, from verified code only) may turn an instruction into an extension entry
+(`CInstr::Ext`): an operation slot, a one-byte label (the operation's family plus a contained-loop mark) and the
+operands inline, in the same 16-byte entry and at the same pc. The simple loop has exactly one arm for all of them,
+which leaves the loop through `leave!`; the driver then runs the operation out of line (`ext::step`): one step charge
+(under a finite step policy), then a call through a 256-row table indexed by the slot, whose rows without an operation
+fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Two
+families exist:
+
+- **collection:** `IndexGet`, `IndexSet` and `Len`, run by the same collection implementation as the general dispatch;
+- **member:** a `CallNativeT` of one of eight collection members with an inline result (`List.push`, the three
+  `is_empty`s, `Map.contains_key`, `Set.insert`, `Set.remove`, `Set.contains`), lowered only when the site's argument
+  count is the member's arity and its declared return type resolves to the member's result type. The operation
+  repeats the typed native call's sequence for such a site: argument steps, the return-type resolution step, the
+  argument reads, the integrity check, the member's single implementation, the return-type check, the write.
+
+Anything else stays a general entry. **Contract:** an extension operation is exactly the operation the general dispatch
+would run for the same instruction — the same step charges, error class and pc, ownership and reference-count effects,
+and integrity check point. Which instructions are lowered, the families, slots and label layout are implementation
+details. An extension operation that lies in a *contained loop* (a backward-jump range in which no entry leaves the
+simple loop for a call, a return or the general dispatch) is marked at load time; such a loop then alternates between
+the simple loop and its extension operations without returning to the driver. The marking pass uses a temporary of 4
+bytes per entry, taken only if it fits in what `max_decoded_bytes` leaves and the allocator grants it; otherwise nothing
+is marked and every operation runs alone, with the same results, so the pass never changes which programs are admitted.
+The simple loop's machine code does not depend on how many families or operations exist behind the one arm.
+
+**Preparation.** The work between verification and the first instruction — sizing, building the run's single type
+resolver over the verified closed-type universe, checking the host catalog against the verified registry, the
+reference-register sets, the compact stream (with extension lowering) and the constants — is charged to
+`max_prepare_work` before each phase runs (`PrepareWorkExceeded`; checked arithmetic). Its storage reservations are
+fallible (`try_reserve*`): a refused one is `HeapStorageUnavailable`, before any instruction runs, with every heap
+object already built released. The type resolver is built with `TypeResolver::try_from_instances`
+(`Verified::try_type_resolver`): every allocation of it is a `try_reserve`, so a refused reservation is
+`ResolverBuildError::Storage`, which the VM reports as the controlled `HeapStorageUnavailable`, with no partially built
+resolver and no later phase run (an identifier space that cannot be represented is `ResolverBuildError::IdOverflow`,
+before any allocation). Allocations of the global allocator outside these reservation points still follow Rust's
+allocation-failure contract (the process aborts).
+
 ## Native integration
 
 Natives dispatch generically through a [`NativeHost`] table — **no per-native dispatcher change, no
-`print` opcode**. Each entry pairs a `NativeSig` **contract** (shared with the compiler/verifier) with
-its **Rust implementation** (in `pura-vm`, so the VM stays frontend-independent). The host is the
-single source of contracts: `host.registry()` yields the `NativeRegistry` to verify against, and `run`
-checks `host.registry() == verified.natives()` **before** executing — the verified contract and the
-executed implementation are then provably the same (`NativeRegistryMismatch` otherwise). A
-`CallNative` to an index with no implementation is a controlled `NativeNotFound` (never a silent
-success). Adding a native = adding a host entry.
+`print` opcode**. Every native is **declared** in one place, the `pura-natives` crate: one row gives its key, group,
+class (`Leaf` or `Unclassified`), catalog name and signature, and a `Catalog` is a selection of groups whose order
+fixes the native indices. The bytecode registry (`NativeRegistry::of_catalog`), semantic analysis and the host are
+all derived from the same catalog. A host is built only from a catalog (`NativeHost::of_catalog`); each native's
+**Rust implementation** (in `pura-vm`, so the VM stays frontend-independent) is bound in one exhaustive `match`, so a
+native without an implementation does not compile. The host is the single source of contracts: `host.registry_ref()`
+yields the `NativeRegistry` to verify against, and `run` checks that the host's registry equals the verified one
+(`has_registry`) **before** executing — the verified contract and the executed implementation are then provably the
+same (`NativeRegistryMismatch` otherwise). A `CallNative` to an index with no implementation is a controlled
+`NativeNotFound` (never a silent success). Adding a native = one catalog row plus one binding line; a native index
+is a bytecode identifier, and a test pins the whole catalog text, so reordering or removing natives is a bytecode
+format decision.
+
+**Native implementations and leaf natives.** An implementation receives its arguments as a shared slice of values
+that are neither `Copy` nor `Clone`, and a context with no path to frames, code or the interpreter loop; these
+properties are compile-time assertions. A **leaf** native runs to completion inside its call and never runs program
+code, pushes or pops a frame, suspends or re-enters the VM. Its implementation is written against `LeafCtx`, a
+narrower capability (typed heap reads, typed construction and the context's collection operations, which charge the
+run's step counter and respect its limits; no output sink, resource table or disposal state), and is registered only
+through the `leaf!` macro; a compile-time check over the whole catalog requires that a native is classified `Leaf`
+exactly when its binding is a `leaf!` entry or a context-free collection member. For a `CallNativeT` of a leaf native
+with at most four arguments, the argument window is **lent** instead of duplicated: after every check a duplication
+would make, the values are moved out of the registers and moved back after the call, on success and on failure alike,
+with no reference-count change and no allocation. Wider windows and other natives get duplicated arguments.
+
+**Native-call context.** The context holds only borrows and plain values (`needs_drop` is false, asserted at compile
+time), so building and leaving it runs no drop code; a disposer call lends the released resource slot it owns
+instead of moving it into the context.
 
 ### Native boundary — responsibility matrix
 
@@ -174,7 +254,7 @@ implementation conformance:
 | **Arity** | Verifier | `argc` vs `NativeArity` (`Fixed`/`AtLeast`) |
 | **Argument types** | VM / native impl | native parameter types are not in the registry signature (variadic `print`) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
 | **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` |
-| **Registry compatibility** | VM (boundary) | `host.registry() == verified.natives()` before execution → `NativeRegistryMismatch` |
+| **Registry compatibility** | VM (boundary) | `host.has_registry(verified.natives())` (registry equality) before execution → `NativeRegistryMismatch` |
 | **Missing implementation** | NativeHost → VM | `call` returns `None` → `NativeNotFound` (never a silent success) |
 | **Controlled failures** | native impl → VM | `NativeFailure` mapped to a typed `VmError` with `{func, pc}` |
 
@@ -252,7 +332,8 @@ Typed `VmError`, each with `{func, pc}` where applicable: `IntOverflow`, `DivByZ
 `CallDepthExceeded`, `StepBudgetExceeded`, `OutputWriteFailed`, `NativeNotFound`,
 `NativeRegistryMismatch`, `NotPrintable`, `NoEntryPoint`, `IndexOutOfBounds`, `KeyNotFound`,
 `CollectionModifiedDuringIteration`, `KeyWorkLimitExceeded`, `CollectionLengthExceeded`, among others (the heap,
-decoded-data, equality, key-work and resolution limits, storage unavailability and heap integrity; the complete set is `VmError`). These are **controlled
+decoded-data, preparation-work, equality, key-work and resolution limits, storage unavailability and heap integrity;
+the complete set is `VmError`). These are **controlled
 language failures** —
 never a Rust `panic!`, `abort`, or UB. An internal invariant break (a verifier/VM bug) would be a Rust
 panic; `abort`/process kill and true OOM are external and **not** recoverable (no universal-recovery
@@ -278,6 +359,7 @@ the verifier's budget, and **not** a security sandbox. Fields, provisional defau
 | `max_objects` (live heap objects; `ObjectLimitExceeded`) | `u32::MAX` (unbounded) | any |
 | `max_heap_bytes` (heap payload bytes, charged by allocated capacity; `HeapBytesExceeded`) | `u64::MAX` (unbounded) | any |
 | `max_decoded_bytes` (per-run decoded program data: the compact instruction stream, reference-register sets and constant table, charged before each is built; `DecodedBytesExceeded`) | `u64::MAX` (unbounded) | any |
+| `max_prepare_work` (per-run preparation work before the first instruction: one unit per function, closed type, host native and constant, and one per instruction for each of the reference-register sets and the compact stream; charged before each phase; `PrepareWorkExceeded`) | `u64::MAX` (unbounded) | any |
 
 plus the cleanup, error, report and handle limits of v6. Every limit is validated before the run does any other work;
 a value outside its range is `UnsupportedLimit`, never clamped. The aggregate register default is **independent** of

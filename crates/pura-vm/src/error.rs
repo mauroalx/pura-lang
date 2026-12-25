@@ -182,6 +182,9 @@ pub enum VmError {
     /// cleanup that panicked, failures of cleanups run while unwinding, or the resource-limit or integrity failure
     /// that ended the unwinding early. A panic with nothing else to report is returned as its primary failure.
     Panicked(Box<PanicReport>),
+    /// The configured preparation-work limit (`max_prepare_work`) would be exceeded: the run was refused before the
+    /// phase that needed the work did any of it.
+    PrepareWorkExceeded { max: u64 },
 }
 
 /// A failure recorded while unwinding (v6).
@@ -310,6 +313,7 @@ impl VmError {
             | E::HeapBytesExceeded { .. }
             | E::CollectionLengthExceeded { .. }
             | E::DecodedBytesExceeded { .. }
+            | E::PrepareWorkExceeded { .. }
             | E::HeapIdentityExhausted
             | E::FrameTooLarge { .. }
             | E::ResolveLimitExceeded { .. }
@@ -403,6 +407,9 @@ impl fmt::Display for VmError {
             E::HeapBytesExceeded { max } => write!(f, "object payload bytes exceeded the limit of {max}"),
             E::DecodedBytesExceeded { max } => {
                 write!(f, "decoded program data exceeded the limit of {max} bytes")
+            }
+            E::PrepareWorkExceeded { max } => {
+                write!(f, "program preparation exceeded the limit of {max} work units")
             }
             E::HeapIdentityExhausted => write!(f, "heap identities exhausted; no further run can start"),
             E::HeapIntegrity => write!(f, "heap integrity violation (stale or foreign reference)"),

@@ -67,6 +67,30 @@ phase.**
 
 > Each invariant will have **conformance cases** (ADR-0016) before being considered guaranteed.
 
+### How the current VM upholds I5, I7 and I8 (implementation invariants)
+
+These are properties of the present `pura-vm` implementation that the invariants above rely on; they are enforced by
+the mechanisms named and checked by tests, and they add no language feature. Details: `docs/internals/vm-runtime.md`.
+
+- **One semantic owner per operation (I8).** Every per-run instruction form (compact entry, fused sequence,
+  homogeneous region, extension operation) behaves exactly as the general dispatch does for the instruction it
+  stands for: the same step charges, error class and pc, ownership effects and integrity check point. Collection and
+  native operations call the general dispatch's own implementation rather than a copy of it.
+  Forms are built at load time from **verified** code only; an instruction no form recognizes stays general.
+  Lowering never changes what the verifier accepts, nor a program's admission under a resource limit.
+- **Integrity check before leaving the simple loop (I7).** Every exit of the simple-instruction loop (call, return,
+  extension operation, general instruction) checks the heap's integrity latch first; a set latch ends the run with
+  `HeapIntegrity` and no further effect.
+- **Loop structure.** A continuing arm of the simple loop fetches its successor only after all of its effects; a
+  leaving arm stores the pc first. Non-scalar operations reach the loop only through the single extension arm, so
+  adding an operation does not change the loop.
+- **Leaf natives (I5, I7).** A native implementation receives shared, non-`Copy`, non-`Clone` arguments and a context
+  with no path to frames, code or the interpreter loop (compile-time assertions). A native classified `Leaf` is
+  bound through `leaf!` to the narrower `LeafCtx` capability (checked at compile time over the whole catalog); only
+  a leaf may have its argument window lent instead of duplicated, and the lent values are restored on every outcome.
+- **Charge before work.** Step charges, preparation work (`max_prepare_work`) and decoded bytes are charged with checked
+  arithmetic before the work they account for; a refused charge or reservation produces no partial effect.
+
 ## Items explicitly reclassified as NON-mandatory at the start
 
 - A **concurrent** cycle collector (Bacon–Rajan) → **a strategy to compare** (vs incremental local collection at

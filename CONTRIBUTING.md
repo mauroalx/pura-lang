@@ -56,6 +56,35 @@ promote the whole RFC. Please preserve these distinctions in any documentation y
 - **Honesty.** Never present planned work as implemented, a partial implementation as conformant, or a
   performance hypothesis as a proven result.
 
+## Extending the VM
+
+The interpreter's hot loop and its native boundary have a fixed structure; please keep to it. Background:
+[docs/internals/vm-runtime.md](docs/internals/vm-runtime.md) and
+[docs/architecture/INVARIANTS.md](docs/architecture/INVARIANTS.md). A new bytecode opcode is a format change and needs
+an RFC; what follows concerns the VM's per-run forms of existing instructions and the native catalog.
+
+- **A simple instruction** (scalar, register-only work) gets a 16-byte `CInstr` form (the size is asserted), a
+  lowering in `compact::lower_fast`, a classification in `compact::leaves_simple_loop` (exhaustive, so it does not
+  compile until classified), and an arm in `run_window`. An arm charges (`charge!`), reads (errors through `ok!`),
+  computes and writes exactly as the general dispatch does, advances `pc`, and **ends with `ins = &code[pc];`** after
+  all of its effects. An arm that hands the instruction to the driver ends with `leave!(…)`, never with a fetch; errors
+  leave through `ok!`, and a backward jump keeps its integrity check point.
+- **Collection and other non-scalar operations** do **not** get new arms in `run_window`. Add them as an operation of
+  an extension family (`crates/pura-vm/src/ext.rs`): one out-of-line function and one row of the operation table,
+  calling the operation's single implementation (the one the general dispatch runs), plus its case in `ext::lower`.
+  The operation must be exactly the one the general dispatch would run: same step charges, errors and pc, ownership
+  and integrity check. Anything `ext::lower` does not recognize stays general.
+- **A native** is one row in `crates/pura-natives/src/lib.rs` plus one binding line in `implementation`
+  (`crates/pura-vm/src/native.rs`). Classify it `Leaf` only if it runs to completion and never runs program code,
+  touches frames, suspends or re-enters the VM; write a leaf against `LeafCtx` and register it **only** through
+  `leaf!`. Any other native is `Unclassified` and bound as a plain function. The catalog snapshot test pins every
+  native index, so update the snapshot deliberately, never to silence a failure.
+- **Every new path needs discriminating tests**: besides the correct result, a test must show which path ran (the
+  test-only counters, such as the extension tier's per-family and per-slot counts, the lent-call count, and the
+  general-dispatch entry count, and the seam that forces everything through the general dispatch), compare the two
+  tiers on the same program (output, exact step budget and the refusal one step below, errors), and fail on a
+  mutant of the new path for the intended reason.
+
 ## Branches, commits, and pull requests
 
 - Trunk-based development; the default branch is `main`. Use `type/<short-description>` branch names.

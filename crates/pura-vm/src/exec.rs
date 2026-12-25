@@ -319,7 +319,8 @@ pub fn run(
         return Err(VmError::BadEntryPointSignature {
             arity: main_fn.arity,
             ret: verified
-                .type_resolver()
+                .try_type_resolver()
+                .map_err(|_| VmError::HeapStorageUnavailable)?
                 .resolve(&main_fn.ret_ty)
                 .unwrap_or(ValTy::Unit),
             generic: false,
@@ -378,12 +379,65 @@ pub(crate) fn execute(
     // One interpreter, compiled once per step policy: finite execution counts every dispatched instruction;
     // ordinary execution has no per-instruction accounting at all. Instruction semantics are shared (the same body).
     match limits.steps {
-        StepPolicy::Ordinary => execute_mode::<false>(verified, host, entry, args, out, limits),
-        StepPolicy::Finite(_) => execute_mode::<true>(verified, host, entry, args, out, limits),
+        StepPolicy::Ordinary => execute_mode::<false>(verified, host, entry, args, out, limits, 0),
+        StepPolicy::Finite(budget) => {
+            execute_mode::<true>(verified, host, entry, args, out, limits, budget.get())
+        }
     }
 }
 
-/// The interpreter body. `METERED` is `true` exactly under a finite step policy.
+/// A phase of a run's preparation (the work between verification and the first instruction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparePhase {
+    /// Sizing the module: one unit per function.
+    Sizing,
+    /// The run's single type resolver: one unit per closed type of the verified universe.
+    Resolver,
+    /// The agreement of the host catalog with the verified registry: one unit per native.
+    Catalog,
+    /// The reference-register sets: one unit per instruction.
+    RefSets,
+    /// The internal instruction stream: one unit per instruction.
+    Lowering,
+    /// The constant table: one unit per constant.
+    Constants,
+}
+
+/// The preparation work of one run, charged before each phase works (checked arithmetic; a charge that would pass the
+/// limit, or overflow, refuses the run and is not recorded as used).
+pub(crate) struct PrepareMeter {
+    used: u64,
+    max: u64,
+}
+
+impl PrepareMeter {
+    pub(crate) fn new(limits: &Limits) -> Self {
+        PrepareMeter {
+            used: 0,
+            max: limits.max_prepare_work,
+        }
+    }
+
+    /// # Errors
+    /// [`VmError::PrepareWorkExceeded`] when `units` more would exceed the limit; the phase must then not run.
+    pub(crate) fn charge(&mut self, phase: PreparePhase, units: u64) -> Result<(), VmError> {
+        let total = self.used.checked_add(units).filter(|t| *t <= self.max);
+        #[cfg(test)]
+        test_hooks::note_prepare(phase, units, total.is_some());
+        let _ = phase;
+        self.used = total.ok_or(VmError::PrepareWorkExceeded { max: self.max })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> u64 {
+        self.used
+    }
+}
+
+/// The interpreter body. `METERED` is `true` exactly under a finite step policy, and `step_max` is then that policy's
+/// budget, taken once here where the mode is selected: the metered instance charges against this value and never
+/// tests the policy again. The ordinary instance receives 0 and never reads it.
 #[allow(clippy::too_many_arguments)]
 fn execute_mode<const METERED: bool>(
     verified: &Verified,
@@ -392,19 +446,37 @@ fn execute_mode<const METERED: bool>(
     args: &[Value],
     out: &mut dyn Write,
     limits: &Limits,
+    step_max: u64,
 ) -> Result<crate::export::Exported, VmError> {
     let module = verified.module();
     // One lookup-only resolver over the **verified frozen universe** taken from the same witness (the
     // serialized table plus the closure-generated instances): it resolves closed types at the call/return/
     // entry boundaries and every runtime generic resolution. The witness borrows the module immutably, so
     // this universe belongs to exactly this module; it cannot be extended during execution.
-    let resolver = verified.type_resolver();
+    //
+    // Preparation work is charged before each phase does it (`Limits::max_prepare_work`): sizing, this resolver, the
+    // catalog agreement, and below the reference-register sets, the internal instruction stream and the constants.
+    let mut prepare = PrepareMeter::new(limits);
+    prepare.charge(PreparePhase::Sizing, module.functions.len() as u64)?;
+    let total_instructions = module
+        .functions
+        .iter()
+        .try_fold(0u64, |n, f| n.checked_add(f.code.len() as u64))
+        .ok_or(VmError::HeapIntegrity)?;
     let instances = verified.frozen_instances();
+    prepare.charge(PreparePhase::Resolver, instances.len() as u64)?;
+    // Fallible construction (no allocation outside `try_reserve`): a refused reservation is the controlled
+    // `HeapStorageUnavailable`, before any later phase or the run's heap exists.
+    if crate::exec::prep_reserve_fails() {
+        return Err(VmError::HeapStorageUnavailable);
+    }
+    let resolver = verified
+        .try_type_resolver()
+        .map_err(|_| VmError::HeapStorageUnavailable)?;
     // The host's contracts must match the registry the module was verified against — the executed
     // native implementation and the verified contract are then provably the same (no divergence).
-    if host.registry() != *verified.natives() {
-        return Err(VmError::NativeRegistryMismatch);
-    }
+    prepare.charge(PreparePhase::Catalog, host.len() as u64)?;
+    let lower_ctx = crate::ext::LowerCtx::new(verified, &resolver, host)?;
     let entry_fn = module
         .functions
         .get(entry.0 as usize)
@@ -440,7 +512,7 @@ fn execute_mode<const METERED: bool>(
     // signature.
     let mut entry_args = Vec::new();
     entry_args
-        .try_reserve_exact(args.len())
+        .try_reserve_exact(crate::exec::prep_len(args.len()))
         .map_err(|_| VmError::HeapStorageUnavailable)?;
     for (i, v) in args.iter().enumerate() {
         // A heap reference (necessarily foreign) is refused after the inline argument checks (below).
@@ -501,11 +573,13 @@ fn execute_mode<const METERED: bool>(
         // instruction stream of the simple loop, then the constant table, all charged against
         // `max_decoded_bytes` before they are allocated.
         let mut decoded: u64 = 0;
+        prepare.charge(PreparePhase::RefSets, total_instructions)?;
         let refsets =
             crate::compact::RefSets::build_verified(module, verified, limits, &mut decoded)?;
+        prepare.charge(PreparePhase::Lowering, total_instructions)?;
         let compact = crate::compact::CompactCode::build(
             module,
-            Some(verified),
+            Some(&lower_ctx),
             Some(&refsets),
             limits,
             &mut decoded,
@@ -521,8 +595,12 @@ fn execute_mode<const METERED: bool>(
             })?;
         // The constant pool is materialized once into the run's heap after the entry frame's admission, so every error
         // reported before the first instruction keeps its precedence; `LoadConst` then duplicates.
+        prepare.charge(
+            PreparePhase::Constants,
+            module.consts.entries().len() as u64,
+        )?;
         consts
-            .try_reserve_exact(module.consts.entries().len())
+            .try_reserve_exact(crate::exec::prep_len(module.consts.entries().len()))
             .map_err(|_| VmError::HeapStorageUnavailable)?;
         #[cfg(test)]
         test_hooks::LAST_DECODED.with(|d| d.set(Some((_decoded_total, compact.retained_bytes()))));
@@ -555,9 +633,12 @@ fn execute_mode<const METERED: bool>(
                     // frame. The module is immutable for the whole run, so the code is looked up from the frame each time.
                     // Simple instructions and ordinary calls and returns run in `run_simple`; it returns at the first
                     // instruction it does not handle, with the top frame's pc on it (after the integrity check point).
-                    let (func_id, pc, code) = run_simple::<METERED>(&mut state, &hot, consts)?;
+                    let (func_id, pc, code) =
+                        run_simple::<METERED>(&mut state, &hot, consts, step_max)?;
+                    #[cfg(test)]
+                    GENERAL_ENTRIES.with(|c| c.set(c.get() + 1));
                     if METERED {
-                        charge_steps(&mut state.steps, limits, 1)?;
+                        charge_finite(&mut state.steps, step_max, 1)?;
                     }
                     let pcu = pc as u32;
                     // The instruction is borrowed from the verified module, which is immutable for the whole run: `Copy`
@@ -1259,7 +1340,9 @@ fn execute_mode<const METERED: bool>(
                         }
                         Instr::CallIndirect { base, argc, callee } => {
                             // Normally run from `run_simple` (the same single implementation).
-                            call_indirect(&mut state, &hot, func_id, pc, base, argc, callee)?;
+                            call_indirect::<METERED>(
+                                &mut state, &hot, func_id, pc, base, argc, callee, step_max,
+                            )?;
                         }
                         Instr::LoadSelf { dst } => {
                             // The active callee: the value this activation was called through (for a closure body, the
@@ -1530,6 +1613,10 @@ fn execute_mode<const METERED: bool>(
             })();
             // The unwinding advances only when it starts or continues (a panic) or when a cleanup it invoked returns; a
             // cleanup it invoked otherwise runs like any code.
+            #[cfg(test)]
+            if let Err(e) = &flow {
+                test_hooks::note_raised(e, &state);
+            }
             match flow {
                 Ok(Flow::Done(v)) => {
                     if unwind.is_some() {
@@ -1657,6 +1744,11 @@ thread_local! {
     /// Test-only: how many instructions ran inside a homogeneous region (every one, the first included), as
     /// `(LoadIntK, Move)`, to prove a test exercises the region path and not only the main dispatch.
     pub(crate) static REGION: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Test-only: how many stops at an extension operation ran that operation alone and how many continued in the
+    /// stretch, as `(alone, stretch)`, to prove which continuation a test exercises.
+    pub(crate) static EXT_STOPS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Test-only: how many times the driver left the simple loop for the general dispatch.
+    pub(crate) static GENERAL_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Shadow mode for positive verifier evidence: the runtime comparisons that evidence allows to omit still run, and a
@@ -1695,10 +1787,14 @@ enum HotNext {
     Return,
     /// An indirect call (its pc is on the frame): always run by `call_indirect` inside the loop.
     CallIndirect,
+    /// A load-time-resolved `NewRecord` (its pc is on the frame): run by `new_record_k` in the driver.
+    NewRec,
     /// A load-time-proven direct call (its pc is on the frame).
     CallFast,
     /// A load-time-proven return (its pc is on the frame).
     ReturnFast,
+    /// An extension-tier operation (its pc is on the frame): run by `ext::run` in the driver, out of the window.
+    Ext,
 }
 
 /// The simple-instruction loop with its inlining boundary fixed in source (see [`run_simple_body`] for the semantics):
@@ -1709,9 +1805,10 @@ fn run_simple<'m, const METERED: bool>(
     state: &mut ExecState,
     hot: &Hot<'m>,
     consts: &[Value],
+    step_max: u64,
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
     if METERED {
-        run_simple_metered(state, hot, consts)
+        run_simple_metered(state, hot, consts, step_max)
     } else {
         run_simple_ordinary(state, hot, consts)
     }
@@ -1725,7 +1822,7 @@ fn run_simple_ordinary<'m>(
     hot: &Hot<'m>,
     consts: &[Value],
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
-    run_simple_body::<false>(state, hot, consts)
+    run_simple_body::<false>(state, hot, consts, 0)
 }
 
 /// The metered instance of [`run_simple`], kept out of line.
@@ -1734,8 +1831,9 @@ fn run_simple_metered<'m>(
     state: &mut ExecState,
     hot: &Hot<'m>,
     consts: &[Value],
+    step_max: u64,
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
-    run_simple_body::<true>(state, hot, consts)
+    run_simple_body::<true>(state, hot, consts, step_max)
 }
 
 /// Runs the top frame's simple instructions (register arithmetic, comparisons, copies, constants, jumps) with the frame,
@@ -1760,6 +1858,7 @@ fn run_simple_body<'m, const METERED: bool>(
     state: &mut ExecState,
     hot: &Hot<'m>,
     consts: &[Value],
+    step_max: u64,
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
     let Hot {
         module,
@@ -1774,9 +1873,10 @@ fn run_simple_body<'m, const METERED: bool>(
             let func_id = f.func.0;
             let ccode: &'m [CInstr] = compact.of(func_id);
             // `run_window` performs the latch check at its exits (see its `leave!`).
-            let next = run_window::<METERED>(&mut f, steps, limits, ccode, consts)?;
+            let next = run_window::<METERED>(&mut f, steps, limits, step_max, ccode, consts)?;
             (next, func_id, ccode, f.pc)
         };
+
         // The original code of the function, for the general dispatch (read only when leaving the loop).
         let code = |f: u32| -> &'m [Instr] { &module.functions[f as usize].code };
         // Integrated Call/Return: an ordinary call or return runs here and the loop continues with the
@@ -1784,12 +1884,12 @@ fn run_simple_body<'m, const METERED: bool>(
         // dispatch with the frame's pc on it.
         match next {
             HotNext::Call => {
-                if !integrated_call::<METERED>(state, hot, func_id, ccode)? {
+                if !integrated_call::<METERED>(state, hot, func_id, ccode, step_max)? {
                     return Ok((func_id, pc, code(func_id)));
                 }
             }
             HotNext::Return => {
-                if !integrated_return::<METERED>(state, hot, func_id, ccode)? {
+                if !integrated_return::<METERED>(state, hot, func_id, ccode, step_max)? {
                     return Ok((func_id, pc, code(func_id)));
                 }
             }
@@ -1799,9 +1899,9 @@ fn run_simple_body<'m, const METERED: bool>(
                 };
                 // The instruction's own step, as the general dispatch charges it before every instruction.
                 if METERED {
-                    charge_steps(&mut state.steps, limits, 1)?;
+                    charge_finite(&mut state.steps, step_max, 1)?;
                 }
-                call_indirect(state, hot, func_id, pc, base, argc, callee)?;
+                call_indirect::<METERED>(state, hot, func_id, pc, base, argc, callee, step_max)?;
             }
             HotNext::CallFast => {
                 let CInstr::CallFast {
@@ -1818,8 +1918,8 @@ fn run_simple_body<'m, const METERED: bool>(
                 let (base, dst) = (Reg(u32::from(base)), Reg(u32::from(dst)));
                 // Load-time proof: no runtime boundary work; shadow mode still checks.
                 if METERED {
-                    charge_steps(&mut state.steps, limits, 1)?;
-                    charge_steps(&mut state.steps, limits, u64::from(argc))?;
+                    charge_finite(&mut state.steps, step_max, 1)?;
+                    charge_finite(&mut state.steps, step_max, u64::from(argc))?;
                 }
                 if shadow() {
                     let proven =
@@ -1839,13 +1939,13 @@ fn run_simple_body<'m, const METERED: bool>(
                     unreachable!("stopped at a ReturnFast")
                 };
                 if !state.fast_return_eligible() {
-                    if !integrated_return::<METERED>(state, hot, func_id, ccode)? {
+                    if !integrated_return::<METERED>(state, hot, func_id, ccode, step_max)? {
                         return Ok((func_id, pc, code(func_id)));
                     }
                     continue;
                 }
                 if METERED {
-                    charge_steps(&mut state.steps, limits, 1)?;
+                    charge_finite(&mut state.steps, step_max, 1)?;
                 }
                 if shadow() {
                     let proven = check_return(state, hot.verified, func_id, pc as u32, src)?;
@@ -1858,9 +1958,56 @@ fn run_simple_body<'m, const METERED: bool>(
                 }
                 state.fast_return(src, refs);
             }
+            HotNext::NewRec => {
+                // The instruction's own step, as the general dispatch charges it before every instruction.
+                if METERED {
+                    charge_finite(&mut state.steps, step_max, 1)?;
+                }
+                let (mut f, _) = state.top_mut_and_steps();
+                new_record_k(&mut f, &ccode[pc], pc as u32, limits)?;
+                f.pc = pc + 1;
+            }
             HotNext::General => return Ok((func_id, pc, code(func_id))),
+            // A window that stopped at an extension operation continues out of line, on one frame view, until it
+            // stops at anything else; this loop then re-enters the window at that instruction, which stops again at
+            // once and is handled by its own arm. Calls and returns never enter that function, and this match has
+            // one arm per stop, as before.
+            HotNext::Ext => {
+                extension_entry::<METERED>(state, limits, step_max, ccode, consts, func_id)?
+            }
         }
     }
+}
+
+/// The general path's `NewRecord` with its type already resolved (`TypeRef::Instance`): the fields duplicated in
+/// order (a fault releases the duplicates), the record allocated and stored in `dst` (the old value released).
+#[inline(never)]
+fn new_record_k(
+    f: &mut crate::frame::FrameMut<'_>,
+    ins: &CInstr,
+    pcu: u32,
+    limits: &Limits,
+) -> Result<(), VmError> {
+    let CInstr::NewRecK {
+        dst,
+        n,
+        f: regs,
+        ty,
+    } = *ins
+    else {
+        unreachable!("dispatched at a NewRecK")
+    };
+    let regs = regs.map(|r| Reg(u32::from(r)));
+    let fields = f.dup_regs(&regs[..usize::from(n)], pcu)?;
+    f.alloc_into(
+        Reg(u32::from(dst)),
+        HObj::Comp {
+            type_idx: ty,
+            variant: 0,
+            fields,
+        },
+        limits,
+    )
 }
 
 /// `Move` of a value that is not an inline scalar (a reference): duplicates it and writes it, out of line and cold so the
@@ -1901,18 +2048,28 @@ fn load_int_region<const METERED: bool>(
     code: &[CInstr],
     mut pc: usize,
 ) -> Result<usize, (usize, VmError)> {
-    while let Some((dst, k)) = code.get(pc).and_then(crate::compact::load_int_like) {
-        if METERED {
-            if let Err(e) = charge_steps(steps, limits, 1) {
-                return Err((pc, e));
+    // Unrolled by 2, as in `move_scalar_region`: the same element step twice per iteration; each element is still
+    // charged, written and advanced individually, and the region ends at the first entry that is not `LoadIntK`-like.
+    macro_rules! element {
+        () => {{
+            let Some((dst, k)) = code.get(pc).and_then(crate::compact::load_int_like) else {
+                return Ok(pc);
+            };
+            if METERED {
+                if let Err(e) = charge_steps(steps, limits, 1) {
+                    return Err((pc, e));
+                }
             }
-        }
-        #[cfg(test)]
-        REGION.with(|r| r.set((r.get().0 + 1, r.get().1)));
-        f.write_int(Reg(u32::from(dst)), i64::from(k));
-        pc += 1;
+            #[cfg(test)]
+            REGION.with(|r| r.set((r.get().0 + 1, r.get().1)));
+            f.write_int(Reg(u32::from(dst)), i64::from(k));
+            pc += 1;
+        }};
     }
-    Ok(pc)
+    loop {
+        element!();
+        element!();
+    }
 }
 
 /// An inline scalar read by `move_scalar_region`.
@@ -1940,28 +2097,89 @@ fn move_scalar_region<const METERED: bool>(
     // The compact entry at each pc begins with the original instruction at that pc (a `Move2` at `pc` is the
     // `Move` at `pc` fused with the one at `pc + 1`, whose own entry still holds it). So a `Move2` here runs as
     // its first part only, the original `Move` at this pc, and the region continues at `pc + 1`.
-    while let Some((dst, src)) = code.get(pc).and_then(crate::compact::move_like) {
-        let v = match f.read(src, pc as u32) {
-            Ok(&Value::Int(x)) => Scalar::Int(x),
-            Ok(&Value::Float(x)) => Scalar::Float(x),
-            Ok(&Value::Bool(x)) => Scalar::Bool(x),
-            _ => break,
-        };
-        if METERED {
-            if let Err(e) = charge_steps(steps, limits, 1) {
-                return Err((pc, e));
+    // Unrolled by 2: the same element step twice per loop iteration, so a run of moves takes half the backward
+    // branches. Every element is still read, charged, written and advanced individually in the same order; the region
+    // ends at the first element that is not an inline-scalar move.
+    macro_rules! element {
+        () => {{
+            let Some((dst, src)) = code.get(pc).and_then(crate::compact::move_like) else {
+                return Ok(pc);
+            };
+            let v = match f.read(src, pc as u32) {
+                Ok(&Value::Int(x)) => Scalar::Int(x),
+                Ok(&Value::Float(x)) => Scalar::Float(x),
+                Ok(&Value::Bool(x)) => Scalar::Bool(x),
+                _ => return Ok(pc),
+            };
+            if METERED {
+                if let Err(e) = charge_steps(steps, limits, 1) {
+                    return Err((pc, e));
+                }
             }
-        }
-        #[cfg(test)]
-        REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
-        match v {
-            Scalar::Int(x) => f.write_int(dst, x),
-            Scalar::Float(x) => f.write_float(dst, x),
-            Scalar::Bool(x) => f.write_bool(dst, x),
-        }
-        pc += 1;
+            #[cfg(test)]
+            REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
+            match v {
+                Scalar::Int(x) => f.write_int(dst, x),
+                Scalar::Float(x) => f.write_float(dst, x),
+                Scalar::Bool(x) => f.write_bool(dst, x),
+            }
+            pc += 1;
+        }};
     }
-    Ok(pc)
+    loop {
+        element!();
+        element!();
+    }
+}
+
+/// One stop of the simple loop at an extension operation. An operation marked as part of a contained loop (see
+/// `compact::mark_contained_loops`) continues in [`extension_stretch`], which such a loop never leaves; any other
+/// operation runs here alone, on the top frame's view, and the driver re-enters the simple loop after it. Both
+/// continuations run the same operation through the same step function.
+#[inline(never)]
+fn extension_entry<const METERED: bool>(
+    state: &mut ExecState,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    func_id: u32,
+) -> Result<(), VmError> {
+    let (mut f, steps) = state.top_mut_and_steps();
+    let pc = f.pc;
+    let entry = &ccode[pc];
+    if matches!(entry, CInstr::Ext { label, .. } if label.in_contained_loop()) {
+        #[cfg(test)]
+        EXT_STOPS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        return extension_stretch::<METERED>(state, limits, step_max, ccode, consts, func_id);
+    }
+    #[cfg(test)]
+    EXT_STOPS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    crate::ext::step::<METERED>(&mut f, steps, limits, entry, func_id, pc as u32)
+}
+
+/// From an extension operation onward: the operation, then the window again on the same frame view, repeated until
+/// the window stops at something that is not an extension operation (returned with the frame's pc). An extension
+/// operation is a leaf of the frame: it runs on the frame's view and has no access to the frame stack.
+#[inline(never)]
+fn extension_stretch<const METERED: bool>(
+    state: &mut ExecState,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    func_id: u32,
+) -> Result<(), VmError> {
+    let (mut f, steps) = state.top_mut_and_steps();
+    loop {
+        let pc = f.pc;
+        crate::ext::step::<METERED>(&mut f, steps, limits, &ccode[pc], func_id, pc as u32)?;
+        // `run_window` performs the latch check at its exits (see its `leave!`).
+        let next = run_window::<METERED>(&mut f, steps, limits, step_max, ccode, consts)?;
+        if !matches!(next, HotNext::Ext) {
+            return Ok(());
+        }
+    }
 }
 
 /// The simple instructions of one frame (see [`run_simple`]): runs until the first instruction it does not handle.
@@ -1971,6 +2189,7 @@ fn run_window<const METERED: bool>(
     f: &mut crate::frame::FrameMut<'_>,
     steps: &mut u64,
     limits: &Limits,
+    step_max: u64,
     code: &[CInstr],
     consts: &[Value],
 ) -> Result<HotNext, VmError> {
@@ -1991,7 +2210,7 @@ fn run_window<const METERED: bool>(
     macro_rules! charge {
         () => {
             if METERED {
-                ok!(charge_steps(steps, limits, 1));
+                ok!(charge_finite(steps, step_max, 1));
             }
         };
     }
@@ -2021,13 +2240,22 @@ fn run_window<const METERED: bool>(
             pc += 1;
         }};
     }
+    // Dispatch shape: each continuing arm fetches the next instruction itself (`ins = &code[pc]`, bounds-checked) at
+    // its end, so no shared "check + fetch" block precedes the dispatch and the loop head is the table jump alone.
+    // `ins` is a reference, so each arm loads only its own operand fields (copying the whole entry at the fetch
+    // executed more instructions when measured on the development host). The fetch comes after all of the arm's
+    // effects, so the semantics are those of a single fetch at the loop head. An arm that leaves the loop fetches
+    // nothing and stores the pc first: toward the driver through `leave!`, with an error through `ok!`, or at a
+    // backward jump's integrity check point.
+    let mut ins: &CInstr = &code[pc];
     loop {
         let pcu = pc as u32;
-        match code[pc] {
+        match *ins {
             CInstr::LoadIntK { dst, k } => {
                 charge!();
                 f.write_int(Reg(u32::from(dst)), i64::from(k));
                 pc += 1;
+                ins = &code[pc];
             }
             // A homogeneous region marked at load time (see `compact::mark_regions`): the run, this entry included,
             // executes in `load_int_region`, out of line (and cold: entered once per run) so that neither its loop
@@ -2042,6 +2270,7 @@ fn run_window<const METERED: bool>(
                         ok!(Err(e));
                     }
                 }
+                ins = &code[pc];
             }
             CInstr::LoadConst { dst, k } => {
                 charge!();
@@ -2052,8 +2281,12 @@ fn run_window<const METERED: bool>(
                     ref v => ok!(load_const_ref(f, dst, v)),
                 }
                 pc += 1;
+                ins = &code[pc];
             }
-            CInstr::Move { dst, src } => move_one!(dst, src, pcu),
+            CInstr::Move { dst, src } => {
+                move_one!(dst, src, pcu);
+                ins = &code[pc];
+            }
             // A homogeneous region marked at load time (see `compact::mark_regions`): the run, this entry included,
             // executes in `move_scalar_region` (out of line, as for `LoadIntK`). When this entry's own `Move` is not an
             // inline-scalar move (a reference, or a read fault), the region does nothing and the `Move` executes here,
@@ -2067,6 +2300,7 @@ fn run_window<const METERED: bool>(
                         ok!(Err(e));
                     }
                 }
+                ins = &code[pc];
             }
             // Superinstructions fused at load time. Each part charges, reads, errs and
             // writes exactly as the original instruction at its own pc (the local pc advances between the parts).
@@ -2102,6 +2336,7 @@ fn run_window<const METERED: bool>(
                     _ => f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, c)),
                 }
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::IntCmpKJf {
                 le,
@@ -2137,6 +2372,7 @@ fn run_window<const METERED: bool>(
                         return Err(VmError::HeapIntegrity);
                     }
                 }
+                ins = &code[pc];
             }
             CInstr::IntCmpJf {
                 le,
@@ -2170,6 +2406,7 @@ fn run_window<const METERED: bool>(
                         return Err(VmError::HeapIntegrity);
                     }
                 }
+                ins = &code[pc];
             }
             CInstr::Move2 { d1, s1, d2, s2 } => {
                 for (dst, src) in [(d1, s1), (d2, s2)] {
@@ -2184,6 +2421,7 @@ fn run_window<const METERED: bool>(
                     }
                     pc += 1;
                 }
+                ins = &code[pc];
             }
             CInstr::IntArith { op, dst, a, b } => {
                 charge!();
@@ -2191,6 +2429,7 @@ fn run_window<const METERED: bool>(
                 let r = ok!(ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, func_id, pcu)));
                 f.write_int(dst, r);
                 pc += 1;
+                ins = &code[pc];
             }
             // Specialized forms: the same `ops::int_arith` / `ops::int_cmp` with a constant operator (one
             // implementation; the compiler removes the operator sub-dispatch). Same reads, errors, charge and write.
@@ -2201,6 +2440,7 @@ fn run_window<const METERED: bool>(
                     .map_err(|e| arith_to_vm(e, func_id, pcu)));
                 f.write_int(dst, r);
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::IntSub { dst, a, b } => {
                 charge!();
@@ -2209,24 +2449,28 @@ fn run_window<const METERED: bool>(
                     .map_err(|e| arith_to_vm(e, func_id, pcu)));
                 f.write_int(dst, r);
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::IntLt { dst, a, b } => {
                 charge!();
                 let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
                 f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, bv));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::IntLe { dst, a, b } => {
                 charge!();
                 let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
                 f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, bv));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::FloatArith { op, dst, a, b } => {
                 charge!();
                 let (av, bv) = (ok!(f.read_float(a, pcu)), ok!(f.read_float(b, pcu)));
                 f.write_float(dst, ops::float_arith(op, av, bv));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::NegInt { dst, a } => {
                 charge!();
@@ -2234,36 +2478,42 @@ fn run_window<const METERED: bool>(
                 let r = ok!(ops::int_neg(av).map_err(|e| arith_to_vm(e, func_id, pcu)));
                 f.write_int(dst, r);
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::NegFloat { dst, a } => {
                 charge!();
                 let av = ok!(f.read_float(a, pcu));
                 f.write_float(dst, ops::float_neg(av));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::Not { dst, a } => {
                 charge!();
                 let av = ok!(f.read_bool(a, pcu));
                 f.write_bool(dst, !av);
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::IntCmp { op, dst, a, b } => {
                 charge!();
                 let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
                 f.write_bool(dst, ops::int_cmp(op, av, bv));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::FloatCmp { op, dst, a, b } => {
                 charge!();
                 let (av, bv) = (ok!(f.read_float(a, pcu)), ok!(f.read_float(b, pcu)));
                 f.write_bool(dst, ops::float_cmp(op, av, bv));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::BoolEq { ne, dst, a, b } => {
                 charge!();
                 let (av, bv) = (ok!(f.read_bool(a, pcu)), ok!(f.read_bool(b, pcu)));
                 f.write_bool(dst, eq_ne(av == bv, ne));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::Jump { target } => {
                 charge!();
@@ -2273,6 +2523,7 @@ fn run_window<const METERED: bool>(
                     f.pc = pcu as usize;
                     return Err(VmError::HeapIntegrity);
                 }
+                ins = &code[pc];
             }
             // Record field access: register work on the run's heap, kept in this loop so record-heavy code
             // does not leave it per field. Same checks, errors, charge and effects as before (one step).
@@ -2284,6 +2535,7 @@ fn run_window<const METERED: bool>(
                 charge!();
                 ok!(get_field(f, dst, src, field_idx, func_id, pcu));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::SetField {
                 target,
@@ -2293,6 +2545,7 @@ fn run_window<const METERED: bool>(
                 charge!();
                 ok!(set_field(f, target, field_idx, value, func_id, pcu, limits));
                 pc += 1;
+                ins = &code[pc];
             }
             CInstr::JumpIfFalse { cond, target } => {
                 charge!();
@@ -2307,6 +2560,7 @@ fn run_window<const METERED: bool>(
                         return Err(VmError::HeapIntegrity);
                     }
                 }
+                ins = &code[pc];
             }
             // A direct call without type arguments, or a return, leaves the simple loop with the
             // frame's pc on it and nothing done; whether it can take the integrated path is decided below, after the
@@ -2326,6 +2580,12 @@ fn run_window<const METERED: bool>(
             CInstr::Return { .. } if f.tenv().is_none() => {
                 leave!(HotNext::Return)
             }
+            // The extension tier runs out of the window (the window's machine code makes no call into it).
+            CInstr::Ext { .. } => leave!(HotNext::Ext),
+            // A load-time-resolved `NewRecord` leaves the window (with the integrity check point of every window exit);
+            // the driver charges the same one step as the general dispatch, and its helper decodes the entry and performs
+            // the general path's steps (out of line: the arm adds no state to this loop).
+            CInstr::NewRecK { .. } => leave!(HotNext::NewRec),
             CInstr::Return { .. } | CInstr::General => {
                 leave!(HotNext::General)
             }
@@ -2446,6 +2706,7 @@ fn integrated_call<const METERED: bool>(
     hot: &Hot<'_>,
     func_id: u32,
     code: &[CInstr],
+    step_max: u64,
 ) -> Result<bool, VmError> {
     let Hot {
         verified,
@@ -2477,9 +2738,14 @@ fn integrated_call<const METERED: bool>(
     // The general path's order: the instruction's step, the argument window's steps, the arguments
     // checked initialized, then typed against the verified signature; the caller's pc advanced; admission.
     if METERED {
-        charge_steps(&mut state.steps, limits, 1)?;
+        charge_finite(&mut state.steps, step_max, 1)?;
     }
-    charge_steps(&mut state.steps, limits, u64::from(argc))?;
+    // The ordinary instance keeps the policy-testing form (it charges nothing): its code is the reference one.
+    if METERED {
+        charge_finite(&mut state.steps, step_max, u64::from(argc))?;
+    } else {
+        charge_steps(&mut state.steps, limits, u64::from(argc))?;
+    }
     #[cfg_attr(not(test), allow(unused_variables))]
     let proven = check_call_args(state, verified, func_id, pcu, func, base, argc)?;
     #[cfg(test)]
@@ -2505,7 +2771,7 @@ fn integrated_call<const METERED: bool>(
 /// instruction's pc is on the frame for every error.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn call_indirect(
+fn call_indirect<const METERED: bool>(
     state: &mut ExecState,
     hot: &Hot<'_>,
     func_id: u32,
@@ -2513,6 +2779,7 @@ fn call_indirect(
     base: Reg,
     argc: u16,
     callee: Reg,
+    step_max: u64,
 ) -> Result<(), VmError> {
     let Hot {
         verified,
@@ -2535,11 +2802,20 @@ fn call_indirect(
             }
         }
     };
-    charge_steps(
-        &mut state.steps,
-        limits,
-        u64::from(argc) + state.tenvs.n_targs(fv.tenv) as u64,
-    )?;
+    // The ordinary instance keeps the policy-testing form (it charges nothing): its code is the reference one.
+    if METERED {
+        charge_finite(
+            &mut state.steps,
+            step_max,
+            u64::from(argc) + state.tenvs.n_targs(fv.tenv) as u64,
+        )?;
+    } else {
+        charge_steps(
+            &mut state.steps,
+            limits,
+            u64::from(argc) + state.tenvs.n_targs(fv.tenv) as u64,
+        )?;
+    }
     let want = if fv.closure {
         FunctionKind::ClosureBody
     } else {
@@ -2660,12 +2936,10 @@ fn integrated_return<const METERED: bool>(
     hot: &Hot<'_>,
     func_id: u32,
     code: &[CInstr],
+    step_max: u64,
 ) -> Result<bool, VmError> {
     let Hot {
-        verified,
-        module,
-        limits,
-        ..
+        verified, module, ..
     } = *hot;
     let pcu = state.stack.last().expect("a running frame").pc as u32;
     let (CInstr::Return { src } | CInstr::ReturnFast { src, .. }) = code[pcu as usize] else {
@@ -2680,7 +2954,7 @@ fn integrated_return<const METERED: bool>(
         return Ok(false);
     }
     if METERED {
-        charge_steps(&mut state.steps, limits, 1)?;
+        charge_finite(&mut state.steps, step_max, 1)?;
     }
     #[cfg_attr(not(test), allow(unused_variables))]
     let proven = check_return(state, verified, func_id, pcu, src)?;
@@ -2959,22 +3233,31 @@ fn drive_unwind(
 
 /// Charges `n` execution steps under the run's step policy, before the work they account for. Finite mode: checked
 /// addition — a charge that would pass the budget (or overflow the counter) is `StepBudgetExceeded`; never a saturated
-/// or renewed budget. Ordinary mode: nothing is counted. Every step charge of the VM goes through this function.
+/// or renewed budget. Ordinary mode: nothing is counted. Every charge is this function or [`charge_finite`] below it.
 #[inline]
 pub(crate) fn charge_steps(steps: &mut u64, limits: &Limits, n: u64) -> Result<(), VmError> {
     if let StepPolicy::Finite(budget) = limits.steps {
-        let max = budget.get();
-        match steps.checked_add(n) {
-            Some(total) => {
-                *steps = total;
-                if total > max {
-                    return Err(VmError::StepBudgetExceeded { max });
-                }
-            }
-            None => return Err(VmError::StepBudgetExceeded { max }),
-        }
+        charge_finite(steps, budget.get(), n)?;
     }
     Ok(())
+}
+
+/// The one step-charge arithmetic and the only writer of the counter: `n` steps against the finite budget `max`
+/// (checked addition; the counter is stored before the comparison; a charge that passes the budget or overflows is
+/// `StepBudgetExceeded`). Called directly only by code that exists under a finite policy alone (the metered instance,
+/// with the budget it received where the mode was selected); everything else goes through [`charge_steps`].
+#[inline(always)]
+pub(crate) fn charge_finite(steps: &mut u64, max: u64, n: u64) -> Result<(), VmError> {
+    match steps.checked_add(n) {
+        Some(total) => {
+            *steps = total;
+            if total > max {
+                return Err(VmError::StepBudgetExceeded { max });
+            }
+            Ok(())
+        }
+        None => Err(VmError::StepBudgetExceeded { max }),
+    }
 }
 
 /// The steps a finite budget still allows (`None` in ordinary mode, where no step budget caps any work).
@@ -3050,8 +3333,12 @@ fn invoke_cleanup_closure(
     )
 }
 
-/// Executes `CallNativeT` (out of line from the general dispatch): as `CallNative` (argument window charged and
-/// duplicated first), with the return type the site declares, resolved for this activation (metered when open).
+/// Argument windows up to this width are lent to a typed native without duplication (see `call_native_typed`).
+const LENT_ARGS: usize = 4;
+
+/// Executes `CallNativeT` (out of line from the general dispatch): as `CallNative` (argument window charged first),
+/// with the return type the site declares, resolved for this activation (metered when open). A window of at most
+/// [`LENT_ARGS`] registers is lent to the native (moved out and back, no count changes); a wider one is duplicated.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn call_native_typed(
@@ -3090,28 +3377,72 @@ fn call_native_typed(
             arg_ty(&a, resolver, func_id, pcu)?
         }
     };
-    let mut argvals: Vec<Value> = Vec::with_capacity(argc as usize);
-    {
+    let _ = verified;
+    #[cfg(test)]
+    test_hooks::stale_arg_before_native(state, base, argc);
+    let result = if usize::from(argc) <= LENT_ARGS && host.is_leaf(native) {
+        // The argument window is lent to the native, which is a leaf by contract (it cannot run program code, change
+        // the frame stack, suspend or re-enter the VM, so nothing can observe the registers while they are empty): its
+        // values are moved out of the registers into a fixed array and
+        // moved back after the call, on success and on failure alike. No reference count changes and no allocation;
+        // the registers own the arguments throughout (a native cannot observe or change registers).
+        let mut lent: [Value; LENT_ARGS] = [Value::Unit, Value::Unit, Value::Unit, Value::Unit];
+        let n = usize::from(argc);
+        {
+            let mut f = top(state);
+            // Every check a duplication would make happens first; only then are the registers taken (infallibly), so
+            // a refused window leaves every register as it was.
+            f.check_window(base, u32::from(argc), pcu)?;
+            for (i, slot) in lent.iter_mut().enumerate().take(n) {
+                *slot = f.take_checked(Reg(base.0 + i as u32));
+            }
+        }
+        #[cfg(test)]
+        test_hooks::count_lent();
+        let result = call_native_with_ret(
+            host,
+            module,
+            instances,
+            state,
+            out,
+            limits,
+            native,
+            &lent[..n],
+            func_id,
+            pcu,
+            None,
+            declared,
+        );
         let mut f = top(state);
-        for i in 0..u32::from(argc) {
-            match f.dup_reg(Reg(base.0 + i), pcu) {
-                Ok(v) => argvals.push(v),
-                Err(e) => {
-                    for v in argvals {
-                        v.release(f.heap);
+        for (j, v) in lent.iter_mut().enumerate().take(n) {
+            f.put_back(Reg(base.0 + j as u32), std::mem::replace(v, Value::Unit));
+        }
+        result
+    } else {
+        let mut argvals: Vec<Value> = Vec::with_capacity(argc as usize);
+        {
+            let mut f = top(state);
+            for i in 0..u32::from(argc) {
+                match f.dup_reg(Reg(base.0 + i), pcu) {
+                    Ok(v) => argvals.push(v),
+                    Err(e) => {
+                        for v in argvals {
+                            v.release(f.heap);
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
                 }
             }
         }
-    }
-    let _ = verified;
-    let result = call_native_with_ret(
-        host, module, instances, state, out, limits, native, &argvals, func_id, pcu, None, declared,
-    );
-    for v in argvals {
-        v.release(&mut state.heap);
-    }
+        let result = call_native_with_ret(
+            host, module, instances, state, out, limits, native, &argvals, func_id, pcu, None,
+            declared,
+        );
+        for v in argvals {
+            v.release(&mut state.heap);
+        }
+        result
+    };
     let result = result?;
     let mut f = top(state);
     f.write(dst, result);
@@ -3215,7 +3546,7 @@ fn call_native(
     args: &[Value],
     func_id: u32,
     pcu: u32,
-    disposing: Option<Box<dyn std::any::Any>>,
+    disposing: Option<&mut Option<Box<dyn std::any::Any>>>,
 ) -> Result<Value, VmError> {
     let ret = verified
         .native_ret(idx as usize)
@@ -3246,7 +3577,7 @@ fn call_native_with_ret(
     args: &[Value],
     func_id: u32,
     pcu: u32,
-    disposing: Option<Box<dyn std::any::Any>>,
+    disposing: Option<&mut Option<Box<dyn std::any::Any>>>,
     ret: ValTy,
 ) -> Result<Value, VmError> {
     // Integrity check point before any native effect: output, OS effects, disposal.
@@ -3321,7 +3652,7 @@ pub(crate) fn dispose_handle(
             pc: pcu,
         });
     }
-    let released = state.handles.release(handle).ok();
+    let mut released = state.handles.release(handle).ok();
     call_native(
         host,
         verified,
@@ -3334,7 +3665,7 @@ pub(crate) fn dispose_handle(
         &[Value::Handle(handle)],
         func_id,
         pcu,
-        released,
+        Some(&mut released),
     )
 }
 
@@ -3473,6 +3804,89 @@ fn get_field(
             "GetField on a non-composite",
         )),
     }
+}
+
+/// A load-time specialized `CallNativeT` of a collection member with an inline result (the extension tier's member family), out of line
+/// (as `get_field`). The same sequence as `call_native_typed` → `call_native_with_ret` → `NativeHost::call` for such a
+/// site: the argument steps; the return-type resolution step (`resolve`, one node: the resolve-work limit, then one
+/// step); the arguments read (an uninitialized register faults); the integrity check point before any native effect;
+/// the member's single implementation; the return-type check; the result written to `dst`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn member_call(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    member: u8,
+    argc: u8,
+    resolve: u8,
+    base: Reg,
+    dst: Reg,
+) -> Result<(), VmError> {
+    let (f, steps, limits, func_id, pcu) = (&mut *cx.f, &mut *cx.steps, cx.limits, cx.func, cx.pc);
+    charge_steps(steps, limits, u64::from(argc))?;
+    if resolve != 0 {
+        if limits.max_resolve_work < 1 {
+            return Err(VmError::ResolveLimitExceeded {
+                func: func_id,
+                pc: pcu,
+                max: limits.max_resolve_work,
+            });
+        }
+        charge_steps(steps, limits, 1)?;
+    }
+    let m = crate::native::CollMember::from_code(member).ok_or(VmError::HeapIntegrity)?;
+    #[cfg(test)]
+    test_hooks::stale_arg_before_member(f, base, argc);
+    let v = {
+        let unit = Value::Unit;
+        let (a, b, heap) = f.args2_and_heap(base, argc, pcu)?;
+        // The general call checks that every heap argument of the window is live before the native runs (and so
+        // before the member's own step). Here the receiver is resolved by the member itself before its step, with the
+        // same `HeapIntegrity` when it is stale; the second argument is the one the member would only touch after
+        // its step, so it is checked here. Both tiers then report a stale argument as the same error at the same
+        // step count (`v8_tests::a_stale_member_argument_is_refused_before_the_members_step_in_both_tiers`).
+        if let Some(Value::Obj(h)) = b {
+            heap.index_of(h).map_err(|_| VmError::HeapIntegrity)?;
+        }
+        if heap.fault() {
+            return Err(VmError::HeapIntegrity);
+        }
+        let r = crate::native::coll_member(m, heap, steps, limits, a, b.unwrap_or(&unit));
+        #[cfg(test)]
+        if r.is_ok() {
+            test_hooks::after_member(heap);
+        }
+        r
+    }
+    .map_err(|e| native_fail_to_vm(e, func_id, pcu, limits))?;
+    #[cfg(test)]
+    let v = test_hooks::forge_member_result(v);
+    // The return contract (an inline value: one tag test), with the failure the general call reports.
+    match v.ty(f.heap) {
+        Ok(t) if t == m.result() => {}
+        Ok(found) => {
+            v.release(f.heap);
+            return Err(native_fail_to_vm(
+                NativeFailure::ReturnContract {
+                    expected: m.result(),
+                    found,
+                },
+                func_id,
+                pcu,
+                limits,
+            ));
+        }
+        Err(_) => {
+            v.release(f.heap);
+            return Err(native_fail_to_vm(
+                NativeFailure::HeapIntegrity,
+                func_id,
+                pcu,
+                limits,
+            ));
+        }
+    }
+    f.write(dst, v);
+    Ok(())
 }
 
 /// `SetField` (out of line, as `get_field`).
@@ -3630,6 +4044,7 @@ mod tests {
                 &mut f,
                 steps,
                 &limits,
+                step_budget_max(&limits),
                 &crate::compact::lower_slice(&code),
                 &consts,
             )
@@ -3639,8 +4054,11 @@ mod tests {
                 HotNext::Call => "call",
                 HotNext::Return => "return",
                 HotNext::CallIndirect => "call_indirect",
+                HotNext::NewRec => "new_rec",
                 // Only selected at load time with verifier evidence (`lower_slice` has none).
-                HotNext::CallFast | HotNext::ReturnFast => unreachable!("no evidence in this test"),
+                HotNext::CallFast | HotNext::ReturnFast | HotNext::Ext => {
+                    unreachable!("no evidence in this test")
+                }
             };
             assert_eq!(got, want, "{code:?}");
             assert_eq!(f.pc, 0, "stopped at the instruction, nothing executed");
@@ -3879,6 +4297,7 @@ mod tests {
                 &mut f,
                 steps,
                 &limits,
+                step_budget_max(&limits),
                 &crate::compact::lower_slice(&code),
                 &consts,
             )
@@ -3891,15 +4310,29 @@ mod tests {
                 Instr::Call { targs, .. } if targs.is_empty() => "call",
                 Instr::CallIndirect { .. } => "call_indirect",
                 Instr::Return { .. } => "return",
+                // A directly named record type with at most four field registers below 2^16.
+                Instr::NewRecord {
+                    dst,
+                    ty: TypeRef::Instance(_),
+                    field_regs,
+                } if field_regs.len() <= 4
+                    && dst.0 <= 0xFFFF
+                    && field_regs.iter().all(|r| r.0 <= 0xFFFF) =>
+                {
+                    "new_rec"
+                }
                 _ => "general",
             };
             let got_stop = match stop {
                 HotNext::General => "general",
+                HotNext::NewRec => "new_rec",
                 HotNext::Call => "call",
                 HotNext::Return => "return",
                 HotNext::CallIndirect => "call_indirect",
                 // Only selected at load time with verifier evidence (`lower_slice` has none).
-                HotNext::CallFast | HotNext::ReturnFast => unreachable!("no evidence in this test"),
+                HotNext::CallFast | HotNext::ReturnFast | HotNext::Ext => {
+                    unreachable!("no evidence in this test")
+                }
             };
             assert_eq!(got_stop, expected_stop, "{i:?}");
             let expected = usize::from(is_simple(i));
@@ -4022,9 +4455,9 @@ mod tests {
             let run = |st: &mut crate::frame::ExecState, code: &[CInstr]| {
                 let (mut f, steps) = st.top_mut_and_steps();
                 let r = if metered {
-                    run_window::<true>(&mut f, steps, &limits, code, &[])
+                    run_window::<true>(&mut f, steps, &limits, step_budget_max(&limits), code, &[])
                 } else {
-                    run_window::<false>(&mut f, steps, &limits, code, &[])
+                    run_window::<false>(&mut f, steps, &limits, step_budget_max(&limits), code, &[])
                 };
                 (r.map(|_| ()), f.pc)
             };
@@ -4162,9 +4595,9 @@ mod tests {
             st.heap.latch_for_test();
             let (mut f, steps) = st.top_mut_and_steps();
             let e = if metered {
-                run_window::<true>(&mut f, steps, &limits, &code, &[])
+                run_window::<true>(&mut f, steps, &limits, step_budget_max(&limits), &code, &[])
             } else {
-                run_window::<false>(&mut f, steps, &limits, &code, &[])
+                run_window::<false>(&mut f, steps, &limits, step_budget_max(&limits), &code, &[])
             };
             assert!(
                 matches!(e, Err(VmError::HeapIntegrity)),
@@ -4238,9 +4671,23 @@ mod tests {
             let run = |st: &mut crate::frame::ExecState, code: &[CInstr], consts: &[Value]| {
                 let (mut f, steps) = st.top_mut_and_steps();
                 let res = if metered {
-                    run_window::<true>(&mut f, steps, &limits, code, consts)
+                    run_window::<true>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        code,
+                        consts,
+                    )
                 } else {
-                    run_window::<false>(&mut f, steps, &limits, code, consts)
+                    run_window::<false>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        code,
+                        consts,
+                    )
                 };
                 (res.map(|_| ()), f.pc)
             };
@@ -4436,9 +4883,23 @@ mod tests {
                     REGION.with(|c| c.set((0, 0)));
                     let (mut f, steps) = st.top_mut_and_steps();
                     let res = if metered {
-                        run_window::<true>(&mut f, steps, &limits, code, &[])
+                        run_window::<true>(
+                            &mut f,
+                            steps,
+                            &limits,
+                            step_budget_max(&limits),
+                            code,
+                            &[],
+                        )
                     } else {
-                        run_window::<false>(&mut f, steps, &limits, code, &[])
+                        run_window::<false>(
+                            &mut f,
+                            steps,
+                            &limits,
+                            step_budget_max(&limits),
+                            code,
+                            &[],
+                        )
                     };
                     ((res.map(|_| ()), f.pc), REGION.with(std::cell::Cell::get))
                 };
@@ -4805,9 +5266,23 @@ mod tests {
                     let (mut f, steps) = st.top_mut_and_steps();
                     let lowered = crate::compact::lower_slice(&code);
                     let run = if metered {
-                        run_window::<true>(&mut f, steps, &limits, &lowered, &[])
+                        run_window::<true>(
+                            &mut f,
+                            steps,
+                            &limits,
+                            step_budget_max(&limits),
+                            &lowered,
+                            &[],
+                        )
                     } else {
-                        run_window::<false>(&mut f, steps, &limits, &lowered, &[])
+                        run_window::<false>(
+                            &mut f,
+                            steps,
+                            &limits,
+                            step_budget_max(&limits),
+                            &lowered,
+                            &[],
+                        )
                     };
                     let Err(e) = run else {
                         panic!("{instr:?}: must fail")
@@ -6040,12 +6515,62 @@ mod tests {
     }
 }
 
+/// The length a preparation reservation asks for: `n`, except under test when this is the reservation point selected
+/// by `test_hooks::fail_prep_reservation` — then an impossible length, so the REAL `try_reserve_exact` is refused by the
+/// allocator API and the caller's own error mapping runs (not a simulated early return).
+#[inline(always)]
+pub(crate) fn prep_len(n: usize) -> usize {
+    #[cfg(test)]
+    {
+        if test_hooks::prep_reserve_point() {
+            return usize::MAX;
+        }
+    }
+    n
+}
+
+/// Preparation fault point for the type-resolver phase (its own reservations live in pura-bytecode and are fault-tested
+/// there; this point checks the VM's mapping and rollback): in test builds, the `k`-th preparation reservation of a
+/// run can be made to fail (`test_hooks::fail_prep_reservation`), exercising the controlled
+/// `VmError::HeapStorageUnavailable` path; in every other build this is the constant `false`.
+#[inline(always)]
+pub(crate) fn prep_reserve_fails() -> bool {
+    #[cfg(test)]
+    {
+        test_hooks::prep_reserve_point()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Test-only seams (`#[cfg(test)]`): inspection of a heap-valued entry result before teardown (only inline values are
 /// exported from a run) and the number of objects still live after the last run's teardown on this thread.
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// (points reached in this run, the point that must fail).
+        static PREP_RESERVE: Cell<(u32, Option<u32>)> = const { Cell::new((0, None)) };
+    }
+    /// The `k`-th (1-based) preparation reservation of the next run fails; `None` disables. Resets the point counter.
+    pub(crate) fn fail_prep_reservation(k: Option<u32>) {
+        PREP_RESERVE.with(|c| c.set((0, k)));
+    }
+    /// Preparation reservation points reached since the last `fail_prep_reservation`.
+    pub(crate) fn prep_points() -> u32 {
+        PREP_RESERVE.with(|c| c.get().0)
+    }
+    pub(crate) fn prep_reserve_point() -> bool {
+        PREP_RESERVE.with(|c| {
+            let (n, k) = c.get();
+            c.set((n + 1, k));
+            k == Some(n + 1)
+        })
+    }
 
     type Inspector = Box<dyn FnOnce(&Value, &mut ExecState)>;
     thread_local! {
@@ -6126,6 +6651,110 @@ pub(crate) mod test_hooks {
         if STALE_IN_TEARDOWN.with(|c| c.replace(false)) {
             state.defect_decrement_first_object(consts);
         }
+    }
+    thread_local! {
+        static STALE_ARG: Cell<Option<u32>> = const { Cell::new(None) };
+        pub(crate) static LENT_CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+    /// Defect injection: at the next typed native call, the object of argument `j` loses its register's reference
+    /// (an unaccounted release), so that register holds a stale handle when the window is lent or duplicated.
+    pub(crate) fn stale_arg_at_next_native(j: u32) {
+        STALE_ARG.with(|c| c.set(Some(j)));
+    }
+    pub(super) fn stale_arg_before_native(state: &mut ExecState, base: Reg, argc: u16) {
+        if let Some(j) = STALE_ARG.with(|c| c.take()) {
+            assert!(j < u32::from(argc), "stale argument outside the window");
+            let f = super::top(state);
+            let h = match f.read(Reg(base.0 + j), 0) {
+                Ok(Value::Obj(h)) => h.clone_for_test(),
+                other => panic!("argument {j} is not a heap value: {other:?}"),
+            };
+            f.heap.defect_decrement_for_test(&h);
+            crate::rheap::discard_handle(h);
+        }
+    }
+    /// One error as the interpreter raised it, before unwinding, cleanup or teardown could replace it: the error,
+    /// the step counter, the innermost frame's function and pc, and the live objects at that instant.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Raised {
+        pub(crate) error: String,
+        pub(crate) steps: u64,
+        pub(crate) func: u32,
+        pub(crate) pc: usize,
+        pub(crate) live: u32,
+    }
+    thread_local! {
+        static RAISED: RefCell<Vec<Raised>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(super) fn note_raised(e: &VmError, state: &ExecState) {
+        let (func, pc) = if state.stack.is_empty() {
+            (u32::MAX, usize::MAX)
+        } else {
+            let f = state.top();
+            (f.func.0, f.pc)
+        };
+        RAISED.with(|r| {
+            r.borrow_mut().push(Raised {
+                error: format!("{e:?}"),
+                steps: state.steps,
+                func,
+                pc,
+                live: state.heap.live(),
+            });
+        });
+    }
+    /// The errors raised since the last call, in order (the first is the one the failing instruction raised).
+    pub(crate) fn take_raised() -> Vec<Raised> {
+        RAISED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
+    thread_local! {
+        static PREPARE: RefCell<Vec<(super::PreparePhase, u64, bool)>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(super) fn note_prepare(phase: super::PreparePhase, units: u64, admitted: bool) {
+        PREPARE.with(|p| p.borrow_mut().push((phase, units, admitted)));
+    }
+    /// The preparation charges since the last call, in order: (phase, units, admitted).
+    pub(crate) fn take_prepare() -> Vec<(super::PreparePhase, u64, bool)> {
+        PREPARE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    }
+    thread_local! {
+        static FORGE_MEMBER: Cell<bool> = const { Cell::new(false) };
+    }
+    /// The next extension-tier member call sees an `Int` where its member returned its declared (inline) value.
+    pub(crate) fn forge_next_member_result() {
+        FORGE_MEMBER.with(|c| c.set(true));
+    }
+    pub(super) fn forge_member_result(v: Value) -> Value {
+        if FORGE_MEMBER.with(|c| c.replace(false)) {
+            Value::Int(7)
+        } else {
+            v
+        }
+    }
+    /// Disarms a pending [`stale_arg_at_next_native`] (a run that was refused before reaching a native leaves it armed).
+    pub(crate) fn take_stale_arg_for_test() -> Option<u32> {
+        STALE_ARG.with(|c| c.take())
+    }
+    /// [`stale_arg_before_native`] for the extension tier's member call (the same injection, on the same window).
+    pub(super) fn stale_arg_before_member(f: &mut crate::frame::FrameMut<'_>, base: Reg, argc: u8) {
+        if let Some(j) = STALE_ARG.with(|c| c.take()) {
+            assert!(j < u32::from(argc), "stale argument outside the window");
+            let h = match f.read(Reg(base.0 + j), 0) {
+                Ok(Value::Obj(h)) => h.clone_for_test(),
+                other => panic!("argument {j} is not a heap value: {other:?}"),
+            };
+            f.heap.defect_decrement_for_test(&h);
+            crate::rheap::discard_handle(h);
+        }
+    }
+    /// [`after_native`] for the extension tier's member call.
+    pub(super) fn after_member(heap: &Heap) {
+        if LATCH_AFTER_NATIVE.with(|c| c.replace(false)) {
+            heap.latch_for_test();
+        }
+    }
+    pub(super) fn count_lent() {
+        LENT_CALLS.with(|c| c.set(c.get() + 1));
     }
     pub(super) fn after_native(state: &ExecState) {
         if LATCH_AFTER_NATIVE.with(|c| c.replace(false)) {
