@@ -66,6 +66,10 @@ Review meaningful increments rather than interrupting development for every impl
 - Preserve defensive validation, resource limits, and error handling.
 - Do not weaken tests, verification, or security controls to make an implementation pass.
 - Require evidence before making performance claims or optimizing critical execution paths.
+- When changing the VM, follow "Extending the VM" in CONTRIBUTING.md: a continuing arm of the simple-instruction loop
+  ends by fetching `ins = &code[pc]` and a leaving arm uses `leave!`; collection and other non-scalar operations go
+  through an extension family, not new loop arms; natives are declared in the catalog, and leaf natives are registered
+  only through `leaf!`; every new path gets tests that show which path ran.
 - Preserve legitimate authorship, attribution, and licensing obligations.
 
 Do not modify unrelated work or overwrite existing user changes.

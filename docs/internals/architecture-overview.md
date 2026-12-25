@@ -43,6 +43,7 @@ crates/
   pura-source-linux  Linux source provider: descriptor-relative, confined, bounded reads (the only external dep)
   pura-sema          Whole-program name binding, type checking and inference, SemanticModel   [frontend]
   pura-compile       Constant evaluation; lowering to bytecode; source map
+  pura-natives       Declarative native catalog: every native's key, class, name, signature and index (no dependencies)
   pura-bytecode      Bytecode model (format v8), instruction set, constant pool, encoder/decoder, verifier
   pura-vm            Register VM: compact runtime, per-run heap, frames, natives, errors, resource limits
   pura-cli           `pura` driver: assembles the pipeline and the VM, renders diagnostics and runtime errors
@@ -54,19 +55,20 @@ Production dependency edges (from each crate's `[dependencies]`; no cycles):
 
 | Crate | Depends on |
 |---|---|
-| `pura-span`, `pura-bytecode` | nothing |
+| `pura-span`, `pura-natives` | nothing |
+| `pura-bytecode` | `pura-natives` |
 | `pura-diagnostics`, `pura-ast` | `pura-span` |
 | `pura-lexer` | `pura-span`, `pura-diagnostics` |
 | `pura-parser` | `pura-span`, `pura-diagnostics`, `pura-ast`, `pura-lexer` |
-| `pura-modules`, `pura-sema` | `pura-span`, `pura-diagnostics`, `pura-ast`, `pura-parser` (each independently; `pura-sema` does not depend on `pura-modules`) |
+| `pura-modules`, `pura-sema` | `pura-span`, `pura-diagnostics`, `pura-ast`, `pura-parser` (each independently; `pura-sema` does not depend on `pura-modules`); `pura-sema` also `pura-natives` |
 | `pura-source-linux` | `pura-modules` (+ `rustix` on supported Linux targets) |
-| `pura-compile` | `pura-span`, `pura-diagnostics`, `pura-ast`, `pura-sema`, `pura-bytecode` |
-| `pura-vm` | `pura-bytecode` |
-| `pura-cli` | `pura-span`, `pura-diagnostics`, `pura-parser`, `pura-sema`, `pura-compile`, `pura-bytecode`, `pura-vm`, `pura-modules`, `pura-source-linux` |
+| `pura-compile` | `pura-span`, `pura-diagnostics`, `pura-ast`, `pura-sema`, `pura-bytecode`, `pura-natives` |
+| `pura-vm` | `pura-bytecode`, `pura-natives` |
+| `pura-cli` | `pura-span`, `pura-diagnostics`, `pura-parser`, `pura-sema`, `pura-compile`, `pura-bytecode`, `pura-vm`, `pura-natives`, `pura-modules`, `pura-source-linux` |
 
-The VM's only production dependency is `pura-bytecode` (`crates/pura-vm/Cargo.toml`); the frontend crates are
-development dependencies used to compile test programs. The bytecode crate has no dependency at all, so the
-verifier cannot rely on frontend facts.
+The VM's production dependencies are `pura-bytecode` and `pura-natives` (`crates/pura-vm/Cargo.toml`); the frontend
+crates are development dependencies used to compile test programs. The bytecode crate depends only on the native
+catalog, which has no dependency at all, so the verifier cannot rely on frontend facts.
 
 ## Data flow
 

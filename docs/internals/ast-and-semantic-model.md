@@ -88,11 +88,12 @@ within one analysis.
 `scope: ScopeId`.
 
 For the built-in collections the model also records, by node, the resolved **collection operation** of each member
-call, associated-function path and `weak(…)` call (`coll_op`: a generic native `k`, `Len`, `Upgrade`, `MakeWeak`,
+call, associated-function path and `weak(…)` call (`coll_op`: a native of the catalog, `Len`, `Upgrade`, `MakeWeak`,
 `New` or `Of`), and the **iteration** of each `for` statement (`for_loop`: the kind — elements, enumerate, keys,
-values or entries — and whether the iterable is a view call whose receiver is the collection). `coll_native_index(k)`
-gives the native index of collection native `k` (the catalog length plus `k`), and `coll_parts(ty)` the constructor
-and type arguments of a collection or weak type. `break`/`continue` are accepted only inside a `while` or `for` body
+values or entries — and whether the iterable is a view call whose receiver is the collection). Natives are
+identified by their `pura_natives::Native` key: `native_catalog()` is the catalog the program was analysed against
+and `native_index(native)` the index a native call instruction carries in it (`None` when that catalog lacks the
+native); `coll_parts(ty)` gives the constructor and type arguments of a collection or weak type. `break`/`continue` are accepted only inside a `while` or `for` body
 of the same function or closure, and never leave a `defer` body.
 
 ### Determinism (point 8)
