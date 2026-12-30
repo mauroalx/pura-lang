@@ -51,12 +51,13 @@ fn run(m: &BytecodeModule, shadow_off: bool, opt_fused: bool) -> (String, String
     )
 }
 
-/// `k` holds a parameter of every operand kind the variants need (registers 0..=12 in declaration order), placeholders
-/// `let hN = 0` (a scalar `LoadConst` into a register nothing reads), then a string and a list element (reference
-/// writers). Each placeholder but the last is replaced in the bytecode by one variant writing that register, with the same
-/// instruction count (no offset changes): the variant is then its register's only writer, so the register is outside
-/// `k`'s set, and the real verifier must accept the rewritten module. The last placeholder stays (`LoadConst` of a
-/// scalar). `weak_of` puts the weak reference type `MakeWeak` writes into the module's types.
+/// `k` holds a parameter of every operand kind the variants need (registers 0..=12 in declaration order) and placeholders
+/// `let hN = 0` (a scalar `LoadConst` into a register nothing reads). Each placeholder but the last is replaced in the
+/// bytecode by one writer of that register, with the same instruction count (no offset changes): an inline-classified
+/// variant, then two reference writers (a `LoadConst` of a string, an `IndexGet` of a list of strings). Each is then its
+/// register's only writer, so an inline variant's register is outside `k`'s set and a reference writer's register must
+/// be in it; the real verifier must accept the rewritten module. The last placeholder stays (`LoadConst` of a scalar).
+/// `weak_of` puts the weak reference type `MakeWeak` writes into the module's types.
 const SRC: &str = "enum E { A(Int), B }
 record P { x: Int }
 fn k(e: E, xs: List<String>, m: Map<Int, Int>, st: Set<Int>, li: List<Int>, a: String, b: String, p: P, q: P, x: Bool, y: Bool, fl: Float, n: Int) -> Int {
@@ -83,8 +84,9 @@ fn k(e: E, xs: List<String>, m: Map<Int, Int>, st: Set<Int>, li: List<Int>, a: S
     let h21 = 0
     let h22 = 0
     let h23 = 0
+    let h24 = 0
+    let h25 = 0
     let s = \"held\"
-    let el = xs[n % 2]
     if n == 0 {
         return 0
     }
@@ -97,7 +99,7 @@ fn main() {
     let m: Map<Int, Int> = [1: 10, 2: 20, 3: 30]
     let st: Set<Int> = Set::of()
     let li: List<Int> = [1]
-    print(k(E::A(7), [\"p\", \"q\"], m, st, li, \"a\", \"b\", P { x: 1 }, P { x: 1 }, true, false, 1.5, 3), m.len(), st.len(), li.len())
+    print(k(E::A(7), [\"p\", \"q\", \"r\", \"s\"], m, st, li, \"a\", \"b\", P { x: 1 }, P { x: 1 }, true, false, 1.5, 3), m.len(), st.len(), li.len())
 }
 ";
 
@@ -219,7 +221,7 @@ fn variants() -> Vec<Variant> {
 }
 
 /// The rewritten module, the variants' (name, destination), the placeholder left in place, and the destinations of
-/// the reference writers (`LoadConst` of a string, `IndexGet`).
+/// the two reference writers (`LoadConst` of a string, `IndexGet` of `xs[n]`).
 fn rewritten() -> (BytecodeModule, Vec<(&'static str, u32)>, u32, Vec<u32>) {
     let mut m = compile(SRC);
     let ki = func_idx(&m, "k") as usize;
@@ -237,8 +239,11 @@ fn rewritten() -> (BytecodeModule, Vec<(&'static str, u32)>, u32, Vec<u32>) {
         })
         .collect();
     let vs = variants();
+    let held = (0..consts.len() as u32)
+        .find(|&i| matches!(consts.get(pura_bytecode::ConstIdx(i)), Some(Const::Str(_))))
+        .expect("a string constant");
     assert!(
-        ph.len() > vs.len(),
+        ph.len() > vs.len() + 2,
         "placeholders: {ph:?} in {:?}",
         &f.code[..jf]
     );
@@ -247,18 +252,20 @@ fn rewritten() -> (BytecodeModule, Vec<(&'static str, u32)>, u32, Vec<u32>) {
         f.code[*pc] = mk(*dst, *pc as u32);
         sites.push((name, dst.0));
     }
-    let left = ph[sites.len()].1 .0;
-    let refs: Vec<u32> = f.code[..jf]
-        .iter()
-        .filter_map(|i| match i {
-            Instr::LoadConst { dst, k } if matches!(consts.get(*k), Some(Const::Str(_))) => {
-                Some(dst.0)
-            }
-            Instr::IndexGet { dst, .. } => Some(dst.0),
-            _ => None,
-        })
-        .collect();
-    (m, sites, left, refs)
+    let n = sites.len();
+    let (s_pc, s_dst) = ph[n];
+    f.code[s_pc] = Instr::LoadConst {
+        dst: s_dst,
+        k: pura_bytecode::ConstIdx(held),
+    };
+    let (e_pc, e_dst) = ph[n + 1];
+    f.code[e_pc] = Instr::IndexGet {
+        dst: e_dst,
+        coll: R_XS,
+        key: R_N,
+    };
+    let left = ph[n + 2].1 .0;
+    (m, sites, left, vec![s_dst.0, e_dst.0])
 }
 
 /// Every inline-classified writer is the only writer of a register outside `k`'s set in a module the verifier accepts;
@@ -311,8 +318,9 @@ fn inline_classified_writers_are_outside_the_set_and_own_nothing() {
 }
 
 /// A `match m.get(…)` whose key is a call keeps the generic native call, which the load-time `Option` match fusion runs
-/// as one entry: the fused entry writes the tag register itself. That register is written only by the tag read, so it
-/// is outside the function's set; the fused and unfused runs agree, with shadow on and off.
+/// as one entry: the fused entry writes the tag register itself. With the tag in a register that only the tag read
+/// writes, that register is outside the function's set; the fused entry runs, and the fused and unfused runs agree,
+/// with shadow on and off and nothing alive at teardown.
 #[test]
 fn the_fused_option_match_writes_its_tag_outside_the_set() {
     let src = "fn id(x: Int) -> Int {
@@ -334,28 +342,54 @@ fn main() {
     print(o(m, 4))
 }
 ";
-    let m = compile(src);
+    let mut m = compile(src);
+    let oi = func_idx(&m, "o");
+    // The compiler reuses the tag's temporary register later, and a later write would release whatever it held. The
+    // tag read and its comparison are moved to a fresh register that nothing else writes, so the tag register holds
+    // what the fused entry wrote until the frame is released.
+    let f = &mut m.functions[oi as usize];
+    let fresh = Reg(f.num_registers);
+    f.num_registers += 1;
+    let g = f
+        .code
+        .iter()
+        .position(|i| matches!(i, Instr::GetTag { .. }))
+        .expect("the tag read");
+    let Instr::GetTag { dst: t, src } = f.code[g] else {
+        unreachable!()
+    };
+    f.code[g] = Instr::GetTag { dst: fresh, src };
+    let cmp = (g + 1..f.code.len())
+        .find(|&j| matches!(f.code[j], Instr::IntCmp { .. }))
+        .expect("the tag comparison");
+    if let Instr::IntCmp { a, b, .. } = &mut f.code[cmp] {
+        assert!(*a == t || *b == t, "the comparison reads the tag");
+        for r in [a, b] {
+            if *r == t {
+                *r = fresh;
+            }
+        }
+    }
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
     let v = verify(&m, &reg).expect("verifies");
-    let oi = func_idx(&m, "o");
     let mut charged = 0u64;
     let sets = crate::compact::RefSets::build_verified(&m, &v, &Limits::default(), &mut charged)
         .expect("sets");
     let set = sets.of(oi);
-    let tags: Vec<u32> = m.functions[oi as usize]
+    let writers = m.functions[oi as usize]
         .code
         .iter()
-        .filter_map(|i| match i {
-            Instr::GetTag { dst, .. } => Some(dst.0),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(tags.len(), 1, "one tag read: {tags:?}");
+        .filter(|i| crate::compact::written_reg_for_test(i) == Some(fresh.0))
+        .count();
+    assert_eq!(
+        writers, 1,
+        "the tag read is the fresh register's only writer"
+    );
     assert!(
-        !set.contains(tags[0]),
+        !set.contains(fresh.0),
         "the tag register r{} is outside the set",
-        tags[0]
+        fresh.0
     );
     drop(v);
     let want = (true, "340\n", Some(0));
