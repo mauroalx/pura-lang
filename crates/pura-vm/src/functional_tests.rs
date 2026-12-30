@@ -973,6 +973,8 @@ fn call_mixed() -> Float {\n    return mixed(3, 1.25, true) + mixed(4, 0.5, fals
 
 #[test]
 fn a_returned_frame_releases_its_registers_before_the_next_call() {
+    // The subject is the call protocol itself; the evaluated inlining pass (which would replace the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     // Two sequential calls: at the exact aggregate limit (the caller's registers plus one callee frame) both run,
     // because the first callee's registers are released when it returns; one register less refuses the first call.
     let src = "fn f(n: Int) -> Int {\n    return n + 1\n}\nfn twice() -> Int {\n    return f(1) + f(2)\n}\nfn main() {}";
@@ -1005,6 +1007,12 @@ fn indirect_calls_transfer_arguments_and_captures_exactly() {
     // with the closure when the run ends.
     let src = "fn order() -> Int {\n    let g = fn(a: Int, b: Int, c: Int) -> Int {\n        return a * 100 + b * 10 + c\n    }\n    return g(3, 4, 5)\n}\n\
 fn capture(s: String) -> Int {\n    let g = fn(n: Int) -> String {\n        return s\n    }\n    let r = g(1)\n    return 7\n}\nfn main() {}";
+    // The runtime argument transfer of an indirect call (rule K would inline the `order` site: its target is
+    // statically known); then the same program with rule K on.
+    pura_compile::set_closure_inlining_for_tests(false);
+    let off = call(src, "order", &[]);
+    pura_compile::set_closure_inlining_for_tests(true);
+    assert_eq!(off, Ok(Value::Int(345)));
     assert_eq!(call(src, "order", &[]), Ok(Value::Int(345)));
     let src2 = format!("{src}\nfn t() -> Int {{\n    return capture(\"captured\")\n}}");
     assert_eq!(call(&src2, "t", &[]), Ok(Value::Int(7)));
@@ -1135,6 +1143,75 @@ fn main() {
 }
 
 #[test]
+fn generic_call_sites_inside_a_generic_caller_hit_under_its_environment() {
+    // The inner call sites run in `twice`'s activation, whose environment is `[Int]` (a hit must match the caller's
+    // environment, not an absent one); `twice` itself is called from `main` (no environment). Every call site hits
+    // after its first execution, and the charges at the budget boundary equal those of the run without the table.
+    let src = "fn id<T>(x: T) -> T {
+    return x
+}
+fn twice<U>(u: U) -> U {
+    print(\"t\")
+    return id::<U>(id::<U>(u))
+}
+fn main() {
+    var i = 0
+    var s = 0
+    while i < 12 {
+        s = s + twice::<Int>(i)
+        i = i + 1
+    }
+}
+";
+    let (calls, returns) = assert_same_budget_boundary(src);
+    // 12 iterations x 3 call sites (one outer, two inner); each site misses once.
+    assert!(
+        calls >= 33,
+        "inner and outer call sites hit ({calls} call hits)"
+    );
+    // `twice`'s return hits on every later iteration. `id`'s single return site is reached alternately under the two
+    // environments shared from its two call sites' entries (equal contents, distinct `Rc`s; entries match by identity),
+    // so it is not required to hit.
+    assert!(
+        returns >= 11,
+        "the return of `twice` hits ({returns} return hits)"
+    );
+}
+
+#[test]
+fn generic_call_site_hits_check_arguments_against_the_resolved_parameter_types() {
+    // The subject is the generic call itself: lower without the evaluated inlining (-g would inline the closed
+    // scalar site). Thread-local switch, restored at the end.
+    pura_compile::set_inlining_for_tests(false);
+    // A hit takes its parameter types from the table entry: the results and the output equal those of the run without
+    // the table, for two environments alternating at distinct sites (a string and an integer argument).
+    let src = "fn id<T>(x: T) -> T {
+    return x
+}
+fn main() {
+    var i = 0
+    var s = 0
+    var t = \"\"
+    while i < 12 {
+        s = s + id::<Int>(i)
+        t = id::<String>(\"x\")
+        i = i + 1
+    }
+    print(s)
+    print(t)
+}
+";
+    let (rt, ht, ot) = run_budgeted_out(src, 1 << 20, true);
+    let (rf, hf, of) = run_budgeted_out(src, 1 << 20, false);
+    assert!(rt.is_ok() && rf.is_ok(), "{rt:?} {rf:?}");
+    assert_eq!(ot, of);
+    assert_eq!(String::from_utf8(ot).expect("utf-8"), "66\nx\n");
+    assert!(ht.0 >= 22, "both call sites hit ({ht:?})");
+    assert_eq!(hf, (0, 0), "no hit without the table");
+    pura_compile::set_inlining_for_tests(true);
+}
+
+#[test]
 fn registers_reused_across_owning_and_scalar_types_unwind_and_run_cleanups_like_the_reference() {
     // Registers alternate between strings, records, closures (capturing a string), generic results and scalars in a
     // loop; cleanups print owning values; the run ends with a controlled panic whose unwinding runs them. The output
@@ -1166,7 +1243,10 @@ fn main() {
     print(div(k, i - 3))
 }
 ";
+    // Without the evaluated inlining: the exact error of the earlier interpreter (raised in `div`, its pc 0).
+    pura_compile::set_inlining_for_tests(false);
     let (r, _, out) = run_budgeted_out(src, 1 << 40, true);
+    pura_compile::set_inlining_for_tests(true);
     let out = String::from_utf8(out).unwrap();
     // Each loop iteration's cleanup runs at the end of that iteration's block ("r" three times), then the panic's
     // unwinding runs `main`'s cleanup ("c"). Same output and error as the earlier interpreter.
@@ -1175,6 +1255,19 @@ fn main() {
         "output before and during unwinding"
     );
     assert_eq!(r, Err(VmError::DivByZero { func: 0, pc: 0 }));
+    // With it (inlines `div`, whose window held references): the same output and the same error kind,
+    // raised in `main` at the inlined division (the inliner's documented attribution; the source span stays `div`'s,
+    // see `inline_leaf_tests::errors_in_inlined_code_are_attributed_to_the_inlined_instruction_and_the_callee_span`).
+    let (ri, _, outi) = run_budgeted_out(src, 1 << 40, true);
+    assert_eq!(
+        String::from_utf8(outi).unwrap(),
+        out,
+        "inlined: same output and unwinding"
+    );
+    assert!(
+        matches!(ri, Err(VmError::DivByZero { func: 1, .. })),
+        "inlined: {ri:?}"
+    );
 }
 
 #[test]

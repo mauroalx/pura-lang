@@ -703,6 +703,39 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
     }
 }
 
+/// `e` attributed to `(func, pc)` instead of its own instruction coordinate: the same variants as [`error_location`]
+/// (except `FrameTooLarge`, which names a whole function), with every other field unchanged.
+fn relocated(e: &VmError, to_func: u32, to_pc: u32) -> VmError {
+    use VmError as E;
+    let mut e = e.clone();
+    match &mut e {
+        E::UninitializedRegister { func, pc, .. }
+        | E::TypeError { func, pc, .. }
+        | E::IntOverflow { func, pc }
+        | E::DivByZero { func, pc }
+        | E::RemByZero { func, pc }
+        | E::OutputWriteFailed { func, pc }
+        | E::NativeNotFound { func, pc, .. }
+        | E::NotPrintable { func, pc, .. }
+        | E::FormatLimitExceeded { func, pc }
+        | E::EqLimitExceeded { func, pc }
+        | E::IndexOutOfBounds { func, pc, .. }
+        | E::KeyNotFound { func, pc }
+        | E::CollectionModifiedDuringIteration { func, pc }
+        | E::KeyWorkLimitExceeded { func, pc, .. }
+        | E::CollectionLengthExceeded { func, pc }
+        | E::AcquisitionFailed { func, pc }
+        | E::ResourceStale { func, pc }
+        | E::ResourceTableExhausted { func, pc }
+        | E::NotYetImplemented { func, pc, .. } => {
+            *func = to_func;
+            *pc = to_pc;
+        }
+        _ => {}
+    }
+    e
+}
+
 /// Renders a runtime error. A controlled panic whose unwinding recorded more than its primary failure also lists, in
 /// order: the error that was in flight when the panicking cleanup ran, every failure of a cleanup run while unwinding
 /// (bounded; the rest are counted), and the resource-limit or integrity failure that stopped the unwinding. `Error`
@@ -921,6 +954,16 @@ fn render_located<S: Locate + ?Sized>(
     err: &mut dyn Write,
 ) -> std::io::Result<()> {
     if let Some((func, pc)) = error_location(e) {
+        // The header names the instruction's pre-inlining coordinate (the source map's origin table): the same text
+        // as without the inlining pass. The span is looked up at the executed coordinate (it already is the callee's).
+        let shown;
+        let e = if matches!(e, VmError::FrameTooLarge { .. }) {
+            e
+        } else {
+            let (of, op) = source_map.origin(FuncIdx(func), pc as usize);
+            shown = relocated(e, of, op);
+            &shown
+        };
         if let Some(span) = source_map.span(FuncIdx(func), pc as usize) {
             // The span is global: find its file, then work in that file's offsets.
             if let Some((base, sf)) = sources.locate_global(span.lo) {

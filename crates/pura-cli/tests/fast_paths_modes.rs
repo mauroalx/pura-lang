@@ -2,7 +2,8 @@
 //! command line, in whichever profile the tests are built with: in release builds the evidence-dependent checks are
 //! elided (no shadow re-checks), so this file exercises the production fast paths there (whether a given site is lowered to a fast form is
 //! decided at load time and is not asserted here; the VM unit tests cover the selection). The expected outputs
-//! and the exact step boundary were established with the interpreter before these paths existed; they must not change.
+//! and the exact step boundary were established with the interpreter before these paths existed; they must not change
+//! (except by a declared compiler change that removes executed instructions: see `NEED`).
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -48,8 +49,11 @@ fn main() {
 
 const EXPECTED: &str = "1860\nkept\n45150\n469081\ndeep\n45157\n";
 
-/// The exact number of steps the program needs (unchanged step accounting).
-const NEED: u64 = 60017;
+/// The exact number of steps the program needs. The `add` closure site in the
+/// loop has a statically known target and is inlined. Each of its 100 executions no longer charges the call step, the 2
+/// argument-window steps and the return step, and charges one result move: 60017 − (1 + 2 + 1 − 1) × 100. (`pick`
+/// takes a record: not inlined.)
+const NEED: u64 = 59717;
 
 fn entry(tag: &str, src: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pura-fastpaths-{tag}-{}", std::process::id()));

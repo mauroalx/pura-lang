@@ -25,6 +25,8 @@ pura-modules = { path = "../pura-modules" }
 pura-source-linux = { path = "../pura-source-linux" }
 
 [dev-dependencies]
+# Test-only seams (the generic-lowering switch of the frozen-catalog test); never part of a distribution build.
+pura-compile = { path = "../pura-compile", features = ["test-seams"] }
 # Engineering tools under examples/ (the benchmark stage timer) lex sources on their own.
 pura-lexer = { path = "../pura-lexer" }
 

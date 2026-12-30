@@ -413,6 +413,7 @@ fn collection_equality_has_exact_work_boundaries() {
 /// output, and the family path counters (the operations really ran in the extension tier).
 #[test]
 fn the_extension_tier_runs_members_and_indexing_with_the_baseline_step_boundary() {
+    let _generic = crate::coll_key_tests::GenericLowering::on();
     let src = "fn main() {\n    let xs: List<Int> = []\n    let m: Map<Int, Int> = [:]\n    let s: Set<Int> = Set::of()\n    var i = 0\n    var c = 0\n    while i < 300 {\n        xs.push(i)\n        m[i % 37] = i\n        if s.insert(i % 41) { c = c + 1 }\n        if m.contains_key(i % 53) { c = c + 2 }\n        if s.contains(i % 29) { c = c + 3 }\n        if s.remove(i % 31) { c = c + 5 }\n        if xs.is_empty() { c = c + 7 }\n        if m.is_empty() { c = c + 11 }\n        if s.is_empty() { c = c + 13 }\n        i = i + 1\n    }\n    print(c, xs.len(), m.len(), s.len())\n}\n";
     let m = compile(src);
     crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
@@ -442,6 +443,95 @@ fn the_extension_tier_runs_members_and_indexing_with_the_baseline_step_boundary(
         matches!(r, Err(VmError::StepBudgetExceeded { .. })),
         "{r:?}"
     );
+}
+
+/// The same program with the proven key operations as `CollKey` (format v10): same output; the collection family
+/// (which runs `CollKey`) and the member family (`push`, `is_empty`) both run; the exact step boundary is the generic
+/// boundary minus exactly the work that no longer executes, per trip: the window copies of the four converted calls
+/// (the module size difference), their 2 argument steps each, and the return-type resolution step of each generic call
+/// whose result type is an open reference.
+#[test]
+fn coll_key_operations_keep_the_output_and_remove_exactly_the_protocol_steps() {
+    let src = "fn main() {\n    let xs: List<Int> = []\n    let m: Map<Int, Int> = [:]\n    let s: Set<Int> = Set::of()\n    var i = 0\n    var c = 0\n    while i < 300 {\n        xs.push(i)\n        m[i % 37] = i\n        if s.insert(i % 41) { c = c + 1 }\n        if m.contains_key(i % 53) { c = c + 2 }\n        if s.contains(i % 29) { c = c + 3 }\n        if s.remove(i % 31) { c = c + 5 }\n        if xs.is_empty() { c = c + 7 }\n        if m.is_empty() { c = c + 11 }\n        if s.is_empty() { c = c + 13 }\n        i = i + 1\n    }\n    print(c, xs.len(), m.len(), s.len())\n}\n";
+    let generic = {
+        let _g = crate::coll_key_tests::GenericLowering::on();
+        compile(src)
+    };
+    let m = compile(src);
+    // `xs.push(i)` (an `Int` element) is the fifth proven operation (`CollKey` `ListPush`).
+    assert_eq!(coll_key_count(&m), 5, "the five proven key operations");
+    assert_eq!(coll_key_count(&generic), 0);
+    crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
+    let (r, out) = run_with(&m, &Limits::default());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(out, "2546 300 37 23\n");
+    let ran = crate::ext::EXECUTED.with(std::cell::Cell::get);
+    assert!(
+        ran[usize::from(crate::ext::FAM_COLL)] >= 300 * 5,
+        "collection family ran (IndexSet and the five CollKey per trip): {ran:?}"
+    );
+    assert!(
+        ran[usize::from(crate::ext::FAM_MEMBER)] >= 300 * 3,
+        "member family ran (three is_empty per trip): {ran:?}"
+    );
+    let copies = generic
+        .functions
+        .iter()
+        .map(|f| f.code.len())
+        .sum::<usize>() as u64
+        - m.functions.iter().map(|f| f.code.len()).sum::<usize>() as u64;
+    let resolve = generic
+        .functions
+        .iter()
+        .flat_map(|f| f.code.iter())
+        .filter(|i| {
+            matches!(
+                i,
+                pura_bytecode::Instr::CallNativeT {
+                    ret: pura_bytecode::TypeRef::Open(_),
+                    ..
+                }
+            )
+        })
+        .count() as u64
+        - m.functions
+            .iter()
+            .flat_map(|f| f.code.iter())
+            .filter(|i| {
+                matches!(
+                    i,
+                    pura_bytecode::Instr::CallNativeT {
+                        ret: pura_bytecode::TypeRef::Open(_),
+                        ..
+                    }
+                )
+            })
+            .count() as u64;
+    let b = threshold(&m, 1 << 40, |l, x| l.steps = finite(x));
+    assert_eq!(
+        b,
+        20776 - 300 * (copies + 5 * 2 + resolve),
+        "generic boundary 20776 minus the removed protocol work (copies {copies}, resolution steps {resolve})"
+    );
+    let (r, _) = run_with(
+        &m,
+        &Limits {
+            steps: finite(b - 1),
+            ..Limits::default()
+        },
+    );
+    assert!(
+        matches!(r, Err(VmError::StepBudgetExceeded { .. })),
+        "{r:?}"
+    );
+}
+
+fn coll_key_count(m: &BytecodeModule) -> usize {
+    m.functions
+        .iter()
+        .flat_map(|f| f.code.iter())
+        .filter(|i| matches!(i, pura_bytecode::Instr::CollKey { .. }))
+        .count()
 }
 
 /// Natives that share a signature are told apart by what they do: `Map.get` and `Map.remove` (key → `Option` of the

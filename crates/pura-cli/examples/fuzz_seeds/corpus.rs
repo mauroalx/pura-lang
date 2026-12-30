@@ -124,6 +124,12 @@ pub const EXEC_PROGRAMS: &[&str] = &[
     "fuzz/seeds/exec_programs/own_list.pr",
     "fuzz/seeds/exec_programs/own_map.pr",
     "fuzz/seeds/exec_programs/probe_ext.pr",
+    // Format 11: the compiled map match (`get` / `remove`; `Int`, `Float` and `Bool` values; `Some` first and
+    // `None` first; a bound, an unbound and a wildcard arm).
+    "fuzz/seeds/exec_programs/map_match.pr",
+    // A self-recursive function whose body is a loop: the loop latch runs inside the typed switch window of a
+    // recursive call chain.
+    "fuzz/seeds/exec_programs/switch_window_latch.pr",
 ];
 
 /// Seed file name of an [`EXEC_PROGRAMS`] entry: `x_<file stem>.bc`.
@@ -852,6 +858,15 @@ pub fn collections() -> Vec<(String, Vec<u8>, CollExpect)> {
         base: Reg(b),
         count: n,
     };
+    // Format 11: `match r0.get(r<key>)` binding `r2`, continuing at `none` when absent.
+    let map_match = |key: u32, val: PrimTy, none: u32| Instr::MapMatch {
+        op: pura_bytecode::MapMatchOp::Get,
+        map: Reg(0),
+        key: Reg(key),
+        dst: Some(Reg(2)),
+        val,
+        none: CodeOffset(none),
+    };
     let print = |b: u32, n: u16| Instr::CallNative {
         native: NativeIdx(PRINT),
         base: Reg(b),
@@ -1109,6 +1124,59 @@ pub fn collections() -> Vec<(String, Vec<u8>, CollExpect)> {
                 ret(),
             ]),
             CollExpect::Verify("NativeSignatureMismatch"),
+        ),
+        // Format 11: map match rejections — the declared value type differs from the map's, the key's type differs
+        // from the map's, the operand is not a map; and two decoder rejections (a value type that is not an inline
+        // scalar, a `none` target outside the code).
+        (
+            "map_match_value_type_differs",
+            base(vec![
+                new(0, 2, 0),
+                load(1, 0),
+                map_match(1, PrimTy::Int, 3),
+                ret(),
+            ]),
+            CollExpect::Verify("CollectionContract"),
+        ),
+        (
+            "map_match_key_type_differs",
+            base(vec![
+                new(0, 2, 0),
+                load(1, 3),
+                map_match(1, PrimTy::Int, 3),
+                ret(),
+            ]),
+            CollExpect::Verify("CollectionContract"),
+        ),
+        (
+            "map_match_on_a_list",
+            base(vec![
+                new(0, 1, 0),
+                load(1, 0),
+                map_match(1, PrimTy::Int, 3),
+                ret(),
+            ]),
+            CollExpect::Verify("CollectionContract"),
+        ),
+        (
+            "map_match_value_not_scalar",
+            base(vec![
+                new(0, 2, 0),
+                load(1, 0),
+                map_match(1, PrimTy::Str, 3),
+                ret(),
+            ]),
+            CollExpect::Decode("BadTag"),
+        ),
+        (
+            "map_match_target_out_of_range",
+            base(vec![
+                new(0, 2, 0),
+                load(1, 0),
+                map_match(1, PrimTy::Int, 99),
+                ret(),
+            ]),
+            CollExpect::Decode("IndexOutOfRange"),
         ),
     ];
     let mut seeds: Vec<(String, Vec<u8>, CollExpect)> = out

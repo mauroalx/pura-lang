@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 steps 4–5, crate `pura-compile`, module `lower`): expression and
 statement lowering with register allocation, **control flow (`if`/`while`), short-circuit
 (`&&`/`||`), and function calls**; extended for composite types, minimal generics, functions and closures, error handling, modules
-and built-in collections (current bytecode format v8, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
+and built-in collections (current bytecode format v12, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
 is M0.4. Spec: `MILESTONE_0.md` §7.
 
 ## Objective
@@ -208,6 +208,91 @@ it never re-infers them.
   collection register — releasing the hidden reference — then jumps past the loop. Both run the cleanups registered
   inside the loop first, as on any scope exit; `break`/`continue` in a `while` loop lower the same way without the
   state release.
+
+## Evaluated inlining (EXPERIMENTAL)
+
+**Status:** IMPLEMENTED, EXPERIMENTAL (`pura-compile`, `inline.rs`). A pass over the lowered module, run only when the
+module lowered completely without errors and within its budgets. It replaces some calls by the callee's code; the
+criteria are checked on the lowered instructions (not on source syntax), so what is inlined is exactly what the verifier
+then sees. The bytecode format, the verifier and the VM are unchanged.
+
+**Leaf rule (direct calls).** A `Call` of function `g` is inlined when every criterion holds:
+
+- **Callee shape.** `g` is a plain function (not a closure body) without captures and is not the caller. A generic `g`
+  qualifies only at a site whose type arguments make every parameter and the result `Int`, `Float` or `Bool`; a site
+  whose arguments leave one open or composite keeps its call.
+- **Leaf body.** `g`'s code contains only `LoadConst` of an `Int`/`Float`/`Bool` constant, `Move`, `IntArith`,
+  `FloatArith`, `NegInt`, `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, **forward** `Jump`/`JumpIfFalse` and
+  `Return` of a register. It therefore makes no call (it is not recursive and in no call cycle), touches no heap, pushes
+  no cleanup and has no loop: one inlined execution runs at most as many instructions as `g` has.
+- **Scalar signature.** Every parameter and the result are `Int`, `Float` or `Bool`.
+- **Size.** `g` has at most 12 instructions.
+- **Frame placement.** `g`'s register `r` becomes the caller's register `base + r` (`base` is the call's argument
+  window), so the arguments are already in place. The caller's register count becomes `max(n, base + g's registers)`
+  and must stay within `max(256, n)`: a frame limit of at least 256 registers never refuses a function because of
+  inlining (the same guard as the loop-constant fallback, KL-0009).
+- **No stale references.** A call's entry releases any reference the caller left in the callee's non-argument
+  registers inside the caller's window. A site is inlined only if none of those registers may hold a reference in the
+  caller (a conservative, flow-insensitive analysis, refined by the static result types lowering records for
+  `IndexGet`/`CallNativeT` destinations, by argument copies that are overwritten before any use, and by definitions
+  confined to one argument window), or — *residue release* — if at most 4 such registers exist, the call has at least
+  one argument, and the expansion begins with one `Move r <- base` per such register: overwriting `r` with the first
+  argument (a scalar) releases what `r` held at exactly the point the call's entry would have released it. A residue
+  site is inlined only if no path through the expansion takes more steps than the call it replaces.
+- **Growth.** At most 256 instructions are added to one function (counted as an upper bound of 2 per callee
+  instruction plus the residue moves). **Module fallback:** if the instructions the pass adds exceed the lowering
+  instruction budget that is left, the whole module is emitted exactly as without the pass (all or nothing), so
+  inlining never makes a program that fits the budget refused, and whether one site is inlined never depends on how
+  close another function came to the limit.
+
+**Closure-site rule (indirect calls).** A `CallIndirect` is inlined like a leaf call when the callee register provably
+holds, at every execution of the site, the instance created by one known `MakeClosure` (or the function value of one
+known `MakeFunc`): the register has a unique reaching definition that dominates the site, with no other writer on any
+path from it to the site (call windows, iteration state and cleanup runs count as writers of every register they may
+touch), the register is not captured by reference and lies below the site's window. The target must be a non-generic
+closure body (or a plain function meeting the leaf rule) with `argc` equal to its arity, scalar parameters, captures and
+result (or a `Unit` result), at most 12 instructions of the leaf set plus `GetUpval`/`SetUpval` of a cell capture and
+`GetCapture` of a value capture. Each capture must resolve to a caller register: a cell capture whose variable's upvalue
+is opened in the caller, never closed explicitly there and not covered by any call window, iteration state or cleanup
+run (so it stays open for the whole activation and its content
+**is** that register; `GetUpval`/`SetUpval` become `Move`s from/to it), or a value capture whose source register is not
+written between the closure's creation and the site. The closure instance is still created and kept, so object counts,
+heap accounting and identity are unchanged; only the call protocol of the site disappears. The flow analysis of one
+function is charged against a fixed work budget before each site; when it is spent the remaining sites keep their call.
+A `Unit` result writes the `Unit` constant, which is added to the constant pool only when such a site is inlined.
+
+**What is never inlined.** Recursive functions and any function that calls; generic sites without scalar type
+arguments; closure bodies with reference-typed parameters, captures or results; bodies with loops, heap access,
+cleanups or more than 12 instructions; sites whose callee value is not proven as above; residue sites that would add
+steps, need more than 4 clearing moves or have no argument; sites that would grow the caller's frame past the guard;
+sites past the per-function growth bound. Call-site frequency is not known at
+compile time, so every qualifying site is inlined.
+
+**Semantics and step contract (guarantee of the pass).** An inlined call executes the callee's instructions in the
+caller's frame; `Return src` becomes `Move dst <- base + src` (omitted when already in place) followed, unless it is the
+callee's last instruction, by a `Jump` past the inlined code. Results, output, the order of every effect, the objects
+alive at teardown and the exact boundary of the object and heap-byte limits are those of the call (tests below compare
+them). Steps count the executed instructions of the compiled code, as for every instruction: an inlined call no longer
+charges the call's step, its `argc` argument-window steps and the return's step, and charges one step per residue
+`Move`, result `Move` and `Jump` it executes — never more than the call it replaces, so under `--max-steps` a program
+needs the same number of steps or fewer. No frame is pushed: an inlined call does not count toward the call depth. The
+caller's frame can be larger than before (bounded as above), which also raises the aggregate active registers of calls
+made while that frame is active (see [KL-A5-06](../known-limitations.md)). Errors raised by inlined instructions occur
+in the caller's frame at the inlined pc; their span is the callee instruction's span, and the source map's origin table
+(see [source-mapping.md](source-mapping.md)) gives the pre-inlining coordinate, so a runtime-error report reads exactly
+as without the pass.
+
+**Determinism.** For a given input and instruction budget the pass is deterministic; the per-function decisions do not
+depend on the configured budget (only the all-or-nothing fallback does).
+
+**Tests.** `pura-vm`: `inline_leaf_tests.rs` (each program lowered with and without the pass: equal output and result
+kind, no call left to the inlined function, the exact step rule, error attribution, the frame guard, and negative cases
+for recursive, generic, closure, non-leaf, looping, non-scalar and oversized callees), `inline_closure_site_tests.rs`
+(the closure-site rule in both execution tiers: equal result, output and live objects, identical object and heap-byte
+limit boundaries, the step rule, and each criterion's negative case, including a residue site that would add steps),
+`inline_typed_evidence_tests.rs` (the stale-reference rule's refinements, with counterproofs that a misclassified
+reference keeps an object alive); `pura-cli`: `tests/origin_table.rs` (runtime-error headers in inlined code match a
+build without the pass).
 
 ## References
 

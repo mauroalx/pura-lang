@@ -109,7 +109,20 @@ mod ctx;
 #[cfg(test)]
 pub(crate) use ctx::CollKind as CollKindForTest;
 pub use ctx::NativeCtx;
-pub(crate) use ctx::{member as coll_member, Member as CollMember};
+pub(crate) use ctx::{
+    map_get_fused, map_get_int_scalar, map_remove_fused, map_remove_fused_inl, opt_payload_of,
+    OptPayload, Scalar,
+};
+#[cfg(test)]
+pub(crate) use ctx::{GET_SCALAR, GET_SCALAR_OFF};
+/// Test-only: the per-get accounting tally.
+#[cfg(test)]
+pub(crate) fn ctx_get_tally_take() -> Vec<(bool, u64, u64, u64)> {
+    ctx::get_tally_take()
+}
+pub(crate) use ctx::{
+    member as coll_member, set_key_int as coll_set_key_int, Member as CollMember,
+};
 
 use pura_natives::{Catalog, HandleType, Native};
 
@@ -161,6 +174,15 @@ impl From<Binding> for Impl {
             Binding::Member(m) => Impl::Member(m),
         }
     }
+}
+
+/// A catalog native returning `Option` whose result a load-time fusion may consume without building it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OptNative {
+    /// `m.get(k)`.
+    MapGet,
+    /// `m.remove(k)`.
+    MapRemove,
 }
 
 /// The implementation the catalog binding gives a native: a plain function or a collection member.
@@ -264,6 +286,9 @@ const _: () = {
 struct NativeEntry {
     name: &'static str,
     func: Impl,
+    /// The catalog native whose `Option` result a load-time fusion may consume without building it (`None` for every
+    /// other native and for every entry not bound by the catalog).
+    opt: Option<OptNative>,
     /// What the native may do while it runs (from the catalog; a native added outside a catalog is unclassified).
     class: pura_natives::Class,
 }
@@ -308,6 +333,11 @@ impl NativeHost {
             .map(|native| NativeEntry {
                 name: native.name(),
                 func: implementation(native).into(),
+                opt: match native {
+                    Native::MapGet => Some(OptNative::MapGet),
+                    Native::MapRemove => Some(OptNative::MapRemove),
+                    _ => None,
+                },
                 class: native.class(),
             })
             .collect();
@@ -381,6 +411,7 @@ impl NativeHost {
         self.entries.push(NativeEntry {
             name,
             func: Impl::Boxed(Box::new(func)),
+            opt: None,
             class: pura_natives::Class::Unclassified,
         });
         let i = self.registry.push(sig);
@@ -399,6 +430,7 @@ impl NativeHost {
         self.entries.push(NativeEntry {
             name,
             func: Impl::Boxed(Box::new(func)),
+            opt: None,
             class: pura_natives::Class::Unclassified,
         });
         let i = self.registry.push_generic(param_sig);
@@ -495,6 +527,16 @@ impl NativeHost {
     #[cfg(test)]
     pub(crate) fn declare_leaf_for_test(&mut self, idx: usize) {
         self.entries[idx].class = pura_natives::Class::Leaf;
+    }
+
+    /// The catalog native `idx` is, when it is one whose `Option` result the load-time match fusion may consume
+    /// without building it (`exec::opt_match`), bound to its catalog implementation.
+    pub(crate) fn opt_native(&self, idx: u32) -> Option<OptNative> {
+        let e = self.entries.get(idx as usize)?;
+        match e.func {
+            Impl::Function(_) => e.opt,
+            _ => None,
+        }
     }
 
     /// The collection member native `idx` implements, if it is one the VM may call directly.
@@ -1156,7 +1198,9 @@ fn format_nested(
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
             HObj::Str(s) => buf.put_quoted(s)?,
             // A cell is never printed (verified); defensively, a controlled failure.
-            HObj::Cell(_) => return Err(NativeFailure::NotPrintable { found: ValTy::Cell }),
+            HObj::Cell(_) | HObj::OpenCell(_) => {
+                return Err(NativeFailure::NotPrintable { found: ValTy::Cell })
+            }
             // Collections: `[e1, e2]`, `[k: v]` / `[:]`, `Set::of(e1)` / `Set::of()`, in insertion order.
             // The format follows the object's kind; elements are values that render themselves, so no element type
             // is needed. Each element is one more visited value (work) one level deeper (depth).
@@ -1551,6 +1595,7 @@ impl NativeHost {
     /// produces), to exercise the checks that compare a member with the call site.
     pub(crate) fn rebind_member_for_test(&mut self, idx: usize, m: ctx::Member) {
         self.entries[idx].func = Impl::Member(m);
+        self.entries[idx].opt = None;
     }
 }
 

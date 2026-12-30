@@ -1,4 +1,4 @@
-//! Writes the format-v7 bytecode seed corpus for the fuzz targets into a directory.
+//! Writes the bytecode seed corpus (current format) for the fuzz targets into a directory.
 //!
 //! Usage (from the repository root): `cargo run -p pura-cli --example fuzz_seeds -- <output directory>`
 //!

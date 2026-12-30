@@ -250,6 +250,7 @@ fn indexing_and_len_are_equal_in_both_tiers_at_every_limit_boundary() {
 /// The eight members with inline results (member family), each reached, with scalar and heap keys.
 #[test]
 fn the_inline_result_members_are_equal_in_both_tiers_at_every_limit_boundary() {
+    let _generic = crate::coll_key_tests::GenericLowering::on();
     let n = equivalent(
         "members",
         "fn main() {\n    let xs: List<Int> = []\n    let m: Map<Int, Int> = [:]\n    let s: Set<Int> = Set::of()\n    var i = 0\n    var c = 0\n    if xs.is_empty() { c = c + 1 }\n    if m.is_empty() { c = c + 2 }\n    if s.is_empty() { c = c + 4 }\n    while i < 60 {\n        xs.push(i)\n        m[i % 11] = i\n        if s.insert(i % 13) { c = c + 1 }\n        if m.contains_key(i % 17) { c = c + 2 }\n        if s.contains(i % 7) { c = c + 3 }\n        if s.remove(i % 5) { c = c + 5 }\n        if xs.is_empty() { c = c + 7 }\n        if m.is_empty() { c = c + 11 }\n        if s.is_empty() { c = c + 13 }\n        i = i + 1\n    }\n    print(c, xs.len(), m.len(), s.len())\n}\n",
@@ -260,6 +261,23 @@ fn the_inline_result_members_are_equal_in_both_tiers_at_every_limit_boundary() {
         "fn main() {\n    let names: List<String> = [\"ann\", \"bob\", \"cy\", \"dee\"]\n    let seen: Set<String> = Set::of()\n    let by: Map<String, Int> = [:]\n    let all: List<List<String>> = []\n    var i = 0\n    var c = 0\n    while i < 16 {\n        if seen.insert(names[i % 4]) { c = c + 1 }\n        by[names[i % 4]] = i\n        if by.contains_key(names[(i + 1) % 4]) { c = c + 2 }\n        if seen.contains(names[(i + 2) % 4]) { c = c + 3 }\n        if i % 5 == 0 { if seen.remove(names[i % 4]) { c = c + 5 } }\n        all.push(names)\n        i = i + 1\n    }\n    print(c, seen.len(), by.len(), all.len(), all[3])\n}\n",
     );
     assert!(n[MEMBER] >= 16 * 4, "member family entered: {n:?}");
+}
+
+/// `CollKey` (format v10) runs identically in the extension tier and the general dispatch at every limit boundary
+/// (steps, key work, objects, heap bytes), with the receiver and key read from registers.
+#[test]
+fn coll_key_operations_are_equal_in_both_tiers_at_every_limit_boundary() {
+    let src = "fn main() {\n    let m: Map<Int, Int> = [:]\n    let s: Set<Int> = Set::of()\n    var i = 0\n    var c = 0\n    while i < 60 {\n        m[i % 11] = i\n        if s.insert(i % 13) { c = c + 1 }\n        if m.contains_key(i % 17) { c = c + 2 }\n        if s.contains(i % 7) { c = c + 3 }\n        if s.remove(i % 5) { c = c + 5 }\n        i = i + 1\n    }\n    print(c, m.len(), s.len())\n}\n";
+    let m = compile(src);
+    let keys = m
+        .functions
+        .iter()
+        .flat_map(|f| f.code.iter())
+        .filter(|i| matches!(i, pura_bytecode::Instr::CollKey { .. }))
+        .count();
+    assert_eq!(keys, 4, "the four key operations are CollKey");
+    let n = equivalent("collection key operations", src);
+    assert!(n[COLL] >= 60 * 5, "collection family entered: {n:?}");
 }
 
 /// Runtime errors raised by a lowered operation: the same error, function and pc, the same output before it, and the
@@ -278,10 +296,18 @@ fn errors_cleanup_and_unwinding_are_equal_in_both_tiers_at_every_step_budget() {
         "index write out of bounds inside a callee",
         "fn put(xs: List<Int>, i: Int) -> Int {\n    defer {\n        print(\"inner\", xs.len())\n    }\n    xs[i] = 5\n    return xs.len()\n}\nfn main() {\n    let xs: List<Int> = [0]\n    defer {\n        print(\"outer\", xs, xs.is_empty())\n    }\n    print(put(xs, 0))\n    print(put(xs, 3))\n}\n",
     );
-    let n = equivalent(
-        "errors at every limit boundary",
-        "fn main() {\n    let m: Map<Int, List<Int>> = [:]\n    let s: Set<Int> = Set::of()\n    defer {\n        print(\"cleanup\", m.len(), s.len())\n    }\n    var i = 0\n    while i < 20 {\n        m[i] = [i]\n        if s.insert(i % 6) { m[i].push(i) }\n        i = i + 1\n    }\n    print(m[19].len(), m[40].len())\n}\n",
+    let src = "fn main() {\n    let m: Map<Int, List<Int>> = [:]\n    let s: Set<Int> = Set::of()\n    defer {\n        print(\"cleanup\", m.len(), s.len())\n    }\n    var i = 0\n    while i < 20 {\n        m[i] = [i]\n        if s.insert(i % 6) { m[i].push(i) }\n        i = i + 1\n    }\n    print(m[19].len(), m[40].len())\n}\n";
+    // The push of an `Int` element (temporary receiver `m[i]`) is a `CollKey`, so the member family is
+    // entered by the same program lowered generically.
+    let n = equivalent("errors at every limit boundary", src);
+    assert!(
+        n[COLL] > 0 && n[MEMBER] == 0,
+        "collection family only: {n:?}"
     );
+    let n = {
+        let _generic = crate::coll_key_tests::GenericLowering::on();
+        equivalent("errors at every limit boundary (generic lowering)", src)
+    };
     assert!(n[COLL] > 0 && n[MEMBER] > 0, "both families entered: {n:?}");
 }
 
@@ -321,6 +347,7 @@ fn an_injected_stale_argument_is_refused_identically_in_both_tiers() {
 /// A heap fault latched while a member runs stops execution with `HeapIntegrity` in both tiers, with the same output.
 #[test]
 fn a_fault_latched_during_a_member_stops_both_tiers_identically() {
+    let _generic = crate::coll_key_tests::GenericLowering::on();
     let m = compile(
         "fn main() {\n    let s: Set<Int> = Set::of()\n    if s.insert(1) { print(\"inserted\") }\n    print(\"after\", s.len())\n}\n",
     );
@@ -343,6 +370,7 @@ fn a_fault_latched_during_a_member_stops_both_tiers_identically() {
 /// returned; a failed operation is entered and not completed, in either family.
 #[test]
 fn entry_and_completion_counters_mean_the_same_for_every_family() {
+    let _generic = crate::coll_key_tests::GenericLowering::on();
     let m = compile(
         "fn main() {\n    let xs: List<Int> = [1]\n    let s: Set<Int> = Set::of()\n    if s.insert(2) { print(xs.len()) }\n    print(xs[5])\n}\n",
     );
@@ -435,6 +463,8 @@ fn adding_the_collection_natives_twice_changes_nothing() {
 /// those of the entry function, so a run that took the other continuation fails here with the correct output.
 #[test]
 fn the_loop_an_extension_operation_is_in_selects_how_it_continues() {
+    // The subject is the call protocol itself; the evaluated inlining pass (which would replace the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     fn stops(src: &str, marking: Marking) -> (String, (u64, u64)) {
         let m = compile(src);
         crate::exec::EXT_STOPS.with(|c| c.set((0, 0)));
@@ -556,4 +586,308 @@ fn heap_value_lifetimes_follow_the_baseline_in_both_tiers_at_every_budget() {
         "the error names the index and the length: {}",
         reference.result
     );
+}
+
+/// `GetUpval` runs from the window (no extension stop), on open and closed upvalues with inline and heap
+/// contents, with the same outcome as the general tier at every step budget around the program's need, and leaves no
+/// object behind. The path counter shows the in-window arm executed.
+#[test]
+fn get_upval_runs_in_the_window_with_the_general_tier_outcome_at_every_step_budget() {
+    let src = "fn mk() -> fn(Int) -> Int {\n    var k = 10\n    let g = fn(x: Int) -> Int { return x + k }\n    k = k + 1\n    \
+return g\n}\nfn main() {\n    var total = 0\n    var s = \"ab\"\n    let bump = fn(x: Int) -> Int { return x + total }\n    \
+let name = fn() -> String { return s }\n    let closed = mk()\n    var i = 0\n    var acc = 0\n    while i < 6 {\n        \
+total = total + 1\n        acc = acc + bump(i) + closed(i)\n        s = name()\n        i = i + 1\n    }\n    \
+print(acc)\n    print(s)\n}\n";
+    let m = compile(src);
+    crate::exec::WIN_UPVAL.with(|c| c.set(0));
+    let (out, _) = both(&m, &Limits::default(), "upvalues");
+    assert!(out.result.starts_with("Ok"), "{out:?}");
+    assert_eq!(out.output, "117\nab\n");
+    assert!(
+        crate::exec::WIN_UPVAL.with(std::cell::Cell::get) >= 18,
+        "the in-window GetUpval arm did not run"
+    );
+    let need = boundary(Tier::General, &m, &out, 1 << 20, &|l, x| {
+        l.steps = finite(x)
+    });
+    for x in need.saturating_sub(40)..=need + 1 {
+        let l = Limits {
+            steps: finite(x),
+            ..Limits::default()
+        };
+        both(&m, &l, &format!("upvalues: step budget {x}"));
+    }
+}
+
+/// The scalar open-upvalue path (Int, Float, Bool) and every fallback (closed upvalue, heap content,
+/// shared capture mutated through another closure) give the general tier's outcome at every step budget around the
+/// need; the path counter proves the fast path ran and that the fallbacks also ran (fewer fast hits than reads).
+#[test]
+fn scalar_open_upvalue_path_matches_the_general_tier_and_falls_back() {
+    let src = "fn mk() -> fn(Int) -> Int {\n    var k = 10\n    let g = fn(x: Int) -> Int { return x + k }\n    k = k + 1\n    \
+return g\n}\nfn main() {\n    var total = 0\n    var fl = 1.5\n    var flag = true\n    var s = \"ab\"\n    \
+let bump = fn(x: Int) -> Int { return x + total }\n    let inc = fn() -> Int { total = total + 100\n return total }\n    \
+let rf = fn() -> Float { return fl }\n    let rb = fn() -> Bool { return flag }\n    \
+let name = fn() -> String { return s }\n    let closed = mk()\n    var i = 0\n    var acc = 0\n    while i < 6 {\n        \
+total = total + 1\n        acc = acc + bump(i) + closed(i) + inc()\n        fl = fl + rf()\n        flag = !rb()\n        \
+s = name()\n        i = i + 1\n    }\n    print(acc)\n    print(total)\n    print(fl)\n    print(flag)\n    print(s)\n}\n";
+    let m = compile(src);
+    crate::exec::WIN_UPVAL.with(|c| c.set(0));
+    crate::exec::WIN_UPVAL_FAST.with(|c| c.set(0));
+    let (out, _) = both(&m, &Limits::default(), "c16 upvalues");
+    assert!(out.result.starts_with("Ok"), "{out:?}");
+    let fast = crate::exec::WIN_UPVAL_FAST.with(std::cell::Cell::get);
+    let all = crate::exec::WIN_UPVAL.with(std::cell::Cell::get);
+    assert!(
+        fast >= 30,
+        "the scalar open-upvalue path did not run: {fast}"
+    );
+    assert!(all > fast, "no fallback ran: all {all}, fast {fast}");
+    let need = boundary(Tier::General, &m, &out, 1 << 20, &|l, x| {
+        l.steps = finite(x)
+    });
+    for x in need.saturating_sub(40)..=need + 1 {
+        let l = Limits {
+            steps: finite(x),
+            ..Limits::default()
+        };
+        both(&m, &l, &format!("c16 upvalues: step budget {x}"));
+    }
+}
+/// A closure
+/// can reach a register of an enclosing frame only through a capture, and a *mutable* capture of a binding whose type
+/// contains a function is rejected (E0032). So no activation can overwrite the register that holds its own (borrowed)
+/// closure value. If this rule ever changes, this test fails and any design that transports the closure's validated
+/// heap index into the activation must be re-examined.
+#[test]
+fn guard_mutable_capture_of_a_function_binding_is_rejected() {
+    for src in [
+        "fn main() {\n    var g = fn() -> Int { return 1 }\n    let h = fn() -> Int { g = fn() -> Int { return 2 }\n return 0 }\n    print(h())\n    print(g())\n}\n",
+        "fn main() {\n    var k = 5\n    var g = fn() -> Int { return 1 }\n    g = fn() -> Int { g = fn() -> Int { return 2 }\n return k }\n    print(g())\n}\n",
+        "fn main() {\n    var r = Some(fn() -> Int { return 1 })\n    let h = fn() -> Int { r = None\n return 0 }\n    print(h())\n}\n",
+    ] {
+        let (_, parsed) = parse_source("t.pr", src);
+        assert!(!parsed.diagnostics.has_errors(), "parse: {src}");
+        let a = analyze(&parsed.program);
+        let ids = a.diagnostics.semantic_ids();
+        assert!(ids.iter().any(|i| i == "semantic:E0032"), "E0032 expected, got {ids:?}\n{src}");
+    }
+}
+
+/// Restores shadow mode when dropped (also when an assertion unwinds).
+struct ForceNoShadow;
+impl ForceNoShadow {
+    fn set(on: bool) -> ForceNoShadow {
+        crate::exec::NO_SHADOW.with(|c| c.set(on));
+        ForceNoShadow
+    }
+}
+impl Drop for ForceNoShadow {
+    fn drop(&mut self) {
+        crate::exec::NO_SHADOW.with(|c| c.set(false));
+    }
+}
+
+/// Under test builds shadow mode is on, so a proven indirect call to a
+/// closure takes the fully checked entry and never `fast_enter_borrowing`. This test turns shadow mode off (as
+/// release builds run) and proves, with counters, that the lean borrowed entry and the scalar open-upvalue path both
+/// run; every outcome (result, output, live objects) must equal the shadow-mode extension run and the general tier, at
+/// the default limits and at every step budget from need-40 to need+1 (ordinary and metered windows). The program is
+/// lowered with closure-site inlining (rule K) off, so every closure call of the fixture is a call that reaches the
+/// entry under test.
+#[test]
+fn lean_borrowed_entry_and_upvalue_path_match_shadow_and_general() {
+    let src = "fn mk() -> fn(Int) -> Int {\n    var k = 10\n    let g = fn(x: Int) -> Int { return x + k }\n    k = k + 1\n    \
+return g\n}\nfn main() {\n    var total = 0\n    var fl = 1.5\n    var flag = true\n    var s = \"ab\"\n    \
+let bump = fn(x: Int) -> Int { return x + total }\n    let inc = fn() -> Int { total = total + 100\n return total }\n    \
+let rf = fn() -> Float { return fl }\n    let rb = fn() -> Bool { return flag }\n    \
+let name = fn() -> String { return s }\n    let closed = mk()\n    var i = 0\n    var acc = 0\n    while i < 6 {\n        \
+total = total + 1\n        acc = acc + bump(i) + closed(i) + inc()\n        fl = fl + rf()\n        flag = !rb()\n        \
+s = name()\n        i = i + 1\n    }\n    print(acc)\n    print(total)\n    print(fl)\n    print(flag)\n    print(s)\n}\n";
+    pura_compile::set_closure_inlining_for_tests(false);
+    let m = compile(src);
+    pura_compile::set_closure_inlining_for_tests(true);
+    let lean = |l: &Limits| {
+        let _g = ForceNoShadow::set(true);
+        crate::exec::INDIRECT_SITES.with(|c| c.set((0, 0, 0)));
+        crate::exec::WIN_UPVAL_FAST.with(|c| c.set(0));
+        let r = run_in(Tier::Extension, &m, l, || ());
+        (
+            r.outcome,
+            crate::exec::INDIRECT_SITES.with(std::cell::Cell::get),
+            crate::exec::WIN_UPVAL_FAST.with(std::cell::Cell::get),
+        )
+    };
+    let (out, sites, fast) = lean(&Limits::default());
+    let (reference, _) = both(&m, &Limits::default(), "c16 lean: reference");
+    assert_eq!(out, reference, "lean run differs from shadow/general");
+    assert!(out.result.starts_with("Ok"), "{out:?}");
+    assert_eq!(sites.1, 0, "marks disagreeing with the evidence: {sites:?}");
+    assert!(
+        sites.2 >= 30,
+        "the lean borrowed entry did not run: {sites:?}"
+    );
+    assert!(
+        fast >= 30,
+        "the scalar open-upvalue path did not run under the lean entry: {fast}"
+    );
+    let need = boundary(Tier::General, &m, &reference, 1 << 20, &|l, x| {
+        l.steps = finite(x)
+    });
+    for x in need.saturating_sub(40)..=need + 1 {
+        let l = Limits {
+            steps: finite(x),
+            ..Limits::default()
+        };
+        let (o, _, _) = lean(&l);
+        let (r, _) = both(&m, &l, &format!("c16 lean: step budget {x}"));
+        assert_eq!(o, r, "lean run differs at step budget {x}");
+    }
+}
+
+/// A `GetUpval` destination is excluded from the reference-register set exactly when the upvalue is a cell
+/// of a scalar primitive element type (non-generic function); a `String` upvalue read into a dead local stays a member,
+/// and the program (whose closures read Int, Float, Bool and String upvalues into live and dead locals) gives the
+/// general tier's outcome under shadow mode (which asserts the set at every frame release) and under the lean entry.
+#[test]
+fn scalar_upvalue_reads_leave_the_reference_set_and_string_reads_stay() {
+    let src = "fn main() {\n    var n = 1\n    var f = 0.5\n    var b = true\n    var s = \"ab\"\n    \
+let gi = fn(x: Int) -> Int { let t = n\n return x + t }\n    \
+let gs = fn(x: Int) -> Int { let dead = s\n let k = n\n return x + k }\n    \
+let gf = fn() -> Float { let u = f\n return u }\n    let gb = fn() -> Bool { let v = b\n return v }\n    let gn = fn() -> String { return s }\n    \
+var i = 0\n    var acc = 0\n    while i < 8 {\n        n = n + 1\n        s = \"x\"\n        \
+acc = acc + gi(i) + gs(i)\n        f = f + gf()\n        b = !gb()\n        s = gn()\n        i = i + 1\n    }\n    \
+print(acc)\n    print(f)\n    print(b)\n    print(s)\n}\n";
+    let m = compile(src);
+    let mut already = 0u64;
+    let sets =
+        crate::compact::RefSets::build(&m, &Limits::default(), &mut already).expect("ref sets");
+    let (mut scalar, mut heap, mut heap_single) = (0, 0, 0u32);
+    for (fi, f) in m.functions.iter().enumerate() {
+        for i in &f.code {
+            if let pura_bytecode::Instr::GetUpval { dst, idx } = i {
+                let c = &f.captures[usize::from(*idx)];
+                let is_scalar = matches!(
+                    c.ty,
+                    pura_bytecode::TypeExpr::Prim(
+                        pura_bytecode::PrimTy::Int
+                            | pura_bytecode::PrimTy::Float
+                            | pura_bytecode::PrimTy::Bool
+                            | pura_bytecode::PrimTy::Unit
+                    )
+                );
+                let member = sets.of(fi as u32).contains(dst.0);
+                let single = f
+                    .code
+                    .iter()
+                    .filter(|w| crate::compact::written_reg_for_test(w) == Some(dst.0))
+                    .count()
+                    == 1;
+                if is_scalar {
+                    scalar += 1;
+                } else {
+                    heap += 1;
+                    heap_single += u32::from(single);
+                    assert!(
+                        member,
+                        "a String upvalue destination left the set: f{fi} r{}",
+                        dst.0
+                    );
+                }
+                // A scalar read may still be a member through another writer of the same register; it must not
+                // be a member when it is the register's only writer.
+                let writers = f
+                    .code
+                    .iter()
+                    .filter(|w| crate::compact::written_reg_for_test(w) == Some(dst.0))
+                    .count();
+                if is_scalar && writers == 1 && !f.is_generic() {
+                    assert!(
+                        !member,
+                        "a scalar upvalue destination stayed in the set: f{fi} r{}",
+                        dst.0
+                    );
+                }
+            }
+        }
+    }
+    // At least one String read is its register's only writer, so its membership is decided by the GetUpval rule
+    // alone (a second writer would keep it listed and hide a wrong rule).
+    assert!(
+        scalar >= 4 && heap >= 2 && heap_single >= 1,
+        "fixture shape: scalar {scalar}, heap {heap}, heap_single {heap_single}"
+    );
+    let (reference, _) = both(&m, &Limits::default(), "c16 r10: reference");
+    assert!(reference.result.starts_with("Ok"), "{reference:?}");
+    let _g = ForceNoShadow::set(true);
+    let lean = run_in(Tier::Extension, &m, &Limits::default(), || ()).outcome;
+    assert_eq!(lean, reference, "lean run differs");
+}
+
+/// A `GetUpval` in a **generic** closure body keeps its
+/// destination in the set even when the captured cell is `Int` (the rule applies to non-generic functions only), and a
+/// `GetUpval` of a non-scalar cell (`String`) keeps it too. Each case is its register's only writer, so membership is
+/// decided by the `GetUpval` rule alone; the program gives the general tier's outcome (shadow on) and the lean entry's.
+#[test]
+fn generic_and_heap_cell_upvalue_reads_stay_in_the_reference_set() {
+    let src = "fn g<T>(x: T, k: Int) -> Int {\n    var n = k\n    let c = fn() -> Int { return n }\n    n = n + 1\n    \
+return c()\n}\nfn main() {\n    var s = \"ab\"\n    let h = fn() -> String { return s }\n    s = \"cd\"\n    \
+print(g(true, 4))\n    print(g(\"s\", 9))\n    print(h())\n}\n";
+    let m = compile(src);
+    let mut already = 0u64;
+    let sets =
+        crate::compact::RefSets::build(&m, &Limits::default(), &mut already).expect("ref sets");
+    let (mut generic_int, mut heap) = (0u32, 0u32);
+    for (fi, f) in m.functions.iter().enumerate() {
+        for i in &f.code {
+            let pura_bytecode::Instr::GetUpval { dst, idx } = i else {
+                continue;
+            };
+            let single = f
+                .code
+                .iter()
+                .filter(|w| crate::compact::written_reg_for_test(w) == Some(dst.0))
+                .count()
+                == 1;
+            let c = &f.captures[usize::from(*idx)];
+            let member = sets.of(fi as u32).contains(dst.0);
+            let int_cell = c.kind == pura_bytecode::CaptureKind::Cell
+                && matches!(
+                    c.ty,
+                    pura_bytecode::TypeExpr::Prim(pura_bytecode::PrimTy::Int)
+                );
+            if f.is_generic() && int_cell && single {
+                generic_int += 1;
+                assert!(
+                    member,
+                    "a generic closure's Int upvalue destination left the set: f{fi} r{}",
+                    dst.0
+                );
+            }
+            if !f.is_generic()
+                && c.kind == pura_bytecode::CaptureKind::Cell
+                && matches!(
+                    c.ty,
+                    pura_bytecode::TypeExpr::Prim(pura_bytecode::PrimTy::Str)
+                )
+                && single
+            {
+                heap += 1;
+                assert!(
+                    member,
+                    "a String upvalue destination left the set: f{fi} r{}",
+                    dst.0
+                );
+            }
+        }
+    }
+    assert!(
+        generic_int >= 1 && heap >= 1,
+        "fixture shape: generic Int reads {generic_int}, single-writer String reads {heap}"
+    );
+    let (reference, _) = both(&m, &Limits::default(), "c16 r10 negative: reference");
+    assert!(reference.result.starts_with("Ok"), "{reference:?}");
+    let _g = ForceNoShadow::set(true);
+    let lean = run_in(Tier::Extension, &m, &Limits::default(), || ()).outcome;
+    assert_eq!(lean, reference, "lean run differs");
 }

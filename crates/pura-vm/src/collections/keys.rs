@@ -60,12 +60,24 @@ impl KeyBudget {
     }
 }
 
+// Always inlined: its body is two compares and a store, and leaving the choice to LLVM made the key walks' code depend
+// on how the crate was partitioned into codegen units (structural growth invariance, I5.1).
+#[inline(always)]
 fn push_frame<T>(stack: &mut Vec<T>, f: T) -> Result<(), CollError> {
     if stack.len() == stack.capacity() {
-        stack.try_reserve(1).map_err(|_| CollError::Storage)?;
+        grow_frames(stack)?;
     }
     stack.push(f);
     Ok(())
+}
+
+/// The growth path of [`push_frame`], kept out of line: whether the allocator's reservation is inlined into the key
+/// walks must not depend on how much unrelated code the binary holds (structural growth invariance, I5.1 — without
+/// this, LLVM inlined `try_reserve` into `prewalk_general`/`cmp` once enough unrelated code was added).
+#[cold]
+#[inline(never)]
+fn grow_frames<T>(stack: &mut Vec<T>) -> Result<(), CollError> {
+    stack.try_reserve(1).map_err(|_| CollError::Storage)
 }
 
 /// The unfolded size `H(k)` of a key (one unit per value node plus string bytes), each part passed to `charge` before the
@@ -163,6 +175,8 @@ fn prewalk_general(
                 return Ok(budget.used() - start);
             }
         }
+        // Any other key (`Unit` included) is refused before any search or insertion: a table's hole marker is a `Unit`
+        // key (`table::Entry::is_hole_entry`), so this is the authoritative storage-level refusal.
         _ => return Err(CollError::Integrity),
     }
     let mut stack: Vec<(&[Value], usize)> = Vec::new();
@@ -303,15 +317,54 @@ const MIN_NODES: [u64; 91] = {
 /// `h(n)`: the largest height of an AVL tree with `n` nodes (minimum node count of height `h` is `F(h+2) − 1`): the
 /// number of heights `h' ≥ 1` whose minimum node count is at most `n`. A precomputed table and a binary search
 /// (at most 7 comparisons) replace a per-call Fibonacci recurrence; the value is identical for every `n`.
+///
+/// Branch-free form of the same table walk. For `n`'s bit length `b`, the walk starts at `FROM_BITS[b]` and
+/// steps up at most twice (asserted at build time for every `b`, below); [`HEIGHT_STEPS`] holds, per `b`, the two
+/// thresholds `MIN_NODES[h] − 1` of those steps (`u64::MAX` where the table ends, a step no `n` takes), so the bound is
+/// the start plus one for each threshold `n` exceeds. The value is identical for every `n` (tests compare it with the
+/// former walk and the recurrence).
+#[inline]
 pub(crate) fn avl_height_bound(n: u64) -> u64 {
-    // Start at the bound of the smallest number with `n`'s bit length (precomputed), then step up: within one bit
-    // length the bound grows by at most 2 (a factor 2 of nodes is less than φ², the growth of two heights).
+    let b = (u64::BITS - n.leading_zeros()) as usize;
+    let [t1, t2] = HEIGHT_STEPS[b];
+    u64::from(FROM_BITS[b]) + u64::from(n > t1) + u64::from(n > t2)
+}
+
+/// The former walk of [`avl_height_bound`] (tests only).
+#[cfg(test)]
+pub(crate) fn avl_height_bound_walk(n: u64) -> u64 {
     let mut h = FROM_BITS[(u64::BITS - n.leading_zeros()) as usize] as usize;
     while h < MIN_NODES.len() && MIN_NODES[h] <= n {
         h += 1;
     }
     h as u64
 }
+
+/// `HEIGHT_STEPS[b]` = the thresholds `MIN_NODES[FROM_BITS[b] + i] − 1` (`i` = 0, 1) of [`avl_height_bound`]'s
+/// at most two steps for a number of bit length `b` (`u64::MAX` past the table's end: `n > u64::MAX` never holds).
+/// Build-time check: a third step is never possible (`MIN_NODES[FROM_BITS[b] + 2]` exceeds every number of bit length
+/// `b`, or lies past the table's end).
+const HEIGHT_STEPS: [[u64; 2]; 65] = {
+    let mut t = [[u64::MAX; 2]; 65];
+    let mut b = 0;
+    while b <= 64 {
+        let h = FROM_BITS[b] as usize;
+        let mut i = 0;
+        while i < 2 {
+            if h + i < MIN_NODES.len() {
+                t[b][i] = MIN_NODES[h + i] - 1;
+            }
+            i += 1;
+        }
+        let max_n = if b == 64 { u64::MAX } else { (1u64 << b) - 1 };
+        assert!(
+            h + 2 >= MIN_NODES.len() || MIN_NODES[h + 2] > max_n,
+            "more than two steps within one bit length"
+        );
+        b += 1;
+    }
+    t
+};
 
 /// `FROM_BITS[b]` = `h(2^(b−1))` (and `h(0)` for `b = 0`): the bound at the smallest number of bit length `b`.
 const FROM_BITS: [u8; 65] = {

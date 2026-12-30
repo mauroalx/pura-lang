@@ -32,3 +32,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(pura_bench)"] }
 
 [workspace.lints.clippy]
 all = "warn"
+
+# One codegen unit for the VM crate: with the default partitioning, adding unrelated code to the crate moved functions
+# between codegen units and changed how LLVM compiled them (structural growth invariance).
+[profile.release.package.pura-vm]
+codegen-units = 1

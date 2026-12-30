@@ -2496,6 +2496,9 @@ mod generic_values;
 #[path = "function_tests/cell_negatives.rs"]
 mod cell_negatives;
 
+#[path = "function_tests/upval_negatives.rs"]
+mod upval_negatives;
+
 #[test]
 fn a_non_generic_table_is_checked_for_parameters_by_its_charged_walk() {
     // main's table holds `Box<T>` (2 nodes). The walk that charges the table also finds the parameter: with a node

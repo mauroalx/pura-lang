@@ -989,3 +989,59 @@ fn growth_shrink_and_install_tokens_allocate_only_what_the_heap_admitted() {
     h.release(o);
     assert!(!h.fault());
 }
+
+/// `fill_within` / `extend_within_map` are all-or-nothing against the admitted capacity at its boundary
+/// (zero, exact limit, limit + 1) and never allocate; a refusal leaves the buffer unchanged.
+#[test]
+fn fill_and_extend_within_boundaries() {
+    let mut h = heap(1 << 20);
+    let o = new_obj(&mut h, vec![]);
+    h.grow(&o, 8, buf).unwrap();
+    assert_eq!(admitted(&h, &o), 8);
+    let p = h.get_mut_shared(&o).unwrap();
+    let cap = p.buf.physical();
+    assert_eq!(p.buf.fill_within(0, [1, 1]), Ok(()), "zero");
+    assert_eq!(p.buf.len(), 0);
+    assert_eq!(p.buf.fill_within(9, [1, 1]), Err(()), "limit + 1 refused");
+    assert_eq!(p.buf.len(), 0, "a refusal changes nothing");
+    assert_eq!(p.buf.fill_within(5, [7, 7]), Ok(()));
+    assert_eq!(
+        p.buf.fill_within(4, [7, 7]),
+        Err(()),
+        "past the limit refused"
+    );
+    assert_eq!(p.buf.len(), 5);
+    assert_eq!(p.buf.fill_within(3, [7, 7]), Ok(()), "exact limit");
+    assert_eq!(p.buf.as_slice(), &[[7, 7]; 8]);
+    assert_eq!(p.buf.physical(), cap, "no allocation");
+    let o2 = new_obj(&mut h, vec![]);
+    h.grow(&o2, 4, buf).unwrap();
+    let p = h.get_mut_shared(&o2).unwrap();
+    let src = [1u64, 2, 3, 4, 5];
+    assert_eq!(
+        p.buf.extend_within_map(&src, |x| [*x, 0]),
+        Err(()),
+        "limit + 1 refused"
+    );
+    assert_eq!(p.buf.len(), 0, "a refusal changes nothing");
+    assert_eq!(
+        p.buf.extend_within_map(&src[..0], |x| [*x, 0]),
+        Ok(()),
+        "zero"
+    );
+    assert_eq!(
+        p.buf.extend_within_map(&src[..4], |x| [*x, *x * 10]),
+        Ok(()),
+        "exact limit"
+    );
+    assert_eq!(p.buf.as_slice(), &[[1, 10], [2, 20], [3, 30], [4, 40]]);
+    assert_eq!(
+        p.buf.extend_within_map(&src[4..], |x| [*x, 0]),
+        Err(()),
+        "past the limit refused"
+    );
+    assert_eq!(p.buf.len(), 4);
+    h.release(o);
+    h.release(o2);
+    assert_eq!(h.bytes(), 0);
+}

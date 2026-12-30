@@ -1,0 +1,15 @@
+fn f(n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    var s = 0
+    var i = 0
+    while i < 5 {
+        s = s + i * n
+        i = i + 1
+    }
+    return s + f(n - 1)
+}
+fn main() {
+    print(f(6))
+}

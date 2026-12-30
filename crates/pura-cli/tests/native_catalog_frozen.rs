@@ -72,7 +72,12 @@ fn compile(src: &str, conformance: bool) -> BytecodeModule {
     let model = a.model.expect("valid model");
     let consts = evaluate_consts(&parsed.program, &model);
     assert!(!consts.diagnostics.has_errors(), "const-eval: {src}");
+    // The snapshot records the generic native-call emission (every member call a native call with its index); the
+    // proven collection key operations (`CollKey`, format v10) are lowered generically here so the emitted indices
+    // stay comparable line by line. `CollKey` lowering has its own tests (pura-vm `coll_key_tests`).
+    pura_compile::set_coll_key_for_tests(false);
     let r = lower_module(&parsed.program, &model, &consts, "t.pr");
+    pura_compile::set_coll_key_for_tests(true);
     assert!(!r.diagnostics.has_errors(), "lower: {src}");
     r.module
 }

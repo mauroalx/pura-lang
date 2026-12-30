@@ -77,7 +77,30 @@ the mechanisms named and checked by tests, and they add no language feature. Det
   stands for: the same step charges, error class and pc, ownership effects and integrity check point. Collection and
   native operations call the general dispatch's own implementation rather than a copy of it.
   Forms are built at load time from **verified** code only; an instruction no form recognizes stays general.
-  Lowering never changes what the verifier accepts, nor a program's admission under a resource limit.
+  Lowering never changes what the verifier accepts, nor a program's admission under a resource limit, with one
+  documented, one-sided exception: the fused `Option` match never builds the `Option` it tests, so it does not keep it
+  alive in dead registers and can admit a program under an object or heap-byte limit slightly below the one the unfused
+  code needs; by construction it never refuses a program the unfused code admits (`fused_pair_tests.rs`,
+  `retained_dead_option_is_the_only_admission_difference`).
+- **Switch-window equivalence (I8).** The self-call switch window runs a self call or a return to a frame of the same
+  function in place only when it is eligible; every switch performs the driver arm's step charges, checks and effects
+  in the same order, and an ineligible one leaves the window with nothing done. A call that would reach the call-depth
+  or aggregate-register limit is never switched, so the limit is raised by the driver's arm. In metered execution a
+  block runs only if the remaining budget covers its largest possible cost, otherwise the driver charges instruction by
+  instruction: the step counter and the refusal point are those of the unswitched path. Tested at every step budget and
+  at the limits (`switch_in_loop_tests.rs`, `switch_window_admission_tests.rs`, `switch_window_depth_tests.rs`,
+  `switch_window_cleanup_tests.rs`, `switch_window_frame_tests.rs`, `switch_window_fused_charge_tests.rs`,
+  `switch_window_latch_tests.rs`).
+- **Fused forms equal their parts (I8).** A fused sequence (for example the loop latch, `IntArith Add` then `Jump`)
+  charges, reads, fails and writes exactly as its original instructions at their own pcs (`loop_latch_tests.rs`,
+  `switch_window_latch_tests.rs`, `const_moves_tests.rs`, `move_region_tests.rs`).
+- **Compiler inlining preserves observables, never adds steps (I8).** The evaluated inlining pass of the compiler
+  changes the bytecode, not the meaning: result, output, effect order, objects alive at teardown, the object and
+  heap-byte limit boundaries and runtime-error reports are those of the call it replaces; the steps of an inlined call
+  are those of the instructions it executes and never exceed the call's, and it does not count toward the call depth.
+  The caller's frame may grow, within `max(256, its former size)` registers, which can raise the aggregate active
+  registers of calls made while it is active (KL-A5-06). Tested by `inline_leaf_tests.rs`,
+  `inline_closure_site_tests.rs`, `inline_typed_evidence_tests.rs` and `pura-cli` `tests/origin_table.rs`.
 - **Integrity check before leaving the simple loop (I7).** Every exit of the simple-instruction loop (call, return,
   extension operation, general instruction) checks the heap's integrity latch first; a set latch ends the run with
   `HeapIntegrity` and no further effect.

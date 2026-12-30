@@ -12,8 +12,15 @@ use super::NativeFailure;
 mod coll;
 use crate::limits::Limits;
 use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
+#[cfg(test)]
+pub(crate) use coll::get_tally_take;
 pub(crate) use coll::Kind as CollKind;
-pub(crate) use coll::{member, Member};
+pub(crate) use coll::{
+    map_get_fused, map_get_int_scalar, map_remove_fused, map_remove_fused_inl, OptPayload, Scalar,
+};
+pub(crate) use coll::{member, set_key_int, Member};
+#[cfg(test)]
+pub(crate) use coll::{GET_SCALAR, GET_SCALAR_OFF};
 use pura_bytecode::ValTy;
 
 use crate::value::{alloc_or_release, HObj, Heap, Value};
@@ -362,6 +369,45 @@ fn prim_ty(p: PrimTy) -> ValTy {
         PrimTy::Error => ValTy::Error,
         PrimTy::Handle(id) => ValTy::Handle(id),
     }
+}
+
+/// The load-time form of `NativeCtx::wrap_target`'s checks for an `Option` result that a fused match consumes
+/// (`compact::option_match_at`): `Some` exactly when `ret` is an intrinsic enum instance whose variant 0 has no payload
+/// and whose variant 1 has one parameter payload (the shape `map_get` and `map_remove` build: `None`, `Some(x)`), and
+/// that payload's instantiated type, as `wrap_target` computes it, is an inline scalar (`Int`, `Float`, `Bool`,
+/// `Unit`). Any other payload type (a heap value, a handle) is refused: its lifetime could be observed. O(1).
+pub(crate) fn opt_payload_of(
+    type_defs: &[TypeDef],
+    instances: &[ClosedEntry],
+    ret: ValTy,
+) -> Option<OptPayload> {
+    let ValTy::Composite(type_idx) = ret else {
+        return None;
+    };
+    let inst = instances.get(type_idx as usize)?.as_instance()?;
+    let TypeDef::Enum {
+        variants,
+        intrinsic: Some(pura_bytecode::Intrinsic::Option),
+        ..
+    } = type_defs.get(inst.base as usize)?
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let ([], [pura_bytecode::TypeExpr::Param(k)]) = (
+        variants.first()?.payloads.as_slice(),
+        variants.get(1)?.payloads.as_slice(),
+    ) else {
+        return None;
+    };
+    let ClosedArg::Prim(p) = inst.args.get(usize::from(*k))? else {
+        return None;
+    };
+    let want = prim_ty(*p);
+    matches!(want, ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Unit)
+        .then_some(OptPayload { want })
 }
 
 /// A charge-only view of the run's step counter (`print`'s data-dependent precharge).

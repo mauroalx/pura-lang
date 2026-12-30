@@ -1744,13 +1744,14 @@ fn v6_opcodes_round_trip_and_reject_malformed_operands() {
             value: 2
         }
     );
-    // Opcode 48 is the first undefined one (38..=47 are the v8 collection forms).
+    // Opcode 55 is the first undefined one (38..=47 are the v8 collection forms, 48..=51 the v9 upvalue forms, 52 the
+    // v10 collection key operation, 53 the v11 map match, 54 the v12 typed map index write).
     let op = find_once(&bytes, &[37, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
     let mut x = bytes;
-    x[op] = 48;
+    x[op] = 55;
     assert_eq!(
         crate::decode(&x).unwrap_err(),
-        crate::DecodeError::BadOpcode(48)
+        crate::DecodeError::BadOpcode(55)
     );
 }
 

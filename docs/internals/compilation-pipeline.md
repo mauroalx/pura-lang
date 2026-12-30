@@ -1,7 +1,7 @@
 # Compilation Pipeline
 
 **Status:** IMPLEMENTED (EXPERIMENTAL) — lexing, parsing, semantic analysis with modules, bytecode lowering,
-encoding (format v8), verification, and execution.
+encoding (format v12), verification, and execution.
 
 ## Objective
 
@@ -15,7 +15,7 @@ the **phase gating** that stops the pipeline on errors.
 | 1 | Lexing | `pura-lexer` | UTF-8 source | tokens (ends with `Eof`) | `lexical:L0001..L0008` |
 | 2 | Parsing | `pura-parser` | tokens | AST (`Program`, with `NodeId`) | `syntax:S0001..S0021` |
 | 3 | Semantic analysis | `pura-sema` | AST | `Analysis { diagnostics, model }` | `semantic:E0001..E0064` |
-| 4 | Lowering → bytecode | `pura-compile` | AST + `SemanticModel` | bytecode | IMPLEMENTED (M0.3) |
+| 4 | Lowering → bytecode | `pura-compile` | AST + `SemanticModel` | bytecode (then the evaluated inlining pass, [lowering-and-registers.md](lowering-and-registers.md#evaluated-inlining-experimental)) | IMPLEMENTED (M0.3) |
 | 5 | Verification | `pura-bytecode` | bytecode | verified bytecode | IMPLEMENTED (M0.3) |
 | 6 | Execution | `pura-vm` | bytecode | result / runtime error | IMPLEMENTED (M0.4) |
 

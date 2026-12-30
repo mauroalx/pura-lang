@@ -6,12 +6,79 @@
 
 ## [Unreleased]
 
+### Changed (bytecode format, EXPERIMENTAL)
+
+- The bytecode format is now **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be
+  recompiled. Each new format adds instructions and keeps every existing encoding unchanged; the fuzz seed manifest is
+  regenerated. The native catalog is unchanged.
+  - Format 9: open upvalues (`UpvalOpen`, `UpvalClose`, `GetUpval`, `SetUpval`, opcodes 48–51). A captured `var` lives
+    in its declaring frame's register while the frame runs; the compiler no longer emits the cell instructions, which
+    remain in the instruction set.
+  - Format 10: `CollKey` (opcode 52), a register-operand form of `Map.contains_key`, `Set.contains`, `Set.insert` and
+    `Set.remove` that the compiler emits for proven `Int`-key cases.
+  - Format 11: `MapMatch` (opcode 53), `match m.get(k)` / `match m.remove(k)` on a local map with an inline scalar
+    value type, without building the `Option`; and `CollKey`'s `List.push` operation (wire byte 4), emitted for a list
+    of `Int`, `Float` or `Bool`.
+  - Format 12: `MapSetInt` (opcode 54), the index assignment of a `Map<Int, V>` with an inline scalar `V`.
+
+  Each new form runs the operation of the instruction or catalog member it replaces, with the same metering, errors,
+  mutation and limits; a program that uses them can take fewer steps under a finite step budget, because fewer
+  instructions run (the replaced native call's argument-window steps, for example, are not charged).
+
+### Changed (collections, EXPERIMENTAL)
+
+- `CollExtend` past the capacity admitted by its `CollNew` (only hand-written bytecode does that: the verifier accepts
+  an extension of any collection of the right type) is now an ordinary insertion — as `List.push` for a list, with
+  growth or compaction for a map or set — instead of ending the run with an integrity fault. Its entries are applied in
+  order, each as an independent insertion, and the instruction is not atomic: a refused entry leaves the collection as
+  it was before that entry (the steps and work already charged are not refunded), the entries before it stay applied
+  and the entries after it do not run. Compiled programs are unaffected.
+- `Int`-keyed maps and sets use a hash index and, when every key is a small non-negative `Int`, a direct-mapped index.
+  At a growth, a table whose keys would just miss the direct range can take the next larger index so that it enters
+  direct mode immediately: it retains about 12–24 more bytes per slot of capacity (less than twice the index it
+  replaces), admitted against `max_heap_bytes` like any index, and falls back to the former index when those bytes are
+  not available. Steps, key work, objects and results are unchanged; a program close to its heap-byte limit can reach
+  `HeapBytesExceeded` earlier.
+
+### Changed (compiler, EXPERIMENTAL)
+
+- **Evaluated inlining.** After lowering, calls of small scalar leaf functions (at most 12 instructions of scalar
+  register operations and forward jumps, no call, heap access, cleanup or loop; `Int`/`Float`/`Bool` parameters and
+  result) and calls through a function value whose target is a statically known scalar closure or function are replaced
+  by the callee's code, within a per-function growth bound and a frame guard of 256 registers; if the module would no
+  longer fit the instruction budget, it is emitted without inlining. Results, output, effect order, objects alive at
+  teardown and the object and heap-byte limit boundaries are unchanged, and runtime-error reports name the same
+  location as before (the source map records each inlined instruction's original coordinate). An inlined call charges
+  only the instructions it executes — never more steps than the call — and pushes no frame, so a program can need a
+  smaller `--max-steps` budget and a smaller call depth; a caller's frame may grow by the callee's registers (KL-A5-06).
+  ([lowering-and-registers.md](internals/lowering-and-registers.md#evaluated-inlining-experimental))
+
+### Changed (VM, EXPERIMENTAL)
+
+- A `Map.get`/`Map.remove` call whose `Option` result is only tested by the following `match` runs fused with that
+  test at load time: the same steps, checks, errors and admission of the `Option`, which is never built. Because the
+  unused `Option` is no longer kept alive in dead registers, a program that allocates while the unfused code would still
+  hold it can complete under an object or heap-byte limit slightly lower than before; no program that completed before
+  is refused.
+
 ### Changed (VM internals, no observable behavior change)
 
 - A `NewRecord` that names its record type directly with at most four field registers is lowered at load time to a
   compact form run by one out-of-line helper instead of the general dispatch (same steps, charges, errors and pc).
 - A load-time-proven return moves its result by exchanging the two register slots when the destination owns nothing and
   the callee window needs no reference visit.
+- **Self-call switch window.** A load-time-proven call of a function to itself enters, after the driver's checked call
+  entry, an out-of-line instance of the simple loop that switches eligible self calls and returns to frames of the same
+  function in place; everything else (and every call that would reach a limit) is left to the driver unchanged. In
+  metered execution it accounts by blocks whose largest cost the remaining budget must cover, otherwise the driver
+  charges instruction by instruction: the same steps, errors, pcs and limits at every budget.
+- Frames of at most 256 registers run through a fixed-length register view; the register storage keeps 256 slots that
+  own nothing past its logical end (4 KiB on x86-64, outside the register limits).
+- New fused and specialized load-time forms, each equal to its original instructions (steps, errors, pcs): the loop
+  latch (`IntArith Add` then `Jump`), `Float` add/sub/mul, `>=`/`>` and `Float` compare-and-branch pairs, `Unit`
+  loads, constant forwarding into `Move`s, and precharged runs of verifier-proven scalar `Move`s.
+- `Int`-key map and set operations use flattened search paths and, in direct mode, direct lookups, one-pass compaction
+  and identity rebuilds of hole-free tables, with the same charges, key work, admission order and results.
 
 ### Added (collections, EXPERIMENTAL)
 

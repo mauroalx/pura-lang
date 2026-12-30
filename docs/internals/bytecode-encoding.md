@@ -1,14 +1,14 @@
 # Bytecode Encoding and Decoding
 
-**Status:** IMPLEMENTED; the current format is **version 8** (EXPERIMENTAL). Crate: `pura-bytecode` (module
+**Status:** IMPLEMENTED; the current format is **version 12** (EXPERIMENTAL). Crate: `pura-bytecode` (module
 `encode`). The semantic **verifier** and **execution** by the VM are separate steps (`bytecode-verification.md`,
 `vm-runtime.md`). Spec: `MILESTONE_0.md` §7/§11.
 
 > **Format versions.** The sections *Format*, *Binary-format fixtures* and the fixture tests describe the
-> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 8**
-> (§ *Format version 8* below, which builds on the layouts of versions 4–7 described after it); versions 1–7 are
-> rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible encoder and limit layers apply
-> unchanged to version 8.
+> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 12**
+> (§ *Format versions 9–12* below, which build on the layouts of versions 4–8 described after them); versions 1–11
+> are rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible encoder and limit layers
+> apply unchanged to version 12.
 
 ## Objective
 
@@ -32,12 +32,35 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format version 8 (current)
+## Format versions 9–12 (current: 12)
+
+Each of versions 9 to 12 extends the previous one with new opcodes and leaves every existing encoding unchanged byte
+for byte; a module headed by an earlier version is refused by version (`UnsupportedVersion`) and recompiled, never
+reinterpreted. The header carries `format_version: u16 = 12`. Registers are `u32` and a `TypeRef` is encoded as in
+version 4, as everywhere.
+
+| Version | Opcode | Instruction | Operands, in wire order |
+|---|---|---|---|
+| 9 | 48 | `UpvalOpen` | `dst`, `src`, `ty: TypeRef` |
+| 9 | 49 | `UpvalClose` | `reg` |
+| 9 | 50 | `GetUpval` | `dst`, `idx: u16` |
+| 9 | 51 | `SetUpval` | `idx: u16`, `src` |
+| 10 | 52 | `CollKey` | `op: u8` (`0` `Map.contains_key`, `1` `Set.contains`, `2` `Set.insert`, `3` `Set.remove`, `4` `List.push` — the last since version 11; any other value is `BadTag`), `dst`, `coll`, `key` |
+| 11 | 53 | `MapMatch` | `op: u8` (`0` `Map.get`, `1` `Map.remove`; any other value is `BadTag`), `map`, `key`, a flag byte (`0` no destination, `1` followed by `dst`; any other value is `BadTag`), `val: u8` (the primitive tag of `Unit` `0`, `Bool` `1`, `Int` `2` or `Float` `3`; any other value is `BadTag`), `none: u32` |
+| 12 | 54 | `MapSetInt` | `map`, `key`, `src`, `val: u8` (as `MapMatch`'s) |
+
+Opcodes `≥ 55` are `BadOpcode`. The decoder's same-module well-formedness pass checks `UpvalOpen`'s `TypeRef` as
+`CellNew`'s (a closed-table id in range; an open-table entry only in a generic function or as a cell element type, and
+in range) and `MapMatch`'s `none` target (in range, `IndexOutOfRange { what: "map match target" }`); every other
+operand is checked by the verifier (`bytecode-verification.md`).
+
+## Format version 8 (previous)
 
 Version 8 extends version 7 (whose rules carry over unless stated here) for the built-in collections and weak
 references. Every encoding of version 7 is unchanged byte for byte; the additions are:
 
-1. **Header:** `format_version: u16 = 8`. Versions 1–7 are `UnsupportedVersion`; there is no dual decoder.
+1. **Header:** `format_version: u16 = 8` (superseded by 9–12, which keep its encodings). Versions 1–7 were
+   `UnsupportedVersion`; there is no dual decoder.
 2. **`TypeExpr` collection tags:** `0x0C` `List<E>`, `0x0D` `Map<K, V>`, `0x0E` `Set<T>`, `0x0F` `Weak<T>`. The tag
    implies the argument count (1, 2, 1, 1), so no count is encoded and an arity mismatch cannot be represented; the
    arguments follow as `TypeExpr`s. A collection node charges one L5 node and 1 byte of L10, and adds one nesting level
@@ -65,7 +88,7 @@ references. Every encoding of version 7 is unchanged byte for byte; the addition
    | 46 | `Upgrade` | `dst`, `src`, `ty: TypeRef` |
    | 47 | `CallNativeT` | `native: u32`, `base`, `argc: u16`, `dst`, `ret: TypeRef` |
 
-   Opcodes `≥ 48` are `BadOpcode`. The decoder's same-module well-formedness pass does not resolve these operands:
+   In version 8, opcodes `≥ 48` were `BadOpcode`. The decoder's same-module well-formedness pass does not resolve these operands:
    the `TypeRef`s, the `IterNext` exit target, the window ranges and the native index are checked by the verifier
    (`bytecode-verification.md`).
 

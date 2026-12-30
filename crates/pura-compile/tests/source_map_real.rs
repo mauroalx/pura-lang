@@ -63,6 +63,8 @@ fn arithmetic_expression_span_covers_the_operator() {
 
 #[test]
 fn call_instruction_maps_to_the_call_expression() {
+    // The subject is the call protocol itself; the evaluated inlining pass (which would replace the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     let src = "fn g(a: Int) -> Int { return a }\nfn main() { let x = g(42) }";
     let r = compile(src, "p.pr");
     let main = FuncIdx(1);
@@ -77,6 +79,8 @@ fn call_instruction_maps_to_the_call_expression() {
 
 #[test]
 fn nested_call_argument_maps_to_inner_expression() {
+    // The subject is the call protocol itself; the evaluated inlining pass (which would replace the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     let src =
         "fn add(a: Int, b: Int) -> Int { return a + b }\nfn main() { let x = add(add(1, 2), 3) }";
     let r = compile(src, "p.pr");

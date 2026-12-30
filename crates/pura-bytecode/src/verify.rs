@@ -87,6 +87,48 @@ pub enum ValTy {
     CollKind(crate::CollCtor),
 }
 
+/// The concrete types whose values the scalar-`Move` evidence ([`Verified::scalar_move_proven`]) covers: a proven
+/// `Move` reads a value of one of these kinds, an inline scalar. This is the single definition of the set: the
+/// verifier records the evidence through [`InlineScalar::of`], and every executor that acts on the evidence matches on
+/// this type exhaustively (no wildcard), so adding a kind here fails to compile there until it is handled. Experimental.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum InlineScalar {
+    Int,
+    Float,
+    Bool,
+    Unit,
+}
+
+impl InlineScalar {
+    /// Every kind, in declaration order.
+    pub const ALL: [InlineScalar; 4] = [
+        InlineScalar::Int,
+        InlineScalar::Float,
+        InlineScalar::Bool,
+        InlineScalar::Unit,
+    ];
+
+    /// The kind of a concrete type, or `None` when its values are not inline scalars.
+    #[must_use]
+    pub const fn of(t: ValTy) -> Option<InlineScalar> {
+        match t {
+            ValTy::Int => Some(InlineScalar::Int),
+            ValTy::Float => Some(InlineScalar::Float),
+            ValTy::Bool => Some(InlineScalar::Bool),
+            ValTy::Unit => Some(InlineScalar::Unit),
+            ValTy::Str
+            | ValTy::Composite(_)
+            | ValTy::Func(_)
+            | ValTy::Cell
+            | ValTy::Error
+            | ValTy::Handle(_)
+            | ValTy::Coll(_)
+            | ValTy::CollKind(_) => None,
+        }
+    }
+}
+
 impl ValTy {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -528,6 +570,15 @@ pub enum VerifyError {
     /// A cell (an internal reference) used anywhere but as a `CellGet`/`CellSet` cell, a `Move` source, a cell capture
     /// operand of `MakeClosure` or a cell capture read — or a register that merges a cell with a non-cell.
     CellMisuse { func: u32, pc: u32 },
+    /// Format v9 open-upvalue contract: a register named by `UpvalOpen` (an *open-capable* register) with two element
+    /// types, at or above a `Call`/`CallIndirect` argument-window base of the function, written with a value of another type
+    /// than its element type, or an `UpvalClose` of a register that no `UpvalOpen` names.
+    UpvalContract {
+        func: u32,
+        pc: u32,
+        reg: u32,
+        what: &'static str,
+    },
     /// Hidden iteration state (the `IterInit` state window) read by any instruction other than `IterNext`, or an
     /// `IterNext` whose state window does not hold one iteration's state on every incoming path (format v8).
     IterStateMisuse { func: u32, pc: u32 },
@@ -895,6 +946,15 @@ impl fmt::Display for VerifyError {
             E::CellMisuse { func, pc } => write!(
                 f,
                 "function {func} instr {pc}: a cell is used where only a value is allowed"
+            ),
+            E::UpvalContract {
+                func,
+                pc,
+                reg,
+                what,
+            } => write!(
+                f,
+                "function {func} instr {pc}: open-capable register r{reg}: {what}"
             ),
             E::IterStateMisuse { func, pc } => write!(
                 f,
@@ -1415,7 +1475,10 @@ fn value_reads(instr: &Instr, per_entry: u32) -> Vec<u32> {
         | Instr::Move { .. }
         | Instr::MakeClosure { .. }
         | Instr::CellGet { .. }
-        | Instr::CellSet { .. } => Vec::new(),
+        | Instr::CellSet { .. }
+        | Instr::UpvalClose { .. }
+        | Instr::GetUpval { .. } => Vec::new(),
+        Instr::UpvalOpen { src, .. } | Instr::SetUpval { src, .. } => vec![src.0],
         Instr::IntArith { a, b, .. }
         | Instr::FloatArith { a, b, .. }
         | Instr::IntCmp { a, b, .. }
@@ -1456,8 +1519,15 @@ fn value_reads(instr: &Instr, per_entry: u32) -> Vec<u32> {
         Instr::CollExtend { coll, base, count } => std::iter::once(coll.0)
             .chain((0..u32::from(*count) * per_entry).map(|i| base.0.saturating_add(i)))
             .collect(),
-        Instr::IndexGet { coll, key, .. } => vec![coll.0, key.0],
-        Instr::IndexSet { coll, key, src } => vec![coll.0, key.0, src.0],
+        Instr::IndexGet { coll, key, .. } | Instr::CollKey { coll, key, .. } => vec![coll.0, key.0],
+        Instr::MapMatch { map, key, .. } => vec![map.0, key.0],
+        Instr::IndexSet { coll, key, src }
+        | Instr::MapSetInt {
+            map: coll,
+            key,
+            src,
+            ..
+        } => vec![coll.0, key.0, src.0],
         Instr::Len { coll, .. } | Instr::IterInit { coll, .. } => vec![coll.0],
         Instr::IterNext { state, .. } => window(*state, 3).collect(),
         Instr::MakeWeak { src, .. } | Instr::Upgrade { src, .. } => vec![src.0],
@@ -1508,7 +1578,7 @@ fn check_cell_types(module: &BytecodeModule, budget: &mut Budget<'_>) -> Result<
             }
         }
         for (pc, instr) in f.code.iter().enumerate() {
-            if let Instr::CellNew { ty, .. } = instr {
+            if let Instr::CellNew { ty, .. } | Instr::UpvalOpen { ty, .. } = instr {
                 let free = match *ty {
                     TypeRef::Instance(i) => ff.closed(defs, &module.closed, i, budget)?,
                     TypeRef::Open(e) => {
@@ -1654,7 +1724,10 @@ fn for_each_read<E>(
         | Instr::MakeClosure { .. }
         | Instr::CellGet { .. }
         | Instr::CellSet { .. }
-        | Instr::CleanupPushClosure { .. } => {}
+        | Instr::CleanupPushClosure { .. }
+        | Instr::UpvalClose { .. }
+        | Instr::GetUpval { .. } => {}
+        Instr::UpvalOpen { src, .. } | Instr::SetUpval { src, .. } => f(src.0)?,
         Instr::IntArith { a, b, .. }
         | Instr::FloatArith { a, b, .. }
         | Instr::IntCmp { a, b, .. }
@@ -1723,11 +1796,21 @@ fn for_each_read<E>(
                 f(base.0.saturating_add(i))?;
             }
         }
-        Instr::IndexGet { coll, key, .. } => {
+        Instr::IndexGet { coll, key, .. } | Instr::CollKey { coll, key, .. } => {
             f(coll.0)?;
             f(key.0)?;
         }
-        Instr::IndexSet { coll, key, src } => {
+        Instr::MapMatch { map, key, .. } => {
+            f(map.0)?;
+            f(key.0)?;
+        }
+        Instr::IndexSet { coll, key, src }
+        | Instr::MapSetInt {
+            map: coll,
+            key,
+            src,
+            ..
+        } => {
             f(coll.0)?;
             f(key.0)?;
             f(src.0)?;
@@ -2625,6 +2708,9 @@ struct FnTypes<'m> {
     self_ty: Option<VTy>,
     /// The result type of each `CleanupRun` (by pc), from the frame's cleanup shape (v6).
     cleanup_run_tys: HashMap<usize, VTy>,
+    /// Format v9: the open-capable registers (named by an `UpvalOpen`, reachable or not) and their element type. Every
+    /// write to one must be a value of exactly that type (`check_open_write`).
+    open_regs: HashMap<u32, VTy>,
 }
 
 impl<'m> FnTypes<'m> {
@@ -2758,6 +2844,7 @@ fn fn_types<'m>(st: &FnStatic<'m>, gen: &mut Gen<'m, '_>) -> Result<FnTypes<'m>,
         site_caps,
         self_ty,
         cleanup_run_tys: HashMap::new(),
+        open_regs: HashMap::new(),
     })
 }
 
@@ -2848,6 +2935,7 @@ fn verify_function<'m>(
         };
         ft.cleanup_run_tys.insert(pc, t);
     }
+    check_open_registers(st, gen, &mut ft, work, &limits)?;
     let blocks = Blocks::new(&func.code, reachable);
     let mut meter = Meter {
         work,
@@ -3578,6 +3666,46 @@ fn check_structural(
                 });
             }
         }
+        // Format 12: the typed map index write's value type is an inline scalar.
+        Instr::MapSetInt { val, .. } if !crate::map_match_val_ok(val) => {
+            return Err(VerifyError::CollectionContract {
+                func: fi,
+                pc,
+                what: "map index write value type is not an inline scalar",
+            });
+        }
+        // Format 11: the `none` target is in range, the value type is an inline scalar, and the destination is neither operand.
+        Instr::MapMatch {
+            map,
+            key,
+            dst,
+            val,
+            none,
+            ..
+        } => {
+            // (Every register operand was checked against the frame above, through `registers_of`.)
+            if !offset_in_range(none, code_len) {
+                return Err(VerifyError::JumpTargetOutOfRange {
+                    func: fi,
+                    pc,
+                    target: none.0,
+                });
+            }
+            if !crate::map_match_val_ok(val) {
+                return Err(VerifyError::CollectionContract {
+                    func: fi,
+                    pc,
+                    what: "map match value type is not an inline scalar",
+                });
+            }
+            if dst.is_some_and(|d| d == map || d == key) {
+                return Err(VerifyError::CollectionContract {
+                    func: fi,
+                    pc,
+                    what: "map match destination overlaps an operand",
+                });
+            }
+        }
         Instr::CallNativeT {
             native, base, argc, ..
         } => {
@@ -3658,6 +3786,8 @@ fn defined_register(instr: &Instr) -> Option<u32> {
         | Instr::MakeFunc { dst, .. }
         | Instr::MakeClosure { dst, .. }
         | Instr::GetCapture { dst, .. }
+        | Instr::UpvalOpen { dst, .. }
+        | Instr::GetUpval { dst, .. }
         | Instr::CellNew { dst, .. }
         | Instr::CellGet { dst, .. }
         | Instr::LoadSelf { dst }
@@ -3665,6 +3795,7 @@ fn defined_register(instr: &Instr) -> Option<u32> {
         | Instr::ErrAppend { dst, .. }
         | Instr::CollNew { dst, .. }
         | Instr::IndexGet { dst, .. }
+        | Instr::CollKey { dst, .. }
         | Instr::Len { dst, .. }
         | Instr::MakeWeak { dst, .. }
         | Instr::Upgrade { dst, .. }
@@ -3679,11 +3810,15 @@ fn defined_register(instr: &Instr) -> Option<u32> {
         | Instr::SetField { .. }
         | Instr::MatchDispatch { .. }
         | Instr::CellSet { .. }
+        | Instr::UpvalClose { .. }
+        | Instr::SetUpval { .. }
         | Instr::CleanupPushClosure { .. }
         | Instr::CleanupPushDispose { .. }
         | Instr::CollExtend { .. }
         | Instr::IndexSet { .. }
-        | Instr::IterNext { .. } => None,
+        | Instr::IterNext { .. }
+        | Instr::MapMatch { .. }
+        | Instr::MapSetInt { .. } => None,
     }
 }
 
@@ -3890,6 +4025,134 @@ fn call_window_rule(
     call_window_rule_with(f, fi, &[], limits, work)
 }
 
+/// The most instructions [`register_dead_from`] visits for one query.
+pub const DEAD_REG_MAX_VISITS: usize = 64;
+/// The most work units one [`register_dead_from`] query spends: one per instruction visited, per register read
+/// examined and per successor pushed. A fixed bound, so the work of one query is constant whatever the code holds
+/// (call windows and match arms can each name up to 2^16 registers or targets).
+pub const DEAD_REG_MAX_WORK: u64 = 512;
+
+/// The most successors one instruction can push before the work bound is checked again: the stack holds at most
+/// `DEAD_REG_MAX_VISITS` entries (a push beyond it ends the query), so one instruction's successor loop pushes at most
+/// that many.
+pub const DEAD_REG_MAX_OVERSHOOT: u64 = DEAD_REG_MAX_VISITS as u64;
+
+/// An upper bound of ALL the work one [`register_dead_from`] query does, in preparation-budget units (c14 proof):
+/// - counted work: each visited instruction, read examined and successor pushed adds one unit; the bound is checked at
+///   each read and after each instruction's successors, so the count passes `DEAD_REG_MAX_WORK` by at most one
+///   instruction's pushes: counted <= `DEAD_REG_MAX_WORK + DEAD_REG_MAX_OVERSHOOT`;
+/// - pops: each pop removes an entry pushed earlier (or the start), so pops <= pushes + 1 <= counted + 1, duplicates
+///   included (a target pushed by several predecessors or around a cycle is popped once per push);
+/// - visited scans: each pop scans `visited[..nvisited]` (at most `DEAD_REG_MAX_VISITS` comparisons) BEFORE a duplicate
+///   is discarded, so scans <= (counted + 1) * `DEAD_REG_MAX_VISITS`.
+///
+/// Total <= counted + pops + scans. The test hook `dead_reg_query_ops` counts these operations exactly and the tests
+/// check adversarial shapes (convergence, cycles, many edges to one target, a wide dispatch) stay below this bound.
+pub const DEAD_REG_QUERY_UNITS: u64 = {
+    let counted = DEAD_REG_MAX_WORK + DEAD_REG_MAX_OVERSHOOT;
+    counted + (counted + 1) + (counted + 1) * DEAD_REG_MAX_VISITS as u64
+};
+
+#[cfg(test)]
+thread_local! {
+    static DEAD_REG_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: the operations (counted work + pops + visited comparisons) of the last `register_dead_from` query on
+/// this thread.
+#[cfg(test)]
+fn dead_reg_query_ops() -> u64 {
+    DEAD_REG_OPS.with(std::cell::Cell::get)
+}
+
+/// Load-time liveness query for a VM fusion (experimental): `Some(true)` when register `reg` is dead on entry to
+/// instruction `start` of `code` — no path from `start` reads it before an instruction redefines it on that path.
+/// It uses the verifier's own single definitions: the read set [`for_each_read`] (every `CollExtend` window map-sized,
+/// a superset of the reads), the whole-value definitions [`defined_registers`] (counted only for instructions that are
+/// not control transfers, a subset of the writes) and the successors [`for_each_successor`], so every approximation is
+/// conservative. A bounded search over at most `max_visits` (capped at [`DEAD_REG_MAX_VISITS`]) distinct instructions
+/// and at most [`DEAD_REG_MAX_WORK`] work units, without allocating: `None` when a bound is reached, the pending set
+/// would overflow, a match has more arms than the bound or a successor lies outside the code — an incomplete analysis
+/// is never a proof of deadness. `Some(false)` when a read is reachable.
+#[must_use]
+pub fn register_dead_from(
+    code: &[Instr],
+    start: usize,
+    reg: u32,
+    max_visits: usize,
+) -> Option<bool> {
+    let max_visits = max_visits.min(DEAD_REG_MAX_VISITS);
+    let mut work = 0u64;
+    let mut visited = [0usize; DEAD_REG_MAX_VISITS];
+    let mut nvisited = 0usize;
+    let mut stack = [0usize; DEAD_REG_MAX_VISITS];
+    stack[0] = start;
+    let mut sp = 1usize;
+    #[cfg(test)]
+    let mut ops = 0u64;
+    let result = (|| {
+        while sp > 0 {
+            sp -= 1;
+            let pc = stack[sp];
+            #[cfg(test)]
+            {
+                ops += 1 + nvisited as u64;
+            }
+            if visited[..nvisited].contains(&pc) {
+                continue;
+            }
+            if nvisited >= max_visits {
+                return None;
+            }
+            visited[nvisited] = pc;
+            nvisited += 1;
+            let instr = code.get(pc)?;
+            work += 1;
+            // `Err(true)`: `reg` is read; `Err(false)`: the work bound is reached first.
+            let reads = for_each_read::<bool>(instr, 2, &mut |r| {
+                work += 1;
+                if work > DEAD_REG_MAX_WORK {
+                    Err(false)
+                } else if r == reg {
+                    Err(true)
+                } else {
+                    Ok(())
+                }
+            });
+            match reads {
+                Err(true) => return Some(false),
+                Err(false) => return None,
+                Ok(()) => {}
+            }
+            if !is_control(instr) && defined_registers(instr).contains(&Some(reg)) {
+                continue;
+            }
+            if let Instr::MatchDispatch { arms, .. } = instr {
+                if arms.len() >= DEAD_REG_MAX_VISITS {
+                    return None;
+                }
+            }
+            let mut overflow = false;
+            for_each_successor(instr, pc, &mut |t| {
+                work += 1;
+                if sp < DEAD_REG_MAX_VISITS {
+                    stack[sp] = t;
+                    sp += 1;
+                } else {
+                    overflow = true;
+                }
+            });
+            if overflow || work > DEAD_REG_MAX_WORK {
+                return None;
+            }
+        }
+        Some(true)
+    })();
+    #[cfg(test)]
+    DEAD_REG_OPS.with(|c| c.set(ops + work));
+    result
+}
+
 /// Whether an instruction transfers control other than to the next instruction only (it ends a basic block and its
 /// targets start one): the jumps, a dispatch, a return, and an iteration step (fall through or exit).
 fn is_control(instr: &Instr) -> bool {
@@ -3900,6 +4163,7 @@ fn is_control(instr: &Instr) -> bool {
             | Instr::MatchDispatch { .. }
             | Instr::Return { .. }
             | Instr::IterNext { .. }
+            | Instr::MapMatch { .. }
     )
 }
 
@@ -3921,6 +4185,8 @@ fn edge_defined_registers(instr: &Instr, k: usize) -> [Option<u32>; 3] {
                 ]
             }
         }
+        // Format 11: a map match writes its destination on the fall-through (`Some`) edge only.
+        Instr::MapMatch { dst, .. } if k == 0 => [dst.map(|d| d.0), None, None],
         _ => [None, None, None],
     }
 }
@@ -4455,6 +4721,11 @@ fn for_each_successor(instr: &Instr, pc: usize, f: &mut impl FnMut(usize)) {
             f(pc + 1);
             f(exit.0 as usize);
         }
+        // Format 11: a map match continues with the `Some` arm (fall-through, edge 0) or at `none` (edge 1).
+        Instr::MapMatch { none, .. } => {
+            f(pc + 1);
+            f(none.0 as usize);
+        }
         Instr::MatchDispatch { arms, default, .. } => {
             for (_, t) in arms {
                 f(t.0 as usize);
@@ -4622,6 +4893,122 @@ impl Meter<'_> {
 /// backedges/loops — **including a backedge to the entry instruction** — are handled by iterating to a fixpoint. The
 /// entry's in-state is seeded empty (the bare parameter baseline) and is itself meet-updated if a backedge targets it,
 /// which requires a register read at the header to be initialized on the entry path **and** every backedge.
+/// Format v9: a write of `v` to register `r` at `pc` keeps every open-capable register at exactly its element type (a
+/// closure may read the register through an open upvalue at any later point, typed by that element type).
+fn check_open_write(
+    ft: &FnTypes<'_>,
+    fi: u32,
+    pc: u32,
+    r: u32,
+    v: AbsTy,
+) -> Result<(), VerifyError> {
+    match ft.open_regs.get(&r) {
+        Some(&e) if v != AbsTy::Ty(e) => Err(VerifyError::UpvalContract {
+            func: fi,
+            pc,
+            reg: r,
+            what: "written with a value of another type than its element type",
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Format v9, the static open-upvalue contract of one function (before its dataflow; every instruction, reachable or
+/// not, one pass, charged one work unit per instruction): collects the open-capable registers (the `src` of every
+/// `UpvalOpen`) with their element type into `ft.open_regs`, and rejects
+/// - a register opened with two element types (or an unresolvable one),
+/// - an open-capable register at or above the argument-window base of any `Call` or `CallIndirect` of the function
+///   (the callee's window starts there: the callee would overwrite and release the register while an upvalue may
+///   designate it — the VM keeps open upvalues as absolute register indices). Native-call windows are only duplicated,
+///   or lent to a leaf native, which runs no program code and gets them moved back on success and failure alike; a
+///   `CollExtend` window is only duplicated: neither can be observed through an upvalue.
+/// - an `UpvalClose` of a register that is not open-capable.
+///
+/// Together with `check_open_write` (every write keeps the element type) and the `UpvalOpen` source check, an open
+/// upvalue's register holds a value of its element type for as long as its frame is live, which is the guarantee
+/// `GetUpval`/`SetUpval` rely on.
+fn check_open_registers<'m>(
+    st: &FnStatic<'m>,
+    gen: &Gen<'m, '_>,
+    ft: &mut FnTypes<'m>,
+    work: &mut u64,
+    limits: &VerifyLimits,
+) -> Result<(), VerifyError> {
+    let code = &st.func.code;
+    if !code.iter().any(|i| matches!(i, Instr::UpvalOpen { .. })) {
+        if let Some((pc, Instr::UpvalClose { reg })) = code
+            .iter()
+            .enumerate()
+            .find(|(_, i)| matches!(i, Instr::UpvalClose { .. }))
+        {
+            return Err(VerifyError::UpvalContract {
+                func: st.fi,
+                pc: pc as u32,
+                reg: reg.0,
+                what: "closed but never opened",
+            });
+        }
+        return Ok(());
+    }
+    *work = work
+        .checked_add(code.len() as u64)
+        .filter(|w| *w <= limits.max_fixpoint_work)
+        .ok_or(VerifyError::ResourceLimitExceeded {
+            what: "read/type analysis work",
+        })?;
+    let mut min_base = u64::MAX;
+    for (pc, instr) in code.iter().enumerate() {
+        match *instr {
+            Instr::UpvalOpen { src, ty, .. } => {
+                let bad = |what| VerifyError::UpvalContract {
+                    func: st.fi,
+                    pc: pc as u32,
+                    reg: src.0,
+                    what,
+                };
+                let Some(e) = typeref_vty(gen, ft, ty) else {
+                    return Err(bad("unresolvable element type"));
+                };
+                ft.open_regs
+                    .try_reserve(1)
+                    .map_err(|_| VerifyError::ResourceLimitExceeded {
+                        what: "verifier allocation",
+                    })?;
+                match ft.open_regs.get(&src.0) {
+                    Some(&p) if p != e => return Err(bad("opened with two element types")),
+                    Some(_) => {}
+                    None => {
+                        ft.open_regs.insert(src.0, e);
+                    }
+                }
+            }
+            _ => {
+                if let Some(b) = invalidating_call_base(instr) {
+                    min_base = min_base.min(u64::from(b));
+                }
+            }
+        }
+    }
+    for (pc, instr) in code.iter().enumerate() {
+        let bad = |reg, what| VerifyError::UpvalContract {
+            func: st.fi,
+            pc: pc as u32,
+            reg,
+            what,
+        };
+        match *instr {
+            Instr::UpvalOpen { src, .. } if u64::from(src.0) >= min_base => {
+                return Err(bad(src.0, "at or above a call's argument window base"));
+            }
+            Instr::UpvalClose { reg } if !ft.open_regs.contains_key(&reg.0) => {
+                return Err(bad(reg.0, "closed but never opened"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn init_fixpoint<'m>(
     st: &FnStatic<'m>,
     gen: &mut Gen<'m, '_>,
@@ -4660,6 +5047,15 @@ fn init_fixpoint<'m>(
                 func.code[pc]
             );
             let extra = extra_writes(gen, ft, &func.code[pc], &state);
+            if !ft.open_regs.is_empty() {
+                let pcu = pc as u32;
+                if let Some((r, v)) = &write {
+                    check_open_write(ft, st.fi, pcu, *r, *v)?;
+                }
+                for (r, v) in extra.iter().flatten() {
+                    check_open_write(ft, st.fi, pcu, *r, *v)?;
+                }
+            }
             if let Some((r, v)) = write {
                 charged_insert(&mut state, r, v, meter)?;
             }
@@ -4671,7 +5067,11 @@ fn init_fixpoint<'m>(
         // (later adoptions share it); until then it is a temporary of every join it takes part in. A join that changes
         // a successor's state is charged by the size it stores (see `meet_into`).
         let mut fresh = state.take_fresh() as u64;
-        let is_iter_next = matches!(func.code[last], Instr::IterNext { .. });
+        // An iteration step and a map match (format 11) write on one edge only.
+        let is_iter_next = matches!(
+            func.code[last],
+            Instr::IterNext { .. } | Instr::MapMatch { .. }
+        );
         for (k, s) in successors(&func.code[last], last).into_iter().enumerate() {
             if s >= n || !blocks.reachable[s] {
                 continue;
@@ -4679,7 +5079,16 @@ fn init_fixpoint<'m>(
             // An iteration step's two edges carry different writes (format v8).
             let mut edge_fresh = 0u64;
             let edge = if is_iter_next {
-                let mut e = iter_next_edge(gen, ft, &func.code[last], &state, k == 0, meter)?;
+                let mut e = iter_next_edge(
+                    gen,
+                    ft,
+                    &func.code[last],
+                    &state,
+                    k == 0,
+                    meter,
+                    st.fi,
+                    last as u32,
+                )?;
                 edge_fresh = e.take_fresh() as u64;
                 Some(e)
             } else {
@@ -4858,6 +5267,7 @@ fn iter_yield(
 /// fall-through edge the destinations hold the yielded values; on the `exit` edge the state window holds `Unit` (the
 /// runtime writes it when the iteration ends) and the destinations are unchanged. An invalid state window gives the
 /// fall-through destinations `Unknown` (the read pass rejects the instruction).
+#[allow(clippy::too_many_arguments)]
 fn iter_next_edge(
     gen: &Gen<'_, '_>,
     ft: &FnTypes<'_>,
@@ -4865,8 +5275,28 @@ fn iter_next_edge(
     state: &FrameMap,
     fallthrough: bool,
     meter: &mut Meter<'_>,
+    fi: u32,
+    edge_pc: u32,
 ) -> Result<FrameMap, VerifyError> {
     let mut edge = state.clone();
+    // Format 11: a map match writes its destination, with the map's value type, on the fall-through (`Some`)
+    // edge only; the `none` edge is the block's state. A register that does not hold a map (rejected by the read pass)
+    // gives the destination `Unknown`.
+    if let Instr::MapMatch { map, dst, .. } = *instr {
+        if let (true, Some(d)) = (fallthrough, dst) {
+            let v = match classify(state, map.0, &ft.params) {
+                Some(AbsTy::Ty(t)) => match gen.coll_parts(&ft.sc, t) {
+                    Some((crate::CollCtor::Map, a)) => a.get(1).copied().map(AbsTy::Ty),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .unwrap_or(AbsTy::Unknown);
+            check_open_write(ft, fi, edge_pc, d.0, v)?;
+            charged_insert(&mut edge, d.0, v, meter)?;
+        }
+        return Ok(edge);
+    }
     let Instr::IterNext {
         state: sw,
         dst,
@@ -4889,13 +5319,19 @@ fn iter_next_edge(
             Some((a, b)) => (AbsTy::Ty(a), b.map(AbsTy::Ty)),
             None => (AbsTy::Unknown, Some(AbsTy::Unknown)),
         };
+        // Format v9: an edge write keeps every open-capable register at its element type, as every other write.
+        let pc = edge_pc;
+        check_open_write(ft, fi, pc, dst.0, a)?;
         charged_insert(&mut edge, dst.0, a, meter)?;
         if let Some(d2) = dst2 {
-            charged_insert(&mut edge, d2.0, b.unwrap_or(AbsTy::Unknown), meter)?;
+            let b = b.unwrap_or(AbsTy::Unknown);
+            check_open_write(ft, fi, pc, d2.0, b)?;
+            charged_insert(&mut edge, d2.0, b, meter)?;
         }
     } else {
         for i in 0..3u32 {
             if let Some(r) = sw.0.checked_add(i) {
+                check_open_write(ft, fi, edge_pc, r, AbsTy::Ty(VTy::C(ValTy::Unit)))?;
                 charged_insert(&mut edge, r, AbsTy::Ty(VTy::C(ValTy::Unit)), meter)?;
             }
         }
@@ -5022,6 +5458,14 @@ fn transfer_write<'m>(
             write = Some((dst.0, ty));
         }
         Instr::Len { dst, .. } => write = Some((dst.0, known(VTy::C(ValTy::Int)))),
+        Instr::CollKey { dst, op, .. } => {
+            let t = if op.on_list() {
+                ValTy::Unit
+            } else {
+                ValTy::Bool
+            };
+            write = Some((dst.0, known(VTy::C(t))));
+        }
         Instr::IterInit { state, coll, mode } => {
             write = Some((state.0, iter_slot(gen, ft, in_map, coll.0, mode, 0)));
         }
@@ -5052,7 +5496,11 @@ fn transfer_write<'m>(
                 typeref_vty(gen, ft, ret).map_or(AbsTy::Unknown, known),
             ));
         }
-        Instr::CollExtend { .. } | Instr::IndexSet { .. } | Instr::IterNext { .. } => {}
+        Instr::CollExtend { .. }
+        | Instr::IndexSet { .. }
+        | Instr::IterNext { .. }
+        | Instr::MapMatch { .. }
+        | Instr::MapSetInt { .. } => {}
         Instr::CleanupPushClosure { .. } | Instr::CleanupPushDispose { .. } => {}
         Instr::Jump { .. } | Instr::JumpIfFalse { .. } | Instr::Return { .. } => {}
         Instr::NewRecord { dst, ty, .. } | Instr::NewEnum { dst, ty, .. } => {
@@ -5130,7 +5578,19 @@ fn transfer_write<'m>(
             };
             write = Some((dst.0, ty));
         }
-        Instr::CellSet { .. } => {}
+        Instr::CellSet { .. } | Instr::UpvalClose { .. } | Instr::SetUpval { .. } => {}
+        // Format v9: an upvalue is a cell of the register's element type; an upvalue read yields its slot's type.
+        Instr::UpvalOpen { dst, ty, .. } => {
+            let elem = typeref_vty(gen, ft, ty);
+            write = Some((dst.0, elem.map_or(AbsTy::CellConflict, AbsTy::Cell)));
+        }
+        Instr::GetUpval { dst, idx } => {
+            let ty = ft
+                .cap_tys
+                .get(usize::from(idx))
+                .map_or(AbsTy::Unknown, |t| known(*t));
+            write = Some((dst.0, ty));
+        }
         Instr::CallIndirect { base, callee, .. } => {
             // The result is the callee's static function type's return type; an unknown callee type yields
             // `Unknown` (rejected in the read pass).
@@ -5523,6 +5983,9 @@ fn check_reads_and_types<'m>(
                 | Instr::IndexGet { .. }
                 | Instr::IndexSet { .. }
                 | Instr::Len { .. }
+                | Instr::CollKey { .. }
+                | Instr::MapMatch { .. }
+                | Instr::MapSetInt { .. }
                 | Instr::IterInit { .. }
                 | Instr::IterNext { .. }
                 | Instr::MakeWeak { .. }
@@ -5554,9 +6017,7 @@ fn check_reads_and_types<'m>(
                 require_init(state, params, src.0, fi, pcu)?;
                 if matches!(
                     classify(state, src.0, params),
-                    Some(AbsTy::Ty(VTy::C(
-                        ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Unit
-                    )))
+                    Some(AbsTy::Ty(VTy::C(t))) if InlineScalar::of(t).is_some()
                 ) {
                     evidence.set_scalar_move(fi, pc);
                 }
@@ -6014,6 +6475,46 @@ fn check_reads_and_types<'m>(
                     }
                 }
             }
+            // Format v9: the opened register holds a value of exactly the element type (as `CellNew`'s source); the
+            // static open-capable contract (`check_open_registers`) was established before the dataflow.
+            Instr::UpvalOpen { src, ty, .. } => {
+                require_init(state, params, src.0, fi, pcu)?;
+                let elem = typeref_vty(gen, ft, ty);
+                match (elem, classify(state, src.0, params)) {
+                    (Some(e), Some(AbsTy::Ty(t))) if t == e => {}
+                    (_, found) => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: elem.map_or("cell element type", |e| e.name()),
+                            found: found.map_or("uninitialized", absty_name),
+                        })
+                    }
+                }
+            }
+            // Checked statically (`check_open_registers`) and in the prepass (closure body, cell slot).
+            Instr::UpvalClose { .. } | Instr::GetUpval { .. } => {}
+            // The new content is a value of exactly the slot's element type.
+            Instr::SetUpval { idx, src } => {
+                require_init(state, params, src.0, fi, pcu)?;
+                let Some(&e) = ft.cap_tys.get(usize::from(idx)) else {
+                    return Err(VerifyError::GetCaptureInvalid { func: fi, pc: pcu });
+                };
+                match classify(state, src.0, params) {
+                    Some(AbsTy::Ty(t)) if t == e => {}
+                    Some(AbsTy::Cell(_) | AbsTy::CellConflict) => {
+                        return Err(VerifyError::CellMisuse { func: fi, pc: pcu })
+                    }
+                    found => {
+                        return Err(VerifyError::TypeMismatch {
+                            func: fi,
+                            pc: pcu,
+                            expected: e.name(),
+                            found: found.map_or("uninitialized", absty_name),
+                        })
+                    }
+                }
+            }
             // The cell operand must be a cell (never a value or a merged register).
             Instr::CellGet { cell, .. } => {
                 require_init(state, params, cell.0, fi, pcu)?;
@@ -6060,6 +6561,9 @@ fn check_reads_and_types<'m>(
             | Instr::IndexGet { .. }
             | Instr::IndexSet { .. }
             | Instr::Len { .. }
+            | Instr::CollKey { .. }
+            | Instr::MapMatch { .. }
+            | Instr::MapSetInt { .. }
             | Instr::IterInit { .. }
             | Instr::IterNext { .. }
             | Instr::MakeWeak { .. }
@@ -6155,6 +6659,31 @@ fn check_collection_op<'m>(
             (C::Map, a) => expect(key.0, a[0], "key type differs from the map's")?,
             _ => return Err(err("index read on a set or weak reference")),
         },
+        // Format 12: exactly a `Map<Int, val>` receiver (`val` an inline scalar), an `Int` key and a `val` source.
+        Instr::MapSetInt { map, key, src, val } => match coll_of(map.0)? {
+            (C::Map, a) => {
+                if a.first() != Some(&int) {
+                    return Err(err(
+                        "typed map index write on a map whose key type is not Int",
+                    ));
+                }
+                expect(key.0, int, "typed map index write key is not an Int")?;
+                let want = match val {
+                    crate::PrimTy::Unit => ValTy::Unit,
+                    crate::PrimTy::Bool => ValTy::Bool,
+                    crate::PrimTy::Int => ValTy::Int,
+                    crate::PrimTy::Float => ValTy::Float,
+                    _ => return Err(err("map index write value type is not an inline scalar")),
+                };
+                if a.get(1) != Some(&VTy::C(want)) {
+                    return Err(err(
+                        "typed map index write value type differs from the map's",
+                    ));
+                }
+                expect(src.0, VTy::C(want), "value type differs from the map's")?;
+            }
+            _ => return Err(err("typed map index write on a value that is not a map")),
+        },
         Instr::IndexSet { coll, key, src } => match coll_of(coll.0)? {
             (C::List, a) => {
                 expect(key.0, int, "list index is not an Int")?;
@@ -6169,6 +6698,38 @@ fn check_collection_op<'m>(
         Instr::Len { coll, .. } if !coll_of(coll.0)?.0.is_collection() => {
             return Err(err("length of a weak reference"));
         }
+        // Format 10: the key must have exactly the collection's key (element) type, as the catalog
+        // member's signature requires of its window argument; a map operation needs a map, a set operation a set.
+        Instr::CollKey { op, coll, key, .. } => match (op.on_map(), op.on_list(), coll_of(coll.0)?)
+        {
+            (true, false, (C::Map, a)) => expect(key.0, a[0], "key type differs from the map's")?,
+            (false, false, (C::Set, a)) => {
+                expect(key.0, a[0], "element type differs from the set's")?
+            }
+            // `List.push`: the pushed value has exactly the list's element type.
+            (false, true, (C::List, a)) => {
+                expect(key.0, a[0], "element type differs from the list's")?
+            }
+            _ => return Err(err("collection key operation on the wrong collection kind")),
+        },
+        // Format 11: a map whose key type is exactly the key's and whose value type is exactly the declared
+        // inline scalar `val` (the catalog member's signature, with the `Option` payload the instruction yields).
+        Instr::MapMatch { map, key, val, .. } => match coll_of(map.0)? {
+            (C::Map, a) => {
+                expect(key.0, a[0], "key type differs from the map's")?;
+                let want = match val {
+                    crate::PrimTy::Unit => ValTy::Unit,
+                    crate::PrimTy::Bool => ValTy::Bool,
+                    crate::PrimTy::Int => ValTy::Int,
+                    crate::PrimTy::Float => ValTy::Float,
+                    _ => return Err(err("map match value type is not an inline scalar")),
+                };
+                if a.get(1) != Some(&VTy::C(want)) {
+                    return Err(err("map match value type differs from the map's"));
+                }
+            }
+            _ => return Err(err("map match on a value that is not a map")),
+        },
         Instr::IterInit { coll, mode, .. } => {
             let (c, _) = coll_of(coll.0)?;
             if !iter_mode_ok(Some(c), mode) {
@@ -6581,6 +7142,10 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         Instr::CellNew { dst, src, .. } => vec![dst.0, src.0],
         Instr::CellGet { dst, cell } => vec![dst.0, cell.0],
         Instr::CellSet { cell, src } => vec![cell.0, src.0],
+        Instr::UpvalOpen { dst, src, .. } => vec![dst.0, src.0],
+        Instr::UpvalClose { reg } => vec![reg.0],
+        Instr::GetUpval { dst, .. } => vec![dst.0],
+        Instr::SetUpval { src, .. } => vec![src.0],
         Instr::CleanupPushClosure { caps, .. } => caps.iter().map(|r| r.0).collect(),
         Instr::CleanupPushDispose { handle, .. } => vec![handle.0],
         Instr::CleanupRun { dst, ctx } => {
@@ -6596,8 +7161,20 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
         Instr::CollNew { dst, .. } => vec![dst.0],
         Instr::CollExtend { coll, base, .. } => vec![coll.0, base.0],
         Instr::IndexGet { dst, coll, key } => vec![dst.0, coll.0, key.0],
-        Instr::IndexSet { coll, key, src } => vec![coll.0, key.0, src.0],
+        Instr::IndexSet { coll, key, src }
+        | Instr::MapSetInt {
+            map: coll,
+            key,
+            src,
+            ..
+        } => vec![coll.0, key.0, src.0],
         Instr::Len { dst, coll } => vec![dst.0, coll.0],
+        Instr::CollKey { dst, coll, key, .. } => vec![dst.0, coll.0, key.0],
+        Instr::MapMatch { map, key, dst, .. } => {
+            let mut v = vec![map.0, key.0];
+            v.extend(dst.iter().map(|r| r.0));
+            v
+        }
         Instr::IterInit { state, coll, .. } => vec![state.0, coll.0],
         Instr::IterNext {
             state, dst, dst2, ..
@@ -8178,5 +8755,111 @@ mod tests {
                 expected: ValTy::Int
             }
         )));
+    }
+}
+
+#[cfg(test)]
+mod dead_reg_bound_tests {
+    use super::*;
+    use crate::{CodeOffset, Reg};
+
+    fn jif(t: u32) -> Instr {
+        Instr::JumpIfFalse {
+            cond: Reg(1),
+            target: CodeOffset(t),
+        }
+    }
+    fn mov(d: u32, s: u32) -> Instr {
+        Instr::Move {
+            dst: Reg(d),
+            src: Reg(s),
+        }
+    }
+
+    /// Every adversarial shape stays within `DEAD_REG_QUERY_UNITS` (the c14 bound), measured by the exact operation
+    /// counter: (a) a diamond chain where every node is reached from two predecessors (duplicate pops), (b) a cycle of
+    /// conditional jumps back to the start, (c) many edges to one target, (d) a dispatch with `DEAD_REG_MAX_VISITS - 1`
+    /// arms to the same pc, (e) a long straight line that exhausts the visit bound. The OLD bound (512 + 64*64 = 4,608)
+    /// is checked too, to show the shapes that exceeded it.
+    #[test]
+    fn every_query_shape_stays_within_the_unit_bound() {
+        let mut shapes: Vec<(&str, Vec<Instr>)> = Vec::new();
+        // (a) diamonds: each block jif to the next-next, so every pc is pushed twice.
+        let mut a = Vec::new();
+        for i in 0..120u32 {
+            a.push(jif(i + 2));
+        }
+        a.push(Instr::Return { src: None });
+        a.push(Instr::Return { src: None });
+        shapes.push(("diamond chain", a));
+        // (b) a cycle: every instruction jumps back to 0 conditionally.
+        let b: Vec<Instr> = (0..100u32)
+            .map(|_| jif(0))
+            .chain([Instr::Return { src: None }])
+            .collect();
+        shapes.push(("cycle", b));
+        // (c) many edges to one target: 63 conditional jumps to the same final pc.
+        let mut c: Vec<Instr> = (0..63u32).map(|_| jif(63)).collect();
+        c.push(Instr::Return { src: None });
+        shapes.push(("fan-in", c));
+        // (d) a wide dispatch to one pc, repeated.
+        let arms: Vec<(u16, CodeOffset)> = (0..(DEAD_REG_MAX_VISITS as u16 - 1))
+            .map(|k| (k, CodeOffset(1)))
+            .collect();
+        let d = vec![
+            Instr::MatchDispatch {
+                scrutinee: Reg(1),
+                arms: arms.clone(),
+                default: CodeOffset(1),
+            },
+            Instr::MatchDispatch {
+                scrutinee: Reg(1),
+                arms,
+                default: CodeOffset(2),
+            },
+            Instr::Return { src: None },
+        ];
+        shapes.push(("wide dispatch", d));
+        // (f) a straight prefix fills `visited`, then dispatches whose arms all point back at visited pcs:
+        // every arm is pushed, popped and scanned against the whole visited set before being discarded as a duplicate.
+        let mut f: Vec<Instr> = (0..40u32).map(|i| mov(2, 3 + (i % 5))).collect();
+        // Arm 0 (pushed first, popped last) continues to the next dispatch; arms 1.. and the default point back at visited
+        // pcs and are popped first, each scanned against the whole visited set before being discarded.
+        for k in 0..12u32 {
+            let mut arms: Vec<(u16, CodeOffset)> = vec![(0, CodeOffset(41 + k))];
+            arms.extend(
+                (1..(DEAD_REG_MAX_VISITS as u16 - 1)).map(|j| (j, CodeOffset(u32::from(j) % 40))),
+            );
+            f.push(Instr::MatchDispatch {
+                scrutinee: Reg(1),
+                arms,
+                default: CodeOffset(k % 40),
+            });
+        }
+        f.push(Instr::Return { src: None });
+        shapes.push(("back-edge dispatches", f));
+        // (e) straight line longer than the visit bound.
+        let e: Vec<Instr> = (0..200u32).map(|i| mov(2, 3 + (i % 5))).collect();
+        shapes.push(("straight line", e));
+        let old = DEAD_REG_MAX_WORK + (DEAD_REG_MAX_VISITS * DEAD_REG_MAX_VISITS) as u64;
+        let mut over_old = Vec::new();
+        for (name, code) in &shapes {
+            let _ = register_dead_from(code, 0, 9, DEAD_REG_MAX_VISITS);
+            let ops = dead_reg_query_ops();
+            assert!(
+                ops <= DEAD_REG_QUERY_UNITS,
+                "{name}: {ops} operations > bound {DEAD_REG_QUERY_UNITS}"
+            );
+            eprintln!("{name}: {ops} operations");
+            if ops > old {
+                over_old.push((*name, ops));
+            }
+        }
+        // The diamond and fan-in shapes pop duplicates; at least one shape shows why the old bound was not a bound.
+        eprintln!("shapes above the old bound {old}: {over_old:?}");
+        assert!(
+            !over_old.is_empty(),
+            "the back-edge shape demonstrates the old bound was not a bound"
+        );
     }
 }

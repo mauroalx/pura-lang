@@ -35,7 +35,14 @@ pub(crate) enum HObj {
         fields: Vec<Value>,
     },
     /// A cell: an identity-bearing reference to one mutable content value.
+    /// (Format v9: also the **closed** state of an upvalue; see [`HObj::OpenCell`].)
     Cell(Value),
+    /// An **open** upvalue (format v9): the cell of a captured variable that still lives in its declaring frame, at
+    /// this absolute index of the run's register storage. It owns nothing: the variable's value is owned by that
+    /// register. It is closed — replaced in place by [`HObj::Cell`] holding the register's value — before the
+    /// declaring frame's registers are released (by every frame-exit path, see `ExecState::close_upvals_from`), so the
+    /// index always designates a register of a live frame while the object is open.
+    OpenCell(u32),
     /// A closure instance: its body function, signature identity, interned type environment and captured values.
     Closure {
         func: u32,
@@ -63,7 +70,8 @@ impl Payload for HObj {
         match self {
             HObj::Str(s) => s.len() as u64,
             HObj::Comp { fields, .. } => fields.capacity() as u64 * v,
-            HObj::Cell(_) => 0, // the content is inline in the slot payload
+            HObj::Cell(_) => 0,     // the content is inline in the slot payload
+            HObj::OpenCell(_) => 0, // the content is the declaring frame's register
             // An error's message text and nodes, counted with multiplicity (a conservative upper bound for shared
             // subtrees; the `max_error_weight`/text bounds already cap both).
             HObj::Error(e) => e.text_bytes().saturating_add(
@@ -89,7 +97,7 @@ impl Payload for HObj {
             }
         };
         match self {
-            HObj::Str(_) | HObj::Error(_) => {}
+            HObj::Str(_) | HObj::Error(_) | HObj::OpenCell(_) => {}
             HObj::Comp { fields, .. } => fields.into_iter().rev().for_each(&mut give),
             HObj::Closure { caps, .. } => caps.into_iter().rev().for_each(&mut give),
             HObj::Cell(v) => give(v),
@@ -237,7 +245,7 @@ impl Value {
             Value::Obj(h) => match heap.get(h)? {
                 HObj::Str(_) => ValTy::Str,
                 HObj::Comp { type_idx, .. } => ValTy::Composite(*type_idx),
-                HObj::Cell(_) => ValTy::Cell,
+                HObj::Cell(_) | HObj::OpenCell(_) => ValTy::Cell,
                 HObj::Closure { sig, .. } => ValTy::Func(*sig),
                 HObj::Error(_) => ValTy::Error,
                 // A collection carries its kind only: its element types are proven by verification.
@@ -369,6 +377,9 @@ impl Value {
 }
 
 /// A new owned reference to the content of the cell `cell` (`None`: not a cell).
+/// (Format v9: used by tests only — the VM reads cells through `FrameMut::cell_get`, which also reads open
+/// upvalues.)
+#[cfg(test)]
 pub(crate) fn cell_get(cell: &Value, heap: &mut Heap) -> Option<Result<Value, HeapError>> {
     let Value::Obj(h) = cell else { return None };
     match heap.get(h) {
@@ -662,7 +673,8 @@ fn eq_pair<'h>(
                 Ok(true)
             }
             // Closures and cells have identity: the same object.
-            (HObj::Closure { .. }, HObj::Closure { .. }) | (HObj::Cell(_), HObj::Cell(_)) => {
+            (HObj::Closure { .. }, HObj::Closure { .. })
+            | (HObj::Cell(_) | HObj::OpenCell(_), HObj::Cell(_) | HObj::OpenCell(_)) => {
                 Ok(p.same_object(q))
             }
             // Collections: no identity shortcut. A list compares element-wise in index order.

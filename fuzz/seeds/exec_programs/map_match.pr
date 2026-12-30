@@ -1,0 +1,37 @@
+fn main() {
+    let m: Map<Int, Int> = [:]
+    let f: Map<Int, Float> = [:]
+    let b: Map<Int, Bool> = [:]
+    var i = 0
+    while i < 40 {
+        m[i] = i * 3
+        f[i] = 0.5
+        b[i] = i % 2 == 0
+        i = i + 1
+    }
+    var s = 0
+    var g = 0.0
+    var t = 0
+    i = 0
+    while i < 60 {
+        match m.get(i) {
+            Some(v) => { s = s + v }
+            None => { s = s - 1 }
+        }
+        match f.get(i) {
+            None => { }
+            Some(x) => { g = g + x }
+        }
+        match b.remove(i % 50) {
+            Some(_) => { t = t + 1 }
+            _ => { }
+        }
+        let k = i % 7
+        match m.remove(k) {
+            Some(v) => { s = s + v }
+            None => { m[k] = i }
+        }
+        i = i + 1
+    }
+    print(s, g, t, m.len())
+}

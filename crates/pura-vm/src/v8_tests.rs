@@ -2724,7 +2724,7 @@ fn a_fault_latched_while_a_window_is_lent_is_an_integrity_error_after_restoratio
 
 /// Every row of the operation table that no operation owns refuses: an entry carrying any of those slots is an
 /// integrity error raised by the operation step itself — entered, not completed, nothing printed — and never another
-/// operation's behaviour. All 245 unowned slots are run; the owned slot of the instruction itself is the control.
+/// operation's behaviour. All 239 unowned slots are run; the owned slot of the instruction itself is the control.
 #[test]
 fn an_entry_with_a_slot_no_operation_owns_is_an_integrity_error() {
     struct Reset;
@@ -2774,9 +2774,44 @@ fn an_entry_with_a_slot_no_operation_owns_is_an_integrity_error() {
         );
     }
     assert_eq!(
-        unowned, 245,
-        "3 collection slots and 8 member slots are owned"
+        unowned, 239,
+        "3 collection slots, 8 member slots, 2 collection key slots (set and other), 1 map match slot, 1 typed map \
+         index write slot and 2 upvalue slots are owned"
     );
+}
+
+/// The set `CollKey` slot runs only a set's `insert` / `contains`. An entry on that slot with any other member
+/// code (here the `Len` entry, member code 0, forged onto it) is an integrity error raised before any effect: nothing
+/// printed, entered and not completed. The unforged run is the control.
+#[test]
+fn a_non_set_member_on_the_set_key_slot_is_an_integrity_error() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::ext::FORGED_SLOT.with(|f| f.set(None));
+        }
+    }
+    let _reset = Reset;
+    let code = vec![
+        new(0, LIST_INT, 0),
+        Instr::Len {
+            dst: r(2),
+            coll: r(0),
+        },
+        load(1, 0),
+        print(1, 1, 5),
+        ret(),
+    ];
+    let m = module(vec![main_fn(8, code)], vec![Const::Int(7)]);
+    let (res, out, coll, _) = run_tier(&m, false, &Limits::default(), || {});
+    assert!(res.starts_with("Ok"), "control: {res}");
+    assert_eq!((out.as_str(), coll), ("7\n", [1, 1]), "control");
+    let (res, out, coll, _) = run_tier(&m, false, &Limits::default(), || {
+        crate::ext::FORGED_SLOT.with(|f| f.set(Some(crate::ext::SLOT_SET_KEY_FOR_TEST)))
+    });
+    assert_eq!(res, "Err(HeapIntegrity)");
+    assert_eq!(out, "", "nothing ran after the refused entry");
+    assert_eq!(coll, [1, 0], "entered, not completed");
 }
 
 /// The lowering lowers a member call only when the member agrees with the call site. With a native bound to a member
@@ -2876,3 +2911,839 @@ fn a_member_that_disagrees_with_its_call_site_is_not_lowered() {
         );
     }
 }
+
+// ---- `CollExtend` past the capacity its `CollNew` admitted (accepted by the verifier: any collection of the type) ----
+
+/// Runs `m` plain and metered (finite budget) and requires the same outcome and output; returns them.
+fn run_both(m: &BytecodeModule) -> (Result<Value, VmError>, String) {
+    let plain = run(m);
+    let metered = run_with(
+        m,
+        &Limits {
+            steps: crate::limits::StepPolicy::finite(100_000).expect("supported budget"),
+            ..Limits::default()
+        },
+    );
+    assert_eq!(
+        format!("{plain:?}"),
+        format!("{metered:?}"),
+        "plain and metered agree"
+    );
+    plain
+}
+
+/// The fuzz finding's core: a `List<Int>` admitted for 2 entries and extended 3 times verifies (the verifier accepts
+/// an extension of any list of the type), and the third entry is appended as `push` appends it. Before the fix the
+/// run ended with `HeapIntegrity` at pc 6 (the VM inserted strictly within the admitted capacity).
+#[test]
+fn an_extension_past_the_admitted_capacity_appends_as_a_push() {
+    // Constants: Int 7, 8, 9.
+    let mut code = vec![
+        new(0, LIST_INT, 2),
+        load(1, 0),
+        extend(0, 1, 1),
+        load(1, 1),
+        extend(0, 1, 1),
+        load(1, 2),
+        extend(0, 1, 1), // pc 6: past the 2 admitted entries
+        Instr::Len {
+            dst: r(2),
+            coll: r(0),
+        },
+        print(2, 1, 3),
+    ];
+    code.extend([print(0, 1, 3), ret()]);
+    let m = module(
+        vec![main_fn(24, code)],
+        vec![Const::Int(7), Const::Int(8), Const::Int(9)],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "3\n[7, 8, 9]\n");
+}
+
+/// The artifact's shape: an inner list appended to an outer list, then extended past its admitted capacity and
+/// appended again. The extension is visible through both references (lists are shared, not copied).
+#[test]
+fn a_shared_inner_list_extended_past_its_capacity_is_visible_through_the_outer_list() {
+    // Constants: Int 4, 5, 6.
+    let code = vec![
+        new(0, LIST_LIST, 2),
+        new(1, LIST_INT, 2),
+        load(2, 0),
+        extend(1, 2, 1),
+        load(2, 1),
+        extend(1, 2, 1),
+        extend(0, 1, 1), // the inner list is now shared
+        load(2, 2),
+        extend(1, 2, 1), // pc 8: a third entry in a 2-entry construction
+        extend(0, 1, 1),
+        print(0, 1, 3),
+        ret(),
+    ];
+    let m = module(
+        vec![main_fn(4, code)],
+        vec![Const::Int(4), Const::Int(5), Const::Int(6)],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "[[4, 5, 6], [4, 5, 6]]\n");
+}
+
+/// A set admitted for 1 entry extended with two distinct elements (the table needs maintenance: growth) and a repeated
+/// one (no new entry): an ordinary insertion each, 2 elements.
+#[test]
+fn a_set_extended_past_its_capacity_grows_as_an_insertion() {
+    // Constants: Int 1, 2.
+    let code = vec![
+        new(0, SET_INT, 1),
+        load(1, 0),
+        extend(0, 1, 1),
+        load(1, 1),
+        extend(0, 1, 1), // pc 4: past the admitted entry
+        load(1, 0),
+        extend(0, 1, 1), // a repeated element
+        Instr::Len {
+            dst: r(2),
+            coll: r(0),
+        },
+        print(2, 1, 3),
+        ret(),
+    ];
+    let m = module(vec![main_fn(4, code)], vec![Const::Int(1), Const::Int(2)]);
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "2\n");
+}
+
+// ---- `CollExtend` past the admitted capacity: residual cases, refusals and partial effects ----------------------
+
+fn coll_ty(ctor: CollCtor, args: &[PrimTy]) -> TypeExpr {
+    TypeExpr::Coll {
+        ctor,
+        args: args.iter().map(|&p| TypeExpr::Prim(p)).collect(),
+    }
+}
+
+fn metered(budget: u64) -> Limits {
+    Limits {
+        steps: crate::limits::StepPolicy::finite(budget).expect("supported budget"),
+        ..Limits::default()
+    }
+}
+
+/// Reserve 0: `CollNew` admits no storage, so every entry of one multi-entry extension is past the admitted capacity.
+/// A list appends all three; a map keeps the first position of a repeated key with the later value; a set keeps one
+/// of equal elements. Plain and metered agree; nothing is alive after teardown.
+#[test]
+fn an_extension_of_a_collection_reserved_for_zero_entries_inserts_every_entry() {
+    // Constants: 0 Int 7, 1 Int 8, 2 Int 9, 3 "a", 4 "b", 5 "c".
+    let code = vec![
+        new(0, LIST_INT, 0),
+        load(1, 0),
+        load(2, 1),
+        load(3, 2),
+        extend(0, 1, 3),
+        print(0, 1, 9),
+        new(4, MAP_INT_STR, 0),
+        load(10, 0),
+        load(11, 3),
+        load(12, 1),
+        load(13, 4),
+        load(14, 0), // key 7 again
+        load(15, 5),
+        extend(4, 10, 3),
+        print(4, 1, 9),
+        new(5, SET_INT, 0),
+        load(16, 0),
+        load(17, 1),
+        load(18, 0),
+        extend(5, 16, 3),
+        print(5, 1, 9),
+        ret(),
+    ];
+    let m = module(
+        vec![main_fn(24, code)],
+        vec![
+            Const::Int(7),
+            Const::Int(8),
+            Const::Int(9),
+            Const::Str("a".into()),
+            Const::Str("b".into()),
+            Const::Str("c".into()),
+        ],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "[7, 8, 9]\n[7: \"c\", 8: \"b\"]\nSet::of(7, 8)\n");
+}
+
+/// Repeated extensions in a loop: a list, a map and a set, each admitted for one entry, extended with one entry per
+/// iteration for 100 iterations (repeated growths past the admitted capacity; the `Int`-keyed tables install and
+/// enlarge their index as they grow). Then the lengths, the last list element and the value of the last map key.
+#[test]
+fn extensions_repeated_in_a_loop_grow_past_the_admitted_capacity() {
+    // Constants: 0 Int 0, 1 Int 100, 2 Int 1, 3 "v", 4 Int 99.
+    let code = vec![
+        new(0, LIST_INT, 1),
+        new(4, MAP_INT_STR, 1),
+        new(5, SET_INT, 1),
+        load(1, 0),  // i = 0
+        load(2, 1),  // 100
+        load(3, 2),  // 1
+        load(11, 3), // "v"
+        Instr::IntCmp {
+            op: pura_bytecode::CmpOp::Lt,
+            dst: r(7),
+            a: r(1),
+            b: r(2),
+        }, // pc 7
+        Instr::JumpIfFalse {
+            cond: r(7),
+            target: CodeOffset(16),
+        },
+        extend(0, 1, 1),
+        Instr::Move {
+            dst: r(10),
+            src: r(1),
+        },
+        extend(4, 10, 1),
+        extend(5, 1, 1),
+        Instr::IntArith {
+            op: pura_bytecode::NumBinOp::Add,
+            dst: r(1),
+            a: r(1),
+            b: r(3),
+        },
+        Instr::Jump {
+            target: CodeOffset(7),
+        },
+        ret(), // pc 15 (not reached)
+        Instr::Len {
+            dst: r(12),
+            coll: r(0),
+        }, // pc 16
+        print(12, 1, 13),
+        Instr::Len {
+            dst: r(12),
+            coll: r(4),
+        },
+        print(12, 1, 13),
+        Instr::Len {
+            dst: r(12),
+            coll: r(5),
+        },
+        print(12, 1, 13),
+        load(14, 4),
+        Instr::IndexGet {
+            dst: r(12),
+            coll: r(0),
+            key: r(14),
+        },
+        print(12, 1, 13),
+        Instr::IndexGet {
+            dst: r(15),
+            coll: r(4),
+            key: r(14),
+        },
+        print(15, 1, 13),
+        ret(),
+    ];
+    let m = module(
+        vec![main_fn(24, code)],
+        vec![
+            Const::Int(0),
+            Const::Int(100),
+            Const::Int(1),
+            Const::Str("v".into()),
+            Const::Int(99),
+        ],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "100\n100\n100\n99\nv\n");
+}
+
+/// A collection received as a parameter: `main` builds a map and a list (one admitted entry each) and passes them to
+/// a function that extends both past their capacity; `main` sees the entries (the callee's parameters share the
+/// objects).
+#[test]
+fn a_collection_received_as_a_parameter_is_extended_past_its_capacity() {
+    // Constants: 0 Int 1, 1 "a", 2 Int 5, 3 "e".
+    let main = main_fn(
+        16,
+        vec![
+            new(0, MAP_INT_STR, 1),
+            load(2, 0),
+            load(3, 1),
+            extend(0, 2, 1),
+            new(1, LIST_INT, 1),
+            extend(1, 2, 1),
+            Instr::Move {
+                dst: r(10),
+                src: r(0),
+            },
+            Instr::Move {
+                dst: r(11),
+                src: r(1),
+            },
+            Instr::Call {
+                func: FuncIdx(1),
+                base: r(10),
+                argc: 2,
+                dst: r(12),
+                targs: vec![],
+            },
+            print(0, 1, 13),
+            print(1, 1, 13),
+            ret(),
+        ],
+    );
+    let mut callee = FunctionChunk::new("extend_both", 2);
+    callee.params_ty = vec![
+        coll_ty(CollCtor::Map, &[PrimTy::Int, PrimTy::Str]),
+        coll_ty(CollCtor::List, &[PrimTy::Int]),
+    ];
+    callee.ret_ty = TypeExpr::Prim(PrimTy::Unit);
+    callee.num_registers = 5;
+    callee.code = vec![
+        load(2, 2),
+        load(3, 3),
+        extend(0, 2, 1), // past the map's admitted entry
+        extend(1, 2, 1), // past the list's admitted entry
+        ret(),
+    ];
+    let m = module(
+        vec![main, callee],
+        vec![
+            Const::Int(1),
+            Const::Str("a".into()),
+            Const::Int(5),
+            Const::Str("e".into()),
+        ],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "[1: \"a\", 5: \"e\"]\n[1, 5]\n");
+}
+
+/// A map admitted for 2 entries, extended by one instruction with 5 entries (a repeated key among them): the 3rd and
+/// later entries are past the admitted capacity and grow the table; the repeated key keeps its first position and
+/// takes the later value; `Len` and a lookup agree.
+#[test]
+fn a_map_extended_past_its_capacity_grows_as_an_insertion() {
+    // Constants: 0..=3 Int 1, 2, 3, 4; 4 "a", 5 "b", 6 "c", 7 "x", 8 "d".
+    let mut code = vec![new(0, MAP_INT_STR, 2)];
+    for (i, (k, v)) in [(0u32, 4u32), (1, 5), (2, 6), (1, 7), (3, 8)]
+        .iter()
+        .enumerate()
+    {
+        code.push(load(1 + 2 * i as u32, *k));
+        code.push(load(2 + 2 * i as u32, *v));
+    }
+    code.extend([
+        extend(0, 1, 5),
+        print(0, 1, 15),
+        Instr::Len {
+            dst: r(11),
+            coll: r(0),
+        },
+        print(11, 1, 15),
+        load(12, 1),
+        Instr::IndexGet {
+            dst: r(13),
+            coll: r(0),
+            key: r(12),
+        },
+        print(13, 1, 15),
+        ret(),
+    ]);
+    let m = module(
+        vec![main_fn(16, code)],
+        vec![
+            Const::Int(1),
+            Const::Int(2),
+            Const::Int(3),
+            Const::Int(4),
+            Const::Str("a".into()),
+            Const::Str("b".into()),
+            Const::Str("c".into()),
+            Const::Str("x".into()),
+            Const::Str("d".into()),
+        ],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "[1: \"a\", 2: \"x\", 3: \"c\", 4: \"d\"]\n4\nx\n");
+}
+
+/// The map of `n` entries `1..=n` (values `"a"`, …) admitted for exactly `n`, with the keys `removed` taken out through
+/// `Map.remove` (holes), then extended past its capacity with `extra` (key, value-constant) entries in one instruction,
+/// then printed. Constants: `0..=9` Int 0..=9; `10..=19` "a".."j".
+fn map_with_holes(n: u32, removed: &[u32], extra: &[(u32, u32)]) -> BytecodeModule {
+    let mut code = vec![new(0, MAP_INT_STR, n)];
+    for i in 0..n {
+        code.push(load(1 + 2 * i, 1 + i));
+        code.push(load(2 + 2 * i, 10 + i));
+    }
+    code.push(extend(0, 1, n as u16));
+    for &k in removed {
+        code.extend([
+            Instr::Move {
+                dst: r(40),
+                src: r(0),
+            },
+            load(41, k),
+            callt(nat::MAP_REMOVE, 40, 2, 42, TypeRef::Instance(OPT_STR)),
+        ]);
+    }
+    for (i, &(k, v)) in extra.iter().enumerate() {
+        code.push(load(20 + 2 * i as u32, k));
+        code.push(load(21 + 2 * i as u32, v));
+    }
+    code.extend([extend(0, 20, extra.len() as u16), print(0, 1, 43), ret()]);
+    let mut consts: Vec<Const> = (0..10).map(Const::Int).collect();
+    consts.extend(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].map(|s| Const::Str(s.into())));
+    module(vec![main_fn(44, code)], consts)
+}
+
+/// A map with holes extended past its capacity. Capacity 4 with one hole (a quarter of the capacity): the first extra
+/// entry compacts the table (one compaction, counted), the second grows it; the removed key re-inserted goes to the
+/// end. Capacity 8 with one hole (under a quarter): the extra entry grows the table without compacting. Insertion
+/// order is the order of the live entries in both.
+#[test]
+fn a_map_with_holes_extended_past_its_capacity_compacts_or_grows() {
+    use crate::collections::table::COMPACTIONS;
+    let compactions = |m: &BytecodeModule| {
+        let before = COMPACTIONS.with(std::cell::Cell::get);
+        let (res, out) = run_both(m);
+        assert!(res.is_ok(), "{res:?}");
+        // `run_both` runs twice (plain, metered).
+        ((COMPACTIONS.with(std::cell::Cell::get) - before) / 2, out)
+    };
+    let (c, out) = compactions(&map_with_holes(4, &[1], &[(5, 14), (1, 10)]));
+    assert_eq!(out, "[2: \"b\", 3: \"c\", 4: \"d\", 5: \"e\", 1: \"a\"]\n");
+    assert_eq!(c, 1, "capacity 4, one hole: the first extra entry compacts");
+    let (c, out) = compactions(&map_with_holes(8, &[3], &[(9, 18)]));
+    assert_eq!(
+        out,
+        "[1: \"a\", 2: \"b\", 4: \"d\", 5: \"e\", 6: \"f\", 7: \"g\", 8: \"h\", 9: \"i\"]\n"
+    );
+    assert_eq!(
+        c, 0,
+        "capacity 8, one hole: the extra entry grows without compacting"
+    );
+}
+
+/// An extension during an iteration is a structural change: the next `IterNext` is the controlled panic
+/// `CollectionModifiedDuringIteration` at that instruction, whether the entry is within the admitted capacity (a list
+/// admitted for 3 holding 2) or past it (a list admitted for 2, a map admitted for 1). The element read before the
+/// extension was printed; nothing is alive after teardown (the iteration's hidden reference included).
+#[test]
+fn an_extension_during_an_iteration_is_a_modification() {
+    // Constants: 0 Int 7, 1 Int 8, 2 "a".
+    let list_case = |reserve: u32| {
+        vec![
+            new(0, LIST_INT, reserve),
+            load(1, 0),
+            load(2, 1),
+            extend(0, 1, 2),
+            Instr::IterInit {
+                state: r(3),
+                coll: r(0),
+                mode: IterMode::Elements,
+            },
+            Instr::IterNext {
+                state: r(3),
+                dst: r(6),
+                dst2: None,
+                exit: CodeOffset(9),
+            }, // pc 5
+            print(6, 1, 9),
+            extend(0, 1, 1),
+            Instr::IterNext {
+                state: r(3),
+                dst: r(6),
+                dst2: None,
+                exit: CodeOffset(9),
+            }, // pc 8
+            ret(), // pc 9
+        ]
+    };
+    let map_case = vec![
+        new(0, MAP_INT_STR, 1),
+        load(1, 0),
+        load(2, 2),
+        extend(0, 1, 1),
+        Instr::IterInit {
+            state: r(3),
+            coll: r(0),
+            mode: IterMode::Entries,
+        },
+        Instr::IterNext {
+            state: r(3),
+            dst: r(6),
+            dst2: Some(r(7)),
+            exit: CodeOffset(10),
+        }, // pc 5
+        print(6, 2, 9),
+        load(1, 1),
+        extend(0, 1, 1), // key 8: past the admitted entry
+        Instr::IterNext {
+            state: r(3),
+            dst: r(6),
+            dst2: Some(r(7)),
+            exit: CodeOffset(10),
+        }, // pc 9
+        ret(),           // pc 10
+    ];
+    let consts = || vec![Const::Int(7), Const::Int(8), Const::Str("a".into())];
+    for (what, code, pc, printed) in [
+        ("list, within capacity", list_case(3), 8, "7\n"),
+        ("list, past capacity", list_case(2), 8, "7\n"),
+        ("map, past capacity", map_case, 9, "7 a\n"),
+    ] {
+        let m = module(vec![main_fn(10, code)], consts());
+        let (res, out) = run_both(&m);
+        assert_eq!(
+            res.as_ref().unwrap_err(),
+            &VmError::CollectionModifiedDuringIteration { func: 0, pc },
+            "{what}"
+        );
+        assert_eq!(out, printed, "{what}");
+    }
+}
+
+/// Aliases: a map and a set, each shared by a second register (`Move` shares the object), extended past their
+/// capacity through the alias; the original register sees every entry; both references are released at teardown.
+#[test]
+fn a_collection_extended_through_an_alias_is_extended_for_every_reference() {
+    // Constants: 0 Int 1, 1 Int 2, 2 Int 3, 3 "a", 4 "b", 5 "c".
+    let code = vec![
+        new(0, MAP_INT_STR, 1),
+        load(1, 0),
+        load(2, 3),
+        extend(0, 1, 1),
+        Instr::Move {
+            dst: r(5),
+            src: r(0),
+        },
+        load(1, 1),
+        load(2, 4),
+        load(3, 2),
+        load(4, 5),
+        extend(5, 1, 2), // through the alias, past the admitted entry
+        print(0, 1, 9),
+        new(6, SET_INT, 1),
+        Instr::Move {
+            dst: r(7),
+            src: r(6),
+        },
+        load(1, 0),
+        extend(6, 1, 1),
+        load(1, 1),
+        load(2, 2),
+        extend(7, 1, 2), // through the alias
+        print(6, 1, 9),
+        ret(),
+    ];
+    let m = module(
+        vec![main_fn(10, code)],
+        vec![
+            Const::Int(1),
+            Const::Int(2),
+            Const::Int(3),
+            Const::Str("a".into()),
+            Const::Str("b".into()),
+            Const::Str("c".into()),
+        ],
+    );
+    let (res, out) = run_both(&m);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "[1: \"a\", 2: \"b\", 3: \"c\"]\nSet::of(1, 2, 3)\n");
+}
+
+/// The program of the resource-limit boundaries: a map admitted for 1 entry and six (key, value) pairs loaded, then
+/// `"before"` printed, one extension with the first `count` pairs (`count` 1..=6; past the admitted capacity from the
+/// second entry on: growths), and `"after"` printed. The extension is the only instruction between the two prints, and
+/// everything else is the same for every `count`.
+fn extend_between_prints(count: u16) -> BytecodeModule {
+    // Constants: 0 "before", 1 "after", 2..=7 Int 1..=6, 8 "v".
+    let mut code = vec![new(0, MAP_INT_STR, 1)];
+    for i in 0..6u32 {
+        code.push(load(1 + 2 * i, 2 + i));
+        code.push(load(2 + 2 * i, 8));
+    }
+    code.extend([
+        load(20, 0),
+        load(22, 1),
+        print(20, 1, 21),
+        extend(0, 1, count),
+        print(22, 1, 21),
+        ret(),
+    ]);
+    let mut consts = vec![Const::Str("before".into()), Const::Str("after".into())];
+    consts.extend((1..=6).map(Const::Int));
+    consts.push(Const::Str("v".into()));
+    module(vec![main_fn(24, code)], consts)
+}
+
+/// Refusal by the step budget during a multi-entry extension past capacity, at the exact limit and ±1: `T` is the
+/// smallest budget at which the run succeeds; it succeeds at `T` and `T + 1` and is refused with `StepBudgetExceeded`
+/// at `T − 1` (at the final return); every budget below `T` is refused (the same error), with nothing alive after
+/// teardown (the committed entries are released). Each entry
+/// is charged on its own: the budgets refused between the two prints (after `"before"`, without `"after"`) are at
+/// least 5 more for 6 entries than for 1, so the refusal falls inside the extension, entry by entry.
+#[test]
+fn an_extension_refused_by_the_step_budget_at_the_exact_limit() {
+    let window = |count: u16| {
+        let m = extend_between_prints(count);
+        let mut between = 0u64;
+        let mut total = None;
+        for b in 1..100_000u64 {
+            let (res, out) = run_with(&m, &metered(b));
+            if res.is_ok() {
+                assert_eq!(out, "before\nafter\n");
+                total = Some(b);
+                break;
+            }
+            assert!(
+                matches!(res, Err(VmError::StepBudgetExceeded { max }) if max == b),
+                "count {count} budget {b}: {res:?}"
+            );
+            assert!(
+                ["", "before\n", "before\nafter\n"].contains(&out.as_str()),
+                "budget {b}: {out:?}"
+            );
+            between += u64::from(out == "before\n");
+        }
+        let total = total.expect("succeeds within the budgets swept");
+        for (b, ok) in [(total - 1, false), (total, true), (total + 1, true)] {
+            let (res, out) = run_with(&m, &metered(b));
+            assert_eq!(res.is_ok(), ok, "count {count} budget {b}: {res:?}");
+            if ok {
+                assert_eq!(out, "before\nafter\n", "count {count} budget {b}");
+            }
+        }
+        between
+    };
+    let (one, six) = (window(1), window(6));
+    assert!(
+        six >= one + 5,
+        "refusals inside the extension: 1 entry {one}, 6 entries {six}"
+    );
+}
+
+/// Refusal by the heap-byte limit during a multi-entry extension past capacity, at the exact limit and ±1: `B` is the
+/// smallest limit at which the run succeeds; at `B` and `B + 1` it succeeds, at `B − 1` it is refused with
+/// `HeapBytesExceeded` after `"before"` and before `"after"` (a growth of the extension is the refused admission: the
+/// only allocation between the prints), with nothing alive after teardown. Every limit below `B` is a byte refusal.
+#[test]
+fn an_extension_refused_by_the_byte_limit_at_the_exact_limit() {
+    let m = extend_between_prints(6);
+    let bytes = |b: u64| {
+        run_with(
+            &m,
+            &Limits {
+                max_heap_bytes: b,
+                ..Limits::default()
+            },
+        )
+    };
+    let mut ok_at = None;
+    for b in 0..=65_536u64 {
+        let (res, out) = bytes(b);
+        if res.is_ok() {
+            ok_at = Some(b);
+            assert_eq!(out, "before\nafter\n");
+            break;
+        }
+        assert!(
+            matches!(res, Err(VmError::HeapBytesExceeded { max }) if max == b),
+            "limit {b}: {res:?}"
+        );
+    }
+    let b = ok_at.expect("succeeds within 64 KiB");
+    let (res, out) = bytes(b - 1);
+    assert!(
+        matches!(res, Err(VmError::HeapBytesExceeded { .. })),
+        "{res:?}"
+    );
+    assert_eq!(out, "before\n", "refused inside the extension");
+    let (res, out) = bytes(b + 1);
+    assert!(res.is_ok(), "{res:?}");
+    assert_eq!(out, "before\nafter\n");
+}
+
+/// The object limit never refuses the extension itself: an insertion past capacity allocates no object. `O` is the
+/// smallest object limit at which the 6-entry run succeeds; it succeeds at `O` and `O + 1`; `O` is the same as for the
+/// same program extended with 1 entry (within capacity); every limit below `O` is an object refusal that does not
+/// fall between the two prints.
+#[test]
+fn an_extension_past_capacity_never_needs_an_object() {
+    let m = extend_between_prints(6);
+    let objects = |n: u32| {
+        run_with(
+            &m,
+            &Limits {
+                max_objects: n,
+                ..Limits::default()
+            },
+        )
+    };
+    let ok_at = (0..64u32)
+        .find(|&n| objects(n).0.is_ok())
+        .expect("succeeds within 64 objects");
+    for n in [ok_at, ok_at + 1] {
+        let (res, out) = objects(n);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(out, "before\nafter\n");
+    }
+    let one = extend_between_prints(1);
+    let ok_one = (0..64u32)
+        .find(|&n| {
+            run_with(
+                &one,
+                &Limits {
+                    max_objects: n,
+                    ..Limits::default()
+                },
+            )
+            .0
+            .is_ok()
+        })
+        .expect("succeeds within 64 objects");
+    assert_eq!(
+        ok_at, ok_one,
+        "the extra entries past capacity need no object"
+    );
+    for n in 0..ok_at {
+        let (res, out) = objects(n);
+        assert!(
+            matches!(res, Err(VmError::ObjectLimitExceeded { max }) if max == n),
+            "limit {n}: {res:?}"
+        );
+        assert_ne!(
+            out, "before\n",
+            "limit {n}: no object refusal inside the extension"
+        );
+    }
+}
+
+/// Partial effects of a multi-entry extension: the entries are applied in order, each one an independent insertion,
+/// with no rollback. A cleanup closure registered before the extension captures the map (a shared reference) and
+/// prints it; the map (`Map<Str, Int>`, admitted for 1 entry) is extended by one instruction with 3 entries whose
+/// keys need increasing key work. Swept over every key-work limit up to success: the run either succeeds (the cleanup,
+/// run on the normal path, prints all 3 entries) or fails at the extension with the controlled panic
+/// `KeyWorkLimitExceeded`, and the cleanup — run by the unwinding — prints exactly the entries committed before the
+/// refused one, a prefix of the 3 in insertion order (the refused entry changed nothing). Prefixes of 0, 1 and 2
+/// entries are all observed, the prefix never shrinks as the limit grows, and plain and metered agree.
+#[test]
+fn a_failed_entry_leaves_the_earlier_entries_of_the_extension_committed() {
+    let keys = [
+        "k".repeat(8),
+        format!("{}a", "k".repeat(200)),
+        format!("{}b", "k".repeat(200)),
+    ];
+    let mut f = FunctionChunk::new("show", 0);
+    f.kind = pura_bytecode::FunctionKind::ClosureBody;
+    f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
+    f.num_registers = 2;
+    f.captures = vec![pura_bytecode::CaptureSlot {
+        kind: pura_bytecode::CaptureKind::Value,
+        ty: coll_ty(CollCtor::Map, &[PrimTy::Str, PrimTy::Int]),
+    }];
+    f.code = vec![
+        Instr::GetCapture { dst: r(0), idx: 0 },
+        print(0, 1, 1),
+        Instr::Return { src: None },
+    ];
+    // Constants: 0..=2 the keys, 3..=5 Int 1..=3.
+    let mut code = vec![
+        new(0, MAP_STR_INT, 1),
+        Instr::CleanupPushClosure {
+            func: FuncIdx(1),
+            targs: vec![],
+            caps: vec![r(0)],
+        },
+    ];
+    for i in 0..3u32 {
+        code.push(load(1 + 2 * i, i));
+        code.push(load(2 + 2 * i, 3 + i));
+    }
+    let ext_pc = code.len() as u32;
+    code.extend([
+        extend(0, 1, 3),
+        Instr::CleanupRun {
+            dst: r(8),
+            ctx: None,
+        },
+        ret(),
+    ]);
+    let mut consts: Vec<Const> = keys.iter().map(|k| Const::Str(k.clone())).collect();
+    consts.extend((1..=3).map(Const::Int));
+    let m = module(vec![main_fn(10, code), f], consts);
+    let entries: Vec<String> = keys
+        .iter()
+        .zip(1..)
+        .map(|(k, v)| format!("\"{k}\": {v}"))
+        .collect();
+    let prefix = |n: usize| format!("[{}]\n", entries[..n].join(", "));
+    let empty = "[:]\n".to_string();
+    let mut seen = [false; 4];
+    let mut last = 0usize;
+    let mut kw = 0u64;
+    loop {
+        let limits = |steps| Limits {
+            max_key_work: kw,
+            steps,
+            ..Limits::default()
+        };
+        let (res, out) = run_with(&m, &limits(crate::limits::StepPolicy::Ordinary));
+        let (res_m, out_m) = run_with(&m, &limits(metered(1 << 20).steps));
+        assert_eq!(
+            format!("{res:?} {out}"),
+            format!("{res_m:?} {out_m}"),
+            "kw {kw}"
+        );
+        let n = match &res {
+            Ok(_) => 3,
+            Err(e) => {
+                assert_eq!(
+                    e,
+                    &VmError::KeyWorkLimitExceeded {
+                        func: 0,
+                        pc: ext_pc,
+                        max: kw
+                    },
+                    "kw {kw}"
+                );
+                assert_eq!(e.class(), crate::error::TerminationClass::ControlledPanic);
+                (0..3)
+                    .find(|&n| out == if n == 0 { empty.clone() } else { prefix(n) })
+                    .unwrap_or_else(|| panic!("kw {kw}: not a strict prefix: {out:?}"))
+            }
+        };
+        if n == 3 {
+            assert_eq!(out, prefix(3));
+        }
+        assert!(
+            n >= last,
+            "kw {kw}: the committed prefix shrank ({last} → {n})"
+        );
+        last = n;
+        seen[n] = true;
+        if n == 3 {
+            break;
+        }
+        kw += 1;
+        assert!(kw < 4096, "succeeds within 4096 key-work units");
+    }
+    assert_eq!(
+        seen, [true; 4],
+        "prefixes 0, 1, 2 and the full map all observed"
+    );
+}
+
+#[path = "v8_extend_iteration_tests.rs"]
+mod extend_iteration;

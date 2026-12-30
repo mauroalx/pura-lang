@@ -683,6 +683,21 @@ pub(crate) fn prepass(
                         pc: pcu,
                     });
                 }
+                // Format v9: an upvalue access is valid only inside a closure body, naming one of its **cell** slots.
+                Instr::GetUpval { idx, .. } | Instr::SetUpval { idx, .. } => {
+                    if f.kind != FunctionKind::ClosureBody || (*idx as usize) >= f.captures.len() {
+                        return Err(VerifyError::GetCaptureInvalid {
+                            func: fi32,
+                            pc: pcu,
+                        });
+                    }
+                    if f.captures[*idx as usize].kind != crate::CaptureKind::Cell {
+                        return Err(VerifyError::CellMisuse {
+                            func: fi32,
+                            pc: pcu,
+                        });
+                    }
+                }
                 Instr::Call { func, targs, .. } => {
                     let callee = module.functions.get(func.0 as usize).ok_or(
                         VerifyError::FuncIndexOutOfRange {
@@ -712,7 +727,7 @@ pub(crate) fn prepass(
                 // A cell's element type: a closed-table entry, or an entry of this function's table — in a non-generic
                 // function too (its table is closed). Referenced entries are substituted and interned for every
                 // executable instance of the function.
-                Instr::CellNew { ty, .. } => match *ty {
+                Instr::CellNew { ty, .. } | Instr::UpvalOpen { ty, .. } => match *ty {
                     TypeRef::Instance(i) => {
                         if (i as usize) >= n_serialized {
                             return Err(VerifyError::CompositeContract {
