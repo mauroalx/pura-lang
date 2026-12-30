@@ -275,42 +275,117 @@ fn a_planted_reference_set_error_is_caught_at_the_window_entry() {
     }
 }
 
-fn try_compile(src: &str) -> Option<BytecodeModule> {
+/// The first stage of the front end or the verifier that refuses `src`, or the verified module.
+fn admit(src: &str) -> Result<BytecodeModule, &'static str> {
     let (_, parsed) = parse_source("t.pr", src);
     if parsed.diagnostics.has_errors() {
-        return None;
+        return Err("parse");
     }
     let a = analyze(&parsed.program);
     if a.diagnostics.has_errors() {
-        return None;
+        return Err("analysis");
     }
-    let model = a.model?;
+    let model = a.model.ok_or("analysis")?;
     let consts = evaluate_consts(&parsed.program, &model);
     if consts.diagnostics.has_errors() {
-        return None;
+        return Err("constant evaluation");
     }
     let r = lower_module(&parsed.program, &model, &consts, "t.pr");
-    (!r.diagnostics.has_errors()).then_some(r.module)
+    if r.diagnostics.has_errors() {
+        return Err("lowering");
+    }
+    let host = NativeHost::standard().with_collections();
+    verify(&r.module, &host.registry()).map_err(|_| "verification")?;
+    Ok(r.module)
 }
 
+/// The hand-authored exit status of a runtime conformance fixture: line 1 of its `.expected` is `exit=<N>` (optionally
+/// followed by ` stderr~…`), as the runtime conformance harness reads it.
+fn expected_exit(expected: &str) -> Option<i32> {
+    let header = expected.lines().next()?;
+    header
+        .split_whitespace()
+        .find_map(|p| p.strip_prefix("exit="))
+        .and_then(|n| n.parse().ok())
+}
+
+/// The corpus accounting of one source, from its independent expectation (`expected_exit`: the exit status its fixture
+/// declares; `None` when it has none). A runnable program (exit 0, or 1 for a runtime error) must compile and verify:
+/// `Ok(Some(module))`, to be compared. A compile-error fixture (exit 2) must be refused by the front end or the
+/// verifier: `Ok(None)`, an expected exclusion. Anything else is unexpected (`Err`), so a regression that stops a
+/// runnable program from compiling or verifying fails the test instead of shrinking the compared corpus.
+fn account(src: &str, expected_exit: Option<i32>) -> Result<Option<BytecodeModule>, String> {
+    match (expected_exit, admit(src)) {
+        (Some(0 | 1), Ok(m)) => Ok(Some(m)),
+        (Some(0 | 1), Err(stage)) => Err(format!("runnable, but refused at {stage}")),
+        (Some(2), Err(_)) => Ok(None),
+        (Some(2), Ok(_)) => Err("a compile-error fixture compiles and verifies".to_string()),
+        (Some(n), _) => Err(format!("unsupported expected exit {n}")),
+        (None, _) => Err("no expected exit status".to_string()),
+    }
+}
+
+/// Entries of the corpus directories that are not single-file programs, each with the reason it does not apply. The
+/// test fails if one of them is missing or if another such entry appears, so this list stays exact.
+const NOT_APPLICABLE: &[(&str, &str)] = &[
+    (
+        "examples/inventory",
+        "multi-file program (module imports; the single-file pipeline does not load it)",
+    ),
+    (
+        "examples/modules",
+        "multi-file program (module imports; the single-file pipeline does not load it)",
+    ),
+];
+
 /// The shadow resets to uninitialized (residues at entry, the released window below the call-time length) do not mask a
-/// divergence of the production profile: on every single-file runtime conformance source and example that compiles, and
-/// on the window programs, a run with shadow on and a run with shadow off (as release builds run: no resets, no
-/// re-checks) agree on the result, the output, the objects alive at teardown and, metered, the steps.
+/// divergence of the production profile: on every single-file runtime conformance source and example that is meant to
+/// run, and on the window programs, a run with shadow on and a run with shadow off (as release builds run: no resets,
+/// no re-checks) agree on the result, the output, the objects alive at teardown and, metered, the steps.
+///
+/// Every entry of the two directories is accounted for: a `.pr` program is compared (its expectation says it runs: a
+/// conformance fixture with `exit=0` or `exit=1`, or an example), or is an expected exclusion (a conformance fixture
+/// with `exit=2`, which must be refused at compile or verification time); `.expected` files go with their program; the
+/// remaining entries are the listed [`NOT_APPLICABLE`] ones. Anything else (a runnable program that is refused, a
+/// compile-error fixture that compiles, a program without an expectation, an unlisted entry) is an unexpected failure,
+/// and the test requires none.
 #[test]
 fn shadow_on_and_off_agree_on_a_corpus() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut sources: Vec<(String, String)> = Vec::new();
+    // (name, source, declared exit status).
+    let mut sources: Vec<(String, String, Option<i32>)> = Vec::new();
+    let mut unexpected: Vec<String> = Vec::new();
+    let mut not_applicable: Vec<String> = Vec::new();
     for dir in ["conformance/runtime", "examples"] {
-        let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
+        let mut entries: Vec<_> = std::fs::read_dir(root.join(dir))
             .unwrap_or_else(|e| panic!("{dir}: {e}"))
             .map(|e| e.expect("entry").path())
-            .filter(|p| p.extension().is_some_and(|x| x == "pr"))
             .collect();
-        files.sort();
-        for p in files {
-            let text = std::fs::read_to_string(&p).expect("source");
-            sources.push((p.display().to_string(), text));
+        entries.sort();
+        for p in entries {
+            let rel = format!("{dir}/{}", p.file_name().expect("name").to_string_lossy());
+            let ext = p.extension().and_then(|x| x.to_str());
+            if ext == Some("pr") && p.is_file() {
+                let text = std::fs::read_to_string(&p).expect("source");
+                let exp = std::fs::read_to_string(p.with_extension("expected")).ok();
+                let exit = match (dir, exp) {
+                    (_, None) => None,
+                    ("examples", Some(_)) => Some(0),
+                    (_, Some(e)) => expected_exit(&e),
+                };
+                sources.push((rel, text, exit));
+            } else if ext == Some("expected") && p.is_file() && p.with_extension("pr").is_file() {
+                // Read with its program.
+            } else if NOT_APPLICABLE.iter().any(|(n, _)| *n == rel) {
+                not_applicable.push(rel);
+            } else {
+                unexpected.push(format!("{rel}: unlisted entry"));
+            }
+        }
+    }
+    for (n, _) in NOT_APPLICABLE {
+        if !not_applicable.iter().any(|a| a == n) {
+            unexpected.push(format!("{n}: listed as not applicable but missing"));
         }
     }
     for (name, src) in [
@@ -318,17 +393,22 @@ fn shadow_on_and_off_agree_on_a_corpus() {
         ("held", HELD_SRC),
         ("plant", PLANT_SRC),
     ] {
-        sources.push((name.to_string(), src.to_string()));
+        sources.push((name.to_string(), src.to_string(), Some(0)));
     }
     let (mut compared, mut switched, mut rechecked) = (0u32, 0u64, 0u64);
-    for (name, src) in &sources {
-        let Some(m) = try_compile(src) else {
-            continue;
+    let mut excluded: Vec<&str> = Vec::new();
+    for (name, src, exit) in &sources {
+        let m = match account(src, *exit) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                excluded.push(name);
+                continue;
+            }
+            Err(why) => {
+                unexpected.push(format!("{name}: {why}"));
+                continue;
+            }
         };
-        let host = NativeHost::standard().with_collections();
-        if verify(&m, &host.registry()).is_err() {
-            continue;
-        }
         for limits in [Limits::default(), metered()] {
             let (on, sw, c) = run(&m, &limits, false, None, false);
             let (off, _, oc) = run(&m, &limits, true, None, false);
@@ -339,15 +419,58 @@ fn shadow_on_and_off_agree_on_a_corpus() {
         }
         compared += 1;
     }
+    let n_excluded = excluded.len();
     assert!(
-        compared >= 100,
-        "the corpus compiled: {compared} of {}",
-        sources.len()
+        unexpected.is_empty(),
+        "unexpected corpus failures ({compared} compared, {n_excluded} expected exclusions): {unexpected:#?}"
     );
+    assert_eq!(
+        compared as usize + n_excluded,
+        sources.len(),
+        "every program is compared or an expected exclusion"
+    );
+    assert!(compared > 0, "programs compared");
     assert!(switched > 0, "in-window calls and returns happened");
     assert_eq!(
         rechecked > 0,
         shadow_build(),
         "shadow builds re-check window frames: {rechecked}"
     );
+}
+
+/// The corpus accounting's own controls: a runnable program that no longer compiles or verifies, a compile-error fixture
+/// that compiles and a program without an expectation are each reported as unexpected (never silently dropped); a
+/// runnable program is compared and a refused compile-error fixture is an expected exclusion.
+#[test]
+fn the_corpus_accounting_reports_refusals_it_does_not_expect() {
+    let good = "fn main() {\n    print(1)\n}\n";
+    let unparsable = "fn main( {\n";
+    let ill_typed = "fn main() {\n    let x: Int = true\n    print(x)\n}\n";
+    assert!(matches!(account(good, Some(0)), Ok(Some(_))));
+    assert!(matches!(account(good, Some(1)), Ok(Some(_))));
+    assert!(matches!(account(unparsable, Some(2)), Ok(None)));
+    assert!(matches!(account(ill_typed, Some(2)), Ok(None)));
+    assert_eq!(
+        account(unparsable, Some(0)).err().as_deref(),
+        Some("runnable, but refused at parse")
+    );
+    assert_eq!(
+        account(ill_typed, Some(1)).err().as_deref(),
+        Some("runnable, but refused at analysis")
+    );
+    assert_eq!(
+        account(good, Some(2)).err().as_deref(),
+        Some("a compile-error fixture compiles and verifies")
+    );
+    assert_eq!(
+        account(good, None).err().as_deref(),
+        Some("no expected exit status")
+    );
+    assert_eq!(
+        account(good, Some(74)).err().as_deref(),
+        Some("unsupported expected exit 74")
+    );
+    assert_eq!(expected_exit("exit=2 stderr~E0056\n"), Some(2));
+    assert_eq!(expected_exit("exit=0\nout\n"), Some(0));
+    assert_eq!(expected_exit("hello\n"), None);
 }
