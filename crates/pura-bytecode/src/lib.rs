@@ -568,7 +568,10 @@ pub enum Instr {
     /// ordering, same key-work and table-work metering, same errors) as the `CallNativeT` of the corresponding catalog
     /// member (`Map.contains_key`, `Set.contains`, `Set.insert`, `Set.remove`; `List.push`, whose `key` is the
     /// pushed value); the result is a `Bool` in `dst` (`Unit` for `List.push`). Reads `coll` and `key` (both registers
-    /// left unchanged), writes `dst` only on success.
+    /// left unchanged). On success `dst` holds the result. When `dst` names neither operand, its previous content is
+    /// released before the operation, where the generic call releases it (it then holds an inline `false`, also when
+    /// the operation fails); when it names an operand, only the result overwrites it. Every value `dst` receives is
+    /// inline.
     CollKey {
         op: KeyOp,
         dst: Reg,

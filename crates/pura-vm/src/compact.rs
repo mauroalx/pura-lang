@@ -1039,13 +1039,19 @@ mod tests;
 /// callee declares a scalar return, and except a `Move` whose source the verifier proved to be an inline scalar — or the
 /// destination of a `LoadConst` of a string. Inline-result instructions: `IntArith`, `FloatArith`, `NegInt`,
 /// `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, `StrEq`, `CompositeEq`, `ValueEq`, `ValueCmp`, `GetTag`,
-/// `LoadConst` of a non-string. Exclusions apply per writer, not per register: an excluded writer only stops
-/// contributing its destination, and the register stays a member if any other writer of it may write a reference.
+/// `LoadConst` of a non-string, `Len` (an `Int`), `CollKey` (a `Bool`, `Unit` for `List.push`; see
+/// [`pura_bytecode::Instr::CollKey`] for when its destination is written), `MakeWeak` (a weak reference, which owns
+/// nothing) and `MapMatch` with a destination (written on its `Some` edge only, with the map's value, which the
+/// verifier requires to be an inline scalar). Exclusions apply per writer, not per register: an excluded writer only
+/// stops contributing its destination, and the register stays a member if any other writer of it may write a
+/// reference. The inline-result list is a claim about what each of these instructions' executors write; a violation
+/// would leak a reference, and the shadow assertion below covers it.
 ///
 /// **Trust dependency:** the scalar-parameter and scalar-call-result exclusions rely on the
 /// boundary type checks; where positive verifier evidence elides a comparison in release builds, they rely on the
 /// deep-typing trust assumption (as every evidence-elided check does). A violation would leak (never free twice or
-/// use after free) a reference; debug and `shadow-evidence` builds assert the property on every frame release. The
+/// use after free) a reference; debug and `shadow-evidence` builds assert the property on every frame release
+/// (including the frames the switch window enters and releases). The
 /// scalar-`Move` exclusion relies on the verifier's proof of the source type (joined over every path into the `Move`);
 /// if that proof were wrong, a reference written only by such a `Move` could go unreleased at frame exit. The same
 /// debug and `shadow-evidence` assertion covers it.

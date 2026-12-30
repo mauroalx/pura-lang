@@ -42,8 +42,11 @@ non-generic indirect activation whose callee register lies below its window **bo
 register, which outlives the activation, so it changes no count and needs no auxiliary entry). A return moves the
 result out, releases the heap references of the frame's window (the members of the function's reference-register set,
 in index order; inline values stay, unobservable by the same verifier rules; scalar parameters, the results of direct
-non-generic calls with a declared scalar return, and `Move`s the verifier proved to read an inline scalar do not contribute to the
-set, but a register stays a member if any other writer of it may write a heap reference),
+non-generic calls with a declared scalar return, `Move`s the verifier proved to read an inline scalar, and the
+instructions whose result is always inline (arithmetic, comparisons, tag reads, `Len`, `CollKey`, `MakeWeak`,
+`MapMatch` and `LoadConst` of a non-string) do not contribute to the set, but a register stays a member if any other
+writer of it may write a heap reference; `inline_write_tests.rs` runs each inline-result instruction as the only writer
+of a register outside its set, under the shadow release check),
 truncates the storage back to `prev_len`, and releases the record. Cleanup frames and the entry frame are appended at the
 active extent.
 
