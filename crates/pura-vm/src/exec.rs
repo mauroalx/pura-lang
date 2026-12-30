@@ -6445,12 +6445,12 @@ pub(crate) fn member_call(
     member_apply(f, steps, limits, func_id, pcu, m, base, rb, dst)
 }
 
-/// `CollKey` (format 10): a collection member operation with its two operands read from the named
-/// registers `coll` and `key`. Exactly [`member_call`] without the native-call protocol: no argument window (so no
-/// window copies before it), no per-argument steps and no return-type resolution (the result is always `Bool`, a
-/// closed type). Everything else is the same code ([`member_apply`]): the operand reads, the integrity check point,
-/// the member's single implementation with its own step and all its key-work and table-work metering, the return
-/// contract and the write of `dst`.
+/// `CollKey` (format 10): a collection member operation with its two operands read from the named registers `coll` and
+/// `key`. Exactly [`member_call`] without the native-call protocol: no argument window (so no window copies before it),
+/// no per-argument steps and no return-type resolution (the result type is closed: `Bool`, `Unit` for `List.push`).
+/// Everything else is the same code ([`member_apply`]): the operand reads, the integrity check point, the member's
+/// single implementation with its own step and all its key-work and table-work metering, the return contract and the
+/// write of `dst`.
 #[inline(never)]
 pub(crate) fn coll_key(
     cx: &mut crate::ext::OpCtx<'_, '_>,
@@ -6467,7 +6467,7 @@ pub(crate) fn coll_key(
     }
     // Release point: when `dst` is not an operand, its previous content is released before the member
     // operation, where the generic form releases it (its first window copy overwrites the window base, which is the
-    // register `dst` names). A temporary receiver (`coll == dst`) is released by the result write after the operation.
+    // register `dst` names). An operand held in `dst` (a temporary receiver, or a key) is released by the result write.
     if dst != coll && dst != key {
         f.write_bool(dst, false);
     }

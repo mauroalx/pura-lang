@@ -92,7 +92,8 @@
   smaller exponent until a later re-layout (the exponent is best effort, not an invariant `b ≥ idx_bits(cap)`), and
   a direct table in that state can find the hash layout full on an out-of-range key, which then goes to the overflow
   tree with the index left direct and the conversion not retried until the next re-layout; `CollKey` releases a
-  destination that is neither operand before the operation (it holds `false` from then on); the reference-register set
+  destination that is neither operand before the operation (it holds `false` until a successful operation writes the
+  result), and a destination that names an operand is released by the result write; the reference-register set
   documentation lists every instruction classified as writing an inline value (`Len`, `CollKey`, `MakeWeak`,
   `MapMatch` included).
 - New tests: the switch window's frame re-checks (reached on every switched call and return, a planted reference-set
