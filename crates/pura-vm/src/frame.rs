@@ -1302,7 +1302,7 @@ impl HotSwitch<'_> {
     }
 
     /// The top frame's function and pc (checks only).
-    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    #[cfg(any(test, debug_assertions, feature = "shadow-evidence"))]
     pub(crate) fn top_func_pc(&self) -> (u32, usize) {
         let rec = self.stack.last().expect("non-empty stack while running");
         (rec.func.0, rec.pc)
@@ -1449,6 +1449,10 @@ impl HotSwitch<'_> {
             } else {
                 regs[p.to] = std::mem::replace(&mut regs[p.from], Slot::Uninitialized);
             }
+        }
+        #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+        if crate::exec::shadow_evidence() {
+            self.shadow_window_return(&p);
         }
         *self.logical_active -= u64::from(p.size);
         *self.extent = p.prev_len as usize;
@@ -3904,6 +3908,71 @@ impl ExecState {
     /// applying the shrink policy. Returns the record.
     pub fn pop(&mut self) -> Option<Frame> {
         self.release_top()
+    }
+}
+
+/// Shadow re-checks of the frames the switch window creates and releases ([`HotSwitch::call_commit_base`],
+/// [`HotSwitch::return_commit`]): the same load-time claims that the driver's shadow mode checks at
+/// [`ExecState::fast_enter`] (`residues == false`) and at [`ExecState::release_window_refs`] (with an empty
+/// reference-register set), checked and reset in the same way, so that a frame entered or released inside the window
+/// is re-checked at its own site rather than only when a later driver release happens to reach the same slots.
+/// Shadow builds only (debug and `shadow-evidence`); release builds contain none of it.
+#[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+impl HotSwitch<'_> {
+    /// An eligible in-window self call (arguments at `arg_base` of the top frame, `argc` of them, a callee of `nregs`
+    /// registers), before its commit: the callee's residue range `[base + min(argc, nregs), base + nregs)` holds no
+    /// reference — `residues == false` (the range misses the caller's reference-register set inside the caller's
+    /// window) and the active extent ends at the caller's window (`call_plan`), so nothing past it owns a reference —
+    /// and is reset to uninitialized, as the driver's shadow entry does. The plan admitted only a window inside the
+    /// storage's logical length.
+    pub(crate) fn shadow_window_entry(&mut self, arg_base: Reg, argc: u16, nregs: u32) {
+        #[cfg(test)]
+        crate::exec::WINDOW_FRAME_RECHECKS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        let base = self.stack.last().expect("a running frame").base + arg_base.0 as usize;
+        let end = (base + nregs as usize).min(self.rlen());
+        let lo = (base + usize::from(argc).min(nregs as usize)).min(end);
+        for slot in &mut self.phys[lo..end] {
+            assert!(
+                slot.owns_nothing(),
+                "residue flag contradicted: a reference in a skipped residue range at a switch-window call \
+                 (an analysis defect)"
+            );
+            *slot = Slot::Uninitialized;
+        }
+    }
+
+    /// An eligible in-window return (`refs == false`: the callee's reference-register set is empty) of the top frame,
+    /// after its result moved to `p.to`: every other slot of the callee's window inside the storage holds no
+    /// reference, and the part at or below the call-time storage length (`prev_len`) is reset to uninitialized, as the
+    /// driver's shadow release does (where the result reaches its destination only after the release).
+    fn shadow_window_return(&mut self, p: &RetPlan) {
+        #[cfg(test)]
+        {
+            if crate::exec::WINDOW_RETURN_RECHECK_OFF.with(std::cell::Cell::get) {
+                return;
+            }
+            crate::exec::WINDOW_FRAME_RECHECKS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        }
+        let rec = self.stack.last().expect("the returning frame");
+        let (func, base) = (rec.func.0, rec.base);
+        let upto = (base + p.size as usize).min(self.rlen());
+        if base >= upto {
+            return;
+        }
+        let mid = (p.prev_len as usize).clamp(base, upto);
+        for (k, slot) in self.phys[base..upto].iter_mut().enumerate() {
+            if base + k == p.to {
+                continue;
+            }
+            assert!(
+                slot.owns_nothing(),
+                "reference-register set contradicted: function {func} register {k} holds a heap reference outside \
+                 its set at a switch-window return (an analysis defect)"
+            );
+            if base + k < mid {
+                *slot = Slot::Uninitialized;
+            }
+        }
     }
 }
 

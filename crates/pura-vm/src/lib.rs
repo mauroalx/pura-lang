@@ -90,6 +90,8 @@ mod switch_window_fused_charge_tests;
 #[cfg(test)]
 mod switch_window_move_tests;
 #[cfg(test)]
+mod switch_window_shadow_tests;
+#[cfg(test)]
 mod table_unit_key_tests;
 #[cfg(test)]
 mod tier_equiv_tests;

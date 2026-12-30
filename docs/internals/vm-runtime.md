@@ -218,7 +218,14 @@ language change. Implementation: `compact::lower_fast`, `exec::self_call_entry`,
   self call (its `1 + argc` steps) the callee's first block test is made at once (the fused entry), without leaving the
   window's inner loop. The loop latch runs inside the window too: metered, its jump part is dispatched at `pc + 1` by the
   `Jump` arm; unmetered, the arm takes the backward jump itself.
-- *Checks.* Debug and `shadow-evidence` builds re-check every switched call's boundary evidence inside the window.
+- *Checks.* Debug and `shadow-evidence` builds re-check every switched call's boundary evidence inside the window,
+  and re-check the frames the window enters and releases at their own site: a switched call's skipped residue
+  registers own no heap reference, and a switched return (only for a function whose reference-register set is empty)
+  leaves no heap reference in the released window. Both reset those registers to uninitialized, as the driver's shadow
+  checks do at frame entry and release. Release builds without the feature contain none of these checks. Tests:
+  `switch_window_shadow_tests.rs` (the re-checks are reached on every switched call and return; a planted
+  reference-set error is caught at the window's return and, with that check skipped, at its entry; shadow on and off
+  agree on the runtime conformance sources and examples).
 
 Guarantee (tested): every switch performs the driver arm's charges, checks and effects in the same order, so result,
 output, error, failing pc and final step counter are those of the driver path at every step budget
