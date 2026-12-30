@@ -401,6 +401,9 @@ pub(crate) enum PreparePhase {
     Lowering,
     /// The constant table: one unit per constant.
     Constants,
+    /// The `Option`-match fusion analysis: `compact::OPT_MATCH_SITE_UNITS` per site analyzed (optional work, paid
+    /// only from what the budget leaves after the mandatory phases; never a refusal).
+    OptionFusion,
 }
 
 /// The preparation work of one run, charged before each phase works (checked arithmetic; a charge that would pass the
@@ -432,6 +435,28 @@ impl PrepareMeter {
     #[cfg(test)]
     pub(crate) fn used(&self) -> u64 {
         self.used
+    }
+
+    /// Optional work: charges `units_per_item` for as many of `items` as fit while leaving `reserve` units for the
+    /// mandatory phases still to come; returns how many items were paid for (0 when none fits). Never refuses.
+    pub(crate) fn charge_optional(
+        &mut self,
+        phase: PreparePhase,
+        items: u64,
+        units_per_item: u64,
+        reserve: u64,
+    ) -> u64 {
+        let room = self.max.saturating_sub(self.used).saturating_sub(reserve);
+        let n = items.min(room / units_per_item.max(1));
+        let units = n * units_per_item;
+        // Recorded only when it charges something (an optional phase that does no work is not a phase of the run).
+        #[cfg(test)]
+        if units > 0 {
+            test_hooks::note_prepare(phase, units, true);
+        }
+        let _ = phase;
+        self.used += units;
+        n
     }
 }
 
@@ -577,6 +602,23 @@ fn execute_mode<const METERED: bool>(
         let refsets =
             crate::compact::RefSets::build_verified(module, verified, limits, &mut decoded)?;
         prepare.charge(PreparePhase::Lowering, total_instructions)?;
+        // The `Option`-match fusion analysis is optional: only structural candidate sites (constant-time check, part of
+        // the lowering scan), each paid before lowering at its bounded cost, from what the budget leaves after the constant table's mandatory charge.
+        let fusion_sites = module
+            .functions
+            .iter()
+            .map(|f| {
+                (0..f.code.len())
+                    .filter(|&pc| crate::compact::option_match_candidate(&lower_ctx, &f.code, pc))
+                    .count() as u64
+            })
+            .sum::<u64>();
+        lower_ctx.set_fusion_quota(prepare.charge_optional(
+            PreparePhase::OptionFusion,
+            fusion_sites,
+            crate::compact::OPT_MATCH_SITE_UNITS,
+            module.consts.entries().len() as u64,
+        ));
         let compact = crate::compact::CompactCode::build(
             module,
             Some(&lower_ctx),
@@ -620,6 +662,9 @@ fn execute_mode<const METERED: bool>(
             limits,
             compact: &compact,
         };
+        let mut cache = CodeCache {
+            entries: [None, None],
+        };
         loop {
             // Instructions run here, one after another, until one ends the run, returns from a frame run while unwinding,
             // or fails: only those leave this inner loop. Its failure is classified below: a controlled panic unwinds
@@ -634,7 +679,7 @@ fn execute_mode<const METERED: bool>(
                     // Simple instructions and ordinary calls and returns run in `run_simple`; it returns at the first
                     // instruction it does not handle, with the top frame's pc on it (after the integrity check point).
                     let (func_id, pc, code) =
-                        run_simple::<METERED>(&mut state, &hot, consts, step_max)?;
+                        run_simple::<METERED>(&mut state, &hot, &mut cache, consts, step_max)?;
                     #[cfg(test)]
                     GENERAL_ENTRIES.with(|c| c.set(c.get() + 1));
                     if METERED {
@@ -684,9 +729,12 @@ fn execute_mode<const METERED: bool>(
                         Instr::CollExtend { .. }
                         | Instr::IndexGet { .. }
                         | Instr::IndexSet { .. }
+                        | Instr::MapSetInt { .. }
                         | Instr::Len { .. }
+                        | Instr::CollKey { .. }
                         | Instr::IterInit { .. }
                         | Instr::IterNext { .. }
+                        | Instr::MapMatch { .. }
                         | Instr::MakeWeak { .. } => {
                             crate::coll_ops::exec(&mut state, instr, func_id, pcu, limits)?;
                         }
@@ -699,10 +747,14 @@ fn execute_mode<const METERED: bool>(
                             argc,
                             dst,
                             ret,
-                        } => call_native_typed(
-                            host, verified, module, instances, &resolver, &mut state, out, limits,
-                            native.0, base, argc, dst, ret, func_id, pcu,
-                        )?,
+                        } => {
+                            // A fused `Option` match never reaches this dispatch (the simple loop leaves toward the
+                            // driver's `OptMatch` arm); any other path runs the original, unfused instructions.
+                            call_native_typed(
+                                host, verified, module, instances, &resolver, &mut state, out,
+                                limits, native.0, base, argc, dst, ret, func_id, pcu,
+                            )?;
+                        }
                         Instr::StrEq { ne, dst, a, b } => {
                             let f = state.top();
                             let (av, bv) = (f.read_str(a, pcu)?, f.read_str(b, pcu)?);
@@ -815,12 +867,8 @@ fn execute_mode<const METERED: bool>(
                             // A generic call site already resolved under the same caller environment: reuse its result
                             // and charge exactly the resolution work it stands for (see `GenericSite`).
                             let is_generic_call = callee.is_generic() || !targs.is_empty();
-                            // Only a generic call reads the caller's environment (a non-generic call pays nothing here).
-                            let caller_env = if is_generic_call {
-                                state.top_tenv().cloned()
-                            } else {
-                                None
-                            };
+                            // Only a generic call reads the caller's environment (a non-generic call pays nothing here);
+                            // it is borrowed for the table lookup and copied only when a miss records it.
                             let site_slot = if is_generic_call {
                                 crate::frame::GenericSite::slot(func_id, pcu, false)
                             } else {
@@ -831,17 +879,20 @@ fn execute_mode<const METERED: bool>(
                                     .generic_sites
                                     .get(site_slot)
                                     .and_then(Option::as_ref)
-                                    .filter(|e| e.matches(func_id, pcu, false, caller_env.as_ref()))
-                                    .map(|e| (e.units, e.callee_env.clone(), e.params.clone()))
+                                    .filter(|e| e.matches(func_id, pcu, false, state.top_tenv()))
+                                    .map(|e| e.units)
                             } else {
                                 None
                             };
-                            if let Some((units, env, params)) = cached {
+                            // A hit: its parameter types are read in place from the entry below (nothing changes the
+                            // table in between), and only the callee environment is shared into the new frame.
+                            let mut hit_slot = None;
+                            if let Some(units) = cached {
                                 crate::frame::note_site_hit(false);
                                 charge_steps(&mut state.steps, limits, units)?;
-                                callee_env = env;
-                                generic_params = Some(params);
+                                hit_slot = Some(site_slot);
                             } else if is_generic_call {
+                                let caller_env = state.top_tenv().cloned();
                                 let mut callee_tenv: Vec<ClosedArg> =
                                     Vec::with_capacity(targs.len());
                                 let mut meter = ResolveMeter::new(func_id, pcu);
@@ -902,6 +953,14 @@ fn execute_mode<const METERED: bool>(
                             // A non-generic callee's concrete parameter types were resolved once by verification in the
                             // frozen universe: each argument check is a constant-time comparison, with no per-call
                             // resolution work (the argument window itself is charged to a finite step budget above).
+                            let hit_params: Option<&[ValTy]> = hit_slot.map(|slot| {
+                                &*state.generic_sites[slot]
+                                    .as_ref()
+                                    .expect("the entry found above")
+                                    .params
+                            });
+                            let generic_params: Option<&[ValTy]> =
+                                hit_params.or(generic_params.as_deref());
                             let closed_params = match &generic_params {
                                 Some(_) => None,
                                 None => Some(
@@ -949,19 +1008,26 @@ fn execute_mode<const METERED: bool>(
                                     }
                                 }
                             }
+                            let tenv = match hit_slot {
+                                Some(slot) => state.generic_sites[slot]
+                                    .as_ref()
+                                    .expect("the entry found above")
+                                    .callee_env
+                                    .clone(),
+                                None => callee_env,
+                            };
                             // The caller resumes after the call; advance its pc before entering the callee.
                             top(&mut state).pc = pc + 1;
                             // Admit the callee frame (size, depth, aggregate) before allocating it, overlap its window
                             // with the argument window (v7: arguments passed in place) and push it; `dst` is where its
-                            // result lands.
-                            let tenv = callee_env;
-                            state.enter_call(
+                            // result lands. Every argument register was checked initialized above, in this instruction,
+                            // with no change since.
+                            state.enter_call_args_checked(
                                 func,
                                 callee.num_registers,
                                 dst,
                                 base,
                                 argc,
-                                pcu,
                                 tenv,
                                 None,
                                 limits,
@@ -1043,12 +1109,13 @@ fn execute_mode<const METERED: bool>(
                             // environment (its own L13 site, charged to a finite step budget too) and always checked.
                             let generic_ret = if this_fn.is_generic() {
                                 let site_slot = crate::frame::GenericSite::slot(func_id, pcu, true);
-                                let env = state.top_tenv().cloned();
+                                // The activation's environment is borrowed for the lookup, copied only when a miss
+                                // records it.
                                 let cached = state
                                     .generic_sites
                                     .get(site_slot)
                                     .and_then(Option::as_ref)
-                                    .filter(|e| e.matches(func_id, pcu, true, env.as_ref()))
+                                    .filter(|e| e.matches(func_id, pcu, true, state.top_tenv()))
                                     .and_then(|e| e.ret.map(|r| (e.units, r)));
                                 if let Some((units, r)) = cached {
                                     crate::frame::note_site_hit(true);
@@ -1070,6 +1137,7 @@ fn execute_mode<const METERED: bool>(
                                         func_id,
                                         pcu,
                                     )?;
+                                    let env = state.top_tenv().cloned();
                                     state.remember_site(
                                         site_slot,
                                         crate::frame::GenericSite {
@@ -1123,6 +1191,11 @@ fn execute_mode<const METERED: bool>(
                                     pc: pcu,
                                     what: "return with registered cleanup entries",
                                 });
+                            }
+                            // Format v9: the frame's open upvalues are closed before its registers are released (the
+                            // returned register, if open, with a new reference: its value is still moved out below).
+                            if state.has_open_upvals() {
+                                state.close_top_upvals(src, limits)?;
                             }
                             // The frame is released in place (its references dropped; no move of the whole record), after
                             // its result, return destination and kind are taken out of it.
@@ -1340,8 +1413,9 @@ fn execute_mode<const METERED: bool>(
                         }
                         Instr::CallIndirect { base, argc, callee } => {
                             // Normally run from `run_simple` (the same single implementation).
+                            let proven = hot.verified.boundary_proven(func_id, pcu);
                             call_indirect::<METERED>(
-                                &mut state, &hot, func_id, pc, base, argc, callee, step_max,
+                                &mut state, &hot, func_id, pc, base, argc, callee, proven, step_max,
                             )?;
                         }
                         Instr::LoadSelf { dst } => {
@@ -1563,6 +1637,28 @@ fn execute_mode<const METERED: bool>(
                             f.write(dst, v);
                             f.pc += 1;
                         }
+                        // Format v9 (one step each, the base step). The open upvalue of the frame's register `src`.
+                        Instr::UpvalOpen { dst, src, .. } => {
+                            let v = state.upval_open(src, pcu, limits)?;
+                            top(&mut state).write(dst, v);
+                            top(&mut state).pc += 1;
+                        }
+                        // The closure side of an open upvalue (one step each; the shared out-of-line helpers).
+                        Instr::GetUpval { dst, idx } => {
+                            let mut f = top(&mut state);
+                            get_upval(&mut f, dst, idx, func_id, pcu)?;
+                            f.pc += 1;
+                        }
+                        Instr::SetUpval { idx, src } => {
+                            let mut f = top(&mut state);
+                            set_upval(&mut f, idx, src, func_id, pcu)?;
+                            f.pc += 1;
+                        }
+                        // Closes the frame's open upvalue of `reg` (if any): the end of that binding.
+                        Instr::UpvalClose { reg } => {
+                            state.upval_close(reg, limits)?;
+                            top(&mut state).pc += 1;
+                        }
                         // A new cell holding a copy of `src` (one step, the base step; a fresh identity-bearing object).
                         Instr::CellNew { dst, src, .. } => {
                             let mut f = top(&mut state);
@@ -1732,6 +1828,24 @@ struct Hot<'a> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+thread_local! {
+    /// `GetUpval` operations run from the window.
+    pub(crate) static WIN_UPVAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// In-window `GetUpval` operations served by the scalar open-upvalue path.
+    pub(crate) static WIN_UPVAL_FAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many times each superinstruction ran (0 `IntAddJ`, 1 `IntOpC`, 2 `IntAdd2`, 3 `IntAddR`), to
+    /// prove a test exercises the fused path.
+    pub(crate) static SUPERINSTRUCTION_HITS: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
 thread_local! {
     /// Test-only: how many calls and returns took the integrated paths, to prove a test exercises them.
     pub(crate) static INTEGRATED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
@@ -1744,11 +1858,24 @@ thread_local! {
     /// Test-only: how many instructions ran inside a homogeneous region (every one, the first included), as
     /// `(LoadIntK, Move)`, to prove a test exercises the region path and not only the main dispatch.
     pub(crate) static REGION: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Metered move regions whose proven prefix was charged at once.
+    pub(crate) static REGION_PROVEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test seam: forces the per-element charging (the reference).
+    pub(crate) static NO_REGION_PROVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only: how many stops at an extension operation ran that operation alone and how many continued in the
     /// stretch, as `(alone, stretch)`, to prove which continuation a test exercises.
     pub(crate) static EXT_STOPS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// Test-only: how many times the driver left the simple loop for the general dispatch.
     pub(crate) static GENERAL_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test-only: how many simple-loop windows ran the checked instantiation (frames above `frame::WIN` registers).
+    pub(crate) static WINDOW_BIG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test-only: the simple loop's code lookups as `(served by the code cache, read from the start table)`.
+    pub(crate) static CODE_CACHE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Test seam: every code lookup reads the start table (the reference behavior for differential tests).
+    pub(crate) static NO_CODE_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only: indirect calls run by `call_indirect` as `(site marked proven at load time, marks that disagree
+    /// with the verifier's evidence for the site, calls that took the borrowed lean entry)`.
+    pub(crate) static INDIRECT_SITES: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Shadow mode for positive verifier evidence: the runtime comparisons that evidence allows to omit still run, and a
@@ -1775,6 +1902,61 @@ fn shadow() -> bool {
         return false;
     }
     SHADOW_EVIDENCE
+}
+
+/// What the shadow re-checks of the extension-tier self call and of the switch window need: the verified
+/// module in shadow builds; a zero-sized value in release builds (they pass nothing).
+#[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+type ShadowVer<'a> = &'a Verified<'a>;
+/// See above (release builds).
+#[cfg(not(any(debug_assertions, feature = "shadow-evidence")))]
+type ShadowVer<'a> = std::marker::PhantomData<&'a ()>;
+
+/// The shadow re-checks' input from the run's `Hot`.
+#[inline(always)]
+fn shadow_ver<'a>(hot: &Hot<'a>) -> ShadowVer<'a> {
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    {
+        hot.verified
+    }
+    #[cfg(not(any(debug_assertions, feature = "shadow-evidence")))]
+    {
+        let _ = hot;
+        std::marker::PhantomData
+    }
+}
+
+/// The compact code of the last two functions the simple loop entered, by function index, owned by the run's driver.
+/// A function's code depends only on its index for the whole run, so an entry never goes stale.
+struct CodeCache<'m> {
+    entries: [Option<(u32, &'m [CInstr])>; 2],
+}
+
+impl<'m> CodeCache<'m> {
+    /// The compact code of function `func` (exactly `compact.of(func)`).
+    #[inline(always)]
+    fn code(&mut self, compact: &'m crate::compact::CompactCode, func: u32) -> &'m [CInstr] {
+        #[cfg(test)]
+        if NO_CODE_CACHE.with(std::cell::Cell::get) {
+            CODE_CACHE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+            return compact.of(func);
+        }
+        #[cfg(test)]
+        if matches!(self.entries, [Some((id, _)), _] | [_, Some((id, _))] if id == func) {
+            CODE_CACHE.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        } else {
+            CODE_CACHE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        }
+        match self.entries {
+            [Some((id, c)), _] if id == func => c,
+            [_, Some((id, c))] if id == func => c,
+            [a, _] => {
+                let c = compact.of(func);
+                self.entries = [Some((func, c)), a];
+                c
+            }
+        }
+    }
 }
 
 /// The call or return that stopped the simple loop, handled after the frame view is released.
@@ -1804,13 +1986,14 @@ enum HotNext {
 fn run_simple<'m, const METERED: bool>(
     state: &mut ExecState,
     hot: &Hot<'m>,
+    cache: &mut CodeCache<'m>,
     consts: &[Value],
     step_max: u64,
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
     if METERED {
-        run_simple_metered(state, hot, consts, step_max)
+        run_simple_metered(state, hot, cache, consts, step_max)
     } else {
-        run_simple_ordinary(state, hot, consts)
+        run_simple_ordinary(state, hot, cache, consts)
     }
 }
 
@@ -1820,9 +2003,10 @@ fn run_simple<'m, const METERED: bool>(
 fn run_simple_ordinary<'m>(
     state: &mut ExecState,
     hot: &Hot<'m>,
+    cache: &mut CodeCache<'m>,
     consts: &[Value],
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
-    run_simple_body::<false>(state, hot, consts, 0)
+    run_simple_body::<false>(state, hot, cache, consts, 0)
 }
 
 /// The metered instance of [`run_simple`], kept out of line.
@@ -1830,10 +2014,11 @@ fn run_simple_ordinary<'m>(
 fn run_simple_metered<'m>(
     state: &mut ExecState,
     hot: &Hot<'m>,
+    cache: &mut CodeCache<'m>,
     consts: &[Value],
     step_max: u64,
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
-    run_simple_body::<true>(state, hot, consts, step_max)
+    run_simple_body::<true>(state, hot, cache, consts, step_max)
 }
 
 /// Runs the top frame's simple instructions (register arithmetic, comparisons, copies, constants, jumps) with the frame,
@@ -1857,6 +2042,7 @@ fn run_simple_metered<'m>(
 fn run_simple_body<'m, const METERED: bool>(
     state: &mut ExecState,
     hot: &Hot<'m>,
+    cache: &mut CodeCache<'m>,
     consts: &[Value],
     step_max: u64,
 ) -> Result<(u32, usize, &'m [Instr]), VmError> {
@@ -1868,14 +2054,15 @@ fn run_simple_body<'m, const METERED: bool>(
     } = *hot;
     loop {
         // The top frame's view, code and pc are held locally (in `run_window`, inlined here) until the next frame change.
-        let (next, func_id, ccode, pc) = {
-            let (mut f, steps) = state.top_mut_and_steps();
-            let func_id = f.func.0;
-            let ccode: &'m [CInstr] = compact.of(func_id);
-            // `run_window` performs the latch check at its exits (see its `leave!`).
-            let next = run_window::<METERED>(&mut f, steps, limits, step_max, ccode, consts)?;
-            (next, func_id, ccode, f.pc)
-        };
+        // `run_window` performs the latch check at its exits (see its `leave!`).
+        let (func_id, ccode, next, pc) = run_top_window::<METERED>(
+            state,
+            limits,
+            step_max,
+            |fid| cache.code(compact, fid),
+            consts,
+            |fid| &module.functions[fid as usize].code,
+        )?;
 
         // The original code of the function, for the general dispatch (read only when leaving the loop).
         let code = |f: u32| -> &'m [Instr] { &module.functions[f as usize].code };
@@ -1894,14 +2081,22 @@ fn run_simple_body<'m, const METERED: bool>(
                 }
             }
             HotNext::CallIndirect => {
-                let CInstr::CallIndirect { base, argc, callee } = ccode[pc] else {
+                let CInstr::CallIndirect {
+                    base,
+                    argc,
+                    callee,
+                    proven,
+                } = ccode[pc]
+                else {
                     unreachable!("stopped at a CallIndirect")
                 };
                 // The instruction's own step, as the general dispatch charges it before every instruction.
                 if METERED {
                     charge_finite(&mut state.steps, step_max, 1)?;
                 }
-                call_indirect::<METERED>(state, hot, func_id, pc, base, argc, callee, step_max)?;
+                call_indirect::<METERED>(
+                    state, hot, func_id, pc, base, argc, callee, proven, step_max,
+                )?;
             }
             HotNext::CallFast => {
                 let CInstr::CallFast {
@@ -1972,10 +2167,324 @@ fn run_simple_body<'m, const METERED: bool>(
             // stops at anything else; this loop then re-enters the window at that instruction, which stops again at
             // once and is handled by its own arm. Calls and returns never enter that function, and this match has
             // one arm per stop, as before.
-            HotNext::Ext => {
-                extension_entry::<METERED>(state, limits, step_max, ccode, consts, func_id)?
-            }
+            HotNext::Ext => extension_entry::<METERED>(
+                state,
+                limits,
+                step_max,
+                ccode,
+                consts,
+                func_id,
+                code(func_id),
+                shadow_ver(hot),
+            )?,
         }
+    }
+}
+
+/// A fused `Option` match ([`crate::compact::CInstr::OptMatch`] at `pc`), from `run_window`'s `OptMatch` arm (which has
+/// charged the `CallNativeT`'s own step): `m.get(k)` / `m.remove(k)` and the tag test that consumes its result, run with
+/// exactly the steps, checks, errors and failing pcs of the original instructions, in their order, without building
+/// the `Option` object.
+/// - `pc` (`CallNativeT`): the argument window's steps, the window check, the integrity check point
+///   before the native, then the native's lookup or removal, every check the native makes before it allocates its
+///   result, and the admission of that result (`native::map_get_fused` / `map_remove_fused`); `b` is then left holding
+///   `Unit` (it would hold the `Option`; it is proved dead);
+/// - `pc + 1` (`Move s <- b`): its step; `s` holds `Unit` (proved dead);
+/// - `pc + 2` (`GetTag`): the integrity check point of a general-dispatch instruction, its step, `t` = the tag;
+/// - with `OPT_KCONST`, `pc + 3` (`LoadConst k`): its step, `k` = the constant; `o` = 1 below, otherwise 0;
+/// - `pc + 3 + o` (`IntCmp Eq`): its step, the read of `k` (its own errors), `c` = the comparison;
+/// - `pc + 4 + o` (`JumpIfFalse`): its step; a taken jump continues at its target (a backward target is an integrity
+///   check point, as in the simple loop);
+/// - `pc + 5 + o` (`GetPayload`, if fused): the integrity check point, its step, the variant guard (`tag` must be 1),
+///   `v` = the payload.
+///
+/// The payload is an inline scalar (checked at load time), so its release is not observable. The frame's pc is the
+/// failing instruction's on every error, as on the general path.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[inline(always)]
+fn opt_match_on<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    ccode: &[CInstr],
+    code: &[Instr],
+    func_id: u32,
+    pc: usize,
+    step_max: u64,
+) -> Result<(), VmError> {
+    let CInstr::OptMatch {
+        b,
+        s,
+        t,
+        c,
+        k,
+        v,
+        flags,
+        m,
+    } = ccode[pc]
+    else {
+        return Err(VmError::HeapIntegrity);
+    };
+    // The elided receiver copy would have released the window base's old content at the copy's pc;
+    // release it here, first — before any charge, limit check, admission or allocation this entry performs — so that at
+    // each of those points the heap and live state are the generic program's.
+    if m != u16::MAX {
+        f.write(Reg(u32::from(b)), Value::Unit);
+    }
+    let o = usize::from(flags & crate::compact::OPT_KCONST != 0);
+    let (
+        Some(&Instr::CallNativeT {
+            ret: TypeRef::Instance(ri),
+            ..
+        }),
+        Some(&Instr::JumpIfFalse { target, .. }),
+    ) = (code.get(pc), code.get(pc + 4 + o))
+    else {
+        return Err(VmError::HeapIntegrity);
+    };
+    #[cfg(test)]
+    test_hooks::OPT_MATCHES.with(|n| n.set(n.get() + 1));
+    let p = pc as u32;
+    let reg = |r: u16| Reg(u32::from(r));
+    // `pc`: the argument window's steps (the instruction's own step was charged by the general dispatch).
+    charge_steps(steps, limits, 2)?;
+    f.check_window(reg(b), 2, p)?;
+    if f.heap.fault() {
+        return Err(VmError::HeapIntegrity);
+    }
+    let found = {
+        // The map read in place from its own register when the window copy was elided at load.
+        let (mv, kv, heap) = if m == u16::MAX {
+            f.args2_and_heap(reg(b), 2, p)?
+        } else {
+            f.reg_pair_and_heap(reg(m), Reg(u32::from(b) + 1), p)?
+        };
+        let kv = kv.ok_or(VmError::HeapIntegrity)?;
+        if flags & crate::compact::OPT_REMOVE != 0 {
+            crate::native::map_remove_fused(heap, steps, limits, mv, kv)
+        } else {
+            let want = crate::native::OptPayload {
+                want: crate::compact::opt_want(flags),
+            };
+            crate::native::map_get_fused(heap, steps, limits, mv, kv, want, ValTy::Composite(ri))
+        }
+    }
+    .map_err(|e| native_fail_to_vm(e, func_id, p, limits))?;
+    let tag = i64::from(found.is_some());
+    // Every later failure releases the payload first (the `Option` holding it would be released by the frame).
+    macro_rules! fail {
+        ($f:expr, $at:expr, $e:expr) => {{
+            $f.pc = $at;
+            if let Some(x) = found {
+                x.release($f.heap);
+            }
+            return Err($e);
+        }};
+    }
+    macro_rules! step {
+        ($f:expr, $at:expr) => {
+            if METERED {
+                if let Err(e) = charge_finite(steps, step_max, 1) {
+                    fail!($f, $at, e);
+                }
+            }
+        };
+    }
+    f.write(reg(b), Value::Unit);
+    // `pc + 1`: `Move s <- b`.
+    step!(f, pc + 1);
+    f.write(reg(s), Value::Unit);
+    // `pc + 2`: `GetTag t <- s` (general dispatch: the window exit's integrity check point first).
+    if f.heap.fault() {
+        fail!(f, pc + 2, VmError::HeapIntegrity);
+    }
+    step!(f, pc + 2);
+    f.write_int(reg(t), tag);
+    // With `OPT_KCONST`, `pc + 3`: `LoadConst k <- 0 | 1`.
+    if o == 1 {
+        step!(f, pc + 3);
+        f.write_int(reg(k), i64::from(flags & crate::compact::OPT_KVAL != 0));
+    }
+    // `pc + 3 + o`: `IntCmp Eq c <- t, k`.
+    let at = pc + 3 + o;
+    step!(f, at);
+    let kv = match f.read_int(reg(k), at as u32) {
+        Ok(x) => x,
+        Err(e) => fail!(f, at, e),
+    };
+    let taken = tag != kv;
+    f.write_bool(reg(c), !taken);
+    // `pc + 4 + o`: `JumpIfFalse c -> target`.
+    let at = pc + 4 + o;
+    step!(f, at);
+    if taken {
+        let to = target.0 as usize;
+        if to <= at && f.heap.fault() {
+            fail!(f, at, VmError::HeapIntegrity);
+        }
+        if flags & crate::compact::OPT_PAYLOAD_AT_TARGET != 0 {
+            // Widening: `to` (`GetPayload v <- s`, variant 1, slot 0), after the window exit's integrity
+            // check point, its step, the variant guard, `v` = the payload.
+            if f.heap.fault() {
+                fail!(f, to, VmError::HeapIntegrity);
+            }
+            step!(f, to);
+            let Some(x) = found else {
+                f.pc = to;
+                return Err(VmError::CompositeRuntime {
+                    func: func_id,
+                    pc: to as u32,
+                    what: "GetPayload variant tag mismatch",
+                });
+            };
+            f.write(reg(v), x);
+            f.pc = to + 1;
+            return Ok(());
+        }
+        if let Some(x) = found {
+            x.release(f.heap);
+        }
+        f.pc = to;
+        return Ok(());
+    }
+    let at = pc + 5 + o;
+    if flags & crate::compact::OPT_PAYLOAD == 0 {
+        if let Some(x) = found {
+            x.release(f.heap);
+        }
+        f.pc = at;
+        return Ok(());
+    }
+    // `pc + 5 + o`: `GetPayload v <- s` (variant 1, slot 0), after the window exit's integrity check point.
+    if f.heap.fault() {
+        fail!(f, at, VmError::HeapIntegrity);
+    }
+    step!(f, at);
+    let Some(x) = found else {
+        f.pc = at;
+        return Err(VmError::CompositeRuntime {
+            func: func_id,
+            pc: at as u32,
+            what: "GetPayload variant tag mismatch",
+        });
+    };
+    f.write(reg(v), x);
+    f.pc = at + 1;
+    Ok(())
+}
+
+/// The operands of a compiled map match (format 11): `dst` is meaningful only with
+/// [`crate::compact::MM_DST`] in `flags`.
+pub(crate) struct MapMatchOps {
+    pub(crate) map: Reg,
+    pub(crate) key: Reg,
+    pub(crate) dst: Reg,
+    pub(crate) flags: u8,
+    pub(crate) none: u32,
+}
+
+/// A compiled map match (format 11, `Instr::MapMatch` at `pc`), after its own step (charged by the dispatch that
+/// runs it, the simple loop or the general dispatch): `m.get(k)` / `m.remove(k)` and the variant test of its result,
+/// with the map and the key read in place. In order:
+/// - the key register: initialized, and a handle it holds must resolve (the native call's window check of its key
+///   argument); then the integrity check point before the native;
+/// - the map and the key read (an uninitialized register is the controlled fault);
+/// - the catalog member's lookup or removal with every check, charge and error it makes before it allocates its
+///   `Option` result, and the admission of that result, checked and returned without building the object
+///   (`native::map_get_fused` / `map_remove_fused`, shared with the load-time fused match);
+/// - present: the value (an inline scalar) is written to `dst` (or released when there is none) and execution falls
+///   through; absent: execution continues at `none` (a backward target is an integrity check point, as in the simple
+///   loop).
+///
+/// Returns the next pc. The frame's pc is this instruction's on every error (set by the caller before the call).
+#[inline(never)]
+pub(crate) fn map_match(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    func_id: u32,
+    pc: usize,
+    ops: &MapMatchOps,
+) -> Result<usize, VmError> {
+    map_match_inl(f, steps, limits, func_id, pc, ops)
+}
+
+/// The body of [`map_match`] with the removal member's body inlined (`native::map_remove_fused_inl`;
+/// the get member stays out of line), inlined into the extension entry's `ext::map_match_step` (one out-of-line body
+/// instead of three nested calls for a removal).
+#[inline(always)]
+pub(crate) fn map_match_inl(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    func_id: u32,
+    pc: usize,
+    ops: &MapMatchOps,
+) -> Result<usize, VmError> {
+    #[cfg(test)]
+    test_hooks::MAP_MATCHES.with(|n| n.set(n.get() + 1));
+    let p = pc as u32;
+    f.check_window(ops.key, 1, p)?;
+    if f.heap.fault() {
+        return Err(VmError::HeapIntegrity);
+    }
+    let want = crate::compact::opt_want(ops.flags);
+    let found = {
+        let (mv, kv, heap) = f.reg_pair_and_heap(ops.map, ops.key, p)?;
+        let kv = kv.ok_or(VmError::HeapIntegrity)?;
+        if ops.flags & crate::compact::MM_REMOVE != 0 {
+            crate::native::map_remove_fused_inl(heap, steps, limits, mv, kv)
+        } else if let (&Value::Int(k), true) = (kv, get_scalar_on()) {
+            // An `Int` key's get returns the found value by type, out of line
+            // (`native::map_get_int_scalar`: the generic get's checks, charges, errors and admission in its order).
+            crate::native::map_get_int_scalar(heap, steps, limits, mv, k, want)
+                .map(|o| o.map(crate::native::Scalar::into_value))
+        } else {
+            // The get member stays out of line (`map_get_fused`; inlined here it raised the get's own
+            // instructions by about 40 per operation when measured); the removal's body is inlined.
+            crate::native::map_get_fused(
+                heap,
+                steps,
+                limits,
+                mv,
+                kv,
+                crate::native::OptPayload { want },
+                want,
+            )
+        }
+    }
+    .map_err(|e| native_fail_to_vm(e, func_id, p, limits))?;
+    match found {
+        Some(x) => {
+            if ops.flags & crate::compact::MM_DST != 0 {
+                f.write(ops.dst, x);
+            } else {
+                x.release(f.heap);
+            }
+            Ok(pc + 1)
+        }
+        None => {
+            let to = ops.none as usize;
+            if to <= pc && f.heap.fault() {
+                return Err(VmError::HeapIntegrity);
+            }
+            Ok(to)
+        }
+    }
+}
+
+/// Whether the compiled map match's `Int`-key get returns its value by type (always, outside test builds;
+/// the flat-get seam that sends the get to the former lookup also keeps the former path).
+#[inline(always)]
+fn get_scalar_on() -> bool {
+    #[cfg(test)]
+    {
+        !crate::native::GET_SCALAR_OFF.with(std::cell::Cell::get)
+            && !crate::collections::table::GET_FLAT_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
     }
 }
 
@@ -2041,8 +2550,8 @@ fn load_const_ref(f: &mut crate::frame::FrameMut<'_>, dst: Reg, v: &Value) -> Re
 /// instruction's pc with the error.
 #[cold]
 #[inline(never)]
-fn load_int_region<const METERED: bool>(
-    f: &mut crate::frame::FrameMut<'_>,
+fn load_int_region<const METERED: bool, F: crate::frame::WinFrame>(
+    f: &mut F,
     steps: &mut u64,
     limits: &Limits,
     code: &[CInstr],
@@ -2062,7 +2571,7 @@ fn load_int_region<const METERED: bool>(
             }
             #[cfg(test)]
             REGION.with(|r| r.set((r.get().0 + 1, r.get().1)));
-            f.write_int(Reg(u32::from(dst)), i64::from(k));
+            f.w_write_int(Reg(u32::from(dst)), i64::from(k));
             pc += 1;
         }};
     }
@@ -2072,12 +2581,60 @@ fn load_int_region<const METERED: bool>(
     }
 }
 
-/// An inline scalar read by `move_scalar_region`.
+/// An inline scalar read by `move_scalar_region`: one variant per kind of the verifier's scalar-`Move` evidence
+/// ([`pura_bytecode::InlineScalar`]; see [`region_handles`]).
 enum Scalar {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Unit,
 }
+
+impl Scalar {
+    /// The value as a region element, for exactly the kinds of the verifier's evidence; `None` for anything else.
+    #[inline(always)]
+    fn of_value(v: &Value) -> Option<Scalar> {
+        match *v {
+            Value::Int(x) => Some(Scalar::Int(x)),
+            Value::Float(x) => Some(Scalar::Float(x)),
+            Value::Bool(x) => Some(Scalar::Bool(x)),
+            Value::Unit => Some(Scalar::Unit),
+            _ => None,
+        }
+    }
+
+    /// The evidence kind of this element (test builds: the round trip with [`region_handles`]).
+    #[cfg(test)]
+    fn kind(&self) -> pura_bytecode::InlineScalar {
+        match self {
+            Scalar::Int(_) => pura_bytecode::InlineScalar::Int,
+            Scalar::Float(_) => pura_bytecode::InlineScalar::Float,
+            Scalar::Bool(_) => pura_bytecode::InlineScalar::Bool,
+            Scalar::Unit => pura_bytecode::InlineScalar::Unit,
+        }
+    }
+}
+
+/// Every kind of the verifier's scalar-`Move` evidence is a region element. Exhaustive over
+/// [`pura_bytecode::InlineScalar`] with no wildcard: a kind added to the evidence set fails to compile here until
+/// `Scalar::of_value` and `region_element_cold` handle it (a proven element they did not handle would be refused as a
+/// contradiction in the precharged prefix). Returns an element of that kind (the tests' witness).
+const fn region_handles(k: pura_bytecode::InlineScalar) -> Scalar {
+    match k {
+        pura_bytecode::InlineScalar::Int => Scalar::Int(0),
+        pura_bytecode::InlineScalar::Float => Scalar::Float(0.0),
+        pura_bytecode::InlineScalar::Bool => Scalar::Bool(false),
+        pura_bytecode::InlineScalar::Unit => Scalar::Unit,
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < pura_bytecode::InlineScalar::ALL.len() {
+        let _ = region_handles(pura_bytecode::InlineScalar::ALL[i]);
+        i += 1;
+    }
+};
 
 /// A run of consecutive `Move`s of an inline scalar starting at `pc` (a homogeneous region marked at load time; see
 /// `compact::mark_regions`): each is charged, written and advanced individually at its own pc. The source is read
@@ -2087,49 +2644,132 @@ enum Scalar {
 /// failing instruction's pc with the error.
 #[cold]
 #[inline(never)]
-fn move_scalar_region<const METERED: bool>(
-    f: &mut crate::frame::FrameMut<'_>,
+fn move_scalar_region<const METERED: bool, F: crate::frame::WinFrame>(
+    f: &mut F,
     steps: &mut u64,
     limits: &Limits,
     code: &[CInstr],
     mut pc: usize,
+    proven: u16,
 ) -> Result<usize, (usize, VmError)> {
-    // The compact entry at each pc begins with the original instruction at that pc (a `Move2` at `pc` is the
-    // `Move` at `pc` fused with the one at `pc + 1`, whose own entry still holds it). So a `Move2` here runs as
-    // its first part only, the original `Move` at this pc, and the region continues at `pc + 1`.
-    // Unrolled by 2: the same element step twice per loop iteration, so a run of moves takes half the backward
-    // branches. Every element is still read, charged, written and advanced individually in the same order; the region
-    // ends at the first element that is not an inline-scalar move.
-    macro_rules! element {
-        () => {{
-            let Some((dst, src)) = code.get(pc).and_then(crate::compact::move_like) else {
-                return Ok(pc);
-            };
-            let v = match f.read(src, pc as u32) {
-                Ok(&Value::Int(x)) => Scalar::Int(x),
-                Ok(&Value::Float(x)) => Scalar::Float(x),
-                Ok(&Value::Bool(x)) => Scalar::Bool(x),
-                _ => return Ok(pc),
-            };
-            if METERED {
+    // The verifier proved the first `proven` elements scalar `Move`s (load time), so they all execute as
+    // inline-scalar moves: when the finite budget's room covers them, their `proven` steps are charged at once, before
+    // any element moves, and the per-element charge is skipped for exactly those elements (a proven element that
+    // nevertheless fails its read is an integrity violation). Otherwise, and past them, the per-element path runs
+    // unchanged.
+    let mut precharged = 0usize;
+    if METERED && proven > 0 {
+        if let StepPolicy::Finite(budget) = limits.steps {
+            let max = budget.get();
+            let k = u64::from(proven);
+            #[cfg(test)]
+            let allowed = !NO_REGION_PROVEN.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let allowed = true;
+            if allowed && *steps <= max && k <= max - *steps {
+                #[cfg(test)]
+                REGION_PROVEN.with(|c| c.set(c.get() + 1));
+                *steps += k;
+                precharged = usize::from(proven);
+            }
+        }
+    }
+    // The precharged prefix runs in its own loop without any charge test, then the per-element loop
+    // continues. In both, the `Int` case is the inline fast path; `Float`/`Bool` and the end of the run go through
+    // a cold out-of-line step (same reads, same writes, same order).
+    let end = pc + precharged;
+    while pc < end {
+        match region_element::<F>(f, code, pc) {
+            RegionStep::Moved => pc += 1,
+            // A precharged element is verifier-proven scalar: anything else contradicts the evidence.
+            RegionStep::Stop => return Err((pc, VmError::HeapIntegrity)),
+        }
+    }
+    loop {
+        let Some((dst, src)) = code.get(pc).and_then(crate::compact::move_like) else {
+            return Ok(pc);
+        };
+        let int = match f.w_read(src, pc as u32) {
+            Ok(&Value::Int(x)) => Some(x),
+            _ => None,
+        };
+        if METERED {
+            // The charge follows the read's classification, as before: only an inline-scalar move is charged.
+            if int.is_some() || region_is_scalar(f, src, pc) {
                 if let Err(e) = charge_steps(steps, limits, 1) {
                     return Err((pc, e));
                 }
+            } else {
+                return Ok(pc);
             }
-            #[cfg(test)]
-            REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
-            match v {
-                Scalar::Int(x) => f.write_int(dst, x),
-                Scalar::Float(x) => f.write_float(dst, x),
-                Scalar::Bool(x) => f.write_bool(dst, x),
+        }
+        match int {
+            Some(x) => {
+                #[cfg(test)]
+                REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
+                f.w_write_int(dst, x);
+                pc += 1;
             }
-            pc += 1;
-        }};
+            None => match region_element::<F>(f, code, pc) {
+                RegionStep::Moved => pc += 1,
+                RegionStep::Stop => return Ok(pc),
+            },
+        }
     }
-    loop {
-        element!();
-        element!();
+}
+
+/// The outcome of one region element run by [`region_element`].
+enum RegionStep {
+    Moved,
+    Stop,
+}
+
+/// Whether `src` holds an inline scalar (a kind of the verifier's evidence, see [`Scalar::of_value`]).
+#[inline(always)]
+fn region_is_scalar<F: crate::frame::WinFrame>(f: &F, src: Reg, pc: usize) -> bool {
+    f.w_read(src, pc as u32)
+        .is_ok_and(|v| Scalar::of_value(v).is_some())
+}
+
+/// One region element (any inline scalar), out of line for `Float`/`Bool`/`Unit`; `Stop` when the entry is not
+/// `Move`-like or its source is not an inline scalar (nothing is written then).
+#[inline(never)]
+#[cold]
+fn region_element_cold<F: crate::frame::WinFrame>(
+    f: &mut F,
+    dst: Reg,
+    src: Reg,
+    pc: usize,
+) -> RegionStep {
+    let Some(v) = f.w_read(src, pc as u32).ok().and_then(Scalar::of_value) else {
+        return RegionStep::Stop;
+    };
+    #[cfg(test)]
+    REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
+    match v {
+        Scalar::Int(x) => f.w_write_int(dst, x),
+        Scalar::Float(x) => f.w_write_float(dst, x),
+        Scalar::Bool(x) => f.w_write_bool(dst, x),
+        // The dispatch's `Move` of a `Unit` (`move_ref`): the duplicate of `Unit` is `Unit`, written through the
+        // checked view (which releases the destination's previous value exactly as there).
+        Scalar::Unit => f.plain().write(dst, Value::Unit),
     }
+    RegionStep::Moved
+}
+
+/// One region element with the `Int` case inline.
+#[inline(always)]
+fn region_element<F: crate::frame::WinFrame>(f: &mut F, code: &[CInstr], pc: usize) -> RegionStep {
+    let Some((dst, src)) = code.get(pc).and_then(crate::compact::move_like) else {
+        return RegionStep::Stop;
+    };
+    if let Ok(&Value::Int(x)) = f.w_read(src, pc as u32) {
+        #[cfg(test)]
+        REGION.with(|r| r.set((r.get().0, r.get().1 + 1)));
+        f.w_write_int(dst, x);
+        return RegionStep::Moved;
+    }
+    region_element_cold(f, dst, src, pc)
 }
 
 /// One stop of the simple loop at an extension operation. An operation marked as part of a contained loop (see
@@ -2137,6 +2777,7 @@ fn move_scalar_region<const METERED: bool>(
 /// operation runs here alone, on the top frame's view, and the driver re-enters the simple loop after it. Both
 /// continuations run the same operation through the same step function.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn extension_entry<const METERED: bool>(
     state: &mut ExecState,
     limits: &Limits,
@@ -2144,24 +2785,102 @@ fn extension_entry<const METERED: bool>(
     ccode: &[CInstr],
     consts: &[Value],
     func_id: u32,
+    code: &[Instr],
+    sv: ShadowVer<'_>,
 ) -> Result<(), VmError> {
     let (mut f, steps) = state.top_mut_and_steps();
     let pc = f.pc;
     let entry = &ccode[pc];
+    // A self call is run here (it needs the frame stack), not by the operation table.
+    if let Some(call) = self_call_fields(entry) {
+        return self_call_entry::<METERED>(
+            state, limits, step_max, ccode, consts, func_id, code, call, sv,
+        );
+    }
     if matches!(entry, CInstr::Ext { label, .. } if label.in_contained_loop()) {
         #[cfg(test)]
         EXT_STOPS.with(|c| c.set((c.get().0, c.get().1 + 1)));
-        return extension_stretch::<METERED>(state, limits, step_max, ccode, consts, func_id);
+        return extension_stretch::<METERED>(state, limits, step_max, ccode, consts, func_id, code);
     }
     #[cfg(test)]
     EXT_STOPS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     crate::ext::step::<METERED>(&mut f, steps, limits, entry, func_id, pc as u32)
 }
 
+/// The operands of a self call lowered as an extension entry (`compact::lower_fast`): the callee's frame size,
+/// the argument base, the argument count, the return destination and the residue flag.
+#[inline(always)]
+fn self_call_fields(e: &CInstr) -> Option<(u32, u16, u16, u16, bool, u16)> {
+    match *e {
+        CInstr::Ext {
+            label,
+            op,
+            x,
+            a,
+            b,
+            c,
+        } if op == crate::ext::SLOT_SELF_CALL && label.is_self_call() => Some((
+            a.0,
+            (b.0 & 0xffff) as u16,
+            (b.0 >> 16) as u16,
+            c.0 as u16,
+            x != 0,
+            // The function's block bound M (`compact::set_self_call_budget`).
+            (c.0 >> 16) as u16,
+        )),
+        _ => None,
+    }
+}
+
+/// Test-only: whether [`self_call_fields`] takes `e` as a self call (slot dispatch tests).
+#[cfg(test)]
+pub(crate) fn is_self_call_entry_for_test(e: &CInstr) -> bool {
+    self_call_fields(e).is_some()
+}
+
+/// A self call, from [`extension_entry`]: exactly the driver's `CallFast` arm (the instruction's step, then
+/// the argument window's, the caller's pc advanced, then `fast_enter`'s checks and effects in its order), then the
+/// callee runs in [`run_switch_window`]. Shadow builds re-check the arguments where the driver's arm does.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn self_call_entry<const METERED: bool>(
+    state: &mut ExecState,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    func_id: u32,
+    code: &[Instr],
+    (nregs, base, argc, dst, residues, m): (u32, u16, u16, u16, bool, u16),
+    sv: ShadowVer<'_>,
+) -> Result<(), VmError> {
+    let (base, dst) = (Reg(u32::from(base)), Reg(u32::from(dst)));
+    if METERED {
+        charge_finite(&mut state.steps, step_max, 1)?;
+        charge_finite(&mut state.steps, step_max, u64::from(argc))?;
+    }
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    if shadow() {
+        let pc = state.stack.last().expect("a running frame").pc as u32;
+        let proven = check_call_args(state, sv, func_id, pc, FuncIdx(func_id), base, argc)?;
+        assert!(proven, "a self call site without boundary evidence");
+    }
+    #[cfg(test)]
+    {
+        PROVEN.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        INTEGRATED.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        SELF_CALL_ENTRIES.with(|c| c.set(c.get() + 1));
+    }
+    state.stack.last_mut().expect("a running frame").pc += 1;
+    state.fast_enter(FuncIdx(func_id), nregs, dst, base, argc, residues, limits)?;
+    run_switch_window::<METERED>(state, limits, step_max, ccode, consts, code, sv, m)
+}
+
 /// From an extension operation onward: the operation, then the window again on the same frame view, repeated until
 /// the window stops at something that is not an extension operation (returned with the frame's pc). An extension
 /// operation is a leaf of the frame: it runs on the frame's view and has no access to the frame stack.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn extension_stretch<const METERED: bool>(
     state: &mut ExecState,
     limits: &Limits,
@@ -2169,31 +2888,266 @@ fn extension_stretch<const METERED: bool>(
     ccode: &[CInstr],
     consts: &[Value],
     func_id: u32,
+    code: &[Instr],
 ) -> Result<(), VmError> {
-    let (mut f, steps) = state.top_mut_and_steps();
+    // One view for the whole stretch (the frame does not change inside a contained loop).
+    match state.top_view_and_steps() {
+        (crate::frame::TopView::Hot(mut f), steps) => stretch_on::<METERED, _>(
+            &mut f, steps, limits, step_max, ccode, consts, func_id, code,
+        ),
+        (crate::frame::TopView::Big(mut f), steps) => stretch_big::<METERED>(
+            &mut f, steps, limits, step_max, ccode, consts, func_id, code,
+        ),
+    }
+}
+
+/// [`stretch_on`] for frames above `frame::WIN` registers (out of line, as [`run_window_big`]).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stretch_big<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    func_id: u32,
+    code: &[Instr],
+) -> Result<(), VmError> {
+    stretch_on::<METERED, _>(f, steps, limits, step_max, ccode, consts, func_id, code)
+}
+
+/// The body of [`extension_stretch`] on one frame view.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn stretch_on<const METERED: bool, F: crate::frame::WinFrame>(
+    f: &mut F,
+    steps: &mut u64,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    func_id: u32,
+    code: &[Instr],
+) -> Result<(), VmError> {
     loop {
         let pc = f.pc;
-        crate::ext::step::<METERED>(&mut f, steps, limits, &ccode[pc], func_id, pc as u32)?;
+        // A self call ends the stretch (the driver re-enters the window, which hands it to `extension_entry`).
+        if self_call_fields(&ccode[pc]).is_some() {
+            return Ok(());
+        }
+        crate::ext::step_m::<METERED>(
+            &mut f.plain(),
+            steps,
+            limits,
+            step_max,
+            &ccode[pc],
+            func_id,
+            pc as u32,
+        )?;
         // `run_window` performs the latch check at its exits (see its `leave!`).
-        let next = run_window::<METERED>(&mut f, steps, limits, step_max, ccode, consts)?;
+        // The stretch's own instance of the loop (`INWIN`), which runs extension operations itself.
+        let next = run_window::<METERED, F, true>(f, steps, limits, step_max, ccode, consts, code)?;
         if !matches!(next, HotNext::Ext) {
             return Ok(());
         }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Extension operations run from the extension stretch's window (path probe).
+    pub(crate) static EXT_IN_WINDOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// With it set, the stretch's window leaves at every extension operation as before (control seam).
+    pub(crate) static EXT_IN_WINDOW_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the extension stretch's window runs extension operations itself (always, outside test builds).
+#[inline(always)]
+fn ext_in_window_on() -> bool {
+    #[cfg(test)]
+    {
+        !EXT_IN_WINDOW_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fused `Option` matches dispatched by `run_window`'s `OptMatch` arm (path probe).
+    pub(crate) static WINDOW_OPT_MATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test seam: the simple loop on a given checked view (the unit tests of the loop's stops, charges and faults; the
+/// typed view runs the same generic body and is exercised by every program run through [`run_top_window`]).
+#[cfg(test)]
+fn run_window_any<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+) -> Result<HotNext, VmError> {
+    run_window::<METERED, _, false>(f, steps, limits, step_max, ccode, consts, &[])
+}
+
+/// The simple loop for the top frame of `state` (see [`ExecState::top_view_and_steps`]): the typed view for a frame
+/// of at most `frame::WIN` registers, the checked view (counted in tests) for a larger one. Returns the frame's
+/// function, the stop and the frame's pc; `code_of` maps the function to its compact code.
+#[inline(always)]
+fn run_top_window<'c, const METERED: bool>(
+    state: &mut ExecState,
+    limits: &Limits,
+    step_max: u64,
+    mut code_of: impl FnMut(u32) -> &'c [CInstr],
+    consts: &[Value],
+    orig_of: impl Fn(u32) -> &'c [Instr],
+) -> Result<(u32, &'c [CInstr], HotNext, usize), VmError> {
+    let (view, steps) = state.top_view_and_steps();
+    match view {
+        crate::frame::TopView::Hot(mut f) => {
+            let func_id = f.func.0;
+            let ccode = code_of(func_id);
+            let next = run_window::<METERED, _, false>(
+                &mut f,
+                steps,
+                limits,
+                step_max,
+                ccode,
+                consts,
+                orig_of(func_id),
+            )?;
+            Ok((func_id, ccode, next, f.pc))
+        }
+        crate::frame::TopView::Big(mut f) => {
+            let func_id = f.func.0;
+            let ccode = code_of(func_id);
+            let next = run_window_big::<METERED>(
+                &mut f,
+                steps,
+                limits,
+                step_max,
+                ccode,
+                consts,
+                orig_of(func_id),
+            )?;
+            Ok((func_id, ccode, next, f.pc))
+        }
+    }
+}
+
+/// The switch window of a function that calls itself, as its own function
+/// with its own register allocation, entered from [`self_call_entry`] right after a self call is committed (never per
+/// call). Every in-loop switch keeps the function. At its first exit it leaves the top frame at that instruction with
+/// nothing done (its pc stored, after the window's integrity check point), and the driver's loop re-enters the simple
+/// loop's window there, which stops again at once and hands the instruction to its own arm.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_switch_window<const METERED: bool>(
+    state: &mut ExecState,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    orig: &[Instr],
+    sv: ShadowVer<'_>,
+    m: u16,
+) -> Result<(), VmError> {
+    // A frame above `WIN` registers (a self-recursive function with that many registers) is not run here:
+    // nothing is done, and the driver re-enters its own window (the checked instance) at the callee's pc 0. Before this,
+    // the typed-view let-else below failed such a run with `HeapIntegrity`.
+    if state.top_size() > crate::frame::WIN {
+        #[cfg(test)]
+        BIG_FRAME_SKIPS.with(|c| c.set(c.get() + 1));
+        return Ok(());
+    }
+    // The coverage limit of the metered window's blocks: a block starts only with `steps <= lim`, so its at
+    // most M steps fit in the budget. No bound (`PRE_NONE`) or a budget below M: nothing is done here (the driver runs).
+    let lim = if METERED {
+        match step_max.checked_sub(u64::from(m)) {
+            Some(l) if m != crate::compact::PRE_NONE => l,
+            _ => return Ok(()),
+        }
+    } else {
+        0
+    };
+    #[cfg(test)]
+    SWITCH_WINDOW_ENTRIES.with(|c| c.set(c.get() + 1));
+    #[cfg(debug_assertions)]
+    let entry_func = state.top_func_pc().0;
+    // The switch state, built once for the whole window (eager, out of line here).
+    let (_next, _pc) = {
+        let (mut sw, steps) = state.hot_switch(limits);
+        if METERED {
+            // The metered window's counter is this local (a value inside the inlined window, not a pointer
+            // into the run state), written back once here, whatever the result: nothing reads the run state's counter
+            // meanwhile. The plain instance passes the run state's counter as before.
+            let mut cnt = *steps;
+            let r = {
+                // The run state's counter is out of reach while the window runs (see `CounterHeld`).
+                #[allow(unused_variables)]
+                let steps = CounterHeld;
+                run_window_l::<METERED>(
+                    &mut sw, &mut cnt, limits, step_max, ccode, consts, orig, sv, lim,
+                )
+            };
+            *steps = cnt;
+            r?
+        } else {
+            run_window_l::<METERED>(
+                &mut sw, steps, limits, step_max, ccode, consts, orig, sv, lim,
+            )?
+        }
+    };
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        state.top_func_pc(),
+        (entry_func, _pc),
+        "same-function switches keep the top frame's function; the window stored its pc"
+    );
+    Ok(())
+}
+
+/// What the name `steps` denotes inside the metered switch window's block in [`run_switch_window`]: nothing
+/// (a zero-sized marker with no API). The window counts in a local; the run state's counter is unreachable there by
+/// name (a type error), through the run state (mutably borrowed by the switch state and the counter reference), or
+/// through the switch state (it has no counter field). The local is written back once, at the block's single exit.
+struct CounterHeld;
+
+/// The checked instance of the simple loop, for frames above `frame::WIN` registers: out of line, so the driver keeps a
+/// single inlined copy of the loop (the typed one) and its register allocation.
+#[inline(never)]
+fn run_window_big<const METERED: bool>(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    step_max: u64,
+    ccode: &[CInstr],
+    consts: &[Value],
+    orig: &[Instr],
+) -> Result<HotNext, VmError> {
+    #[cfg(test)]
+    WINDOW_BIG.with(|c| c.set(c.get() + 1));
+    run_window::<METERED, _, false>(f, steps, limits, step_max, ccode, consts, orig)
+}
+
 /// The simple instructions of one frame (see [`run_simple`]): runs until the first instruction it does not handle.
 #[inline(always)]
 #[allow(clippy::too_many_lines)]
-fn run_window<const METERED: bool>(
-    f: &mut crate::frame::FrameMut<'_>,
+fn run_window<const METERED: bool, F: crate::frame::WinFrame, const INWIN: bool>(
+    f: &mut F,
     steps: &mut u64,
     limits: &Limits,
     step_max: u64,
     code: &[CInstr],
     consts: &[Value],
+    orig: &[Instr],
 ) -> Result<HotNext, VmError> {
-    let func_id = f.func.0;
+    // No loop-carried function id; the (cold) error and fallback paths read it from the frame record.
     let mut pc = f.pc;
     // Stores the pc into the frame before an error leaves (the failing instruction's pc, as before).
     macro_rules! ok {
@@ -2220,7 +3174,7 @@ fn run_window<const METERED: bool>(
     macro_rules! leave {
         ($next:expr) => {{
             f.pc = pc;
-            if f.heap.fault() {
+            if f.w_fault() {
                 return Err(VmError::HeapIntegrity);
             }
             return Ok($next);
@@ -2231,11 +3185,11 @@ fn run_window<const METERED: bool>(
         ($dst:expr, $src:expr, $pcu:expr) => {{
             let (dst, src, pcu) = ($dst, $src, $pcu);
             charge!();
-            match *ok!(f.read(src, pcu)) {
-                Value::Int(x) => f.write_int(dst, x),
-                Value::Float(x) => f.write_float(dst, x),
-                Value::Bool(x) => f.write_bool(dst, x),
-                _ => ok!(move_ref(f, dst, src, pcu)),
+            match *ok!(f.w_read(src, pcu)) {
+                Value::Int(x) => f.w_write_int(dst, x),
+                Value::Float(x) => f.w_write_float(dst, x),
+                Value::Bool(x) => f.w_write_bool(dst, x),
+                _ => ok!(move_ref(&mut f.plain(), dst, src, pcu)),
             }
             pc += 1;
         }};
@@ -2253,7 +3207,7 @@ fn run_window<const METERED: bool>(
         match *ins {
             CInstr::LoadIntK { dst, k } => {
                 charge!();
-                f.write_int(Reg(u32::from(dst)), i64::from(k));
+                f.w_write_int(Reg(u32::from(dst)), i64::from(k));
                 pc += 1;
                 ins = &code[pc];
             }
@@ -2263,7 +3217,7 @@ fn run_window<const METERED: bool>(
             // advanced individually at its own pc, exactly as at this dispatch; the region ends at the first entry of
             // another kind, which this dispatch then executes.
             CInstr::LoadIntKR { .. } => {
-                match load_int_region::<METERED>(f, steps, limits, code, pc) {
+                match load_int_region::<METERED, F>(f, steps, limits, code, pc) {
                     Ok(end) => pc = end,
                     Err((at, e)) => {
                         pc = at;
@@ -2272,13 +3226,30 @@ fn run_window<const METERED: bool>(
                 }
                 ins = &code[pc];
             }
+            // `LoadConst` of the `Unit` constant (load-time specialization; see `compact::fuse_in`).
+            CInstr::LoadUnit { dst } => {
+                charge!();
+                f.w_write_unit(dst);
+                pc += 1;
+                ins = &code[pc];
+            }
+            // `LoadConst s <- Unit; Move d <- s`, each at its own pc and step.
+            CInstr::LoadUnitMove { s, d } => {
+                charge!();
+                f.w_write_unit(Reg(u32::from(s)));
+                pc += 1;
+                charge!();
+                f.w_write_unit(Reg(u32::from(d)));
+                pc += 1;
+                ins = &code[pc];
+            }
             CInstr::LoadConst { dst, k } => {
                 charge!();
                 match consts[k.0 as usize] {
-                    Value::Int(x) => f.write_int(dst, x),
-                    Value::Float(x) => f.write_float(dst, x),
-                    Value::Bool(x) => f.write_bool(dst, x),
-                    ref v => ok!(load_const_ref(f, dst, v)),
+                    Value::Int(x) => f.w_write_int(dst, x),
+                    Value::Float(x) => f.w_write_float(dst, x),
+                    Value::Bool(x) => f.w_write_bool(dst, x),
+                    ref v => ok!(load_const_ref(&mut f.plain(), dst, v)),
                 }
                 pc += 1;
                 ins = &code[pc];
@@ -2291,8 +3262,8 @@ fn run_window<const METERED: bool>(
             // executes in `move_scalar_region` (out of line, as for `LoadIntK`). When this entry's own `Move` is not an
             // inline-scalar move (a reference, or a read fault), the region does nothing and the `Move` executes here,
             // exactly as an unmarked one.
-            CInstr::MoveR { dst, src } => {
-                match move_scalar_region::<METERED>(f, steps, limits, code, pc) {
+            CInstr::MoveR { dst, src, proven } => {
+                match move_scalar_region::<METERED, F>(f, steps, limits, code, pc, proven) {
                     Ok(end) if end != pc => pc = end,
                     Ok(_) => move_one!(dst, src, pcu),
                     Err((at, e)) => {
@@ -2312,28 +3283,28 @@ fn run_window<const METERED: bool>(
                 k,
             } => {
                 charge!();
-                f.write_int(Reg(u32::from(kreg)), i64::from(k));
+                f.w_write_int(Reg(u32::from(kreg)), i64::from(k));
                 pc += 1;
                 let pcu = pc as u32;
                 charge!();
                 let (av, c, dst) = (
-                    ok!(f.read_int(Reg(u32::from(a)), pcu)),
+                    ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
                     i64::from(k),
                     Reg(u32::from(dst)),
                 );
                 match op {
                     0 => {
                         let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, c)
-                            .map_err(|e| arith_to_vm(e, func_id, pcu)));
-                        f.write_int(dst, r);
+                            .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                        f.w_write_int(dst, r);
                     }
                     1 => {
                         let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Sub, av, c)
-                            .map_err(|e| arith_to_vm(e, func_id, pcu)));
-                        f.write_int(dst, r);
+                            .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                        f.w_write_int(dst, r);
                     }
-                    2 => f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, c)),
-                    _ => f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, c)),
+                    2 => f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, c)),
+                    _ => f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, c)),
                 }
                 pc += 1;
                 ins = &code[pc];
@@ -2347,18 +3318,18 @@ fn run_window<const METERED: bool>(
                 target,
             } => {
                 charge!();
-                f.write_int(Reg(u32::from(kreg)), i64::from(k));
+                f.w_write_int(Reg(u32::from(kreg)), i64::from(k));
                 pc += 1;
                 let pcu = pc as u32;
                 charge!();
-                let av = ok!(f.read_int(Reg(u32::from(a)), pcu));
+                let av = ok!(f.w_read_int(Reg(u32::from(a)), pcu));
                 let op = if le {
                     pura_bytecode::CmpOp::Le
                 } else {
                     pura_bytecode::CmpOp::Lt
                 };
                 let c = ops::int_cmp(op, av, i64::from(k));
-                f.write_bool(Reg(u32::from(dst)), c);
+                f.w_write_bool(Reg(u32::from(dst)), c);
                 pc += 1;
                 let pcu = pc as u32;
                 charge!();
@@ -2366,8 +3337,9 @@ fn run_window<const METERED: bool>(
                     pc += 1;
                 } else {
                     pc = target as usize;
-                    // Integrity check point at a backward jump (only the taken arm can go backward).
-                    if pc <= pcu as usize && f.heap.fault() {
+                    // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                    // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target <= pcu && f.w_fault() {
                         f.pc = pcu as usize;
                         return Err(VmError::HeapIntegrity);
                     }
@@ -2383,8 +3355,8 @@ fn run_window<const METERED: bool>(
             } => {
                 charge!();
                 let (av, bv) = (
-                    ok!(f.read_int(Reg(u32::from(a)), pcu)),
-                    ok!(f.read_int(Reg(u32::from(b)), pcu)),
+                    ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                    ok!(f.w_read_int(Reg(u32::from(b)), pcu)),
                 );
                 let op = if le {
                     pura_bytecode::CmpOp::Le
@@ -2392,7 +3364,7 @@ fn run_window<const METERED: bool>(
                     pura_bytecode::CmpOp::Lt
                 };
                 let c = ops::int_cmp(op, av, bv);
-                f.write_bool(Reg(u32::from(dst)), c);
+                f.w_write_bool(Reg(u32::from(dst)), c);
                 pc += 1;
                 let pcu = pc as u32;
                 charge!();
@@ -2400,8 +3372,141 @@ fn run_window<const METERED: bool>(
                     pc += 1;
                 } else {
                     pc = target as usize;
-                    // Integrity check point at a backward jump (only the taken arm can go backward).
-                    if pc <= pcu as usize && f.heap.fault() {
+                    // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                    // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target <= pcu && f.w_fault() {
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
+                }
+                ins = &code[pc];
+            }
+            // Loop latch: `IntAdd` (charge, reads, overflow error at its pc, write), then the `Jump` part (charge at
+            // `pc + 1`, backward-jump integrity check point at its pc), as the two arms run them.
+            CInstr::IntAddJ { dst, a, b, target } => {
+                charge!();
+                #[cfg(test)]
+                SUPERINSTRUCTION_HITS.with(|c| {
+                    let mut h = c.get();
+                    h[0] += 1;
+                    c.set(h);
+                });
+                let (av, bv) = (
+                    ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                    ok!(f.w_read_int(Reg(u32::from(b)), pcu)),
+                );
+                let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, bv)
+                    .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                f.w_write_int(Reg(u32::from(dst)), r);
+                pc += 1;
+                // Both instances take the jump here. The `Jump` part's own charge comes first, at `pc + 1`
+                // (metered only; a refusal stores that pc, as the `Jump` arm's), then its backward-jump integrity check
+                // point at that pc.
+                charge!();
+                let jpc = pc;
+                pc = target as usize;
+                if pc <= jpc && f.w_fault() {
+                    f.pc = jpc;
+                    return Err(VmError::HeapIntegrity);
+                }
+                ins = &code[pc];
+            }
+            CInstr::IntCmpGeKJf {
+                ge,
+                dst,
+                a,
+                kreg,
+                k,
+                target,
+            } => {
+                charge!();
+                f.w_write_int(Reg(u32::from(kreg)), i64::from(k));
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                let av = ok!(f.w_read_int(Reg(u32::from(a)), pcu));
+                let op = if ge {
+                    pura_bytecode::CmpOp::Ge
+                } else {
+                    pura_bytecode::CmpOp::Gt
+                };
+                let c = ops::int_cmp(op, av, i64::from(k));
+                f.w_write_bool(Reg(u32::from(dst)), c);
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                if c {
+                    pc += 1;
+                } else {
+                    pc = target as usize;
+                    // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                    // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target <= pcu && f.w_fault() {
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
+                }
+                ins = &code[pc];
+            }
+            CInstr::IntCmpGeJf {
+                ge,
+                dst,
+                a,
+                b,
+                target,
+            } => {
+                charge!();
+                let (av, bv) = (
+                    ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                    ok!(f.w_read_int(Reg(u32::from(b)), pcu)),
+                );
+                let op = if ge {
+                    pura_bytecode::CmpOp::Ge
+                } else {
+                    pura_bytecode::CmpOp::Gt
+                };
+                let c = ops::int_cmp(op, av, bv);
+                f.w_write_bool(Reg(u32::from(dst)), c);
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                if c {
+                    pc += 1;
+                } else {
+                    pc = target as usize;
+                    // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                    // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target <= pcu && f.w_fault() {
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
+                }
+                ins = &code[pc];
+            }
+            CInstr::FloatCmpJf {
+                op,
+                dst,
+                a,
+                b,
+                target,
+            } => {
+                charge!();
+                let (av, bv) = (
+                    ok!(f.w_read_float(Reg(u32::from(a)), pcu)),
+                    ok!(f.w_read_float(Reg(u32::from(b)), pcu)),
+                );
+                let c = ops::float_cmp(op, av, bv);
+                f.w_write_bool(Reg(u32::from(dst)), c);
+                pc += 1;
+                let pcu = pc as u32;
+                charge!();
+                if c {
+                    pc += 1;
+                } else {
+                    pc = target as usize;
+                    // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                    // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target <= pcu && f.w_fault() {
                         f.pc = pcu as usize;
                         return Err(VmError::HeapIntegrity);
                     }
@@ -2413,11 +3518,11 @@ fn run_window<const METERED: bool>(
                     let pcu = pc as u32;
                     let (dst, src) = (Reg(u32::from(dst)), Reg(u32::from(src)));
                     charge!();
-                    match *ok!(f.read(src, pcu)) {
-                        Value::Int(x) => f.write_int(dst, x),
-                        Value::Float(x) => f.write_float(dst, x),
-                        Value::Bool(x) => f.write_bool(dst, x),
-                        _ => ok!(move_ref(f, dst, src, pcu)),
+                    match *ok!(f.w_read(src, pcu)) {
+                        Value::Int(x) => f.w_write_int(dst, x),
+                        Value::Float(x) => f.w_write_float(dst, x),
+                        Value::Bool(x) => f.w_write_bool(dst, x),
+                        _ => ok!(move_ref(&mut f.plain(), dst, src, pcu)),
                     }
                     pc += 1;
                 }
@@ -2425,9 +3530,9 @@ fn run_window<const METERED: bool>(
             }
             CInstr::IntArith { op, dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
-                let r = ok!(ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, func_id, pcu)));
-                f.write_int(dst, r);
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                let r = ok!(ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                f.w_write_int(dst, r);
                 pc += 1;
                 ins = &code[pc];
             }
@@ -2435,90 +3540,112 @@ fn run_window<const METERED: bool>(
             // implementation; the compiler removes the operator sub-dispatch). Same reads, errors, charge and write.
             CInstr::IntAdd { dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
                 let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, bv)
-                    .map_err(|e| arith_to_vm(e, func_id, pcu)));
-                f.write_int(dst, r);
+                    .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                f.w_write_int(dst, r);
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::IntSub { dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
                 let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Sub, av, bv)
-                    .map_err(|e| arith_to_vm(e, func_id, pcu)));
-                f.write_int(dst, r);
+                    .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                f.w_write_int(dst, r);
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::IntLt { dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
-                f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, bv));
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, bv));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::IntLe { dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
-                f.write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, bv));
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, bv));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::FloatArith { op, dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_float(a, pcu)), ok!(f.read_float(b, pcu)));
-                f.write_float(dst, ops::float_arith(op, av, bv));
+                let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                f.w_write_float(dst, ops::float_arith(op, av, bv));
+                pc += 1;
+                ins = &code[pc];
+            }
+            CInstr::FloatAdd { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                f.w_write_float(dst, av + bv);
+                pc += 1;
+                ins = &code[pc];
+            }
+            CInstr::FloatSub { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                f.w_write_float(dst, av - bv);
+                pc += 1;
+                ins = &code[pc];
+            }
+            CInstr::FloatMul { dst, a, b } => {
+                charge!();
+                let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                f.w_write_float(dst, av * bv);
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::NegInt { dst, a } => {
                 charge!();
-                let av = ok!(f.read_int(a, pcu));
-                let r = ok!(ops::int_neg(av).map_err(|e| arith_to_vm(e, func_id, pcu)));
-                f.write_int(dst, r);
+                let av = ok!(f.w_read_int(a, pcu));
+                let r = ok!(ops::int_neg(av).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                f.w_write_int(dst, r);
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::NegFloat { dst, a } => {
                 charge!();
-                let av = ok!(f.read_float(a, pcu));
-                f.write_float(dst, ops::float_neg(av));
+                let av = ok!(f.w_read_float(a, pcu));
+                f.w_write_float(dst, ops::float_neg(av));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::Not { dst, a } => {
                 charge!();
-                let av = ok!(f.read_bool(a, pcu));
-                f.write_bool(dst, !av);
+                let av = ok!(f.w_read_bool(a, pcu));
+                f.w_write_bool(dst, !av);
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::IntCmp { op, dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_int(a, pcu)), ok!(f.read_int(b, pcu)));
-                f.write_bool(dst, ops::int_cmp(op, av, bv));
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                f.w_write_bool(dst, ops::int_cmp(op, av, bv));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::FloatCmp { op, dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_float(a, pcu)), ok!(f.read_float(b, pcu)));
-                f.write_bool(dst, ops::float_cmp(op, av, bv));
+                let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                f.w_write_bool(dst, ops::float_cmp(op, av, bv));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::BoolEq { ne, dst, a, b } => {
                 charge!();
-                let (av, bv) = (ok!(f.read_bool(a, pcu)), ok!(f.read_bool(b, pcu)));
-                f.write_bool(dst, eq_ne(av == bv, ne));
+                let (av, bv) = (ok!(f.w_read_bool(a, pcu)), ok!(f.w_read_bool(b, pcu)));
+                f.w_write_bool(dst, eq_ne(av == bv, ne));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::Jump { target } => {
                 charge!();
                 pc = target.0 as usize;
-                if pc <= pcu as usize && f.heap.fault() {
+                // The comparison is made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                if target.0 <= pcu && f.w_fault() {
                     // Integrity check point at a backward jump: no loop runs on after a latched fault.
                     f.pc = pcu as usize;
                     return Err(VmError::HeapIntegrity);
@@ -2533,7 +3660,8 @@ fn run_window<const METERED: bool>(
                 field_idx,
             } => {
                 charge!();
-                ok!(get_field(f, dst, src, field_idx, func_id, pcu));
+                let fid = f.func.0;
+                ok!(get_field(&mut f.plain(), dst, src, field_idx, fid, pcu));
                 pc += 1;
                 ins = &code[pc];
             }
@@ -2543,19 +3671,29 @@ fn run_window<const METERED: bool>(
                 value,
             } => {
                 charge!();
-                ok!(set_field(f, target, field_idx, value, func_id, pcu, limits));
+                let fid = f.func.0;
+                ok!(set_field(
+                    &mut f.plain(),
+                    target,
+                    field_idx,
+                    value,
+                    fid,
+                    pcu,
+                    limits
+                ));
                 pc += 1;
                 ins = &code[pc];
             }
             CInstr::JumpIfFalse { cond, target } => {
                 charge!();
-                let c = ok!(f.read_bool(cond, pcu));
+                let c = ok!(f.w_read_bool(cond, pcu));
                 if c {
                     pc += 1;
                 } else {
                     pc = target.0 as usize;
-                    // Integrity check point at a backward jump (only the taken arm can go backward).
-                    if pc <= pcu as usize && f.heap.fault() {
+                    // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                    // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target.0 <= pcu && f.w_fault() {
                         f.pc = pcu as usize;
                         return Err(VmError::HeapIntegrity);
                     }
@@ -2577,17 +3715,1313 @@ fn run_window<const METERED: bool>(
             CInstr::ReturnFast { .. } => {
                 leave!(HotNext::ReturnFast)
             }
-            CInstr::Return { .. } if f.tenv().is_none() => {
+            CInstr::Return { .. } if f.w_no_tenv() => {
                 leave!(HotNext::Return)
             }
             // The extension tier runs out of the window (the window's machine code makes no call into it).
+            // `GetUpval`
+            // runs from the window through the same step function as the extension tier (same charge, counters, pc
+            // update and errors), after the same integrity check point as a window exit, without leaving the window.
+            CInstr::Ext { op, .. } if op == crate::ext::SLOT_GET_UPVAL => {
+                f.pc = pc;
+                if f.w_fault() {
+                    return Err(VmError::HeapIntegrity);
+                }
+                // The operation itself, without the extension table: the same step charge, then the same
+                // general-dispatch body (`get_upval`), whose errors and pc are those of `ext::step`.
+                let CInstr::Ext { a, b, .. } = *ins else {
+                    return Err(VmError::HeapIntegrity);
+                };
+                if METERED {
+                    charge_steps(steps, limits, 1)?;
+                }
+                #[cfg(test)]
+                crate::ext::count_in_window(ins, false);
+                let idx = u16::try_from(b.0).map_err(|_| VmError::HeapIntegrity)?;
+                // An open upvalue with a scalar content is read and written in the window (same steps,
+                // same value, same register effect); every other case runs the unchanged general body.
+                let fast = f.w_open_upval_scalar(usize::from(idx));
+                #[cfg(test)]
+                if fast.is_some() {
+                    WIN_UPVAL_FAST.with(|c| c.set(c.get() + 1));
+                }
+                match fast {
+                    Some(crate::frame::UpScalar::Int(x)) => f.w_write_int(a, x),
+                    Some(crate::frame::UpScalar::Float(x)) => f.w_write_float(a, x),
+                    Some(crate::frame::UpScalar::Bool(x)) => f.w_write_bool(a, x),
+                    None => {
+                        let fid = f.func.0;
+                        get_upval(&mut f.plain(), a, idx, fid, pc as u32)?
+                    }
+                }
+                #[cfg(test)]
+                crate::ext::count_in_window(ins, true);
+                #[cfg(test)]
+                WIN_UPVAL.with(|c| c.set(c.get() + 1));
+                pc += 1;
+                ins = &code[pc];
+            }
+            // In the extension stretch's instance of this loop only (`INWIN`: a contained loop, entered from
+            // `extension_stretch`), an extension operation other than the self call runs from the window, out of line,
+            // through the same step function `stretch_on` calls (its step charge, counters, operation, pc update and
+            // errors), after the same integrity check point as a window exit; the window then continues at the pc the
+            // operation set, as `stretch_on` re-enters it. Every other instance compiles without this arm.
+            CInstr::Ext { .. }
+                if INWIN && self_call_fields(ins).is_none() && ext_in_window_on() =>
+            {
+                f.pc = pc;
+                if f.w_fault() {
+                    return Err(VmError::HeapIntegrity);
+                }
+                // The step function itself (inlined here), not an out-of-line wrapper.
+                #[cfg(test)]
+                EXT_IN_WINDOW.with(|c| c.set(c.get() + 1));
+                let fid = f.func.0;
+                crate::ext::step_m::<METERED>(
+                    &mut f.plain(),
+                    steps,
+                    limits,
+                    step_max,
+                    ins,
+                    fid,
+                    pc as u32,
+                )?;
+                pc = f.pc;
+                ins = &code[pc];
+            }
             CInstr::Ext { .. } => leave!(HotNext::Ext),
             // A load-time-resolved `NewRecord` leaves the window (with the integrity check point of every window exit);
             // the driver charges the same one step as the general dispatch, and its helper decodes the entry and performs
             // the general path's steps (out of line: the arm adds no state to this loop).
             CInstr::NewRecK { .. } => leave!(HotNext::NewRec),
-            CInstr::Return { .. } | CInstr::General => {
-                leave!(HotNext::General)
+            // A fused `Option` match leaves toward its own driver arm (the general dispatch is not involved).
+            // The fused `Option` match runs inside the loop (no exit to the driver or
+            // the stretch): the `CallNativeT`'s own step, then the unchanged body on the checked view; the body sets
+            // the frame's pc (the branch taken, or the failing instruction's pc on an error).
+            CInstr::OptMatch { .. } => {
+                charge!();
+                #[cfg(test)]
+                WINDOW_OPT_MATCHES.with(|c| c.set(c.get() + 1));
+                f.pc = pc;
+                let fid = f.func.0;
+                opt_match_on::<METERED>(
+                    &mut f.plain(),
+                    steps,
+                    limits,
+                    code,
+                    orig,
+                    fid,
+                    pc,
+                    step_max,
+                )?;
+                pc = f.pc;
+                ins = &code[pc];
+            }
+            CInstr::Return { .. } | CInstr::General => leave!(HotNext::General),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls and returns switched inside the loop (path probe).
+    pub(crate) static IN_LOOP_SWITCHES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Entries into the switch window (functions with a proven self call; path probe).
+    pub(crate) static SWITCH_WINDOW_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Self calls committed by `self_call_entry` (path probe).
+    pub(crate) static SELF_CALL_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Covered blocks started in the metered switch window, and errors inside one (path probes).
+    pub(crate) static PRECHARGED_BLOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static PRECHARGED_BLOCK_ERRORS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Switched self calls that entered the callee's first block through the fused per-frame-class charge.
+    pub(crate) static FUSED_SELF_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Switched self calls of the metered window that took the frame head instead (room below K, or K = 0).
+    pub(crate) static HEAD_SELF_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// With it set, the fused entry is never taken (control seam: today's path at every self call).
+    pub(crate) static FUSED_SELF_CALL_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Switch-window entries skipped because the frame exceeds `WIN` registers (path probe).
+    pub(crate) static BIG_FRAME_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Shadow re-checks run inside the switch window (calls, returns; path probe).
+    pub(crate) static SHADOW_CHECKS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Switch-window `Move`s of a heap-object source (direct `move_ref`) and of the remaining kinds (the cold
+    /// general move, through a `HotFrame` reborrowed from the `SwFrame`; path probes).
+    pub(crate) static WINDOW_OBJECT_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static WINDOW_GENERAL_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An eligible `CallFast` switched in the loop, the driver's `CallFast` arm in its order (charges, then
+/// `fast_enter`'s checks after the caller's pc advance), for a call `HotSwitch::call_eligible` admits; `Ok(None)` with
+/// nothing done otherwise. The switch state ([`crate::frame::HotSwitch`]) is built here from the run's state, only at
+/// the moment of the switch (the window's entry builds none). Shadow mode is not eligible (the driver's arm runs it).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn switch_call_fast<const METERED: bool>(
+    sw: &mut crate::frame::HotSwitch<'_>,
+    steps: &mut u64,
+    step_max: u64,
+    limits: &Limits,
+    func: FuncIdx,
+    nregs: u32,
+    base: u16,
+    argc: u16,
+    dst: u16,
+    residues: bool,
+    sv: ShadowVer<'_>,
+    pcu: u32,
+    pend: u64,
+) -> Result<Option<usize>, VmError> {
+    let (base, dst) = (Reg(u32::from(base)), Reg(u32::from(dst)));
+    // Only a self call switches in the loop (the code stays the same); any other leaves, nothing done.
+    // The eligibility test (the top frame's function included) returns the commit's plan.
+    let Some(plan) = sw.call_plan(func, nregs, base, residues) else {
+        // Not switched: the block's pending steps (the instructions before the call), nothing else.
+        if METERED {
+            *steps += pend;
+        }
+        return Ok(None);
+    };
+    if METERED {
+        // Covered by the block's coverage test: the block's pending steps, then the call's 1 + argc.
+        let n = pend + 1 + u64::from(argc);
+        debug_assert!(*steps <= step_max && n <= step_max - *steps);
+        *steps += n;
+    }
+    // The driver arm's shadow re-check, at the same point (after the charges, before the pc advance).
+    // On the switch state's read-only top frame (the same checks as `check_call_args`).
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    if shadow() {
+        let proven = check_call_args_on(sw.top_ref(), sv, func.0, pcu, func, base, argc)?;
+        assert!(proven, "a self call site without boundary evidence");
+        #[cfg(test)]
+        SHADOW_CHECKS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+    #[cfg(not(any(debug_assertions, feature = "shadow-evidence")))]
+    let _ = (sv, pcu);
+    #[cfg(test)]
+    {
+        PROVEN.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        INTEGRATED.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        IN_LOOP_SWITCHES.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+    // The callee's base, handed to the window's head.
+    // The commit has no failure path (the plan admitted the call's limits).
+    let _ = limits;
+    Ok(Some(sw.call_commit_base(plan, func, nregs, dst, base)))
+}
+
+/// Whether the fused self-call entry may be taken (always, outside test builds).
+#[inline(always)]
+fn fused_self_call_on() -> bool {
+    #[cfg(test)]
+    {
+        !FUSED_SELF_CALL_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+/// [`switch_call_fast`] for the metered window's self-call arm, returning the callee's base on a switch
+/// (`None`: not switched, nothing done but the block's pending steps, which the arm already added). The same order:
+/// eligibility, the call's 1 + argc, the shadow re-check, the commit.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn switch_self_call<const METERED: bool>(
+    sw: &mut crate::frame::HotSwitch<'_>,
+    steps: &mut u64,
+    step_max: u64,
+    limits: &Limits,
+    func: FuncIdx,
+    nregs: u32,
+    base: u16,
+    argc: u16,
+    dst: u16,
+    residues: bool,
+    sv: ShadowVer<'_>,
+    pcu: u32,
+) -> Result<Option<usize>, VmError> {
+    let (base, dst) = (Reg(u32::from(base)), Reg(u32::from(dst)));
+    let Some(plan) = sw.call_plan(func, nregs, base, residues) else {
+        return Ok(None);
+    };
+    if METERED {
+        let n = 1 + u64::from(argc);
+        debug_assert!(*steps <= step_max && n <= step_max - *steps);
+        *steps += n;
+    }
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    if shadow() {
+        let proven = check_call_args_on(sw.top_ref(), sv, func.0, pcu, func, base, argc)?;
+        assert!(proven, "a self call site without boundary evidence");
+        #[cfg(test)]
+        SHADOW_CHECKS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+    #[cfg(not(any(debug_assertions, feature = "shadow-evidence")))]
+    let _ = (sv, pcu);
+    #[cfg(test)]
+    {
+        PROVEN.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        INTEGRATED.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        IN_LOOP_SWITCHES.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+    // The commit has no failure path (the plan admitted the call's limits).
+    let _ = limits;
+    Ok(Some(sw.call_commit_base(plan, func, nregs, dst, base)))
+}
+
+/// An eligible `ReturnFast` switched in the loop, the driver's `ReturnFast` arm in its order (eligibility,
+/// charge, `fast_return`) for the common case `HotSwitch::return_eligible` admits; `Ok(None)` with nothing done
+/// otherwise. The switch state is built here, only at the moment of the switch.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn switch_return_fast<const METERED: bool>(
+    sw: &mut crate::frame::HotSwitch<'_>,
+    steps: &mut u64,
+    step_max: u64,
+    src: Option<Reg>,
+    refs: bool,
+    sv: ShadowVer<'_>,
+    pcu: u32,
+    pend: u64,
+) -> Result<Option<(usize, usize, usize)>, VmError> {
+    let Some(r) = src else {
+        // Not switched: the block's pending steps only (the switch state holds the counter).
+        if METERED {
+            *steps += pend;
+        }
+        return Ok(None);
+    };
+    // The eligibility test returns the commit's plan.
+    let plan = if refs { None } else { sw.return_plan(r) };
+    let Some(plan) = plan else {
+        if METERED {
+            *steps += pend;
+        }
+        return Ok(None);
+    };
+    if METERED {
+        // Covered: the block's pending steps, then the return's step.
+        debug_assert!(*steps <= step_max && pend < step_max - *steps);
+        *steps += pend + 1;
+    }
+    // The driver arm's shadow re-check, at the same point (after the charge, before the return's effects).
+    // On the switch state's read-only top frame (the same checks as `check_return`).
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    if shadow() {
+        let callee = sw.top_func_pc().0;
+        let proven = check_return_on(sw.top_ref(), sv, callee, pcu, src)?;
+        assert!(proven, "a ReturnFast site without boundary evidence");
+        #[cfg(test)]
+        SHADOW_CHECKS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+    #[cfg(not(any(debug_assertions, feature = "shadow-evidence")))]
+    let _ = (sv, pcu);
+    #[cfg(test)]
+    {
+        PROVEN.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        INTEGRATED.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        IN_LOOP_SWITCHES.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+    // `return_plan` admitted only a caller of the callee's function.
+    // The caller's position (base and size from the plan, its resume pc), handed to the window's head.
+    let pos = plan.caller_pos();
+    sw.return_commit::<METERED>(plan);
+    Ok(Some(pos))
+}
+
+/// The switch window's general `Move` (every case [`crate::frame::HotFrame::sw_move_scalar`] does not take),
+/// out of line and cold: exactly the window's former inline body (the read with its error, the typed writes, `move_ref`).
+#[cold]
+#[inline(never)]
+fn sw_move_general<F: crate::frame::WinFrame>(
+    f: &mut F,
+    dst: Reg,
+    src: Reg,
+    pcu: u32,
+) -> Result<(), VmError> {
+    match *f.w_read(src, pcu)? {
+        Value::Int(x) => f.w_write_int(dst, x),
+        Value::Float(x) => f.w_write_float(dst, x),
+        Value::Bool(x) => f.w_write_bool(dst, x),
+        _ => move_ref(&mut f.plain(), dst, src, pcu)?,
+    }
+    Ok(())
+}
+
+/// The body of [`run_window`] for the typed top frame, with in-loop switches (lazy switch state).
+/// Returns the exit and the pc stored on the top frame.
+#[inline(always)]
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
+fn run_window_l<'c, const METERED: bool>(
+    sw: &mut crate::frame::HotSwitch<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    step_max: u64,
+    code: &'c [CInstr],
+    consts: &[Value],
+    orig: &'c [Instr],
+    sv: ShadowVer<'_>,
+    lim: u64,
+) -> Result<(HotNext, usize), VmError> {
+    use crate::frame::WinFrame as _;
+    // The top frame's (base, size, pc): read from the record at the entry, then handed over by each switch.
+    let mut pos: (usize, usize, usize) = sw.top_pos();
+    // The frame's view, its code and its pc are re-derived together at the head of the outer loop, after
+    // every in-loop switch: the dispatch loop below carries only `pc` and `ins` (no arm reassigns the code or the view).
+    // The code is the same for the whole loop (every in-loop switch keeps the function).
+    'frame: loop {
+        // Best2's view of the top frame (the same derivation as the entry's). After an in-loop switch the
+        // new top frame is a typed one (eligibility requires at most `WIN` registers).
+        // The view of the top frame, from the switch state built at the window's entry (the entry's frame
+        // has at most `WIN` registers, checked in `run_switch_window`; a switch keeps the function, and call and return
+        // eligibility require at most `WIN` registers of the new top frame).
+        // ': the view stays in its own place (`fv`, as before) and `f` points at it; the fused self-call entry
+        // rebuilds it there and re-points `f`.
+        // From the position the last switch (or the window's entry) handed over, not reloaded from the record.
+        let mut fv = sw.sw_view_at(pos.0, pos.1);
+        let mut f = &mut fv;
+        // No loop-carried function id; the (cold) error and fallback paths read it from the frame record.
+        // The pc comes from the frame record (the entry's, the callee's 0, or the caller's advanced pc).
+        // The same value, handed over with the position (the record holds it: checked in debug builds).
+        debug_assert_eq!(f.pc, pos.2);
+        let mut pc = pos.2;
+        // The start of the current block. Its steps are added at its end (`endb!`), before an
+        // instruction that charges itself or leaves (`pend!(0)`), or on an error (`pend!(1)`: through the failing
+        // instruction's step). Every block starts after the coverage test (`block!`), so they always fit the budget.
+        // Kept as `t = steps - block start` (wrapping; `t + pc` is the counter through `pc - 1`).
+        let mut t: u64 = 0;
+        macro_rules! pend {
+            ($x:expr) => {
+                if METERED {
+                    let s = t.wrapping_add((pc + $x) as u64);
+                    debug_assert!(s <= step_max);
+                    *steps = s;
+                }
+            };
+        }
+        // The block ends with the instruction whose last part is at `pc` (a branch or a jump): its steps included.
+        macro_rules! endb {
+            () => {
+                if METERED {
+                    let s = t.wrapping_add((pc + 1) as u64);
+                    debug_assert!(s <= step_max);
+                    *steps = s;
+                }
+            };
+        }
+        // A new block at `pc`: the coverage test; if the budget may not cover M more steps, the window leaves here with
+        // nothing done (no latch check: the driver's window runs on from this pc with the same check points).
+        macro_rules! block {
+            () => {
+                if METERED {
+                    if *steps > lim {
+                        f.pc = pc;
+                        return Ok((HotNext::General, pc));
+                    }
+                    t = (*steps).wrapping_sub(pc as u64);
+                    #[cfg(test)]
+                    PRECHARGED_BLOCKS.with(|c| c.set(c.get() + 1));
+                }
+            };
+        }
+        // Stores the pc into the frame before an error leaves (the failing instruction's pc, as before), after the
+        // block's steps through the failing instruction's.
+        macro_rules! ok {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        pend!(1);
+                        #[cfg(test)]
+                        if METERED {
+                            PRECHARGED_BLOCK_ERRORS.with(|c| c.set(c.get() + 1));
+                        }
+                        f.pc = pc;
+                        return Err(e);
+                    }
+                }
+            };
+        }
+        // The exact forms (an instruction that charges itself, after `pend!(0)`).
+        macro_rules! xok {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        f.pc = pc;
+                        return Err(e);
+                    }
+                }
+            };
+        }
+        // Inside a covered block an arm carries no charge.
+        macro_rules! charge {
+            () => {};
+        }
+        macro_rules! xcharge {
+            () => {
+                if METERED {
+                    xok!(charge_finite(steps, step_max, 1));
+                }
+            };
+        }
+        // Leaves the window at `pc` toward `next`. Integrity check point: every instruction that leaves the simple loop —
+        // calls, returns, natives (output), cleanup, allocation — starts after a latch check, so no effect follows a
+        // latched fault. The check precedes the exit's discriminant, so the discriminant is not live across it.
+        macro_rules! leave {
+            ($next:expr) => {{
+                pend!(0);
+                f.pc = pc;
+                if f.w_fault() {
+                    return Err(VmError::HeapIntegrity);
+                }
+                return Ok(($next, pc));
+            }};
+        }
+        // One `Move` at the dispatch: charge, read (its fault), then the inline-scalar write or the reference move.
+        macro_rules! move_one {
+            ($dst:expr, $src:expr, $pcu:expr) => {{
+                let (dst, src, pcu) = ($dst, $src, $pcu);
+                charge!();
+                // An inline scalar into a destination that owns nothing is one slot store.
+                if !f.sw_move_scalar(dst, src) {
+                    // A heap-object source: the reference move (one out-of-line call).
+                    if f.sw_src_is_obj(src) {
+                        #[cfg(test)]
+                        WINDOW_OBJECT_MOVES.with(|c| c.set(c.get() + 1));
+                        ok!(move_ref(&mut f.plain(), dst, src, pcu));
+                    } else {
+                        // The remaining kinds, out of line (same body, same errors).
+                        #[cfg(test)]
+                        WINDOW_GENERAL_MOVES.with(|c| c.set(c.get() + 1));
+                        ok!(sw_move_general(&mut f.hot(), dst, src, pcu));
+                    }
+                }
+                pc += 1;
+            }};
+        }
+        macro_rules! xmove_one {
+            ($dst:expr, $src:expr, $pcu:expr) => {{
+                let (dst, src, pcu) = ($dst, $src, $pcu);
+                xcharge!();
+                match *xok!(f.w_read(src, pcu)) {
+                    Value::Int(x) => f.w_write_int(dst, x),
+                    Value::Float(x) => f.w_write_float(dst, x),
+                    Value::Bool(x) => f.w_write_bool(dst, x),
+                    _ => xok!(move_ref(&mut f.plain(), dst, src, pcu)),
+                }
+                pc += 1;
+            }};
+        }
+        // The block at the frame's pc (the window's entry, or after an in-loop switch).
+        block!();
+        // Dispatch shape: each continuing arm fetches the next instruction itself (`ins = &code[pc]`, bounds-checked) at
+        // its end, so no shared "check + fetch" block precedes the dispatch and the loop head is the table jump alone.
+        // `ins` is a reference, so each arm loads only its own operand fields (copying the whole entry at the fetch
+        // executed more instructions when measured on the development host). The fetch comes after all of the arm's
+        // effects, so the semantics are those of a single fetch at the loop head. An arm that leaves the loop fetches
+        // nothing and stores the pc first: toward the driver through `leave!`, with an error through `ok!`, or at a
+        // backward jump's integrity check point.
+        let mut ins: &CInstr = &code[pc];
+        loop {
+            let pcu = pc as u32;
+            match *ins {
+                CInstr::LoadIntK { dst, k } => {
+                    charge!();
+                    f.w_write_int(Reg(u32::from(dst)), i64::from(k));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                // A homogeneous region marked at load time (see `compact::mark_regions`): the run, this entry included,
+                // executes in `load_int_region`, out of line (and cold: entered once per run) so that neither its loop
+                // nor its call changes this loop's register allocation. Each instruction there is charged, written and
+                // advanced individually at its own pc, exactly as at this dispatch; the region ends at the first entry of
+                // another kind, which this dispatch then executes.
+                CInstr::LoadIntKR { .. } => {
+                    pend!(0);
+                    // The out-of-line callee gets a copy of the counter, written back before its
+                    // result is used.
+                    let r = if METERED {
+                        let mut sc = *steps;
+                        let r =
+                            load_int_region::<METERED, _>(&mut f.hot(), &mut sc, limits, code, pc);
+                        *steps = sc;
+                        r
+                    } else {
+                        load_int_region::<METERED, _>(&mut f.hot(), steps, limits, code, pc)
+                    };
+                    match r {
+                        Ok(end) => pc = end,
+                        Err((at, e)) => {
+                            pc = at;
+                            xok!(Err(e));
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                // `LoadConst` of the `Unit` constant (load-time specialization; see `compact::fuse_in`).
+                CInstr::LoadUnit { dst } => {
+                    charge!();
+                    f.w_write_unit(dst);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                // `LoadConst s <- Unit; Move d <- s`, each at its own pc and step.
+                CInstr::LoadUnitMove { s, d } => {
+                    charge!();
+                    f.w_write_unit(Reg(u32::from(s)));
+                    pc += 1;
+                    charge!();
+                    f.w_write_unit(Reg(u32::from(d)));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::LoadConst { dst, k } => {
+                    charge!();
+                    match consts[k.0 as usize] {
+                        Value::Int(x) => f.w_write_int(dst, x),
+                        Value::Float(x) => f.w_write_float(dst, x),
+                        Value::Bool(x) => f.w_write_bool(dst, x),
+                        ref v => ok!(load_const_ref(&mut f.plain(), dst, v)),
+                    }
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::Move { dst, src } => {
+                    move_one!(dst, src, pcu);
+                    ins = &code[pc];
+                }
+                // A homogeneous region marked at load time (see `compact::mark_regions`): the run, this entry included,
+                // executes in `move_scalar_region` (out of line, as for `LoadIntK`). When this entry's own `Move` is not an
+                // inline-scalar move (a reference, or a read fault), the region does nothing and the `Move` executes here,
+                // exactly as an unmarked one.
+                // The proven-run count, as `run_window` passes it (same precharge, same refusals).
+                CInstr::MoveR { dst, src, proven } => {
+                    pend!(0);
+                    // A copy of the counter, written back before the result is used.
+                    let r = if METERED {
+                        let mut sc = *steps;
+                        let r = move_scalar_region::<METERED, _>(
+                            &mut f.hot(),
+                            &mut sc,
+                            limits,
+                            code,
+                            pc,
+                            proven,
+                        );
+                        *steps = sc;
+                        r
+                    } else {
+                        move_scalar_region::<METERED, _>(
+                            &mut f.hot(),
+                            steps,
+                            limits,
+                            code,
+                            pc,
+                            proven,
+                        )
+                    };
+                    match r {
+                        Ok(end) if end != pc => pc = end,
+                        Ok(_) => xmove_one!(dst, src, pcu),
+                        Err((at, e)) => {
+                            pc = at;
+                            xok!(Err(e));
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                // Superinstructions fused at load time. Each part charges, reads, errs and
+                // writes exactly as the original instruction at its own pc (the local pc advances between the parts).
+                CInstr::IntOpK {
+                    op,
+                    dst,
+                    a,
+                    kreg,
+                    k,
+                } => {
+                    charge!();
+                    f.w_write_int(Reg(u32::from(kreg)), i64::from(k));
+                    pc += 1;
+                    let pcu = pc as u32;
+                    charge!();
+                    let (av, c, dst) = (
+                        ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                        i64::from(k),
+                        Reg(u32::from(dst)),
+                    );
+                    match op {
+                        0 => {
+                            let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, c)
+                                .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                            f.w_write_int(dst, r);
+                        }
+                        1 => {
+                            let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Sub, av, c)
+                                .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                            f.w_write_int(dst, r);
+                        }
+                        2 => f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, c)),
+                        _ => f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, c)),
+                    }
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::IntCmpKJf {
+                    le,
+                    dst,
+                    a,
+                    kreg,
+                    k,
+                    target,
+                } => {
+                    charge!();
+                    f.w_write_int(Reg(u32::from(kreg)), i64::from(k));
+                    pc += 1;
+                    let pcu = pc as u32;
+                    charge!();
+                    let av = ok!(f.w_read_int(Reg(u32::from(a)), pcu));
+                    let op = if le {
+                        pura_bytecode::CmpOp::Le
+                    } else {
+                        pura_bytecode::CmpOp::Lt
+                    };
+                    let c = ops::int_cmp(op, av, i64::from(k));
+                    f.w_write_bool(Reg(u32::from(dst)), c);
+                    pc += 1;
+                    let pcu = pc as u32;
+                    endb!();
+                    if c {
+                        pc += 1;
+                    } else {
+                        pc = target as usize;
+                        // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                        // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                        if target <= pcu && f.w_fault() {
+                            f.pc = pcu as usize;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                CInstr::IntCmpJf {
+                    le,
+                    dst,
+                    a,
+                    b,
+                    target,
+                } => {
+                    charge!();
+                    let (av, bv) = (
+                        ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                        ok!(f.w_read_int(Reg(u32::from(b)), pcu)),
+                    );
+                    let op = if le {
+                        pura_bytecode::CmpOp::Le
+                    } else {
+                        pura_bytecode::CmpOp::Lt
+                    };
+                    let c = ops::int_cmp(op, av, bv);
+                    f.w_write_bool(Reg(u32::from(dst)), c);
+                    pc += 1;
+                    let pcu = pc as u32;
+                    endb!();
+                    if c {
+                        pc += 1;
+                    } else {
+                        pc = target as usize;
+                        // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                        // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                        if target <= pcu && f.w_fault() {
+                            f.pc = pcu as usize;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                // Loop latch: `IntAdd` (charge, reads, overflow error at its pc, write), then the `Jump` part (charge at
+                // `pc + 1`, backward-jump integrity check point at its pc), as the two arms run them.
+                CInstr::IntAddJ { dst, a, b, target } => {
+                    charge!();
+                    #[cfg(test)]
+                    SUPERINSTRUCTION_HITS.with(|c| {
+                        let mut h = c.get();
+                        h[0] += 1;
+                        c.set(h);
+                    });
+                    let (av, bv) = (
+                        ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                        ok!(f.w_read_int(Reg(u32::from(b)), pcu)),
+                    );
+                    let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, bv)
+                        .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                    f.w_write_int(Reg(u32::from(dst)), r);
+                    pc += 1;
+                    // Metered mode dispatches the `Jump` entry at `pc + 1` (it stays in the stream) through its own arm, so
+                    // this arm adds no second charge site to the metered loop; unmetered mode takes the jump here (no
+                    // charge in that mode).
+                    if !METERED {
+                        let jpc = pc;
+                        pc = target as usize;
+                        if pc <= jpc && f.w_fault() {
+                            f.pc = jpc;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    ins = &code[pc];
+                }
+                CInstr::IntCmpGeKJf {
+                    ge,
+                    dst,
+                    a,
+                    kreg,
+                    k,
+                    target,
+                } => {
+                    charge!();
+                    f.w_write_int(Reg(u32::from(kreg)), i64::from(k));
+                    pc += 1;
+                    let pcu = pc as u32;
+                    charge!();
+                    let av = ok!(f.w_read_int(Reg(u32::from(a)), pcu));
+                    let op = if ge {
+                        pura_bytecode::CmpOp::Ge
+                    } else {
+                        pura_bytecode::CmpOp::Gt
+                    };
+                    let c = ops::int_cmp(op, av, i64::from(k));
+                    f.w_write_bool(Reg(u32::from(dst)), c);
+                    pc += 1;
+                    let pcu = pc as u32;
+                    endb!();
+                    if c {
+                        pc += 1;
+                    } else {
+                        pc = target as usize;
+                        // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                        // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                        if target <= pcu && f.w_fault() {
+                            f.pc = pcu as usize;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                CInstr::IntCmpGeJf {
+                    ge,
+                    dst,
+                    a,
+                    b,
+                    target,
+                } => {
+                    charge!();
+                    let (av, bv) = (
+                        ok!(f.w_read_int(Reg(u32::from(a)), pcu)),
+                        ok!(f.w_read_int(Reg(u32::from(b)), pcu)),
+                    );
+                    let op = if ge {
+                        pura_bytecode::CmpOp::Ge
+                    } else {
+                        pura_bytecode::CmpOp::Gt
+                    };
+                    let c = ops::int_cmp(op, av, bv);
+                    f.w_write_bool(Reg(u32::from(dst)), c);
+                    pc += 1;
+                    let pcu = pc as u32;
+                    endb!();
+                    if c {
+                        pc += 1;
+                    } else {
+                        pc = target as usize;
+                        // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                        // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                        if target <= pcu && f.w_fault() {
+                            f.pc = pcu as usize;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                CInstr::FloatCmpJf {
+                    op,
+                    dst,
+                    a,
+                    b,
+                    target,
+                } => {
+                    charge!();
+                    let (av, bv) = (
+                        ok!(f.w_read_float(Reg(u32::from(a)), pcu)),
+                        ok!(f.w_read_float(Reg(u32::from(b)), pcu)),
+                    );
+                    let c = ops::float_cmp(op, av, bv);
+                    f.w_write_bool(Reg(u32::from(dst)), c);
+                    pc += 1;
+                    let pcu = pc as u32;
+                    endb!();
+                    if c {
+                        pc += 1;
+                    } else {
+                        pc = target as usize;
+                        // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                        // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                        if target <= pcu && f.w_fault() {
+                            f.pc = pcu as usize;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                CInstr::Move2 { d1, s1, d2, s2 } => {
+                    for (dst, src) in [(d1, s1), (d2, s2)] {
+                        let pcu = pc as u32;
+                        let (dst, src) = (Reg(u32::from(dst)), Reg(u32::from(src)));
+                        charge!();
+                        // An inline scalar into a destination that owns nothing is one slot store.
+                        if !f.sw_move_scalar(dst, src) {
+                            // A heap-object source: the reference move (one out-of-line call).
+                            if f.sw_src_is_obj(src) {
+                                #[cfg(test)]
+                                WINDOW_OBJECT_MOVES.with(|c| c.set(c.get() + 1));
+                                ok!(move_ref(&mut f.plain(), dst, src, pcu));
+                            } else {
+                                // The remaining kinds, out of line (same body, same errors).
+                                #[cfg(test)]
+                                WINDOW_GENERAL_MOVES.with(|c| c.set(c.get() + 1));
+                                ok!(sw_move_general(&mut f.hot(), dst, src, pcu));
+                            }
+                        }
+                        pc += 1;
+                    }
+                    ins = &code[pc];
+                }
+                CInstr::IntArith { op, dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    let r =
+                        ok!(ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                    f.w_write_int(dst, r);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                // Specialized forms: the same `ops::int_arith` / `ops::int_cmp` with a constant operator (one
+                // implementation; the compiler removes the operator sub-dispatch). Same reads, errors, charge and write.
+                CInstr::IntAdd { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Add, av, bv)
+                        .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                    f.w_write_int(dst, r);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::IntSub { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    let r = ok!(ops::int_arith(pura_bytecode::NumBinOp::Sub, av, bv)
+                        .map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                    f.w_write_int(dst, r);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::IntLt { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Lt, av, bv));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::IntLe { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    f.w_write_bool(dst, ops::int_cmp(pura_bytecode::CmpOp::Le, av, bv));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::FloatArith { op, dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                    f.w_write_float(dst, ops::float_arith(op, av, bv));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::FloatAdd { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                    f.w_write_float(dst, av + bv);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::FloatSub { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                    f.w_write_float(dst, av - bv);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::FloatMul { dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                    f.w_write_float(dst, av * bv);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::NegInt { dst, a } => {
+                    charge!();
+                    let av = ok!(f.w_read_int(a, pcu));
+                    let r = ok!(ops::int_neg(av).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                    f.w_write_int(dst, r);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::NegFloat { dst, a } => {
+                    charge!();
+                    let av = ok!(f.w_read_float(a, pcu));
+                    f.w_write_float(dst, ops::float_neg(av));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::Not { dst, a } => {
+                    charge!();
+                    let av = ok!(f.w_read_bool(a, pcu));
+                    f.w_write_bool(dst, !av);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::IntCmp { op, dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    f.w_write_bool(dst, ops::int_cmp(op, av, bv));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::FloatCmp { op, dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_float(a, pcu)), ok!(f.w_read_float(b, pcu)));
+                    f.w_write_bool(dst, ops::float_cmp(op, av, bv));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::BoolEq { ne, dst, a, b } => {
+                    charge!();
+                    let (av, bv) = (ok!(f.w_read_bool(a, pcu)), ok!(f.w_read_bool(b, pcu)));
+                    f.w_write_bool(dst, eq_ne(av == bv, ne));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::Jump { target } => {
+                    endb!();
+                    pc = target.0 as usize;
+                    // The comparison is made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                    if target.0 <= pcu && f.w_fault() {
+                        // Integrity check point at a backward jump: no loop runs on after a latched fault.
+                        f.pc = pcu as usize;
+                        return Err(VmError::HeapIntegrity);
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                // Record field access: register work on the run's heap, kept in this loop so record-heavy code
+                // does not leave it per field. Same checks, errors, charge and effects as before (one step).
+                CInstr::GetField {
+                    dst,
+                    src,
+                    field_idx,
+                } => {
+                    charge!();
+                    let fid = f.func.0;
+                    ok!(get_field(&mut f.plain(), dst, src, field_idx, fid, pcu));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::SetField {
+                    target,
+                    field_idx,
+                    value,
+                } => {
+                    charge!();
+                    let fid = f.func.0;
+                    ok!(set_field(
+                        &mut f.plain(),
+                        target,
+                        field_idx,
+                        value,
+                        fid,
+                        pcu,
+                        limits
+                    ));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::JumpIfFalse { cond, target } => {
+                    let c = ok!(f.w_read_bool(cond, pcu));
+                    endb!();
+                    if c {
+                        pc += 1;
+                    } else {
+                        pc = target.0 as usize;
+                        // Integrity check point at a backward jump (only the taken arm can go backward); the comparison is
+                        // made on the `u32` pcs (exactly `pc <= pcu as usize`: both are below the code length).
+                        if target.0 <= pcu && f.w_fault() {
+                            f.pc = pcu as usize;
+                            return Err(VmError::HeapIntegrity);
+                        }
+                    }
+                    block!();
+                    ins = &code[pc];
+                }
+                // A direct call without type arguments, or a return, leaves the simple loop with the
+                // frame's pc on it and nothing done; whether it can take the integrated path is decided below, after the
+                // frame view is released (so the simple loop keeps no extra state live).
+                CInstr::Call { .. } => {
+                    leave!(HotNext::Call)
+                }
+                CInstr::CallIndirect { .. } => {
+                    leave!(HotNext::CallIndirect)
+                }
+                // On the window over the whole storage, an eligible proven call or return switches the top frame
+                // here, after the integrity check point of a window exit; anything else leaves as before (nothing done).
+                CInstr::CallFast {
+                    func,
+                    nregs,
+                    base,
+                    argc,
+                    dst,
+                    residues,
+                } => {
+                    f.pc = pc;
+                    if f.w_fault() {
+                        pend!(0);
+                        return Err(VmError::HeapIntegrity);
+                    }
+                    // The view's last use is above (its borrow ends here): the switch builds its own state from the run's
+                    // state, and the view is re-derived at the loop head.
+                    pend!(0);
+                    match switch_call_fast::<METERED>(
+                        sw, steps, step_max, limits, func, nregs, base, argc, dst, residues, sv,
+                        pcu, 0,
+                    )? {
+                        None => return Ok((HotNext::CallFast, pc)),
+                        Some(cbase) => {
+                            pos = (cbase, nregs as usize, 0);
+                            continue 'frame;
+                        }
+                    }
+                }
+                CInstr::ReturnFast { src, refs } => {
+                    f.pc = pc;
+                    if f.w_fault() {
+                        pend!(0);
+                        return Err(VmError::HeapIntegrity);
+                    }
+                    // The view's last use is above (its borrow ends here): the switch builds its own state from the run's
+                    // state, and the view is re-derived at the loop head.
+                    pend!(0);
+                    match switch_return_fast::<METERED>(sw, steps, step_max, src, refs, sv, pcu, 0)?
+                    {
+                        None => return Ok((HotNext::ReturnFast, pc)),
+                        Some(p) => {
+                            pos = p;
+                            continue 'frame;
+                        }
+                    }
+                }
+                CInstr::Return { .. } if f.w_no_tenv() => {
+                    leave!(HotNext::Return)
+                }
+                // The extension tier runs out of the window (the window's machine code makes no call into it).
+                // `GetUpval`
+                // runs from the window through the same step function as the extension tier (same charge, counters, pc
+                // update and errors), after the same integrity check point as a window exit, without leaving the window.
+                // A self call lowered as an extension entry switches here (same checks as `CallFast`).
+                CInstr::Ext {
+                    label,
+                    op,
+                    x,
+                    a,
+                    b,
+                    c,
+                } if op == crate::ext::SLOT_SELF_CALL && label.is_self_call() => {
+                    let func = f.func;
+                    f.pc = pc;
+                    if f.w_fault() {
+                        pend!(0);
+                        return Err(VmError::HeapIntegrity);
+                    }
+                    pend!(0);
+                    if METERED {
+                        // The fused entry, decided by the callee head's own coverage test. Every switched
+                        // self call enters the same function, so the callee's head would test `counter > lim` (the
+                        // window's `lim = step_max - M`, M >= the cost of any block, block 0 included) right after the
+                        // call's 1 + argc. The arm makes exactly that test after the switch: if it passes, the head is
+                        // skipped (the callee's first block fits the budget); if not, the head runs and leaves as
+                        // before. No load-time field; the same decision and the same charges.
+                        match switch_self_call::<METERED>(
+                            sw,
+                            steps,
+                            step_max,
+                            limits,
+                            func,
+                            a.0,
+                            (b.0 & 0xffff) as u16,
+                            (b.0 >> 16) as u16,
+                            c.0 as u16,
+                            x != 0,
+                            sv,
+                            pcu,
+                        )? {
+                            None => return Ok((HotNext::Ext, pc)),
+                            Some(cbase) if fused_self_call_on() && *steps <= lim => {
+                                // The callee's view from the commit (its base and size), at pc 0; the block's start is
+                                // the counter (`t + 0`). Exactly what the head derives, without the record reloads.
+                                fv = sw.sw_view_at(cbase, a.0 as usize);
+                                f = &mut fv;
+                                pc = 0;
+                                t = *steps;
+                                #[cfg(test)]
+                                {
+                                    PRECHARGED_BLOCKS.with(|c| c.set(c.get() + 1));
+                                    FUSED_SELF_CALLS.with(|c| c.set(c.get() + 1));
+                                }
+                                ins = &code[pc];
+                                continue;
+                            }
+                            Some(cbase) => {
+                                #[cfg(test)]
+                                HEAD_SELF_CALLS.with(|c| c.set(c.get() + 1));
+                                pos = (cbase, a.0 as usize, 0);
+                                continue 'frame;
+                            }
+                        }
+                    }
+                    match switch_call_fast::<METERED>(
+                        sw,
+                        steps,
+                        step_max,
+                        limits,
+                        func,
+                        a.0,
+                        (b.0 & 0xffff) as u16,
+                        (b.0 >> 16) as u16,
+                        c.0 as u16,
+                        x != 0,
+                        sv,
+                        pcu,
+                        0,
+                    )? {
+                        None => return Ok((HotNext::Ext, pc)),
+                        Some(cbase) => {
+                            pos = (cbase, a.0 as usize, 0);
+                            continue 'frame;
+                        }
+                    }
+                }
+                CInstr::Ext { op, .. } if op == crate::ext::SLOT_GET_UPVAL => {
+                    f.pc = pc;
+                    if f.w_fault() {
+                        pend!(0);
+                        return Err(VmError::HeapIntegrity);
+                    }
+                    // The operation itself, without the extension table: the same step charge, then the same
+                    // general-dispatch body (`get_upval`), whose errors and pc are those of `ext::step`.
+                    let CInstr::Ext { a, b, .. } = *ins else {
+                        pend!(0);
+                        return Err(VmError::HeapIntegrity);
+                    };
+                    #[cfg(test)]
+                    crate::ext::count_in_window(ins, false);
+                    let idx = ok!(u16::try_from(b.0).map_err(|_| VmError::HeapIntegrity));
+                    // An open upvalue with a scalar content is read and written in the window (same steps,
+                    // same value, same register effect); every other case runs the unchanged general body.
+                    let fast = f.w_open_upval_scalar(usize::from(idx));
+                    #[cfg(test)]
+                    if fast.is_some() {
+                        WIN_UPVAL_FAST.with(|c| c.set(c.get() + 1));
+                    }
+                    match fast {
+                        Some(crate::frame::UpScalar::Int(x)) => f.w_write_int(a, x),
+                        Some(crate::frame::UpScalar::Float(x)) => f.w_write_float(a, x),
+                        Some(crate::frame::UpScalar::Bool(x)) => f.w_write_bool(a, x),
+                        None => {
+                            let fid = f.func.0;
+                            ok!(get_upval(&mut f.plain(), a, idx, fid, pc as u32))
+                        }
+                    }
+                    #[cfg(test)]
+                    crate::ext::count_in_window(ins, true);
+                    #[cfg(test)]
+                    WIN_UPVAL.with(|c| c.set(c.get() + 1));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::Ext { .. } => leave!(HotNext::Ext),
+                // A load-time-resolved `NewRecord` leaves the window (with the integrity check point of every window exit);
+                // the driver charges the same one step as the general dispatch, and its helper decodes the entry and performs
+                // the general path's steps (out of line: the arm adds no state to this loop).
+                // The driver's NewRec arm, in the loop (same integrity check point, step, pc and errors).
+                CInstr::NewRecK { .. } => {
+                    f.pc = pc;
+                    if f.w_fault() {
+                        pend!(0);
+                        return Err(VmError::HeapIntegrity);
+                    }
+                    charge!();
+                    ok!(new_record_k(&mut f.plain(), ins, pcu, limits));
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                // A fused `Option` match leaves toward its own driver arm (the general dispatch is not involved).
+                // The fused `Option` match runs inside the loop (no exit to the driver or
+                // the stretch): the `CallNativeT`'s own step, then the unchanged body on the checked view; the body sets
+                // the frame's pc (the branch taken, or the failing instruction's pc on an error).
+                CInstr::OptMatch { .. } => {
+                    pend!(0);
+                    xcharge!();
+                    #[cfg(test)]
+                    WINDOW_OPT_MATCHES.with(|c| c.set(c.get() + 1));
+                    f.pc = pc;
+                    let fid = f.func.0;
+                    // A copy of the counter, written back before the result is used.
+                    if METERED {
+                        let mut sc = *steps;
+                        let r = opt_match_on::<METERED>(
+                            &mut f.plain(),
+                            &mut sc,
+                            limits,
+                            code,
+                            orig,
+                            fid,
+                            pc,
+                            step_max,
+                        );
+                        *steps = sc;
+                        r?;
+                    } else {
+                        opt_match_on::<METERED>(
+                            &mut f.plain(),
+                            steps,
+                            limits,
+                            code,
+                            orig,
+                            fid,
+                            pc,
+                            step_max,
+                        )?;
+                    }
+                    pc = f.pc;
+                    block!();
+                    ins = &code[pc];
+                }
+                CInstr::Return { .. } | CInstr::General => leave!(HotNext::General),
             }
         }
     }
@@ -2649,6 +5083,96 @@ fn check_call_args(
                     found,
                 });
             }
+        }
+    }
+    Ok(proven)
+}
+
+/// [`check_call_args`] on a given top frame (the switch window's shadow re-check; shadow builds only). The
+/// body is `check_call_args`'s with `state.top()` replaced by `top`.
+#[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+fn check_call_args_on(
+    top: crate::frame::FrameRef<'_>,
+    verified: &Verified,
+    func_id: u32,
+    pcu: u32,
+    func: FuncIdx,
+    base: Reg,
+    argc: u16,
+) -> Result<bool, VmError> {
+    top.arg_window(base, argc, pcu)?;
+    let proven = verified.boundary_proven(func_id, pcu);
+    let params = verified
+        .closed_signature(func)
+        .ok_or(VmError::InstanceNotFound {
+            func: func_id,
+            pc: pcu,
+        })?
+        .0;
+    if params.len() != usize::from(argc) {
+        return Err(VmError::InstanceNotFound {
+            func: func_id,
+            pc: pcu,
+        });
+    }
+    if !proven || shadow() {
+        let window = top.arg_window(base, argc, pcu)?;
+        for (i, (&expected, slot)) in params.iter().zip(window).enumerate() {
+            let crate::value::Slot::Value(v) = slot else {
+                unreachable!("arg_window checked every slot initialized")
+            };
+            let found = v.vty_fast(top.heap)?;
+            if found != expected && !verified.conforms(found, expected) {
+                assert!(
+                    !proven,
+                    "positive evidence contradicted at function {func_id} instruction {pcu} argument {i}"
+                );
+                return Err(VmError::ArgTypeMismatch {
+                    func: func_id,
+                    pc: pcu,
+                    arg: i as u16,
+                    expected,
+                    found,
+                });
+            }
+        }
+    }
+    Ok(proven)
+}
+
+/// [`check_return`] on a given top frame (shadow builds only; same body with `state.top()` replaced).
+#[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+fn check_return_on(
+    top: crate::frame::FrameRef<'_>,
+    verified: &Verified,
+    func_id: u32,
+    pcu: u32,
+    src: Option<Reg>,
+) -> Result<bool, VmError> {
+    let found = match src {
+        Some(r) => top.read(r, pcu)?.vty_fast(top.heap)?,
+        None => ValTy::Unit,
+    };
+    let proven = verified.boundary_proven(func_id, pcu);
+    if !proven || shadow() {
+        let expected = verified
+            .closed_signature(FuncIdx(func_id))
+            .ok_or(VmError::InstanceNotFound {
+                func: func_id,
+                pc: pcu,
+            })?
+            .1;
+        if found != expected && !verified.conforms(found, expected) {
+            assert!(
+                !proven,
+                "positive evidence contradicted at function {func_id} instruction {pcu} (return)"
+            );
+            return Err(VmError::ReturnTypeMismatch {
+                func: func_id,
+                pc: pcu,
+                expected,
+                found,
+            });
         }
     }
     Ok(proven)
@@ -2779,6 +5303,7 @@ fn call_indirect<const METERED: bool>(
     base: Reg,
     argc: u16,
     callee: Reg,
+    site_proven: bool,
     step_max: u64,
 ) -> Result<(), VmError> {
     let Hot {
@@ -2833,7 +5358,13 @@ fn call_indirect<const METERED: bool>(
     // With positive evidence for this site (argument initialization, arity and types
     // proven against the callee register's static function type), only the value-side checks remain: callability,
     // kind, and the signature identity below. Shadow mode takes the full path.
-    let proven = verified.boundary_proven(func_id, pcu) && !shadow();
+    #[cfg(test)]
+    INDIRECT_SITES.with(|c| {
+        let (n, bad, lean) = c.get();
+        let disagree = site_proven != verified.boundary_proven(func_id, pcu);
+        c.set((n + u64::from(site_proven), bad + u64::from(disagree), lean));
+    });
+    let proven = site_proven && !shadow();
     if !proven {
         let caller = state.top();
         let window = caller.arg_window(base, argc, pcu)?;
@@ -2885,7 +5416,7 @@ fn call_indirect<const METERED: bool>(
                 max: limits.max_frame_registers,
             });
         }
-        state.top_mut().pc = pc + 1;
+        state.stack.last_mut().expect("a running frame").pc = pc + 1;
         if state.fast_enter_borrowing(
             FuncIdx(fv.func),
             target.num_registers,
@@ -2894,12 +5425,14 @@ fn call_indirect<const METERED: bool>(
             callee,
             limits,
         )? {
+            #[cfg(test)]
+            INDIRECT_SITES.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
             return Ok(());
         }
-        state.top_mut().pc = pc;
+        state.stack.last_mut().expect("a running frame").pc = pc;
     }
     let tenv = state.tenvs.get(fv.tenv).cloned();
-    state.top_mut().pc = pc + 1;
+    state.stack.last_mut().expect("a running frame").pc = pc + 1;
     // A callee register below the argument window is borrowed by the activation (no count change, no
     // auxiliary entry); otherwise the activation holds an owned duplicate, released when it ends.
     if tenv.is_none()
@@ -3248,6 +5781,19 @@ pub(crate) fn charge_steps(steps: &mut u64, limits: &Limits, n: u64) -> Result<(
 /// with the budget it received where the mode was selected); everything else goes through [`charge_steps`].
 #[inline(always)]
 pub(crate) fn charge_finite(steps: &mut u64, max: u64, n: u64) -> Result<(), VmError> {
+    // Fast path: with the counter at or below the budget and `n` within the remaining room, the sum neither
+    // overflows nor passes the budget, so the general form below would store it and succeed. Same result for every
+    // input; for a constant `n == 1` this is one comparison instead of an overflow test plus a budget test.
+    let s = *steps;
+    if s <= max && n <= max - s {
+        *steps = s + n;
+        return Ok(());
+    }
+    charge_finite_general(steps, max, n)
+}
+
+#[inline(always)]
+fn charge_finite_general(steps: &mut u64, max: u64, n: u64) -> Result<(), VmError> {
     match steps.checked_add(n) {
         Some(total) => {
             *steps = total;
@@ -3782,6 +6328,52 @@ fn check_cleanup_capacity(state: &ExecState, limits: &Limits) -> Result<(), VmEr
     Ok(())
 }
 
+/// `GetUpval` (format v9; general dispatch, out of line): a copy of the content of the active closure's upvalue `idx`.
+/// Not a simple-loop arm: new arms there were measured to change the loop's code generation (more instructions on
+/// unrelated scalar workloads).
+#[inline(never)]
+pub(crate) fn get_upval(
+    f: &mut crate::frame::FrameMut<'_>,
+    dst: Reg,
+    idx: u16,
+    func_id: u32,
+    pcu: u32,
+) -> Result<(), VmError> {
+    let Some(v) = f.upval_get(usize::from(idx))? else {
+        return Err(VmError::TypeError {
+            func: func_id,
+            pc: pcu,
+            expected: ValTy::Cell,
+            found: ValTy::Unit,
+        });
+    };
+    f.write(dst, v);
+    Ok(())
+}
+
+/// `SetUpval` (format v9; general dispatch, out of line): replaces the content of the active closure's upvalue `idx`
+/// with a copy of `src`.
+#[inline(never)]
+pub(crate) fn set_upval(
+    f: &mut crate::frame::FrameMut<'_>,
+    idx: u16,
+    src: Reg,
+    func_id: u32,
+    pcu: u32,
+) -> Result<(), VmError> {
+    let v = f.dup_reg(src, pcu)?;
+    if let Err(v) = f.upval_set(usize::from(idx), v)? {
+        v.release(f.heap);
+        return Err(VmError::TypeError {
+            func: func_id,
+            pc: pcu,
+            expected: ValTy::Cell,
+            found: ValTy::Unit,
+        });
+    }
+    Ok(())
+}
+
 /// `GetField` (out of line: keeps the simple loop's register allocation independent of the field paths).
 #[inline(never)]
 fn get_field(
@@ -3836,9 +6428,187 @@ pub(crate) fn member_call(
     let m = crate::native::CollMember::from_code(member).ok_or(VmError::HeapIntegrity)?;
     #[cfg(test)]
     test_hooks::stale_arg_before_member(f, base, argc);
+    let rb = (argc >= 2).then(|| Reg(base.0 + 1));
+    member_apply(f, steps, limits, func_id, pcu, m, base, rb, dst)
+}
+
+/// `CollKey` (format 10): a collection member operation with its two operands read from the named
+/// registers `coll` and `key`. Exactly [`member_call`] without the native-call protocol: no argument window (so no
+/// window copies before it), no per-argument steps and no return-type resolution (the result is always `Bool`, a
+/// closed type). Everything else is the same code ([`member_apply`]): the operand reads, the integrity check point,
+/// the member's single implementation with its own step and all its key-work and table-work metering, the return
+/// contract and the write of `dst`.
+#[inline(never)]
+pub(crate) fn coll_key(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    member: u8,
+    dst: Reg,
+    coll: Reg,
+    key: Reg,
+) -> Result<(), VmError> {
+    let (f, steps, limits, func_id, pcu) = (&mut *cx.f, &mut *cx.steps, cx.limits, cx.func, cx.pc);
+    let m = crate::native::CollMember::from_code(member).ok_or(VmError::HeapIntegrity)?;
+    #[cfg(test)]
+    if m == crate::native::CollMember::ListPush {
+        LIST_PUSH_KEYS.with(|c| c.set(c.get() + 1));
+    }
+    // Release point: when `dst` is not an operand, its previous content is released before the member
+    // operation, where the generic form releases it (its first window copy overwrites the window base, which is the
+    // register `dst` names). A temporary receiver (`coll == dst`) is released by the result write after the operation.
+    if dst != coll && dst != key {
+        f.write_bool(dst, false);
+    }
+    member_apply(f, steps, limits, func_id, pcu, m, coll, Some(key), dst)
+}
+
+/// [`member_apply`]'s tail — the return contract of the (possibly forged) result, then its write.
+#[cfg(test)]
+fn member_result_for_test(
+    f: &mut crate::frame::FrameMut<'_>,
+    func_id: u32,
+    pcu: u32,
+    limits: &Limits,
+    m: crate::native::CollMember,
+    v: Value,
+    dst: Reg,
+) -> Result<(), VmError> {
+    // The return contract (an inline value: one tag test), with the failure the general call reports.
+    match v.ty(f.heap) {
+        Ok(t) if t == m.result() => {}
+        Ok(found) => {
+            v.release(f.heap);
+            return Err(native_fail_to_vm(
+                NativeFailure::ReturnContract {
+                    expected: m.result(),
+                    found,
+                },
+                func_id,
+                pcu,
+                limits,
+            ));
+        }
+        Err(_) => {
+            v.release(f.heap);
+            return Err(native_fail_to_vm(
+                NativeFailure::HeapIntegrity,
+                func_id,
+                pcu,
+                limits,
+            ));
+        }
+    }
+    f.write(dst, v);
+    Ok(())
+}
+
+/// The entry of `CollKey` in the general tier: a set's `contains` / `insert` goes to [`set_coll_key`], every
+/// other member to [`coll_key`] (unchanged). The extension tier selects at load time instead (`ext::SLOT_SET_KEY`).
+#[inline(always)]
+pub(crate) fn coll_key_entry(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    member: u8,
+    dst: Reg,
+    coll: Reg,
+    key: Reg,
+) -> Result<(), VmError> {
+    use crate::native::CollMember as M;
+    if (member == M::SetContains as u8 || member == M::SetInsert as u8)
+        && crate::collections::table::set_key_int_on()
+    {
+        return set_coll_key(cx, member, dst, coll, key);
+    }
+    coll_key(cx, member, dst, coll, key)
+}
+
+/// [`coll_key`] of `SetContains` / `SetInsert`: the same member decoding and release point of `dst`, then
+/// [`set_key_int`].
+#[inline(never)]
+pub(crate) fn set_coll_key(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    member: u8,
+    dst: Reg,
+    coll: Reg,
+    key: Reg,
+) -> Result<(), VmError> {
+    let (f, steps, limits, func_id, pcu) = (&mut *cx.f, &mut *cx.steps, cx.limits, cx.func, cx.pc);
+    let m = crate::native::CollMember::from_code(member).ok_or(VmError::HeapIntegrity)?;
+    // The release point of `dst` (see [`coll_key`]).
+    if dst != coll && dst != key {
+        f.write_bool(dst, false);
+    }
+    set_key_int(f, steps, limits, func_id, pcu, m, coll, key, dst)
+}
+
+/// [`member_apply`] of `SetContains` / `SetInsert` for an `Int` key: the same operand reads, integrity check
+/// point and member work (`native::set_key_int`, the member's `Int`-key arm with a `bool` result), the same failure
+/// mapping, then the `Bool` result written with [`crate::frame::FrameMut::write_bool`] (the return contract of a
+/// `Bool` member holds by construction; test builds still run [`member_apply`]'s check after the result-forging hook).
+/// A key of any other type runs [`member_apply`] from its start (the reads repeat with nothing in between).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn set_key_int(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    func_id: u32,
+    pcu: u32,
+    m: crate::native::CollMember,
+    coll: Reg,
+    key: Reg,
+    dst: Reg,
+) -> Result<(), VmError> {
+    let r = {
+        let (a, b, heap) = f.regs2_and_heap(coll, Some(key), pcu)?;
+        let Some(&Value::Int(k)) = b else {
+            return member_apply(f, steps, limits, func_id, pcu, m, coll, Some(key), dst);
+        };
+        if heap.fault() {
+            return Err(VmError::HeapIntegrity);
+        }
+        let insert = m == crate::native::CollMember::SetInsert;
+        let r = crate::native::coll_set_key_int(insert, heap, steps, limits, a, k);
+        #[cfg(test)]
+        if r.is_ok() {
+            test_hooks::after_member(heap);
+        }
+        r
+    }
+    .map_err(|e| native_fail_to_vm(e, func_id, pcu, limits))?;
+    #[cfg(test)]
+    {
+        let v = test_hooks::forge_member_result(Value::Bool(r));
+        member_result_for_test(f, func_id, pcu, limits, m, v, dst)
+    }
+    #[cfg(not(test))]
+    {
+        f.write_bool(dst, r);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `CollKey` `ListPush` operations entered on this thread (both tiers reach [`coll_key`]).
+    pub(crate) static LIST_PUSH_KEYS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The member operation proper, shared by [`member_call`] and [`coll_key`]: operands `ra` (the collection) and `rb`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn member_apply(
+    f: &mut crate::frame::FrameMut<'_>,
+    steps: &mut u64,
+    limits: &Limits,
+    func_id: u32,
+    pcu: u32,
+    m: crate::native::CollMember,
+    ra: Reg,
+    rb: Option<Reg>,
+    dst: Reg,
+) -> Result<(), VmError> {
     let v = {
         let unit = Value::Unit;
-        let (a, b, heap) = f.args2_and_heap(base, argc, pcu)?;
+        let (a, b, heap) = f.regs2_and_heap(ra, rb, pcu)?;
         // The general call checks that every heap argument of the window is live before the native runs (and so
         // before the member's own step). Here the receiver is resolved by the member itself before its step, with the
         // same `HeapIntegrity` when it is stale; the second argument is the one the member would only touch after
@@ -3987,6 +6757,10 @@ mod tests {
             | Instr::CellGet { .. }
             | Instr::CellSet { .. }
             | Instr::LoadSelf { .. }
+            | Instr::UpvalOpen { .. }
+            | Instr::UpvalClose { .. }
+            | Instr::GetUpval { .. }
+            | Instr::SetUpval { .. }
             | Instr::CleanupPushClosure { .. }
             | Instr::CleanupPushDispose { .. }
             | Instr::CleanupRun { .. }
@@ -3996,8 +6770,11 @@ mod tests {
             | Instr::IndexGet { .. }
             | Instr::IndexSet { .. }
             | Instr::Len { .. }
+            | Instr::CollKey { .. }
             | Instr::IterInit { .. }
             | Instr::IterNext { .. }
+            | Instr::MapMatch { .. }
+            | Instr::MapSetInt { .. }
             | Instr::MakeWeak { .. }
             | Instr::Upgrade { .. }
             | Instr::CallNativeT { .. } => false,
@@ -4040,7 +6817,7 @@ mod tests {
             )
             .unwrap();
             let (mut f, steps) = st.top_mut_and_steps();
-            let got = match run_window::<false>(
+            let got = match run_window_any::<false>(
                 &mut f,
                 steps,
                 &limits,
@@ -4246,10 +7023,18 @@ mod tests {
                 primary: r(0),
                 secondary: r(1),
             },
+            Instr::UpvalOpen {
+                dst: r(5),
+                src: r(0),
+                ty: t,
+            },
+            Instr::UpvalClose { reg: r(0) },
+            Instr::GetUpval { dst: r(5), idx: 0 },
+            Instr::SetUpval { idx: 0, src: r(0) },
         ];
         assert_eq!(
             simple.len() + others.len(),
-            38,
+            42,
             "every instruction has a sample"
         );
         // A finite budget, so that a step charged by `run_simple` is counted.
@@ -4260,13 +7045,28 @@ mod tests {
         let consts = [Value::Int(7)];
         for i in simple.iter().chain(others.iter()) {
             let mut st = crate::frame::ExecState::with_handle_slots(0);
+            // A closure callee whose slot 0 is a closed cell holding 3 (read and written by the upvalue samples).
+            let callee = {
+                let cell = crate::value::alloc_or_release(&mut st.heap, HObj::Cell(Value::Int(3)))
+                    .unwrap();
+                crate::value::alloc_or_release(
+                    &mut st.heap,
+                    HObj::Closure {
+                        func: 0,
+                        sig: 0,
+                        tenv: 0,
+                        caps: vec![cell],
+                    },
+                )
+                .unwrap()
+            };
             st.push_frame(
                 FuncIdx(0),
                 6,
                 Reg(0),
                 std::iter::empty(),
                 None,
-                None,
+                Some(callee),
                 crate::frame::FrameKind::Ordinary,
                 &limits,
             )
@@ -4293,7 +7093,7 @@ mod tests {
             }
             let code = [i.clone(), general.clone()];
             let (mut f, steps) = st.top_mut_and_steps();
-            let stop = run_window::<true>(
+            let stop = run_window_any::<true>(
                 &mut f,
                 steps,
                 &limits,
@@ -4455,9 +7255,23 @@ mod tests {
             let run = |st: &mut crate::frame::ExecState, code: &[CInstr]| {
                 let (mut f, steps) = st.top_mut_and_steps();
                 let r = if metered {
-                    run_window::<true>(&mut f, steps, &limits, step_budget_max(&limits), code, &[])
+                    run_window_any::<true>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        code,
+                        &[],
+                    )
                 } else {
-                    run_window::<false>(&mut f, steps, &limits, step_budget_max(&limits), code, &[])
+                    run_window_any::<false>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        code,
+                        &[],
+                    )
                 };
                 (r.map(|_| ()), f.pc)
             };
@@ -4539,6 +7353,87 @@ mod tests {
         }
     }
 
+    /// The loop latch `IntAddJ` whose jump is backward, with a heap integrity fault already latched, stops at
+    /// the jump part's integrity check point with `HeapIntegrity` and the jump part's pc (1) on the frame, after the add
+    /// took effect and both parts were charged, in both execution modes (defect injection through the test seam).
+    #[test]
+    fn a_latched_fault_at_the_loop_latch_stops_at_the_jump_parts_pc() {
+        let r = Reg;
+        let code = [
+            CInstr::IntAddJ {
+                dst: 0,
+                a: 0,
+                b: 1,
+                target: 0,
+            },
+            crate::compact::lower(&Instr::Jump {
+                target: CodeOffset(0),
+            }),
+        ];
+        for metered in [false, true] {
+            let limits = if metered {
+                Limits {
+                    steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            st.push_frame(
+                FuncIdx(0),
+                2,
+                Reg(0),
+                std::iter::empty(),
+                None,
+                None,
+                crate::frame::FrameKind::Ordinary,
+                &limits,
+            )
+            .unwrap();
+            st.top_mut().write(r(0), Value::Int(5));
+            st.top_mut().write(r(1), Value::Int(2));
+            st.heap.latch_for_test();
+            let (res, pc) = {
+                let (mut f, steps) = st.top_mut_and_steps();
+                let res = if metered {
+                    run_window_any::<true>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        &code,
+                        &[],
+                    )
+                } else {
+                    run_window_any::<false>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        &code,
+                        &[],
+                    )
+                };
+                (res.map(|_| ()), f.pc)
+            };
+            assert!(
+                matches!(res, Err(VmError::HeapIntegrity)),
+                "metered={metered}"
+            );
+            assert_eq!(
+                pc, 1,
+                "metered={metered}: the jump part's pc is on the frame"
+            );
+            assert_eq!(
+                st.top().read(r(0), 0),
+                Ok(&Value::Int(7)),
+                "the add took effect"
+            );
+            assert_eq!(st.steps, if metered { 2 } else { 0 }, "both parts charged");
+        }
+    }
+
     /// A fused compare-and-jump (`IntCmpKJf`: `LoadConst`, `IntCmp`, `JumpIfFalse`, three instructions at pcs 0, 1, 2)
     /// whose jump is taken backward, with a heap integrity fault already latched: the run stops at the backward jump's
     /// integrity check point with `HeapIntegrity` and the jump part's own pc (2) on the frame — not the compare's (1) —
@@ -4595,9 +7490,16 @@ mod tests {
             st.heap.latch_for_test();
             let (mut f, steps) = st.top_mut_and_steps();
             let e = if metered {
-                run_window::<true>(&mut f, steps, &limits, step_budget_max(&limits), &code, &[])
+                run_window_any::<true>(&mut f, steps, &limits, step_budget_max(&limits), &code, &[])
             } else {
-                run_window::<false>(&mut f, steps, &limits, step_budget_max(&limits), &code, &[])
+                run_window_any::<false>(
+                    &mut f,
+                    steps,
+                    &limits,
+                    step_budget_max(&limits),
+                    &code,
+                    &[],
+                )
             };
             assert!(
                 matches!(e, Err(VmError::HeapIntegrity)),
@@ -4671,7 +7573,7 @@ mod tests {
             let run = |st: &mut crate::frame::ExecState, code: &[CInstr], consts: &[Value]| {
                 let (mut f, steps) = st.top_mut_and_steps();
                 let res = if metered {
-                    run_window::<true>(
+                    run_window_any::<true>(
                         &mut f,
                         steps,
                         &limits,
@@ -4680,7 +7582,7 @@ mod tests {
                         consts,
                     )
                 } else {
-                    run_window::<false>(
+                    run_window_any::<false>(
                         &mut f,
                         steps,
                         &limits,
@@ -4883,7 +7785,7 @@ mod tests {
                     REGION.with(|c| c.set((0, 0)));
                     let (mut f, steps) = st.top_mut_and_steps();
                     let res = if metered {
-                        run_window::<true>(
+                        run_window_any::<true>(
                             &mut f,
                             steps,
                             &limits,
@@ -4892,7 +7794,7 @@ mod tests {
                             &[],
                         )
                     } else {
-                        run_window::<false>(
+                        run_window_any::<false>(
                             &mut f,
                             steps,
                             &limits,
@@ -5266,7 +8168,7 @@ mod tests {
                     let (mut f, steps) = st.top_mut_and_steps();
                     let lowered = crate::compact::lower_slice(&code);
                     let run = if metered {
-                        run_window::<true>(
+                        run_window_any::<true>(
                             &mut f,
                             steps,
                             &limits,
@@ -5275,7 +8177,7 @@ mod tests {
                             &[],
                         )
                     } else {
-                        run_window::<false>(
+                        run_window_any::<false>(
                             &mut f,
                             steps,
                             &limits,
@@ -5371,6 +8273,46 @@ mod tests {
         seed_instances(&mut m);
         m.functions = chunks;
         m
+    }
+
+    /// The typed register window: a frame of at most `frame::WIN` registers runs the simple loop's typed instantiation,
+    /// a larger one the checked instantiation (counted), and both reach the frame's last register: `i64::MAX` stored in
+    /// register `n - 1` plus one fails with the overflow of the `IntArith` at pc 2, for `n` = 255, 256 (typed, below and at
+    /// the bound) and 257 (checked, one above).
+    #[test]
+    fn frames_above_the_typed_window_run_the_checked_loop() {
+        for (n, big) in [(255u32, false), (256, false), (257, true)] {
+            let mut m = BytecodeModule::new();
+            seed_instances(&mut m);
+            let kmax = m.consts.intern(pura_bytecode::Const::Int(i64::MAX));
+            let kone = m.consts.intern(pura_bytecode::Const::Int(1));
+            let mut f = FunctionChunk::new("main", 0);
+            f.num_registers = n;
+            let last = Reg(n - 1);
+            f.code = vec![
+                Instr::LoadConst { dst: last, k: kmax },
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: kone,
+                },
+                Instr::IntArith {
+                    op: pura_bytecode::NumBinOp::Add,
+                    dst: last,
+                    a: last,
+                    b: Reg(0),
+                },
+                Instr::Return { src: None },
+            ];
+            m.functions = vec![f];
+            let before = WINDOW_BIG.with(std::cell::Cell::get);
+            assert_eq!(
+                verified_run(&m, &Limits::default()),
+                Err(VmError::IntOverflow { func: 0, pc: 2 }),
+                "{n} registers"
+            );
+            let ran_big = WINDOW_BIG.with(std::cell::Cell::get) > before;
+            assert_eq!(ran_big, big, "{n} registers: checked instantiation");
+        }
     }
 
     #[test]
@@ -6552,6 +9494,20 @@ pub(crate) mod test_hooks {
     use super::*;
     use std::cell::{Cell, RefCell};
 
+    /// A value of evidence kind `k`, as the region sees it.
+    pub(crate) fn region_witness(k: pura_bytecode::InlineScalar) -> Value {
+        match region_handles(k) {
+            Scalar::Int(x) => Value::Int(x),
+            Scalar::Float(x) => Value::Float(x),
+            Scalar::Bool(x) => Value::Bool(x),
+            Scalar::Unit => Value::Unit,
+        }
+    }
+    /// The evidence kind of `v` as a region element (`None`: not one).
+    pub(crate) fn region_kind(v: &Value) -> Option<pura_bytecode::InlineScalar> {
+        Scalar::of_value(v).map(|s| s.kind())
+    }
+
     thread_local! {
         /// (points reached in this run, the point that must fail).
         static PREP_RESERVE: Cell<(u32, Option<u32>)> = const { Cell::new((0, None)) };
@@ -6651,6 +9607,17 @@ pub(crate) mod test_hooks {
         if STALE_IN_TEARDOWN.with(|c| c.replace(false)) {
             state.defect_decrement_first_object(consts);
         }
+    }
+    thread_local! {
+        /// Fused `Option` matches executed on this thread (proof that the fused path runs).
+        pub(crate) static OPT_MATCHES: Cell<u64> = const { Cell::new(0) };
+        /// Format 11: compiled map matches executed on this thread (proof that `map_match` runs).
+        pub(crate) static MAP_MATCHES: Cell<u64> = const { Cell::new(0) };
+        /// Mutant seam: the fused natives skip the admission of the `Option` they do not build.
+        pub(crate) static SKIP_OPT_ADMISSION: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn skip_opt_admission() -> bool {
+        SKIP_OPT_ADMISSION.with(Cell::get)
     }
     thread_local! {
         static STALE_ARG: Cell<Option<u32>> = const { Cell::new(None) };

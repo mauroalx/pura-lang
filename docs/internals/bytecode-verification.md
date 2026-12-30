@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
 composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
 (module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
-The only accepted format is v8; v1–v7 are rejected by the decoder (`UnsupportedVersion`).
+The only accepted format is v12; v1–v11 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -307,7 +307,30 @@ closure-generated instances.
   record fields, enum payloads, field stores, comparisons, arithmetic, conditions, a cell stored in a cell, a cell in
   a value slot and a value in a cell slot. A cell may only be moved, read (`CellGet`) or written (`CellSet`, with
   content of exactly the element type) and captured by a cell slot. A non-generic function's type table holds closed
-  types only (`OpenTableInNonGeneric` otherwise); in non-generic code it is named only by `CellNew`.
+  types only (`OpenTableInNonGeneric` otherwise); in non-generic code it is named only by `CellNew` and `UpvalOpen`.
+- **Collection key operation (format v10).** `CollKey` reads `coll` and `key` (both must be initialized) and
+  writes a `Bool` to `dst` (`Unit` for `List.push`). A map operation (`Map.contains_key`) requires `coll` to be a map, a
+  set operation a set and `List.push` (since format 11) a list (otherwise "collection key operation on the wrong
+  collection kind"); `key` must have exactly the collection's key (element) type, as the catalog member's signature
+  requires of its window argument.
+- **Map match (format v11).** `MapMatch` reads `map` and `key` (both initialized, exactly known types): `map` must be a
+  map whose key type is exactly `key`'s and whose value type is exactly the declared inline scalar `val` (`Unit`,
+  `Bool`, `Int` or `Float`; `CollectionContract` otherwise). Its `none` target must be in range
+  (`JumpTargetOutOfRange`) and `dst`, when present, must differ from `map` and `key`. It is a control instruction with
+  two successor edges: the fall-through edge writes `dst` with the map's value type, the `none` edge writes nothing.
+- **Typed map index write (format v12).** `MapSetInt` requires `map` to hold exactly a `Map<Int, val>` (`val` an inline
+  scalar), `key` an `Int` and `src` a value of type `val` (`CollectionContract` otherwise). It writes no register.
+- **Open upvalues (format v9).** Before the dataflow, one pass over every instruction (charged one work unit each)
+  collects the *open-capable* registers — the `src` of each `UpvalOpen` — with their element type, and rejects
+  (`UpvalContract`) a register opened with two element types, an open-capable register at or above the argument-window
+  base of any `Call`/`CallIndirect` of the function (the callee window would overwrite it), and an `UpvalClose` of a
+  register that is not open-capable. In the dataflow every write to an open-capable register — an instruction's write,
+  the extra writes of `IterInit`, and the `IterNext` edge writes — must be a value of exactly its element type
+  (`UpvalContract`), and `UpvalOpen`'s source must be initialized and of exactly the element type (`TypeMismatch`,
+  which also covers a parameter, written by no instruction). `UpvalOpen`'s result is a cell of that type (element type
+  function-free, checked as for `CellNew`). `GetUpval`/`SetUpval` are valid only in a closure body naming a **cell** slot
+  (`GetCaptureInvalid` / `CellMisuse`); `GetUpval` yields the slot's type and `SetUpval`'s source must be exactly it.
+  Together these establish that an open upvalue's register holds a value of its element type while its frame lives.
 - **Generic code.** A function type may mention the enclosing declaration's type parameters, in signatures, slots,
   capture slots, type tables and type arguments; it is validated and charged like an application (L4, L5, L10, L15)
   and substituted per executable instance. A shared generic body is verified once, with its parameters abstract: a
@@ -429,6 +452,10 @@ and leaves nothing to the VM's type checks.
   `2·count` for a map, and must fit the frame (checked with 64-bit arithmetic). An `IterInit`/`IterNext` state window
   is three registers inside the frame; an `IterNext` exit target is in range, and its destinations lie outside the
   state window and differ from each other.
+- **No construction state.** The verifier does not track a collection's admitted capacity or whether it is still under
+  construction: `CollExtend` is accepted on any collection of the right type, also after it was read, iterated, shared
+  or passed as an argument. The VM defines an entry past the admitted capacity as an ordinary insertion
+  ([vm-runtime.md](vm-runtime.md)), so no verified module depends on the compiler's construction protocol for safety.
 - **Hidden iteration state.** `IterInit` types its three state registers as iteration state bound to the collection
   type, the mode and the slot. Iteration state meets only identical iteration state at a join (anything else poisons
   the register like a cell merge). In a function that contains an `IterInit`, **any read of iteration state by an

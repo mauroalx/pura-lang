@@ -1618,3 +1618,6 @@ fn call_indirect_charges_inside_the_simple_region_reach_the_run_counter() {
     ));
     assert_eq!(crate::exec::test_hooks::last_steps(), 6);
 }
+
+#[path = "function_tests_upval.rs"]
+mod upval;

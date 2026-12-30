@@ -34,15 +34,15 @@ fn text(b: &[u8]) -> String {
 #[test]
 fn a_loop_of_simple_instructions_is_charged_exactly_one_step_per_instruction() {
     let file = entry("steps", STEPS);
-    // 801 instructions are dispatched (802 with the earlier code generation, which copied the argument of `bump` into its
-    // window with one more `Move`, executed once): exactly enough runs to the end, one more too, one fewer stops at the
-    // last one.
-    for n in [801, 802] {
+    // 735 instructions are dispatched: 801 before the evaluated inlining of `bump` (step rule: each of its 33
+    // inlined executions no longer charges the call, its one argument-window step and its return, and charges one result
+    // `Move`: 801 - 2 * 33). Exactly enough runs to the end, one more too, one fewer stops at the last one.
+    for n in [735, 736] {
         let o = pura(&file, Some(n));
         assert!(o.status.success(), "{n}: {}", text(&o.stderr));
         assert_eq!(text(&o.stdout), "69\ntrue\n");
     }
-    let o = pura(&file, Some(800));
+    let o = pura(&file, Some(734));
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(text(&o.stdout), "69\ntrue\n");
     assert!(text(&o.stderr).contains("R0001"), "{}", text(&o.stderr));
@@ -156,13 +156,19 @@ fn wide_generic_calls_are_charged_exactly() {
     // resolution. 1,273 = the 1,451 steps of the earlier code generation, minus the
     // 178 argument copies (`Move`, one step each) that are no longer executed because arguments computed by an
     // instruction are written directly into the call window (counted independently on the executed instructions).
+    // 533 with the evaluated inlining of closed scalar generic sites (step rule of ): each of the 20
+    // inlined `wide::<Int>` executions no longer charges the call (1), its 17 argument-window steps, the 19 type
+    // resolution steps of the general generic call (17 parameters, the result, the instance) and the return (1), and
+    // charges one result `Move`: 1,273 - 20 * 37 = 533 (cross-checked by differencing 19 and 20 iterations under both
+    // code generations: 60 and 23 steps per iteration; 23 = the loop's executed instructions counted on the source).
+    // The `wide::<String>` site is not inlined and keeps the general generic call accounting.
     let file = entry("wide_generic", WIDE_GENERIC);
-    for n in [1_273, 1_274] {
+    for n in [533, 534] {
         let o = pura(&file, Some(n));
         assert!(o.status.success(), "{n}: {}", text(&o.stderr));
         assert_eq!(text(&o.stdout), "190\nq\n");
     }
-    let o = pura(&file, Some(1_272));
+    let o = pura(&file, Some(532));
     assert_eq!(
         (o.status.code(), text(&o.stdout)),
         (Some(1), "190\nq\n".to_string())
@@ -177,13 +183,17 @@ fn repeated_generic_calls_are_charged_and_typed_exactly() {
     // are those of the interpreter that resolves every call afresh. 1,664 = the 1,694 steps of the earlier code
     // generation, minus the 30 copies (`Move`, one step each) no longer executed
     // (arguments and call results written directly), counted independently on the executed instructions.
+    // 1,484 with the 30 closed `id::<Int>(1)` sites are inlined; each no longer charges the call, its one
+    // argument step, its 3 type-resolution steps and the return, and needs no result `Move` (the result is already in
+    // the argument register): 1,664 - 30 * 6 = 1,484 (differencing 29 and 30 iterations: 55 and 49 per iteration). The
+    // `wrap` sites (not leaves) and `id::<U>` inside `wrap` (an open site) keep the general generic call accounting.
     let file = entry("generic_sites", GENERIC_SITES);
-    for n in [1_664, 1_665] {
+    for n in [1_484, 1_485] {
         let o = pura(&file, Some(n));
         assert!(o.status.success(), "{n}: {}", text(&o.stderr));
         assert_eq!(text(&o.stdout), "465\nab\n");
     }
-    let o = pura(&file, Some(1_663));
+    let o = pura(&file, Some(1_483));
     assert_eq!(
         (o.status.code(), text(&o.stdout)),
         (Some(1), "465\nab\n".to_string())

@@ -434,6 +434,12 @@ impl<P: Payload> Heap<P> {
         self.latch();
     }
 
+    /// Latches an integrity fault (the run reports `HeapIntegrity` at its end): for a broken internal invariant detected
+    /// outside the heap (format v9: an open upvalue whose register is not a value when it is closed).
+    pub(crate) fn latch_fault(&self) {
+        self.latch();
+    }
+
     fn latch(&self) {
         self.fault.set(true);
     }
@@ -460,6 +466,18 @@ impl<P: Payload> Heap<P> {
     pub(crate) fn reserve(&mut self, bytes: u64) -> Result<Reservation, HeapError> {
         #[cfg(test)]
         self.check_coverage("reserve");
+        self.admit_one(bytes)?;
+        self.reserved += 1;
+        self.reserved_bytes += bytes;
+        Ok(Reservation::new(self.brand, bytes))
+    }
+
+    /// The admission of one more object reservation of `bytes` payload bytes, shared by [`Heap::reserve`] and
+    /// [`Heap::admit_transient`] so that the two cannot diverge: object count, then bytes, then the backing growth when
+    /// the free slots and fresh capacity do not cover one more allocation. Records nothing; a refusal changes nothing
+    /// (the growth itself is all-or-nothing).
+    #[inline(always)]
+    fn admit_one(&mut self, bytes: u64) -> Result<(), HeapError> {
         let objects = self
             .live
             .checked_add(self.reserved)
@@ -480,9 +498,25 @@ impl<P: Payload> Heap<P> {
         if backed < self.reserved as usize + 1 {
             self.grow_for(self.reserved as usize + 1)?;
         }
-        self.reserved += 1;
-        self.reserved_bytes += bytes;
-        Ok(Reservation::new(self.brand, bytes))
+        Ok(())
+    }
+
+    /// L2: the admission of [`Heap::reserve`]`(bytes)` immediately followed by [`Heap::unreserve`] of that
+    /// reservation, without recording it: the same refusals in the same order (object count, bytes, then the backing
+    /// growth when the free slots and fresh capacity do not cover one more allocation, with the same growth), and the
+    /// counts end as after the pair (unchanged). Only for a reservation that would be returned at once, with nothing in
+    /// between.
+    #[inline(always)]
+    pub(crate) fn admit_transient(&mut self, bytes: u64) -> Result<(), HeapError> {
+        #[cfg(test)]
+        self.check_coverage("reserve");
+        self.admit_one(bytes)?;
+        #[cfg(test)]
+        {
+            TRANSIENT_ADMISSIONS.with(|c| c.set(c.get() + 1));
+            self.check_coverage("unreserve");
+        }
+        Ok(())
     }
 
     /// Makes `wanted` allocations possible without further growth (free slots plus fresh capacity, with bitmaps and
@@ -700,6 +734,50 @@ impl<P: Payload> Heap<P> {
                 Err(e)
             }
         }
+    }
+
+    /// The slot index of the object a counted child reference of `h` names (`pick` selects it), both handles validated
+    /// (format v9: a closure's captured cell). Valid for [`Heap::get_at`], [`Heap::get_at_mut`] and
+    /// [`Heap::dup_child_at`] until the next release.
+    pub(crate) fn child_index(
+        &self,
+        h: &Handle,
+        pick: impl FnOnce(&P) -> Option<&Handle>,
+    ) -> Result<u32, HeapError> {
+        let i = self.slot_of(h)?;
+        let p = self.slots[i]
+            .payload
+            .as_ref()
+            .expect("live slot has a payload");
+        let c = pick(p).ok_or(HeapError::Integrity)?;
+        self.slot_of(c).map(|j| j as u32)
+    }
+
+    /// Mutable access to the live payload at slot `i` (an index from [`Heap::index_of`] or [`Heap::child_index`] with
+    /// no release since), regardless of sharing: identity-bearing mutable objects only (cells).
+    pub(crate) fn get_at_mut(&mut self, i: u32) -> Option<&mut P> {
+        self.slots.get_mut(i as usize)?.payload.as_mut()
+    }
+
+    /// [`Heap::dup_child`] for the parent at slot `i` (an index from [`Heap::index_of`] or [`Heap::child_index`] with
+    /// no release since).
+    pub(crate) fn dup_child_at(
+        &mut self,
+        i: u32,
+        pick: impl FnOnce(&P) -> Option<&Handle>,
+    ) -> Result<Handle, HeapError> {
+        let (idx, gen, brand) = {
+            let p = self
+                .slots
+                .get(i as usize)
+                .and_then(|s| s.payload.as_ref())
+                .ok_or(HeapError::Integrity)?;
+            pick(p).ok_or(HeapError::Integrity)?.parts()
+        };
+        let child = Handle::new(idx, gen, brand);
+        let r = self.dup(&child);
+        child.consume();
+        r
     }
 
     // Inlined into its callers: out of line, the result is returned through memory as three 32-bit stores and a
@@ -1137,6 +1215,29 @@ impl<P: Payload> Heap<P> {
         Ok(r)
     }
 
+    /// The post-commit settlement of an in-place change committed with nothing admitted — exactly what
+    /// [`Heap::install`] does after its closure with a zero-byte admission: the byte count follows the stored charge
+    /// (`bytes − before + after`; an impossible count is a latched integrity fault), and a charge above `before` (more
+    /// than the nothing admitted) is a latched integrity fault.
+    pub(crate) fn settle_charge(&mut self, before: u64, after: u64) -> Result<(), HeapError> {
+        match self
+            .bytes
+            .checked_sub(before)
+            .and_then(|b| b.checked_add(after))
+        {
+            Some(b) => self.bytes = b,
+            None => {
+                self.latch();
+                return Err(HeapError::Integrity);
+            }
+        }
+        if after > before {
+            self.latch();
+            return Err(HeapError::Integrity);
+        }
+        Ok(())
+    }
+
     /// A weak reference to the live object behind `h` (validated: an invalid handle latches the fault). It owns no count
     /// and is not charged to any limit.
     pub(crate) fn downgrade(&self, h: &Handle) -> Result<WeakRef, HeapError> {
@@ -1270,3 +1371,11 @@ pub(crate) fn slot_size_for_test() -> usize {
 mod tests;
 #[cfg(test)]
 mod tests_accounted;
+#[cfg(test)]
+mod tests_transient;
+
+#[cfg(test)]
+thread_local! {
+    /// L2: transient admissions made by [`Heap::admit_transient`] (path probe).
+    pub(crate) static TRANSIENT_ADMISSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}

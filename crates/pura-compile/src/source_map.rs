@@ -28,12 +28,35 @@ use pura_span::{LineCol, SourceFile, Span};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FunctionSpans {
     spans: Vec<Span>,
+    /// Origin table: the pre-inlining coordinate `(function, instruction)` of each instruction, in lockstep with
+    /// `spans`, when the inlining pass rewrote this function; empty when every instruction is its own origin. Diagnostic
+    /// metadata only (like the spans): never consulted for execution, never serialized.
+    origins: Vec<(u32, u32)>,
 }
 
 impl FunctionSpans {
     #[must_use]
     pub fn new(spans: Vec<Span>) -> Self {
-        FunctionSpans { spans }
+        FunctionSpans {
+            spans,
+            origins: Vec::new(),
+        }
+    }
+
+    /// Spans plus the per-instruction pre-inlining origins (same length as `spans`; see [`SourceMap::validate`]).
+    #[must_use]
+    pub fn with_origins(spans: Vec<Span>, origins: Vec<(u32, u32)>) -> Self {
+        FunctionSpans { spans, origins }
+    }
+
+    /// The pre-inlining origin of instruction `offset` of function `func` (the coordinate itself when the function was
+    /// not rewritten).
+    #[must_use]
+    pub fn origin(&self, func: u32, offset: usize) -> (u32, u32) {
+        self.origins
+            .get(offset)
+            .copied()
+            .unwrap_or((func, offset as u32))
     }
 
     /// The span of instruction `offset`, if present.
@@ -80,6 +103,9 @@ pub enum SourceMapError {
     },
     /// A span lies outside the source (`hi` beyond the source length, or inverted).
     SpanOutOfBounds { func: u32, offset: u32 },
+    /// A function's origin table is not empty and its length differs from its instruction count, or an origin names a
+    /// function or instruction the module does not have.
+    OriginMismatch { func: u32, offset: u32 },
 }
 
 impl fmt::Display for SourceMapError {
@@ -97,6 +123,9 @@ impl fmt::Display for SourceMapError {
                     f,
                     "function {func} instr {offset}: span out of source bounds"
                 )
+            }
+            SourceMapError::OriginMismatch { func, offset } => {
+                write!(f, "function {func} instr {offset}: inconsistent origin")
             }
         }
     }
@@ -132,6 +161,16 @@ impl SourceMap {
     #[must_use]
     pub fn span(&self, func: FuncIdx, offset: usize) -> Option<Span> {
         self.function_spans(func)?.span(offset)
+    }
+
+    /// The pre-inlining coordinate `(function, instruction)` of an instruction: where the instruction came from before
+    /// the inlining pass copied it into a caller (the coordinate itself otherwise, or when the function is unknown).
+    #[must_use]
+    pub fn origin(&self, func: FuncIdx, offset: usize) -> (u32, u32) {
+        match self.function_spans(func) {
+            Some(fs) => fs.origin(func.0, offset),
+            None => (func.0, offset as u32),
+        }
     }
 
     #[must_use]
@@ -194,6 +233,21 @@ impl SourceMap {
                     });
                 }
             }
+            if !fspans.origins.is_empty() {
+                if fspans.origins.len() != chunk.code.len() {
+                    return Err(SourceMapError::OriginMismatch { func, offset: 0 });
+                }
+                // An origin is a pre-inlining coordinate: its instruction index refers to the function's code before
+                // the pass rewrote it, which the module no longer holds, so only the function is checked here.
+                for (offset, &(of, _)) in fspans.origins.iter().enumerate() {
+                    if module.functions.get(of as usize).is_none() {
+                        return Err(SourceMapError::OriginMismatch {
+                            func,
+                            offset: offset as u32,
+                        });
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -213,6 +267,44 @@ mod tests {
             m.functions.push(f);
         }
         m
+    }
+
+    #[test]
+    fn origins_are_identity_by_default_and_validated_when_present() {
+        let m = module_with_code(&[2, 3]);
+        let sp = |n: usize| vec![Span::new(0, 1); n];
+        let mut map = SourceMap::new("t.pr");
+        map.push_function(FunctionSpans::new(sp(2)));
+        map.push_function(FunctionSpans::with_origins(
+            sp(3),
+            vec![(1, 0), (0, 1), (1, 1)],
+        ));
+        assert_eq!(map.validate(&m, 10), Ok(()));
+        assert_eq!(map.origin(FuncIdx(0), 1), (0, 1), "no table: identity");
+        assert_eq!(map.origin(FuncIdx(1), 1), (0, 1), "table entry");
+        assert_eq!(
+            map.origin(FuncIdx(7), 4),
+            (7, 4),
+            "unknown function: identity"
+        );
+        // A table of the wrong length, and an origin naming a missing function, are inconsistent maps.
+        let mut short = SourceMap::new("t.pr");
+        short.push_function(FunctionSpans::new(sp(2)));
+        short.push_function(FunctionSpans::with_origins(sp(3), vec![(1, 0)]));
+        assert_eq!(
+            short.validate(&m, 10),
+            Err(SourceMapError::OriginMismatch { func: 1, offset: 0 })
+        );
+        let mut far = SourceMap::new("t.pr");
+        far.push_function(FunctionSpans::new(sp(2)));
+        far.push_function(FunctionSpans::with_origins(
+            sp(3),
+            vec![(1, 0), (9, 0), (1, 1)],
+        ));
+        assert_eq!(
+            far.validate(&m, 10),
+            Err(SourceMapError::OriginMismatch { func: 1, offset: 1 })
+        );
     }
 
     #[test]

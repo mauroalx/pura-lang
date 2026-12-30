@@ -13,8 +13,26 @@
 //! produced by `pura_sema::analyze` only when there are no errors), so names/types are already
 //! resolved; it never re-resolves them. Lowering to bytecode is step 4 (not here).
 
+mod inline;
 mod lower;
 mod source_map;
+#[doc(hidden)]
+pub use inline::{set_closure_inlining_for_tests, set_inlining_for_tests};
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use inline::{set_i6_force_scalar_for_tests, set_i6_rules_for_tests};
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use inline::{take_closure_census_for_tests, take_closure_sites_for_tests};
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use lower::set_coll_key_for_tests;
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use lower::set_map_match_for_tests;
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use lower::set_map_set_int_for_tests;
 pub use lower::{lower_module, lower_module_with_budget, lower_program_with_budget, LowerResult};
 
 /// One module of a whole program, as compilation consumes it: the modules come in canonical order (dependencies

@@ -32,6 +32,24 @@ fn raise(c: &CInstr) -> Option<Instr> {
             b,
         },
         CInstr::FloatArith { op, dst, a, b } => Instr::FloatArith { op, dst, a, b },
+        CInstr::FloatAdd { dst, a, b } => Instr::FloatArith {
+            op: NumBinOp::Add,
+            dst,
+            a,
+            b,
+        },
+        CInstr::FloatSub { dst, a, b } => Instr::FloatArith {
+            op: NumBinOp::Sub,
+            dst,
+            a,
+            b,
+        },
+        CInstr::FloatMul { dst, a, b } => Instr::FloatArith {
+            op: NumBinOp::Mul,
+            dst,
+            a,
+            b,
+        },
         CInstr::NegInt { dst, a } => Instr::NegInt { dst, a },
         CInstr::NegFloat { dst, a } => Instr::NegFloat { dst, a },
         CInstr::Not { dst, a } => Instr::Not { dst, a },
@@ -86,14 +104,22 @@ fn raise(c: &CInstr) -> Option<Instr> {
             targs: Vec::new(),
         },
         CInstr::ReturnFast { src, .. } => Instr::Return { src },
-        CInstr::CallIndirect { base, argc, callee } => Instr::CallIndirect { base, argc, callee },
+        CInstr::CallIndirect {
+            base, argc, callee, ..
+        } => Instr::CallIndirect { base, argc, callee },
         CInstr::Return { src } => Instr::Return { src },
         CInstr::IntOpK { .. }
         | CInstr::IntCmpKJf { .. }
         | CInstr::IntCmpJf { .. }
+        | CInstr::IntCmpGeKJf { .. }
+        | CInstr::IntCmpGeJf { .. }
+        | CInstr::FloatCmpJf { .. }
+        | CInstr::IntAddJ { .. }
         | CInstr::Move2 { .. }
         | CInstr::LoadIntK { .. }
         | CInstr::LoadIntKR { .. }
+        | CInstr::LoadUnit { .. }
+        | CInstr::LoadUnitMove { .. }
         | CInstr::MoveR { .. } => return None,
         CInstr::NewRecK { dst, n, f, ty } => Instr::NewRecord {
             dst: Reg(u32::from(dst)),
@@ -103,7 +129,7 @@ fn raise(c: &CInstr) -> Option<Instr> {
                 .map(|r| Reg(u32::from(*r)))
                 .collect(),
         },
-        CInstr::General => return None,
+        CInstr::General | CInstr::OptMatch { .. } => return None,
     })
 }
 
@@ -280,6 +306,20 @@ fn samples() -> Vec<Instr> {
             src: Reg(1),
         },
         Instr::LoadSelf { dst: Reg(0) },
+        Instr::UpvalOpen {
+            dst: Reg(0),
+            src: Reg(1),
+            ty: t,
+        },
+        Instr::UpvalClose { reg: Reg(0) },
+        Instr::GetUpval {
+            dst: Reg(0),
+            idx: 0,
+        },
+        Instr::SetUpval {
+            idx: 0,
+            src: Reg(1),
+        },
         Instr::CleanupPushClosure {
             func: FuncIdx(0),
             targs: vec![],
@@ -551,6 +591,8 @@ fn every_instruction_variant_is_classified_for_reference_sets() {
             "Return",
             "MatchDispatch",
             "CellSet",
+            "UpvalClose",
+            "SetUpval",
             "CleanupPushClosure",
             "CleanupPushDispose",
         ];
@@ -1071,7 +1113,8 @@ fn region_marking_covers_exactly_the_runs_of_at_least_the_minimum() {
         c[t + 3],
         CInstr::MoveR {
             dst: Reg(0),
-            src: Reg(9)
+            src: Reg(9),
+            proven: 0
         }
     );
     assert!(c[t + 4..].iter().all(|e| matches!(e, CInstr::Move { .. })));
@@ -1095,7 +1138,8 @@ fn region_marking_covers_exactly_the_runs_of_at_least_the_minimum() {
         c[0],
         CInstr::MoveR {
             dst: Reg(3),
-            src: Reg(4)
+            src: Reg(4),
+            proven: 0
         }
     );
 }
@@ -1172,6 +1216,7 @@ fn stream(spec: &str) -> Vec<CInstr> {
                 base: r,
                 argc: 0,
                 callee: r,
+                proven: false,
             },
             'g' => CInstr::General,
             'r' => CInstr::Return { src: None },
@@ -1390,4 +1435,271 @@ fn new_record_lowering_boundaries() {
         assert!(matches!(lower(&i), CInstr::General), "{i:?} stays general");
     }
     assert_eq!(std::mem::size_of::<CInstr>(), 16);
+}
+
+/// `IntCmp` `>=` / `>` followed by `JumpIfFalse` on its result fuse into `IntCmpGeJf` (two registers) or, after a small
+/// `LoadConst` into the right operand, `IntCmpGeKJf`; without the jump they stay unfused (no `IntOpK` form exists).
+#[test]
+fn greater_comparisons_fuse_with_their_jump() {
+    let consts = pura_bytecode::ConstPool::default();
+    for (op, ge) in [
+        (pura_bytecode::CmpOp::Ge, true),
+        (pura_bytecode::CmpOp::Gt, false),
+    ] {
+        let code = [
+            Instr::IntCmp {
+                op,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::JumpIfFalse {
+                cond: Reg(2),
+                target: CodeOffset(0),
+            },
+            Instr::Return { src: Some(Reg(0)) },
+        ];
+        let mut out = lower_slice(&code);
+        fuse(&code, &consts, &mut out);
+        assert_eq!(
+            out[0],
+            CInstr::IntCmpGeJf {
+                ge,
+                dst: 2,
+                a: 0,
+                b: 1,
+                target: 0
+            }
+        );
+        let alone = [
+            Instr::IntCmp {
+                op,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::Return { src: Some(Reg(0)) },
+        ];
+        let mut out = lower_slice(&alone);
+        fuse(&alone, &consts, &mut out);
+        assert_eq!(out[0], lower(&alone[0]), "no fusion without the jump");
+    }
+}
+
+/// `FloatCmp` (`<`, `<=`, `>`, `>=`) followed by `JumpIfFalse` on its result fuses into `FloatCmpJf`; `==`/`!=` and a
+/// comparison not followed by its jump stay unfused.
+#[test]
+fn float_comparisons_fuse_with_their_jump() {
+    let consts = pura_bytecode::ConstPool::default();
+    for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+        let code = [
+            Instr::FloatCmp {
+                op,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::JumpIfFalse {
+                cond: Reg(2),
+                target: CodeOffset(0),
+            },
+            Instr::Return { src: Some(Reg(0)) },
+        ];
+        let mut out = lower_slice(&code);
+        fuse(&code, &consts, &mut out);
+        assert_eq!(
+            out[0],
+            CInstr::FloatCmpJf {
+                op,
+                dst: 2,
+                a: 0,
+                b: 1,
+                target: 0
+            }
+        );
+        assert_eq!(out[1], lower(&code[1]), "the jump stays in the stream");
+    }
+    for op in [CmpOp::Eq, CmpOp::Ne] {
+        let code = [
+            Instr::FloatCmp {
+                op,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Instr::JumpIfFalse {
+                cond: Reg(2),
+                target: CodeOffset(0),
+            },
+            Instr::Return { src: Some(Reg(0)) },
+        ];
+        let mut out = lower_slice(&code);
+        fuse(&code, &consts, &mut out);
+        assert_eq!(out[0], lower(&code[0]), "{op:?} is not fused");
+    }
+}
+
+/// A `LoadConst` of the `Unit` constant becomes `LoadUnit` (1:1); followed by a `Move` of exactly that
+/// register it becomes `LoadUnitMove` at the `LoadConst`'s pc, and the `Move` itself stays in the stream unchanged at
+/// `pc + 1` (a jump landing there runs the original `Move`). A `Move` of another register, an `Int` constant and a
+/// `Move` already fused into something else are not touched.
+#[test]
+fn a_unit_constant_load_is_specialized_and_the_following_move_kept() {
+    let mut consts = pura_bytecode::ConstPool::new();
+    let unit = consts.intern(pura_bytecode::Const::Unit);
+    let seven = consts.intern(pura_bytecode::Const::Int(7));
+    let code = [
+        Instr::LoadConst {
+            dst: Reg(1),
+            k: unit,
+        },
+        Instr::Move {
+            dst: Reg(2),
+            src: Reg(1),
+        },
+        Instr::LoadConst {
+            dst: Reg(3),
+            k: unit,
+        },
+        Instr::Move {
+            dst: Reg(4),
+            src: Reg(5),
+        },
+        Instr::LoadConst {
+            dst: Reg(6),
+            k: unit,
+        },
+        Instr::LoadConst {
+            dst: Reg(7),
+            k: seven,
+        },
+        Instr::Return { src: Some(Reg(7)) },
+    ];
+    let mut out = lower_slice(&code);
+    fuse(&code, &consts, &mut out);
+    assert_eq!(out[0], CInstr::LoadUnitMove { s: 1, d: 2 });
+    assert_eq!(
+        out[1],
+        lower(&code[1]),
+        "the Move stays at pc + 1 for other paths"
+    );
+    assert_eq!(
+        out[2],
+        CInstr::LoadUnit { dst: Reg(3) },
+        "a Move of another register is not fused"
+    );
+    assert_eq!(out[3], lower(&code[3]));
+    assert_eq!(out[4], CInstr::LoadUnit { dst: Reg(6) });
+    assert_eq!(out[5], CInstr::LoadIntK { dst: 7, k: 7 });
+    // `s == d`: `LoadConst r1 <- Unit; Move r1 <- r1` fuses (both halves write `Unit` to r1), the Move kept.
+    let code = [
+        Instr::LoadConst {
+            dst: Reg(1),
+            k: unit,
+        },
+        Instr::Move {
+            dst: Reg(1),
+            src: Reg(1),
+        },
+        Instr::Return { src: None },
+    ];
+    let mut out = lower_slice(&code);
+    fuse(&code, &consts, &mut out);
+    assert_eq!(out[0], CInstr::LoadUnitMove { s: 1, d: 1 });
+    assert_eq!(out[1], lower(&code[1]));
+}
+
+/// The receiver copy before a fused call is elidable only when no jump lands strictly after the copy up to
+/// the call; a jump into the middle (here a back edge to the key computation) refuses it, and so do a read of the base
+/// in between, a write of the map register in between and a heap constant loaded in between.
+#[test]
+fn receiver_copy_elision_respects_jump_targets_and_operands() {
+    let mut consts = pura_bytecode::ConstPool::new();
+    let one = consts.intern(pura_bytecode::Const::Int(1));
+    let text = consts.intern(pura_bytecode::Const::Str("s".into()));
+    let call = Instr::CallNativeT {
+        native: NativeIdx(0),
+        base: Reg(9),
+        argc: 2,
+        dst: Reg(9),
+        ret: TypeRef::Instance(0),
+    };
+    let body = |mid: Instr| {
+        vec![
+            Instr::Move {
+                dst: Reg(9),
+                src: Reg(0),
+            },
+            mid,
+            call.clone(),
+            Instr::Return { src: None },
+        ]
+    };
+    let key = Instr::IntArith {
+        op: pura_bytecode::NumBinOp::Rem,
+        dst: Reg(10),
+        a: Reg(1),
+        b: Reg(2),
+    };
+    // Plain shape: elidable, the map is r0.
+    let code = body(key.clone());
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        Some((0, 0))
+    );
+    // A jump landing on the key instruction (pc 1): refused.
+    let mut code = body(key.clone());
+    code.push(Instr::Jump {
+        target: pura_bytecode::CodeOffset(1),
+    });
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        None
+    );
+    // A jump landing on the call itself (pc 2): refused.
+    let mut code = body(key.clone());
+    code.push(Instr::Jump {
+        target: pura_bytecode::CodeOffset(2),
+    });
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        None
+    );
+    // A jump landing on the copy (pc 0): allowed (every path still passes the copy's pc).
+    let mut code = body(key.clone());
+    code.push(Instr::Jump {
+        target: pura_bytecode::CodeOffset(0),
+    });
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        Some((0, 0))
+    );
+    // The base read in between: refused.
+    let code = body(Instr::IntArith {
+        op: pura_bytecode::NumBinOp::Add,
+        dst: Reg(10),
+        a: Reg(9),
+        b: Reg(2),
+    });
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        None
+    );
+    // A heap constant loaded in between: refused; an Int constant: allowed.
+    let code = body(Instr::LoadConst {
+        dst: Reg(10),
+        k: text,
+    });
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        None
+    );
+    let code = body(Instr::LoadConst {
+        dst: Reg(10),
+        k: one,
+    });
+    assert_eq!(
+        elidable_receiver_copy(&code, &consts, &jump_targets(&code), 2, Reg(9)),
+        Some((0, 0))
+    );
 }

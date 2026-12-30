@@ -27,6 +27,14 @@ pub(crate) use keys::MAX_KEY_WORK;
 #[cfg(test)]
 mod charge_tests;
 #[cfg(test)]
+mod dense_rebuild_tests;
+#[cfg(test)]
+mod direct_compaction_tests;
+#[cfg(test)]
+mod direct_index_tests;
+#[cfg(test)]
+mod hash_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::exec::charge_steps;
@@ -104,7 +112,16 @@ impl<'a> Meter<'a> {
         }
     }
 
+    /// Test-only: (work units charged, steps charged) so far.
+    #[cfg(test)]
+    pub(crate) fn tally(&self) -> (u64, u64) {
+        (self.units, self.charged)
+    }
+
     /// Charges `u` more work units (before the work).
+    ///
+    /// L1: always inlined (out of line it cost a call and its frame per charge on the map write and removal paths).
+    #[inline(always)]
     pub(crate) fn units(&mut self, u: u64) -> Result<(), CollError> {
         let units = self.units.checked_add(u).ok_or(CollError::StepBudget)?;
         let want = 1 + units.saturating_sub(1) / 64;

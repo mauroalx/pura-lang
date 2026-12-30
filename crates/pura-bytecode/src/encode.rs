@@ -426,6 +426,17 @@ mod op {
     pub const MAKE_WEAK: u8 = 45;
     pub const UPGRADE: u8 = 46;
     pub const CALL_NATIVE_T: u8 = 47;
+    // Format v9 (experimental): open upvalues.
+    pub const UPVAL_OPEN: u8 = 48;
+    pub const UPVAL_CLOSE: u8 = 49;
+    pub const GET_UPVAL: u8 = 50;
+    pub const SET_UPVAL: u8 = 51;
+    // Register-operand collection key operation (format 10). Appended; no renumbering.
+    pub const COLL_KEY: u8 = 52;
+    // Map match (format 11). Appended; no renumbering.
+    pub const MAP_MATCH: u8 = 53;
+    // Typed map index write (format 12). Appended; no renumbering.
+    pub const MAP_SET_INT: u8 = 54;
 }
 
 /// `TypeExpr` wire tags (format v8). `0x00..=0x04` and `0x0A` (`Error`) primitives, `0x0B` + `u16` a handle leaf,
@@ -1185,6 +1196,38 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
             w.u8(op::LOAD_SELF);
             w.reg(dst);
         }
+        Instr::UpvalOpen { dst, src, ty } => {
+            w.u8(op::UPVAL_OPEN);
+            w.reg(dst);
+            w.reg(src);
+            enc_type_ref(w, ty);
+        }
+        Instr::UpvalClose { reg } => {
+            w.u8(op::UPVAL_CLOSE);
+            w.reg(reg);
+        }
+        Instr::GetUpval { dst, idx } => {
+            w.u8(op::GET_UPVAL);
+            w.reg(dst);
+            w.u16(idx);
+        }
+        Instr::SetUpval { idx, src } => {
+            w.u8(op::SET_UPVAL);
+            w.u16(idx);
+            w.reg(src);
+        }
+        Instr::CollKey {
+            op: kop,
+            dst,
+            coll,
+            key,
+        } => {
+            w.u8(op::COLL_KEY);
+            w.u8(kop.to_byte());
+            w.reg(dst);
+            w.reg(coll);
+            w.reg(key);
+        }
         Instr::CleanupPushDispose { handle, ty } => {
             w.u8(op::CLEANUP_PUSH_DISPOSE);
             w.reg(handle);
@@ -1263,6 +1306,35 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
                 }
             }
             w.u32(exit.0);
+        }
+        Instr::MapMatch {
+            op: mop,
+            map,
+            key,
+            dst,
+            val,
+            none,
+        } => {
+            w.u8(op::MAP_MATCH);
+            w.u8(mop.to_byte());
+            w.reg(map);
+            w.reg(key);
+            match dst {
+                None => w.u8(0),
+                Some(d) => {
+                    w.u8(1);
+                    w.reg(d);
+                }
+            }
+            w.u8(val.to_byte());
+            w.u32(none.0);
+        }
+        Instr::MapSetInt { map, key, src, val } => {
+            w.u8(op::MAP_SET_INT);
+            w.reg(map);
+            w.reg(key);
+            w.reg(src);
+            w.u8(val.to_byte());
         }
         Instr::MakeWeak { dst, src } => {
             w.u8(op::MAKE_WEAK);
@@ -2354,6 +2426,33 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
             src: r.reg()?,
         },
         op::LOAD_SELF => Instr::LoadSelf { dst: r.reg()? },
+        op::UPVAL_OPEN => Instr::UpvalOpen {
+            dst: r.reg()?,
+            src: r.reg()?,
+            ty: dec_type_ref(r)?,
+        },
+        op::UPVAL_CLOSE => Instr::UpvalClose { reg: r.reg()? },
+        op::GET_UPVAL => Instr::GetUpval {
+            dst: r.reg()?,
+            idx: r.u16()?,
+        },
+        op::SET_UPVAL => Instr::SetUpval {
+            idx: r.u16()?,
+            src: r.reg()?,
+        },
+        op::COLL_KEY => {
+            let b = r.u8()?;
+            let op = crate::KeyOp::from_byte(b).ok_or(DecodeError::BadTag {
+                what: "collection key operation",
+                value: b,
+            })?;
+            Instr::CollKey {
+                op,
+                dst: r.reg()?,
+                coll: r.reg()?,
+                key: r.reg()?,
+            }
+        }
         op::CLEANUP_PUSH_CLOSURE => {
             let func = FuncIdx(r.u32()?);
             let n_targs = r.u16()?;
@@ -2436,6 +2535,48 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
                 exit: crate::CodeOffset(r.u32()?),
             }
         }
+        op::MAP_MATCH => {
+            let b = r.u8()?;
+            let op = crate::MapMatchOp::from_byte(b).ok_or(DecodeError::BadTag {
+                what: "map match operation",
+                value: b,
+            })?;
+            let map = r.reg()?;
+            let key = r.reg()?;
+            let dst = if dec_bool(r.u8()?, "map match destination flag")? {
+                Some(r.reg()?)
+            } else {
+                None
+            };
+            let vb = r.u8()?;
+            let val = PrimTy::from_byte(vb)
+                .filter(|t| crate::map_match_val_ok(*t))
+                .ok_or(DecodeError::BadTag {
+                    what: "map match value type",
+                    value: vb,
+                })?;
+            Instr::MapMatch {
+                op,
+                map,
+                key,
+                dst,
+                val,
+                none: crate::CodeOffset(r.u32()?),
+            }
+        }
+        op::MAP_SET_INT => {
+            let map = r.reg()?;
+            let key = r.reg()?;
+            let src = r.reg()?;
+            let vb = r.u8()?;
+            let val = PrimTy::from_byte(vb)
+                .filter(|t| crate::map_match_val_ok(*t))
+                .ok_or(DecodeError::BadTag {
+                    what: "map index write value type",
+                    value: vb,
+                })?;
+            Instr::MapSetInt { map, key, src, val }
+        }
         op::MAKE_WEAK => Instr::MakeWeak {
             dst: r.reg()?,
             src: r.reg()?,
@@ -2511,6 +2652,11 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
                         what: "jump target",
                     });
                 }
+                Instr::MapMatch { none, .. } if !crate::offset_in_range(*none, code_len) => {
+                    return Err(DecodeError::IndexOutOfRange {
+                        what: "map match target",
+                    });
+                }
                 Instr::Call { func, .. }
                 | Instr::MakeFunc { func, .. }
                 | Instr::MakeClosure { func, .. }
@@ -2524,12 +2670,16 @@ fn check_well_formed(m: &BytecodeModule) -> Result<(), DecodeError> {
                 // verifier's job.
                 Instr::NewRecord { ty, .. }
                 | Instr::NewEnum { ty, .. }
-                | Instr::CellNew { ty, .. } => match ty {
+                | Instr::CellNew { ty, .. }
+                | Instr::UpvalOpen { ty, .. } => match ty {
                     TypeRef::Instance(i) if (*i as usize) >= n_closed => {
                         return Err(DecodeError::IndexOutOfRange { what: "instance" });
                     }
                     // A non-generic function may name its closed table only as a cell's element type.
-                    TypeRef::Open(_) if !f.is_generic() && !matches!(i, Instr::CellNew { .. }) => {
+                    TypeRef::Open(_)
+                        if !f.is_generic()
+                            && !matches!(i, Instr::CellNew { .. } | Instr::UpvalOpen { .. }) =>
+                    {
                         return Err(DecodeError::OpenInNonGeneric);
                     }
                     TypeRef::Open(e) if (*e as usize) >= n_type_exprs => {
@@ -3002,7 +3152,8 @@ mod tests {
         // MAGIC + version(7) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x08, 0x00, // format version = 8 (u16 LE)
+            0x0C,
+            0x00, // format version = 12 (u16 LE; v11 plus the typed map index write, opcode 54)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
@@ -3030,8 +3181,9 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x08,
-            0x00, // version 8 (v7 layout and instruction set extended by the collection forms)
+            0x0C,
+            0x00, // version 12 (v8 layout; v9's open-upvalue forms; the collection key operation, opcode 52, the
+            // map match instruction, opcode 53, and the typed map index write, opcode 54)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3373,8 +3525,8 @@ mod tests {
             intrinsic: None,
         });
         let bytes = enc(&m);
-        let back = decode(&bytes).expect("v8 module with type-defs decodes");
-        assert_eq!(back.format_version, 8);
+        let back = decode(&bytes).expect("module with type-defs decodes");
+        assert_eq!(back.format_version, 12);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -3461,10 +3613,13 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v7_are_rejected_only_v8_accepted() {
-        // The active pipeline accepts only v8: v1 through v7 headers are UnsupportedVersion (no dual runtime; a v7
-        // module is recompiled). v6 in particular is never reinterpreted (copied argument windows).
-        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 9, u16::MAX] {
+    fn v1_to_v11_are_rejected_only_v12_accepted() {
+        // The active pipeline accepts only v12: v1 through v11 headers are UnsupportedVersion (no dual runtime; an
+        // older module is recompiled). v6 in particular is never reinterpreted (copied argument windows); v8 is not
+        // either (its captured `var`s are heap cells, v9's are open upvalues). Each later format adds opcodes, so v9
+        // (without opcode 52), v10 (without opcode 53) and v11 (without opcode 54) are rejected as well, and 13 stays
+        // unknown.
+        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, u16::MAX] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -3475,7 +3630,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 8,
+                    expected: 12,
                 },
                 "version {bad} must be rejected"
             );

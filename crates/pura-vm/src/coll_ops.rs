@@ -182,9 +182,11 @@ pub(crate) fn exec_on(
             };
             let per = if kind == CollCtor::Map { 2 } else { 1 };
             for i in 0..u32::from(count) {
-                // Each entry is one insertion with its own charges and key-work budget against the capacity admitted
-                // at construction (so the outcome does not depend on chunk width); the first entry's base step is
-                // the dispatch step.
+                // Each entry is one insertion with its own charges and key-work budget (so the outcome does not
+                // depend on chunk width), within the capacity admitted at construction when it suffices and as an
+                // ordinary insertion past it; the first entry's base step is the dispatch step. Entries are not
+                // batched: a refused entry changes nothing and returns, the entries before it stay committed and
+                // the entries after it do not run (no rollback; see the instruction's documentation).
                 let r0 = Reg(base.0 + per * i);
                 let k = f.dup_reg(r0, pc)?;
                 let v = if kind == CollCtor::Map {
@@ -220,15 +222,14 @@ pub(crate) fn exec_on(
                 let m = m.as_mut().map_err(|_| VmError::HeapIntegrity)?;
                 let mut kb = KeyBudget::new(limits.max_key_work);
                 let r = match kind {
-                    CollCtor::List => list::push_within(heap, h, k)
+                    CollCtor::List => list::extend_entry(heap, h, k, m)
                         .map(|()| (Inserted::New, None))
                         .map_err(|(e, k)| (e, k, Value::Unit)),
-                    CollCtor::Map => {
-                        table::insert_with::<MapEntry>(heap, h, k, v, &mut kb, m, None, false)
-                    }
-                    CollCtor::Set => {
-                        table::insert_with::<Value>(heap, h, k, v, &mut kb, m, None, false)
-                    }
+                    // An ordinary insertion: within the capacity its `CollNew` admitted (every entry of a
+                    // construction) it needs no maintenance; past it, it grows or compacts as any insertion does,
+                    // charged before the work.
+                    CollCtor::Map => table::insert::<MapEntry>(heap, h, k, v, &mut kb, m, None),
+                    CollCtor::Set => table::insert::<Value>(heap, h, k, v, &mut kb, m, None),
                     CollCtor::Weak => Err((CollError::Integrity, k, v)),
                 };
                 match r {
@@ -267,11 +268,30 @@ pub(crate) fn exec_on(
             )?;
             f.pc += 1;
         }
+        Instr::MapSetInt { map, key, src, .. } => {
+            map_set_int(
+                &mut crate::ext::OpCtx::new(f, steps, limits, func, pc),
+                map,
+                key,
+                src,
+            )?;
+            f.pc += 1;
+        }
         Instr::Len { dst, coll } => {
             len(
                 &mut crate::ext::OpCtx::new(f, steps, limits, func, pc),
                 dst,
                 coll,
+            )?;
+            f.pc += 1;
+        }
+        Instr::CollKey { op, dst, coll, key } => {
+            crate::exec::coll_key_entry(
+                &mut crate::ext::OpCtx::new(f, steps, limits, func, pc),
+                crate::ext::key_member_code(op),
+                dst,
+                coll,
+                key,
             )?;
             f.pc += 1;
         }
@@ -294,6 +314,34 @@ pub(crate) fn exec_on(
             f.write_int(Reg(s.0 + 1), i64::from(mode.to_byte()) << MODE_SHIFT);
             f.write_int(Reg(s.0 + 2), gen as i64); // bit-cast; compared bit for bit
             f.pc += 1;
+        }
+        // Format 11: the general-dispatch form of a compiled map match (registers above 2^16); the same
+        // implementation as the simple loop's arm.
+        Instr::MapMatch {
+            op,
+            map,
+            key,
+            dst,
+            val,
+            none,
+        } => {
+            let flags =
+                crate::compact::map_match_flags(op, dst, val).ok_or(VmError::HeapIntegrity)?;
+            let next = crate::exec::map_match(
+                f,
+                steps,
+                limits,
+                func,
+                pc as usize,
+                &crate::exec::MapMatchOps {
+                    map,
+                    key,
+                    dst: dst.unwrap_or(Reg(0)),
+                    flags,
+                    none: none.0,
+                },
+            )?;
+            f.pc = next;
         }
         Instr::IterNext {
             state: s,
@@ -431,6 +479,12 @@ pub(crate) fn index_get(
     coll: Reg,
     key: Reg,
 ) -> Result<(), VmError> {
+    // The common case first: an in-range `Int` index into a `List` holding an inline element (no charge beyond the
+    // instruction's own step, as in the full path below; any other case runs the full path).
+    if let Some(v) = cx.f.list_get_inline(coll, key) {
+        cx.f.write(dst, v);
+        return Ok(());
+    }
     let (f, steps, func, pc, limits) = (&mut *cx.f, &mut *cx.steps, cx.func, cx.pc, cx.limits);
     let err = |e| vm_err(e, func, pc, limits);
     let _ = (&steps, &err);
@@ -503,7 +557,31 @@ pub(crate) fn index_set(
             return Err(e);
         }
     };
-    let r = match kind_of(heap, h) {
+    // An `Int` key resolves the receiver once (`table::map_set_int_flat`: the kind check, then for a map
+    // the whole index write); a list hands the value back and continues below without a second kind check.
+    let (v, kind) = if let (&Value::Int(key), true) = (&k, table::map_flat_on()) {
+        let mut m = Meter::after_base(steps, limits);
+        let mut kb = KeyBudget::new(limits.max_key_work);
+        match table::map_set_int_flat(heap, h, key, v, &mut kb, &mut m) {
+            table::MapSetInt::Done(Ok(old)) => {
+                // Replacement: the old value is released after the map is consistent.
+                if let Some(old) = old {
+                    old.release(heap);
+                }
+                return Ok(());
+            }
+            table::MapSetInt::Done(Err((e, k, v))) => {
+                k.release(heap);
+                v.release(heap);
+                return Err(err(e));
+            }
+            table::MapSetInt::NotColl(v) => (v, Err(VmError::HeapIntegrity)),
+            table::MapSetInt::List(v) => (v, Ok(CollCtor::List)),
+        }
+    } else {
+        (v, kind_of(heap, h))
+    };
+    let r = match kind {
         Ok(CollCtor::List) => {
             k.release(heap);
             match i.and_then(|i| {
@@ -524,7 +602,9 @@ pub(crate) fn index_set(
         Ok(CollCtor::Map) => {
             let mut m = Meter::after_base(steps, limits);
             let mut kb = KeyBudget::new(limits.max_key_work);
-            match table::insert::<MapEntry>(heap, h, k, v, &mut kb, &mut m, None) {
+            // An `Int` key took `table::map_set_int_flat` above.
+            let r = table::insert::<MapEntry>(heap, h, k, v, &mut kb, &mut m, None);
+            match r {
                 Ok((Inserted::New, _)) => Ok(()),
                 // Replacement: the old value is released after the map is consistent.
                 Ok((Inserted::Present(old), _)) => {
@@ -548,6 +628,75 @@ pub(crate) fn index_set(
     };
     r?;
     Ok(())
+}
+
+/// Format 12: the single semantic owner of `MapSetInt map, key, src` (run by the general dispatch through
+/// [`exec_on`] and by the extension tier): exactly [`index_set`] on a map with an `Int` key, without the list arm, the
+/// kind dispatch and the duplications that case does not need. In [`index_set`]'s order: the key register (an
+/// uninitialized register is the controlled fault), the value register (likewise), the map register (likewise; not a
+/// heap reference: an integrity fault); then `table::map_set_int_flat` (receiver resolution and kind check, key
+/// pre-walk, units, search, replacement or insertion, every charge and refusal in its order). The verifier admits it
+/// only on a `Map<Int, V>` receiver with an `Int` key and a `V` source (`V` an inline scalar), so a key that is not an
+/// `Int`, a value that is not inline and a receiver that is not a map are integrity faults (unreachable for verified
+/// code). Does not advance the pc.
+#[inline(never)]
+pub(crate) fn map_set_int(
+    cx: &mut crate::ext::OpCtx<'_, '_>,
+    map: Reg,
+    key: Reg,
+    src: Reg,
+) -> Result<(), VmError> {
+    // Test seam: with the flattened `Int`-key paths off, the generic index write (the same semantics).
+    #[cfg(test)]
+    if !table::map_flat_on() {
+        return index_set(cx, map, key, src);
+    }
+    #[cfg(test)]
+    MAP_SET_INT_RUNS.with(|c| c.set(c.get() + 1));
+    let (f, steps, func, pc, limits) = (&mut *cx.f, &mut *cx.steps, cx.func, cx.pc, cx.limits);
+    let k = match *f.read(key, pc)? {
+        Value::Int(k) => k,
+        _ => return Err(VmError::HeapIntegrity),
+    };
+    let v = f
+        .read(src, pc)?
+        .inline_copy()
+        .ok_or(VmError::HeapIntegrity)?;
+    let (h, heap) = f.obj_and_heap(map, pc)?;
+    let mut m = Meter::after_base(steps, limits);
+    let mut kb = KeyBudget::new(limits.max_key_work);
+    match table::map_set_int_flat(heap, h, k, v, &mut kb, &mut m) {
+        table::MapSetInt::Done(Ok(old)) => {
+            // Replacement: the old value is released after the map is consistent.
+            if let Some(old) = old {
+                old.release(heap);
+            }
+            // Test seam: an integrity fault latched by this write (defect injection; the next instruction's check point
+            // must refuse).
+            #[cfg(test)]
+            if LATCH_AFTER_MAP_SET.with(|c| c.replace(false)) {
+                heap.latch_for_test();
+            }
+            Ok(())
+        }
+        table::MapSetInt::Done(Err((e, k, v))) => {
+            k.release(heap);
+            v.release(heap);
+            Err(vm_err(e, func, pc, limits))
+        }
+        table::MapSetInt::NotColl(v) | table::MapSetInt::List(v) => {
+            v.release(heap);
+            Err(VmError::HeapIntegrity)
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Typed map index writes run by [`map_set_int`]'s own path (path probe).
+    pub(crate) static MAP_SET_INT_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// With it set, the next completed typed map index write latches an integrity fault (defect injection).
+    pub(crate) static LATCH_AFTER_MAP_SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The single semantic owner of `len` (run by the general dispatch through [`exec_on`] and by the extension tier).

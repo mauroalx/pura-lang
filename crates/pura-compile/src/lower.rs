@@ -26,7 +26,7 @@ use pura_ast::{
 use pura_bytecode::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
     CodeOffset, CollCtor, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk,
-    FunctionKind, InstanceEntry, Instr, IterMode, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    FunctionKind, InstanceEntry, Instr, IterMode, KeyOp, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
@@ -118,8 +118,98 @@ fn caps_of(set: CapabilitySet) -> CapabilityBits {
     .fold(CapabilityBits::empty(), |acc, (_, b)| acc.union(*b))
 }
 
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    /// Test seam: whether the proven collection key operations lower to `CollKey` (default) or keep the generic
+    /// `CallNativeT` (to compare both forms in one binary). Absent from distribution builds (always enabled there).
+    static COLL_KEY_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Test seam (see `COLL_KEY_ENABLED`): test builds only; not part of any language or API contract.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn set_coll_key_for_tests(on: bool) {
+    COLL_KEY_ENABLED.with(|c| c.set(on));
+}
+
+/// Whether the proven collection key operations lower to `CollKey` (always outside test builds).
+fn coll_key_enabled() -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    {
+        COLL_KEY_ENABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-seams")))]
+    {
+        true
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    /// Test seam (format 11): whether the proven map matches lower to `MapMatch` (default) or keep the generic
+    /// `CallNativeT` + tag test (to compare both forms in one binary). Absent from distribution builds.
+    static MAP_MATCH_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Test seam (see `MAP_MATCH_ENABLED`): test builds only; not part of any language or API contract.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn set_map_match_for_tests(on: bool) {
+    MAP_MATCH_ENABLED.with(|c| c.set(on));
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    /// Test seam (format 12): whether a `Map<Int, inline scalar>` index write lowers to `MapSetInt` (default) or
+    /// keeps the generic `IndexSet` (to compare both forms in one binary). Absent from distribution builds.
+    static MAP_SET_INT_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Test seam (see `MAP_SET_INT_ENABLED`): test builds only; not part of any language or API contract.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn set_map_set_int_for_tests(on: bool) {
+    MAP_SET_INT_ENABLED.with(|c| c.set(on));
+}
+
+/// Whether a `Map<Int, inline scalar>` index write lowers to `MapSetInt` (always outside test builds).
+fn map_set_int_enabled() -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    {
+        MAP_SET_INT_ENABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-seams")))]
+    {
+        true
+    }
+}
+
+/// Whether the proven map matches lower to `MapMatch` (always outside test builds).
+fn map_match_enabled() -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    {
+        MAP_MATCH_ENABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-seams")))]
+    {
+        true
+    }
+}
+
+/// The statically selected shape of a map match (format 11; see [`Lowerer::map_match_shape`]).
+struct MapMatchShape<'e> {
+    op: pura_bytecode::MapMatchOp,
+    recv: &'e Expr,
+    key: &'e Expr,
+    some_arm: &'e MatchArm,
+    none_arm: &'e MatchArm,
+    binding: Option<&'e Ident>,
+    val: PrimTy,
+}
+
 /// A lowered function: its chunk and the source span of each instruction.
-type LoweredFunction = (FunctionChunk, Vec<Span>);
+/// A lowered function: its chunk, its spans and its scalar-result evidence (both in lockstep with `code`).
+type LoweredFunction = (FunctionChunk, Vec<Span>, Vec<bool>);
 
 /// The deterministic mapping from the semantic model's identities to bytecode identities. It only reads the
 /// resolved model (no inference):
@@ -1023,6 +1113,8 @@ pub(crate) fn lower_units_with_budgets(
     // Closure bodies are numbered after every top-level function.
     tm.closure_base
         .set(u32::try_from(jobs.len()).unwrap_or(u32::MAX));
+    // The lowered functions, in index order, with their spans; the inlining pass runs over them before they are stored.
+    let mut pending: Vec<LoweredFunction> = Vec::new();
     for (f, generic) in jobs {
         // The instruction budget is aggregate over the whole module: once it is exhausted, no further function
         // is lowered (its code could not be accepted either).
@@ -1038,9 +1130,8 @@ pub(crate) fn lower_units_with_budgets(
             }
             (c, had_errors)
         };
-        if let Some((chunk, spans)) = lowered {
-            module.functions.push(chunk);
-            source_map.push_function(FunctionSpans::new(spans));
+        if let Some(l) = lowered {
+            pending.push(l);
         } else if !lw_had_errors
             && !tm.node_budget_exceeded()
             && !tm.work_exceeded()
@@ -1062,10 +1153,7 @@ pub(crate) fn lower_units_with_budgets(
     // incomplete: that is diagnosed, never silently accepted.
     for (k, c) in tm.closure_chunks.take().into_iter().enumerate() {
         match c {
-            Some((chunk, spans)) => {
-                module.functions.push(chunk);
-                source_map.push_function(FunctionSpans::new(spans));
-            }
+            Some(l) => pending.push(l),
             None if !diagnostics.has_errors()
                 && !tm.node_budget_exceeded()
                 && !tm.work_exceeded()
@@ -1075,6 +1163,26 @@ pub(crate) fn lower_units_with_budgets(
             }
             None => {}
         }
+    }
+    // The pre-inlining origin of every rewritten function's instructions (diagnostics; see `SourceMap::origin`).
+    let mut origins: Vec<Vec<(u32, u32)>> = Vec::new();
+    // Evaluated inlining (see `inline.rs`): only over a complete, error-free module, within the instruction budget left.
+    if !diagnostics.has_errors()
+        && !tm.node_budget_exceeded()
+        && !tm.work_exceeded()
+        && !tm.instr_budget_exceeded()
+    {
+        crate::inline::inline_leaves(
+            &mut pending,
+            &mut module.consts,
+            tm.remaining_instrs.get(),
+            &mut origins,
+        );
+    }
+    origins.resize(pending.len(), Vec::new());
+    for ((chunk, spans, _), origin) in pending.into_iter().zip(origins) {
+        module.functions.push(chunk);
+        source_map.push_function(FunctionSpans::with_origins(spans, origin));
     }
     if tm.node_budget_exceeded() {
         // One controlled diagnostic for the whole module: the generics limit family (L5).
@@ -1145,6 +1253,14 @@ struct Lowerer<'a> {
     pool: &'a mut ConstPool,
     /// Register holding each parameter / `let` / `var` binding (consts are not registers).
     reg_of: HashMap<SymbolId, Reg>,
+    /// Format v9 (open upvalues): the captured `var`s of an enclosing function that this closure body reads and writes
+    /// through its capture slot (`GetUpval`/`SetUpval`), by slot index. They have no register in this body.
+    upval_idx: HashMap<SymbolId, u16>,
+    /// Format v9: whether the statement being lowered can read a captured `var` of this function **in place** (its
+    /// register as the operand). Only when no call can run during the statement's evaluation (a closure called then
+    /// could change the variable between the read and the use of the operand); otherwise a read is a copy into a
+    /// temporary taken at the point of the read, as the cell read was.
+    cells_direct: bool,
     /// Registers `[0, num_locals)` are reserved for parameters and live locals.
     num_locals: u32,
     /// Next temporary register (`>= num_locals`).
@@ -1155,6 +1271,10 @@ struct Lowerer<'a> {
     /// Source span attributed to each instruction, in lockstep with `code` (step 8). Kept parallel
     /// to `code` so every `code[i]` has a `spans[i]`; it feeds the source map, never the bytecode.
     spans: Vec<Span>,
+    /// Per instruction, in lockstep with `code`: whether the instruction's destination is statically of a scalar type
+    /// (`Int`, `Float`, `Bool`, `Unit`) by the analysis. Recorded only where lowering knows the result type; `false`
+    /// means "unknown". Consumed only by the inlining pass (rule I6), never stored in the bytecode.
+    scalar_dst: Vec<bool>,
     diags: Diagnostics,
     /// The code offset a forward jump was last patched to, when that offset was the end of the code at the time: the
     /// code emitted so far then falls through there even if its last instruction is a `Return`.
@@ -1219,11 +1339,14 @@ impl<'a> Lowerer<'a> {
             consts,
             pool,
             reg_of: HashMap::new(),
+            upval_idx: HashMap::new(),
+            cells_direct: false,
             num_locals: 0,
             temp_top: 0,
             max_reg: 0,
             code: Vec::new(),
             spans: Vec::new(),
+            scalar_dst: Vec::new(),
             diags: Diagnostics::new(),
             end_label: None,
             label_at: std::cell::Cell::new(None),
@@ -1302,8 +1425,36 @@ impl<'a> Lowerer<'a> {
         if self.tm.charge_instr(span) {
             self.code.push(instr);
             self.spans.push(span);
+            self.scalar_dst.push(false);
         }
         idx
+    }
+
+    /// Records that the instruction emitted at `idx` writes a value of static type `ty` to its destination: evidence
+    /// for the inliner (rule I6) when `ty` is a scalar. A `Ty::Param`, an open application or any composite is left
+    /// as unknown (`false`), so the inliner stays conservative for it.
+    ///
+    /// Provenance: the evidence is set only on the entry `idx` of an `IndexGet`, a `CallNativeT` or a
+    /// `CallIndirect` (the instructions whose result type the instruction does not carry and the only ones the inliner
+    /// consults it for; a `CallIndirect`'s result is written to its window base, and its static type is the callee's
+    /// result type, which the verifier checks against the callee register's function type). `scalar_dst` is
+    /// pushed, truncated and taken together with `code` (see [`Self::emit`] and the lowering restore), no instruction
+    /// is inserted or removed in between, and a later redirection of a destination register (see
+    /// [`Self::move_into_local`]) never applies to these instructions (`CallIndirect` has no destination operand); the inliner clears the evidence of every
+    /// function it rewrites.
+    fn note_dst_type(&mut self, idx: usize, ty: Ty) {
+        if matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Unit)
+            && matches!(
+                self.code.get(idx),
+                Some(
+                    Instr::IndexGet { .. } | Instr::CallNativeT { .. } | Instr::CallIndirect { .. }
+                )
+            )
+        {
+            if let Some(e) = self.scalar_dst.get_mut(idx) {
+                *e = true;
+            }
+        }
     }
 
     /// Whether the module's instruction budget is exhausted (lowering must stop).
@@ -1343,7 +1494,8 @@ impl<'a> Lowerer<'a> {
         match &mut self.code[idx] {
             Instr::Jump { target: t }
             | Instr::JumpIfFalse { target: t, .. }
-            | Instr::IterNext { exit: t, .. } => *t = target,
+            | Instr::IterNext { exit: t, .. }
+            | Instr::MapMatch { none: t, .. } => *t = target,
             _ => unreachable!("patch target is not a jump"),
         }
         if target.0 as usize == self.code.len() {
@@ -1360,6 +1512,31 @@ impl<'a> Lowerer<'a> {
         self.temp_top = self.num_locals;
         self.max_reg = self.max_reg.max(self.num_locals);
         r
+    }
+
+    /// Format v9: gives every captured `var` this function itself declares (in `stmts`/`exprs`, outside nested closure
+    /// and `defer` bodies) a **dedicated** local register, right after the parameters (and before any other local or
+    /// temporary), recorded in `reg_of`. The variable lives in that register for the whole activation; closures reach it
+    /// through an open upvalue (`UpvalOpen`), closed when the frame exits or when the declaration runs again. The
+    /// register is never reused for anything else and lies below every call's argument window, as the verifier
+    /// requires of every register an `UpvalOpen` names.
+    fn reserve_cell_registers(&mut self, stmts: &[Stmt], exprs: &[&Expr]) -> Option<()> {
+        for id in declared_var_nodes(stmts, exprs) {
+            let sym = self.model.decl_symbol(id)?;
+            if self.model.is_cell(sym) && !self.reg_of.contains_key(&sym) {
+                let r = self.alloc_local();
+                self.reg_of.insert(sym, r);
+            }
+        }
+        Some(())
+    }
+
+    /// The register of a captured `var` declared in this function (reserved by [`Self::reserve_cell_registers`]).
+    fn cell_register(&self, sym: SymbolId) -> Option<Reg> {
+        if self.upval_idx.contains_key(&sym) {
+            return None;
+        }
+        self.reg_of.get(&sym).copied()
     }
 
     fn alloc_temp(&mut self) -> Reg {
@@ -1381,7 +1558,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_function(&mut self, f: &FuncDecl) -> Option<(FunctionChunk, Vec<Span>)> {
+    fn lower_function(&mut self, f: &FuncDecl) -> Option<LoweredFunction> {
         for (i, p) in f.params.iter().enumerate() {
             let sym = self.model.decl_symbol(p.name.id)?;
             self.reg_of.insert(sym, Reg(i as u32));
@@ -1389,6 +1566,7 @@ impl<'a> Lowerer<'a> {
         self.num_locals = f.params.len() as u32;
         self.temp_top = self.num_locals;
         self.max_reg = self.num_locals;
+        self.reserve_cell_registers(&f.body.stmts, &[])?;
 
         self.lower_block(&f.body)?;
         // A Unit function may fall off the end; ensure a trailing return. This is a synthetic
@@ -1445,7 +1623,11 @@ impl<'a> Lowerer<'a> {
             captures: Vec::new(),
             code: std::mem::take(&mut self.code),
         };
-        Some((chunk, std::mem::take(&mut self.spans)))
+        Some((
+            chunk,
+            std::mem::take(&mut self.spans),
+            std::mem::take(&mut self.scalar_dst),
+        ))
     }
 
     /// The element-type operand of `CellNew` for a cell holding `ty`: its closed instance when it is a composite, or
@@ -1621,7 +1803,7 @@ impl<'a> Lowerer<'a> {
             // values were consumed or moved, closures copied what they captured, and cleanup entries hold their own
             // values. Only a `let`/`var` binding's register (allocated first, at `start`) lives on until the block
             // ends. Releasing the rest keeps register use from growing with the number of statements.
-            let keep = start + u32::from(matches!(st, Stmt::Binding { .. }));
+            let keep = start + u32::from(self.binding_allocates(st));
             self.num_locals = self.num_locals.min(keep);
             self.temp_top = self.num_locals;
         }
@@ -1633,6 +1815,18 @@ impl<'a> Lowerer<'a> {
         self.num_locals = saved_locals;
         self.temp_top = self.num_locals;
         Some(())
+    }
+
+    /// Whether the statement is a binding that allocates its register at the statement's start (every binding except a
+    /// captured `var`, whose register is reserved for the whole function).
+    fn binding_allocates(&self, st: &Stmt) -> bool {
+        match st {
+            Stmt::Binding { name, .. } => self
+                .model
+                .decl_symbol(name.id)
+                .is_none_or(|sym| !self.model.is_cell(sym)),
+            _ => false,
+        }
     }
 
     /// The `Fall` exit of the innermost cleanup scope, when the code can reach the end of the scope: its entries run
@@ -1828,6 +2022,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
+        let saved = self.cells_direct;
+        self.cells_direct = stmt_call_free(st);
+        let r = self.lower_stmt_inner(st);
+        self.cells_direct = saved;
+        r
+    }
+
+    fn lower_stmt_inner(&mut self, st: &Stmt) -> Option<()> {
         if self.over_budget() {
             return None;
         }
@@ -1836,24 +2038,22 @@ impl<'a> Lowerer<'a> {
                 name, init, span, ..
             } => {
                 let sym = self.model.decl_symbol(name.id)?;
+                if self.model.is_cell(sym) {
+                    // A captured `var` lives in its dedicated register (reserved for the function). Each execution of
+                    // the declaration is a fresh binding: the upvalue of the previous one (a closure made in an earlier
+                    // loop iteration) is closed first, before the initializer runs, so that closure keeps its own copy.
+                    let local = self.cell_register(sym)?;
+                    if !self.loops.is_empty() {
+                        self.emit(Instr::UpvalClose { reg: local }, *span);
+                    }
+                    let r = self.lower_expr(init)?;
+                    self.move_into_local(local, r, *span);
+                    return Some(());
+                }
                 let local = self.alloc_local();
                 self.reg_of.insert(sym, local);
                 let r = self.lower_expr(init)?;
-                if self.model.is_cell(sym) {
-                    // A captured `var` lives in a cell from its declaration: a new cell each time the declaration
-                    // runs (so a `var` declared in a loop body gets a fresh cell per iteration).
-                    let ty = self.cell_type_ref(self.model.symbol(sym).ty)?;
-                    self.emit(
-                        Instr::CellNew {
-                            dst: local,
-                            src: r,
-                            ty,
-                        },
-                        *span,
-                    );
-                } else {
-                    self.move_into_local(local, r, *span);
-                }
+                self.move_into_local(local, r, *span);
                 Some(())
             }
             // A `const` is a compile-time value (step 3); it occupies no register and is loaded
@@ -1866,12 +2066,13 @@ impl<'a> Lowerer<'a> {
             } => {
                 let r = self.lower_expr(value)?;
                 let sym = self.model.use_symbol(target.id)?;
-                let dst = *self.reg_of.get(&sym)?;
-                if self.model.is_cell(sym) {
-                    self.emit(Instr::CellSet { cell: dst, src: r }, *span);
-                } else {
-                    self.move_into_local(dst, r, *span);
+                if let Some(&idx) = self.upval_idx.get(&sym) {
+                    // A captured `var` of an enclosing function: written through the closure's upvalue.
+                    self.emit(Instr::SetUpval { idx, src: r }, *span);
+                    return Some(());
                 }
+                let dst = *self.reg_of.get(&sym)?;
+                self.move_into_local(dst, r, *span);
                 Some(())
             }
             Stmt::SetField {
@@ -2123,9 +2324,7 @@ impl<'a> Lowerer<'a> {
             let sym = self.model.decl_symbol(b.id)?;
             let raw = self.alloc_local();
             let cell = if self.model.is_cell(sym) {
-                let c = self.alloc_local();
-                self.reg_of.insert(sym, c);
-                Some(c)
+                Some(self.cell_register(sym)?)
             } else {
                 self.reg_of.insert(sym, raw);
                 None
@@ -2143,18 +2342,12 @@ impl<'a> Lowerer<'a> {
             },
             f.span,
         );
-        for &(id, raw, cell) in &binds {
+        for &(_, raw, cell) in &binds {
             if let Some(c) = cell {
-                let sym = self.model.decl_symbol(id)?;
-                let ty = self.cell_type_ref(self.model.symbol(sym).ty)?;
-                self.emit(
-                    Instr::CellNew {
-                        dst: c,
-                        src: raw,
-                        ty,
-                    },
-                    f.span,
-                );
+                // A captured binding: a fresh binding per iteration in its dedicated register (the previous
+                // iteration's upvalue closed first).
+                self.emit(Instr::UpvalClose { reg: c }, f.span);
+                self.emit(Instr::Move { dst: c, src: raw }, f.span);
             }
         }
         self.loops.push(LoopCtx {
@@ -2293,6 +2486,42 @@ impl<'a> Lowerer<'a> {
         // The native's index in the catalog the program was analysed against (a lowering failure if it has none).
         let index = self.model.native_index(native)?;
         let ret_ty = self.model.expr_type(id)?;
+        if let (Some(op), Some(recv), [key]) = (
+            self.coll_key_op(native, recv, args)
+                .filter(|_| coll_key_enabled()),
+            recv,
+            args,
+        ) {
+            // Receiver-copy elision: the generic form's window `[base, base + 1]` and result register `base`; the key is
+            // placed in `base + 1` exactly as the generic form places it; a temporary receiver is placed in `base`
+            // (= `dst`, released by the result write as the generic one is); a local receiver is read in place, and
+            // `CollKey` releases `base`'s previous content before its member operation (`exec::coll_key`), where the
+            // generic receiver copy released it before the key's evaluation. Between those two points only the key is
+            // evaluated, and every key `coll_key_op` admits (an `Int` expression accepted by `call_free`: `Int`
+            // literals and names combined by unary `-` and `+ - * / %`) runs no Pura code, allocates nothing, writes
+            // no local and checks no limit except the step budget (its steps are the generic form's). A step-budget
+            // fault runs no cleanup (language reference §15.5), and a controlled panic (overflow, division by zero)
+            // pops this frame, releasing every register, before any cleanup runs (`exec::drive_unwind`); so no Pura
+            // code can run while the two forms' register states differ.
+            let base = self.temp_top;
+            self.temp_top = base + 2;
+            self.bump_max();
+            let r = self.lower_expr(recv)?;
+            let coll = if r.0 < self.num_locals {
+                r
+            } else {
+                self.move_into_local(Reg(base), r, recv.span());
+                Reg(base)
+            };
+            self.temp_top = base + 2;
+            let k = self.lower_expr(key)?;
+            self.move_into_local(Reg(base + 1), k, key.span());
+            self.temp_top = base;
+            let dst = self.alloc_temp();
+            let key = Reg(base + 1);
+            self.emit(Instr::CollKey { op, dst, coll, key }, span);
+            return Some(dst);
+        }
         let ret = self.value_type_ref(ret_ty)?;
         let all: Vec<&Expr> = recv.into_iter().chain(args.iter()).collect();
         let argc = u16::try_from(all.len()).ok()?;
@@ -2305,7 +2534,7 @@ impl<'a> Lowerer<'a> {
         }
         self.temp_top = base;
         let dst = self.alloc_temp();
-        self.emit(
+        let at = self.emit(
             Instr::CallNativeT {
                 native: NativeIdx(index),
                 base: Reg(base),
@@ -2315,7 +2544,61 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        self.note_dst_type(at, ret_ty);
         Some(dst)
+    }
+
+    /// Format 10: lowers `recv.contains_key(key)` (map), `recv.contains(key)`, `recv.insert(key)` and
+    /// `recv.remove(key)` (set) to one `CollKey` reading both operands from their registers, **only** when the case is
+    /// proven: the receiver's static type is a closed `Map<Int, _>` / `Set<Int>` and the key is an `Int` expression made
+    /// only of literals, names and unary/binary operators (it can call nothing, so nothing can reassign the receiver
+    /// between its evaluation and the operation, which the window copy would otherwise have isolated). Every other case
+    /// returns `None` and keeps the generic `CallNativeT`.
+    fn coll_key_op(
+        &self,
+        native: pura_natives::Native,
+        recv: Option<&Expr>,
+        args: &[Expr],
+    ) -> Option<KeyOp> {
+        use pura_natives::Native as N;
+        let op = match native {
+            N::MapContainsKey => KeyOp::MapContainsKey,
+            N::SetContains => KeyOp::SetContains,
+            N::SetInsert => KeyOp::SetInsert,
+            N::SetRemove => KeyOp::SetRemove,
+            N::ListPush => KeyOp::ListPush,
+            _ => return None,
+        };
+        let (Some(recv), [key]) = (recv, args) else {
+            return None;
+        };
+        let (kind, parts) = self.model.coll_parts(self.model.expr_type(recv.id())?)?;
+        let want = if op.on_map() {
+            pura_sema::CollKind::Map
+        } else if op.on_list() {
+            pura_sema::CollKind::List
+        } else {
+            pura_sema::CollKind::Set
+        };
+        // `List.push` of an inline scalar element (`Int`, `Float`, `Bool`): the pushed value placed in the
+        // window's second register as the generic form places it, so no heap reference changes its release point.
+        let elem_ok = if op.on_list() {
+            matches!(parts.first(), Some(Ty::Int | Ty::Float | Ty::Bool))
+        } else {
+            parts.first() == Some(&Ty::Int)
+        };
+        if kind != want || !elem_ok || self.model.expr_type(key.id()).as_ref() != parts.first() {
+            return None;
+        }
+        fn call_free(e: &Expr) -> bool {
+            match e {
+                Expr::Int { .. } | Expr::Bool { .. } | Expr::Name(_) => true,
+                Expr::Unary { expr, .. } => call_free(expr),
+                Expr::Binary { lhs, rhs, .. } => call_free(lhs) && call_free(rhs),
+                _ => false,
+            }
+        }
+        call_free(key).then_some(op)
     }
 
     /// Lowers a resolved collection operation at node `id` (a member call, an associated-function path or `weak`).
@@ -2373,17 +2656,41 @@ impl<'a> Lowerer<'a> {
         let Expr::Index { base, index, .. } = target else {
             return None;
         };
+        // Format 12: the receiver's static type selects the typed write for a `Map<Int, V>` whose `V` is an inline
+        // scalar (the verifier checks the same facts on the registers).
+        let typed = if map_set_int_enabled() {
+            self.model
+                .expr_type(base.id())
+                .and_then(|t| self.model.coll_parts(t))
+                .and_then(|(kind, parts)| match (kind, parts.first(), parts.get(1)) {
+                    (pura_sema::CollKind::Map, Some(Ty::Int), Some(Ty::Int)) => Some(PrimTy::Int),
+                    (pura_sema::CollKind::Map, Some(Ty::Int), Some(Ty::Float)) => {
+                        Some(PrimTy::Float)
+                    }
+                    (pura_sema::CollKind::Map, Some(Ty::Int), Some(Ty::Bool)) => Some(PrimTy::Bool),
+                    (pura_sema::CollKind::Map, Some(Ty::Int), Some(Ty::Unit)) => Some(PrimTy::Unit),
+                    _ => None,
+                })
+        } else {
+            None
+        };
         let rc = self.lower_expr(base)?;
         let rk = self.lower_expr(index)?;
         let rv = self.lower_expr(value)?;
-        self.emit(
-            Instr::IndexSet {
+        let instr = match typed {
+            Some(val) => Instr::MapSetInt {
+                map: rc,
+                key: rk,
+                src: rv,
+                val,
+            },
+            None => Instr::IndexSet {
                 coll: rc,
                 key: rk,
                 src: rv,
             },
-            span,
-        );
+        };
+        self.emit(instr, span);
         Some(())
     }
 
@@ -2405,12 +2712,15 @@ impl<'a> Lowerer<'a> {
                 self.lower_map_lit(ty, entries, *span)
             }
             Expr::Index {
-                base, index, span, ..
+                id,
+                base,
+                index,
+                span,
             } => {
                 let rc = self.lower_expr(base)?;
                 let rk = self.lower_expr(index)?;
                 let dst = self.alloc_temp();
-                self.emit(
+                let at = self.emit(
                     Instr::IndexGet {
                         dst,
                         coll: rc,
@@ -2418,6 +2728,9 @@ impl<'a> Lowerer<'a> {
                     },
                     *span,
                 );
+                if let Some(ty) = self.model.expr_type(*id) {
+                    self.note_dst_type(at, ty);
+                }
                 Some(dst)
             }
             Expr::Apply {
@@ -2454,14 +2767,20 @@ impl<'a> Lowerer<'a> {
                     return self.lower_func_value(fv.clone(), ident.span);
                 }
                 let sym = self.model.use_symbol(ident.id)?;
+                if let Some(&idx) = self.upval_idx.get(&sym) {
+                    // A captured `var` of an enclosing function: a copy of its current value, through the upvalue.
+                    let dst = self.alloc_temp();
+                    self.emit(Instr::GetUpval { dst, idx }, ident.span);
+                    return Some(dst);
+                }
                 if let Some(&reg) = self.reg_of.get(&sym) {
-                    if self.model.is_cell(sym) {
-                        // A celled binding: a copy of the cell's content.
+                    if self.model.is_cell(sym) && !self.cells_direct {
+                        // A captured `var` of this function in a statement that may call: a copy taken now.
                         let dst = self.alloc_temp();
-                        self.emit(Instr::CellGet { dst, cell: reg }, ident.span);
+                        self.emit(Instr::Move { dst, src: reg }, ident.span);
                         return Some(dst);
                     }
-                    // A parameter or local binding: read its register directly.
+                    // A parameter or local binding (a captured `var` in a call-free statement included): its register.
                     Some(reg)
                 } else {
                     // A constant (global or local): load its evaluated value at the use site.
@@ -2501,17 +2820,20 @@ impl<'a> Lowerer<'a> {
                     // callee is that binding's register.
                     let sym = self.model.use_symbol(callee.id)?;
                     let callee_reg = *self.reg_of.get(&sym)?;
-                    self.lower_indirect_call(callee_reg, args, *span)
+                    self.lower_indirect_call(*id, callee_reg, args, *span)
                 } else {
                     self.lower_call(*id, args, *span)
                 }
             }
             Expr::Apply {
-                callee, args, span, ..
+                id,
+                callee,
+                args,
+                span,
             } => {
                 // The callee expression is evaluated first, then the arguments, left to right.
                 let callee_reg = self.lower_expr(callee)?;
-                self.lower_indirect_call(callee_reg, args, *span)
+                self.lower_indirect_call(*id, callee_reg, args, *span)
             }
             Expr::GenericName { id, span, .. } => {
                 let fv = self.model.func_value(*id)?.clone();
@@ -2567,9 +2889,11 @@ impl<'a> Lowerer<'a> {
         cleanup: bool,
     ) -> Option<Reg> {
         let info = self.model.closure(id)?.clone();
-        let mut caps = Vec::with_capacity(info.captures.len());
         for s in &info.captures {
-            caps.push(*self.reg_of.get(s)?);
+            // Every capture is reachable here: an upvalue of this body, or a register of this function.
+            if !self.upval_idx.contains_key(s) && !self.reg_of.contains_key(s) {
+                return None;
+            }
         }
         // A body already lowered (by the first lowering of a loop nest lowered again) is reused as it is.
         let reused = self
@@ -2620,15 +2944,40 @@ impl<'a> Lowerer<'a> {
             self.closure_charges = self
                 .closure_charges
                 .plus(before.spent_until(Charges::of(self.tm)));
-            let (chunk, spans) = lowered?;
+            let l = lowered?;
             if let Some(c) = self.tm.closure_chunks.borrow_mut().get_mut(slot) {
-                *c = Some((chunk, spans));
+                *c = Some(l);
             }
         }
         let n_targs = self.generic.map_or(0, |d| d.params.len());
         let mut targs = Vec::with_capacity(n_targs);
         for k in 0..n_targs {
             targs.push(TypeExpr::Param(u16::try_from(k).ok()?));
+        }
+        // The capture operands: a captured `var` declared here is passed as its (open) upvalue, a captured `var` of an
+        // enclosing function as the upvalue this body holds, anything else as its register (a copy of its value).
+        let mut caps = Vec::with_capacity(info.captures.len());
+        for s in &info.captures {
+            if let Some(&idx) = self.upval_idx.get(s) {
+                let t = self.alloc_temp();
+                self.emit(Instr::GetCapture { dst: t, idx }, span);
+                caps.push(t);
+            } else if self.model.is_cell(*s) {
+                let reg = self.cell_register(*s)?;
+                let ty = self.cell_type_ref(self.model.symbol(*s).ty)?;
+                let t = self.alloc_temp();
+                self.emit(
+                    Instr::UpvalOpen {
+                        dst: t,
+                        src: reg,
+                        ty,
+                    },
+                    span,
+                );
+                caps.push(t);
+            } else {
+                caps.push(*self.reg_of.get(s)?);
+            }
         }
         let dst = self.alloc_temp();
         if cleanup {
@@ -2663,7 +3012,7 @@ impl<'a> Lowerer<'a> {
         params: &[pura_ast::Param],
         body: ClosureBody<'_>,
         span: Span,
-    ) -> Option<(FunctionChunk, Vec<Span>)> {
+    ) -> Option<LoweredFunction> {
         let body_span = match body {
             ClosureBody::Block(b) | ClosureBody::Defer(pura_ast::DeferBody::Block(b)) => b.span,
             ClosureBody::Defer(pura_ast::DeferBody::Expr(e)) => e.span(),
@@ -2676,20 +3025,28 @@ impl<'a> Lowerer<'a> {
         self.temp_top = self.num_locals;
         self.max_reg = self.num_locals;
         for (i, s) in info.captures.iter().enumerate() {
+            let idx = u16::try_from(i).ok()?;
+            if self.model.is_cell(*s) {
+                // A captured `var`: read and written through the upvalue in slot `idx`, never copied into a register.
+                self.upval_idx.insert(*s, idx);
+                continue;
+            }
             let r = self.alloc_local();
-            self.emit(
-                Instr::GetCapture {
-                    dst: r,
-                    idx: u16::try_from(i).ok()?,
-                },
-                body_span,
-            );
+            self.emit(Instr::GetCapture { dst: r, idx }, body_span);
             self.reg_of.insert(*s, r);
         }
         if let Some(s) = info.self_symbol {
             let r = self.alloc_local();
             self.emit(Instr::LoadSelf { dst: r }, body_span);
             self.reg_of.insert(s, r);
+        }
+        match body {
+            ClosureBody::Block(b) | ClosureBody::Defer(pura_ast::DeferBody::Block(b)) => {
+                self.reserve_cell_registers(&b.stmts, &[])?;
+            }
+            ClosureBody::Defer(pura_ast::DeferBody::Expr(e)) => {
+                self.reserve_cell_registers(&[], &[e])?
+            }
         }
         match body {
             ClosureBody::Block(b) | ClosureBody::Defer(pura_ast::DeferBody::Block(b)) => {
@@ -2737,7 +3094,11 @@ impl<'a> Lowerer<'a> {
             captures,
             code: std::mem::take(&mut self.code),
         };
-        Some((chunk, std::mem::take(&mut self.spans)))
+        Some((
+            chunk,
+            std::mem::take(&mut self.spans),
+            std::mem::take(&mut self.scalar_dst),
+        ))
     }
 
     /// Lowers an enum constructor `EnumName::Variant(args)` to `NewEnum`. The enum's type-def index comes
@@ -2855,6 +3216,9 @@ impl<'a> Lowerer<'a> {
     /// exhaustiveness) — which both preserves first-match semantics and guarantees `result` is written on
     /// every path reaching the end (no uninitialized read, no trap opcode needed).
     fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Option<Reg> {
+        if let Some(shape) = self.map_match_shape(scrutinee, arms) {
+            return self.lower_map_match(&shape, span);
+        }
         let scrut_ty = self.model.expr_type(scrutinee.id())?;
         // Evaluate the scrutinee once into a stable local (survives temp resets inside block arm bodies).
         let sv = self.lower_expr(scrutinee)?;
@@ -2895,6 +3259,197 @@ impl<'a> Lowerer<'a> {
         for ej in end_jumps {
             self.patch(ej, end);
         }
+        Some(result)
+    }
+
+    /// Format 11: the map-match shape of `match scrutinee { arms }`, selected by static shape only, or `None`
+    /// (the match keeps its generic lowering). Every condition is required:
+    /// - the scrutinee is `recv.get(key)` / `recv.remove(key)` resolved to the catalog's `Map.get` / `Map.remove`;
+    /// - `recv` is a name bound to a local register of this function (not a captured variable, a cell, a constant or a
+    ///   function value), whose static type is a closed `Map<K, V>` with `V` an inline scalar (`Int`, `Float`, `Bool`,
+    ///   `Unit`);
+    /// - `key` can call nothing (literals, names and unary/binary operators: nothing can reassign the receiver between
+    ///   its read and the operation) and creates no heap temporary (its type is `Int` or `Bool`, or it is a name read in
+    ///   place);
+    /// - exactly two arms: `Some(p)` with `p` a binding name or `_`, and `None` (or `_` after the `Some` arm), in either
+    ///   order.
+    ///
+    /// Work: O(1) (two arms, a bounded key-expression walk).
+    fn map_match_shape<'e>(
+        &self,
+        scrutinee: &'e Expr,
+        arms: &'e [MatchArm],
+    ) -> Option<MapMatchShape<'e>> {
+        use pura_natives::Native as N;
+        if !map_match_enabled() {
+            return None;
+        }
+        let Expr::Apply {
+            id, callee, args, ..
+        } = scrutinee
+        else {
+            return None;
+        };
+        let op = match self.model.coll_op(*id)? {
+            CollOp::Native(N::MapGet) => pura_bytecode::MapMatchOp::Get,
+            CollOp::Native(N::MapRemove) => pura_bytecode::MapMatchOp::Remove,
+            _ => return None,
+        };
+        let Expr::Field { base: recv, .. } = &**callee else {
+            return None;
+        };
+        let [key] = args.as_slice() else {
+            return None;
+        };
+        // The receiver: a local register read in place (exactly the registers `Expr::Name` lowers to without code).
+        let Expr::Name(rid) = &**recv else {
+            return None;
+        };
+        if self.model.is_prelude_ctor(rid.id) || self.model.func_value(rid.id).is_some() {
+            return None;
+        }
+        let sym = self.model.use_symbol(rid.id)?;
+        if self.upval_idx.contains_key(&sym) || self.model.is_cell(sym) {
+            return None;
+        }
+        let reg = *self.reg_of.get(&sym)?;
+        if reg.0 >= self.num_locals {
+            return None;
+        }
+        let (kind, parts) = self.model.coll_parts(self.model.expr_type(recv.id())?)?;
+        if kind != pura_sema::CollKind::Map {
+            return None;
+        }
+        let val = match parts.get(1)? {
+            Ty::Int => PrimTy::Int,
+            Ty::Float => PrimTy::Float,
+            Ty::Bool => PrimTy::Bool,
+            Ty::Unit => PrimTy::Unit,
+            _ => return None,
+        };
+        // The key: call-free, and no heap temporary.
+        fn call_free(e: &Expr) -> bool {
+            match e {
+                Expr::Int { .. } | Expr::Bool { .. } | Expr::Name(_) => true,
+                Expr::Unary { expr, .. } => call_free(expr),
+                Expr::Binary { lhs, rhs, .. } => call_free(lhs) && call_free(rhs),
+                _ => false,
+            }
+        }
+        let key_ty = self.model.expr_type(key.id())?;
+        let key_in_place = match key {
+            Expr::Name(kid) => self.model.use_symbol(kid.id).is_some_and(|ks| {
+                !self.upval_idx.contains_key(&ks)
+                    && !self.model.is_cell(ks)
+                    && self.reg_of.get(&ks).is_some_and(|r| r.0 < self.num_locals)
+            }),
+            _ => false,
+        };
+        if !call_free(key) || !(key_in_place || matches!(key_ty, Ty::Int | Ty::Bool)) {
+            return None;
+        }
+        if parts.first() != Some(&key_ty) {
+            return None;
+        }
+        // The arms.
+        let opt_ty = self.model.expr_type(scrutinee.id())?;
+        let some_tag = self.variant_tag(opt_ty, "Some")?;
+        let none_tag = self.variant_tag(opt_ty, "None")?;
+        let [a0, a1] = arms else {
+            return None;
+        };
+        // `Some(p)`: the binding (or `None` for `_`); `Err(())` when the arm is not a `Some` arm of this shape.
+        let some_of = |arm: &'e MatchArm| -> Result<Option<&'e Ident>, ()> {
+            let (pid, subs) = match &arm.pattern {
+                Pattern::Variant {
+                    id, subpatterns, ..
+                } => (*id, &subpatterns[..]),
+                Pattern::QualifiedVariant(q) => (q.id, &q.subpatterns[..]),
+                _ => return Err(()),
+            };
+            if self.model.pattern_variant_tag(pid) != Some(some_tag) {
+                return Err(());
+            }
+            match subs {
+                [Pattern::Wildcard { .. }] => Ok(None),
+                [Pattern::Ident(b)]
+                    if self.model.pattern_variant_tag(b.id).is_none()
+                        && self.model.pattern_const(b.id).is_none() =>
+                {
+                    Ok(Some(b))
+                }
+                _ => Err(()),
+            }
+        };
+        let is_none = |arm: &MatchArm, wildcard_ok: bool| match &arm.pattern {
+            Pattern::Ident(i) => self.model.pattern_variant_tag(i.id) == Some(none_tag),
+            Pattern::Variant {
+                id, subpatterns, ..
+            } => subpatterns.is_empty() && self.model.pattern_variant_tag(*id) == Some(none_tag),
+            Pattern::QualifiedVariant(q) => {
+                q.subpatterns.is_empty() && self.model.pattern_variant_tag(q.id) == Some(none_tag)
+            }
+            Pattern::Wildcard { .. } => wildcard_ok,
+            _ => false,
+        };
+        let (some_arm, none_arm, binding) = if let Ok(b) = some_of(a0) {
+            if !is_none(a1, true) {
+                return None;
+            }
+            (a0, a1, b)
+        } else if let (true, Ok(b)) = (is_none(a0, false), some_of(a1)) {
+            (a1, a0, b)
+        } else {
+            return None;
+        };
+        Some(MapMatchShape {
+            op,
+            recv,
+            key,
+            some_arm,
+            none_arm,
+            binding,
+            val,
+        })
+    }
+
+    /// Format 11: lowers a selected map match ([`Self::map_match_shape`]) to one `MapMatch` reading the map's local
+    /// register and the key in place, then the `Some` arm (binding its payload register), a jump to the end, and the
+    /// `None` arm at the instruction's `none` target. Both arms write the shared `result` register, as in
+    /// [`Self::lower_match`].
+    fn lower_map_match(&mut self, shape: &MapMatchShape<'_>, span: Span) -> Option<Reg> {
+        let map = self.lower_expr(shape.recv)?;
+        let key = self.lower_expr(shape.key)?;
+        let result = self.alloc_local();
+        let saved_nl = self.num_locals;
+        let saved_tt = self.temp_top;
+        let dst = shape.binding.map(|b| {
+            let d = self.alloc_local();
+            self.bind_pattern_ident(b, d);
+            d
+        });
+        let mm = self.emit(
+            Instr::MapMatch {
+                op: shape.op,
+                map,
+                key,
+                dst,
+                val: shape.val,
+                none: CodeOffset(0),
+            },
+            span,
+        );
+        self.lower_match_body(&shape.some_arm.body, result)?;
+        let to_end = self.emit_jump(shape.some_arm.span);
+        self.num_locals = saved_nl;
+        self.temp_top = saved_tt;
+        let none = self.here();
+        self.patch(mm, none);
+        self.lower_match_body(&shape.none_arm.body, result)?;
+        self.num_locals = saved_nl;
+        self.temp_top = saved_tt;
+        let end = self.here();
+        self.patch(to_end, end);
         Some(result)
     }
 
@@ -3274,17 +3829,20 @@ impl<'a> Lowerer<'a> {
         }
         // The (possibly new) root value goes back into the variable.
         let sym = self.model.use_symbol(ident.id)?;
-        let dst = *self.reg_of.get(&sym)?;
-        if self.model.is_cell(sym) {
-            // The new value of a celled binding (its updated copy, for a field path) is stored back.
+        if let Some(&idx) = self.upval_idx.get(&sym) {
+            // The new value of a captured `var` of an enclosing function (its updated copy, for a field path) is stored
+            // back through the upvalue.
             self.emit(
-                Instr::CellSet {
-                    cell: dst,
+                Instr::SetUpval {
+                    idx,
                     src: value_reg,
                 },
                 span,
             );
-        } else if dst != value_reg {
+            return Some(());
+        }
+        let dst = *self.reg_of.get(&sym)?;
+        if dst != value_reg {
             self.emit(
                 Instr::Move {
                     dst,
@@ -3559,7 +4117,16 @@ impl<'a> Lowerer<'a> {
     /// Lowers a call through the function value in `callee` to `CallIndirect`: the arguments are evaluated
     /// left to right into the window `[base, base + argc)` above every live register (so the callee register is
     /// preserved), and the result lands in `base` (the call-window convention).
-    fn lower_indirect_call(&mut self, callee: Reg, args: &[Expr], span: Span) -> Option<Reg> {
+    ///
+    /// The call expression's static type (the callee's result type) is recorded as rule-I6 evidence for the result
+    /// register (`note_dst_type`).
+    fn lower_indirect_call(
+        &mut self,
+        id: pura_ast::NodeId,
+        callee: Reg,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
         if args.len() > u16::MAX as usize {
             let diag_span = args.first().map_or(span, Expr::span);
             self.diags.push(Diagnostic::error(
@@ -3580,7 +4147,7 @@ impl<'a> Lowerer<'a> {
         }
         self.temp_top = base;
         let dst = self.alloc_temp();
-        self.emit(
+        let at = self.emit(
             Instr::CallIndirect {
                 base: Reg(base),
                 argc: u16::try_from(argc).ok()?,
@@ -3588,6 +4155,9 @@ impl<'a> Lowerer<'a> {
             },
             span,
         );
+        if let Some(ty) = self.model.expr_type(id) {
+            self.note_dst_type(at, ty);
+        }
         Some(dst)
     }
 
@@ -3721,6 +4291,7 @@ impl LoweringMark {
         };
         lw.code.truncate(self.code);
         lw.spans.truncate(self.code);
+        lw.scalar_dst.truncate(self.code);
         lw.end_label = self.end_label;
         lw.label_at.set(self.label_at);
         lw.num_locals = self.num_locals;
@@ -3749,6 +4320,200 @@ impl LoweringMark {
 /// The distinct scalar constants (`Int`, `Float`, `Bool` literals) a `while` loop's condition and body use, in order of
 /// first use, at most [`MAX_LOOP_CONSTANTS`]. Nested loops are not searched (they load their own) and neither are
 /// closures (their bodies are other functions). The walk uses an explicit stack: expressions may be deeply nested.
+/// The declaring identifiers (`NodeId`s) of every `var` binding and `for` binding declared in `stmts` and `exprs`,
+/// nested blocks included, **excluding** the bodies of closure literals and `defer`s (other functions), in source
+/// order. Iterative (a deep nest never recurses). Exhaustive over statements and expressions on purpose: a new form
+/// does not compile until it is classified here.
+/// Format v9: whether no call can run while the statement's own expressions are evaluated (nested blocks are separate
+/// statements). Conservative: a call or application anywhere in them, a `match` with a block arm, or a `return` (its
+/// cleanups run after the value is computed) is not call-free. Closure literals are not entered (creating a closure does
+/// not run it). Iterative.
+fn stmt_call_free(st: &Stmt) -> bool {
+    let roots: Vec<&Expr> = match st {
+        Stmt::Binding { init, .. } => vec![init],
+        Stmt::Assign { value, .. } => vec![value],
+        Stmt::SetField { target, value, .. } | Stmt::SetIndex { target, value, .. } => {
+            vec![target, value]
+        }
+        Stmt::Expr(e) => vec![e],
+        Stmt::If { cond, .. } | Stmt::While { cond, .. } => vec![cond],
+        Stmt::For(f) => vec![&f.iterable],
+        Stmt::Using(u) => vec![&u.init],
+        Stmt::Return { .. } => return false,
+        Stmt::Defer(_) | Stmt::Const(_) | Stmt::Break { .. } | Stmt::Continue { .. } => {
+            return true
+        }
+    };
+    let mut stack = roots;
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Call { .. } | Expr::Apply { .. } => return false,
+            Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(expr),
+            Expr::Binary { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            Expr::Field { base, .. } => stack.push(base),
+            Expr::EnumCtor { args, .. } => stack.extend(args.iter()),
+            Expr::RecordLit { fields, .. } => stack.extend(fields.iter().map(|f| &f.value)),
+            Expr::ListLit { elems, .. } => stack.extend(elems.iter()),
+            Expr::MapLit { entries, .. } => {
+                for en in entries.iter() {
+                    stack.push(&en.key);
+                    stack.push(&en.value);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                stack.push(base);
+                stack.push(index);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                stack.push(scrutinee);
+                for a in arms {
+                    match &a.body {
+                        pura_ast::MatchBody::Expr(x) => stack.push(x),
+                        pura_ast::MatchBody::Block(_) => return false,
+                    }
+                }
+            }
+            Expr::Closure(_)
+            | Expr::Int { .. }
+            | Expr::Float { .. }
+            | Expr::Bool { .. }
+            | Expr::Str { .. }
+            | Expr::Name(_)
+            | Expr::GenericName { .. } => {}
+        }
+    }
+    true
+}
+
+fn declared_var_nodes(stmts: &[Stmt], exprs: &[&Expr]) -> Vec<pura_ast::NodeId> {
+    enum Node<'a> {
+        E(&'a Expr),
+        S(&'a Stmt),
+        B(&'a Block),
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<Node<'_>> = Vec::new();
+    stack.extend(exprs.iter().rev().map(|e| Node::E(e)));
+    stack.extend(stmts.iter().rev().map(Node::S));
+    while let Some(n) = stack.pop() {
+        match n {
+            Node::B(b) => stack.extend(b.stmts.iter().rev().map(Node::S)),
+            Node::S(st) => match st {
+                Stmt::Binding {
+                    mutable,
+                    name,
+                    init,
+                    ..
+                } => {
+                    if *mutable {
+                        out.push(name.id);
+                    }
+                    stack.push(Node::E(init));
+                }
+                Stmt::Assign { value, .. } => stack.push(Node::E(value)),
+                Stmt::SetField { target, value, .. } | Stmt::SetIndex { target, value, .. } => {
+                    stack.push(Node::E(value));
+                    stack.push(Node::E(target));
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_branch,
+                    ..
+                } => {
+                    if let Some(e) = else_branch {
+                        match &**e {
+                            pura_ast::ElseBranch::Block(b) => stack.push(Node::B(b)),
+                            pura_ast::ElseBranch::If(s) => stack.push(Node::S(s)),
+                        }
+                    }
+                    stack.push(Node::B(then_block));
+                    stack.push(Node::E(cond));
+                }
+                Stmt::While { cond, body, .. } => {
+                    stack.push(Node::B(body));
+                    stack.push(Node::E(cond));
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        stack.push(Node::E(v));
+                    }
+                }
+                Stmt::Expr(e) => stack.push(Node::E(e)),
+                Stmt::Using(u) => {
+                    stack.push(Node::B(&u.body));
+                    stack.push(Node::E(&u.init));
+                }
+                Stmt::For(f) => {
+                    out.push(f.first.id);
+                    if let Some(s) = &f.second {
+                        out.push(s.id);
+                    }
+                    stack.push(Node::B(&f.body));
+                    stack.push(Node::E(&f.iterable));
+                }
+                // A `defer` body is a closure body (another function); constants, `break` and `continue` declare
+                // nothing.
+                Stmt::Defer(_) | Stmt::Const(_) | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            },
+            Node::E(e) => match e {
+                Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(Node::E(expr)),
+                Expr::Binary { lhs, rhs, .. } => {
+                    stack.push(Node::E(rhs));
+                    stack.push(Node::E(lhs));
+                }
+                Expr::Field { base, .. } => stack.push(Node::E(base)),
+                Expr::Call { args, .. } | Expr::EnumCtor { args, .. } => {
+                    stack.extend(args.iter().rev().map(Node::E));
+                }
+                Expr::Apply { callee, args, .. } => {
+                    stack.extend(args.iter().rev().map(Node::E));
+                    stack.push(Node::E(callee));
+                }
+                Expr::RecordLit { fields, .. } => {
+                    stack.extend(fields.iter().rev().map(|f| Node::E(&f.value)));
+                }
+                Expr::ListLit { elems, .. } => stack.extend(elems.iter().rev().map(Node::E)),
+                Expr::MapLit { entries, .. } => {
+                    for en in entries.iter().rev() {
+                        stack.push(Node::E(&en.value));
+                        stack.push(Node::E(&en.key));
+                    }
+                }
+                Expr::Index { base, index, .. } => {
+                    stack.push(Node::E(index));
+                    stack.push(Node::E(base));
+                }
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    for a in arms.iter().rev() {
+                        match &a.body {
+                            pura_ast::MatchBody::Expr(x) => stack.push(Node::E(x)),
+                            pura_ast::MatchBody::Block(b) => stack.push(Node::B(b)),
+                        }
+                    }
+                    stack.push(Node::E(scrutinee));
+                }
+                // A closure literal is another function; the rest have no sub-expression.
+                Expr::Closure(_)
+                | Expr::Int { .. }
+                | Expr::Float { .. }
+                | Expr::Bool { .. }
+                | Expr::Str { .. }
+                | Expr::Name(_)
+                | Expr::GenericName { .. } => {}
+            },
+        }
+    }
+    out
+}
+
 fn loop_constants(cond: &Expr, body: &Block) -> Vec<Const> {
     enum Node<'a> {
         E(&'a Expr),
@@ -4053,6 +4818,9 @@ mod tests {
 
     #[test]
     fn generic_function_body_is_emitted_once_for_all_instantiations() {
+        // The subject is the generic call itself: lower without the evaluated inlining (-g would inline the closed
+        // scalar site). Thread-local switch, restored at the end.
+        crate::inline::set_inlining_for_tests(false);
         // Three instantiations of `id` share ONE body (no per-instantiation copies); each call carries its own
         // resolved type argument.
         let r = lower(
@@ -4090,6 +4858,7 @@ mod tests {
                 }],
             ]
         );
+        crate::inline::set_inlining_for_tests(true);
     }
 
     #[test]
@@ -4642,6 +5411,8 @@ mod tests {
 
     #[test]
     fn nested_call_preserves_argument_slots() {
+        // Checks the lowering itself; the evaluated inlining pass (which would replace these calls) is off here.
+        crate::inline::set_inlining_for_tests(false);
         // `add(add(1, 2), 3)`: the outer call's first argument slot must survive evaluation of its
         // own nested call (which uses higher registers). Lowering succeeds and emits two Calls.
         let r = lower(
@@ -4843,6 +5614,8 @@ mod tests {
 
     #[test]
     fn short_circuit_and_guards_right_operand() {
+        // Checks the lowering itself; the evaluated inlining pass (which would replace these calls) is off here.
+        crate::inline::set_inlining_for_tests(false);
         let r = lower("fn g() -> Bool { return true }\nfn main() { let b = false && g() }");
         assert!(!r.diagnostics.has_errors());
         let main = r.module.function(FuncIdx(1)).unwrap();
@@ -4859,6 +5632,8 @@ mod tests {
 
     #[test]
     fn short_circuit_or_guards_right_operand() {
+        // Checks the lowering itself; the evaluated inlining pass (which would replace these calls) is off here.
+        crate::inline::set_inlining_for_tests(false);
         let r = lower("fn g() -> Bool { return true }\nfn main() { let b = true || g() }");
         let main = r.module.function(FuncIdx(1)).unwrap();
         let call = main
@@ -4874,6 +5649,8 @@ mod tests {
 
     #[test]
     fn nested_calls_use_disjoint_argument_blocks() {
+        // Checks the lowering itself; the evaluated inlining pass (which would replace these calls) is off here.
+        crate::inline::set_inlining_for_tests(false);
         let r = lower(
             "fn add(a: Int, b: Int) -> Int { return a + b }\nfn main() { let x = add(add(1, 2), 3) }",
         );
@@ -5350,6 +6127,8 @@ mod tests {
 
     #[test]
     fn instruction_budget_is_exact_and_aggregate_over_the_module() {
+        // Checks the lowering itself; the evaluated inlining pass (which would replace these calls) is off here.
+        crate::inline::set_inlining_for_tests(false);
         let src =
             "fn f(x: Int) -> Int { return x + 1 + 2 }\nfn g(x: Int) -> Int { return x * 2 }\n\
                    fn main() {\n    print(f(1) + g(2))\n}\n";
@@ -5382,6 +6161,96 @@ mod tests {
             );
             assert!(total_instructions(&over.module) <= budget);
         }
+    }
+
+    /// A generic leaf is inlined only at a site whose type arguments make its signature scalar — a closed
+    /// `Int` site is inlined (no `Call` remains to it), an open site inside a generic caller and a `Str` site are not.
+    #[test]
+    fn generic_leaves_are_inlined_only_at_closed_scalar_sites() {
+        let calls_to_id = |r: &LowerResult| -> usize {
+            let id = r
+                .module
+                .functions
+                .iter()
+                .position(|f| f.is_generic() && f.code.len() <= 2)
+                .expect("the generic leaf is emitted");
+            r.module
+                .functions
+                .iter()
+                .flat_map(|f| f.code.iter())
+                .filter(|i| matches!(i, Instr::Call { func, .. } if func.0 as usize == id))
+                .count()
+        };
+        crate::inline::set_inlining_for_tests(true);
+        let closed =
+            lower("fn id<T>(x: T) -> T { return x }\nfn main() {\n    print(id(41) + 1)\n}\n");
+        assert!(!closed.diagnostics.has_errors());
+        assert_eq!(calls_to_id(&closed), 0, "the closed Int site is inlined");
+        let open = lower(
+            "fn id<T>(x: T) -> T { return x }\nfn twice<U>(x: U) -> U { return id(x) }\n\
+             fn main() {\n    print(twice(41))\n}\n",
+        );
+        assert!(!open.diagnostics.has_errors());
+        assert_eq!(
+            calls_to_id(&open),
+            1,
+            "the open site inside the generic caller stays a call"
+        );
+        let text =
+            lower("fn id<T>(x: T) -> T { return x }\nfn main() {\n    print(id(\"a\"))\n}\n");
+        assert!(!text.diagnostics.has_errors());
+        assert_eq!(calls_to_id(&text), 1, "a Str site stays a call");
+    }
+
+    /// The inlining pass and the instruction budget. With the budget exactly the inlined module's size the
+    /// module is the unlimited one (inlined); one less still fits the module without inlining, which is then emitted
+    /// exactly as with the pass off (all-or-nothing fallback, no diagnostic); one less than the un-inlined size is the
+    /// controlled diagnostic, as without the pass.
+    #[test]
+    fn inlining_fits_the_instruction_budget_or_falls_back_to_the_uninlined_module() {
+        let src =
+            "fn f(x: Int) -> Int { return x + 1 + 2 }\nfn g(x: Int) -> Int { return x * 2 }\n\
+                   fn main() {\n    print(f(1) + g(2))\n}\n";
+        crate::inline::set_inlining_for_tests(false);
+        let plain = lower(src);
+        crate::inline::set_inlining_for_tests(true);
+        let sites = crate::inline::INLINED_SITES.with(std::cell::Cell::get);
+        let inlined = lower(src);
+        assert_eq!(
+            crate::inline::INLINED_SITES.with(std::cell::Cell::get) - sites,
+            2,
+            "both calls inlined"
+        );
+        let (n0, n1) = (
+            total_instructions(&plain.module),
+            total_instructions(&inlined.module),
+        );
+        assert!(n1 > n0, "inlining adds instructions here ({n0} -> {n1})");
+        let enc = |r: &LowerResult| pura_bytecode::encode(&r.module).unwrap();
+        let at = lower_instr_budget(src, n1);
+        assert!(!at.diagnostics.has_errors());
+        assert_eq!(enc(&at), enc(&inlined), "the inlined module fits exactly");
+        let fb = crate::inline::INLINE_FALLBACKS.with(std::cell::Cell::get);
+        let below = lower_instr_budget(src, n1 - 1);
+        assert!(
+            !below.diagnostics.has_errors(),
+            "the program still fits without inlining: not refused"
+        );
+        assert_eq!(
+            crate::inline::INLINE_FALLBACKS.with(std::cell::Cell::get) - fb,
+            1,
+            "the fallback ran"
+        );
+        assert_eq!(
+            enc(&below),
+            enc(&plain),
+            "the fallback is exactly the un-inlined module"
+        );
+        let refused = lower_instr_budget(src, n0 - 1);
+        assert!(
+            refused.diagnostics.has_errors(),
+            "the base budget rule is unchanged"
+        );
     }
 
     #[test]

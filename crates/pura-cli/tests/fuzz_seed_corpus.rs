@@ -128,6 +128,7 @@ fn corpus_exercises_the_v5_and_v6_paths() {
     let (mut verified, mut ran, mut rejected) = (0, 0, 0);
     let (mut make_func, mut call_indirect, mut func_types) = (0, 0, 0);
     let (mut make_closure, mut get_capture, mut cell_ops, mut load_self) = (0, 0, 0, 0);
+    let mut upval_close = 0;
     let (mut generic_bodies, mut open_value_targs, mut cell_slots) = (0, 0, 0);
     let (mut push_closure, mut push_dispose, mut cleanup_run, mut err_append) = (0, 0, 0, 0);
     let (mut run_ctx, mut intrinsic_defs, mut handle_leaves) = (0, 0, 0);
@@ -188,9 +189,15 @@ fn corpus_exercises_the_v5_and_v6_paths() {
                     Instr::MakeFunc { .. } => make_func += 1,
                     Instr::MakeClosure { .. } => make_closure += 1,
                     Instr::GetCapture { .. } => get_capture += 1,
-                    Instr::CellNew { .. } | Instr::CellGet { .. } | Instr::CellSet { .. } => {
-                        cell_ops += 1
-                    }
+                    // Format v9: the compiler emits the open-upvalue forms for captured `var`s (the cell forms stay
+                    // in the instruction set and are covered by hand-written modules).
+                    Instr::CellNew { .. }
+                    | Instr::CellGet { .. }
+                    | Instr::CellSet { .. }
+                    | Instr::UpvalOpen { .. }
+                    | Instr::GetUpval { .. }
+                    | Instr::SetUpval { .. } => cell_ops += 1,
+                    Instr::UpvalClose { .. } => upval_close += 1,
                     Instr::LoadSelf { .. } => load_self += 1,
                     Instr::CleanupPushClosure { .. } => push_closure += 1,
                     Instr::CleanupPushDispose { .. } => push_dispose += 1,
@@ -254,7 +261,11 @@ fn corpus_exercises_the_v5_and_v6_paths() {
         ("handle leaves", handle_leaves),
         ("MakeClosure", make_closure),
         ("GetCapture", get_capture),
-        ("cell operations", cell_ops),
+        ("cell or upvalue operations", cell_ops),
+        (
+            "UpvalClose (a captured binding declared in a loop)",
+            upval_close,
+        ),
         ("cell capture slots", cell_slots),
         ("LoadSelf", load_self),
         ("generic closure bodies", generic_bodies),
@@ -394,7 +405,7 @@ fn collection_seeds_reach_their_intended_outcome() {
     let host = NativeHost::conformance().with_collections();
     let reg = host.registry();
     let seeds = corpus::collections();
-    assert_eq!(seeds.len(), 9);
+    assert_eq!(seeds.len(), 14);
     for (name, bytes, expect) in seeds {
         match (decode(&bytes), expect) {
             (Err(e), corpus::CollExpect::Decode(want)) => {

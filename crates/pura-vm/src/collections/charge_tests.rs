@@ -157,11 +157,15 @@ fn keyed_charges_are_walk_plus_search_precharge_for_scalar_string_and_composite_
     let int: Mk = |_, i| Value::Int(i);
     let st: Mk = |h, i| string(h, &format!("{i:0300}"));
     let cp: Mk = |h, i| pair(h, Value::Int(i), Value::Int(-i));
-    for (name, mk, hk) in [
-        ("int", int, 1u64),
-        ("string", st, 301),
-        ("composite", cp, 3),
+    // `int` runs twice — through the overflow tree (`TreeOnly`, the original assertions) and through the hash
+    // index (`int-hash`: a hit is exactly one comparison, a miss none). The step charges are the same in both.
+    for (name, mk, hk, tree) in [
+        ("int", int, 1u64, true),
+        ("int-hash", int, 1u64, false),
+        ("string", st, 301, true),
+        ("composite", cp, 3, true),
     ] {
+        let _tree = (tree && name == "int").then(super::tests::TreeOnly::new);
         let m = empty::<MapEntry>(&mut h);
         for i in 0..n as i64 {
             let k = mk(&mut h, 2 * i);
@@ -187,11 +191,28 @@ fn keyed_charges_are_walk_plus_search_precharge_for_scalar_string_and_composite_
             let c = reset();
             assert_eq!(s, need, "{name} {probe}: exact steps");
             assert_eq!(r.unwrap().is_some(), probe % 2 == 0, "{name} {probe}");
-            assert!(
-                c.comparisons >= 1 && c.comparisons <= hn,
-                "{name}: comparisons made"
-            );
-            assert!(used > hk, "{name}: comparisons are charged to key work");
+            if tree {
+                assert!(
+                    c.comparisons >= 1 && c.comparisons <= hn,
+                    "{name}: comparisons made"
+                );
+                assert!(used > hk, "{name}: comparisons are charged to key work");
+            } else {
+                let hit = u64::from(probe % 2 == 0);
+                assert_eq!(
+                    c.comparisons, hit,
+                    "{name} {probe}: one comparison on a hit, none on a miss"
+                );
+                assert_eq!(
+                    c.hash_hits, hit,
+                    "{name} {probe}: answered by the hash index"
+                );
+                assert_eq!(
+                    used,
+                    hk + hit,
+                    "{name} {probe}: key work = pre-walk + comparisons"
+                );
+            }
             let (r, _, _) = get(&mut h, &m, &k, &finite(need - 1), MAX_KEY_WORK);
             assert_eq!(
                 r.unwrap_err(),
@@ -424,4 +445,32 @@ fn the_height_bound_table_equals_the_recurrence() {
     ] {
         assert_eq!(avl_height_bound(n), rec(n), "n={n}");
     }
+}
+
+/// The branch-free form of `h(n)` equals the former table walk at every threshold of the whole `u64` range and
+/// its neighbours, at every power of two and its neighbours, at the extremes, and at a dense small range; the walk
+/// equals the recurrence where the recurrence is defined (above).
+#[test]
+fn the_branch_free_height_bound_equals_the_walk() {
+    use super::keys::avl_height_bound_walk as walk;
+    let mut points = vec![0u64, 1, 2, 3, u64::MAX, u64::MAX - 1, u64::MAX / 2];
+    for b in 0..64 {
+        let p = 1u64 << b;
+        points.extend([p - 1, p, p + 1, p.wrapping_mul(3) / 2]);
+    }
+    let (mut a, mut b) = (1u64, 1u64);
+    while let Some(next) = a.checked_add(b) {
+        let t = next - 1;
+        points.extend([t - 1, t, t.saturating_add(1)]);
+        a = b;
+        b = next;
+    }
+    points.extend(0..=70_000u64);
+    let mut checked = 0;
+    for n in points {
+        assert_eq!(avl_height_bound(n), walk(n), "n={n}");
+        checked += 1;
+    }
+    assert!(checked > 70_000 + 3 * 90 + 4 * 64);
+    assert_eq!(avl_height_bound(u64::MAX), 91, "the table's end");
 }

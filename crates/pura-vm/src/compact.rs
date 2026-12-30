@@ -47,6 +47,9 @@ pub(crate) enum CInstr {
     MoveR {
         dst: Reg,
         src: Reg,
+        /// The number of consecutive entries from this one whose original instruction is a `Move` the
+        /// verifier proved to read a concrete inline scalar (`Verified::scalar_move_proven`); 0 when unknown.
+        proven: u16,
     },
     IntArith {
         op: NumBinOp,
@@ -80,6 +83,22 @@ pub(crate) enum CInstr {
     },
     FloatArith {
         op: NumBinOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `FloatArith` with the operator fixed at load time (`Add`, `Sub`, `Mul`): one dispatch, no operator switch.
+    FloatAdd {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    FloatSub {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    FloatMul {
         dst: Reg,
         a: Reg,
         b: Reg,
@@ -165,6 +184,42 @@ pub(crate) enum CInstr {
         b: u16,
         target: u32,
     },
+    /// `IntCmpKJf` / `IntCmpJf` for `>=` (`ge`) or `>` (else): the same parts, charges and pcs.
+    IntCmpGeKJf {
+        ge: bool,
+        dst: u16,
+        a: u16,
+        kreg: u16,
+        k: i32,
+        target: u32,
+    },
+    IntCmpGeJf {
+        ge: bool,
+        dst: u16,
+        a: u16,
+        b: u16,
+        target: u32,
+    },
+    /// `dst <- a OP b` (`FloatCmp`, `OP` one of `<`, `<=`, `>`, `>=`), `JumpIfFalse dst target` (two instructions; the
+    /// same charges, reads, write and pcs as the parts).
+    FloatCmpJf {
+        op: CmpOp,
+        dst: u16,
+        a: u16,
+        b: u16,
+        target: u32,
+    },
+    /// Loop latch (fused at load time over the original instructions `pc` and `pc + 1`, which stay in the stream):
+    /// `dst <- a + b` (`IntArith Add`) then `Jump target`. The add part runs as the `IntAdd` arm (charge, reads,
+    /// overflow error at `pc`, write). The jump part follows in the same arm (in both instances of the
+    /// simple loop; metered, with the `Jump`'s own charge at `pc + 1` first), then the backward-jump integrity check
+    /// point at `pc + 1`. The switch window still dispatches the `Jump` entry at `pc + 1` through its own arm.
+    IntAddJ {
+        dst: u16,
+        a: u16,
+        b: u16,
+        target: u32,
+    },
     /// Two consecutive `Move`s (two instructions, in order).
     Move2 {
         d1: u16,
@@ -196,6 +251,9 @@ pub(crate) enum CInstr {
         base: Reg,
         argc: u16,
         callee: Reg,
+        /// Whether verification produced positive boundary evidence for this site (`Verified::boundary_proven`, read
+        /// once at load time; `false` when lowered without evidence, which selects the fully checked path).
+        proven: bool,
     },
     Return {
         src: Option<Reg>,
@@ -209,6 +267,25 @@ pub(crate) enum CInstr {
         n: u8,
         f: [u16; 4],
         ty: u32,
+    },
+    /// `m.get(k)` / `m.remove(k)` (`CallNativeT`, argument window `b, b + 1`, result in `b`) whose `Option` result only
+    /// the immediately following tag test consumes — `Move s <- b`, `GetTag t <- s`, (when `flags & OPT_KCONST`)
+    /// `LoadConst k <- 0 | 1`, `IntCmp Eq c <- t, k`, `JumpIfFalse c`, and, when `flags & OPT_PAYLOAD`,
+    /// `GetPayload v <- s` (variant 1, slot 0) — with `b` and `s` proved dead after the sequence on both edges (see
+    /// [`option_match_at`]). The driver runs the whole sequence out of line
+    /// (`exec::opt_match`) with the same charges, checks, errors and failing pcs, and the `Option` object is admitted
+    /// but never built. The original instructions at `pc + 1 ..` stay in the stream for any other path reaching them.
+    OptMatch {
+        b: u16,
+        s: u16,
+        t: u16,
+        c: u16,
+        k: u16,
+        v: u16,
+        flags: u8,
+        /// The map's own register, read in place (the receiver's window copy was elided at load);
+        /// `u16::MAX`: none, the map is read from `b` (the window copy), as before.
+        m: u16,
     },
     /// Any other instruction: run by the general dispatch from the original [`Instr`] at the same pc.
     General,
@@ -224,10 +301,77 @@ pub(crate) enum CInstr {
         b: Reg,
         c: Reg,
     },
+    /// A `LoadConst` of the `Unit` constant (decided at load time from the constant pool): writes `Unit`
+    /// to `dst` (releasing what it held, as every write does). One instruction, one step.
+    LoadUnit {
+        dst: Reg,
+    },
+    /// `LoadConst s <- Unit` immediately followed by `Move d <- s` (the match statement's unit result): both
+    /// instructions at their own pcs and steps, as two `LoadUnit`s; the `Move` stays in the stream at `pc + 1` for any
+    /// other path reaching it (a jump there runs the original `Move`, whatever `s` then holds).
+    LoadUnitMove {
+        s: u16,
+        d: u16,
+    },
+}
+
+/// Format 11 (`exec::map_match`) flag: the operation is `remove` (otherwise `get`).
+pub(crate) const MM_REMOVE: u8 = 1;
+/// Format 11 (`exec::map_match`) flag: the instruction has a destination (`dst`).
+pub(crate) const MM_DST: u8 = 2;
+
+/// The `exec::map_match` flags of an `Instr::MapMatch`: [`MM_REMOVE`], [`MM_DST`] and the value type at
+/// [`OPT_WANT_SHIFT`] (as [`opt_want`]; the value type was checked by the decoder and the verifier).
+pub(crate) fn map_match_flags(
+    op: pura_bytecode::MapMatchOp,
+    dst: Option<Reg>,
+    val: pura_bytecode::PrimTy,
+) -> Option<u8> {
+    let want: u8 = match val {
+        pura_bytecode::PrimTy::Int => 0,
+        pura_bytecode::PrimTy::Float => 1,
+        pura_bytecode::PrimTy::Bool => 2,
+        pura_bytecode::PrimTy::Unit => 3,
+        _ => return None,
+    };
+    let mut flags = want << OPT_WANT_SHIFT;
+    if op == pura_bytecode::MapMatchOp::Remove {
+        flags |= MM_REMOVE;
+    }
+    if dst.is_some() {
+        flags |= MM_DST;
+    }
+    Some(flags)
 }
 
 /// The compact instruction size (verified on the real compiled type).
 pub(crate) const CINSTR_BYTES: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch: `false` disables every superinstruction fusion (the differential tests run each program
+    /// with and without them).
+    pub(crate) static FUSIONS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only switch: `false` disables the 5s `Unit` specialization alone (differential tests).
+    pub(crate) static UNIT_FUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether the superinstruction fusions apply (always outside tests).
+#[inline]
+fn fusions_on() -> bool {
+    #[cfg(test)]
+    {
+        FUSIONS_ON.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
 
 /// The shortest runs of same-kind entries that [`mark_regions`] marks as homogeneous regions (`LoadIntK`-kind; `Move`-like):
 /// shorter runs execute at the main dispatch, where they cost less than entering a region. Chosen per kind at the
@@ -251,7 +395,7 @@ pub(crate) fn load_int_like(i: &CInstr) -> Option<(u16, i32)> {
 #[inline(always)]
 pub(crate) fn move_like(i: &CInstr) -> Option<(Reg, Reg)> {
     match *i {
-        CInstr::Move { dst, src } | CInstr::MoveR { dst, src } => Some((dst, src)),
+        CInstr::Move { dst, src } | CInstr::MoveR { dst, src, .. } => Some((dst, src)),
         CInstr::Move2 { d1, s1, .. } => Some((Reg(u32::from(d1)), Reg(u32::from(s1)))),
         _ => None,
     }
@@ -282,7 +426,11 @@ pub(crate) fn mark_regions(out: &mut [CInstr]) {
             }
         } else if mr >= REGION_MIN_RUN_MOVE {
             if let Some((dst, src)) = move_like(e) {
-                *e = CInstr::MoveR { dst, src };
+                *e = CInstr::MoveR {
+                    dst,
+                    src,
+                    proven: 0,
+                };
             }
         }
     }
@@ -318,6 +466,11 @@ impl ExtLabel {
         self.0 & Self::CONTAINED != 0
     }
 
+    /// Whether this is the (never marked) label of a self call ([`crate::ext::FAM_SELF`]).
+    pub(crate) const fn is_self_call(self) -> bool {
+        self.0 == crate::ext::FAM_SELF
+    }
+
     fn mark(&mut self) {
         self.0 |= Self::CONTAINED;
     }
@@ -334,8 +487,13 @@ fn leaves_simple_loop(e: &CInstr) -> bool {
         | CInstr::CallIndirect { .. }
         | CInstr::Return { .. }
         | CInstr::General => true,
+        // OMS: a fused `Option` match is a leaf of the frame (a map lookup or removal and the tag test of its
+        // result); the extension stretch runs it, so it does not end a contained loop.
+        CInstr::OptMatch { .. } => false,
         CInstr::NewRecK { .. }
         | CInstr::LoadConst { .. }
+        | CInstr::LoadUnit { .. }
+        | CInstr::LoadUnitMove { .. }
         | CInstr::LoadIntK { .. }
         | CInstr::LoadIntKR { .. }
         | CInstr::Move { .. }
@@ -346,6 +504,9 @@ fn leaves_simple_loop(e: &CInstr) -> bool {
         | CInstr::IntLt { .. }
         | CInstr::IntLe { .. }
         | CInstr::FloatArith { .. }
+        | CInstr::FloatAdd { .. }
+        | CInstr::FloatSub { .. }
+        | CInstr::FloatMul { .. }
         | CInstr::NegInt { .. }
         | CInstr::NegFloat { .. }
         | CInstr::Not { .. }
@@ -359,8 +520,13 @@ fn leaves_simple_loop(e: &CInstr) -> bool {
         | CInstr::IntOpK { .. }
         | CInstr::IntCmpKJf { .. }
         | CInstr::IntCmpJf { .. }
-        | CInstr::Move2 { .. }
-        | CInstr::Ext { .. } => false,
+        | CInstr::IntCmpGeKJf { .. }
+        | CInstr::IntCmpGeJf { .. }
+        | CInstr::FloatCmpJf { .. }
+        | CInstr::IntAddJ { .. }
+        | CInstr::Move2 { .. } => false,
+        // A self call lowered as an extension entry is a call: it leaves the simple loop.
+        CInstr::Ext { label, .. } => label.is_self_call(),
     }
 }
 
@@ -368,7 +534,14 @@ fn leaves_simple_loop(e: &CInstr) -> bool {
 fn jump_target(e: &CInstr) -> Option<u32> {
     match *e {
         CInstr::Jump { target } | CInstr::JumpIfFalse { target, .. } => Some(target.0),
-        CInstr::IntCmpKJf { target, .. } | CInstr::IntCmpJf { target, .. } => Some(target),
+        CInstr::IntCmpKJf { target, .. }
+        | CInstr::IntCmpJf { target, .. }
+        | CInstr::IntCmpGeKJf { target, .. }
+        | CInstr::IntCmpGeJf { target, .. }
+        | CInstr::FloatCmpJf { target, .. }
+        | CInstr::IntAddJ { target, .. } => Some(target),
+        // Format 11: the `none` edge of a compiled map match (an extension entry, `ext::map_match_target`).
+        CInstr::Ext { .. } => crate::ext::map_match_target(e),
         _ => None,
     }
 }
@@ -406,8 +579,11 @@ thread_local! {
 /// Returns whether the pass ran (`false`: the temporary did not fit or was refused, and nothing is marked).
 pub(crate) fn mark_contained_loops(out: &mut [CInstr], room: u64) -> bool {
     let mark = |e: &mut CInstr| {
+        // A self call is never marked (it is not an operation of the stretch).
         if let CInstr::Ext { label, .. } = e {
-            label.mark();
+            if !label.is_self_call() {
+                label.mark();
+            }
         }
     };
     #[cfg(test)]
@@ -419,7 +595,10 @@ pub(crate) fn mark_contained_loops(out: &mut [CInstr], room: u64) -> bool {
             return true;
         }
     }
-    if !out.iter().any(|e| matches!(e, CInstr::Ext { .. })) {
+    if !out
+        .iter()
+        .any(|e| matches!(e, CInstr::Ext { .. } | CInstr::OptMatch { .. }))
+    {
         return true;
     }
     // `reach[t]`: one past the last entry of the widest contained backward range that starts at `t` (0: none).
@@ -432,8 +611,14 @@ pub(crate) fn mark_contained_loops(out: &mut [CInstr], room: u64) -> bool {
     }
     reach.resize(out.len(), 0);
     let mut last_leave: Option<usize> = None;
+    // OMS: the entries a fused `Option` match covers after its first (`pc + 1 ..`) are kept in the stream (a
+    // jump may still land on one, and then runs it through the general dispatch, which ends the stretch: correct, only
+    // slower), but the fused path never executes them, so they do not stop the loop from being contained.
+    let mut covered_until = 0usize;
     for (pc, e) in out.iter().enumerate() {
-        if leaves_simple_loop(e) {
+        if let CInstr::OptMatch { flags, .. } = e {
+            covered_until = pc + opt_seq_len(*flags);
+        } else if pc >= covered_until && leaves_simple_loop(e) {
             last_leave = Some(pc);
         }
         let Some(t) = jump_target(e).map(|t| t as usize) else {
@@ -497,7 +682,12 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
             b,
         } => CInstr::IntSub { dst, a, b },
         Instr::IntArith { op, dst, a, b } => CInstr::IntArith { op, dst, a, b },
-        Instr::FloatArith { op, dst, a, b } => CInstr::FloatArith { op, dst, a, b },
+        Instr::FloatArith { op, dst, a, b } => match op {
+            NumBinOp::Add => CInstr::FloatAdd { dst, a, b },
+            NumBinOp::Sub => CInstr::FloatSub { dst, a, b },
+            NumBinOp::Mul => CInstr::FloatMul { dst, a, b },
+            _ => CInstr::FloatArith { op, dst, a, b },
+        },
         Instr::NegInt { dst, a } => CInstr::NegInt { dst, a },
         Instr::NegFloat { dst, a } => CInstr::NegFloat { dst, a },
         Instr::Not { dst, a } => CInstr::Not { dst, a },
@@ -554,7 +744,12 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
                 CInstr::General
             }
         }
-        Instr::CallIndirect { base, argc, callee } => CInstr::CallIndirect { base, argc, callee },
+        Instr::CallIndirect { base, argc, callee } => CInstr::CallIndirect {
+            base,
+            argc,
+            callee,
+            proven: false,
+        },
         Instr::Return { src } => CInstr::Return { src },
         Instr::StrEq { .. }
         | Instr::CallNative { .. }
@@ -573,6 +768,10 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
         | Instr::CellGet { .. }
         | Instr::CellSet { .. }
         | Instr::LoadSelf { .. }
+        | Instr::UpvalOpen { .. }
+        | Instr::UpvalClose { .. }
+        | Instr::GetUpval { .. }
+        | Instr::SetUpval { .. }
         | Instr::CleanupPushClosure { .. }
         | Instr::CleanupPushDispose { .. }
         | Instr::CleanupRun { .. }
@@ -584,11 +783,17 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
         | Instr::IndexGet { .. }
         | Instr::IndexSet { .. }
         | Instr::Len { .. }
+        | Instr::CollKey { .. }
         | Instr::IterInit { .. }
         | Instr::IterNext { .. }
         | Instr::MakeWeak { .. }
         | Instr::Upgrade { .. }
         | Instr::CallNativeT { .. } => CInstr::General,
+        // Format 11: the compiled map match is lowered to an extension entry by `ext::lower` when its registers
+        // fit (see `lower_fast`); otherwise it runs through the general dispatch.
+        Instr::MapMatch { .. } => CInstr::General,
+        // Format 12: the typed map index write is lowered to an extension entry by `ext::lower`.
+        Instr::MapSetInt { .. } => CInstr::General,
     }
 }
 
@@ -598,6 +803,120 @@ pub(crate) struct CompactCode {
     flat: Vec<CInstr>,
     /// `starts[f]..starts[f + 1]` is function `f`'s stream (`functions + 1` entries).
     starts: Vec<u32>,
+}
+
+/// What one entry contributes to a block of the metered switch window (`exec::run_window_l`): `Straight(s)`,
+/// `s` steps (one per pc) and execution continues at `pc + s` inside the block; `Ends(n)`, the block ends with this entry,
+/// whose `n` steps are part of it (a branch, a jump, a call or a return); `Stops`, the block ends before this entry,
+/// which charges itself exactly or leaves the window. Exhaustive (no wildcard): a new kind must be classified, and the
+/// window's arm must match its class.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PreCost {
+    Straight(u8),
+    Ends(u32),
+    Stops,
+}
+
+/// The class of `e` (see [`PreCost`]).
+pub(crate) fn pre_cost(e: &CInstr) -> PreCost {
+    match *e {
+        CInstr::LoadConst { .. }
+        | CInstr::LoadIntK { .. }
+        | CInstr::Move { .. }
+        | CInstr::IntArith { .. }
+        | CInstr::IntAdd { .. }
+        | CInstr::IntSub { .. }
+        | CInstr::IntLt { .. }
+        | CInstr::IntLe { .. }
+        | CInstr::FloatArith { .. }
+        | CInstr::FloatAdd { .. }
+        | CInstr::FloatSub { .. }
+        | CInstr::FloatMul { .. }
+        | CInstr::NegInt { .. }
+        | CInstr::NegFloat { .. }
+        | CInstr::Not { .. }
+        | CInstr::IntCmp { .. }
+        | CInstr::FloatCmp { .. }
+        | CInstr::BoolEq { .. }
+        | CInstr::GetField { .. }
+        | CInstr::SetField { .. }
+        | CInstr::NewRecK { .. }
+        | CInstr::LoadUnit { .. }
+        // The metered window runs the `Jump` part of `IntAddJ` through its own entry at `pc + 1`.
+        | CInstr::IntAddJ { .. } => PreCost::Straight(1),
+        CInstr::IntOpK { .. } | CInstr::Move2 { .. } | CInstr::LoadUnitMove { .. } => PreCost::Straight(2),
+        CInstr::Jump { .. } | CInstr::JumpIfFalse { .. } | CInstr::ReturnFast { .. } => PreCost::Ends(1),
+        CInstr::IntCmpJf { .. } | CInstr::IntCmpGeJf { .. } | CInstr::FloatCmpJf { .. } => PreCost::Ends(2),
+        CInstr::IntCmpKJf { .. } | CInstr::IntCmpGeKJf { .. } => PreCost::Ends(3),
+        CInstr::CallFast { argc, .. } => PreCost::Ends(1 + u32::from(argc)),
+        CInstr::Ext { label, op, b, .. } if op == crate::ext::SLOT_SELF_CALL && label.is_self_call() => {
+            PreCost::Ends(1 + (b.0 >> 16))
+        }
+        CInstr::Ext { op, .. } if op == crate::ext::SLOT_GET_UPVAL => PreCost::Straight(1),
+        CInstr::Ext { .. }
+        | CInstr::LoadIntKR { .. }
+        | CInstr::MoveR { .. }
+        | CInstr::OptMatch { .. }
+        | CInstr::Call { .. }
+        | CInstr::CallIndirect { .. }
+        | CInstr::Return { .. }
+        | CInstr::General => PreCost::Stops,
+    }
+}
+
+/// "never precharge" (no block bound fits, or the stream is not well formed for the analysis).
+pub(crate) const PRE_NONE: u16 = u16::MAX;
+
+/// M, the largest number of steps of a block starting at any pc of `code` (the cost of the straight run from
+/// that pc to the end of its block, by [`pre_cost`]), or [`PRE_NONE`]. One backward pass, constant memory (a straight
+/// entry spans at most 2 pcs, so the cost at `pc + s` is in a ring of 4).
+pub(crate) fn self_call_budget(code: &[CInstr]) -> u16 {
+    const RING: usize = 4;
+    let mut ring = [0u64; RING];
+    let mut max = 0u64;
+    let n = code.len();
+    for p in (0..n).rev() {
+        let cost = match pre_cost(&code[p]) {
+            PreCost::Straight(s) => {
+                let s = usize::from(s);
+                if s == 0 || s >= RING || p + s >= n {
+                    return PRE_NONE;
+                }
+                s as u64 + ring[(p + s) % RING]
+            }
+            PreCost::Ends(k) => u64::from(k),
+            PreCost::Stops => 0,
+        };
+        ring[p % RING] = cost;
+        max = max.max(cost);
+    }
+    u16::try_from(max)
+        .ok()
+        .filter(|m| *m < PRE_NONE)
+        .unwrap_or(PRE_NONE)
+}
+
+/// Stores the function's M ([`self_call_budget`]) in the upper half of `c` of each of its self-call entries
+/// (`c`'s lower half is the return destination, a `u16`). No other reader of a self-call entry's `c` exists.
+fn set_self_call_budget(code: &mut [CInstr]) {
+    let is_self = |e: &CInstr| matches!(*e, CInstr::Ext { label, op, .. } if op == crate::ext::SLOT_SELF_CALL && label.is_self_call());
+    if !code.iter().any(is_self) {
+        return;
+    }
+    let m = self_call_budget(code);
+    for e in code.iter_mut() {
+        if let CInstr::Ext {
+            label,
+            op,
+            ref mut c,
+            ..
+        } = *e
+        {
+            if op == crate::ext::SLOT_SELF_CALL && label.is_self_call() {
+                *c = Reg(u32::from(c.0 as u16) | (u32::from(m) << 16));
+            }
+        }
+    }
 }
 
 impl CompactCode {
@@ -644,14 +963,32 @@ impl CompactCode {
                 Some(c) => lower_fast(module, c, refsets, limits, fi as u32, pc as u32, i),
                 None => lower(i),
             }));
-            if ctx.is_some() {
-                fuse(&f.code, &module.consts, &mut flat[start..]);
+            // Format v9: a function that opens an upvalue returns only through the general dispatch, which closes the
+            // frame's open upvalues before its registers are released (the integrated and lean returns do not).
+            if f.code.iter().any(|i| matches!(i, Instr::UpvalOpen { .. })) {
+                for e in &mut flat[start..] {
+                    if matches!(e, CInstr::Return { .. } | CInstr::ReturnFast { .. }) {
+                        *e = CInstr::General;
+                    }
+                }
+            }
+            if let Some(c) = ctx {
+                fuse_in(
+                    &f.code,
+                    &module.consts,
+                    &mut flat[start..],
+                    limits.max_decoded_bytes.saturating_sub(total),
+                );
+                fuse_option_matches(module, c, &f.code, &mut flat[start..]);
+                mark_proven_move_runs(c.verified(), fi as u32, &f.code, &mut flat[start..]);
                 // The retained stream is charged in full above (`total`); the pass's temporary must fit in what
                 // the limit leaves beyond it.
                 mark_contained_loops(
                     &mut flat[start..],
                     limits.max_decoded_bytes.saturating_sub(total),
                 );
+                // The block bound of the metered switch window (after every pass that changes entries).
+                set_self_call_budget(&mut flat[start..]);
             }
         }
         starts.push(u32::try_from(flat.len()).map_err(|_| VmError::HeapStorageUnavailable)?);
@@ -748,9 +1085,482 @@ impl RefSet<'_> {
     }
 }
 
+/// [`CInstr::OptMatch`] flag: the native is `m.remove(k)` (otherwise `m.get(k)`).
+pub(crate) const OPT_REMOVE: u8 = 1;
+/// [`CInstr::OptMatch`] flag: the sequence ends with the `GetPayload` at `pc + 5`.
+pub(crate) const OPT_PAYLOAD: u8 = 2;
+/// [`CInstr::OptMatch`] flags: the `Some` payload's inline scalar type, `(flags >> OPT_WANT_SHIFT) & 3` = `Int`,
+/// `Float`, `Bool`, `Unit`.
+pub(crate) const OPT_WANT_SHIFT: u8 = 2;
+/// [`CInstr::OptMatch`] flag: a `LoadConst k` of the `Int` constant `0` or `1` (`OPT_KVAL`) is at `pc + 3`, between the
+/// `GetTag` and the `IntCmp` (every later instruction of the sequence is one further).
+pub(crate) const OPT_KCONST: u8 = 16;
+/// [`CInstr::OptMatch`] flag: with `OPT_KCONST`, the constant is `1` (otherwise `0`).
+pub(crate) const OPT_KVAL: u8 = 32;
+/// [`CInstr::OptMatch`] flag (widening, `None` arm first): the tag is compared with `0`, and the jump target
+/// `e` (the `Some` arm) begins with `GetPayload v <- s` (variant 1, slot 0), which the fused match runs on the taken
+/// edge (its own check point, step and write at `e`), continuing at `e + 1`. The `GetPayload` stays at `e` for any other
+/// path reaching it.
+pub(crate) const OPT_PAYLOAD_AT_TARGET: u8 = 64;
+
+/// The number of instructions of the sequence an [`CInstr::OptMatch`] with `flags` fuses: `CallNativeT`, `Move`,
+/// `GetTag`, `IntCmp`, `JumpIfFalse`, plus the optional `LoadConst` (`OPT_KCONST`) and `GetPayload` (`OPT_PAYLOAD`).
+pub(crate) const fn opt_seq_len(flags: u8) -> usize {
+    5 + (flags & OPT_KCONST != 0) as usize + (flags & OPT_PAYLOAD != 0) as usize
+}
+
+/// The payload type encoded in an [`CInstr::OptMatch`]'s flags.
+pub(crate) const fn opt_want(flags: u8) -> pura_bytecode::ValTy {
+    match (flags >> OPT_WANT_SHIFT) & 3 {
+        0 => pura_bytecode::ValTy::Int,
+        1 => pura_bytecode::ValTy::Float,
+        2 => pura_bytecode::ValTy::Bool,
+        _ => pura_bytecode::ValTy::Unit,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the `Option`-match fusion is not applied (every site runs its original instructions).
+    pub(crate) static OPT_MATCH_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Census (tests only): why `option_match_at` refused a structural candidate, by pattern element; and the
+// number of fused sites and of elided receiver copies.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OPT_REFUSED: std::cell::RefCell<std::collections::BTreeMap<&'static str, u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    pub(crate) static OPT_FUSED_ELIDED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn refused(_why: &'static str) -> Option<CInstr> {
+    #[cfg(test)]
+    OPT_REFUSED.with(|m| *m.borrow_mut().entry(_why).or_insert(0) += 1);
+    None
+}
+
+/// The [`CInstr::OptMatch`] for the sequence at `pc` of function `code`, or `None` (the sequence keeps its ordinary
+/// lowering). Every condition is required, so any other shape falls back:
+/// - `pc`: `CallNativeT` of the catalog's `Map.get` / `Map.remove` (bound to its catalog implementation:
+///   `NativeHost::opt_native`), argument count 2, destination = window base `b`, return type a closed instance whose
+///   resolved type is that instance and an intrinsic `Option` with an inline scalar payload (`opt_payload_of`);
+/// - then `Move s <- b`, `GetTag t <- s`, optionally `LoadConst k <- Int(0 | 1)`, `IntCmp Eq c <- t, k`,
+///   `JumpIfFalse c -> e`, and optionally `GetPayload v <- s` (variant 1, slot 0);
+/// - `b, s, t, c, k` pairwise distinct, `v` distinct from all of them, every register below 2^16;
+/// - `b` and `s` dead on entry to both continuations (the fall-through after the sequence and `e`), by the verifier's
+///   bounded liveness query `pura_bytecode::verify::register_dead_from` (an exhausted or failed query refuses).
+///
+/// Work: O(1) per call — seven instruction reads and four liveness queries of at most
+/// `pura_bytecode::verify::DEAD_REG_MAX_VISITS` instructions each.
+fn option_match_at(
+    module: &BytecodeModule,
+    ctx: &crate::ext::LowerCtx<'_>,
+    code: &[Instr],
+    pc: usize,
+) -> Option<CInstr> {
+    use pura_bytecode::{ClosedArg, TypeRef, ValTy};
+    let Instr::CallNativeT {
+        native,
+        base,
+        argc: 2,
+        dst,
+        ret: TypeRef::Instance(ri),
+    } = *code.get(pc)?
+    else {
+        return refused("not_call_typed_2arg");
+    };
+    if dst != base {
+        return refused("dst_ne_base");
+    }
+    let kind = ctx.host().opt_native(native.0)?;
+    let ret = ctx.resolver().arg_ty(&ClosedArg::Ref(ri))?;
+    if ret != ValTy::Composite(ri) {
+        return refused("ret_not_instance");
+    }
+    let pay =
+        crate::native::opt_payload_of(&module.type_defs, ctx.verified().frozen_instances(), ret)?;
+    let Instr::Move { dst: s, src } = *code.get(pc + 1)? else {
+        return refused("no_move_after_call");
+    };
+    let Instr::GetTag { dst: t, src: ts } = *code.get(pc + 2)? else {
+        return refused("no_gettag");
+    };
+    // An optional `LoadConst k <- 0 | 1` (the tag constant, when not already in a register).
+    let kconst = match *code.get(pc + 3)? {
+        Instr::LoadConst { dst, k } => match module.consts.get(k) {
+            Some(pura_bytecode::Const::Int(x @ (0 | 1))) => Some((dst, *x)),
+            _ => return refused("kconst_not_0_or_1"),
+        },
+        _ => None,
+    };
+    let o = usize::from(kconst.is_some());
+    let Instr::IntCmp {
+        op: pura_bytecode::CmpOp::Eq,
+        dst: c,
+        a,
+        b: k,
+    } = *code.get(pc + 3 + o)?
+    else {
+        return refused("no_intcmp_eq");
+    };
+    let Instr::JumpIfFalse { cond, target } = *code.get(pc + 4 + o)? else {
+        return refused("no_jump_if_false");
+    };
+    if src != base || ts != s || a != t || cond != c || kconst.is_some_and(|(kd, _)| kd != k) {
+        return refused("operands_mismatch");
+    }
+    let payload = match code.get(pc + 5 + o) {
+        Some(&Instr::GetPayload {
+            dst: v,
+            src: ps,
+            variant: 1,
+            slot: 0,
+        }) if ps == s => Some(v),
+        _ => None,
+    };
+    // `None` arm first: the tag is compared with the constant `0`, so the taken edge is `Some`; its arm's first
+    // instruction reads the payload.
+    let e = target.0 as usize;
+    let tpay = match (payload, kconst, code.get(e)) {
+        (
+            None,
+            Some((_, 0)),
+            Some(&Instr::GetPayload {
+                dst: v,
+                src: ps,
+                variant: 1,
+                slot: 0,
+            }),
+        ) if ps == s && e + 1 < code.len() => Some(v),
+        _ => None,
+    };
+    let any_payload = payload.or(tpay);
+    let regs = [base, s, t, c, k];
+    for (i, r) in regs.iter().enumerate() {
+        // The target's payload register may reuse `t`, `c` or `k` (the compiler frees them after the tag test): the
+        // fused match writes `t`, `k`, `c` and then `v`, in the original order, so the last write wins as there. It must
+        // differ from `b` and `s` (whose deadness after the target is required below).
+        let aliases_payload = if tpay.is_some() {
+            i < 2 && any_payload == Some(*r)
+        } else {
+            any_payload == Some(*r)
+        };
+        if regs[i + 1..].contains(r) || aliases_payload {
+            return refused("registers_alias");
+        }
+    }
+    let narrow = |r: Reg| u16::try_from(r.0).ok();
+    let v = match any_payload {
+        Some(v) => narrow(v)?,
+        None => 0,
+    };
+    let next = pc + o + if payload.is_some() { 6 } else { 5 };
+    // The taken edge continues after the target's `GetPayload` when the fused match runs it.
+    let e = if tpay.is_some() { e + 1 } else { e };
+    let dead = |from: usize, r: Reg| {
+        pura_bytecode::verify::register_dead_from(
+            code,
+            from,
+            r.0,
+            pura_bytecode::verify::DEAD_REG_MAX_VISITS,
+        ) == Some(true)
+    };
+    if !(dead(next, base) && dead(next, s) && dead(e, base) && dead(e, s)) {
+        return refused("base_or_s_not_dead");
+    }
+    let want = match pay.want {
+        ValTy::Int => 0u8,
+        ValTy::Float => 1,
+        ValTy::Bool => 2,
+        ValTy::Unit => 3,
+        _ => return refused("payload_kind"),
+    };
+    let mut flags = want << OPT_WANT_SHIFT;
+    if kind == crate::native::OptNative::MapRemove {
+        flags |= OPT_REMOVE;
+    }
+    if payload.is_some() {
+        flags |= OPT_PAYLOAD;
+    }
+    if tpay.is_some() {
+        flags |= OPT_PAYLOAD_AT_TARGET;
+    }
+    match kconst {
+        Some((_, 1)) => flags |= OPT_KCONST | OPT_KVAL,
+        Some(_) => flags |= OPT_KCONST,
+        None => {}
+    }
+    Some(CInstr::OptMatch {
+        b: narrow(base)?,
+        s: narrow(s)?,
+        t: narrow(t)?,
+        c: narrow(c)?,
+        k: narrow(k)?,
+        v,
+        flags,
+        m: u16::MAX,
+    })
+}
+
+/// Switch: `true` builds the A-C′ form (the receiver's window copy elided, the map read in place); `false`
+/// the A-A form (the copy kept). A compile-time constant: the two forms are separate builds.
+pub(crate) const ELIDE_RECEIVER_COPY: bool = true;
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the receiver-copy elision is not applied (the unelided form of every fused site).
+    pub(crate) static RECEIVER_COPY_ELIDE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test probe: receiver copies elided as the second half of a split `Move2`.
+    pub(crate) static MOVE2_SECOND_HALF_ELISIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[inline]
+fn receiver_copy_elide_on() -> bool {
+    #[cfg(test)]
+    if RECEIVER_COPY_ELIDE_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
+    ELIDE_RECEIVER_COPY
+}
+
+/// Every pc that some instruction of `code` can jump to (`Jump`, `JumpIfFalse`, `MatchDispatch`, `IterNext`: the
+/// instructions with a code-offset operand).
+fn jump_targets(code: &[Instr]) -> Vec<bool> {
+    let mut t = vec![false; code.len() + 1];
+    let mut hit = |o: CodeOffset| {
+        if let Some(x) = t.get_mut(o.0 as usize) {
+            *x = true;
+        }
+    };
+    for i in code {
+        match i {
+            Instr::Jump { target } | Instr::JumpIfFalse { target, .. } => hit(*target),
+            Instr::MatchDispatch { arms, default, .. } => {
+                for (_, a) in arms {
+                    hit(*a);
+                }
+                hit(*default);
+            }
+            Instr::IterNext { exit, .. } => hit(*exit),
+            Instr::MapMatch { none, .. } => hit(*none),
+            _ => {}
+        }
+    }
+    t
+}
+
+/// The receiver copy `Move base <- m` of the fused call at `pc`, if it can be elided: it is the last write of
+/// `base` before `pc`, every instruction between them is a register-only scalar-or-move instruction that neither reads
+/// `base` nor writes `base` or `m` (so `m` still holds what the copy took, and nothing between runs Pura code or
+/// allocates), and no jump lands strictly after the copy up to and including `pc` (so every path to the fused entry
+/// passes through the copy's pc). Returns the copy's pc and `m`.
+fn elidable_receiver_copy(
+    code: &[Instr],
+    consts: &pura_bytecode::ConstPool,
+    targets: &[bool],
+    pc: usize,
+    base: Reg,
+) -> Option<(usize, u16)> {
+    let mut q = pc;
+    for _ in 0..4 {
+        q = q.checked_sub(1)?;
+        if targets.get(q + 1).copied().unwrap_or(true) {
+            return None;
+        }
+        match code[q] {
+            Instr::Move { dst, src } if dst == base => {
+                if src == base {
+                    return None;
+                }
+                return Some((q, u16::try_from(src.0).ok()?));
+            }
+            Instr::Move { dst, src } if src != base && dst != base => {
+                // Checked below against `m` once found: record nothing here (a write of `m` is refused below).
+                let _ = (dst, src);
+            }
+            Instr::IntArith { dst, a, b, .. } if a != base && b != base && dst != base => {}
+            // Only a scalar constant: a heap constant's load duplicates a reference (no allocation, but not needed).
+            Instr::LoadConst { dst, k } if dst != base && scalar_const_k(consts, k) => {}
+            // Widening (field key): a record field read. It runs no Pura code (a field read has no getter or
+            // dispatch), allocates nothing and checks no limit: it duplicates the field's value (a count increment for
+            // a heap value) and writes `dst`, releasing what `dst` held. Its only failure (a non-composite source or an
+            // uninitialized register) is excluded for verified code.
+            Instr::GetField { dst, src, .. } if dst != base && src != base => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn scalar_const_k(consts: &pura_bytecode::ConstPool, k: ConstIdx) -> bool {
+    matches!(
+        consts.get(k),
+        Some(
+            pura_bytecode::Const::Int(_)
+                | pura_bytecode::Const::Float(_)
+                | pura_bytecode::Const::Bool(_)
+                | pura_bytecode::Const::Unit
+        )
+    )
+}
+
+/// Applies [`option_match_at`] to every `General` entry of one function's stream (`out[pc]` only: the sequence's other
+/// entries are kept).
+fn fuse_option_matches(
+    module: &BytecodeModule,
+    ctx: &crate::ext::LowerCtx<'_>,
+    code: &[Instr],
+    out: &mut [CInstr],
+) {
+    #[cfg(test)]
+    if OPT_MATCH_OFF.with(std::cell::Cell::get) {
+        return;
+    }
+    for pc in 0..code.len().min(out.len()) {
+        if out[pc] == CInstr::General && matches!(code[pc], Instr::CallNativeT { .. }) {
+            // Only a structural candidate reaches the paid analysis (at most four liveness queries, paid for before
+            // lowering); with no paid site left the sequence keeps its ordinary instructions (identical semantics).
+            if !option_match_candidate(ctx, code, pc) {
+                continue;
+            }
+            if !ctx.take_fusion_site() {
+                return;
+            }
+            #[cfg(test)]
+            FUSION_SITES_ANALYZED.with(|c| c.set(c.get() + 1));
+            if let Some(mut e) = option_match_at(module, ctx, code, pc) {
+                if receiver_copy_elide_on() {
+                    if let (
+                        CInstr::OptMatch { b, ref mut m, .. },
+                        Instr::CallNativeT { base, .. },
+                    ) = (&mut e, &code[pc])
+                    {
+                        let _ = b;
+                        let targets = jump_targets(code);
+                        if let Some((q, mreg)) =
+                            elidable_receiver_copy(code, &module.consts, &targets, pc, *base)
+                        {
+                            // `m` must not be written between the copy and the call.
+                            let mr = Reg(u32::from(mreg));
+                            let written = code[q + 1..pc].iter().any(|i| match i {
+                                Instr::Move { dst, .. }
+                                | Instr::IntArith { dst, .. }
+                                | Instr::LoadConst { dst, .. }
+                                | Instr::GetField { dst, .. } => *dst == mr,
+                                _ => true,
+                            });
+                            // The copy may be a lone `Move` or the first half of a `Move2` (receiver and key moves
+                            // fused): replacing the entry at `q` by the step-charging no-op leaves the original second
+                            // `Move` at `q + 1` to run as itself (its own step), as for any other `Move2` entry point.
+                            let first_half = match out[q] {
+                                CInstr::Move { .. } => true,
+                                CInstr::Move2 { d1, s1, .. } => {
+                                    u32::from(d1) == base.0
+                                        && s1 == mreg
+                                        && matches!(out.get(q + 1), Some(CInstr::Move { .. }))
+                                }
+                                _ => false,
+                            };
+                            // The copy may also be the second half of a `Move2` starting at `q - 1` (an
+                            // unrelated move fused with it). That `Move2` is split back into its first `Move` (which
+                            // then continues at `q`, the step-charging no-op below), as `const_moves` splits one.
+                            let second_half = matches!(out[q], CInstr::Move { .. })
+                                && q.checked_sub(1).is_some_and(|p| {
+                                    matches!(
+                                        out[p],
+                                        CInstr::Move2 { d2, s2, .. }
+                                            if u32::from(d2) == base.0 && s2 == mreg
+                                    )
+                                });
+                            if !written && (first_half || second_half) {
+                                if second_half {
+                                    if let CInstr::Move2 { d1, s1, .. } = out[q - 1] {
+                                        out[q - 1] = CInstr::Move {
+                                            dst: Reg(u32::from(d1)),
+                                            src: Reg(u32::from(s1)),
+                                        };
+                                    }
+                                    #[cfg(test)]
+                                    MOVE2_SECOND_HALF_ELISIONS.with(|c| c.set(c.get() + 1));
+                                }
+                                *m = mreg;
+                                // The copy's pc keeps its step (a jump to the next pc charges one step, copies nothing).
+                                out[q] = CInstr::Jump {
+                                    target: CodeOffset(u32::try_from(q + 1).unwrap_or(u32::MAX)),
+                                };
+                            }
+                        }
+                    }
+                }
+                #[cfg(test)]
+                OPT_FUSED_ELIDED.with(|c| {
+                    let (f, el) = c.get();
+                    c.set((
+                        f + 1,
+                        el + u64::from(matches!(e, CInstr::OptMatch { m, .. } if m != u16::MAX)),
+                    ));
+                });
+                out[pc] = e;
+            }
+        }
+    }
+}
+
+/// Whether `pc` starts the structural shape of an `Option`-match fusion site (the constant-time checks
+/// [`option_match_at`] makes before any liveness query): a two-argument typed call of an `Option`-returning collection
+/// native writing its own window base, followed by `Move s <- base` and `GetTag`. Only such sites are paid for.
+pub(crate) fn option_match_candidate(
+    ctx: &crate::ext::LowerCtx<'_>,
+    code: &[Instr],
+    pc: usize,
+) -> bool {
+    let Some(Instr::CallNativeT {
+        native,
+        base,
+        argc: 2,
+        dst,
+        ..
+    }) = code.get(pc)
+    else {
+        return false;
+    };
+    dst == base
+        && ctx.host().opt_native(native.0).is_some()
+        && matches!(code.get(pc + 1), Some(Instr::Move { src, .. }) if src == base)
+        && matches!(code.get(pc + 2), Some(Instr::GetTag { .. }))
+}
+
+/// The preparation-budget units one `Option`-match fusion site may spend: four bounded liveness queries.
+pub(crate) const OPT_MATCH_SITE_UNITS: u64 = 4 * pura_bytecode::verify::DEAD_REG_QUERY_UNITS;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: fusion sites analyzed (each paid for).
+    pub(crate) static FUSION_SITES_ANALYZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Replaces the entry at the start of each fusable sequence by its superinstruction. The
 /// other entries are unchanged, so a jump into the middle of a sequence runs the original instructions.
+/// [`fuse_in`] with no temporary-memory limit (tests that drive the pass directly).
+#[cfg(test)]
 fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
+    fuse_in(code, consts, out, u64::MAX);
+}
+
+/// Test entry: [`fuse_in`] with the given room.
+#[cfg(test)]
+pub(crate) fn fuse_for_test(
+    code: &[Instr],
+    consts: &pura_bytecode::ConstPool,
+    out: &mut [CInstr],
+    room: u64,
+) {
+    fuse_in(code, consts, out, room);
+}
+
+/// Replaces the entry at the start of each fusable sequence by its superinstruction (see the pass below); `room` is
+/// the decoded-bytes budget left for the constant-move pass's temporary ([`const_moves`]).
+fn fuse_in(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr], room: u64) {
     use pura_bytecode::{CmpOp, Const, NumBinOp};
     let r16 = |r: Reg| u16::try_from(r.0).ok();
     let small = |k: pura_bytecode::ConstIdx| match consts.get(k) {
@@ -791,6 +1601,19 @@ fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
                         a,
                         b,
                     } => (3, dst, a, b),
+                    // `>=` / `>` only fuse with a following `JumpIfFalse` (there is no `IntOpK` for them).
+                    Instr::IntCmp {
+                        op: CmpOp::Ge,
+                        dst,
+                        a,
+                        b,
+                    } => (4, dst, a, b),
+                    Instr::IntCmp {
+                        op: CmpOp::Gt,
+                        dst,
+                        a,
+                        b,
+                    } => (5, dst, a, b),
                     _ => continue,
                 };
                 let (Some(dst), Some(a)) = (r16(dst), r16(a)) else {
@@ -800,6 +1623,19 @@ fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
                     continue;
                 }
                 match third {
+                    Some(Instr::JumpIfFalse { cond, target })
+                        if code_op >= 4 && cond.0 == u32::from(dst) =>
+                    {
+                        CInstr::IntCmpGeKJf {
+                            ge: code_op == 4,
+                            dst,
+                            a,
+                            kreg,
+                            k,
+                            target: target.0,
+                        }
+                    }
+                    _ if code_op >= 4 => continue,
                     Some(Instr::JumpIfFalse { cond, target })
                         if code_op >= 2 && cond.0 == u32::from(dst) =>
                     {
@@ -819,6 +1655,65 @@ fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
                         kreg,
                         k,
                     },
+                }
+            }
+            (
+                Instr::FloatCmp {
+                    op: op @ (CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge),
+                    dst,
+                    a,
+                    b,
+                },
+                Some(Instr::JumpIfFalse { cond, target }),
+            ) if cond == dst => {
+                let (Some(dst), Some(a), Some(b)) = (r16(*dst), r16(*a), r16(*b)) else {
+                    continue;
+                };
+                CInstr::FloatCmpJf {
+                    op: *op,
+                    dst,
+                    a,
+                    b,
+                    target: target.0,
+                }
+            }
+            (
+                Instr::IntCmp {
+                    op: op @ (CmpOp::Ge | CmpOp::Gt),
+                    dst,
+                    a,
+                    b,
+                },
+                Some(Instr::JumpIfFalse { cond, target }),
+            ) if cond == dst => {
+                let (Some(dst), Some(a), Some(b)) = (r16(*dst), r16(*a), r16(*b)) else {
+                    continue;
+                };
+                CInstr::IntCmpGeJf {
+                    ge: *op == CmpOp::Ge,
+                    dst,
+                    a,
+                    b,
+                    target: target.0,
+                }
+            }
+            (
+                Instr::IntArith {
+                    op: NumBinOp::Add,
+                    dst,
+                    a,
+                    b,
+                },
+                Some(Instr::Jump { target }),
+            ) if fusions_on() => {
+                let (Some(dst), Some(a), Some(b)) = (r16(*dst), r16(*a), r16(*b)) else {
+                    continue;
+                };
+                CInstr::IntAddJ {
+                    dst,
+                    a,
+                    b,
+                    target: target.0,
                 }
             }
             (
@@ -853,6 +1748,7 @@ fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
         };
         out[pc] = fused;
     }
+    const_moves(code, consts, out, room);
     // A `LoadConst` that no fusion above replaced, of a small `Int` constant, becomes `LoadIntK` (1:1, same pc).
     for (pc, i) in code.iter().enumerate() {
         if let (Instr::LoadConst { dst, k }, CInstr::LoadConst { .. }) = (i, &out[pc]) {
@@ -861,7 +1757,209 @@ fn fuse(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr]) {
             }
         }
     }
+    // A `LoadConst` of the `Unit` constant that no fusion replaced becomes `LoadUnit`, or, when the next
+    // instruction is an unfused `Move` of that register, `LoadUnitMove` (1:1 at `pc`; the `Move` stays at `pc + 1`).
+    #[cfg(test)]
+    let unit_off = !UNIT_FUSE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let unit_off = false;
+    for pc in 0..code.len() {
+        if unit_off {
+            break;
+        }
+        let (Instr::LoadConst { dst, k }, CInstr::LoadConst { .. }) = (&code[pc], &out[pc]) else {
+            continue;
+        };
+        if !matches!(consts.get(*k), Some(Const::Unit)) {
+            continue;
+        }
+        out[pc] = match (code.get(pc + 1), out.get(pc + 1)) {
+            (Some(Instr::Move { dst: d, src }), Some(CInstr::Move { .. })) if src == dst => {
+                match (r16(*dst), r16(*d)) {
+                    (Some(s), Some(d)) => CInstr::LoadUnitMove { s, d },
+                    _ => CInstr::LoadUnit { dst: *dst },
+                }
+            }
+            _ => CInstr::LoadUnit { dst: *dst },
+        };
+    }
     mark_regions(out);
+}
+
+/// Records in each marked move region entry the length of the run of verifier-proven scalar `Move`s that
+/// starts there (each entry's original instruction must be a `Move` with `scalar_move_proven`; the run ends at the
+/// first entry that is not `Move`-like or not proven). Linear in the function's length.
+fn mark_proven_move_runs(
+    v: &pura_bytecode::Verified<'_>,
+    fi: u32,
+    code: &[Instr],
+    out: &mut [CInstr],
+) {
+    let mut run: u32 = 0;
+    for pc in (0..out.len()).rev() {
+        let proven = move_like(&out[pc]).is_some()
+            && matches!(code.get(pc), Some(Instr::Move { .. }))
+            && v.scalar_move_proven(fi, pc as u32);
+        run = if proven { run.saturating_add(1) } else { 0 };
+        if let CInstr::MoveR { proven: p, .. } = &mut out[pc] {
+            *p = u16::try_from(run).unwrap_or(u16::MAX);
+        }
+    }
+}
+
+/// One `LoadConst` of a small `Int` in a function's entry prefix, as kept by [`const_moves`]: the register, its pc,
+/// the constant, and whether the function writes the register anywhere else.
+#[derive(Clone, Copy)]
+struct ConstDef {
+    reg: u32,
+    pc: u32,
+    k: i32,
+    sole: bool,
+}
+
+/// Bytes of [`const_moves`]'s temporary per prefix definition (charged before it is allocated).
+pub(crate) const CONST_DEF_BYTES: u64 = std::mem::size_of::<ConstDef>() as u64;
+
+/// Load-time constant forwarding into `Move`s: a `Move dst, t` whose source register `t` provably holds the small
+/// `Int` constant `k` at that pc becomes `LoadIntK dst, k` (1:1, same pc). Both are one simple instruction that charges
+/// one step at its own pc and writes the inline `Int` `k` to `dst` (through the same register write); the `Move`'s
+/// only other effect, the initialization fault of its read, cannot occur because `t` is initialized. The `LoadConst`
+/// that defines `t` is unchanged. So every pc, step charge, error and its order is the original one.
+///
+/// `t` holds `k` at the `Move` when, in the function:
+/// - every instruction is one whose register effects are exactly known: a simple scalar instruction, `LoadConst`,
+///   `Move`, `Jump`, `JumpIfFalse`, `Return`, or a direct, native or indirect call (otherwise nothing is rewritten);
+/// - `t` is written by exactly one instruction, a `LoadConst` of a small `Int` at pc `p` in the entry prefix — before
+///   the first `Jump`/`JumpIfFalse`/`Return` and before the lowest jump target — so `p` runs exactly once per
+///   activation, before every later pc;
+/// - the `Move` is after `p`;
+/// - `t` lies below the argument base of every direct and indirect call: a callee's window starts at its caller's
+///   argument base and every deeper window above it, so no activation started from this one writes below that base;
+///   a call result is written only to its destination (counted as a writer). A native call duplicates its arguments
+///   and writes only its destination; a Pura function run by a native is pushed at the storage's extent, above this
+///   frame's whole window.
+///
+/// A `Move2` fused at the pc before a rewritten `Move` is split back to its first part (the original `Move` at its
+/// pc), so execution reaches the rewritten entry; its effects are unchanged. The temporary (one entry per prefix
+/// definition) is charged against `room` before allocation; when it does not fit, nothing is rewritten.
+fn const_moves(code: &[Instr], consts: &pura_bytecode::ConstPool, out: &mut [CInstr], room: u64) {
+    use pura_bytecode::Const;
+    #[cfg(test)]
+    if CONST_MOVES_OFF.with(std::cell::Cell::get) {
+        return;
+    }
+    let mut min_base = u32::MAX;
+    let mut prefix_end = code.len();
+    for (pc, i) in code.iter().enumerate() {
+        match i {
+            Instr::LoadConst { .. }
+            | Instr::Move { .. }
+            | Instr::IntArith { .. }
+            | Instr::FloatArith { .. }
+            | Instr::NegInt { .. }
+            | Instr::NegFloat { .. }
+            | Instr::Not { .. }
+            | Instr::IntCmp { .. }
+            | Instr::FloatCmp { .. }
+            | Instr::BoolEq { .. } => {}
+            Instr::Jump { target } | Instr::JumpIfFalse { target, .. } => {
+                prefix_end = prefix_end.min(pc).min(target.0 as usize);
+            }
+            Instr::Return { .. } => prefix_end = prefix_end.min(pc),
+            // A native call reads its argument window (by duplication) and writes only its destination (a writer);
+            // a Pura function a native runs is pushed at the storage's extent, above this frame's window.
+            Instr::CallNative { .. } => {}
+            Instr::Call { base, .. } | Instr::CallIndirect { base, .. } => {
+                min_base = min_base.min(base.0)
+            }
+            _ => return,
+        }
+    }
+    let small_def = |i: &Instr| match *i {
+        Instr::LoadConst { dst, k } if dst.0 < min_base => match consts.get(k) {
+            Some(Const::Int(c)) => i32::try_from(*c).ok().map(|k| (dst.0, k)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let count = code[..prefix_end]
+        .iter()
+        .filter(|i| small_def(i).is_some())
+        .count();
+    let fits = (count as u64)
+        .checked_mul(CONST_DEF_BYTES)
+        .is_some_and(|b| b <= room);
+    if count == 0 || !fits {
+        return;
+    }
+    let mut defs: Vec<ConstDef> = Vec::new();
+    if defs.try_reserve_exact(count).is_err() {
+        return;
+    }
+    for (pc, i) in code[..prefix_end].iter().enumerate() {
+        if let Some((reg, k)) = small_def(i) {
+            // The verifier bounds a function's code below 2^22 instructions, so a pc fits a `u32`.
+            let Ok(pc) = u32::try_from(pc) else { return };
+            defs.push(ConstDef {
+                reg,
+                pc,
+                k,
+                sole: true,
+            });
+        }
+    }
+    defs.sort_unstable_by_key(|d| (d.reg, d.pc));
+    let range = |defs: &[ConstDef], r: u32| {
+        let lo = defs.partition_point(|d| d.reg < r);
+        lo..lo + defs[lo..].partition_point(|d| d.reg == r)
+    };
+    // Every other writer of a listed register disqualifies it (two prefix definitions disqualify each other).
+    for (pc, i) in code.iter().enumerate() {
+        let Some((r, _)) = written(i, consts) else {
+            continue;
+        };
+        let rg = range(&defs, r.0);
+        for d in &mut defs[rg] {
+            if d.pc as usize != pc {
+                d.sole = false;
+            }
+        }
+    }
+    let mut rewritten = 0u64;
+    for (q, i) in code.iter().enumerate() {
+        let Instr::Move { dst, src } = *i else {
+            continue;
+        };
+        let rg = range(&defs, src.0);
+        let (Some(d), true) = (defs.get(rg.start).copied(), rg.len() == 1) else {
+            continue;
+        };
+        let Ok(dst16) = u16::try_from(dst.0) else {
+            continue;
+        };
+        if !d.sole || (d.pc as usize) >= q || move_like(&out[q]).is_none() {
+            continue;
+        }
+        out[q] = CInstr::LoadIntK { dst: dst16, k: d.k };
+        if let Some(CInstr::Move2 { d1, s1, .. }) = q.checked_sub(1).map(|p| out[p]) {
+            out[q - 1] = CInstr::Move {
+                dst: Reg(u32::from(d1)),
+                src: Reg(u32::from(s1)),
+            };
+        }
+        rewritten += 1;
+    }
+    #[cfg(test)]
+    CONST_MOVES.with(|c| c.set(c.get() + rewritten));
+    let _ = rewritten;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test probe: `Move`s rewritten by [`const_moves`] on this thread.
+    pub(crate) static CONST_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test seam: turns [`const_moves`] off on this thread (the reference lowering for differential tests).
+    pub(crate) static CONST_MOVES_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a fast call's entry must walk the callee's non-argument registers inside the caller's own window
@@ -926,15 +2024,33 @@ fn lower_fast(
                 nregs,
                 refsets.map(|r| r.of(func)),
             );
-            CInstr::CallFast {
-                func: callee,
-                nregs,
-                residues,
-                base: base.0 as u16,
-                argc,
-                dst: dst.0 as u16,
+            // A self call becomes an extension entry with the same operands: `a` = nregs,
+            // `b` = base | argc << 16, `c` = dst, `x` = residues (in every mode; shadow builds re-check it).
+            match crate::compact::ExtLabel::new(crate::ext::FAM_SELF) {
+                Some(label) if callee.0 == func => CInstr::Ext {
+                    label,
+                    op: crate::ext::SLOT_SELF_CALL,
+                    x: u8::from(residues),
+                    a: Reg(nregs),
+                    b: Reg(u32::from(base.0 as u16) | (u32::from(argc) << 16)),
+                    c: Reg(u32::from(dst.0 as u16)),
+                },
+                _ => CInstr::CallFast {
+                    func: callee,
+                    nregs,
+                    residues,
+                    base: base.0 as u16,
+                    argc,
+                    dst: dst.0 as u16,
+                },
             }
         }
+        Instr::CallIndirect { base, argc, callee } => CInstr::CallIndirect {
+            base,
+            argc,
+            callee,
+            proven: verified.boundary_proven(func, pc),
+        },
         Instr::Return { src }
             if !module.functions[func as usize].is_generic()
                 && verified.boundary_proven(func, pc) =>
@@ -965,6 +2081,12 @@ fn scalar_call_result(i: &Instr, functions: &[pura_bytecode::FunctionChunk]) -> 
     }
 }
 
+/// Test seam: the register `written` reports for `i` (any value kind).
+#[cfg(test)]
+pub(crate) fn written_reg_for_test(i: &Instr) -> Option<u32> {
+    written(i, &pura_bytecode::ConstPool::default()).map(|(r, _)| r.0)
+}
+
 /// The register an instruction writes and whether the value written is always inline (`None`: writes no register).
 fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> {
     use Instr as I;
@@ -988,7 +2110,12 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
         | I::GetTag { dst, .. }
         // Format v8: a length is an `Int`; a weak reference owns nothing.
         | I::Len { dst, .. }
+        // Format 10: a key operation's result is a `Bool` (`Unit` for `List.push`).
+        | I::CollKey { dst, .. }
         | I::MakeWeak { dst, .. } => (*dst, true),
+        // Format 11: a map match writes an inline scalar to its destination (on its `Some` edge only).
+        I::MapMatch { dst: Some(d), .. } => (*d, true),
+        I::MapMatch { dst: None, .. } => return None,
         I::Move { dst, .. }
         | I::Call { dst, .. }
         | I::CallNative { dst, .. }
@@ -999,6 +2126,8 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
         | I::MakeFunc { dst, .. }
         | I::MakeClosure { dst, .. }
         | I::GetCapture { dst, .. }
+        | I::UpvalOpen { dst, .. }
+        | I::GetUpval { dst, .. }
         | I::CellNew { dst, .. }
         | I::CellGet { dst, .. }
         | I::LoadSelf { dst }
@@ -1022,10 +2151,15 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
         | I::Return { .. }
         | I::MatchDispatch { .. }
         | I::CellSet { .. }
+        // Format v9: `SetUpval` writes a register of the declaring frame, of that register's own element type (a write
+        // the declaring function's own code already accounts for); closing moves nothing into a register.
+        | I::UpvalClose { .. }
+        | I::SetUpval { .. }
         | I::CleanupPushClosure { .. }
         | I::CleanupPushDispose { .. }
         | I::CollExtend { .. }
-        | I::IndexSet { .. } => return None,
+        | I::IndexSet { .. }
+        | I::MapSetInt { .. } => return None,
     })
 }
 
@@ -1113,6 +2247,34 @@ impl RefSets {
                             if matches!(i, Instr::Move { .. })
                                 && verified
                                     .is_some_and(|v| v.scalar_move_proven(fi, pc as u32)) =>
+                        {
+                            None
+                        }
+                        // A `GetUpval` of a non-generic function whose capture slot's element type is a
+                        // scalar primitive writes an inline value. The verifier types the destination by that element
+                        // type (`cap_tys`), and an upvalue holds a value of its element type for its whole life: the
+                        // open register by `check_open_registers`/`check_open_write`, the closed cell by the `SetUpval`
+                        // and `UpvalClose` type checks. Any other writer of the same register is still listed. Shadow
+                        // builds assert the property at every frame release, as for the scalar-`Move` exclusion.
+                        Some((_, false))
+                            if match i {
+                                Instr::GetUpval { idx, .. } => {
+                                    !f.is_generic()
+                                        && f.captures.get(usize::from(*idx)).is_some_and(|c| {
+                                            c.kind == pura_bytecode::CaptureKind::Cell
+                                                && matches!(
+                                                    c.ty,
+                                                    pura_bytecode::TypeExpr::Prim(
+                                                        pura_bytecode::PrimTy::Int
+                                                            | pura_bytecode::PrimTy::Float
+                                                            | pura_bytecode::PrimTy::Bool
+                                                            | pura_bytecode::PrimTy::Unit
+                                                    )
+                                                )
+                                        })
+                                }
+                                _ => false,
+                            } =>
                         {
                             None
                         }

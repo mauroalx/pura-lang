@@ -86,14 +86,9 @@ pub(crate) fn is_empty(heap: &Heap, h: &Handle) -> Result<bool, CollError> {
     Ok(body(heap, h)?.is_empty())
 }
 
-/// Appends `v` (owned by the caller, moved in on success; handed back on refusal so the caller can release it).
-///
-/// Charges exactly the operation's base step (already charged by the meter's start), also when the storage grows: the
-/// growth copy is prepaid by that step. Every growth from `L` adds at least `⌈L/4⌉` slots, so the pushes that fill
-/// them pay for at most 4 copied elements each, plus their own write: at most 5 units per push, within one step
-/// (64 units).
-/// Appends `v` within the admitted capacity, never growing (a construction entry, `CollExtend`): a full list is an
-/// integrity fault, with `v` handed back. Structural (the generation advances once).
+/// Appends `v` within the admitted capacity, never growing (a `CollExtend` entry into a list that is not full, see
+/// [`extend_entry`]): a full list is an integrity fault, with `v` handed back. Structural (the generation advances
+/// once).
 pub(crate) fn push_within(heap: &mut Heap, h: &Handle, v: Value) -> Result<(), (CollError, Value)> {
     let (items, gen_hi) = match body_mut(heap, h) {
         Ok(x) => x,
@@ -115,6 +110,34 @@ pub(crate) fn push_within(heap: &mut Heap, h: &Handle, v: Value) -> Result<(), (
     }
 }
 
+/// Appends `v` as one `CollExtend` entry: within the admitted capacity it never grows the storage ([`push_within`], the
+/// construction protocol: a literal's `CollNew` admitted every entry). The verifier accepts an extension of any list
+/// of the right type, so an entry past the admitted capacity (only hand-written bytecode does that: an extension
+/// after the list was read, iterated or shared, or more entries than `CollNew` admitted) appends exactly as [`push`]
+/// does, growth included and prepaid by the entry's own step, instead of reaching an integrity fault.
+pub(crate) fn extend_entry(
+    heap: &mut Heap,
+    h: &Handle,
+    v: Value,
+    m: &mut Meter<'_>,
+) -> Result<(), (CollError, Value)> {
+    let full = match body(heap, h) {
+        Ok(b) => b.len() as u64 >= u64::from(b.admitted()),
+        Err(e) => return Err((e, v)),
+    };
+    if full {
+        push(heap, h, v, m)
+    } else {
+        push_within(heap, h, v)
+    }
+}
+
+/// Appends `v` (owned by the caller, moved in on success; handed back on refusal so the caller can release it).
+///
+/// Charges exactly the operation's base step (already charged by the meter's start), also when the storage grows: the
+/// growth copy is prepaid by that step. Every growth from `L` adds at least `⌈L/4⌉` slots, so the pushes that fill
+/// them pay for at most 4 copied elements each, plus their own write: at most 5 units per push, within one step
+/// (64 units).
 pub(crate) fn push(
     heap: &mut Heap,
     h: &Handle,

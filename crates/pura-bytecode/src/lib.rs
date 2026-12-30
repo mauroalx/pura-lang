@@ -36,13 +36,13 @@ pub use encode::{
 
 pub mod verify;
 pub use verify::{
-    first_generic_construct, verify, verify_with_limits, HandleTypeSig, NTy, NativeArity,
-    NativeRegistry, NativeRet, NativeSig, ParamSig, ResolverBuildError, TypeResolver, ValTy,
-    Verified, VerifyError, VerifyLimits, VmObligation, MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK,
-    MAX_SUPPORTED_CLEANUP_DEPTH, MAX_SUPPORTED_DISTINCT_INSTANTIATIONS,
-    MAX_SUPPORTED_FIXPOINT_WORK, MAX_SUPPORTED_FUNCTION_INSTANTIATIONS,
-    MAX_SUPPORTED_GENERIC_METADATA_BYTES, MAX_SUPPORTED_STATE_ENTRIES,
-    MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
+    first_generic_construct, verify, verify_with_limits, HandleTypeSig, InlineScalar, NTy,
+    NativeArity, NativeRegistry, NativeRet, NativeSig, ParamSig, ResolverBuildError, TypeResolver,
+    ValTy, Verified, VerifyError, VerifyLimits, VmObligation,
+    MAX_SUPPORTED_CAPABILITY_DERIVATION_WORK, MAX_SUPPORTED_CLEANUP_DEPTH,
+    MAX_SUPPORTED_DISTINCT_INSTANTIATIONS, MAX_SUPPORTED_FIXPOINT_WORK,
+    MAX_SUPPORTED_FUNCTION_INSTANTIATIONS, MAX_SUPPORTED_GENERIC_METADATA_BYTES,
+    MAX_SUPPORTED_STATE_ENTRIES, MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
     MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
 mod catalog;
@@ -107,7 +107,13 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// `IndexSet`, `Len`, `IterInit`, `IterNext`, `MakeWeak`, `Upgrade`, `CallNativeT`). Existing encodings are unchanged
 /// byte for byte. The active pipeline accepts **only v8** and rejects every earlier version (`UnsupportedVersion`);
 /// there is no dual runtime: a v7 module is recompiled.
-pub const BYTECODE_FORMAT_VERSION: u16 = 8;
+///
+/// **v11:** v10 plus the map match instruction (opcode 53, [`Instr::MapMatch`]). Existing encodings are
+/// unchanged byte for byte; a v10 module is refused by version (it is recompiled).
+///
+/// **v12:** v11 plus the typed map index write (opcode 54, [`Instr::MapSetInt`]). Existing encodings are
+/// unchanged byte for byte; a v11 module is refused by version (it is recompiled).
+pub const BYTECODE_FORMAT_VERSION: u16 = 12;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -536,6 +542,160 @@ pub enum Instr {
         dst: Reg,
         ret: TypeRef,
     },
+
+    // ---- Open upvalues (bytecode v9; experimental) --------------------------------------------------------
+    /// `dst := ` the upvalue (an internal reference, the same kind as a cell) of the local `src` of the current frame
+    /// (opcode 48), element type `ty`: the frame's existing **open** upvalue for `src` if there is one, else a new one.
+    /// While open, the upvalue designates the register itself: the declaring function keeps reading and writing `src`
+    /// directly, and every closure holding the upvalue reads and writes the same variable. It is **closed** (its content
+    /// becomes a heap copy of the register's value, detached from the register) by [`Instr::UpvalClose`] or when the
+    /// frame exits by any path (return, unwinding, run teardown). Marks `src` open for the verifier: until it is closed,
+    /// every write to `src` keeps the element type and no call window may cover it.
+    UpvalOpen { dst: Reg, src: Reg, ty: TypeRef },
+    /// Closes the current frame's open upvalue for the local `reg`, if any (opcode 49): the end of the variable's scope
+    /// (a fresh binding per execution of its declaration). Reads nothing; a register that is not open is left as is.
+    UpvalClose { reg: Reg },
+    /// `dst := ` a copy of the content of the upvalue in capture slot `idx` of the active closure (opcode 50): the
+    /// declaring frame's register while the upvalue is open, else its closed content. The slot must be a cell slot.
+    GetUpval { dst: Reg, idx: u16 },
+    /// Replaces the content of the upvalue in capture slot `idx` of the active closure with a copy of `src`
+    /// (opcode 51). The slot must be a cell slot.
+    SetUpval { idx: u16, src: Reg },
+
+    // ---- Register-operand collection key operations (format 10; opcode 52) ------------------------------
+    /// `dst := coll.op(key)` (opcode 52): a collection member operation with a key, its operands read directly from
+    /// `coll` and `key` instead of a native call window. The same operation (same key equality, hashing and
+    /// ordering, same key-work and table-work metering, same errors) as the `CallNativeT` of the corresponding catalog
+    /// member (`Map.contains_key`, `Set.contains`, `Set.insert`, `Set.remove`; `List.push`, whose `key` is the
+    /// pushed value); the result is a `Bool` in `dst` (`Unit` for `List.push`). Reads `coll` and `key` (both registers
+    /// left unchanged), writes `dst` only on success.
+    CollKey {
+        op: KeyOp,
+        dst: Reg,
+        coll: Reg,
+        key: Reg,
+    },
+
+    // ---- Map match (format 11; opcode 53) ---------------------------------------------------------------------
+    /// `match map.get(key) { Some(v) => …, None => … }` / the same with `map.remove(key)` (opcode 53), its operands
+    /// read directly from `map` and `key` (both left unchanged): the same operation as the `CallNativeT` of the catalog
+    /// member (`Map.get` / `Map.remove`: same key equality, hashing, key-work and table-work metering, same removal and
+    /// errors) followed by the variant test of its `Option` result, without the `Option` value: the admission of the
+    /// `Option` object the member would allocate is still checked (the same refusals under the same limits), but no
+    /// object is built. When the key is present, the value (of the inline scalar type `val`: `Unit`, `Bool`, `Int` or
+    /// `Float`, which must be the map's value type) is written to `dst` (when present) and execution falls through;
+    /// otherwise nothing is written and execution continues at `none`.
+    MapMatch {
+        op: MapMatchOp,
+        map: Reg,
+        key: Reg,
+        dst: Option<Reg>,
+        val: PrimTy,
+        none: CodeOffset,
+    },
+
+    // ---- Typed map index write (format 12; opcode 54) ----------------------------------------------------------
+    /// `map[key] := src` on a `Map<Int, V>` whose value type `V` is the inline scalar `val` (`Unit`, `Bool`, `Int` or
+    /// `Float`) (opcode 54): exactly the map case of [`Instr::IndexSet`] (same key equality, hashing, key-work and
+    /// table-work metering, same insertion order, replacement in place, accounting and errors). The compiler emits it
+    /// only from the receiver's static type; the verifier requires `map` to hold exactly a `Map<Int, val>`, `key` an
+    /// `Int` and `src` a `val`. No register is written.
+    MapSetInt {
+        map: Reg,
+        key: Reg,
+        src: Reg,
+        val: PrimTy,
+    },
+}
+
+/// The member operation of [`Instr::MapMatch`]. Wire values `0..=1`; any other is rejected at decode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MapMatchOp {
+    /// `Map.get(key)`.
+    Get,
+    /// `Map.remove(key)`.
+    Remove,
+}
+
+impl MapMatchOp {
+    /// The wire byte.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            MapMatchOp::Get => 0,
+            MapMatchOp::Remove => 1,
+        }
+    }
+
+    /// The operation for a wire byte, or `None`.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<MapMatchOp> {
+        Some(match b {
+            0 => MapMatchOp::Get,
+            1 => MapMatchOp::Remove,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether `t` is a value type [`Instr::MapMatch`] can carry (an inline scalar: `Unit`, `Bool`, `Int`, `Float`).
+#[must_use]
+pub const fn map_match_val_ok(t: PrimTy) -> bool {
+    matches!(t, PrimTy::Unit | PrimTy::Bool | PrimTy::Int | PrimTy::Float)
+}
+
+/// The member operation of [`Instr::CollKey`]. Wire values `0..=4`; any other is rejected at decode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum KeyOp {
+    /// `Map.contains_key(key)`.
+    MapContainsKey,
+    /// `Set.contains(key)`.
+    SetContains,
+    /// `Set.insert(key)` (true when the key was absent).
+    SetInsert,
+    /// `Set.remove(key)` (true when the key was present).
+    SetRemove,
+    /// `List.push(value)` (the `key` operand is the pushed value; the result is `Unit`).
+    ListPush,
+}
+
+impl KeyOp {
+    /// The wire byte.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            KeyOp::MapContainsKey => 0,
+            KeyOp::SetContains => 1,
+            KeyOp::SetInsert => 2,
+            KeyOp::SetRemove => 3,
+            KeyOp::ListPush => 4,
+        }
+    }
+
+    /// The operation for a wire byte, or `None`.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<KeyOp> {
+        Some(match b {
+            0 => KeyOp::MapContainsKey,
+            1 => KeyOp::SetContains,
+            2 => KeyOp::SetInsert,
+            3 => KeyOp::SetRemove,
+            4 => KeyOp::ListPush,
+            _ => return None,
+        })
+    }
+
+    /// Whether the operation applies to a map (else to a set).
+    #[must_use]
+    pub const fn on_map(self) -> bool {
+        matches!(self, KeyOp::MapContainsKey)
+    }
+
+    /// Whether the operation applies to a list (its result is then `Unit`, else `Bool`).
+    #[must_use]
+    pub const fn on_list(self) -> bool {
+        matches!(self, KeyOp::ListPush)
+    }
 }
 
 /// The view an iteration yields (bytecode v8). Wire values `0..=4`; any other is rejected at decode.
@@ -1314,11 +1474,12 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v8 (v7's layout and instruction set plus the collection forms). Historical identities are
-        // preserved in the Git history of this test.
+        // Current format is v12: v11 (v10 plus the map match instruction, opcode 53) plus the typed map index
+        // write (opcode 54).
+        // Historical identities are preserved in the Git history of this test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 8);
-        assert_eq!(BytecodeModule::new().format_version, 8);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 12);
+        assert_eq!(BytecodeModule::new().format_version, 12);
     }
 
     #[test]

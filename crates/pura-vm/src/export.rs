@@ -201,6 +201,8 @@ pub(crate) fn export(v: &Value, heap: &Heap, tenvs: &TypeEnvs) -> Result<Exporte
                 fields: w.vals(fields)?,
             },
             HObj::Cell(c) => ENode::Cell(w.val(c)?),
+            // Every upvalue is closed before its frame exits: an open one cannot outlive the run (fail closed).
+            HObj::OpenCell(_) => return Err(VmError::HeapIntegrity),
             // Collections cannot be created by a program yet (no instruction builds one); fail closed.
             HObj::List { .. } | HObj::Map(_) | HObj::Set(_) => return Err(VmError::HeapIntegrity),
             HObj::Closure {

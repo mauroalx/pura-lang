@@ -53,8 +53,8 @@ error[R0001] (runtime): instruction budget of N exhausted
 `--max-steps 0` stops before the first instruction. A value that is not a decimal number from 0 to 2^62, or a
 repeated `--max-steps`, is a usage error (exit status 64). A step budget bounds instructions and comparison work, not
 wall-clock time or memory. The number of steps a program takes is a property of the bytecode the compiler generates for it:
-a compiler that generates fewer instructions (for example by writing a result directly where a copy was needed) makes
-the same program take fewer steps.
+a compiler that generates fewer instructions (for example by writing a result directly where a copy was needed, or by
+inlining a small function instead of calling it) makes the same program take fewer steps.
 
 ## Warnings
 

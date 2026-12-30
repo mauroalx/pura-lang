@@ -1,6 +1,6 @@
 # VM Runtime
 
-**Status:** IMPLEMENTED for bytecode format v8 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
+**Status:** IMPLEMENTED for bytecode format v12 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
 Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
@@ -80,6 +80,48 @@ dispatch. Shorter runs are not marked: the thresholds were chosen where, in meas
 region stopped costing more than dispatching the instructions individually. The
 marking adds no metadata, no allocation and no runtime check, keeps the compact instruction size, and does not change
 the bytecode format, the verifier or resource admission.
+**Further load-time forms (EXPERIMENTAL).** The following compact forms are built from verified code only. Each
+stands for the original instructions, which keep their own pcs, steps, errors and effects in their order; the
+original instructions stay in the stream, so a jump into the middle of a sequence runs them. Which sequences are fused
+is an implementation detail.
+
+- `FloatArith` with the operator fixed at load time (`Add`, `Sub`, `Mul`); comparison-and-branch pairs also for `>=`
+  and `>` (integer, with a register or a constant operand) and for `Float` comparisons.
+- **Loop latch** (`IntAddJ`): `IntArith Add` immediately followed by `Jump`. The add part runs as the `IntAdd` arm
+  (step, reads, an overflow error at the add's pc, write); the jump part follows in the same arm — metered, after the
+  `Jump`'s own step at `pc + 1` — then the backward-jump integrity check point at `pc + 1`.
+- `LoadUnit` (a `LoadConst` of the `Unit` constant) and `LoadUnitMove` (a `LoadUnit` immediately followed by a `Move` of
+  its register, the unit result of a `match` statement).
+- **Constant forwarding:** a `Move dst, t` whose source provably holds a small `Int` constant at that pc (every
+  instruction of the function has exactly known register effects, `t` is written only by one `LoadConst` in the
+  function's straight-line entry prefix, before the `Move`, and lies below every call's argument base) becomes
+  `LoadIntK dst, k` at the same pc: one step, the same register write; the `Move`'s only other effect, the
+  initialization fault of its read, cannot occur.
+- **Proven move runs:** a marked `Move` region entry records how many of the following `Move`s the verifier proved to
+  read an inline scalar. In metered execution, when the remaining budget covers them, their steps are charged at once
+  before any of them moves (a proven move that fails its read is an integrity fault); otherwise, and past them, each
+  move is charged individually as before.
+- **Fused `Option` match** (`OptMatch`): a `CallNativeT` of `Map.get` or `Map.remove` on an inline-scalar value type
+  whose `Option` result is consumed only by the immediately following tag test (`Move`, `GetTag`, optionally a
+  `LoadConst` of `0`/`1`, `IntCmp Eq`, `JumpIfFalse`, optionally `GetPayload`), with the result and copy registers
+  proven dead on both continuations by the verifier's bounded liveness query (an exhausted query refuses the fusion).
+  It runs the native's lookup or removal and every check it makes, including the **admission** of the `Option` object,
+  then the tag test, with each original instruction's step, errors and failing pc, but never builds the `Option`; the
+  receiver's copy into the argument window is elided and the map is read in place. Observable difference, by
+  construction one-sided: the unfused code keeps each `Option` alive in its dead registers until they are overwritten,
+  so a program that allocates while they still hold it can complete under an object or heap-byte limit slightly below
+  the one the unfused code needs; at the fused code's own limit both forms are refused identically
+  (`fused_pair_tests.rs`: `retained_dead_option_is_the_only_admission_difference`, `every_step_budget_fails_identically`,
+  `heap_limit_refusals_are_identical`).
+
+Each form is checked against its unfused instructions at every step budget (for example `loop_latch_tests.rs`,
+`const_moves_tests.rs`, `move_region_tests.rs`, `fused_pair_tests.rs`, and the exec unit tests
+`a_latched_fault_at_the_loop_latch_stops_at_the_jump_parts_pc` and
+`two_register_fused_forms_keep_the_semantics_and_pcs_of_their_parts`).
+
+**Code cache.** The driver keeps the compact code of the last two functions the simple loop entered, by function index;
+a function's code depends only on its index for the whole run, so an entry never goes stale (`rcall_tests.rs`).
+
 **Code structure.** The simple-instruction loop body is instantiated twice, unmetered and step-metered, as separate
 non-inlined functions, so each gets its own register allocation; the reference paths of `Move` and `LoadConst`
 (duplicating a heap reference) are separate cold functions, keeping the scalar paths free of their register
@@ -119,6 +161,82 @@ returning to the general dispatch. A `ReturnFast` whose destination owns nothing
 reference visit moves the result by exchanging the two whole register slots (the callee's slot is then left
 uninitialized, exactly as when the result is taken out of it); otherwise it takes the general return order. The effects
 are those of the general return; the exchange is an implementation detail.
+
+**Typed frame view.** The register storage keeps a tail of 256 slots that own nothing past its logical end (its
+physical capacity is the logical capacity plus 256 slots, 4 KiB on x86-64, reserved fallibly together with the logical
+growth; every limit and the capacity policy below count logical slots only). The simple loop runs a frame of at most
+256 registers through a fixed-length 256-slot view of the storage starting at the frame's base, so operands proven
+below 256 at load time index it without a runtime bounds check; a larger frame runs an out-of-line instance of the same
+loop over the checked view. The verifier excludes reads of slots that are not the frame's own, so the tail and the
+slots above a small frame are never observed.
+
+**Self-call switch window (EXPERIMENTAL).** An execution mechanism for self-recursive functions; no bytecode, verifier or
+language change. Implementation: `compact::lower_fast`, `exec::self_call_entry`, `exec::run_switch_window`,
+`exec::run_window_l`, `frame::HotSwitch`.
+
+- *Load time.* A direct call that would become `CallFast` (proven boundary, non-generic callee, frame within the limit)
+  and whose callee is the calling function is lowered instead to an extension entry with the same operands (callee
+  frame size, argument base and count, destination, residue flag) plus the function's block bound `M` (below).
+- *Entry.* The simple loop leaves at that entry like at any extension operation. The driver charges the call's step and
+  its `argc` argument steps (metered), advances the caller's pc and runs the lean call entry (admission of call depth
+  and aggregate registers, storage and record reservation; the same errors in the same order as `CallFast`); only then
+  does it run the callee in the switch window. The first call of a recursion therefore always takes the driver's checked
+  entry. A callee of more than 256 registers is not run in the window: nothing is done and the driver's loop runs it.
+- *Window.* An out-of-line instance of the simple loop that holds the whole register storage, the frame stack and the
+  heap (`HotSwitch`), with its own register allocation. It runs the instructions the simple loop runs, plus two
+  in-place frame switches that keep the function (so the code stays the same): a **self call** and a **return to a
+  frame of the same function**. A self call switches only if the callee needs no residue release (none of its
+  registers inside the caller's window may hold a reference, and no ancestor window lies past the caller's end), has at
+  most 256 registers, fits inside the current storage (no growth), the frame stack holds fewer records than
+  `min(record capacity, max_call_depth)` (no record growth, depth within the limit) and the aggregate active registers
+  stay within `max_total_registers`. A return switches only if the returning frame is an ordinary activation whose
+  caller runs the same function, registered no cleanup entry, belongs to a function whose frames need no reference
+  visit at return, the caller has at most 256 registers, and the destination slot owns nothing. Functions that open an
+  upvalue return only through the general dispatch. Two of these conditions are not expected to refuse a return of
+  verified bytecode, and are checked anyway (defense in depth; a refused return leaves the window for the driver):
+  *registered no cleanup entry*, because the verifier rejects a `Return` while the frame holds registered entries, the
+  compiler runs every entry before returning, and a `CleanupRun` destination places the function among those whose
+  frames need a reference visit; and *the destination owns nothing*, because a function whose frames need no reference
+  visit writes no reference into its registers, which rests on the soundness of the load-time reference-set analysis.
+  These premises are argued from the implementation, not formally proven.
+- *Fallback.* Any other call or return, any instruction the window does not run, and every switch that is not
+  eligible leave the window at that instruction with nothing done (its pc stored, after the integrity check point of
+  every exit); the driver then runs it exactly as without the window. In particular, a call that would reach the call
+  depth or aggregate register limit is not switched: the driver's arm runs it and raises its error in its own order.
+- *Admission without a failure path.* At the window's entry it is checked once that the cleanup stack's length and the
+  storage's extent fit a `u32` and that the active registers are within `max_total_registers`, itself at most `u64::MAX / 2`; otherwise no call is
+  switched. The cleanup stack is constant while the window runs and the storage never grows there, so for an eligible
+  call every check of the lean call entry is known to pass, and the switch commits without a failure path.
+- *Metering.* The unmetered instance does no accounting. The metered instance accounts by **blocks**: at load time each
+  function gets `M`, the largest number of steps of a straight run from any pc to the end of its block (a branch, jump,
+  call or return ends a block; an instruction that charges itself or leaves the window ends it before itself), from a
+  fixed per-form cost table. A block starts only if the counter is at most `step_max − M`, so its steps cannot exceed
+  the budget; they are added at the block's end, before an instruction that charges itself or leaves, or through the
+  failing instruction on an error. When that test fails the window leaves at the block's start with nothing done and the
+  driver continues from that pc with per-instruction charging, so the refusal happens at the same instruction with the
+  same counter. Without a valid bound, or with a budget below `M`, the metered window does not run. After a switched
+  self call (its `1 + argc` steps) the callee's first block test is made at once (the fused entry), without leaving the
+  window's inner loop. The loop latch runs inside the window too: metered, its jump part is dispatched at `pc + 1` by the
+  `Jump` arm; unmetered, the arm takes the backward jump itself.
+- *Checks.* Debug and `shadow-evidence` builds re-check every switched call's boundary evidence inside the window.
+
+Guarantee (tested): every switch performs the driver arm's charges, checks and effects in the same order, so result,
+output, error, failing pc and final step counter are those of the driver path at every step budget
+and at the call-depth and aggregate-register limits. Tests: `switch_in_loop_tests.rs`
+(`switched_calls_and_returns_match_the_driver_arms_at_every_budget`,
+`switched_calls_report_the_depth_limit_exactly_as_the_driver_arm`,
+`switched_calls_report_the_aggregate_register_limit_exactly_as_the_driver_arm`,
+`self_calls_and_same_function_returns_switch_in_the_loop_and_match_the_driver_arms_at_every_budget`,
+`only_functions_with_a_proven_self_call_run_the_switch_window`,
+`shadow_mode_rechecks_inside_the_switch_window_and_agrees_with_release`), `switch_window_admission_tests.rs`
+(`admission_matches_driver`), `switch_window_depth_tests.rs` (`depth_admission_at_limit_matches_driver`),
+`switch_window_cleanup_tests.rs` (returns under ancestor cleanup entries, every budget), `switch_window_frame_tests.rs`
+(frames above 256 registers; `covered_blocks_run_in_the_metered_switch_window_and_count_exactly`;
+`an_error_inside_a_covered_block_charges_through_the_failing_instruction`), `switch_window_fused_charge_tests.rs`
+(`every_budget_exact`), `switch_window_latch_tests.rs`
+(`the_switch_window_loop_latch_is_equal_to_its_parts_at_every_step_budget`) and `switch_window_move_tests.rs`. Intent:
+a recursion's calls and returns stay in one loop instead of returning to the driver for each; this is an
+implementation detail, not a performance guarantee.
 
 **Direct record construction.** At load time, a `NewRecord` whose record type is named directly (`TypeRef::Instance`)
 with at most four field registers, each below 2^16, becomes the compact form `NewRecK` (any other `NewRecord` stays
@@ -178,15 +296,25 @@ Load-time lowering (`ext::lower`, from verified code only) may turn an instructi
 operands inline, in the same 16-byte entry and at the same pc. The simple loop has exactly one arm for all of them,
 which leaves the loop through `leave!`; the driver then runs the operation out of line (`ext::step`): one step charge
 (under a finite step policy), then a call through a 256-row table indexed by the slot, whose rows without an operation
-fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Two
-families exist:
+fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Three
+families go through the table:
 
-- **collection:** `IndexGet`, `IndexSet` and `Len`, run by the same collection implementation as the general dispatch;
+- **collection:** `IndexGet`, `IndexSet` and `Len`, run by the same collection implementation as the general dispatch,
+  and the format 10–12 forms `CollKey`, `MapMatch` and `MapSetInt` (each in its own slot; a `CollKey` of
+  `Set.contains`/`Set.insert` takes a separate slot whose operation is the typed `Int`-key path; a key of another type
+  takes the generic member path);
 - **member:** a `CallNativeT` of one of eight collection members with an inline result (`List.push`, the three
   `is_empty`s, `Map.contains_key`, `Set.insert`, `Set.remove`, `Set.contains`), lowered only when the site's argument
   count is the member's arity and its declared return type resolves to the member's result type. The operation
   repeats the typed native call's sequence for such a site: argument steps, the return-type resolution step, the
-  argument reads, the integrity check, the member's single implementation, the return-type check, the write.
+  argument reads, the integrity check, the member's single implementation, the return-type check, the write;
+- **upvalue:** `GetUpval`/`SetUpval` (format 9), run by the general dispatch's own bodies. The simple loop and the
+  switch window (below) run `GetUpval` in place, through the same step function, and read an open upvalue with a
+  scalar content directly from its register (same step, value and register effect).
+
+A fourth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
+integrity fault) and is run by the driver itself, because it needs the frame stack. Every reserved slot is distinct
+from the member range and from every other (a compile-time assertion).
 
 Anything else stays a general entry. **Contract:** an extension operation is exactly the operation the general dispatch
 would run for the same instruction — the same step charges, error class and pc, ownership and reference-count effects,
@@ -463,6 +591,40 @@ A **cell** is a heap object with one field, created by `CellNew` and shared by t
 binding. `CellGet` copies its content and `CellSet` replaces it (one step each); the previous content is released by
 the iterative engine. Cells are never compared or printed; they are released like composites.
 
+**Collection key operation (format v10, EXPERIMENTAL).** `CollKey` runs the catalog member's own implementation
+on the collection and key read from their registers, with its base step and the member's metering, errors and
+mutation. When its result register is neither operand, it first releases that register's previous content (by writing
+`false` to it); the generic form released it when it copied the receiver into the window base, which is the result
+register, before the key was evaluated. Between those two points only the key is evaluated, and an admitted key runs
+no Pura code, allocates nothing, writes no local and checks no limit except the step budget; a step-budget fault runs
+no cleanup, and a controlled panic pops the frame (releasing every register) before any cleanup runs. So no
+allocation, limit check or Pura code observes the two forms' register states differing. A temporary receiver, which
+the compiler places in the result register, is a different release: it is read by the operation and released by the
+result write after it, as the generic form's window copy is; so is a key held in the result register (hand-written
+bytecode only). The result is written only on success; what the result register holds after a refusal (`false`, or the
+operand it aliases) is never observed, because a resource-limit or integrity termination runs no further code and a
+controlled panic (a key-work refusal) releases the frame's registers before any cleanup runs.
+`List.push` (format 11) takes the same path with the pushed value as its key operand; its result is `Unit`.
+
+**Map match and typed map index write (formats v11 and v12, EXPERIMENTAL).** `MapMatch` runs the catalog's `Map.get`
+or `Map.remove` on the map and key read from their registers, with the member's base step, key-work and table-work
+metering, removal and errors, then tests the variant of the `Option` it would return without building it: the
+admission of that `Option` object is still checked, before anything changes, so the same object and byte limits refuse
+it at the same point; a present key's value (an inline scalar) is written to `dst` and execution falls through, an
+absent key continues at `none`. `MapSetInt` runs exactly the map case of `IndexSet` (charges, insertion order,
+replacement in place, accounting and errors) on a `Map<Int, V>` with an inline scalar `V`. Both run through the
+collection backend (with its `Int`-key fast paths) and write nothing on a refusal.
+
+**Open upvalues (format v9, EXPERIMENTAL).** A captured `var` lives in a register of its declaring frame. `UpvalOpen`
+creates (or reuses — one per variable) an `OpenCell(abs)` heap object naming the register's absolute index in the
+run's register storage, recorded with a counted reference in the run's open list (ordered by frame: a frame's entries
+are the list's tail at or above its base). `GetUpval`/`SetUpval` reach the register through the closure's cell slot
+(the declaring frame lies below the closure's window); the declaring function itself uses the register directly.
+Closing replaces the object in place by `Cell(value)`: `UpvalClose` with a copy, and every frame exit — the general
+return (functions with `UpvalOpen` are never lowered to the integrated or lean returns), the unwinding's frame release
+(`release_top`) and the teardown — by moving the value out of the register before the window is released. A register
+that is not a value when it is closed latches a heap integrity fault (verified code never reaches it).
+
 ## Errors, cleanup and native resources (format v6)
 
 **Limits.** Five limits are added, each validated before execution against its supported range (a value outside it
@@ -552,13 +714,48 @@ object's kind from the heap; a kind other than the verified one is an integrity 
 
 **Representation.** A `List` is an accounted buffer of values (16 bytes per element on x86-64) plus the high half of
 its 64-bit structural generation; its stored charge is the admitted capacity × 16 bytes. A `Map` or `Set` is one body
-holding **dense insertion-ordered slots** and a balanced (**AVL**) index over the canonical key order: slot `i` holds
-entry `i` and its index node. Insertion order is the order of the live slots; replacing a map value keeps the slot and
-the stored key; removal leaves a **hole** (which owns nothing) and reinsertion appends. Maintenance — compaction,
-growth and shrink — moves live slots in ascending order and relabels them without changing the tree's shape, so an
-insertion replays its recorded search path without comparing keys again. The canonical key order (`Int` numerically,
-`Bool` with `false < true`, strings bytewise, records and enums by type, variant, then fields) is internal and never
-observable.
+holding **dense insertion-ordered slots** and a two-part key index: slot `i` holds entry `i` and its index node.
+Insertion order is the order of the live slots; replacing a map value keeps the slot and the stored key; removal leaves
+a **hole** (which owns nothing) and reinsertion appends. Maintenance — compaction, growth and shrink — moves live slots
+in ascending order and relabels them without changing the index's shape, so an insertion replays its recorded search
+path without comparing keys again. The canonical key order (`Int` numerically, `Bool` with `false < true`, strings
+bytewise, records and enums by type, variant, then fields) is internal and never observable.
+
+**Key index (EXPERIMENTAL).** An `Int` key is placed in an ordered compact **hash index** of `2^b + W − 1` positions of
+8 bytes (`W = min(32, 2^b)`; `b = idx_bits(cap)`, the smallest exponent with `2^b ≥ max(8, cap + ⌈cap/2⌉)`, at most 31), with a
+fixed, unseeded bijective hash, when its probe window has room; every other key, and an `Int` key that does not fit,
+goes to the **overflow index**, a balanced (AVL) tree over the canonical key order. The same index buffer can instead be
+**direct-mapped** (position `p` holds the slot of key `p`): a table enters direct mode at a re-layout of its index when
+its overflow tree is empty and every live key is an `Int` in `[0, 2^b + W − 1)`, and an `Int` key outside that range
+turns it back into the hash mode in place. The hash and direct layouts use the same positions, so the same admitted and
+retained bytes, with one exception: the **larger direct index**. At an unclipped growth (a growth to at least
+`cap + max(⌈cap/4⌉, 4)` slots, the only kind that is not capped by the element limit), when the overflow tree is empty,
+every live key is an `Int` below the range of exponent `b + 1` and some live key is not below the range of `b` (so the
+table would stay in hash mode at `b`), with `5 ≤ b < 29`, the growth installs the index of exponent `b + 1` so the table
+enters direct mode now. The larger index is admitted before it is allocated, like any index; if that admission is
+refused the growth installs the index of exponent `b` exactly as without the rule. Memory trade-off: such a table
+retains `8·2^b` more index bytes, about 12–24 bytes per slot of capacity, less than twice the index it replaces; the
+bytes count against `max_heap_bytes`. Outcomes at the heap-byte admission limit can differ (a program running close
+to its heap-byte limit with large `Int`-keyed maps can reach `HeapBytesExceeded` earlier, at another point); apart from
+that, steps, key work, object counts, results and errors are unchanged. Deciding the rule reads the live keys once (no comparison, no allocation) at the
+growth, whose rebuild already passes over every slot and is paid by the amortized per-insertion charge; a growth capped
+by the element limit, which charges its rebuild explicitly, never takes the larger index.
+
+**`Int`-key paths (EXPERIMENTAL; implementation detail).** Map reads, index writes and removals, and set insertion and
+membership with an `Int` key (from the extension tier, `CollKey`, `MapMatch`, `MapSetInt` and the fused `Option`
+match) take flattened forms of the general search: the same key pre-walk, key-work units, probe, step charges, checks
+and refusal order, with the outcome kept as a slot index and the commit made in place. In direct mode a lookup is one
+bounds check and a stored-key check, a write or removal skips the search of an empty overflow tree, and a table whose
+overflow tree is empty compacts in one pass. A growth of a table without holes keeps every slot at its own position,
+so the slot numbering, relabeling, entry moves and index remap are identities and are skipped. Paths that do not build
+the `Option` the general operation would return (the scalar read, the direct removal of an absent key) still make its
+admission check — object count, then bytes, then the backing growth, the same function `reserve` uses — without
+recording a reservation. Each path is compared with the general path in the same binary — end to end for programs
+(result with its error and pc, output, exact step total, and the outcome at every swept object, heap-byte, step and
+key-work limit) and, for table maintenance and admission, on the internal state (layout, index, counts and accounting) after every operation — and
+each test proves the new path ran: `set_key_int_tests.rs`, `map_flat_write_tests.rs`, `map_direct_fast_path_tests.rs`,
+`map_direct_index_tests.rs`, `collections/direct_compaction_tests.rs`, `collections/dense_rebuild_tests.rs`,
+`collections/flat_get_overflow_tests.rs`, `collections/set_insert_int_charge_tests.rs`, `rheap/tests_transient.rs`.
 
 **Capacity policy.** A list grows geometrically. For a map or set, an insertion of a new key first decides its
 maintenance, before anything changes: if the holes are at least a quarter of the capacity, the table is **compacted**;
@@ -569,7 +766,18 @@ arithmetic. After a removal, a table of capacity at least 16 whose live entries 
 **shrunk** to `max(2·live, 4)` slots when the new storage can be admitted; a refused shrink is not an error.
 
 **Admission before allocation.** `CollNew` admits and allocates the storage for its `reserve` entries before any element
-of a literal is evaluated; `CollExtend` then inserts within that capacity and never grows it. Every operation follows
+of a literal is evaluated; `CollExtend` then inserts within that capacity and never grows it. The verifier accepts a
+`CollExtend` of any collection of the right type (also after it was read, iterated, shared or passed as an argument),
+so an entry past the admitted capacity — which compiled code never produces — is an ordinary insertion (as `List.push`
+for a list, with growth or compaction for a map or set), charged the same way, never an integrity fault; it allocates no
+object. `CollExtend` applies its entries in order, each as one independent insertion with its own base step, charges
+and key-work budget (an entry with a new key or element advances the structural generation; a repeated map key, whose
+value is replaced in place, and a repeated set element do not), and is **not atomic**: a refused entry leaves the
+collection as it was before that entry, the entries before it stay applied and the entries after it do not run;
+nothing is rolled back or refunded (the steps, work units and key work already charged stay charged). The earlier entries are observable only by code that runs after the refusal: cleanups
+run by the unwinding of a controlled panic (a key-work refusal) that reach the collection through a reference taken
+before the extension. Every other refusal of an entry (step budget, heap bytes, allocator, element cap) is a
+resource-limit termination: no program code runs afterwards and the collection is released at teardown. Every operation follows
 plan → charge → admit → allocate → commit: a refusal (step budget, key work, element cap, object or byte limit,
 allocator) happens before any change, leaves the collection, the heap counts and every register unchanged, and hands
 any value it was given back to be released. A collection at its element cap is `CollectionLengthExceeded`; heap limits

@@ -23,7 +23,7 @@ pura-natives = { path = "../pura-natives" }
 [dev-dependencies]
 pura-parser = { path = "../pura-parser" }
 pura-sema = { path = "../pura-sema" }
-pura-compile = { path = "../pura-compile" }
+pura-compile = { path = "../pura-compile", features = ["test-seams"] }
 
 [lints]
 workspace = true

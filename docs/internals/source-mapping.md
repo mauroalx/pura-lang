@@ -32,8 +32,18 @@ The source map is produced by **lowering** (`pura-compile`) and returned in
 
 ```
 SourceMap     { source: String, functions: Vec<FunctionSpans> }   // one entry per module function
-FunctionSpans { spans: Vec<Span> }                                // spans[i] ↔ code[i]
+FunctionSpans { spans: Vec<Span>, origins: Vec<(u32, u32)> }      // spans[i] ↔ code[i]; origins empty or one per instruction
 ```
+
+**Origin table (diagnostics only).** When the inlining pass
+([lowering-and-registers.md](lowering-and-registers.md#evaluated-inlining-experimental)) rewrites a function, its
+`FunctionSpans` also records, for every instruction, the `(function, instruction)` coordinate it had before inlining:
+an instruction copied from a callee maps to the callee's coordinate, a caller instruction to its own former index. A
+function the pass leaves unchanged has an empty table and `SourceMap::origin` returns the coordinate itself. The span of
+an inlined instruction is the callee instruction's span (spans are global source offsets). The command-line driver
+names the origin coordinate in a runtime-error header and looks the span up at the executed coordinate, so a report
+reads exactly as without the pass (`pura-cli` `tests/origin_table.rs`). `SourceMap::validate` rejects a table whose
+length differs from the instruction count or that names a missing function. The table never feeds execution.
 
 - **Source identity** is the **logical name** the front end assigned (what was passed to the parser,
   e.g. `"calculator.pr"`), carried as a string — **never** a machine-absolute path as permanent

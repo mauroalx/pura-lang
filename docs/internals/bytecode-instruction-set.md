@@ -1,7 +1,8 @@
 # Bytecode Instruction Set and Model
 
-**Status:** IMPLEMENTED (M0; extended through bytecode **v8** — composite and generic opcodes, function values,
-cleanup and native resources, overlapping call windows, collections and weak references; EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
+**Status:** IMPLEMENTED (M0; extended through bytecode **v12** — composite and generic opcodes, function values,
+cleanup and native resources, overlapping call windows, collections and weak references, open upvalues, register-operand
+collection key operations, map match and the typed map index write; EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
 (M0.3 step 2, crate `pura-bytecode`); **encoding/decoding** (step 6), the **verifier** (step 7),
 **source mapping** (step 8), and **execution** (the register VM, M0.4) are all implemented.
 Spec: `MILESTONE_0.md` §7, RFC-0002.
@@ -15,7 +16,8 @@ executed. The crate has **no frontend dependency** (only `std` and the dependenc
 
 ## Format identity (NORMATIVE)
 
-- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION` (`1` at M0; `8` currently, the only version accepted — see
+- `MAGIC = b"PURb"`, `BYTECODE_FORMAT_VERSION` (`1` at M0; `12` currently, the only version accepted: a module
+  headed by any other version, 1–11 included, is refused with `UnsupportedVersion` — see
   [bytecode-encoding.md](bytecode-encoding.md)).
 - The **format version** is distinct from the **language version**, the **edition**, and the
   **compiler version**. The same language version may emit different format versions over time; a
@@ -108,6 +110,58 @@ the entry, never in a register) or the disposal of a handle by its type's dispos
 Type definitions may be marked as the intrinsic `Option` or `Result`: natives whose contract returns `Option`/`Result`
 are resolved against the marked definitions of the module being verified.
 
+### Collection key operation (format v10, EXPERIMENTAL)
+
+Format 10 is format 9 plus one instruction. Each format from 9 to 12 adds instructions to the previous one and leaves
+every existing encoding unchanged; a decoder accepts only the current format (12), never an earlier one.
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 52 | `CollKey op, dst, coll, key` | `dst :=` the result of the collection member `op` (wire byte `0` `Map.contains_key`, `1` `Set.contains`, `2` `Set.insert`, `3` `Set.remove`, `4` `List.push` (since format 11); any other byte is a decode error) applied to the collection in `coll` with the key in `key` (for `List.push`, the pushed value), both read directly from their registers; the operand registers are left unchanged except when `dst` names one of them (see **Destination and aliasing** below: that operand is then replaced by the result write). The result is a `Bool`, or `Unit` for `List.push`. The operation is the catalog member's: the same key equality, hashing and ordering, the same key-work and table-work metering charged before the work, the same errors (and `Set.insert`/`Set.remove`/`List.push` the same mutation). One base step, as the `CallNativeT` it replaces, without the native call's argument-window steps. **Destination and aliasing:** when `dst` is neither `coll` nor `key`, its previous content is released before the member operation (`dst` is set to `false` first), the point where the generic form released it by copying the receiver into its window base, which is the register `dst` names; when `dst` is `coll` (as the compiler places a temporary receiver) or `key` (hand-written bytecode only; the compiler places the key in the register above `dst`), that operand is read by the operation and released by the result write after it. The result is written only when the operation succeeds. After a refusal `dst` holds `false` (or the operand it aliases), and no program code observes it: a resource-limit or integrity termination runs no further code, and a controlled panic (a key-work refusal) releases every register of the frame before any cleanup runs. |
+
+The compiler emits `CollKey` only for a proven case: the receiver's static type is a closed `Map<Int, _>` or
+`Set<Int>` with an `Int` key, or a closed `List<E>` whose element type `E` is the inline scalar `Int`, `Float` or `Bool`
+with a pushed value of type `E`; and the key (or pushed value) is an expression made only of literals, names and
+unary/binary operators (it can call nothing, so nothing can reassign the receiver between the key's evaluation and the
+operation). Every other case keeps the generic `CallNativeT`. A local receiver is read in place; a temporary receiver
+is placed in the result register, as the generic form places it.
+
+### Map match (format v11, EXPERIMENTAL)
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 53 | `MapMatch op, map, key, dst, val, none` | `match map.get(key)` (`op` wire byte `0`) or `match map.remove(key)` (`1`; any other byte is a decode error) with an `Option` scrutinee that is never built. The operation is the catalog member's (`Map.get` / `Map.remove`): the same key equality, hashing, key-work and table-work metering charged before the work, the same removal and errors; the admission of the `Option` object the member would allocate is still checked (the same refusals under the same limits), but no object is built. If the key is present, its value is written to `dst` (when present) and execution falls through; otherwise nothing is written and execution continues at `none`. `val` is the map's value type, an inline scalar (`Unit`, `Bool`, `Int` or `Float`; any other is a decode error). `map` and `key` are left unchanged; `dst` differs from both. |
+
+The compiler emits `MapMatch` only for `match recv.get(key) { … }` / `match recv.remove(key) { … }` resolved to the
+catalog members, where `recv` is a local register (not a capture, cell, constant or function value) whose static type
+is a closed `Map<K, V>` with `V` an inline scalar, the key can call nothing and creates no heap temporary, and the match
+has exactly a `Some(p)` arm (`p` a name or `_`) and a `None` arm (or `_` after the `Some` arm). Every other match keeps
+the generic lowering.
+
+### Typed map index write (format v12, EXPERIMENTAL)
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 54 | `MapSetInt map, key, src, val` | `map[key] := src` on a `Map<Int, V>` whose value type is the inline scalar `val` (`Unit`, `Bool`, `Int` or `Float`; any other is a decode error): exactly the map case of `IndexSet` (the same key equality, hashing, key-work and table-work metering, insertion order, replacement in place, accounting and errors). No register is written. |
+
+The compiler emits `MapSetInt` for an index assignment whose receiver's static type is a closed `Map<Int, V>` with `V`
+an inline scalar; every other index assignment keeps `IndexSet`. The verifier requires `map` to hold exactly
+`Map<Int, val>`, `key` an `Int` and `src` a `val`.
+
+### Open upvalues (format v9, EXPERIMENTAL)
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 48 | `UpvalOpen dst, src, ty` | `dst :=` the frame's upvalue (a cell-kind internal reference) for its register `src`, element type `ty` (function-free): the existing open one, else a new one. While open it designates the register itself: the declaring function keeps using `src` directly and the closures holding the upvalue read and write the same variable. One step. |
+| 49 | `UpvalClose reg` | Closes the frame's open upvalue for `reg`, if any: its content becomes a copy of the register's value, detached from it (the end of one execution of the binding — emitted at a captured `var` declaration inside a loop). One step. |
+| 50 | `GetUpval dst, idx` | `dst :=` a copy of the content of the upvalue in cell slot `idx` of the active closure (the declaring register while open). One step. |
+| 51 | `SetUpval idx, src` | Replaces the content of the upvalue in cell slot `idx` with a copy of `src` (exactly the slot's element type). One step. |
+
+A frame's open upvalues are closed before its registers are released, by every exit: the general return (a function
+containing `UpvalOpen` never takes the integrated or lean return), the unwinding's frame release, and the run's
+teardown. The compiler gives every captured `var` a dedicated register below every call window and emits the cell forms
+(`CellNew`/`CellGet`/`CellSet`) no longer; they remain in the instruction set.
+
 ### Collections and weak references (format v8)
 
 Three collection value kinds and a weak reference are added. `List<E>`, `Map<K, V>` and `Set<T>` are heap objects
@@ -120,7 +174,7 @@ and the work it does beyond that is charged before it is done (see [vm-runtime.m
 | Opcode | Instruction | Semantics |
 |---|---|---|
 | 38 | `CollNew dst, ty, reserve` | `dst :=` a new, **empty** list, map or set of the type `ty` (a `TypeRef` naming a list, map or set type), whose storage for `reserve` entries is admitted and allocated before anything else. A literal is lowered as `CollNew` followed by its elements, so a construction that would exceed a limit is refused before any element expression runs. |
-| 39 | `CollExtend coll, base, count` | Appends the register window starting at `base` to the collection under construction in `coll`. The window is `count` registers for a list or set and `2·count` for a map (key, value interleaved, key first); `count ≥ 1`. Each entry is applied as one insertion against the capacity admitted by `CollNew` (it never grows the storage): a map keeps the first position of a repeated key and takes the later value; a set keeps the first of equal elements. The window registers keep their values. |
+| 39 | `CollExtend coll, base, count` | Inserts the register window starting at `base` into the collection in `coll`. The window is `count` registers for a list or set and `2·count` for a map (key, value interleaved, key first); `count ≥ 1`. The entries are applied **in order, each as one independent insertion** with its own base step, work charges and key-work budget, so the outcome does not depend on how a literal is split into instructions. Within the capacity admitted by `CollNew` an entry never grows the storage (every entry of a literal was admitted by its `CollNew`). The verifier accepts any collection of the right type (also one that was read, iterated, shared or passed as an argument), so an entry past the admitted capacity (hand-written bytecode only) is an ordinary insertion — as `List.push` for a list, with growth or compaction for a map or set — never an integrity fault. A map keeps the first position of a repeated key and takes the later value; a set keeps the first of equal elements. An entry with a new key or element is a structural change (an iteration of the collection fails at its next `IterNext`); a repeated map key (its value replaced in place) and a repeated set element (nothing changes) are not, so an iteration continues. **The instruction is not atomic:** a refused entry leaves the collection as it was before that entry, the entries before it stay applied and the entries after it do not run. Nothing is rolled back or refunded: the steps, work units and key work charged for the earlier entries and for the refused one stay charged. A key-work refusal (map or set) is a controlled panic, so cleanups run by the unwinding can observe the entries already inserted, through a reference to the collection taken before the extension (compiled code never holds one for a literal under construction); every other refusal (step budget, heap bytes, allocator, element cap) is a resource-limit termination after which no program code runs. An insertion past the admitted capacity allocates no object. The window registers keep their values. |
 | 40 | `IndexGet dst, coll, key` | `dst := coll[key]`: a list element (`key: Int`; outside `0 ≤ key < len` is the runtime error `IndexOutOfBounds`) or a map value (an absent key is `KeyNotFound`). Not defined for a set or weak reference. |
 | 41 | `IndexSet coll, key, src` | `coll[key] := src`: replaces a list element in range (not structural; out of range is `IndexOutOfBounds`), or inserts or replaces a map entry (structural only when the key is new). Not defined for a set or weak reference. |
 | 42 | `Len dst, coll` | `dst :=` the number of entries of a list, map or set, as an `Int`. |

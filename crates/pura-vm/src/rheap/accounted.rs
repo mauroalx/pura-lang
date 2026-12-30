@@ -182,6 +182,11 @@ impl<T> AccountedBuf<T> {
         self.items.len()
     }
 
+    /// The physical capacity in elements (GIP: checked before an in-place growth is committed).
+    pub(crate) fn physical(&self) -> u64 {
+        self.items.capacity() as u64
+    }
+
     pub(crate) fn get(&self, i: usize) -> Option<&T> {
         self.items.get(i)
     }
@@ -230,6 +235,37 @@ impl<T> AccountedBuf<T> {
         } else {
             Err(x)
         }
+    }
+
+    /// Appends `n` copies of `x` if the admitted capacity has room for all of them, without allocating; otherwise
+    /// appends nothing and returns `Err` (one capacity check for the whole run instead of one per element).
+    pub(crate) fn fill_within(&mut self, n: usize, x: T) -> Result<(), ()>
+    where
+        T: Clone,
+    {
+        let end = self.items.len().checked_add(n).ok_or(())?;
+        if end > self.admitted as usize {
+            return Err(());
+        }
+        debug_assert!(end <= self.items.capacity());
+        self.items.resize(end, x);
+        Ok(())
+    }
+
+    /// Appends `f(s)` for every element `s` of `src`, in order, if the admitted capacity has room for all of them,
+    /// without allocating; otherwise appends nothing and returns `Err` (one capacity check for the whole run).
+    pub(crate) fn extend_within_map<S>(
+        &mut self,
+        src: &[S],
+        f: impl FnMut(&S) -> T,
+    ) -> Result<(), ()> {
+        let end = self.items.len().checked_add(src.len()).ok_or(())?;
+        if end > self.admitted as usize {
+            return Err(());
+        }
+        debug_assert!(end <= self.items.capacity());
+        self.items.extend(src.iter().map(f));
+        Ok(())
     }
 
     pub(crate) fn pop(&mut self) -> Option<T> {

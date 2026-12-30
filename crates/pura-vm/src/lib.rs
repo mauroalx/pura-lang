@@ -26,17 +26,45 @@ mod rheap;
 pub mod value;
 
 #[cfg(test)]
+mod coll_key_tests;
+#[cfg(test)]
+mod const_moves_tests;
+#[cfg(test)]
 mod ext_tier_structure_tests;
 #[cfg(test)]
 mod function_tests;
 #[cfg(test)]
 mod functional_tests;
 #[cfg(test)]
+mod fusion_harness;
+#[cfg(test)]
 mod generic_tests;
+#[cfg(test)]
+mod inline_closure_site_tests;
+#[cfg(test)]
+mod inline_leaf_tests;
+#[cfg(test)]
+mod inline_typed_evidence_tests;
 #[cfg(test)]
 mod integrated_call_tests;
 #[cfg(test)]
+mod list_push_key_tests;
+#[cfg(test)]
+mod loop_latch_tests;
+#[cfg(test)]
+mod map_direct_fast_path_tests;
+#[cfg(test)]
+mod map_direct_index_tests;
+#[cfg(test)]
+mod map_flat_write_tests;
+#[cfg(test)]
+mod map_match_tests;
+#[cfg(test)]
+mod map_set_int_tests;
+#[cfg(test)]
 mod metering_tests;
+#[cfg(test)]
+mod move_region_tests;
 #[cfg(test)]
 mod ownership_paths_tests;
 #[cfg(test)]
@@ -44,7 +72,25 @@ mod prep_fault_tests;
 #[cfg(test)]
 mod prepare_tests;
 #[cfg(test)]
+mod rcall_tests;
+#[cfg(test)]
+mod set_key_int_tests;
+#[cfg(test)]
 mod source_coll_tests;
+#[cfg(test)]
+mod switch_in_loop_tests;
+#[cfg(test)]
+mod switch_window_admission_tests;
+#[cfg(test)]
+mod switch_window_depth_tests;
+#[cfg(test)]
+mod switch_window_frame_tests;
+#[cfg(test)]
+mod switch_window_fused_charge_tests;
+#[cfg(test)]
+mod switch_window_move_tests;
+#[cfg(test)]
+mod table_unit_key_tests;
 #[cfg(test)]
 mod tier_equiv_tests;
 #[cfg(test)]
@@ -60,3 +106,5 @@ pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
 pub use limits::{Limits, StepBudget, StepPolicy, MAX_STEP_BUDGET};
 pub use native::{NativeFailure, NativeHost};
 pub use value::{Slot, Value};
+#[cfg(test)]
+mod fused_pair_tests;

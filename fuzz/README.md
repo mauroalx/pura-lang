@@ -30,11 +30,16 @@ bad-magic/huge-counts blob. These tracked bytecode seeds predate format v4, so t
 check. The fuzzer's expanded working corpus (`corpus/`) is regenerable and git-ignored; `seeds/` is the
 reproducible starting point.
 
-### Format-v8 bytecode corpus (generated, not stored)
+### Bytecode corpus (generated, not stored)
 
-Seeds that reach v8 decoding, verification and execution are generated from public conformance programs
+The corpus was introduced with format v8; the `v8` in the manifest's name (`v8-corpus.sha256`) and in the seed name
+prefixes is historical: the seeds are compiled in the current format (12). Seeds that reach decoding, verification and
+execution are generated from public conformance programs
 by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which compiles each program listed
-in its `corpus.rs` with the production pipeline and writes `v8_<name>.bc`. Generation is deterministic,
+in its `corpus.rs` with the production pipeline and writes `v8_<name>.bc`. The programs under
+`seeds/exec_programs/` (loops over collections, failures inside loops, collection ownership, a step budget inside a
+run, the compiled map match, a loop latch in a recursive call chain) are compiled against the conformance catalog and
+written as `x_<name>.bc`. Generation is deterministic,
 so no binary seed is stored: `seeds/v8-corpus.sha256` is the manifest of the expected files. The seeds are compiled
 bytecode, so their hashes change whenever code generation changes: regenerate the manifest with the commands below
 in the same change. The

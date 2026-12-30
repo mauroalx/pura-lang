@@ -19,5 +19,10 @@ pura-natives = { path = "../pura-natives" }
 [dev-dependencies]
 pura-parser = { path = "../pura-parser" }
 
+[features]
+# Test-only seams (the rule-I6 mutation switch). Enabled only by `pura-vm`'s dev-dependency; never by a
+# distribution build (`cargo build -p pura-cli` resolves without it).
+test-seams = []
+
 [lints]
 workspace = true

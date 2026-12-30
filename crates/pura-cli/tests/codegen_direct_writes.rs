@@ -356,6 +356,8 @@ fn steps_needed(src: &str) -> u64 {
 
 #[test]
 fn direct_writes_never_move_loop_constants_at_the_frame_guard() {
+    // The subject is the call-result direct write; the evaluated inlining pass (which would remove the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     // (N, least budget with the earlier code generation). The frame reaches exactly 256
     // registers at N = 250; from 251 (first variant) or 252 (second) the constants are loaded inside the loop.
     // First variant: only the argument of `print` is written directly (reference - 1).

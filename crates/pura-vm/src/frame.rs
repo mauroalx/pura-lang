@@ -12,7 +12,7 @@ use pura_bytecode::{ClosedArg, FuncIdx, Reg, ValTy};
 
 use crate::error::VmError;
 use crate::limits::Limits;
-use crate::value::{Heap, Slot, TypeEnvs, Value};
+use crate::value::{HObj, Heap, Slot, TypeEnvs, Value};
 
 /// One function activation record (a compact 40-byte record with no drop glue). Its registers are the window
 /// `[base, base + size)` of the run's register storage ([`ExecState`]); they are reached only through [`FrameRef`] /
@@ -143,8 +143,9 @@ pub struct FrameRef<'a> {
 pub struct FrameMut<'a> {
     rec: &'a mut Frame,
     regs: &'a mut [Slot],
-    /// The storage below this window (read-only): where a borrowed callee lives (see [`BORROWED`]).
-    below: &'a [Slot],
+    /// The storage below this window: where a borrowed callee lives (see [`BORROWED`]) and where the registers of the
+    /// open upvalues this activation's closure reads and writes live (format v9; written only through an open upvalue).
+    below: &'a mut [Slot],
     /// The run's auxiliary table (read-only through a frame view).
     aux: &'a [FrameExt],
     /// The run's heap: every register overwrite releases the old value through it.
@@ -250,6 +251,129 @@ fn type_error(func: FuncIdx, pc: u32, expected: ValTy, found: ValTy) -> VmError 
         pc,
         expected,
         found,
+    }
+}
+
+/// The fixed length of a frame's typed window (`Win::lo`): registers `0..WIN` of every frame are reachable through a
+/// `[Slot; WIN]` view, so an operand proven below `WIN` at load time indexes it with no bounds check.
+pub(crate) const WIN: usize = 256;
+
+/// The register storage: a vector whose physical length is its logical length plus a permanent tail of [`WIN`] slots
+/// (once a frame has been entered). The tail owns nothing; it exists so that the window of the top frame always spans
+/// `WIN` physical slots. Every reader sees only the logical slots ([`std::ops::Deref`]); growth reserves the tail
+/// fallibly before changing anything (as the plain vector did for the logical slots).
+#[derive(Default, Debug)]
+pub(crate) struct Storage {
+    v: Vec<Slot>,
+    /// The logical length (`v.len() - WIN` once the tail exists, 0 before): one load for every logical view.
+    len: usize,
+}
+
+impl Storage {
+    #[inline]
+    fn logical_len(&self) -> usize {
+        debug_assert_eq!(self.len, self.v.len().saturating_sub(WIN));
+        self.len
+    }
+
+    /// The logical capacity (the physical capacity less the tail).
+    pub(crate) fn capacity(&self) -> usize {
+        self.v.capacity().saturating_sub(WIN)
+    }
+
+    /// Reserves room for `additional` more logical slots and the tail (fallible, before any change).
+    fn try_reserve_logical(&mut self, additional: usize) -> Result<(), ()> {
+        let need = self
+            .logical_len()
+            .checked_add(additional)
+            .and_then(|n| n.checked_add(WIN))
+            .ok_or(())?;
+        let have = self.v.len();
+        try_reserve(&mut self.v, need.saturating_sub(have))
+    }
+
+    /// Replaces the vector by one of logical capacity `target` holding the same slots (fallible; unchanged on failure).
+    fn try_shrink_to(&mut self, target: usize) -> Result<(), ()> {
+        let mut smaller: Vec<Slot> = Vec::new();
+        try_reserve(&mut smaller, target.checked_add(WIN).ok_or(())?)?;
+        smaller.append(&mut self.v);
+        self.v = smaller;
+        Ok(())
+    }
+
+    /// Establishes the tail (first use only); within the capacity reserved by `try_reserve_logical`.
+    #[inline]
+    fn ensure_tail(&mut self) {
+        if self.v.len() < WIN {
+            self.v.resize_with(WIN, || Slot::Uninitialized);
+        }
+    }
+
+    /// Appends one logical slot (the first tail slot, which owns nothing, takes the value; the tail is restored).
+    fn push(&mut self, s: Slot) {
+        self.ensure_tail();
+        let n = self.logical_len();
+        self.v[n] = s;
+        self.v.push(Slot::Uninitialized);
+        self.len = n + 1;
+    }
+
+    /// Sets the logical length to `n`. New logical slots are fresh (`f()`), including those taken from the tail;
+    /// shrinking keeps the removed slots as tail (they must own nothing, as for the plain vector's truncation).
+    fn resize_with(&mut self, n: usize, mut f: impl FnMut() -> Slot) {
+        self.ensure_tail();
+        let len = self.logical_len();
+        if n > len {
+            for s in &mut self.v[len..(len + WIN).min(n)] {
+                *s = f();
+            }
+        }
+        self.v.resize_with(n + WIN, || Slot::Uninitialized);
+        if n > len + WIN {
+            for s in &mut self.v[len + WIN..n] {
+                *s = f();
+            }
+        }
+        self.len = n;
+    }
+
+    /// Truncates the logical length to `n` (no effect if it is already at most `n`).
+    fn truncate(&mut self, n: usize) {
+        if n < self.logical_len() {
+            self.v.truncate(n + WIN);
+            self.len = n;
+        }
+    }
+
+    /// The physical slots (logical slots then the tail): only for building the top frame's window.
+    #[inline(always)]
+    fn phys_mut(&mut self) -> &mut [Slot] {
+        &mut self.v
+    }
+}
+
+impl std::ops::Deref for Storage {
+    type Target = [Slot];
+    #[inline(always)]
+    fn deref(&self) -> &[Slot] {
+        let n = self.logical_len();
+        &self.v[..n]
+    }
+}
+
+impl std::ops::DerefMut for Storage {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Slot] {
+        let n = self.logical_len();
+        &mut self.v[..n]
+    }
+}
+
+impl IntoIterator for Storage {
+    type Item = Slot;
+    type IntoIter = std::vec::IntoIter<Slot>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.v.into_iter()
     }
 }
 
@@ -537,11 +661,9 @@ impl FrameMut<'_> {
     /// A new owned reference to the content of the cell in `cell` (`None`: not a cell).
     pub(crate) fn cell_get(&mut self, cell: Reg, pc: u32) -> Result<Option<Value>, VmError> {
         let c = read_slot(self.rec.func, self.regs, cell, pc)?;
-        match crate::value::cell_get(c, self.heap) {
-            Some(Ok(v)) => Ok(Some(v)),
-            Some(Err(_)) => Err(VmError::HeapIntegrity),
-            None => Ok(None),
-        }
+        let Value::Obj(h) = c else { return Ok(None) };
+        let ci = self.heap.index_of(h).map_err(|_| VmError::HeapIntegrity)?;
+        cell_content_at(self.heap, ci, self.below, self.regs, self.rec.base)
     }
 
     /// Stores `v` into the cell in `cell`; `Ok(Ok(old))` gives the previous content to release, `Ok(Err(v))` gives `v`
@@ -559,12 +681,79 @@ impl FrameMut<'_> {
                 return Err(e);
             }
         };
-        Ok(crate::value::cell_set(c, v, self.heap))
+        let Value::Obj(h) = c else { return Ok(Err(v)) };
+        // An open upvalue's index is read first (the handle lives in this window), then the write goes through the
+        // register slices; the previous value is released there, so the caller receives `Unit` to release.
+        let open = match self.heap.get(h) {
+            Ok(HObj::OpenCell(i)) => Some(*i as usize),
+            _ => None,
+        };
+        match open {
+            Some(i) => {
+                let base = self.rec.base;
+                upval_store(self.heap, i, v, self.below, self.regs, base)?;
+                Ok(Ok(Value::Unit))
+            }
+            None => Ok(crate::value::cell_set(c, v, self.heap)),
+        }
+    }
+
+    /// `GetUpval` (format v9): a new owned reference to the content of the upvalue in capture slot `i` of the active
+    /// closure — the declaring frame's register while it is open, its closed content otherwise. `Ok(None)`: the slot
+    /// does not hold a cell (excluded by verification).
+    pub(crate) fn upval_get(&mut self, i: usize) -> Result<Option<Value>, VmError> {
+        let ci = self.capture_cell(i)?;
+        cell_content_at(self.heap, ci, self.below, self.regs, self.rec.base)
+    }
+
+    /// `SetUpval` (format v9): stores `v` (owned) into the upvalue in capture slot `i` of the active closure — into the
+    /// declaring frame's register while it is open, into its closed content otherwise; the previous value is released.
+    /// `Ok(Err(v))` gives `v` back when the slot does not hold a cell (excluded by verification).
+    pub(crate) fn upval_set(&mut self, i: usize, v: Value) -> Result<Result<(), Value>, VmError> {
+        let ci = match self.capture_cell(i) {
+            Ok(ci) => ci,
+            Err(e) => {
+                v.release(self.heap);
+                return Err(e);
+            }
+        };
+        let open = match self.heap.get_at(ci) {
+            Some(HObj::OpenCell(r)) => Some(*r as usize),
+            Some(HObj::Cell(_)) => None,
+            _ => return Ok(Err(v)),
+        };
+        if let Some(r) = open {
+            let base = self.rec.base;
+            return upval_store(self.heap, r, v, self.below, self.regs, base).map(Ok);
+        }
+        let old = match self.heap.get_at_mut(ci) {
+            Some(HObj::Cell(c)) => std::mem::replace(c, v),
+            _ => return Ok(Err(v)),
+        };
+        old.release(self.heap);
+        Ok(Ok(()))
+    }
+
+    /// The heap slot index of the cell in capture slot `i` of the active closure (validated). A callee that is not a
+    /// closure, an out-of-range slot or a slot without a cell: a heap integrity error (excluded by verification).
+    fn capture_cell(&self, i: usize) -> Result<u32, VmError> {
+        let Some(Value::Obj(clo)) = callee_of(self.rec, self.aux, &*self.below)? else {
+            return Err(VmError::HeapIntegrity);
+        };
+        self.heap
+            .child_index(clo, |p| match p {
+                HObj::Closure { caps, .. } => match caps.get(i) {
+                    Some(Value::Obj(c)) => Some(c),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .map_err(|_| VmError::HeapIntegrity)
     }
 
     /// A new owned reference to this activation's callee value (`None` for a direct call of a plain function).
     pub(crate) fn dup_callee(&mut self) -> Result<Option<Value>, VmError> {
-        match callee_of(self.rec, self.aux, self.below)? {
+        match callee_of(self.rec, self.aux, &*self.below)? {
             None => Ok(None),
             Some(c) => c
                 .dup(self.heap)
@@ -575,7 +764,7 @@ impl FrameMut<'_> {
 
     /// A new owned reference to capture `i` of this activation's closure (`None`: no closure or out of range).
     pub(crate) fn dup_capture(&mut self, i: usize) -> Result<Option<Value>, VmError> {
-        match callee_of(self.rec, self.aux, self.below)? {
+        match callee_of(self.rec, self.aux, &*self.below)? {
             None => Ok(None),
             Some(c) => match crate::value::capture_get(c, i, self.heap) {
                 Some(Ok(v)) => Ok(Some(v)),
@@ -586,6 +775,7 @@ impl FrameMut<'_> {
     }
 
     /// Allocates `payload` and stores it in `dst` (the old value released); a refusal releases the payload's handles.
+    #[inline]
     pub(crate) fn alloc_into(
         &mut self,
         dst: Reg,
@@ -642,6 +832,129 @@ pub(crate) fn release_owned(heap: &mut Heap, old: Slot) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Path evidence (format v9): upvalues closed `(by UpvalClose, by a frame exit, by the run's teardown)`.
+    pub(crate) static UPVAL_CLOSES: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// The register at absolute storage index `i`, seen from a frame whose window `regs` starts at `base` with the storage
+/// below it in `below` (format v9: the register of an open upvalue). `None`: out of both (a broken invariant).
+/// A scalar upvalue content, carried in registers from the lookup to the typed window write.
+#[derive(Clone, Copy)]
+pub(crate) enum UpScalar {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+/// The open-upvalue read as one straight-line lookup with the same validated steps as
+/// [`FrameMut::capture_cell`] + [`cell_content_at`] (callee decode, closure handle → slot with brand and generation,
+/// `Closure` payload, capture bounds, cell handle → slot with brand and generation, `OpenCell` payload, register below
+/// the window holding a value) but without `Result` plumbing, out-of-line calls or a second validation of the cell slot.
+/// Any other outcome (closed upvalue, heap content, register at or above `below.len()`, any integrity failure) is
+/// `None`: the caller runs the unchanged general body.
+#[inline(always)]
+fn open_upval_scalar(
+    rec: &Frame,
+    aux: &[FrameExt],
+    below: &[Slot],
+    heap: &Heap,
+    i: usize,
+) -> Option<UpScalar> {
+    let Ok(Some(Value::Obj(clo))) = callee_of(rec, aux, below) else {
+        return None;
+    };
+    let ci = heap
+        .child_index(clo, |p| match p {
+            HObj::Closure { caps, .. } => match caps.get(i) {
+                Some(Value::Obj(c)) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok()?;
+    let Some(HObj::OpenCell(r)) = heap.get_at(ci) else {
+        return None;
+    };
+    match below.get(*r as usize)? {
+        Slot::Value(Value::Int(x)) => Some(UpScalar::Int(*x)),
+        Slot::Value(Value::Float(x)) => Some(UpScalar::Float(*x)),
+        Slot::Value(Value::Bool(x)) => Some(UpScalar::Bool(*x)),
+        _ => None,
+    }
+}
+
+fn abs_slot<'s>(
+    i: usize,
+    below: &'s mut [Slot],
+    regs: &'s mut [Slot],
+    base: usize,
+) -> Option<&'s mut Slot> {
+    if i < base {
+        below.get_mut(i)
+    } else {
+        regs.get_mut(i - base)
+    }
+}
+
+/// A new owned reference to the content of the cell or upvalue at heap slot `ci`: for an open upvalue, a copy of the
+/// declaring frame's register (absolute index; see [`abs_slot`]); for a closed one or a cell, a copy of its content.
+/// `Ok(None)`: not a cell. A register that is not a value, or out of the storage: a heap integrity error.
+fn cell_content_at(
+    heap: &mut Heap,
+    ci: u32,
+    below: &mut [Slot],
+    regs: &mut [Slot],
+    base: usize,
+) -> Result<Option<Value>, VmError> {
+    let r = match heap.get_at(ci) {
+        Some(HObj::OpenCell(r)) => *r as usize,
+        Some(HObj::Cell(c)) => {
+            if let Some(x) = c.inline_copy() {
+                return Ok(Some(x));
+            }
+            return heap
+                .dup_child_at(ci, |p| match p {
+                    HObj::Cell(Value::Obj(c)) => Some(c),
+                    _ => None,
+                })
+                .map(|h| Some(Value::Obj(h)))
+                .map_err(|_| VmError::HeapIntegrity);
+        }
+        Some(_) => return Ok(None),
+        None => return Err(VmError::HeapIntegrity),
+    };
+    match abs_slot(r, below, regs, base) {
+        Some(Slot::Value(v)) => v.dup(heap).map(Some).map_err(|_| VmError::HeapIntegrity),
+        _ => Err(VmError::HeapIntegrity),
+    }
+}
+
+/// Stores `v` (owned) into the register of an open upvalue (absolute index `r`), releasing its previous value. The
+/// register must hold a value (an open upvalue's register is initialized for as long as it is open); otherwise `v` is
+/// released and the result is a heap integrity error.
+fn upval_store(
+    heap: &mut Heap,
+    r: usize,
+    v: Value,
+    below: &mut [Slot],
+    regs: &mut [Slot],
+    base: usize,
+) -> Result<(), VmError> {
+    match abs_slot(r, below, regs, base) {
+        Some(slot @ Slot::Value(_)) => {
+            let old = std::mem::replace(slot, Slot::Value(v));
+            release_owned(heap, old);
+            Ok(())
+        }
+        _ => {
+            v.release(heap);
+            Err(VmError::HeapIntegrity)
+        }
+    }
+}
+
 impl FrameMut<'_> {
     typed_reads!();
 
@@ -649,6 +962,19 @@ impl FrameMut<'_> {
     /// object that does not take a new reference to it. Not a heap reference: an integrity fault.
     /// The values of `argc` (1 or 2) argument registers from `base` and the heap, borrowed together (the second is
     /// `None` when `argc` is 1). An uninitialized register is the controlled fault.
+    /// Two registers (anywhere in the frame) and the heap, read checked (an uninitialized register is the
+    /// controlled fault at `pc`).
+    pub(crate) fn reg_pair_and_heap(
+        &mut self,
+        a: Reg,
+        b: Reg,
+        pc: u32,
+    ) -> Result<(&Value, Option<&Value>, &mut Heap), VmError> {
+        let x = read_slot(self.rec.func, self.regs, a, pc)?;
+        let y = read_slot(self.rec.func, self.regs, b, pc)?;
+        Ok((x, Some(y), &mut *self.heap))
+    }
+
     pub(crate) fn args2_and_heap(
         &mut self,
         base: Reg,
@@ -660,6 +986,23 @@ impl FrameMut<'_> {
             Some(read_slot(self.rec.func, self.regs, Reg(base.0 + 1), pc)?)
         } else {
             None
+        };
+        Ok((a, b, &mut *self.heap))
+    }
+
+    /// The values of the registers `ra` and, when given, `rb` (read in that order) and the heap, borrowed together: the
+    /// two operands of a collection member operation, from a native window (`rb` = `ra + 1`) or from two named
+    /// registers (`CollKey`). An uninitialized register is the controlled fault.
+    pub(crate) fn regs2_and_heap(
+        &mut self,
+        ra: Reg,
+        rb: Option<Reg>,
+        pc: u32,
+    ) -> Result<(&Value, Option<&Value>, &mut Heap), VmError> {
+        let a = read_slot(self.rec.func, self.regs, ra, pc)?;
+        let b = match rb {
+            Some(r) => Some(read_slot(self.rec.func, self.regs, r, pc)?),
+            None => None,
         };
         Ok((a, b, &mut *self.heap))
     }
@@ -679,6 +1022,25 @@ impl FrameMut<'_> {
         }
     }
 
+    /// The inline element `coll[key]` when `coll` holds a `List`, `key` holds an in-range `Int` and the element is an inline
+    /// value; `None` otherwise (the caller then runs the full operation, which reports every error in its order). Pure:
+    /// reads only, so falling back after `None` repeats no effect.
+    #[inline]
+    pub(crate) fn list_get_inline(&self, coll: Reg, key: Reg) -> Option<Value> {
+        let (Some(Slot::Value(Value::Obj(h))), Some(Slot::Value(Value::Int(i)))) = (
+            self.regs.get(coll.0 as usize),
+            self.regs.get(key.0 as usize),
+        ) else {
+            return None;
+        };
+        match self.heap.get(h) {
+            Ok(crate::value::HObj::List { items, .. }) => {
+                items.get(usize::try_from(*i).ok()?)?.inline_copy()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn obj_and_heap(
         &mut self,
         reg: Reg,
@@ -692,6 +1054,7 @@ impl FrameMut<'_> {
 
     /// Writes (materializes / substitutes) a value into a register of this frame's window (a register outside the
     /// window is ignored). Any previous value in the slot is dropped (its `Rc` released) deterministically.
+    #[inline]
     pub fn write(&mut self, reg: Reg, value: Value) {
         if let Some(slot) = self.regs.get_mut(reg.0 as usize) {
             store!(self.heap, slot, value);
@@ -728,6 +1091,16 @@ impl FrameMut<'_> {
         }
     }
 
+    /// Writes `Unit` (see [`store`]; the simple loop's `Move`/`LoadConst` of a `Unit`).
+    #[inline]
+    pub(crate) fn write_unit(&mut self, reg: Reg) {
+        if let Some(slot) = self.regs.get_mut(reg.0 as usize) {
+            if !matches!(slot, Slot::Value(Value::Unit)) {
+                store!(self.heap, slot, Value::Unit);
+            }
+        }
+    }
+
     /// Writes a `Bool` (see [`store`]).
     #[inline]
     pub(crate) fn write_bool(&mut self, reg: Reg, value: bool) {
@@ -739,6 +1112,729 @@ impl FrameMut<'_> {
                 store!(self.heap, slot, Value::Bool(value));
             }
         }
+    }
+}
+
+/// The simple loop's register access (`exec::run_window`). Two views implement it:
+/// - [`HotFrame`], for a frame of at most [`WIN`] registers: its operands index a `[Slot; WIN]` array view with the
+///   index reduced modulo `WIN`, so the access needs no length check. The verifier bounds every register operand and
+///   argument window of a function by its `num_registers`, which is the frame's size, so a proven operand is below the
+///   size and below `WIN` and the reduction is the identity: the frame reaches only its own registers;
+/// - [`FrameMut`], for a larger frame: every access is the checked one.
+///
+/// Everything else the loop does on the frame (reference moves, field access, constants) goes through
+/// [`WinFrame::plain`], a checked [`FrameMut`] over exactly the frame's registers.
+pub(crate) trait WinFrame: std::ops::DerefMut<Target = Frame> {
+    fn w_read(&self, reg: Reg, pc: u32) -> Result<&Value, VmError>;
+    fn w_read_int(&self, reg: Reg, pc: u32) -> Result<i64, VmError>;
+    fn w_read_float(&self, reg: Reg, pc: u32) -> Result<f64, VmError>;
+    fn w_read_bool(&self, reg: Reg, pc: u32) -> Result<bool, VmError>;
+    fn w_write_int(&mut self, reg: Reg, value: i64);
+    fn w_write_float(&mut self, reg: Reg, value: f64);
+    fn w_write_bool(&mut self, reg: Reg, value: bool);
+    /// Writes `Unit`.
+    fn w_write_unit(&mut self, reg: Reg);
+    /// The checked view of exactly this frame's registers.
+    fn plain(&mut self) -> FrameMut<'_>;
+    /// Whether the frame has no type environment.
+    fn w_no_tenv(&self) -> bool;
+    /// Whether the heap's integrity latch is set (the loop's check point at backward jumps and exits).
+    fn w_fault(&self) -> bool;
+    /// The scalar content of the active closure's upvalue `i` when it is open, its register lies below
+    /// this window and holds an `Int`, `Float` or `Bool`; `None` in every other case (the caller then runs the general
+    /// `GetUpval` body, which reproduces every error). Reads only; latches exactly as the general path's lookups do.
+    fn w_open_upval_scalar(&self, i: usize) -> Option<UpScalar>;
+}
+
+impl WinFrame for FrameMut<'_> {
+    #[inline(always)]
+    fn w_read(&self, reg: Reg, pc: u32) -> Result<&Value, VmError> {
+        self.read(reg, pc)
+    }
+    #[inline(always)]
+    fn w_read_int(&self, reg: Reg, pc: u32) -> Result<i64, VmError> {
+        self.read_int(reg, pc)
+    }
+    #[inline(always)]
+    fn w_read_float(&self, reg: Reg, pc: u32) -> Result<f64, VmError> {
+        self.read_float(reg, pc)
+    }
+    #[inline(always)]
+    fn w_read_bool(&self, reg: Reg, pc: u32) -> Result<bool, VmError> {
+        self.read_bool(reg, pc)
+    }
+    #[inline(always)]
+    fn w_write_int(&mut self, reg: Reg, value: i64) {
+        self.write_int(reg, value);
+    }
+    #[inline(always)]
+    fn w_write_float(&mut self, reg: Reg, value: f64) {
+        self.write_float(reg, value);
+    }
+    #[inline(always)]
+    fn w_write_bool(&mut self, reg: Reg, value: bool) {
+        self.write_bool(reg, value);
+    }
+    #[inline(always)]
+    fn w_write_unit(&mut self, reg: Reg) {
+        self.write_unit(reg);
+    }
+    #[inline(always)]
+    fn plain(&mut self) -> FrameMut<'_> {
+        FrameMut {
+            rec: &mut *self.rec,
+            regs: &mut *self.regs,
+            below: &mut *self.below,
+            aux: self.aux,
+            heap: &mut *self.heap,
+        }
+    }
+    #[inline(always)]
+    fn w_no_tenv(&self) -> bool {
+        self.tenv().is_none()
+    }
+    #[inline(always)]
+    fn w_fault(&self) -> bool {
+        self.heap.fault()
+    }
+    #[inline(always)]
+    fn w_open_upval_scalar(&self, i: usize) -> Option<UpScalar> {
+        open_upval_scalar(self.rec, self.aux, &*self.below, &*self.heap, i)
+    }
+}
+
+/// The simple loop's view of the top frame (see [`ExecState::top_view_and_steps`]).
+pub(crate) enum TopView<'a> {
+    /// A frame of at most [`WIN`] registers: the typed view.
+    Hot(HotFrame<'a>),
+    /// A larger frame: the checked view.
+    Big(FrameMut<'a>),
+}
+
+/// The simple loop's view of a frame of at most [`WIN`] registers (see [`WinFrame`]): `lo` = the physical slots
+/// `base .. base + WIN` (the frame's registers, then, for a frame smaller than `WIN`, slots that are not its own and
+/// that only the reduced index of a proven operand could name — which the verifier excludes). Built once per window
+/// entry ([`ExecState::top_hot_and_steps`]); the general path never builds it.
+pub(crate) struct HotFrame<'a> {
+    rec: &'a mut Frame,
+    lo: &'a mut [Slot; WIN],
+    size: usize,
+    below: &'a mut [Slot],
+    aux: &'a [FrameExt],
+    heap: &'a mut Heap,
+}
+
+/// The window over the whole register storage. The simple loop runs the top frame through a [`HotFrame`]
+/// built from it ([`HotSwitch::sw_view`]: `base`/`size` of the top frame, one split and one chunk check); a load-time-proven
+/// call or return that needs no storage growth, no record growth and no residue walk changes the top frame here
+/// (`base`, `size` and the frame record), after which the loop builds the next view. Every other case leaves the loop
+/// toward the driver's arm exactly as before. The storage never grows while this exists (`rlen` is its logical length):
+/// a call whose window would pass it is not eligible, so the physical slice stays valid.
+/// No cached copy of the top frame's position: it is read from the top record (the only copy), and the
+/// storage's logical length from the physical slice (`len - WIN`).
+pub(crate) struct HotSwitch<'s> {
+    phys: &'s mut [Slot],
+    stack: &'s mut Vec<Frame>,
+    /// The auxiliary table and the heap (the eager switch state also builds the top frame's view).
+    aux: &'s [FrameExt],
+    heap: &'s mut Heap,
+    logical_active: &'s mut u64,
+    extent: &'s mut usize,
+    /// The cleanup stack: constant while the loop runs (no instruction of the loop registers or runs a cleanup).
+    cleanups: &'s [CleanupEntry],
+    upvals: &'s [(u32, crate::rheap::Handle)],
+    /// The admission bound of an in-loop self call: a call is switched only with fewer than `admit` records
+    /// on the stack. `min(record capacity, max_call_depth)` when the window's entry proved the facts the commit's
+    /// remaining checks need (see [`ExecState::hot_switch`]), else 0 (no call is switched; the driver runs each one).
+    admit: usize,
+    /// `max_total_registers` (the aggregate-register bound of an in-loop self call).
+    reg_max: u64,
+}
+
+impl HotSwitch<'_> {
+    /// The storage's logical length (the physical slice keeps `WIN` tail slots past it).
+    #[inline(always)]
+    fn rlen(&self) -> usize {
+        self.phys.len() - WIN
+    }
+
+    /// The switch window's view of the top frame (at most `WIN` registers), from the base and size the caller holds
+    /// (handed over by the switch that made it the top frame, or read once at the window's entry).
+    #[inline(always)]
+    pub(crate) fn sw_view_at(&mut self, base: usize, size: usize) -> SwFrame<'_> {
+        let rec = self
+            .stack
+            .last_mut()
+            .expect("non-empty stack while running");
+        debug_assert_eq!((rec.base, rec.size as usize), (base, size));
+        debug_assert!(size <= WIN);
+        let (below, rest) = self.phys.split_at_mut(base);
+        let (lo, _) = rest
+            .split_first_chunk_mut::<WIN>()
+            .expect("the storage keeps WIN slots past its logical end");
+        SwFrame {
+            rec,
+            lo,
+            size,
+            below,
+            aux: self.aux,
+            heap: &mut *self.heap,
+        }
+    }
+
+    /// The top frame, read-only (the shadow re-checks of the switch window run on it).
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    pub(crate) fn top_ref(&self) -> FrameRef<'_> {
+        let rec = self.stack.last().expect("non-empty stack while running");
+        FrameRef {
+            rec,
+            regs: &self.phys[rec.base..rec.base + rec.size as usize],
+            aux: self.aux,
+            heap: &*self.heap,
+        }
+    }
+
+    /// The top frame's base, size and pc (read from its record once, at the switch window's entry).
+    #[inline(always)]
+    pub(crate) fn top_pos(&self) -> (usize, usize, usize) {
+        let rec = self.stack.last().expect("non-empty stack while running");
+        (rec.base, rec.size as usize, rec.pc)
+    }
+
+    /// The top frame's function and pc (checks only).
+    #[cfg(any(debug_assertions, feature = "shadow-evidence"))]
+    pub(crate) fn top_func_pc(&self) -> (u32, usize) {
+        let rec = self.stack.last().expect("non-empty stack while running");
+        (rec.func.0, rec.pc)
+    }
+
+    /// Whether a self `CallFast` (callee `func` of `num_registers`, arguments at `arg_base`) can run here: the top frame
+    /// runs `func` (only a self call switches), no residue release (`residues` false and no ancestor window
+    /// past the caller's end), a callee of at most `WIN` registers, its window inside the current storage (no growth) and
+    /// room for one more record (no record growth). Pure: nothing is charged, checked or changed. Returns the
+    /// record count the commit uses (read once here).
+    #[inline(always)]
+    /// Also the call's limits, as eligibility: fewer than `admit` records (call depth and record capacity in
+    /// one comparison; the u32 ranges proven at the window's entry) and the aggregate registers within `reg_max`. A call
+    /// that fails one of them is not switched (the driver's arm runs it and raises its error, if any, in its order).
+    /// `logical_active <= reg_max <= u64::MAX / 2` holds while the loop runs (entry proof, then every switched call
+    /// keeps the total within `reg_max`), so the sum cannot overflow.
+    pub(crate) fn call_plan(
+        &self,
+        func: FuncIdx,
+        num_registers: u32,
+        arg_base: Reg,
+        residues: bool,
+    ) -> Option<CallPlan> {
+        let n = self.stack.len();
+        let top = self.stack.last().expect("a running frame");
+        let caller_end = top.base + top.size as usize;
+        let end = top.base + arg_base.0 as usize + num_registers as usize;
+        debug_assert!(*self.logical_active <= self.reg_max && self.reg_max <= u64::MAX / 2);
+        let total = *self.logical_active + u64::from(num_registers);
+        let shape = top.func == func
+            && !residues
+            && num_registers as usize <= WIN
+            && end <= self.rlen()
+            && *self.extent <= caller_end;
+        let within = n < self.admit && total <= self.reg_max;
+        // (test probe: not counting the record-capacity case, which was not eligible before either)
+        #[cfg(test)]
+        if shape && !within && n < self.stack.capacity() {
+            ADMISSION_LIMIT_LEAVES.with(|c| c.set(c.get() + 1));
+        }
+        (shape && within).then_some(CallPlan { n, total })
+    }
+
+    /// The eligible `CallFast` after its charges: the caller's pc advanced, then [`ExecState::fast_enter`]'s
+    /// effects in its order (push; extent). Returns the new top frame's base (its record holds the same).
+    /// No failure path: `fast_enter`'s checks (call depth, aggregate registers, the extent's and the cleanup
+    /// base's `u32` ranges) all pass for a call [`Self::call_plan`] admitted (depth and registers by the plan; the two
+    /// ranges by the window's entry proof: the cleanup stack is constant while the loop runs, and the extent stays at
+    /// most `max(extent at entry, logical length)`, both checked there to fit a `u32`).
+    #[inline(always)]
+    pub(crate) fn call_commit_base(
+        &mut self,
+        plan: CallPlan,
+        func: FuncIdx,
+        num_registers: u32,
+        return_dst: Reg,
+        arg_base: Reg,
+    ) -> usize {
+        let n = plan.n;
+        debug_assert_eq!(n, self.stack.len());
+        let top = self.stack.last_mut().expect("a running frame");
+        top.pc += 1;
+        let base = top.base + arg_base.0 as usize;
+        let total = plan.total;
+        let end = base + num_registers as usize;
+        debug_assert!(end <= self.rlen() && n < self.stack.capacity() && n < self.admit);
+        debug_assert!(
+            *self.extent <= u32::MAX as usize && self.cleanups.len() <= u32::MAX as usize
+        );
+        // Proven at the window's entry (see above): neither conversion truncates.
+        let prev_len_u32 = *self.extent as u32;
+        let cleanup_base = self.cleanups.len() as u32;
+        *self.logical_active = total;
+        self.stack.push(Frame {
+            func,
+            size: num_registers,
+            return_dst,
+            prev_len: prev_len_u32,
+            cleanup_base,
+            ext: NO_EXT,
+            base,
+            pc: 0,
+        });
+        *self.extent = (*self.extent).max(end);
+        base
+    }
+
+    /// Whether a `ReturnFast` of register `src` (with `refs` false) can run here: the conditions of
+    /// [`ExecState::fast_return_eligible`] (a caller; an ordinary activation; no registered cleanup entries), a caller of
+    /// at most `WIN` registers, and `fast_return`'s common case (both slots inside the storage, a destination that owns
+    /// nothing). Pure. Returns the facts the commit uses (read once here).
+    #[inline(always)]
+    pub(crate) fn return_plan(&self, src: Reg) -> Option<RetPlan> {
+        let n = self.stack.len();
+        if n < 2 {
+            return None;
+        }
+        let (rec, caller) = (&self.stack[n - 1], &self.stack[n - 2]);
+        let from = rec.base + src.0 as usize;
+        let to = caller.base + rec.return_dst.0 as usize;
+        // Only a return to a frame of the same function switches in the loop (the code stays the same).
+        (caller.func == rec.func
+            && (rec.ext == NO_EXT || rec.ext & BORROWED != 0)
+            && self.cleanups.len() <= rec.cleanup_base as usize
+            && caller.size as usize <= WIN
+            && from < self.rlen()
+            && to < self.rlen()
+            && self.phys[to].owns_nothing())
+        .then_some(RetPlan {
+            n,
+            from,
+            to,
+            size: rec.size,
+            prev_len: rec.prev_len,
+            caller_base: caller.base,
+            caller_size: caller.size,
+            caller_pc: caller.pc,
+        })
+    }
+
+    /// The eligible `ReturnFast` after its charge: exactly `fast_return`'s common case (the result moved into the
+    /// destination, the callee's register left uninitialized, accounting released, record popped).
+    /// From the plan; the destination owns nothing (plan), so moving the result there and resetting the
+    /// source leaves exactly what the former exchange followed by the reset left.
+    /// _m: in the metered instance (`TYPED`), an `Int` result (the common case) is written as an `Int` (its
+    /// payload in a register, no 16-byte temporary on the stack), then the source reset; any other result, and every
+    /// result of the plain instance, moves as before. The same final slots.
+    #[inline(always)]
+    pub(crate) fn return_commit<const TYPED: bool>(&mut self, p: RetPlan) {
+        debug_assert!(self
+            .upvals
+            .last()
+            .is_none_or(|(i, _)| (*i as usize) < self.stack.last().map_or(0, |r| r.base)));
+        debug_assert_eq!(p.n, self.stack.len());
+        let rlen = self.rlen();
+        let regs = &mut self.phys[..rlen];
+        debug_assert!(matches!(regs[p.from], Slot::Value(_)));
+        debug_assert!(regs[p.to].owns_nothing());
+        if p.from != p.to {
+            if let (true, Slot::Value(Value::Int(x))) = (TYPED, &regs[p.from]) {
+                let x = *x;
+                regs[p.to] = Slot::Value(Value::Int(x));
+                regs[p.from] = Slot::Uninitialized;
+            } else {
+                regs[p.to] = std::mem::replace(&mut regs[p.from], Slot::Uninitialized);
+            }
+        }
+        *self.logical_active -= u64::from(p.size);
+        *self.extent = p.prev_len as usize;
+        self.stack.truncate(p.n - 1);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Record capacity reserved by `ExecState::try_new` before the first frame (test seam; 0 = none).
+    pub(crate) static PREGROW_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The largest record capacity seen at a switch window's entry since the last reset.
+    pub(crate) static ENTRY_RECORD_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Seam: the admission bound forced to 0 (every in-loop self call runs in the driver).
+    pub(crate) static SELF_CALL_ADMIT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Probe: in-loop self calls of the right shape that the depth or register limit sent to the driver.
+    pub(crate) static ADMISSION_LIMIT_LEAVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What an eligible in-loop self call's commit needs from its eligibility test (the record count).
+/// And the aggregate register count after the call (checked within `max_total_registers` there).
+#[derive(Clone, Copy)]
+pub(crate) struct CallPlan {
+    n: usize,
+    total: u64,
+}
+
+/// What an eligible in-loop return's commit needs from its eligibility test.
+#[derive(Clone, Copy)]
+pub(crate) struct RetPlan {
+    n: usize,
+    from: usize,
+    to: usize,
+    size: u32,
+    prev_len: u32,
+    /// The caller's base, size and resume pc (the window's head after the return).
+    caller_base: usize,
+    caller_size: u32,
+    caller_pc: usize,
+}
+
+impl RetPlan {
+    /// The caller's (base, size, pc), as its record holds them (the commit does not change them).
+    #[inline(always)]
+    pub(crate) fn caller_pos(&self) -> (usize, usize, usize) {
+        (self.caller_base, self.caller_size as usize, self.caller_pc)
+    }
+}
+
+impl std::ops::Deref for HotFrame<'_> {
+    type Target = Frame;
+    fn deref(&self) -> &Frame {
+        self.rec
+    }
+}
+
+impl std::ops::DerefMut for HotFrame<'_> {
+    fn deref_mut(&mut self) -> &mut Frame {
+        self.rec
+    }
+}
+
+impl HotFrame<'_> {
+    /// The error of a failed typed read, computed on the checked view (the same error as the checked path).
+    #[cold]
+    #[inline(never)]
+    fn fail(&self, reg: Reg, pc: u32, expected: ValTy) -> VmError {
+        FrameRef {
+            rec: self.rec,
+            regs: &self.lo[..self.size],
+            aux: self.aux,
+            heap: self.heap,
+        }
+        .read_fail(reg, pc, expected)
+    }
+
+    #[inline(always)]
+    fn slot(&self, reg: Reg) -> &Slot {
+        &self.lo[reg.0 as usize & (WIN - 1)]
+    }
+}
+
+impl WinFrame for HotFrame<'_> {
+    #[inline(always)]
+    fn w_read(&self, reg: Reg, pc: u32) -> Result<&Value, VmError> {
+        match self.slot(reg) {
+            Slot::Value(v) => Ok(v),
+            Slot::Uninitialized => Err(uninit(self.rec.func, reg, pc)),
+        }
+    }
+    #[inline(always)]
+    fn w_read_int(&self, reg: Reg, pc: u32) -> Result<i64, VmError> {
+        match self.slot(reg) {
+            Slot::Value(Value::Int(x)) => Ok(*x),
+            _ => Err(self.fail(reg, pc, ValTy::Int)),
+        }
+    }
+    #[inline(always)]
+    fn w_read_float(&self, reg: Reg, pc: u32) -> Result<f64, VmError> {
+        match self.slot(reg) {
+            Slot::Value(Value::Float(x)) => Ok(*x),
+            _ => Err(self.fail(reg, pc, ValTy::Float)),
+        }
+    }
+    #[inline(always)]
+    fn w_read_bool(&self, reg: Reg, pc: u32) -> Result<bool, VmError> {
+        match self.slot(reg) {
+            Slot::Value(Value::Bool(x)) => Ok(*x),
+            _ => Err(self.fail(reg, pc, ValTy::Bool)),
+        }
+    }
+    #[inline(always)]
+    fn w_write_int(&mut self, reg: Reg, value: i64) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if let Slot::Value(Value::Int(x)) = slot {
+            *x = value;
+        } else {
+            store!(self.heap, slot, Value::Int(value));
+        }
+    }
+    #[inline(always)]
+    fn w_write_float(&mut self, reg: Reg, value: f64) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if let Slot::Value(Value::Float(x)) = slot {
+            *x = value;
+        } else {
+            store!(self.heap, slot, Value::Float(value));
+        }
+    }
+    #[inline(always)]
+    fn w_write_bool(&mut self, reg: Reg, value: bool) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if let Slot::Value(Value::Bool(x)) = slot {
+            *x = value;
+        } else {
+            store!(self.heap, slot, Value::Bool(value));
+        }
+    }
+    #[inline(always)]
+    fn w_write_unit(&mut self, reg: Reg) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if !matches!(slot, Slot::Value(Value::Unit)) {
+            store!(self.heap, slot, Value::Unit);
+        }
+    }
+    #[inline(always)]
+    fn plain(&mut self) -> FrameMut<'_> {
+        FrameMut {
+            rec: &mut *self.rec,
+            regs: &mut self.lo[..self.size],
+            below: &mut *self.below,
+            aux: self.aux,
+            heap: &mut *self.heap,
+        }
+    }
+    #[inline(always)]
+    fn w_no_tenv(&self) -> bool {
+        ext_of(self.rec, self.aux)
+            .and_then(|e| e.tenv.as_ref())
+            .is_none()
+    }
+    #[inline(always)]
+    fn w_fault(&self) -> bool {
+        self.heap.fault()
+    }
+    #[inline(always)]
+    fn w_open_upval_scalar(&self, i: usize) -> Option<UpScalar> {
+        open_upval_scalar(self.rec, self.aux, &*self.below, &*self.heap, i)
+    }
+}
+
+/// The switch window's view of its top frame. The same fields and register semantics as [`HotFrame`]
+/// (a `[Slot; WIN]` array view, operands reduced modulo `WIN`), used only by the switch window. Unlike `HotFrame`, no
+/// function receives its address: a failed read's error is built by [`sw_fail`] from the fields passed by value, and
+/// an out-of-line callee that needs a frame gets a `HotFrame` reborrowed from it ([`SwFrame::hot`]) on its own path.
+/// So the hot loop keeps the fields as values and never needs a current stack copy of the whole view.
+pub(crate) struct SwFrame<'a> {
+    rec: &'a mut Frame,
+    lo: &'a mut [Slot; WIN],
+    size: usize,
+    below: &'a mut [Slot],
+    aux: &'a [FrameExt],
+    heap: &'a mut Heap,
+}
+
+impl std::ops::Deref for SwFrame<'_> {
+    type Target = Frame;
+    fn deref(&self) -> &Frame {
+        self.rec
+    }
+}
+
+impl std::ops::DerefMut for SwFrame<'_> {
+    fn deref_mut(&mut self) -> &mut Frame {
+        self.rec
+    }
+}
+
+/// The error of a failed typed read in the switch window: exactly [`HotFrame`]'s (the checked view's
+/// error), from the view's fields passed by value.
+#[cold]
+#[inline(never)]
+fn sw_fail(
+    rec: &Frame,
+    regs: &[Slot],
+    aux: &[FrameExt],
+    heap: &Heap,
+    reg: Reg,
+    pc: u32,
+    expected: ValTy,
+) -> VmError {
+    FrameRef {
+        rec,
+        regs,
+        aux,
+        heap,
+    }
+    .read_fail(reg, pc, expected)
+}
+
+impl SwFrame<'_> {
+    /// The same frame as a [`HotFrame`] (reborrowed), for an out-of-line callee.
+    #[inline(always)]
+    pub(crate) fn hot(&mut self) -> HotFrame<'_> {
+        HotFrame {
+            rec: &mut *self.rec,
+            lo: &mut *self.lo,
+            size: self.size,
+            below: &mut *self.below,
+            aux: self.aux,
+            heap: &mut *self.heap,
+        }
+    }
+
+    #[inline(always)]
+    fn slot(&self, reg: Reg) -> &Slot {
+        &self.lo[reg.0 as usize & (WIN - 1)]
+    }
+
+    /// One `Move` when its source holds an `Int` and its destination owns nothing:
+    /// the destination becomes that value, exactly as `w_write_int`'s plain-store branch leaves it; no read can fail and
+    /// nothing is released. `false` with nothing done otherwise (the caller runs the general arm: every other source
+    /// kind, an uninitialized source, a destination that owns something; errors and releases unchanged). One tag test
+    /// per side (a three-kind form compiles to a jump table on the value kind).
+    #[inline(always)]
+    pub(crate) fn sw_move_scalar(&mut self, dst: Reg, src: Reg) -> bool {
+        let Slot::Value(Value::Int(x)) = self.lo[src.0 as usize & (WIN - 1)] else {
+            return false;
+        };
+        let slot = &mut self.lo[dst.0 as usize & (WIN - 1)];
+        if !slot.owns_nothing() {
+            return false;
+        }
+        *slot = Slot::Value(Value::Int(x));
+        true
+    }
+
+    /// Whether register `src` holds a heap object (one tag test). Such a source is
+    /// initialized, so its `Move` is exactly `move_ref` (the general arm's reference case); no read can fail first.
+    #[inline(always)]
+    pub(crate) fn sw_src_is_obj(&self, src: Reg) -> bool {
+        matches!(
+            self.lo[src.0 as usize & (WIN - 1)],
+            Slot::Value(Value::Obj(_))
+        )
+    }
+}
+
+impl WinFrame for SwFrame<'_> {
+    #[inline(always)]
+    fn w_read(&self, reg: Reg, pc: u32) -> Result<&Value, VmError> {
+        match self.slot(reg) {
+            Slot::Value(v) => Ok(v),
+            Slot::Uninitialized => Err(uninit(self.rec.func, reg, pc)),
+        }
+    }
+    #[inline(always)]
+    fn w_read_int(&self, reg: Reg, pc: u32) -> Result<i64, VmError> {
+        match self.slot(reg) {
+            Slot::Value(Value::Int(x)) => Ok(*x),
+            _ => Err(sw_fail(
+                self.rec,
+                &self.lo[..self.size],
+                self.aux,
+                self.heap,
+                reg,
+                pc,
+                ValTy::Int,
+            )),
+        }
+    }
+    #[inline(always)]
+    fn w_read_float(&self, reg: Reg, pc: u32) -> Result<f64, VmError> {
+        match self.slot(reg) {
+            Slot::Value(Value::Float(x)) => Ok(*x),
+            _ => Err(sw_fail(
+                self.rec,
+                &self.lo[..self.size],
+                self.aux,
+                self.heap,
+                reg,
+                pc,
+                ValTy::Float,
+            )),
+        }
+    }
+    #[inline(always)]
+    fn w_read_bool(&self, reg: Reg, pc: u32) -> Result<bool, VmError> {
+        match self.slot(reg) {
+            Slot::Value(Value::Bool(x)) => Ok(*x),
+            _ => Err(sw_fail(
+                self.rec,
+                &self.lo[..self.size],
+                self.aux,
+                self.heap,
+                reg,
+                pc,
+                ValTy::Bool,
+            )),
+        }
+    }
+    #[inline(always)]
+    fn w_write_int(&mut self, reg: Reg, value: i64) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if let Slot::Value(Value::Int(x)) = slot {
+            *x = value;
+        } else {
+            store!(self.heap, slot, Value::Int(value));
+        }
+    }
+    #[inline(always)]
+    fn w_write_float(&mut self, reg: Reg, value: f64) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if let Slot::Value(Value::Float(x)) = slot {
+            *x = value;
+        } else {
+            store!(self.heap, slot, Value::Float(value));
+        }
+    }
+    #[inline(always)]
+    fn w_write_bool(&mut self, reg: Reg, value: bool) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if let Slot::Value(Value::Bool(x)) = slot {
+            *x = value;
+        } else {
+            store!(self.heap, slot, Value::Bool(value));
+        }
+    }
+    #[inline(always)]
+    fn w_write_unit(&mut self, reg: Reg) {
+        let idx = reg.0 as usize & (WIN - 1);
+        let slot = &mut self.lo[idx];
+        if !matches!(slot, Slot::Value(Value::Unit)) {
+            store!(self.heap, slot, Value::Unit);
+        }
+    }
+    #[inline(always)]
+    fn plain(&mut self) -> FrameMut<'_> {
+        FrameMut {
+            rec: &mut *self.rec,
+            regs: &mut self.lo[..self.size],
+            below: &mut *self.below,
+            aux: self.aux,
+            heap: &mut *self.heap,
+        }
+    }
+    #[inline(always)]
+    fn w_no_tenv(&self) -> bool {
+        ext_of(self.rec, self.aux)
+            .and_then(|e| e.tenv.as_ref())
+            .is_none()
+    }
+    #[inline(always)]
+    fn w_fault(&self) -> bool {
+        self.heap.fault()
+    }
+    #[inline(always)]
+    fn w_open_upval_scalar(&self, i: usize) -> Option<UpScalar> {
+        open_upval_scalar(self.rec, self.aux, &*self.below, &*self.heap, i)
     }
 }
 
@@ -872,7 +1968,7 @@ pub struct ExecState {
     /// every slot of a released window is visited.
     refsets: Option<crate::compact::RefSets>,
     /// The register storage (see above).
-    regs: Vec<Slot>,
+    regs: Storage,
     /// A slowly decaying high-water mark of the active registers: raised by every push to the new length, reduced by
     /// `1 / PEAK_DECAY` on every release. The storage shrinks only once this mark (and the length) is below a quarter of
     /// the capacity, so a repeated pattern of calls (a large call among small ones) keeps its capacity, while a
@@ -923,6 +2019,12 @@ pub struct ExecState {
     pub(crate) heap: Heap,
     /// The run's interned closed type environments.
     pub(crate) tenvs: TypeEnvs,
+    /// The open upvalues (format v9): `(absolute register index, counted reference)`, one per open variable. Entries
+    /// of a frame lie after those of every frame below it (a frame's entries are closed before it exits), so the
+    /// entries of the top frame are the tail at or above its base. The list's reference keeps the object alive while
+    /// it is open; closing replaces the object's `OpenCell` by a `Cell` holding the register's value and releases the
+    /// list's reference. Bounded by the live registers (at most one entry per register).
+    upvals: Vec<(u32, crate::rheap::Handle)>,
 }
 
 /// The number of entries of the generic-site table.
@@ -1047,6 +2149,9 @@ impl Drop for ExecState {
         for e in std::mem::take(&mut self.cleanups) {
             e.discard();
         }
+        for (_, h) in std::mem::take(&mut self.upvals) {
+            crate::rheap::discard_handle(h);
+        }
     }
 }
 
@@ -1085,6 +2190,15 @@ impl ExecState {
     pub(crate) fn teardown(&mut self, consts: Vec<Value>, pending: Vec<CleanupEntry>) -> bool {
         #[cfg(test)]
         crate::exec::test_hooks::teardown_hook(self, &consts);
+        // Open upvalues (format v9) are closed first, while the registers still hold their values (or discarded with
+        // everything else after an integrity fault).
+        if self.heap.fault() {
+            for (_, h) in std::mem::take(&mut self.upvals) {
+                crate::rheap::discard_handle(h);
+            }
+        } else {
+            self.close_upvals_from(0, true);
+        }
         let regs = std::mem::take(&mut self.regs);
         self.stack = Vec::new();
         self.extent = 0;
@@ -1139,6 +2253,15 @@ impl ExecState {
     pub(crate) fn try_new(limits: &Limits) -> Result<Self, VmError> {
         let heap = crate::value::new_heap(limits.max_objects, limits.max_heap_bytes)
             .map_err(|e| VmError::from_heap(e, limits))?;
+        #[cfg(test)]
+        {
+            // Test seam: record capacity reserved before the first frame (0: none, the production policy).
+            let mut st = Self::with_parts(limits.max_handle_slots, heap);
+            st.stack
+                .reserve_exact(PREGROW_RECORDS.with(std::cell::Cell::get));
+            Ok(st)
+        }
+        #[cfg(not(test))]
         Ok(Self::with_parts(limits.max_handle_slots, heap))
     }
 
@@ -1156,7 +2279,7 @@ impl ExecState {
             stack: Vec::new(),
             aux: Vec::new(),
             refsets: None,
-            regs: Vec::new(),
+            regs: Storage::default(),
             recent_peak: 0,
             recent_depth: 0,
             shrink_floor: STORAGE_FLOOR,
@@ -1177,6 +2300,7 @@ impl ExecState {
             panic_context: None,
             heap,
             tenvs: TypeEnvs::default(),
+            upvals: Vec::new(),
         }
     }
 
@@ -1283,6 +2407,147 @@ impl ExecState {
         )
     }
 
+    /// The simple loop's view of the top frame and the step counter, chosen by the frame's size with one read of the
+    /// frame record: [`TopView::Hot`] for at most [`WIN`] registers, [`TopView::Big`] otherwise.
+    ///
+    /// # Panics
+    /// If there is no frame or the storage's tail is missing.
+    #[inline(always)]
+    pub(crate) fn top_view_and_steps(&mut self) -> (TopView<'_>, &mut u64) {
+        let rec = self
+            .stack
+            .last_mut()
+            .expect("non-empty stack while running");
+        let size = rec.size as usize;
+        let (below, rest) = self.regs.phys_mut().split_at_mut(rec.base);
+        let view = if size <= WIN {
+            let (lo, _) = rest
+                .split_first_chunk_mut::<WIN>()
+                .expect("the storage keeps WIN slots past its logical end");
+            TopView::Hot(HotFrame {
+                rec,
+                lo,
+                size,
+                below,
+                aux: &self.aux,
+                heap: &mut self.heap,
+            })
+        } else {
+            TopView::Big(FrameMut {
+                rec,
+                regs: &mut rest[..size],
+                below,
+                aux: &self.aux,
+                heap: &mut self.heap,
+            })
+        };
+        (view, &mut self.steps)
+    }
+
+    /// The size of the top frame (the switch window runs only frames of at most [`WIN`] registers).
+    #[inline(always)]
+    pub(crate) fn top_size(&self) -> usize {
+        self.stack
+            .last()
+            .expect("non-empty stack while running")
+            .size as usize
+    }
+
+    /// The top frame's function and pc (read after a window exit that switched function; debug-build checks only).
+    #[cfg(debug_assertions)]
+    pub(crate) fn top_func_pc(&self) -> (u32, usize) {
+        let rec = self.stack.last().expect("non-empty stack while running");
+        (rec.func.0, rec.pc)
+    }
+
+    /// The run's state split into the disjoint parts the simple loop needs to run the top frame and to switch
+    /// frames on a load-time-proven call or return without leaving the loop (see [`HotSwitch`]), and the step counter.
+    /// Requires a top frame of at most [`WIN`] registers.
+    #[inline(always)]
+    /// With the self-call admission bound of the window (`admit`, see [`HotSwitch::call_plan`]), computed here
+    /// once: `min(record capacity, max_call_depth)` if the facts the in-loop commit relies on hold for the whole window —
+    /// the cleanup stack's length and `max(extent, logical length)` fit a `u32` (the cleanup stack is constant while the
+    /// loop runs; the storage never grows there and the extent stays within that maximum), and `logical_active <=
+    /// max_total_registers <= u64::MAX / 2` (so the plan's sum cannot overflow) — else 0: nothing is switched.
+    pub(crate) fn hot_switch(&mut self, limits: &Limits) -> (HotSwitch<'_>, &mut u64) {
+        let rlen = self.regs.logical_len();
+        let reg_max = limits.max_total_registers;
+        let admit = if self.cleanups.len() <= u32::MAX as usize
+            && self.extent.max(rlen) <= u32::MAX as usize
+            && reg_max <= u64::MAX / 2
+            && self.logical_active <= reg_max
+        {
+            self.stack.capacity().min(limits.max_call_depth as usize)
+        } else {
+            0
+        };
+        #[cfg(test)]
+        ENTRY_RECORD_CAP.with(|c| c.set(c.get().max(self.stack.capacity())));
+        #[cfg(test)]
+        let admit = if SELF_CALL_ADMIT_OFF.with(std::cell::Cell::get) {
+            0
+        } else {
+            admit
+        };
+        let size = self
+            .stack
+            .last()
+            .expect("non-empty stack while running")
+            .size as usize;
+        debug_assert_eq!(self.regs.logical_len() + WIN, self.regs.phys_mut().len());
+        // Built only in the typed window's switch arms (a top frame of at most `WIN` registers); the switch
+        // state itself builds no view, so the size is not a safety condition here.
+        debug_assert!(size <= WIN);
+        (
+            HotSwitch {
+                phys: self.regs.phys_mut(),
+                stack: &mut self.stack,
+                aux: &self.aux,
+                heap: &mut self.heap,
+                logical_active: &mut self.logical_active,
+                extent: &mut self.extent,
+                cleanups: &self.cleanups,
+                upvals: &self.upvals,
+                admit,
+                reg_max,
+            },
+            &mut self.steps,
+        )
+    }
+
+    /// The simple loop's view of the top frame and the step counter (see [`HotFrame`]). Requires a top frame of at most
+    /// [`WIN`] registers (checked: a larger frame takes [`Self::top_mut_and_steps`]).
+    ///
+    /// # Panics
+    /// If there is no frame, the top frame exceeds `WIN` registers, or the storage's tail is missing.
+    #[cfg(test)]
+    pub(crate) fn top_hot_and_steps(&mut self) -> (HotFrame<'_>, &mut u64) {
+        let rec = self
+            .stack
+            .last_mut()
+            .expect("non-empty stack while running");
+        let size = rec.size as usize;
+        assert!(
+            size <= WIN,
+            "the typed view takes frames of at most WIN registers"
+        );
+        let (below, rest) = self.regs.phys_mut().split_at_mut(rec.base);
+        let (lo, _) = rest
+            .split_first_chunk_mut::<WIN>()
+            .expect("the storage keeps WIN slots past its logical end");
+        (
+            HotFrame {
+                rec,
+                lo,
+                size,
+                below,
+                aux: &self.aux,
+                heap: &mut self.heap,
+            },
+            &mut self.steps,
+        )
+    }
+
     /// Admits a new frame of `num_registers` registers for `func`, **before** any storage is reserved or changed: the
     /// frame size (`max_frame_registers`), then the call depth, then the aggregate of active registers, with checked
     /// arithmetic. Returns the aggregate after the frame.
@@ -1344,7 +2609,7 @@ impl ExecState {
         }
         let target = target.min(limit.max(need));
         let len = self.regs.len();
-        try_reserve(&mut self.regs, target - len).map_err(|()| {
+        self.regs.try_reserve_logical(target - len).map_err(|()| {
             VmError::RegisterStorageUnavailable {
                 requested_slots: target as u64,
             }
@@ -1422,10 +2687,11 @@ impl ExecState {
         let keep = keep.max(self.regs.len());
         let cap = self.regs.capacity();
         if cap > self.shrink_floor && keep < cap / 4 {
-            let mut smaller: Vec<Slot> = Vec::new();
-            if try_reserve(&mut smaller, keep.saturating_mul(2).max(self.shrink_floor)).is_ok() {
-                smaller.append(&mut self.regs);
-                self.regs = smaller;
+            if self
+                .regs
+                .try_shrink_to(keep.saturating_mul(2).max(self.shrink_floor))
+                .is_ok()
+            {
                 self.shrinks += 1;
             } else {
                 // Refused: keep the storage, and do not try again before a full decay horizon (the peak is reset
@@ -1552,10 +2818,7 @@ impl ExecState {
         let cap = self.regs.capacity();
         let target = keep.saturating_mul(2).max(self.shrink_floor);
         if cap > self.shrink_floor && target < cap && target <= self.limit_regs / 2 {
-            let mut smaller: Vec<Slot> = Vec::new();
-            if try_reserve(&mut smaller, target).is_ok() {
-                smaller.append(&mut self.regs);
-                self.regs = smaller;
+            if self.regs.try_shrink_to(target).is_ok() {
                 self.shrinks += 1;
             } else {
                 self.shrink_refusals += 1;
@@ -1723,7 +2986,6 @@ impl ExecState {
     /// The admission errors, [`VmError::RegisterStorageUnavailable`] or [`VmError::CallStackUnavailable`].
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    #[cfg(test)]
     pub(crate) fn enter_call_args_checked(
         &mut self,
         func: FuncIdx,
@@ -2052,6 +3314,9 @@ impl ExecState {
     #[inline(always)]
     pub(crate) fn fast_return(&mut self, src: Option<Reg>, refs: bool) {
         debug_assert!(self.fast_return_eligible());
+        // Format v9: a function that opens an upvalue never takes this path (`CompactCode::build` lowers its returns to
+        // the general dispatch, which closes them); a frame's open upvalues are all its own.
+        debug_assert!(!self.top_has_open_upvals());
         let n = self.stack.len();
         let rec = &self.stack[n - 1];
         let dst = rec.return_dst;
@@ -2238,10 +3503,195 @@ impl ExecState {
     /// returns to `prev_len` (dropping anything the frame or its callees appended). The caller's registers in
     /// `[callee end, prev_len)` are not touched: they hold the caller's own dead values (or were reset by a deeper
     /// frame's release) and the verifier rejects reading them.
+    /// `UpvalOpen` (format v9): a new reference to the top frame's open upvalue for its register `src` — the existing
+    /// one if the variable is already open, else a new `OpenCell` object (charged to the heap limits, the list's
+    /// capacity reserved first) recorded in the open list. The register must hold a value.
+    ///
+    /// # Errors
+    /// [`VmError::UninitializedRegister`], a heap limit or storage error, or [`VmError::HeapIntegrity`].
+    pub(crate) fn upval_open(
+        &mut self,
+        src: Reg,
+        pc: u32,
+        limits: &Limits,
+    ) -> Result<Value, VmError> {
+        let rec = self.stack.last().expect("non-empty stack while running");
+        let (func, base) = (rec.func, rec.base);
+        let regs = &self.regs[base..base + rec.size as usize];
+        read_slot(func, regs, src, pc)?;
+        let abs = base + src.0 as usize;
+        let abs32 = u32::try_from(abs).map_err(|_| VmError::HeapIntegrity)?;
+        for (i, h) in self.upvals.iter().rev() {
+            if (*i as usize) < base {
+                break;
+            }
+            if *i == abs32 {
+                return self
+                    .heap
+                    .dup(h)
+                    .map(Value::Obj)
+                    .map_err(|e| VmError::from_heap(e, limits));
+            }
+        }
+        self.upvals
+            .try_reserve(1)
+            .map_err(|_| VmError::HeapStorageUnavailable)?;
+        let v = crate::value::alloc_or_release(&mut self.heap, HObj::OpenCell(abs32))
+            .map_err(|e| VmError::from_heap(e, limits))?;
+        let Value::Obj(h) = &v else {
+            return Err(VmError::HeapIntegrity);
+        };
+        let listed = match self.heap.dup(h) {
+            Ok(l) => l,
+            Err(e) => {
+                v.release(&mut self.heap);
+                return Err(VmError::from_heap(e, limits));
+            }
+        };
+        self.upvals.push((abs32, listed));
+        Ok(v)
+    }
+
+    /// `UpvalClose` (format v9): closes the top frame's open upvalue for its register `reg`, if any — the object's
+    /// content becomes a new reference to the register's value (the register keeps its own), and the list's reference
+    /// is released. Nothing happens when the variable is not open.
+    ///
+    /// # Errors
+    /// A count overflow ([`VmError::from_heap`]) or [`VmError::HeapIntegrity`]; nothing is changed then.
+    pub(crate) fn upval_close(&mut self, reg: Reg, limits: &Limits) -> Result<(), VmError> {
+        if self.close_reg(reg, limits)? {
+            #[cfg(test)]
+            UPVAL_CLOSES.with(|c| c.set((c.get().0 + 1, c.get().1, c.get().2)));
+        }
+        Ok(())
+    }
+
+    /// Closes the top frame's open upvalue for `reg` with a new reference to its value; whether one was open.
+    fn close_reg(&mut self, reg: Reg, limits: &Limits) -> Result<bool, VmError> {
+        let base = self.stack.last().map_or(0, |r| r.base);
+        let abs = base + reg.0 as usize;
+        let mut at = None;
+        for (k, (i, _)) in self.upvals.iter().enumerate().rev() {
+            if (*i as usize) < base {
+                break;
+            }
+            if *i as usize == abs {
+                at = Some(k);
+                break;
+            }
+        }
+        let Some(k) = at else { return Ok(false) };
+        let v = match self.regs.get(abs) {
+            Some(Slot::Value(v)) => v
+                .dup(&mut self.heap)
+                .map_err(|e| VmError::from_heap(e, limits))?,
+            _ => return Err(VmError::HeapIntegrity),
+        };
+        let (_, h) = self.upvals.remove(k);
+        self.close_one(h, abs, v);
+        Ok(true)
+    }
+
+    /// Closes every open upvalue at or above the absolute register index `from` (a frame's base, or 0 at teardown),
+    /// before those registers are released: each object's content becomes the register's value, **moved** out of the
+    /// register (the register is released right after by the caller; no count changes), and the list's reference is
+    /// released. Infallible: a register that is not a value (a broken invariant) latches a heap integrity fault, so the
+    /// run ends with [`VmError::HeapIntegrity`].
+    pub(crate) fn close_upvals_from(&mut self, from: usize, at_teardown: bool) {
+        let _ = at_teardown; // path evidence only (tests)
+        while let Some(&(i, _)) = self.upvals.last() {
+            let i = i as usize;
+            if i < from {
+                break;
+            }
+            let (_, h) = self.upvals.pop().expect("checked non-empty");
+            #[cfg(test)]
+            UPVAL_CLOSES.with(|c| {
+                let (a, b, t) = c.get();
+                c.set(if at_teardown {
+                    (a, b, t + 1)
+                } else {
+                    (a, b + 1, t)
+                });
+            });
+            let v = match self
+                .regs
+                .get_mut(i)
+                .map(|s| std::mem::replace(s, Slot::Uninitialized))
+            {
+                Some(Slot::Value(v)) => v,
+                _ => {
+                    self.heap.latch_fault();
+                    Value::Unit
+                }
+            };
+            self.close_one(h, i, v);
+        }
+    }
+
+    /// The general return's closing (format v9): [`Self::close_upvals_from`] for the top frame, except that the
+    /// returned register `keep` (if open) is closed with a new reference (the return still moves its value out).
+    ///
+    /// # Errors
+    /// A count overflow ([`VmError::from_heap`]); the upvalues not yet closed stay open (closed by the unwinding).
+    #[inline(never)]
+    pub(crate) fn close_top_upvals(
+        &mut self,
+        keep: Option<Reg>,
+        limits: &Limits,
+    ) -> Result<(), VmError> {
+        let base = self.stack.last().map_or(0, |r| r.base);
+        if let Some(r) = keep {
+            if self.close_reg(r, limits)? {
+                #[cfg(test)]
+                UPVAL_CLOSES.with(|c| c.set((c.get().0, c.get().1 + 1, c.get().2)));
+            }
+        }
+        self.close_upvals_from(base, false);
+        Ok(())
+    }
+
+    /// Whether any upvalue is open (format v9): one load and compare, so that the general return of a program that never
+    /// opens one pays nothing more (the closing itself is out of line).
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_open_upvals(&self) -> bool {
+        !self.upvals.is_empty()
+    }
+
+    /// Whether the top frame has an open upvalue (format v9; a frame exit path closes them first).
+    #[must_use]
+    pub(crate) fn top_has_open_upvals(&self) -> bool {
+        let base = self.stack.last().map_or(0, |r| r.base);
+        self.upvals.last().is_some_and(|(i, _)| *i as usize >= base)
+    }
+
+    /// The number of open upvalues (test evidence).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn open_upval_count(&self) -> usize {
+        self.upvals.len()
+    }
+
+    /// Replaces the open object `h` (for register `abs`) by a closed cell holding `v` and releases the list's
+    /// reference `h`. An object that is not this register's open upvalue latches an integrity fault (`v` released).
+    fn close_one(&mut self, h: crate::rheap::Handle, abs: usize, v: Value) {
+        match self.heap.get_mut_shared(&h) {
+            Ok(p) if matches!(&*p, HObj::OpenCell(i) if *i as usize == abs) => *p = HObj::Cell(v),
+            _ => {
+                self.heap.latch_fault();
+                v.release(&mut self.heap);
+            }
+        }
+        self.heap.release(h);
+    }
+
     fn release_top(&mut self) -> Option<Frame> {
         if self.stack.is_empty() {
             return None;
         }
+        let base = self.stack.last().map_or(0, |r| r.base);
+        self.close_upvals_from(base, false);
         self.release_top_window();
         let frame = self.stack.pop().expect("checked non-empty");
         if let Some(FrameExt {
@@ -2353,7 +3803,7 @@ impl ExecState {
     fn after_release(&mut self) {
         if self.stack.is_empty() {
             // Nothing is active any more: release the storage entirely.
-            self.regs = Vec::new();
+            self.regs = Storage::default();
             self.stack = Vec::new();
             self.aux = Vec::new();
             self.recent_peak = 0;
@@ -2375,6 +3825,7 @@ impl ExecState {
     /// If the top frame has no caller or `src` is not an initialized register of it (both excluded by the caller).
     #[inline]
     pub(crate) fn return_to_caller(&mut self, src: Option<Reg>) {
+        debug_assert!(!self.top_has_open_upvals(), "format v9: see `fast_return`");
         let n = self.stack.len();
         debug_assert!(n >= 2, "an integrated return has a caller");
         let rec = &self.stack[n - 1];
@@ -2417,6 +3868,10 @@ impl ExecState {
     /// # Panics
     /// If there is no frame, or `src` is not an initialized register of it (both excluded by the caller's checks).
     pub(crate) fn finish_return(&mut self, src: Option<Reg>) -> (Value, Reg, FrameKind) {
+        debug_assert!(
+            !self.top_has_open_upvals(),
+            "format v9: closed by `close_top_upvals` first"
+        );
         let rec = self.stack.last_mut().expect("returning frame");
         let result = match src {
             Some(r) => {
@@ -3787,6 +5242,107 @@ mod tests {
             }
         );
         assert!(st.top().read_bool(Reg(1), 0).unwrap());
+    }
+
+    /// The typed window spans `WIN` physical slots past the frame's base, but each frame's checked accessors still
+    /// reach exactly its own registers: a callee of 2 registers above a caller of 5 cannot read or write register 2 or 4
+    /// (the caller's register 4 lies below the callee's base; the callee's slots 2.. are its window's padding), the
+    /// caller's value survives the callee, the storage's tail owns nothing after the callee returns, and a growth over
+    /// the tail yields fresh slots.
+    /// The typed view of a frame reaches exactly the frame's registers, above a caller: for frame sizes 1, 2, 255 and
+    /// 256 over a caller of 3 registers, each register `r < size` written through the typed accessor is the frame's own
+    /// register `r` (read back through the checked view, and the caller's registers are untouched), and the view's
+    /// checked side (`plain`) refuses every register `size ..< size + 300`. A frame of 257 registers is refused by the
+    /// typed view (it takes the checked loop).
+    #[test]
+    fn the_typed_view_reaches_exactly_the_frame() {
+        for size in [1u32, 2, 255, 256] {
+            let mut st = one(3);
+            for k in 0..3 {
+                st.top_mut().write_int(Reg(k), 100 + i64::from(k));
+            }
+            st.push_frame(
+                FuncIdx(0),
+                size,
+                Reg(0),
+                std::iter::empty(),
+                None,
+                None,
+                FrameKind::Ordinary,
+                &Limits::default(),
+            )
+            .unwrap();
+            {
+                let (mut f, _) = st.top_hot_and_steps();
+                for r in 0..size {
+                    f.w_write_int(Reg(r), i64::from(r));
+                }
+                for r in size..size + 300 {
+                    assert!(
+                        f.plain().read(Reg(r), 0).is_err(),
+                        "size {size}: register {r} refused"
+                    );
+                }
+            }
+            for r in 0..size {
+                assert_eq!(
+                    st.top().read_int(Reg(r), 0).unwrap(),
+                    i64::from(r),
+                    "size {size} register {r}"
+                );
+            }
+            st.pop();
+            for k in 0..3 {
+                assert_eq!(
+                    st.top().read_int(Reg(k), 0).unwrap(),
+                    100 + i64::from(k),
+                    "caller register {k}"
+                );
+            }
+        }
+        let mut st = one(257);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = st.top_hot_and_steps();
+        }));
+        assert!(
+            refused.is_err(),
+            "a frame above WIN is refused by the typed view"
+        );
+    }
+
+    #[test]
+    fn the_typed_window_keeps_each_frame_bound() {
+        let mut st = one(5);
+        st.top_mut().write(Reg(4), Value::Int(9));
+        st.push_frame(
+            FuncIdx(0),
+            2,
+            Reg(0),
+            std::iter::empty(),
+            None,
+            None,
+            FrameKind::Ordinary,
+            &Limits::default(),
+        )
+        .unwrap();
+        st.top_mut().write_int(Reg(2), 1);
+        st.top_mut().write(Reg(4), Value::Int(3));
+        assert!(st.top().read(Reg(2), 0).is_err());
+        assert!(st.top().read(Reg(4), 0).is_err());
+        st.top_mut().write_int(Reg(1), 5);
+        assert_eq!(st.top().read_int(Reg(1), 0).unwrap(), 5);
+        st.pop();
+        assert_eq!(st.top().read_int(Reg(4), 0).unwrap(), 9);
+        // The tail owns nothing (an inline value left by the callee is allowed: it is never read before a logical
+        // growth re-initializes it), and it is exactly `WIN` slots.
+        assert!(st.regs.v[st.regs.len()..].iter().all(Slot::owns_nothing));
+        assert_eq!(st.regs.v.len(), st.regs.len() + WIN);
+        // A logical growth over the tail re-initializes the slots it takes.
+        let n = st.regs.len();
+        st.regs.resize_with(n + 3, || Slot::Uninitialized);
+        assert!(st.regs[n..n + 3]
+            .iter()
+            .all(|s| matches!(s, Slot::Uninitialized)));
     }
 
     #[test]

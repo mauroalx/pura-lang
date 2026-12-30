@@ -12,6 +12,8 @@ pub(crate) struct Counters {
     pub(crate) rotations: u64,
     pub(crate) compactions: u64,
     pub(crate) rebuilds: u64,
+    /// GIP: rebuilds that grew the entry buffer in place.
+    pub(crate) in_place_rebuilds: u64,
     pub(crate) replays: u64,
     pub(crate) shrink_refused: u64,
     pub(crate) pub_shrink_ok: u64,
@@ -21,7 +23,15 @@ pub(crate) struct Counters {
     /// `Set::from` refusals at the publication check.
     pub(crate) publication_check_refused: u64,
     pub(crate) plans: Vec<Plan>,
-    /// Allocation stages to refuse (0/1: growth entries/nodes; 2/3: shrink entries/nodes).
+    /// Lookups answered by the hash index.
+    pub(crate) hash_hits: u64,
+    /// New keys placed in the hash index / in the overflow tree.
+    pub(crate) hash_placed: u64,
+    pub(crate) overflow_placed: u64,
+    /// Placements in the hash index that shifted positions right / left.
+    pub(crate) shift_right: u64,
+    pub(crate) shift_left: u64,
+    /// Allocation stages to refuse (0/1: growth entries/nodes; 2/3: shrink entries/nodes; 4/5: growth/shrink index).
     pub(crate) refuse: Vec<u8>,
 }
 
@@ -31,6 +41,31 @@ thread_local! {
 
 pub(crate) fn count(f: impl FnOnce(&mut Counters)) {
     C.with(|c| f(&mut c.borrow_mut()));
+}
+
+thread_local! {
+    static NO_HASH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: while set, no key enters the hash index, so `Int` keys are linked in the overflow tree — the
+/// tree search tests below exercise the same overflow code a colliding or unplaceable key reaches.
+pub(crate) fn no_hash() -> bool {
+    NO_HASH.with(|c| c.get())
+}
+
+/// Forces every new key of this thread into the overflow tree until dropped.
+pub(crate) struct TreeOnly(bool);
+
+impl TreeOnly {
+    pub(crate) fn new() -> TreeOnly {
+        TreeOnly(NO_HASH.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for TreeOnly {
+    fn drop(&mut self) {
+        NO_HASH.with(|c| c.set(self.0));
+    }
 }
 
 pub(crate) fn refuse_stage(stage: u8) -> bool {
@@ -1209,6 +1244,8 @@ fn keyed_operations_charge_exactly_the_formula_before_the_work() {
 
 #[test]
 fn a_corrupted_index_fails_closed_in_lookups_and_mutations() {
+    // These assertions are about the tree search; `Int` keys reach it only when they overflow the hash index.
+    let _tree = TreeOnly::new();
     use super::table::{corrupt_link_for_test as corrupt, links_for_test as links};
     // Three key paths: Int and String (dedicated loops) and composite (generic comparator).
     for kind in 0..3 {
@@ -1355,6 +1392,8 @@ fn int_map(h: &mut Heap, n: i64) -> Handle {
 /// keys, through every read entry point.
 #[test]
 fn an_int_lookup_uses_exactly_the_key_work_of_its_comparisons() {
+    // These assertions are about the tree search; `Int` keys reach it only when they overflow the hash index.
+    let _tree = TreeOnly::new();
     let mut h = heap();
     let empty = int_map(&mut h, 0);
     let m = int_map(&mut h, 1000);
@@ -1402,6 +1441,8 @@ fn an_int_lookup_uses_exactly_the_key_work_of_its_comparisons() {
 /// budget cannot pay, at every room from zero to the bound, and it is refused exactly when the path needs more.
 #[test]
 fn an_int_lookup_never_compares_beyond_the_room_of_its_key_budget() {
+    // These assertions are about the tree search; `Int` keys reach it only when they overflow the hash index.
+    let _tree = TreeOnly::new();
     let mut h = heap();
     let m = int_map(&mut h, 1000);
     let bound = avl_height_bound(1000);
@@ -1467,6 +1508,8 @@ fn an_int_lookup_never_compares_beyond_the_room_of_its_key_budget() {
 /// run one level further and report the key as absent).
 #[test]
 fn the_bounded_int_search_refuses_a_path_one_level_deeper_than_the_height_bound() {
+    // These assertions are about the tree search; `Int` keys reach it only when they overflow the hash index.
+    let _tree = TreeOnly::new();
     use super::table::{corrupt_link_for_test as corrupt, links_for_test as links};
     for (name, read) in int_reads() {
         let mut h = heap();
@@ -1487,4 +1530,207 @@ fn the_bounded_int_search_refuses_a_path_one_level_deeper_than_the_height_bound(
         );
         std::mem::forget(m); // the table is corrupted: not destroyed
     }
+}
+
+// ---- hole state in the entry (map run tags in the dead entry; hashed map nodes untouched) --------------
+
+/// A map whose keys are all hashed, with removals that make single holes, an adjacent pair (a run of 2 whose two ends
+/// carry the tag) and a run of 3: after each removal the invariants hold (run tags I5, holes I2, index H4–H7) and
+/// iteration yields exactly the live keys in insertion order. Discriminates: hole detection by the node height (a
+/// removed hashed map slot keeps its `HASHED` node), a run tag written at only one end, and an index check that does
+/// not skip the dead nodes of holes.
+#[test]
+fn lay_hashed_map_removals_keep_every_invariant() {
+    let mut h = heap();
+    let m = new_map(&mut h, 0);
+    for k in 0..40 {
+        minsert(&mut h, &m, Value::Int(k), Value::Int(100 + k)).unwrap();
+    }
+    assert_eq!(
+        table::body::<MapEntry>(&h, &m).unwrap().overflow_len(),
+        0,
+        "every key hashed"
+    );
+    let mut model: Vec<(i64, i64)> = (0..40).map(|k| (k, 100 + k)).collect();
+    for k in [7, 20, 21, 30, 31, 32, 5] {
+        assert_eq!(
+            mremove(&mut h, &m, &Value::Int(k)).map(|v| int(&v)),
+            Some(100 + k)
+        );
+        model.retain(|&(x, _)| x != k);
+        check(&h, &m);
+        assert_eq!(keys_in_order(&h, &m), model);
+    }
+    let t = table::body::<MapEntry>(&h, &m).unwrap();
+    assert!(
+        t.holes() >= 7,
+        "the holes are still there (no compaction yet): {}",
+        t.holes()
+    );
+    // Removed keys are absent; a re-insert appends at the end.
+    assert!(mget(&mut h, &m, &Value::Int(21)).is_none());
+    minsert(&mut h, &m, Value::Int(21), Value::Int(1)).unwrap();
+    model.push((21, 1));
+    check(&h, &m);
+    assert_eq!(keys_in_order(&h, &m), model);
+    h.release(m);
+}
+
+/// The same removals in the overflow tree (every key linked in the AVL, `TreeOnly`): tree slots still get the `HOLE`
+/// node; invariants and order hold.
+#[test]
+fn lay_tree_map_removals_keep_every_invariant() {
+    let _t = TreeOnly::new();
+    let mut h = heap();
+    let m = new_map(&mut h, 0);
+    for k in 0..40 {
+        minsert(&mut h, &m, Value::Int(k), Value::Int(100 + k)).unwrap();
+    }
+    assert_eq!(
+        table::body::<MapEntry>(&h, &m).unwrap().overflow_len(),
+        40,
+        "every key in the tree"
+    );
+    let mut model: Vec<(i64, i64)> = (0..40).map(|k| (k, 100 + k)).collect();
+    for k in [7, 20, 21, 30, 31, 32, 5] {
+        mremove(&mut h, &m, &Value::Int(k));
+        model.retain(|&(x, _)| x != k);
+        check(&h, &m);
+        assert_eq!(keys_in_order(&h, &m), model);
+    }
+    h.release(m);
+}
+
+/// A clone of a map with a hole run copies each hole's run tag (the clone's run tags I5 hold) and owns nothing for
+/// the holes.
+#[test]
+fn lay_clone_copies_hole_run_tags() {
+    let mut h = heap();
+    let m = new_map(&mut h, 0);
+    for k in 0..20 {
+        minsert(&mut h, &m, Value::Int(k), Value::Int(k)).unwrap();
+    }
+    for k in [3, 4, 5, 10] {
+        mremove(&mut h, &m, &Value::Int(k));
+    }
+    let (mut st, l) = (0u64, ordinary());
+    let c = table::clone::<MapEntry>(&mut h, &m, &mut Meter::start(&mut st, &l).unwrap()).unwrap();
+    let ct = table::body::<MapEntry>(&h, &c).unwrap();
+    assert_eq!(ct.holes(), 4);
+    ct.check(&h).unwrap();
+    assert_eq!(keys_in_order(&h, &c), keys_in_order(&h, &m));
+    assert!(h.accounting_holds());
+    h.release(c);
+    h.release(m);
+}
+
+/// `Unit` marks a hole, so the table refuses `Unit` as a key at the storage level (fail closed): the authoritative
+/// refusal is the key pre-walk (`keys::prewalk_general`), which every insertion runs before searching or appending.
+/// Not observable from verified programs: see `lay_unit_keys_never_reach_a_table` (pura-vm source level).
+#[test]
+fn lay_a_unit_key_is_refused_by_the_table() {
+    let mut h = heap();
+    // Empty map: nothing to compare against; the refusal comes from the key pre-walk.
+    let m = new_map(&mut h, 4);
+    let r = minsert(&mut h, &m, Value::Unit, Value::Int(2));
+    assert!(matches!(r, Err(CollError::Integrity)), "{r:?}");
+    let t = table::body::<MapEntry>(&h, &m).unwrap();
+    assert_eq!((t.len(), t.live()), (0, 0), "nothing was appended");
+    minsert(&mut h, &m, Value::Int(1), Value::Int(1)).unwrap();
+    check(&h, &m);
+    h.release(m);
+}
+
+/// GIP: every growth of a map grows its entry buffer in place (path probe: `in_place_rebuilds` counts one per
+/// capacity increase), with holes present at growth time; after each growth the structural check, exact accounting
+/// and the insertion-ordered contents against a reference model hold. Int keys (hash index) and string keys (the
+/// overflow tree) are both exercised.
+#[test]
+fn in_place_growth_keeps_every_invariant() {
+    // Int keys: interleaved inserts and removals, so growth meets holes.
+    let mut h = heap();
+    let m = new_map(&mut h, 0);
+    let mut model: Vec<(i64, i64)> = Vec::new();
+    let mut rng = Lcg(17);
+    reset();
+    let (mut grows, mut cap) = (0u64, table::body::<MapEntry>(&h, &m).unwrap().cap());
+    for step in 0..30_000i64 {
+        let k = (rng.next() % 40_000) as i64;
+        if rng.next().is_multiple_of(4) {
+            let got = mremove(&mut h, &m, &Value::Int(k)).map(|v| int(&v));
+            let want = model
+                .iter()
+                .position(|e| e.0 == k)
+                .map(|i| model.remove(i).1);
+            assert_eq!(got, want, "remove {k} at step {step}");
+        } else {
+            minsert(&mut h, &m, Value::Int(k), Value::Int(step)).unwrap();
+            match model.iter_mut().find(|e| e.0 == k) {
+                Some(e) => e.1 = step,
+                None => model.push((k, step)),
+            }
+        }
+        let c = table::body::<MapEntry>(&h, &m).unwrap().cap();
+        if c > cap {
+            // Geometric growth is unchanged by growing in place: at least `cap + max(⌈cap/4⌉, 4)` (unlimited heap).
+            assert!(
+                c >= cap + cap.div_ceil(4).max(4),
+                "geometric growth: {cap} -> {c}"
+            );
+            grows += 1;
+            check(&h, &m);
+            assert_eq!(keys_in_order(&h, &m), model, "contents after growth to {c}");
+        }
+        cap = c;
+    }
+    let n = reset();
+    assert!(grows >= 8, "the sequence grows the map: {grows}");
+    assert_eq!(n.in_place_rebuilds, grows, "every growth ran in place");
+    check(&h, &m);
+    assert_eq!(keys_in_order(&h, &m), model);
+    h.release(m);
+    assert_eq!(h.live(), 0);
+    assert_eq!(h.bytes(), 0, "every stored charge released");
+}
+
+/// GIP, string keys (the overflow tree): every growth runs in place and keeps every key reachable. (A separate
+/// test: the accounting instrumentation assumes one heap per test thread.)
+#[test]
+fn string_keyed_growth_is_in_place() {
+    let mut h = heap();
+    let m = new_map(&mut h, 0);
+    let mut live: Vec<i64> = Vec::new();
+    reset();
+    for i in 0..3_000i64 {
+        let k = s(&mut h, &format!("key{}", i % 2_000));
+        if i % 5 == 4 {
+            let r = mremove(&mut h, &m, &k);
+            k.release(&mut h);
+            if let Some(v) = r {
+                live.retain(|x| *x != int(&v));
+            }
+        } else {
+            let _ = minsert(&mut h, &m, k, Value::Int(i % 2_000)).unwrap();
+            if !live.contains(&(i % 2_000)) {
+                live.push(i % 2_000);
+            }
+        }
+    }
+    assert!(
+        reset().in_place_rebuilds >= 4,
+        "string-keyed growth ran in place"
+    );
+    check(&h, &m);
+    for x in live {
+        let k = s(&mut h, &format!("key{x}"));
+        assert_eq!(
+            mget(&mut h, &m, &k).map(|v| int(&v)),
+            Some(x),
+            "key{x} reachable"
+        );
+        k.release(&mut h);
+    }
+    h.release(m);
+    assert_eq!(h.live(), 0);
+    assert_eq!(h.bytes(), 0, "every stored charge released");
 }

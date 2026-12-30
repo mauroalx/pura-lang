@@ -174,6 +174,8 @@ const MIX: &str = "record P { x: Int, y: Int }\n\nfn add3(a: Int, b: Int, c: Int
 /// step, its argument window, the return's step).
 #[test]
 fn direct_calls_and_returns_on_the_fast_transitions_have_the_exact_step_contract() {
+    // The subject is the call protocol itself; the evaluated inlining pass (which would replace the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     let (_, at) = assert_step_contract(DIRECT, 80, "direct");
     assert_eq!(at.output, "15\n");
     assert_eq!(at.proven, (5, 5), "five fast calls and returns");
@@ -184,7 +186,11 @@ fn direct_calls_and_returns_on_the_fast_transitions_have_the_exact_step_contract
 /// instruction, then the argument window and type arguments inside the call), with integrated returns.
 #[test]
 fn indirect_calls_have_the_exact_step_contract() {
+    // The subject is the indirect call protocol itself; rule K (which would inline the closure and `mul` sites, whose
+    // targets are statically known) is off, as the leaf inliner is for the direct-call contract above.
+    pura_compile::set_closure_inlining_for_tests(false);
     let (_, at) = assert_step_contract(INDIRECT, 140, "indirect");
+    pura_compile::set_closure_inlining_for_tests(true);
     assert_eq!(at.output, "616\n");
     // Twelve indirect calls; the eight returns of the plain function and of the closure are integrated (the generic
     // function's return is resolved per activation, on the general path).
@@ -223,6 +229,7 @@ fn an_error_in_a_simple_instruction_hands_the_exact_count_to_the_unwinding() {
 /// Extension-tier operations (the instruction's step at the tier's entry, then the operation's own charges).
 #[test]
 fn extension_operations_have_the_exact_step_contract() {
+    let _generic = crate::coll_key_tests::GenericLowering::on();
     let (_, at) = assert_step_contract(EXTENSION, 101, "extension");
     assert_eq!(at.output, "30\n");
     assert!(
@@ -232,10 +239,36 @@ fn extension_operations_have_the_exact_step_contract() {
     );
 }
 
+/// The same program with its `contains_key` as `CollKey` (format v10): the contract holds at its own minimal budget,
+/// 81 = the generic 101 minus 4 trips × 5 steps that no longer execute (the receiver and key window copies, the 2
+/// argument steps and the return-type resolution step of the generic call); output unchanged; the collection family
+/// ran the key operation in the extension tier.
+#[test]
+fn coll_key_has_the_exact_step_contract() {
+    let m = compile(EXTENSION);
+    assert!(
+        m.functions
+            .iter()
+            .flat_map(|f| f.code.iter())
+            .any(|i| matches!(i, pura_bytecode::Instr::CollKey { .. })),
+        "lowered to CollKey"
+    );
+    // Per operation (4 executed) the receiver copy, the 2 argument steps and the return-type
+    // resolution step are removed; the key `j` is still copied into the window's second register (as the generic form).
+    let (_, at) = assert_step_contract(EXTENSION, 101 - 4 * 4, "collection key");
+    assert_eq!(at.output, "30\n");
+    assert!(
+        at.ext[usize::from(crate::ext::FAM_COLL)] >= 8,
+        "Len, IndexGet and CollKey ran in the extension tier: {at:?}"
+    );
+}
+
 /// Every transition in one program: fast and checked calls, recursion, indirect calls, a closure, a generic call
 /// (general path), record fields, extension operations, natives with output, and a cleanup at the end.
 #[test]
 fn a_program_mixing_every_transition_has_the_exact_step_contract() {
+    // The subject is the call protocol itself; the evaluated inlining pass (which would replace the call) is off.
+    pura_compile::set_inlining_for_tests(false);
     let (_, at) = assert_step_contract(MIX, 248, "mix");
     assert_eq!(at.output, "big 29\nbig 57\n57 120 true 3.5\ndone\n");
     assert!(
@@ -302,4 +335,121 @@ fn a_fast_call_charges_its_steps_before_the_frame_is_admitted() {
         step.result
     );
     assert_eq!(step.steps, at - 3, "the call's own step");
+}
+
+/// A metered move region whose verifier-proven prefix is charged at once (before any element moves) is
+/// exactly the per-element charging: a loop of 16-move regions under every budget from (minimal - 3 x function
+/// length) to minimal + 1 gives the same outcome, output, counter and live objects with the up-front charge allowed and
+/// forced off. The up-front branch is reached (counter) and refusals carry the exact budget.
+#[test]
+fn a_proven_region_charged_up_front_is_exactly_the_per_element_charging() {
+    let mut src = String::from("fn main() {\n");
+    for k in 0..16 {
+        src.push_str(&format!("    var a{k} = {k}\n"));
+    }
+    src.push_str("    var i = 0\n    while i < 40 {\n");
+    for k in 1..16 {
+        src.push_str(&format!("        a{k} = a{}\n", k - 1));
+    }
+    src.push_str("        a0 = a15\n        i = i + 1\n    }\n    print(a0, a7, a15)\n}\n");
+    let m = compile(&src);
+    let len = m
+        .functions
+        .iter()
+        .map(|f| f.code.len() as u64)
+        .max()
+        .unwrap();
+    let forced = |l: &Limits| {
+        crate::exec::NO_REGION_PROVEN.with(|c| c.set(true));
+        let r = run(&m, l);
+        crate::exec::NO_REGION_PROVEN.with(|c| c.set(false));
+        r
+    };
+    crate::exec::REGION_PROVEN.with(|c| c.set(0));
+    let big = run(&m, &finite(1 << 40));
+    assert!(
+        crate::exec::REGION_PROVEN.with(std::cell::Cell::get) >= 40,
+        "the up-front branch ran"
+    );
+    let n = big.steps;
+    assert_eq!(
+        forced(&finite(1 << 40)).steps,
+        n,
+        "same counter under a large budget"
+    );
+    for b in n.saturating_sub(3 * len)..=n + 1 {
+        let a = run(&m, &finite(b));
+        let r = forced(&finite(b));
+        assert_eq!(
+            (&a.result, &a.output, a.steps, a.live),
+            (&r.result, &r.output, r.steps, r.live),
+            "budget {b} (minimal {n})"
+        );
+        if b < n {
+            assert!(
+                a.result
+                    .contains(&format!("StepBudgetExceeded {{ max: {b} }}")),
+                "budget {b}: {}",
+                a.result
+            );
+        }
+    }
+}
+
+/// A jump into the middle of a proven move run (the `if`'s then-branch jumps to the join, which lies inside
+/// the run formed by the else-branch's `Move` and the moves after the join). The entry reached by the jump uses its own
+/// `proven` count. Outcome, output, counter and live objects equal the per-element charging under every budget from
+/// minimal − 3 × function length to minimal + 1. The fixture's shape is asserted: a `MoveR` entry is a jump target.
+#[test]
+fn a_jump_into_a_proven_run_charges_like_the_per_element_path() {
+    let src = "fn main() {\n    var a0 = 1\n    var a1 = 0\n    var a2 = 0\n    var a3 = 0\n    var a4 = 0\n    var a5 = 5\n    var a6 = 0\n    var a7 = 0\n    var a8 = 0\n    var i = 0\n    while i < 30 {\n        if i % 2 == 0 {\n            a1 = a0\n        } else {\n            a1 = a5\n        }\n        a2 = a1\n        a3 = a2\n        a4 = a3\n        a6 = a4\n        a7 = a6\n        a8 = a7\n        a0 = a8 + 1\n        i = i + 1\n    }\n    print(a0, a4)\n}\n";
+    let m = compile(src);
+    let main = m.functions.iter().find(|f| f.name == "main").expect("main");
+    let targets: Vec<usize> = main
+        .code
+        .iter()
+        .filter_map(|i| match i {
+            pura_bytecode::Instr::Jump { target }
+            | pura_bytecode::Instr::JumpIfFalse { target, .. } => Some(target.0 as usize),
+            _ => None,
+        })
+        .collect();
+    // The join target is a Move preceded by a Move (inside a run of moves) and followed by at least 5 Moves (so the
+    // entry there is itself a marked region entry with its own `proven` count).
+    let inside = |t: usize| {
+        t > 0
+            && matches!(
+                main.code.get(t - 1),
+                Some(pura_bytecode::Instr::Move { .. })
+            )
+            && (t..t + 5)
+                .all(|q| matches!(main.code.get(q), Some(pura_bytecode::Instr::Move { .. })))
+    };
+    assert!(
+        targets.iter().any(|&t| inside(t)),
+        "fixture: a jump target inside a run of moves"
+    );
+    let len = main.code.len() as u64;
+    let forced = |l: &Limits| {
+        crate::exec::NO_REGION_PROVEN.with(|c| c.set(true));
+        let r = run(&m, l);
+        crate::exec::NO_REGION_PROVEN.with(|c| c.set(false));
+        r
+    };
+    crate::exec::REGION_PROVEN.with(|c| c.set(0));
+    let big = run(&m, &finite(1 << 40));
+    assert!(
+        crate::exec::REGION_PROVEN.with(std::cell::Cell::get) >= 1,
+        "the up-front branch ran"
+    );
+    let n = big.steps;
+    for b in n.saturating_sub(3 * len)..=n + 1 {
+        let a = run(&m, &finite(b));
+        let r = forced(&finite(b));
+        assert_eq!(
+            (&a.result, &a.output, a.steps, a.live),
+            (&r.result, &r.output, r.steps, r.live),
+            "budget {b} (minimal {n})"
+        );
+    }
 }
