@@ -3843,6 +3843,14 @@ thread_local! {
     pub(crate) static BIG_FRAME_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Shadow re-checks run inside the switch window (calls, returns; path probe).
     pub(crate) static SHADOW_CHECKS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Frames re-checked by the switch window's own shadow checks (`HotSwitch::shadow_window_entry`, entries;
+    /// `HotSwitch::shadow_window_return`, returns; path probe).
+    pub(crate) static WINDOW_FRAME_RECHECKS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// A planted analysis defect (positive control of those checks): the in-window `ReturnFast`s of this function are
+    /// taken as `refs == false` (an empty reference-register set) whatever the load-time classification says.
+    pub(crate) static PLANTED_EMPTY_REFSET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// Skips the switch-window return re-check (so a planted leftover reaches the entry re-check instead).
+    pub(crate) static WINDOW_RETURN_RECHECK_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Switch-window `Move`s of a heap-object source (direct `move_ref`) and of the remaining kinds (the cold
     /// general move, through a `HotFrame` reborrowed from the `SwFrame`; path probes).
     pub(crate) static WINDOW_OBJECT_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3852,7 +3860,8 @@ thread_local! {
 /// An eligible `CallFast` switched in the loop, the driver's `CallFast` arm in its order (charges, then
 /// `fast_enter`'s checks after the caller's pc advance), for a call `HotSwitch::call_eligible` admits; `Ok(None)` with
 /// nothing done otherwise. The switch state ([`crate::frame::HotSwitch`]) is built here from the run's state, only at
-/// the moment of the switch (the window's entry builds none). Shadow mode is not eligible (the driver's arm runs it).
+/// the moment of the switch (the window's entry builds none). In shadow mode the driver arm's shadow re-check runs here
+/// at the same point, followed by the window's own entry re-check ([`crate::frame::HotSwitch::shadow_window_entry`]).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn switch_call_fast<const METERED: bool>(
@@ -3892,6 +3901,7 @@ fn switch_call_fast<const METERED: bool>(
     if shadow() {
         let proven = check_call_args_on(sw.top_ref(), sv, func.0, pcu, func, base, argc)?;
         assert!(proven, "a self call site without boundary evidence");
+        sw.shadow_window_entry(base, argc, nregs);
         #[cfg(test)]
         SHADOW_CHECKS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     }
@@ -3954,6 +3964,7 @@ fn switch_self_call<const METERED: bool>(
     if shadow() {
         let proven = check_call_args_on(sw.top_ref(), sv, func.0, pcu, func, base, argc)?;
         assert!(proven, "a self call site without boundary evidence");
+        sw.shadow_window_entry(base, argc, nregs);
         #[cfg(test)]
         SHADOW_CHECKS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     }
@@ -3993,6 +4004,8 @@ fn switch_return_fast<const METERED: bool>(
         return Ok(None);
     };
     // The eligibility test returns the commit's plan.
+    #[cfg(test)]
+    let refs = refs && PLANTED_EMPTY_REFSET.with(std::cell::Cell::get) != Some(sw.top_func_pc().0);
     let plan = if refs { None } else { sw.return_plan(r) };
     let Some(plan) = plan else {
         if METERED {
@@ -6432,12 +6445,12 @@ pub(crate) fn member_call(
     member_apply(f, steps, limits, func_id, pcu, m, base, rb, dst)
 }
 
-/// `CollKey` (format 10): a collection member operation with its two operands read from the named
-/// registers `coll` and `key`. Exactly [`member_call`] without the native-call protocol: no argument window (so no
-/// window copies before it), no per-argument steps and no return-type resolution (the result is always `Bool`, a
-/// closed type). Everything else is the same code ([`member_apply`]): the operand reads, the integrity check point,
-/// the member's single implementation with its own step and all its key-work and table-work metering, the return
-/// contract and the write of `dst`.
+/// `CollKey` (format 10): a collection member operation with its two operands read from the named registers `coll` and
+/// `key`. Exactly [`member_call`] without the native-call protocol: no argument window (so no window copies before it),
+/// no per-argument steps and no return-type resolution (the result type is closed: `Bool`, `Unit` for `List.push`).
+/// Everything else is the same code ([`member_apply`]): the operand reads, the integrity check point, the member's
+/// single implementation with its own step and all its key-work and table-work metering, the return contract and the
+/// write of `dst`.
 #[inline(never)]
 pub(crate) fn coll_key(
     cx: &mut crate::ext::OpCtx<'_, '_>,
@@ -6454,7 +6467,7 @@ pub(crate) fn coll_key(
     }
     // Release point: when `dst` is not an operand, its previous content is released before the member
     // operation, where the generic form releases it (its first window copy overwrites the window base, which is the
-    // register `dst` names). A temporary receiver (`coll == dst`) is released by the result write after the operation.
+    // register `dst` names). An operand held in `dst` (a temporary receiver, or a key) is released by the result write.
     if dst != coll && dst != key {
         f.write_bool(dst, false);
     }

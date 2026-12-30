@@ -1,0 +1,32 @@
+// Nested collections with one shared interior, observed through a weak reference.
+fn alive(w: Weak<List<Int>>) -> Bool {
+    return match w.upgrade() {
+        Some(c) => true
+        None => false
+    }
+}
+fn build(inner: List<Int>) -> List<Map<Int, List<Int>>> {
+    let outer: List<Map<Int, List<Int>>> = []
+    var i = 0
+    while i < 3 {
+        let m: Map<Int, List<Int>> = [:]
+        m[i] = inner
+        outer.push(m)
+        i = i + 1
+    }
+    return outer
+}
+fn main() {
+    var inner: List<Int> = [1, 2]
+    let w = weak(inner)
+    var outer = build(inner)
+    inner.push(3)
+    print(outer)
+    inner = []
+    print(alive(w))
+    let sets: Map<Int, Set<Int>> = [0: Set::of(1), 1: Set::of(2)]
+    let t = sets[0]
+    if t.insert(7) { print(sets) }
+    outer = []
+    print(alive(w), inner, outer)
+}

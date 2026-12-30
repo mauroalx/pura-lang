@@ -564,11 +564,14 @@ pub enum Instr {
 
     // ---- Register-operand collection key operations (format 10; opcode 52) ------------------------------
     /// `dst := coll.op(key)` (opcode 52): a collection member operation with a key, its operands read directly from
-    /// `coll` and `key` instead of a native call window. The same operation (same key equality, hashing and
-    /// ordering, same key-work and table-work metering, same errors) as the `CallNativeT` of the corresponding catalog
-    /// member (`Map.contains_key`, `Set.contains`, `Set.insert`, `Set.remove`; `List.push`, whose `key` is the
-    /// pushed value); the result is a `Bool` in `dst` (`Unit` for `List.push`). Reads `coll` and `key` (both registers
-    /// left unchanged), writes `dst` only on success.
+    /// `coll` and `key` instead of a native call window. The same operation (same key equality, hashing and ordering,
+    /// same key-work and table-work metering, same errors) as the `CallNativeT` of the corresponding catalog member
+    /// (`Map.contains_key`, `Set.contains`, `Set.insert`, `Set.remove`; `List.push`, whose `key` is the pushed value);
+    /// the result, always inline, is a `Bool` (`Unit` for `List.push`). `coll` and `key` are read and left unchanged
+    /// unless `dst` names one of them. If `dst` names neither, its previous content is released before the operation
+    /// (set to `false`), where the generic call releases it; if `dst` names `coll` (a temporary receiver) or `key`
+    /// (hand-written bytecode only), that operand is released by the result write. The result is written only on
+    /// success; after a refusal `dst` holds `false` or the aliased operand (never observed).
     CollKey {
         op: KeyOp,
         dst: Reg,

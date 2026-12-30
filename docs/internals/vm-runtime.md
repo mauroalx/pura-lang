@@ -42,8 +42,11 @@ non-generic indirect activation whose callee register lies below its window **bo
 register, which outlives the activation, so it changes no count and needs no auxiliary entry). A return moves the
 result out, releases the heap references of the frame's window (the members of the function's reference-register set,
 in index order; inline values stay, unobservable by the same verifier rules; scalar parameters, the results of direct
-non-generic calls with a declared scalar return, and `Move`s the verifier proved to read an inline scalar do not contribute to the
-set, but a register stays a member if any other writer of it may write a heap reference),
+non-generic calls with a declared scalar return, `Move`s the verifier proved to read an inline scalar, and the
+instructions whose result is always inline (arithmetic, comparisons, tag reads, `Len`, `CollKey`, `MakeWeak`,
+`MapMatch` and `LoadConst` of a non-string) do not contribute to the set, but a register stays a member if any other
+writer of it may write a heap reference; `inline_write_tests.rs` runs each inline-result instruction as the only writer
+of a register outside its set, under the shadow release check),
 truncates the storage back to `prev_len`, and releases the record. Cleanup frames and the entry frame are appended at the
 active extent.
 
@@ -218,7 +221,14 @@ language change. Implementation: `compact::lower_fast`, `exec::self_call_entry`,
   self call (its `1 + argc` steps) the callee's first block test is made at once (the fused entry), without leaving the
   window's inner loop. The loop latch runs inside the window too: metered, its jump part is dispatched at `pc + 1` by the
   `Jump` arm; unmetered, the arm takes the backward jump itself.
-- *Checks.* Debug and `shadow-evidence` builds re-check every switched call's boundary evidence inside the window.
+- *Checks.* Debug and `shadow-evidence` builds re-check every switched call's boundary evidence inside the window,
+  and re-check the frames the window enters and releases at their own site: a switched call's skipped residue
+  registers own no heap reference, and a switched return (only for a function whose reference-register set is empty)
+  leaves no heap reference in the released window. Both reset those registers to uninitialized, as the driver's shadow
+  checks do at frame entry and release. Release builds without the feature contain none of these checks. Tests:
+  `switch_window_shadow_tests.rs` (the re-checks are reached on every switched call and return; a planted
+  reference-set error is caught at the window's return and, with that check skipped, at its entry; shadow on and off
+  agree on the runtime conformance sources and examples).
 
 Guarantee (tested): every switch performs the driver arm's charges, checks and effects in the same order, so result,
 output, error, failing pc and final step counter are those of the driver path at every step budget
@@ -727,8 +737,14 @@ fixed, unseeded bijective hash, when its probe window has room; every other key,
 goes to the **overflow index**, a balanced (AVL) tree over the canonical key order. The same index buffer can instead be
 **direct-mapped** (position `p` holds the slot of key `p`): a table enters direct mode at a re-layout of its index when
 its overflow tree is empty and every live key is an `Int` in `[0, 2^b + W − 1)`, and an `Int` key outside that range
-turns it back into the hash mode in place. The hash and direct layouts use the same positions, so the same admitted and
-retained bytes, with one exception: the **larger direct index**. At an unclipped growth (a growth to at least
+turns it back into the hash mode in place. The index is best effort: a growth admitted for its slots but not for the
+bytes of its larger index keeps the current index, so the exponent can stay below `idx_bits(cap)` until a later
+re-layout installs a new index. A direct table in that state can hold more keys than its exponent's own capacity, and
+an out-of-range key can then find the hash layout of that exponent unable to hold the keys: the conversion is
+abandoned, the key goes to the overflow tree, the index stays direct and the conversion is not retried until the next
+re-layout (`collections/direct_conversion_failure_tests.rs` reaches this with real keys under a byte limit and checks
+membership, absence, accounting and the fallback). The hash and direct layouts use the same positions, so the same
+admitted and retained bytes, with one exception: the **larger direct index**. At an unclipped growth (a growth to at least
 `cap + max(⌈cap/4⌉, 4)` slots, the only kind that is not capped by the element limit), when the overflow tree is empty,
 every live key is an `Int` below the range of exponent `b + 1` and some live key is not below the range of `b` (so the
 table would stay in hash mode at `b`), with `5 ≤ b < 29`, the growth installs the index of exponent `b + 1` so the table
@@ -755,7 +771,10 @@ recording a reservation. Each path is compared with the general path in the same
 key-work limit) and, for table maintenance and admission, on the internal state (layout, index, counts and accounting) after every operation — and
 each test proves the new path ran: `set_key_int_tests.rs`, `map_flat_write_tests.rs`, `map_direct_fast_path_tests.rs`,
 `map_direct_index_tests.rs`, `collections/direct_compaction_tests.rs`, `collections/dense_rebuild_tests.rs`,
-`collections/flat_get_overflow_tests.rs`, `collections/set_insert_int_charge_tests.rs`, `rheap/tests_transient.rs`.
+`collections/flat_get_overflow_tests.rs`, `collections/set_insert_int_charge_tests.rs`, `rheap/tests_transient.rs`;
+across every path at once: `collection_paths_tests.rs` (iteration errors, index-mode transitions at every prefix,
+admitted operand aliases), `collections/insertion_path_tests.rs` (growth plans, allocation refusals and the step ×
+key-work grid at the table level) and `combined_workload_tests.rs` (expected outputs and exact limits).
 
 **Capacity policy.** A list grows geometrically. For a map or set, an insertion of a new key first decides its
 maintenance, before anything changes: if the holes are at least a quarter of the capacity, the table is **compacted**;

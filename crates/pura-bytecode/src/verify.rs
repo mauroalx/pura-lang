@@ -7197,6 +7197,10 @@ mod block_tests;
 mod call_window_tests;
 
 #[cfg(test)]
+#[path = "verify_window_range_tests.rs"]
+mod window_range_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CodeOffset, Const, ConstIdx, FuncIdx, Instr, NativeIdx, NumBinOp, PrimTy, Reg};

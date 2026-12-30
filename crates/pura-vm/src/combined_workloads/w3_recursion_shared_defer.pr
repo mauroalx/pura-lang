@@ -1,0 +1,15 @@
+// Recursion over shared references, with a cleanup at every level that writes into the shared list.
+fn walk(n: Int, acc: List<Int>, seen: Map<Int, Int>) -> Int {
+    defer acc.push(0 - n)
+    if n == 0 { return 0 }
+    acc.push(n)
+    seen[n % 4] = n
+    return walk(n - 1, acc, seen) + n
+}
+fn main() {
+    let acc: List<Int> = []
+    let seen: Map<Int, Int> = [:]
+    print(walk(5, acc, seen))
+    print(acc)
+    print(seen)
+}

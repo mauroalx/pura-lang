@@ -1,0 +1,20 @@
+// A closure that writes into the map being iterated: a replacement is not a structural change, a new key is.
+fn bump(m: Map<Int, Int>, k: Int, fresh: Bool) {
+    if fresh { m[k + 1000] = k } else { m[k] = m[k] + 1 }
+}
+fn main() {
+    defer print("main done")
+    let m: Map<Int, Int> = [1: 10, 2: 20, 3: 30]
+    for k in m.keys() { bump(m, k, false) }
+    print(m)
+    var seen = 0
+    let touch = fn(k: Int) {
+        seen = seen + 1
+        bump(m, k, k == 2)
+    }
+    for k in m.keys() {
+        print("visit", k)
+        touch(k)
+    }
+    print("unreachable", seen)
+}

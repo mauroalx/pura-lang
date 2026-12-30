@@ -38,9 +38,12 @@
 //! the dead entry's value and a removed hashed slot's node is left untouched), a live slot in the hash index has height `HASHED`, every
 //! other live slot is in the AVL tree; the tree from `root` holds exactly the live non-hashed slots in strictly
 //! increasing key order and is AVL-balanced; the hash index holds exactly the `HASHED` slots, each once, ordered and in
-//! its window, and `cap > 0 ⇒ b ≥ idx_bits(cap)`; every maximal hole run `[s, e]` carries its length in the `aux` of
-//! both ends; there is no trailing hole; `holes ≤ live + K0` after every operation; `cap ≤ max(16, 4·live + 4)` except
-//! after a refused shrink, for a set under construction, and for a clone (`cap = len`); the generation only increases.
+//! its window; an index is installed with an exponent `b ≥ idx_bits(cap)`, but the index is best effort: a growth
+//! admitted for its slots and not for its larger index keeps the current index, so an installed index (`b > 0`) with
+//! `b < idx_bits(cap)` is a valid state until a later re-layout installs a new one (membership does not depend on
+//! `b`); every maximal hole run `[s, e]` carries its length in the `aux` of both ends; there is no trailing hole;
+//! `holes ≤ live + K0` after every operation; `cap ≤ max(16, 4·live + 4)` except after a refused shrink, for a set
+//! under construction, and for a clone (`cap = len`); the generation only increases.
 //!
 //! **Insertion order** is the order of the live slots. Replacement keeps the slot and the stored key; removal makes a
 //! hole; reinsertion appends; compaction, growth and shrink move live slots in ascending order.
@@ -655,7 +658,11 @@ impl<E: Entry> Table<E> {
 
     /// [`Table::shrink_index_bits`] for a shrink to capacity `c`, after turning a direct-mode index whose range
     /// would not let it shrink to `idx_bits(c)` back into the hash mode in place (same buffer and bytes; membership,
-    /// tree and charge unchanged), so a direct table never retains a larger index than the hash mode would choose.
+    /// tree and charge unchanged), so that such a table does not retain a larger index than the hash mode would choose.
+    /// Exception: after an out-of-range conversion that did not fit (`DNOCONV` set), the conversion is not retried here
+    /// either (no repeated attempt, as on insertion): the index stays direct at the smallest exponent that still holds
+    /// its last occupied position ([`Table::fits`]), which can exceed the hash mode's choice. That index stays admitted
+    /// and charged; the mark is cleared by the next re-layout that installs a new index.
     fn shrink_index_bits_for_direct(&mut self, c: u64) -> u8 {
         if self.direct() && self.nodes.owner & DNOCONV == 0 && !self.fits(idx_bits(c).max(1)) {
             let _ = self.direct_to_hash();
