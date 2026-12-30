@@ -1,0 +1,20 @@
+// An inlinable leaf called in loops over collections, inside a closure, and in a list-building loop.
+fn sq(x: Int) -> Int { return x * x }
+fn main() {
+    let xs: List<Int> = [1, 2, 3, 4]
+    let m: Map<Int, Int> = [:]
+    var acc = 0
+    for x in xs {
+        m[x] = sq(x)
+        acc = acc + sq(x + 1)
+    }
+    let f = fn(k: Int) -> Int { return sq(k) + m[k] }
+    print(m, acc, f(3))
+    var i = 0
+    let ys: List<Int> = []
+    while i < 5 {
+        ys.push(sq(i) - i)
+        i = i + 1
+    }
+    print(ys, ys.len())
+}

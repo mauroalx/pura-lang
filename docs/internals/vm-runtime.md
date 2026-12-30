@@ -771,7 +771,10 @@ recording a reservation. Each path is compared with the general path in the same
 key-work limit) and, for table maintenance and admission, on the internal state (layout, index, counts and accounting) after every operation — and
 each test proves the new path ran: `set_key_int_tests.rs`, `map_flat_write_tests.rs`, `map_direct_fast_path_tests.rs`,
 `map_direct_index_tests.rs`, `collections/direct_compaction_tests.rs`, `collections/dense_rebuild_tests.rs`,
-`collections/flat_get_overflow_tests.rs`, `collections/set_insert_int_charge_tests.rs`, `rheap/tests_transient.rs`.
+`collections/flat_get_overflow_tests.rs`, `collections/set_insert_int_charge_tests.rs`, `rheap/tests_transient.rs`;
+across every path at once: `collection_paths_tests.rs` (iteration errors, index-mode transitions at every prefix,
+admitted operand aliases), `collections/insertion_path_tests.rs` (growth plans, allocation refusals and the step ×
+key-work grid at the table level) and `combined_workload_tests.rs` (expected outputs and exact limits).
 
 **Capacity policy.** A list grows geometrically. For a map or set, an insertion of a new key first decides its
 maintenance, before anything changes: if the holes are at least a quarter of the capacity, the table is **compacted**;

@@ -1,0 +1,15 @@
+// A failure deep in a recursion: every level's cleanup runs, innermost first, then the callers' cleanups.
+fn f(n: Int, xs: List<Int>, log: List<Int>) -> Int {
+    defer log.push(n)
+    if n == 0 { return xs[5] }
+    return f(n - 1, xs, log) + 1
+}
+fn g(log: List<Int>) -> Int {
+    defer print("g", log)
+    return f(3, [1, 2, 3], log)
+}
+fn main() {
+    let log: List<Int> = []
+    defer print("main", log)
+    print(g(log))
+}

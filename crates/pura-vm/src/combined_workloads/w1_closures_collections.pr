@@ -1,0 +1,39 @@
+// Closures operating on captured collections, called through a recursive higher-order function.
+fn apply(n: Int, f: fn(Int) -> Int) -> Int {
+    if n == 0 { return 0 }
+    return f(n) + apply(n - 1, f)
+}
+fn main() {
+    let m: Map<Int, Int> = [:]
+    let s: Set<Int> = Set::of()
+    let xs: List<Int> = []
+    var calls = 0
+    let add = fn(k: Int) -> Int {
+        m[k] = k * k
+        var fresh = 0
+        if s.insert(k % 3) { fresh = 1 }
+        xs.push(k)
+        calls = calls + 1
+        return fresh
+    }
+    print(apply(5, add))
+    print(m, s, xs, calls)
+    var total = 0
+    let sum_into = fn() -> Int {
+        for k, v in m.entries() { total = total + v }
+        return total
+    }
+    print(sum_into(), total)
+    var removed = 0
+    let drop_odd = fn() -> Int {
+        for k in xs {
+            if k % 2 == 1 {
+                if s.remove(k % 3) { removed = removed + 1 }
+            }
+        }
+        return removed
+    }
+    print(drop_odd(), s.len(), s.contains(1), removed)
+    m[2] = 0 - 4
+    print(m.get(2), m.contains_key(9), m.len())
+}

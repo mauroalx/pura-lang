@@ -28,6 +28,10 @@ pub mod value;
 #[cfg(test)]
 mod coll_key_tests;
 #[cfg(test)]
+mod collection_paths_tests;
+#[cfg(test)]
+mod combined_workload_tests;
+#[cfg(test)]
 mod const_moves_tests;
 #[cfg(test)]
 mod ext_tier_structure_tests;
@@ -97,6 +101,8 @@ mod switch_window_shadow_tests;
 mod table_unit_key_tests;
 #[cfg(test)]
 mod tier_equiv_tests;
+#[cfg(test)]
+mod typed_call_window_tests;
 #[cfg(test)]
 mod v6_tests;
 #[cfg(test)]

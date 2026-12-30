@@ -37,6 +37,8 @@ mod direct_index_tests;
 #[cfg(test)]
 mod hash_tests;
 #[cfg(test)]
+mod insertion_path_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::exec::charge_steps;

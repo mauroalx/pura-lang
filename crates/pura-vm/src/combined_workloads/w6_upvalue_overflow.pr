@@ -1,0 +1,15 @@
+// A refs-free self recursion whose overflow failure unwinds through a closure-capturing caller with cleanup.
+fn f(n: Int) -> Int {
+    if n == 0 { return 9223372036854775807 }
+    return f(n - 1) + n
+}
+fn main() {
+    var count = 0
+    let bump = fn() -> Int {
+        count = count + 1
+        return count
+    }
+    defer print("cleanup", count, bump())
+    print(f(0), bump())
+    print(f(3))
+}

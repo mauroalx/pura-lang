@@ -80,6 +80,29 @@
 - `Int`-key map and set operations use flattened search paths and, in direct mode, direct lookups, one-pass compaction
   and identity rebuilds of hole-free tables, with the same charges, key work, admission order and results.
 
+### Changed (validation builds and documentation, no release behavior change)
+
+- Debug and `shadow-evidence` builds now re-check, at their own site, the frames the self-call switch window enters
+  and releases: a switched call asserts that the callee's skipped residue registers own no heap reference, and a
+  switched return of a function with an empty reference-register set asserts that the released window owns none; both
+  then reset those registers to uninitialized, as the driver's shadow checks do. Before, such a frame was checked only
+  when a later driver release happened to reach the same registers. Release builds without the feature contain none of
+  these checks; their executable code is unchanged.
+- Documentation corrections: a hash index installed at a growth whose larger index bytes were not admitted keeps its
+  smaller exponent until a later re-layout (the exponent is best effort, not an invariant `b ≥ idx_bits(cap)`), and
+  a direct table in that state can find the hash layout full on an out-of-range key, which then goes to the overflow
+  tree with the index left direct and the conversion not retried until the next re-layout; `CollKey` releases a
+  destination that is neither operand before the operation (it holds `false` from then on); the reference-register set
+  documentation lists every instruction classified as writing an inline value (`Len`, `CollKey`, `MakeWeak`,
+  `MapMatch` included).
+- New tests: the switch window's frame re-checks (reached on every switched call and return, a planted reference-set
+  error caught at the return and at the entry site, and shadow on and off agreeing on the runtime conformance sources
+  and examples); a failed direct → hash conversion reached with real keys under a byte limit; every inline-classified
+  writer run as the only writer of a register outside its set (and the fused `Option` match's tag write); the
+  verifier's 64-bit register-window range check at representable maxima; iteration errors through every specialized
+  collection path, index-mode transitions at every prefix, admitted operand aliases, the insertion paths' growth plans
+  and step × key-work grid, and combined workloads checked against expected outputs and at exact limits.
+
 ### Added (collections, EXPERIMENTAL)
 
 - Typed collections in the language: `List<T>`, `Map<K, V>`, `Set<T>` and weak references `Weak<C>`, with literals
