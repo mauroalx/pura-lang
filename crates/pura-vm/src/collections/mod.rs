@@ -31,6 +31,8 @@ mod dense_rebuild_tests;
 #[cfg(test)]
 mod direct_compaction_tests;
 #[cfg(test)]
+mod direct_conversion_failure_tests;
+#[cfg(test)]
 mod direct_index_tests;
 #[cfg(test)]
 mod hash_tests;

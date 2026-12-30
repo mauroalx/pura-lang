@@ -734,8 +734,14 @@ fixed, unseeded bijective hash, when its probe window has room; every other key,
 goes to the **overflow index**, a balanced (AVL) tree over the canonical key order. The same index buffer can instead be
 **direct-mapped** (position `p` holds the slot of key `p`): a table enters direct mode at a re-layout of its index when
 its overflow tree is empty and every live key is an `Int` in `[0, 2^b + W − 1)`, and an `Int` key outside that range
-turns it back into the hash mode in place. The hash and direct layouts use the same positions, so the same admitted and
-retained bytes, with one exception: the **larger direct index**. At an unclipped growth (a growth to at least
+turns it back into the hash mode in place. The index is best effort: a growth admitted for its slots but not for the
+bytes of its larger index keeps the current index, so the exponent can stay below `idx_bits(cap)` until a later
+re-layout installs a new index. A direct table in that state can hold more keys than its exponent's own capacity, and
+an out-of-range key can then find the hash layout of that exponent unable to hold the keys: the conversion is
+abandoned, the key goes to the overflow tree, the index stays direct and the conversion is not retried until the next
+re-layout (`collections/direct_conversion_failure_tests.rs` reaches this with real keys under a byte limit and checks
+membership, absence, accounting and the fallback). The hash and direct layouts use the same positions, so the same
+admitted and retained bytes, with one exception: the **larger direct index**. At an unclipped growth (a growth to at least
 `cap + max(⌈cap/4⌉, 4)` slots, the only kind that is not capped by the element limit), when the overflow tree is empty,
 every live key is an `Int` below the range of exponent `b + 1` and some live key is not below the range of `b` (so the
 table would stay in hash mode at `b`), with `5 ≤ b < 29`, the growth installs the index of exponent `b + 1` so the table
