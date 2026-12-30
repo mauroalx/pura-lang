@@ -330,8 +330,9 @@ fn shadow_mode_rechecks_inside_the_switch_window_and_agrees_with_release() {
         assert_eq!((&r, s, sw), (&Ok(Value::Int(0)), 63, (2, 6)));
         // First run: three self calls (each a new storage high-water); second run: one.
         assert_eq!((entries, windows), (4, 4), "shadow off: {shadow_off}");
-        if shadow_off {
-            assert_eq!(checks, (0, 0));
+        if shadow_off || !cfg!(any(debug_assertions, feature = "shadow-evidence")) {
+            // Shadow mode off, or not present in this build (release without `shadow-evidence`): no re-check.
+            assert_eq!(checks, (0, 0), "shadow off: {shadow_off}");
         } else {
             assert_eq!(checks, sw, "every in-loop switch re-checked");
         }

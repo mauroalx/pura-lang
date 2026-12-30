@@ -316,7 +316,7 @@ fn indirect_call_sites_carry_the_verifier_evidence_mark() {
     pura_compile::set_closure_inlining_for_tests(false);
     let m = compile(src);
     pura_compile::set_closure_inlining_for_tests(true);
-    let (lean, _, sites) = run(
+    let (lean, _, lean_sites) = run(
         &m,
         &Limits::default(),
         Seams {
@@ -325,12 +325,12 @@ fn indirect_call_sites_carry_the_verifier_evidence_mark() {
         },
     );
     assert_eq!(
-        sites.1, 0,
-        "marks that disagree with the evidence: {sites:?}"
+        lean_sites.1, 0,
+        "marks that disagree with the evidence: {lean_sites:?}"
     );
     assert!(
-        sites.0 >= 40 && sites.2 >= 40,
-        "proven sites and lean entries: {sites:?}"
+        lean_sites.0 >= 40 && lean_sites.2 >= 40,
+        "proven sites and lean entries: {lean_sites:?}"
     );
     // Shadow mode re-runs every comparison the evidence omits: the same observables.
     let (full, _, sites) = run(
@@ -342,10 +342,25 @@ fn indirect_call_sites_carry_the_verifier_evidence_mark() {
         },
     );
     assert_eq!(lean, full);
+    // Every executed site is still a proven site, and none disagrees with the evidence, in every build.
     assert_eq!(
-        (sites.1, sites.2),
-        (0, 0),
-        "shadow mode takes the fully checked path: {sites:?}"
+        (sites.0, sites.1),
+        (lean_sites.0, 0),
+        "proven sites with shadow mode requested: {sites:?}"
     );
+    if cfg!(any(debug_assertions, feature = "shadow-evidence")) {
+        // Shadow mode exists in this build: it takes the fully checked path, never the lean entry.
+        assert_eq!(
+            sites.2, 0,
+            "shadow mode takes the fully checked path: {sites:?}"
+        );
+    } else {
+        // Shadow mode does not exist in this build: requesting it changes nothing, so the lean entries run exactly as
+        // in the run with shadow mode off.
+        assert_eq!(
+            sites, lean_sites,
+            "without shadow mode the request is inert: {sites:?}"
+        );
+    }
     assert_eq!(lean.output.trim(), "1600");
 }
