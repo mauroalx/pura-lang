@@ -144,7 +144,8 @@ capability; it does **not** introduce user-defined variadic functions. Printable
   - `Int` → signed decimal
   - `Float` → shortest round-trippable decimal; special cases `NaN` → `NaN`, `+∞` → `inf`,
     `-∞` → `-inf`, negative zero `-0.0` → `-0` (distinct from `0`); no thousands separators; decimal
-    point `.`
+    point `.`; positional notation, never an exponent, and no `.0` for integral values (`2.0` prints `2`, `1e300` prints
+    `1` followed by 300 zeros)
 
 Reserved native names: in M0's global namespace, native-function names are **reserved** — an
 `fn`/`const` with such a name is a diagnostic (`semantic:E0022`). A local binding may use the name, but
@@ -450,7 +451,9 @@ as `print` is not a value (`E0006`). A function value is not a constant expressi
 
 The callee of a call is any postfix expression: a name, the result of a call, a field, or a parenthesized
 expression — `pick(true)(10)`, `handler.run(9)`, `(inc)(1)`. Calls chain to the left (`f(a)(b)` calls the result
-of `f(a)`), and a postfix chain binds tighter than unary operators (`-f(x)` is `-(f(x))`). The callee is
+of `f(a)`), and a postfix chain binds tighter than unary operators (`-f(x)` is `-(f(x))`). Each call, index or `?`
+suffix of a postfix chain counts one level of syntactic depth (limit 256), so one expression can hold a chain of about
+250 calls; chains of field accesses, binary operators and `else if` are not limited by syntactic depth. The callee is
 evaluated first, then the arguments from left to right. Calling a value whose type is not a function type is
 `E0007`; the argument count and types must match the function type (`E0008`, `E0009`).
 

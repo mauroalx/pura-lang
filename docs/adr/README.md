@@ -30,5 +30,6 @@ RFCs). Decisions are directional unless stated otherwise; details are validated 
 | 0024 | Alpha normative adoption (precedence, maturity taxonomy, ownership) | Accepted |
 | 0025 | Bytecode format v2: authoritative function signatures (v1 rejected by the Alpha pipeline) | Accepted |
 | 0026 | Alpha module system (compile-time logical modules; single-file compatibility exceptions) | Accepted |
+| 0029 | Finite default resource limits for `pura run` | Accepted |
 
-> **Numbering note:** the ADR sequence intentionally skips 0022.
+> **Numbering note:** the ADR sequence intentionally skips 0022, 0027 and 0028.
