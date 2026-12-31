@@ -60,6 +60,10 @@ pub(crate) fn generation(heap: &Heap, h: &Handle) -> Result<u64, CollError> {
 
 /// A new list with storage admitted and allocated for `n` elements (construction: before any element is evaluated).
 /// Atomic: on refusal no object exists and nothing changed.
+// Forced inline: list construction is on the instruction dispatch path (`CollNew`), and it also has a second caller
+// (typed native results). With two call sites the compiler moved it out of line, which made each constructed list pay a
+// call, a return and a register save/restore; measured slower on loops that build small lists.
+#[inline(always)]
 pub(crate) fn new(heap: &mut Heap, n: u64, m: &mut Meter<'_>) -> Result<Handle, CollError> {
     if n > MAX_ELEMENTS {
         return Err(CollError::LengthExceeded);
