@@ -3,7 +3,9 @@
 //! catalog's vocabulary into the verifier's (`NativeSig`, `ParamSig`, `HandleTypeSig`), native by native, in the
 //! catalog's index order.
 
-use pura_natives::{Arity, Bound, CallForm, Catalog, Coll, HandleType, Leaf, Native, Shape};
+use pura_natives::{
+    Arity, Bound, CallForm, Caps, Catalog, Coll, HandleType, Leaf, Native, Shape, ValueType,
+};
 
 use crate::verify::{
     HandleTypeSig, NTy, NativeArity, NativeRegistry, NativeRet, NativeSig, ParamSig, ValTy,
@@ -46,7 +48,35 @@ fn leaf(catalog: Catalog, l: Leaf) -> ValTy {
         Leaf::Unit => ValTy::Unit,
         Leaf::Error => ValTy::Error,
         Leaf::Handle(h) => ValTy::Handle(handle_id(catalog, h)),
+        Leaf::Value(v) => ValTy::Opaque(value_type_id(catalog, v)),
     }
+}
+
+/// The id of value type `v` in `catalog`.
+///
+/// # Panics
+/// Never for a native of `catalog`: a native names only value types of its own group (checked when the catalog crate
+/// is built), and a catalog that has a group has that group's value types.
+fn value_type_id(catalog: Catalog, v: ValueType) -> u16 {
+    catalog
+        .value_type_id(v)
+        .expect("a catalog has the value types its natives name")
+}
+
+/// The verifier's capability bits of a value type's declared capabilities.
+fn value_caps(c: Caps) -> CapabilityBits {
+    let mut bits = CapabilityBits::empty();
+    for (cap, bit) in [
+        (Caps::EQ, CapabilityBits::EQUATABLE),
+        (Caps::HASH, CapabilityBits::HASHABLE),
+        (Caps::ORD, CapabilityBits::COMPARABLE),
+        (Caps::PRINT, CapabilityBits::PRINTABLE),
+    ] {
+        if c.contains(cap) {
+            bits = bits.union(bit);
+        }
+    }
+    bits
 }
 
 fn pattern(catalog: Catalog, p: &Shape) -> NTy {
@@ -148,10 +178,19 @@ impl NativeRegistry {
             .handle_types()
             .map(|h| crate::ContractId::new(h.def().name, h.def().contract_version))
             .collect();
+        let value_caps_list = catalog
+            .value_types()
+            .map(|v| value_caps(v.def().caps))
+            .collect();
+        let value_ids = catalog
+            .value_types()
+            .map(|v| crate::ContractId::new(v.def().name, v.def().contract_version))
+            .collect();
         NativeRegistry::from_parts(sigs, handles)
             .with_param_types(params)
             .with_param_sigs(param_sigs)
             .with_identities(ids, handle_ids)
+            .with_value_types(value_caps_list, value_ids)
     }
 }
 
@@ -328,7 +367,7 @@ mod tests {
         // Without the collection natives the only parametric signatures are the typed free natives.
         let plain = NativeRegistry::of_catalog(Catalog::CONFORMANCE);
         for i in 0..plain.len() {
-            let typed = [Native::TestSplit, Native::TestLookup]
+            let typed = [Native::TestSplit, Native::TestLookup, Native::TestGlob]
                 .iter()
                 .any(|n| Catalog::CONFORMANCE.index_of(*n) == Some(i as u32));
             assert_eq!(plain.param_sig(i).is_some(), typed, "{i}");

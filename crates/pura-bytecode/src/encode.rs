@@ -152,7 +152,8 @@ pub enum DecodeError {
     /// A closed-argument reference named this entry's own index or a later one (not acyclic /
     /// topologically ordered) — doubles as the closed-type occurs-check.
     ClosedCycle,
-    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x0C..=0xFF`) (format v6).
+    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x11..=0xFF`; `0x0C..=0x0F` are the format-8
+    /// collection tags and `0x10` the format-13 opaque value leaf).
     UnknownTypeExprTag { value: u8 },
     /// A closed-table entry kind byte was neither `0x00` (instance) nor `0x01` (function type).
     UnknownClosedKind { value: u8 },
@@ -165,8 +166,12 @@ pub enum DecodeError {
     TooManyFunctionTypeParams,
     /// A closure body declares more capture slots than `max_captures_per_closure` (L14).
     TooManyCaptures,
-    /// A closed-argument tag byte was not a primitive (`0x00..=0x04`) or a reference (`0x08`).
+    /// A closed-argument tag byte was not a primitive (`0x00..=0x04`, `0x0A`, the handle leaf `0x0B` or the opaque value
+    /// leaf `0x10`) or a reference (`0x08`).
     MalformedClosedArg { value: u8 },
+    /// A catalog-type import had a kind byte other than `0` (handle type) or `1` (value type), or a handle-type import
+    /// followed a value-type import (format v13).
+    MalformedImport { kind: u8 },
     /// A `TypeRef` tag byte was neither `Instance` (`0x00`) nor `Open` (`0x01`).
     UnknownTypeRefTag { value: u8 },
     /// A non-generic function used a `TypeRef::Open` other than as the element type of `CellNew` (it has no `tenv`
@@ -332,6 +337,10 @@ impl fmt::Display for DecodeError {
             DecodeError::MalformedClosedArg { value } => {
                 write!(f, "malformed closed-argument tag {value:#04x}")
             }
+            DecodeError::MalformedImport { kind } => write!(
+                f,
+                "malformed catalog-type import (kind {kind:#04x}, or a handle type after a value type)"
+            ),
             DecodeError::UnknownTypeExprTag { value } => {
                 write!(f, "unknown type-expression tag {value:#04x}")
             }
@@ -706,7 +715,8 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
 }
 
 /// Encode the imports section (format v13): the native imports (`u32` index, name, `u16` contract version), then the
-/// handle-type imports (`u16` id, name, `u16` contract version), each list preceded by its `u32` count.
+/// catalog-type imports, each list preceded by its `u32` count. A catalog-type import is a kind byte (`0` handle type,
+/// `1` opaque value type), the `u16` id, the name and the `u16` contract version; handle types come first.
 fn enc_imports(w: &mut Writer, imports: &crate::Imports) -> Result<(), EncodeError> {
     w.u32(field_u32(imports.natives.len(), "native-import count")?);
     for i in &imports.natives {
@@ -715,16 +725,31 @@ fn enc_imports(w: &mut Writer, imports: &crate::Imports) -> Result<(), EncodeErr
         w.u16(i.id.version);
     }
     w.u32(field_u32(
-        imports.handle_types.len(),
-        "handle-import count",
+        imports
+            .handle_types
+            .len()
+            .saturating_add(imports.value_types.len()),
+        "catalog-type import count",
     )?);
     for i in &imports.handle_types {
+        w.u8(TYPE_IMPORT_HANDLE);
         w.u16(i.handle);
+        w.bytes(i.id.name.as_bytes(), "import-name length")?;
+        w.u16(i.id.version);
+    }
+    for i in &imports.value_types {
+        w.u8(TYPE_IMPORT_VALUE);
+        w.u16(i.ty);
         w.bytes(i.id.name.as_bytes(), "import-name length")?;
         w.u16(i.id.version);
     }
     Ok(())
 }
+
+/// The kind byte of a handle-type import (format v13).
+const TYPE_IMPORT_HANDLE: u8 = 0;
+/// The kind byte of an opaque value-type import (format v13).
+const TYPE_IMPORT_VALUE: u8 = 1;
 
 /// Encode a `CapabilityBits` byte (format v4). The in-memory value already satisfies the reserved-bit
 /// invariant (constructed only by the decoder, which validates it, or the compiler).
@@ -777,7 +802,7 @@ fn enc_type_expr(w: &mut Writer, t: &TypeExpr) -> Result<(), EncodeError> {
 /// Encode a primitive leaf: its tag byte, followed by the `u16` handle-type id for a handle (v6).
 fn enc_prim(w: &mut Writer, p: PrimTy) {
     w.u8(p.to_byte());
-    if let PrimTy::Handle(id) = p {
+    if let PrimTy::Handle(id) | PrimTy::Opaque(id) = p {
         w.u16(id);
     }
 }
@@ -1785,6 +1810,10 @@ fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeE
         acct.te_node(3)?; // tag + u16 handle-type id
         return Ok(TypeExpr::Prim(PrimTy::Handle(r.u16()?)));
     }
+    if tag == OPAQUE_TAG {
+        acct.te_node(3)?; // tag + u16 value-type id
+        return Ok(TypeExpr::Prim(PrimTy::Opaque(r.u16()?)));
+    }
     match tag {
         te::PARAM => {
             acct.te_node(3)?; // tag + u16
@@ -1881,6 +1910,14 @@ fn dec_closed_arg(
             acct.meta(3)?;
         }
         Ok(ClosedArg::Prim(PrimTy::Handle(r.u16()?)))
+    } else if tag == OPAQUE_TAG {
+        // An opaque value leaf: tag + u16 value-type id (charged like a handle leaf).
+        if charges_nodes {
+            acct.te_node(3)?;
+        } else {
+            acct.meta(3)?;
+        }
+        Ok(ClosedArg::Prim(PrimTy::Opaque(r.u16()?)))
     } else if tag == ia::CLOSED_REF {
         acct.meta(5)?; // tag + u32; a reference names an entry already charged (no L5 node)
         let idx = r.u32()?;
@@ -1899,6 +1936,9 @@ fn dec_closed_arg(
 
 /// The wire tag of a handle leaf (v6), followed by its `u16` handle-type id.
 const HANDLE_TAG: u8 = 0x0B;
+
+/// The wire tag of an opaque value leaf (format v13), followed by its `u16` value-type id.
+const OPAQUE_TAG: u8 = 0x10;
 
 /// The smallest encoded instruction (opcode byte + at least one operand byte: `Return` without a value is 2 bytes); used
 /// to bound a function's code reservation by the input actually present.
@@ -2082,19 +2122,30 @@ fn dec_imports(
         });
     }
     let n = r.u32()?;
-    if n > crate::MAX_HANDLE_IMPORTS {
+    if n > crate::MAX_TYPE_IMPORTS {
         return Err(DecodeError::LimitExceeded {
-            what: "handle-import count",
+            what: "catalog-type import count",
         });
     }
     for _ in 0..n {
-        let handle = r.u16()?;
+        let kind = r.u8()?;
+        let id = r.u16()?;
         let name = dec_import_name(r, limits, total)?;
         let version = r.u16()?;
-        imports.handle_types.push(crate::HandleImport {
-            handle,
-            id: crate::ContractId { name, version },
-        });
+        let cid = crate::ContractId { name, version };
+        match kind {
+            // Handle types precede value types, so the decoded lists re-encode to the same bytes.
+            TYPE_IMPORT_HANDLE if imports.value_types.is_empty() => {
+                imports.handle_types.push(crate::HandleImport {
+                    handle: id,
+                    id: cid,
+                });
+            }
+            TYPE_IMPORT_VALUE => imports
+                .value_types
+                .push(crate::ValueTypeImport { ty: id, id: cid }),
+            _ => return Err(DecodeError::MalformedImport { kind }),
+        }
     }
     Ok(imports)
 }

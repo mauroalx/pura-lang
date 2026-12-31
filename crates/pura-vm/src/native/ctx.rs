@@ -339,6 +339,17 @@ impl<'a> NativeCtx<'a> {
         self.alloc(HObj::Str(s))
     }
 
+    /// A new opaque value of value type `ty` (its id in the run's catalog) with `payload` (typed constructor of the
+    /// native surface). The call's return check compares the object's type with the declared one, so a native that
+    /// builds a value of another opaque type than it declares is refused (`ReturnContract`).
+    pub(crate) fn new_opaque(
+        &mut self,
+        ty: crate::value::OpaqueTy,
+        payload: crate::value::OpaquePayload,
+    ) -> Result<Value, NativeFailure> {
+        self.alloc(HObj::Opaque { ty, payload })
+    }
+
     /// A new `Error` value from an immutable error payload (typed constructor of the native surface).
     pub(crate) fn new_error_obj(&mut self, e: Rc<ErrorObj>) -> Result<Value, NativeFailure> {
         self.alloc(HObj::Error(e))
@@ -372,6 +383,7 @@ fn prim_ty(p: PrimTy) -> ValTy {
         PrimTy::Str => ValTy::Str,
         PrimTy::Error => ValTy::Error,
         PrimTy::Handle(id) => ValTy::Handle(id),
+        PrimTy::Opaque(id) => ValTy::Opaque(id),
     }
 }
 
@@ -448,6 +460,13 @@ impl<'c, 'a> LeafCtx<'c, 'a> {
     }
     pub(crate) fn new_error_obj(&mut self, e: Rc<ErrorObj>) -> Result<Value, NativeFailure> {
         self.0.new_error_obj(e)
+    }
+    pub(crate) fn new_opaque(
+        &mut self,
+        ty: crate::value::OpaqueTy,
+        payload: crate::value::OpaquePayload,
+    ) -> Result<Value, NativeFailure> {
+        self.0.new_opaque(ty, payload)
     }
     pub(crate) fn build(&mut self, out: Out) -> Result<Value, NativeFailure> {
         self.0.build(out)

@@ -74,6 +74,7 @@ fn prim_of(ty: Ty) -> Option<PrimTy> {
         Ty::Str => Some(PrimTy::Str),
         Ty::ErrorValue => Some(PrimTy::Error),
         Ty::Handle(id) => Some(PrimTy::Handle(id)),
+        Ty::Opaque(id) => Some(PrimTy::Opaque(id)),
         Ty::Record(_)
         | Ty::Enum(_)
         | Ty::Instance(_)
@@ -4298,6 +4299,9 @@ impl<'a> Lowerer<'a> {
                     Ty::Param(_) | Ty::OpenApp(_) | Ty::Func(_) | Ty::OpenFunc(_) => {
                         Instr::ValueEq { ne, dst, a, b }
                     }
+                    // An opaque value type declared `Equatable`: the value-polymorphic opcode (the verifier checks the
+                    // declared capability; the analyser refused the comparison of a type that does not declare it).
+                    Ty::Opaque(_) => Instr::ValueEq { ne, dst, a, b },
                     _ => return None,
                 }
             }

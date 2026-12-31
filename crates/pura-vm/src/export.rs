@@ -50,6 +50,11 @@ pub(crate) enum ENode {
         caps: Vec<EVal>,
     },
     Error(Rc<ErrorObj>),
+    /// An opaque value: its value-type id and its immutable payload (shared).
+    Opaque {
+        ty: crate::value::OpaqueTy,
+        payload: crate::value::OpaquePayload,
+    },
 }
 
 impl PartialEq for ENode {
@@ -57,6 +62,7 @@ impl PartialEq for ENode {
         use ENode as N;
         match (self, other) {
             (N::Str(a), N::Str(b)) => a == b,
+            (N::Opaque { ty: a, payload: p }, N::Opaque { ty: b, payload: q }) => a == b && p == q,
             (
                 N::Comp {
                     type_idx: a,
@@ -191,6 +197,10 @@ pub(crate) fn export(v: &Value, heap: &Heap, tenvs: &TypeEnvs) -> Result<Exporte
         let node = match obj {
             HObj::Str(s) => ENode::Str(s.clone()),
             HObj::Error(e) => ENode::Error(e.clone()),
+            HObj::Opaque { ty, payload } => ENode::Opaque {
+                ty: *ty,
+                payload: payload.clone(),
+            },
             HObj::Comp {
                 type_idx,
                 variant,

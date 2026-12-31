@@ -170,6 +170,9 @@ fn ref_prim(p: PrimTy) -> CapabilityBits {
         // v6: `Error` is printable only; a handle provides no capability.
         PrimTy::Error => PRINT,
         PrimTy::Handle(_) => caps(&[]),
+        // The reference evaluator has no registry: an opaque value type has no capability (the registry's
+        // declarations are tested through `verify` with a registry that declares value types).
+        PrimTy::Opaque(_) => caps(&[]),
     }
 }
 
@@ -2167,7 +2170,8 @@ fn acceptance_reserved_type_expression_tags_are_rejected() {
     let (a, b) = (sig(int()), sig(boolean()));
     let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
     assert_eq!(diffs.len(), 1);
-    for tag in [0x05u8, 0x08, 0x10, 0x7f, 0xff] {
+    // `0x10` is the v13 opaque value leaf (followed by its `u16` id), so the first reserved tag above it is `0x11`.
+    for tag in [0x05u8, 0x08, 0x11, 0x7f, 0xff] {
         let mut x = a.clone();
         x[diffs[0]] = tag;
         assert_eq!(

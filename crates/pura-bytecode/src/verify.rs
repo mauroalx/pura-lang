@@ -79,6 +79,8 @@ pub enum ValTy {
     Error,
     /// An opaque native handle of the catalog's handle type `id` (v6).
     Handle(u16),
+    /// An opaque value of the catalog's value type `id` (format v13); its capabilities are the registry's.
+    Opaque(u16),
     /// A collection or weak-reference type (v8), identified by its canonical closed-table id.
     Coll(u32),
     /// **Runtime only** (never a static type): the identity of a collection or weak value, which carries no element
@@ -123,6 +125,7 @@ impl InlineScalar {
             | ValTy::Cell
             | ValTy::Error
             | ValTy::Handle(_)
+            | ValTy::Opaque(_)
             | ValTy::Coll(_)
             | ValTy::CollKind(_) => None,
         }
@@ -142,6 +145,7 @@ impl ValTy {
             ValTy::Cell => "cell",
             ValTy::Error => "Error",
             ValTy::Handle(_) => "handle",
+            ValTy::Opaque(_) => "opaque value",
             ValTy::Coll(_) | ValTy::CollKind(_) => "collection",
         }
     }
@@ -253,6 +257,11 @@ pub struct NativeRegistry {
     sigs: Vec<NativeSig>,
     /// The catalog's handle types (v6), indexed by handle-type id.
     handles: Vec<HandleTypeSig>,
+    /// The declared capabilities of the catalog's opaque value types (format v13), indexed by value-type id. A value
+    /// type has exactly these capabilities; nothing about a value can add one.
+    value_types: Vec<crate::CapabilityBits>,
+    /// The identity of every value type (format v13), by id.
+    value_type_ids: Vec<crate::ContractId>,
     /// The fixed parameter types of every native (v6), when the catalog declares them. Without them the verifier cannot
     /// check a handle argument against its parameter, so it rejects every handle-bearing native argument (fail closed).
     params: Option<Vec<Vec<ValTy>>>,
@@ -298,9 +307,50 @@ impl NativeRegistry {
             handle_ids: (0..handles.len()).map(anonymous_handle).collect(),
             sigs,
             handles,
+            value_types: Vec::new(),
+            value_type_ids: Vec::new(),
             params: None,
             param_sigs: Vec::new(),
         }
+    }
+
+    /// Declares the catalog's opaque value types (format v13): the capabilities of each (id order) and its identity.
+    /// The catalog check of each verification refuses lists of different lengths, a repeated identity, a reserved
+    /// capability bit, and a capability the VM does not implement for opaque values (only `Equatable` and `Printable`
+    /// can be declared).
+    #[must_use]
+    pub fn with_value_types(
+        mut self,
+        caps: Vec<crate::CapabilityBits>,
+        ids: Vec<crate::ContractId>,
+    ) -> Self {
+        self.value_types = caps;
+        self.value_type_ids = ids;
+        self
+    }
+
+    /// The identity of value type `id` (format v13).
+    #[must_use]
+    pub fn value_type_identity(&self, id: u16) -> Option<&crate::ContractId> {
+        self.value_type_ids.get(usize::from(id))
+    }
+
+    /// The declared capabilities of value type `id`, if the catalog declares it.
+    #[must_use]
+    pub fn value_type_caps(&self, id: u16) -> Option<crate::CapabilityBits> {
+        self.value_types.get(usize::from(id)).copied()
+    }
+
+    /// The declared capabilities of every value type, by id.
+    #[must_use]
+    pub fn value_type_caps_all(&self) -> &[crate::CapabilityBits] {
+        &self.value_types
+    }
+
+    /// The number of value types the catalog declares.
+    #[must_use]
+    pub fn value_type_count(&self) -> usize {
+        self.value_types.len()
     }
 
     /// Declares the identity of every native (index order) and of every handle type (id order). The catalog check of
@@ -503,6 +553,17 @@ pub enum VerifyError {
     },
     /// The module disposes, or an imported native names, a handle type the module does not import (format v13).
     HandleNotImported { handle: u16 },
+    /// The module imports a value type id the registry does not have (format v13).
+    ValueTypeImportUnbound { ty: u16 },
+    /// The registry's value type `ty` is not the type the module was compiled against (format v13).
+    ValueTypeIdentityMismatch {
+        ty: u16,
+        expected: crate::ContractId,
+        found: crate::ContractId,
+    },
+    /// A type position of the module, or an imported native's contract, names a value type the module does not
+    /// import (format v13).
+    ValueTypeNotImported { ty: u16 },
     /// A register operand lies outside `[0, num_registers)`.
     RegisterOutOfFrame {
         func: u32,
@@ -898,6 +959,21 @@ impl fmt::Display for VerifyError {
             ),
             E::HandleNotImported { handle } => {
                 write!(f, "handle type {handle} is used but not imported")
+            }
+            E::ValueTypeImportUnbound { ty } => write!(
+                f,
+                "the module imports value type {ty}, which the host's catalog does not have"
+            ),
+            E::ValueTypeIdentityMismatch {
+                ty,
+                expected,
+                found,
+            } => write!(
+                f,
+                "value type {ty}: the module expects `{expected}` but the host's catalog has `{found}`"
+            ),
+            E::ValueTypeNotImported { ty } => {
+                write!(f, "value type {ty} is used but not imported")
             }
             E::RegisterOutOfFrame {
                 func,
@@ -2194,6 +2270,9 @@ fn verify_generic_and_functions(
     // kinds and capture counts (L14), every serialized type expression (scope/arity/base/L4/L5/L10/L15),
     // generic and function-value instruction operands, and the function-kind target restrictions.
     let pre = prepass(module, budget)?;
+    // (1a) Format v13: every opaque value type a type position names is imported (bound by identity), before any
+    // capability is derived from the registry.
+    crate::imports::check_value_type_uses(module)?;
     // (1b) v6: intrinsic definitions have their exact shapes (handle confinement runs after the serialized closed table
     // is structurally validated, step 4).
     check_intrinsics(defs)?;
@@ -2204,7 +2283,7 @@ fn verify_generic_and_functions(
     // Cell element types are function-free (on the acyclic definition graph), for every cell capture slot and every
     // `CellNew`, reachable or not, charged to L9.
     check_cell_types(module, budget)?;
-    let mut caps = CapsEval::default();
+    let mut caps = CapsEval::with_opaque(natives.value_type_caps_all().to_vec());
     for d in defs {
         for s in crate::verify_generic::slots(d) {
             caps.type_expr(defs, s, d.params(), true, budget)?;
@@ -2774,6 +2853,7 @@ fn closed_arg_of(v: ValTy) -> Result<ClosedArg, VerifyError> {
         ValTy::Unit => ClosedArg::Prim(crate::PrimTy::Unit),
         ValTy::Error => ClosedArg::Prim(crate::PrimTy::Error),
         ValTy::Handle(id) => ClosedArg::Prim(crate::PrimTy::Handle(id)),
+        ValTy::Opaque(id) => ClosedArg::Prim(crate::PrimTy::Opaque(id)),
         ValTy::Composite(id) | ValTy::Func(id) | ValTy::Coll(id) => ClosedArg::Ref(id),
         ValTy::Cell | ValTy::CollKind(_) => {
             return Err(VerifyError::InstanceMalformed {
@@ -3274,7 +3354,8 @@ fn intrinsic_def(defs: &[TypeDef], k: crate::Intrinsic) -> Option<u32> {
 /// type's disposer is a declared native taking exactly one argument and returning `Unit` (infallible) or
 /// `Result<Unit, Error>` (fallible), as its declared fallibility says.
 /// Well-formedness of the parametric signatures (format v8), before any module is verified: one per native at most;
-/// fixed arity equal to the parameter count; leaves are primitives or the prelude `Error` (never a handle); patterns
+/// fixed arity equal to the parameter count; leaves are primitives, the prelude `Error` or a declared opaque value type
+/// (never a handle); patterns
 /// nest at most 4 deep; every type parameter is bound inside a collection parameter (so it never binds a bare argument
 /// such as a handle) and every one in the return occurs in a parameter (the return is derivable); `Option` and
 /// `Result` only in the return, and the error of a `Result` is the prelude `Error`.
@@ -3286,6 +3367,8 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
     // A bitset over every possible type-parameter index (`TParam` holds a `u8`): no allocation per signature, no cap.
     struct Seen {
         n: usize,
+        /// The number of value types the catalog declares (an opaque value leaf names one of them).
+        n_values: usize,
         bound_in_coll: [u64; 4],
         out_of_range: bool,
     }
@@ -3294,6 +3377,7 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
             return false;
         }
         match t {
+            NTy::Leaf(ValTy::Opaque(id)) => usize::from(*id) < seen.n_values,
             NTy::Leaf(v) => matches!(
                 v,
                 ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit | ValTy::Error
@@ -3325,6 +3409,7 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
         let n = ps.tparams.len();
         let mut seen = Seen {
             n,
+            n_values: natives.value_type_count(),
             bound_in_coll: [0; 4],
             out_of_range: false,
         };
@@ -3345,6 +3430,35 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
         if seen.out_of_range {
             return bad("a type parameter index is out of range");
         }
+    }
+    Ok(())
+}
+
+/// The catalog's opaque value types (format v13): one identity per type, none repeated; at most a `u16` id's worth;
+/// capabilities without reserved bits and only those the VM implements for opaque values (`Equatable`, `Printable`):
+/// declaring `Hashable` or `Comparable` would let the verifier accept a map key, set element or ordering the runtime
+/// cannot perform, so it is refused here, before any module-dependent work.
+fn check_value_types(natives: &NativeRegistry) -> Result<(), VerifyError> {
+    let bad = |what| Err(VerifyError::NativeCatalogMalformed { what });
+    if natives.value_type_ids.len() != natives.value_types.len() {
+        return bad("the identities do not list every value type");
+    }
+    if natives.value_types.len() > usize::from(u16::MAX) + 1 {
+        return bad("more value types than a u16 id can name");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(natives.value_type_ids.len());
+    if !natives
+        .value_type_ids
+        .iter()
+        .all(|id| seen.insert(id.name.as_str()))
+    {
+        return bad("two value types have the same identity name");
+    }
+    let supported = crate::CapabilityBits::EQUATABLE.union(crate::CapabilityBits::PRINTABLE);
+    if natives.value_types.iter().any(|c| !supported.contains(*c)) {
+        return bad(
+            "a value type declares a capability the VM does not implement for opaque values",
+        );
     }
     Ok(())
 }
@@ -3379,9 +3493,12 @@ fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
             what: "more handle types than a u16 id can name",
         });
     }
+    check_value_types(natives)?;
+    let n_values = natives.value_type_count();
     let leaf_ok = |v: ValTy| match v {
         ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit | ValTy::Error => true,
         ValTy::Handle(id) => usize::from(id) < n_handles,
+        ValTy::Opaque(id) => usize::from(id) < n_values,
         ValTy::Composite(_)
         | ValTy::Func(_)
         | ValTy::Coll(_)
@@ -6448,6 +6565,16 @@ fn check_reads_and_types<'m>(
                     if gen.is_abstract(&ft.sc, t) && !gen.caps_of(&mut ft.sc, t)?.contains(need) {
                         return Err(VerifyError::CapabilityNotAvailable {
                             what: "native argument of an abstract type lacks a required capability",
+                        });
+                    }
+                    // An opaque value has exactly its declared capabilities: an argument statically of an opaque value
+                    // type that does not declare the native's required capability is refused here (the run-time check
+                    // remains for values whose type was not proven).
+                    if matches!(t, VTy::C(ValTy::Opaque(_)))
+                        && !gen.caps_of(&mut ft.sc, t)?.contains(need)
+                    {
+                        return Err(VerifyError::CapabilityNotAvailable {
+                            what: "native argument of an opaque value type lacks a required capability",
                         });
                     }
                 }

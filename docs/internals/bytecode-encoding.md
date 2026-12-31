@@ -46,18 +46,23 @@ Opcodes `≥ 56` are `BadOpcode`.
 
 ```text
 imports := n_natives: u32, n_natives × (index: u32, name: u32 len + UTF-8, contract_version: u16)
-           n_handles: u32, n_handles × (handle: u16, name: u32 len + UTF-8, contract_version: u16)
+           n_types: u32,   n_types × (kind: u8, id: u16, name: u32 len + UTF-8, contract_version: u16)
 ```
 
 - A **native import** states, for a native index the module's `CallNative`/`CallNativeT` instructions use, the
   identity of the operation the module was compiled against: the catalog's qualified name and the contract version.
-  A **handle import** does the same for a catalog handle type the module relies on (one its cleanup instructions
-  dispose, or one the contract of an imported native names).
-- Decoding bounds: each count is checked against its supported ceiling (`MAX_NATIVE_IMPORTS`, `MAX_HANDLE_IMPORTS`,
-  both 2^16) before any entry is read, and the lists grow only with the bytes present; a name is at most
+- A **catalog-type import** does the same for a catalog type the module relies on. `kind` `0` is a **handle type**
+  (an opaque resource type: one the module's cleanup instructions dispose, or one the contract of an imported native
+  names); `kind` `1` is an **opaque value type** (one any type position of the module names, or one the contract of an
+  imported native names). Handle-type imports come first; any other kind byte, or a handle-type import after a
+  value-type import, is `MalformedImport`. Handle types and value types are numbered separately (each from 0).
+- **Opaque value leaf:** `TypeExpr` and closed-table argument tag `0x10` followed by a `u16` value-type id (3 bytes,
+  charged like a handle leaf). Tags `0x05`, `0x08` and `≥ 0x11` remain `UnknownTypeExprTag`.
+- Decoding bounds: each count is checked against its supported ceiling (`MAX_NATIVE_IMPORTS` 2^16,
+  `MAX_TYPE_IMPORTS` 2^17) before any entry is read, and the lists grow only with the bytes present; a name is at most
   `MAX_IMPORT_NAME_BYTES` (256) bytes, checked with the string limits (and charged to the aggregate string-byte budget)
   before its bytes are taken; invalid UTF-8 is `BadUtf8`.
-- Order and meaning are the verifier's: it requires both lists in strictly increasing order and binds every entry to
+- Order and meaning are the verifier's: it requires every list in strictly increasing order and binds every entry to
   the host registry's identities before any function is verified (`bytecode-verification.md`, *Native identity*).
 - An identity names a contract. It is **not** an authentication of the module: it does not prove where a module came
   from, that it is unmodified, or that its author is trusted.

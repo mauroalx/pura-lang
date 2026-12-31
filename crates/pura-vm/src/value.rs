@@ -62,6 +62,68 @@ pub(crate) enum HObj {
     Map(Vec<crate::collections::table::Table<crate::collections::table::MapEntry>>),
     /// A set: its body in a one-element vector.
     Set(Vec<crate::collections::table::Table<Value>>),
+    /// An opaque value of the native catalog's value type `ty`: immutable, built only by a native of that type, with no
+    /// handle or other object inside.
+    Opaque {
+        ty: OpaqueTy,
+        payload: OpaquePayload,
+    },
+}
+
+/// The type of an opaque value: its id in the run's catalog (the verifier's `ValTy::Opaque` identity) and its catalog
+/// key (whose definition declares the type's capabilities). Built only from a catalog, so the two always agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpaqueTy {
+    id: u16,
+    key: pura_natives::ValueType,
+    /// Aligns the type to 4 bytes, so the `HObj::Opaque` fields start at offset 4 like every other variant's and the
+    /// object's discriminant keeps its 4-byte encoding (a 2-aligned field at offset 2 narrowed it to 2 bytes, which
+    /// changed the code of every `match` on a heap object).
+    _align: [u32; 0],
+}
+
+impl OpaqueTy {
+    /// The type of value type `key` in `catalog`, or `None` when the catalog does not have it.
+    pub(crate) const fn in_catalog(
+        catalog: pura_natives::Catalog,
+        key: pura_natives::ValueType,
+    ) -> Option<OpaqueTy> {
+        match catalog.value_type_id(key) {
+            Some(id) => Some(OpaqueTy {
+                id,
+                key,
+                _align: [],
+            }),
+            None => None,
+        }
+    }
+
+    /// The value-type id in the run's catalog.
+    pub(crate) const fn id(self) -> u16 {
+        self.id
+    }
+
+    /// Whether the type declares capability `c` (its catalog definition; never inferred from a value).
+    pub(crate) const fn declares(self, c: pura_natives::Caps) -> bool {
+        self.key.def().caps.contains(c)
+    }
+}
+
+/// The payload of an opaque value: a closed set of representations (no type-erased payload), chosen by the native
+/// that builds the value. The value's type is the object's `ty`, never inferred from the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpaquePayload {
+    /// A text.
+    Text(Rc<str>),
+}
+
+impl OpaquePayload {
+    /// The bytes the payload retains (charged to the heap).
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            OpaquePayload::Text(s) => s.len() as u64,
+        }
+    }
 }
 
 impl Payload for HObj {
@@ -87,6 +149,7 @@ impl Payload for HObj {
             HObj::Set(b) => b
                 .first()
                 .map_or(0, crate::collections::table::Table::charge),
+            HObj::Opaque { payload, .. } => payload.bytes(),
         }
     }
     fn release_children(self, sink: &mut dyn FnMut(Handle)) {
@@ -97,7 +160,7 @@ impl Payload for HObj {
             }
         };
         match self {
-            HObj::Str(_) | HObj::Error(_) | HObj::OpenCell(_) => {}
+            HObj::Str(_) | HObj::Error(_) | HObj::OpenCell(_) | HObj::Opaque { .. } => {}
             HObj::Comp { fields, .. } => fields.into_iter().rev().for_each(&mut give),
             HObj::Closure { caps, .. } => caps.into_iter().rev().for_each(&mut give),
             HObj::Cell(v) => give(v),
@@ -252,6 +315,7 @@ impl Value {
                 HObj::List { .. } => ValTy::CollKind(pura_bytecode::CollCtor::List),
                 HObj::Map(_) => ValTy::CollKind(pura_bytecode::CollCtor::Map),
                 HObj::Set(_) => ValTy::CollKind(pura_bytecode::CollCtor::Set),
+                HObj::Opaque { ty, .. } => ValTy::Opaque(ty.id()),
             },
         })
     }
@@ -653,6 +717,22 @@ fn eq_pair<'h>(
             (HObj::Str(s), HObj::Str(t)) => {
                 budget.charge(s.len().min(t.len()) as u64)?;
                 Ok(s == t)
+            }
+            // Opaque values (declared `Equatable`, checked statically): equal when of the same type with equal
+            // payloads; a text payload is charged like a string.
+            (
+                HObj::Opaque {
+                    ty: ta,
+                    payload: pa,
+                },
+                HObj::Opaque {
+                    ty: tb,
+                    payload: pb,
+                },
+            ) => {
+                let (OpaquePayload::Text(s), OpaquePayload::Text(t)) = (pa, pb);
+                budget.charge(s.len().min(t.len()) as u64)?;
+                Ok(ta == tb && s == t)
             }
             (
                 HObj::Comp {

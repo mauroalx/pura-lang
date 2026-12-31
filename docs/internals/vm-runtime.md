@@ -397,8 +397,33 @@ conformance catalog carries test-only natives that demonstrate the composite for
 List<String>`, `test_lookup: (String, String) -> Result<Option<String>, Error>`, `test_half: Float -> Float`); they
 are not in the language catalog `pura run` uses.
 
+**Opaque types.** The catalog declares two kinds of opaque types. *Resource* types are the handle types (acquired,
+borrowed and disposed by the resource regime; no capability). *Value* types (`ValueType`) are immutable values with
+exactly the capabilities their definition declares — today `Equatable` and `Printable` can be declared; `Hashable` and
+`Comparable` are refused when the catalog crate is built because the VM does not hash or order opaque values yet. There
+is no "any opaque" shape: a signature names one value type, and two value types are distinct types in every layer. An
+opaque value is a heap object (`HObj::Opaque`) holding its type (the value-type id in the run's catalog together with the
+catalog key whose definition declares the capabilities) and a closed payload (`OpaquePayload::Text` today; no
+type-erased payload); it holds no handle and no other object. Natives build one only through typed constructors
+(`new_opaque`, or `Out::Opaque` in typed construction): the ordinary call's return check compares the object's type with
+the declared one, and typed construction refuses an opaque node of another type than the declared position's — both as
+`NativeReturnContract`. A native reading an opaque argument checks its type (`ArgumentContract` otherwise). `==` on a
+value type that declares `Equatable` compiles to `ValueEq` (equal when of the same type with equal payloads, a text
+payload charged like a string); printing renders a text payload like a string (unquoted at top level, quoted when
+nested) when the type declares `Printable`, and is refused with `NotPrintable` otherwise (the declaration decides, never
+the payload). The conformance catalog's test-only value types are `TestPath` (`Equatable`, `Printable`) and `TestTag`
+(no capability), with `test_glob: String -> Result<List<TestPath>, Error>`, `test_path`, `test_path_text` and
+`test_tag`.
+
+**Member owners.** A native member belongs to an owner type (`pura_natives::Owner`: a collection, `String`, a primitive,
+`Error`, `Option`, `Result`, an opaque value type or a handle type) and is found by `Catalog::member(owner, name)` /
+`Catalog::associated_of(owner, name)` / `Catalog::members(owner)`, which denote one native (its identity is imported like
+any other). Member syntax in programs reaches collection members only; the conformance catalog's `TestTag.text` is a
+member of a value type present in the table and not reachable from source. A native member of `Option` or `Result`
+cannot be declared yet (their values cannot be native parameters).
+
 **Typed construction of results.** A native whose result is composite describes it as a tree of plain Rust data
-(`Out`: scalars, strings, a new `Error`, lists, `None`/`Some`/`Ok`/`Err`) and the context builds the value against
+(`Out`: scalars, strings, a new `Error`, lists, `None`/`Some`/`Ok`/`Err`, opaque values) and the context builds the value against
 the call's declared return type, node by node: a list where the declared type is a `List` (each element built against
 its element type), a variant of the intrinsic `Option`/`Result` where the declared type is that instance (its payload
 built against the instantiated payload type), a string where it is `String`, and so on. The tree names no type, and

@@ -205,6 +205,21 @@ lists the identities it was compiled against (`BytecodeModule::imports`).
 - **Use requires import.** In the structural pass, a `CallNative`/`CallNativeT` whose index is not imported is refused
   at the instruction (`NativeNotImported`, after the range check), and so is a `CleanupPushDispose` of a handle type
   that is not imported.
+- **Opaque value types.** A registry may declare opaque value types (`NativeRegistry::with_value_types`): per value-type
+  id, its declared capabilities and its identity. The catalog check refuses lists of different lengths, a repeated
+  identity, and any capability other than `Equatable` and `Printable` (the VM compares and prints opaque values but does
+  not hash or order them, so a declaration of `Hashable` or `Comparable` is refused before any module is examined).
+  Value-type imports are bound like handle imports (`ValueTypeIdentityMismatch`, `ValueTypeImportUnbound`, strictly
+  increasing ids); every value type the contract of an imported native names must be imported, and — right after the
+  structural pre-pass has bounded every type expression's depth, before any capability is derived — so must every value
+  type that **any type position** of the module names (type definitions, closed entries, signatures, open tables, capture
+  slots, call type arguments): `ValueTypeNotImported`. An opaque value type has exactly the registry's capabilities in
+  every derivation (map keys, set elements, bounds, `ValueEq`, the capabilities of composites and collections over it);
+  an id the registry does not declare has none. A native argument statically of an opaque value type that lacks the
+  native's required capability (`print` needs `Printable`) is refused (`CapabilityNotAvailable`); a value whose type was
+  not proven (a merged register) keeps the run-time check, where printing an opaque value of a type that does not
+  declare `Printable` fails with `NotPrintable`. Like other concrete native arguments, an opaque argument of another
+  type than the native's parameter is a run-time obligation (the native refuses it).
 - **What is accepted.** A program that calls one operation rather than another of the same signature imports the one
   it calls and is accepted; what is refused is a module whose expected operation is not the one the registry binds at
   that index — another name, another contract version, or no native at all.

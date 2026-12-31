@@ -52,6 +52,12 @@ pub(crate) enum Out {
     Ok(Box<Out>),
     /// `Err(x)` of the declared intrinsic `Result`.
     Err(Box<Out>),
+    /// An opaque value of the value type with id `ty` in the run's catalog (the declared type at this position must be
+    /// exactly that value type: an opaque value of another type is refused).
+    Opaque {
+        ty: crate::value::OpaqueTy,
+        payload: crate::value::OpaquePayload,
+    },
 }
 
 impl Out {
@@ -65,6 +71,7 @@ impl Out {
             Out::Str(_) => ValTy::Str,
             Out::Error(_) => ValTy::Error,
             Out::List(_) => ValTy::CollKind(pura_bytecode::CollCtor::List),
+            Out::Opaque { ty, .. } => ValTy::Opaque(ty.id()),
             // A composite node has no type of its own: it is reported as the unit of the refusal.
             Out::None | Out::Some(_) | Out::Ok(_) | Out::Err(_) => ValTy::Unit,
         }
@@ -174,6 +181,9 @@ impl NativeCtx<'_> {
             (Out::Unit, ValTy::Unit) => Ok(Value::Unit),
             (Out::Str(s), ValTy::Str) => self.alloc(HObj::Str(s)),
             (Out::Error(m), ValTy::Error) => self.alloc(HObj::Error(Rc::new(ErrorObj::new(m)))),
+            (Out::Opaque { ty, payload }, ValTy::Opaque(w)) if ty.id() == w => {
+                self.alloc(HObj::Opaque { ty, payload })
+            }
             (Out::List(xs), ValTy::Coll(id)) => {
                 let elem = match self.instances.get(id as usize) {
                     Some(ClosedEntry::Coll(c)) if c.ctor == pura_bytecode::CollCtor::List => {

@@ -44,6 +44,13 @@ fn registry_lines(
             reg.handle_type(h as u16)
         ));
     }
+    for v in 0..reg.value_type_count() {
+        out.push_str(&format!(
+            "{label} value {v} id={} caps={:?}\n",
+            id(reg.value_type_identity(v as u16)),
+            reg.value_type_caps(v as u16)
+        ));
+    }
 }
 
 fn host_lines(out: &mut String, label: &str, host: &NativeHost) {
@@ -187,6 +194,10 @@ const CONFORMANCE_SITES: &[(&str, &str)] = &[
     ("test_split", "let p = test_split(\"a,b\")"),
     ("test_lookup", "let r = test_lookup(\"k=v\", \"k\")"),
     ("test_half", "let h = test_half(1.0)"),
+    ("test_glob", "let g = test_glob(\"a,b\")"),
+    ("test_path", "let p = test_path(\"a\")"),
+    ("test_path_text", "let t = test_path_text(test_path(\"a\"))"),
+    ("test_tag", "let t = test_tag(\"a\")"),
 ];
 
 fn site_lines(out: &mut String, label: &str, conformance: bool) {
@@ -215,6 +226,12 @@ fn leaf(catalog: pura_natives::Catalog, l: pura_natives::Leaf) -> String {
         L::Handle(h) => format!(
             "Handle({})",
             catalog.handle_id(h).expect("a handle type of the catalog")
+        ),
+        L::Value(v) => format!(
+            "Opaque({})",
+            catalog
+                .value_type_id(v)
+                .expect("a value type of the catalog")
         ),
     }
 }
@@ -280,6 +297,15 @@ fn sema_lines(out: &mut String, label: &str, conformance: bool) {
             d.fallible
         ));
     }
+    for (id, v) in catalog.value_types().enumerate() {
+        let d = v.def();
+        out.push_str(&format!(
+            "{label} value {id} {}@{} caps={}\n",
+            d.name,
+            d.contract_version,
+            d.caps.bits()
+        ));
+    }
 }
 
 fn render() -> String {
@@ -339,5 +365,5 @@ fn the_native_catalog_is_the_frozen_one() {
     }
     assert_eq!(frozen.lines().count(), now.lines().count());
     assert_eq!(frozen, now);
-    assert_eq!(frozen.lines().count(), 251);
+    assert_eq!(frozen.lines().count(), 282);
 }

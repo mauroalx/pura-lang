@@ -118,6 +118,21 @@
   The conformance catalog gains three test-only natives that exercise these forms (`test_split`, `test_lookup`,
   `test_half`), so the conformance catalog's collection natives move three indices up; the language catalog is
   unchanged. Contract versions are now part of the frozen catalog text, so changing one is an explicit change.
+- **Opaque value types.** The native catalog can declare opaque value types: immutable values whose capabilities are
+  exactly the ones declared (equality and printing today; declaring hashing or ordering is refused because the VM does
+  not hash or order opaque values yet). Each is a distinct type in the analyser, the verifier and the VM; there is no
+  "any opaque" type. Format 13 gains the opaque value leaf (`TypeExpr` and closed-argument tag `0x10` + `u16` id), and
+  its imports section now lists catalog types with a kind byte (handle types, then value types), so a module binds every
+  value type it names — in any type position or through an imported native's contract — by identity before it runs.
+  The verifier takes a value type's capabilities only from the registry; the VM checks an opaque value's type at every
+  native boundary and refuses to print a value whose type does not declare printing. The existing handle types are the
+  catalog's opaque resource types (unchanged). The conformance catalog gains test-only value types `TestPath` and
+  `TestTag` and natives `test_glob` (`String -> Result<List<TestPath>, Error>`), `test_path`, `test_path_text`,
+  `test_tag`, and the member `TestTag.text`, so its collection natives move five indices up; the language catalog is
+  unchanged.
+- Native members belong to an owner type (a collection, `String`, a primitive, `Error`, `Option`, `Result`, an opaque
+  value type or a handle type) and are found by owner and name in the catalog. Member syntax in programs still reaches
+  collection members only.
 
 ### Changed (bytecode format, EXPERIMENTAL)
 

@@ -1,8 +1,9 @@
 //! The declarative native catalog.
 //!
 //! This crate is the one place where a native function of the language is **declared**: its identity, its catalog
-//! name, how source code reaches it, its signature, its execution class and the handle types it works with. It has no
-//! dependency and knows nothing about the analyser's types, the bytecode's types or the VM's values. Every layer
+//! name, how source code reaches it (a free function, or a member of an [`Owner`] type), its signature, its execution
+//! class, and the catalog's opaque types: resource ([`HandleType`]) and value ([`ValueType`], with declared [`Caps`]). It
+//! has no dependency and knows nothing about the analyser's types, the bytecode's types or the VM's values. Every layer
 //! derives its own view from these declarations:
 //!
 //! * semantic analysis resolves free natives and collection members by name and types calls from the signatures;
@@ -81,8 +82,11 @@ pub enum Leaf {
     Unit,
     /// The prelude `Error`.
     Error,
-    /// A handle type of the catalog.
+    /// An opaque **resource** type of the catalog (a handle: acquired, borrowed and disposed; no capability).
     Handle(HandleType),
+    /// An opaque **value** type of the catalog: an immutable value whose capabilities are the ones its definition
+    /// declares, and nothing else.
+    Value(ValueType),
 }
 
 /// A type of a native contract, composed from leaves: the one vocabulary every native signature is written in.
@@ -193,20 +197,86 @@ impl Signature {
     }
 }
 
+/// The type that owns a native member: the receiver type of a method, or the type an associated function belongs to.
+///
+/// This is the catalog side of the member model: a member is found by `(owner, member name)`
+/// ([`Catalog::member`], [`Catalog::associated_of`], [`Catalog::members`]) and denotes one [`Native`], whose identity
+/// (catalog name `Owner.member` and contract version) a compiled module imports like any other native. Which owners a
+/// program can reach with member syntax is the analyser's decision, not this table's: today only collection members are
+/// reachable from source.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Owner {
+    /// A collection type (`List`, `Map`, `Set`).
+    Coll(Coll),
+    /// `String`.
+    Str,
+    Int,
+    Float,
+    Bool,
+    /// The prelude `Error`.
+    Error,
+    /// The prelude `Option`. A native member of it would take an `Option` receiver, which the signature rules do not
+    /// allow yet (`Option`/`Result` appear only in results); the owner exists so the member table can name it.
+    Option,
+    /// The prelude `Result` (same restriction as [`Owner::Option`]).
+    Result,
+    /// An opaque value type of the catalog.
+    Value(ValueType),
+    /// An opaque resource (handle) type of the catalog.
+    Handle(HandleType),
+}
+
+impl Owner {
+    /// The source name of the owner type: the prefix of its members' catalog names (`Owner.member`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Owner::Coll(c) => c.name(),
+            Owner::Str => "String",
+            Owner::Int => "Int",
+            Owner::Float => "Float",
+            Owner::Bool => "Bool",
+            Owner::Error => "Error",
+            Owner::Option => "Option",
+            Owner::Result => "Result",
+            Owner::Value(v) => v.def().name,
+            Owner::Handle(h) => h.def().name,
+        }
+    }
+
+    /// The group whose natives may be members of this owner, when the owner fixes one: the collection natives for a
+    /// collection, the type's own group for a catalog type; `None` for the primitives and prelude types (any group).
+    #[must_use]
+    pub const fn group(self) -> Option<Group> {
+        match self {
+            Owner::Coll(_) => Some(Group::Collections),
+            Owner::Value(v) => Some(v.def().group),
+            Owner::Handle(h) => Some(h.def().group),
+            Owner::Str
+            | Owner::Int
+            | Owner::Float
+            | Owner::Bool
+            | Owner::Error
+            | Owner::Option
+            | Owner::Result => None,
+        }
+    }
+}
+
 /// How source code reaches a native.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Surface {
     /// A free function, called by its catalog name.
     Function,
-    /// A member of a collection value, `receiver.member(args)`: the receiver is the first parameter. `keeps` says
-    /// that the member stores its arguments into the receiver (so an argument outlives the call).
+    /// A member of a value of the owner type, `receiver.member(args)`: the receiver is the first parameter. `keeps`
+    /// says that the member stores its arguments into the receiver (so an argument outlives the call).
     Method {
-        coll: Coll,
+        owner: Owner,
         member: &'static str,
         keeps: bool,
     },
-    /// An associated function of a collection type, `Coll::member(args)`.
-    Associated { coll: Coll, member: &'static str },
+    /// An associated function of the owner type, `Owner::member(args)`.
+    Associated { owner: Owner, member: &'static str },
 }
 
 /// What a native may do while it runs.
@@ -326,6 +396,90 @@ impl HandleType {
     }
 }
 
+/// The capabilities an opaque value type declares: what programs may do with its values beyond passing them around.
+/// They are part of the type's contract (a change is a contract change) and are never inferred from a value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Caps(u8);
+
+impl Caps {
+    /// No capability: the value can be stored, passed and returned, nothing else.
+    pub const NONE: Caps = Caps(0);
+    /// `==` and `!=`.
+    pub const EQ: Caps = Caps(1 << 0);
+    /// Map key and set element.
+    pub const HASH: Caps = Caps(1 << 1);
+    /// Ordering (`<`, `<=`, `>`, `>=`).
+    pub const ORD: Caps = Caps(1 << 2);
+    /// `print` and nested printing.
+    pub const PRINT: Caps = Caps(1 << 3);
+    /// The capabilities an opaque value type can declare today: the VM compares and prints opaque values, but does not
+    /// hash or order them yet, so a declaration of [`HASH`](Caps::HASH) or [`ORD`](Caps::ORD) is refused when this crate
+    /// is built (a capability the runtime cannot honour is never declared).
+    pub const SUPPORTED: Caps = Caps(Caps::EQ.0 | Caps::PRINT.0);
+
+    /// The union of two capability sets.
+    #[must_use]
+    pub const fn with(self, other: Caps) -> Caps {
+        Caps(self.0 | other.0)
+    }
+
+    /// Whether every capability of `other` is in this set.
+    #[must_use]
+    pub const fn contains(self, other: Caps) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The raw bits (`EQ` = 1, `HASH` = 2, `ORD` = 4, `PRINT` = 8).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+ordered_enum! {
+    /// An opaque value type of the catalog.
+    ValueType: u8 {
+        /// A test path: a text with equality and printing.
+        TestPath,
+        /// A test tag: a text with no capability at all.
+        TestTag,
+    }
+}
+
+/// The definition of one opaque value type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ValueTypeDef {
+    /// The source name of the type.
+    pub name: &'static str,
+    /// The group whose natives work with the type; a catalog has the type exactly when it has the group.
+    pub group: Group,
+    /// The declared capabilities (the only ones the type has).
+    pub caps: Caps,
+    /// The version of the type's contract (see [`NativeDef::contract_version`]); with the name, the type's identity.
+    pub contract_version: u16,
+}
+
+impl ValueType {
+    /// The definition of this value type.
+    #[must_use]
+    pub const fn def(self) -> ValueTypeDef {
+        match self {
+            ValueType::TestPath => ValueTypeDef {
+                name: "TestPath",
+                group: Group::TestShapes,
+                caps: Caps::EQ.with(Caps::PRINT),
+                contract_version: 1,
+            },
+            ValueType::TestTag => ValueTypeDef {
+                name: "TestTag",
+                group: Group::TestShapes,
+                caps: Caps::NONE,
+                contract_version: 1,
+            },
+        }
+    }
+}
+
 // ---- the table --------------------------------------------------------------------------------------------------
 
 /// Generates [`Native`], [`Native::ALL`] and the definitions from one list of rows, so the three cannot disagree.
@@ -334,15 +488,21 @@ macro_rules! natives {
     (@name method($coll:ident, $member:literal, $keeps:literal)) => {
         concat!(stringify!($coll), ".", $member)
     };
+    (@name value_method($ty:ident, $member:literal)) => {
+        concat!(stringify!($ty), ".", $member)
+    };
     (@name associated($coll:ident, $member:literal)) => {
         concat!(stringify!($coll), ".", $member)
     };
     (@surface function($name:literal)) => { Surface::Function };
     (@surface method($coll:ident, $member:literal, $keeps:literal)) => {
-        Surface::Method { coll: Coll::$coll, member: $member, keeps: $keeps }
+        Surface::Method { owner: Owner::Coll(Coll::$coll), member: $member, keeps: $keeps }
+    };
+    (@surface value_method($ty:ident, $member:literal)) => {
+        Surface::Method { owner: Owner::Value(ValueType::$ty), member: $member, keeps: false }
     };
     (@surface associated($coll:ident, $member:literal)) => {
-        Surface::Associated { coll: Coll::$coll, member: $member }
+        Surface::Associated { owner: Owner::Coll(Coll::$coll), member: $member }
     };
     ($( $key:ident : $group:ident, $class:ident, $kind:ident $args:tt, $sig:expr; )*) => {
         ordered_enum! {
@@ -389,6 +549,8 @@ const fn leaf(l: Leaf) -> Shape {
 }
 
 const FILE: Shape = leaf(Leaf::Handle(HandleType::TestFile));
+const PATH: Shape = leaf(Leaf::Value(ValueType::TestPath));
+const TAG: Shape = leaf(Leaf::Value(ValueType::TestTag));
 const LOCK: Shape = leaf(Leaf::Handle(HandleType::TestLock));
 
 /// Type parameters: one unbounded (`List<T>`), one hashable (`Set<T>`), a hashable key and a value (`Map<K, V>`).
@@ -411,6 +573,7 @@ const OPTION_T0: Shape = Shape::Option(&T0);
 const OPTION_T1: Shape = Shape::Option(&T1);
 const LIST_STR: Shape = Shape::Coll(Coll::List, &[STR]);
 const OPTION_STR: Shape = Shape::Option(&STR);
+const LIST_PATH: Shape = Shape::Coll(Coll::List, &[PATH]);
 
 natives! {
     // `print(...)`: any number of printable arguments.
@@ -456,6 +619,21 @@ natives! {
     // A `Float` leaf through the ordinary call: half of the argument.
     TestHalf: TestShapes, Leaf, function("test_half"),
         plain(&[FLOAT], FLOAT);
+    // `Result<List<TestPath>, Error>`: the comma-separated paths of a text (`Err` when the text is empty).
+    TestGlob: TestShapes, Leaf, function("test_glob"),
+        typed(&[], &[STR], Shape::Result(&LIST_PATH, &ERROR));
+    // An opaque value through the ordinary call: the path of a text, and the text of a path.
+    TestPathOf: TestShapes, Leaf, function("test_path"),
+        plain(&[STR], PATH);
+    TestPathText: TestShapes, Leaf, function("test_path_text"),
+        plain(&[PATH], STR);
+    // An opaque value type without capabilities: the tag of a text.
+    TestTagOf: TestShapes, Leaf, function("test_tag"),
+        plain(&[STR], TAG);
+    // A member of an opaque value type (`TestTag.text`): in the member table, not reachable from source (member
+    // syntax reaches collection members only).
+    TestTagText: TestShapes, Leaf, value_method(TestTag, "text"),
+        plain(&[TAG], STR);
 
     ListPush: Collections, Leaf, method(List, "push", true),
         typed(ANY, &[LIST, T0], UNIT);
@@ -772,6 +950,69 @@ impl Catalog {
         self.handle_types().find(|h| h.def().name == name)
     }
 
+    /// The opaque value types of this catalog, in id order.
+    pub fn value_types(self) -> impl Iterator<Item = ValueType> {
+        ValueType::ALL
+            .into_iter()
+            .filter(move |v| self.has(v.def().group))
+    }
+
+    /// The number of opaque value types of this catalog.
+    #[must_use]
+    pub const fn value_type_count(self) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < ValueType::COUNT {
+            if self.has(ValueType::ALL[i].def().group) {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// The id of `ty` in this catalog (its position among the catalog's value types), or `None` when the catalog does
+    /// not have it. Value types and handle types are numbered separately.
+    #[must_use]
+    pub const fn value_type_id(self, ty: ValueType) -> Option<u16> {
+        if !self.has(ty.def().group) {
+            return None;
+        }
+        let mut id = 0u16;
+        let mut i = 0;
+        while i < ty as usize {
+            if self.has(ValueType::ALL[i].def().group) {
+                id += 1;
+            }
+            i += 1;
+        }
+        Some(id)
+    }
+
+    /// The value type with this id, or `None`.
+    #[must_use]
+    pub const fn value_type_at(self, id: u16) -> Option<ValueType> {
+        let mut rest = id;
+        let mut i = 0;
+        while i < ValueType::COUNT {
+            let v = ValueType::ALL[i];
+            if self.has(v.def().group) {
+                if rest == 0 {
+                    return Some(v);
+                }
+                rest -= 1;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The value type with this source name, or `None`.
+    #[must_use]
+    pub fn value_type_named(self, name: &str) -> Option<ValueType> {
+        self.value_types().find(|v| v.def().name == name)
+    }
+
     /// The free function with this name, or `None`. Natives are examined in index order.
     #[must_use]
     pub fn function(self, name: &str) -> Option<Native> {
@@ -785,30 +1026,60 @@ impl Catalog {
             .filter(|n| matches!(n.def().surface, Surface::Function))
     }
 
-    /// The method `member` of `coll` and whether it keeps its arguments, or `None`. Natives are examined in index
-    /// order, so a method is found after as many comparisons as its position among the collection natives.
+    /// The method `member` of `coll` and whether it keeps its arguments, or `None` (the collection case of
+    /// [`member`](Catalog::member)).
     #[must_use]
     pub fn method(self, coll: Coll, member: &str) -> Option<(Native, bool)> {
-        self.group_natives(Group::Collections)
-            .iter()
+        self.member(Owner::Coll(coll), member)
+    }
+
+    /// The associated function `member` of `coll`, or `None` (the collection case of
+    /// [`associated_of`](Catalog::associated_of)).
+    #[must_use]
+    pub fn associated(self, coll: Coll, member: &str) -> Option<Native> {
+        self.associated_of(Owner::Coll(coll), member)
+    }
+
+    /// The natives that may be members of `owner`, in index order: the owner's group when it fixes one, every native of
+    /// the catalog otherwise.
+    fn owner_natives(self, owner: Owner) -> impl Iterator<Item = Native> {
+        let fixed = owner.group();
+        self.natives()
+            .filter(move |n| fixed.is_none_or(|g| n.def().group == g))
+    }
+
+    /// The method `member` of `owner` and whether it keeps its arguments, or `None`: the member table's lookup
+    /// `owner → member name → native identity`. Natives are examined in index order among the owner's candidates.
+    #[must_use]
+    pub fn member(self, owner: Owner, member: &str) -> Option<(Native, bool)> {
+        self.owner_natives(owner)
             .find_map(|n| match n.def().surface {
                 Surface::Method {
-                    coll: c,
+                    owner: o,
                     member: m,
                     keeps,
-                } if c == coll && m == member => Some((*n, keeps)),
+                } if o == owner && m == member => Some((n, keeps)),
                 _ => None,
             })
     }
 
-    /// The associated function `member` of `coll`, or `None`.
+    /// The associated function `member` of `owner`, or `None`.
     #[must_use]
-    pub fn associated(self, coll: Coll, member: &str) -> Option<Native> {
-        self.group_natives(Group::Collections)
-            .iter()
-            .copied()
-            .find(|n| {
-                matches!(n.def().surface, Surface::Associated { coll: c, member: m } if c == coll && m == member)
+    pub fn associated_of(self, owner: Owner, member: &str) -> Option<Native> {
+        self.owner_natives(owner).find(|n| {
+            matches!(n.def().surface, Surface::Associated { owner: o, member: m } if o == owner && m == member)
+        })
+    }
+
+    /// Every native member of `owner` in this catalog, in index order: `(native, member name, is a method)`.
+    pub fn members(self, owner: Owner) -> impl Iterator<Item = (Native, &'static str, bool)> {
+        self.owner_natives(owner)
+            .filter_map(move |n| match n.def().surface {
+                Surface::Method {
+                    owner: o, member, ..
+                } if o == owner => Some((n, member, true)),
+                Surface::Associated { owner: o, member } if o == owner => Some((n, member, false)),
+                _ => None,
             })
     }
 }
@@ -830,9 +1101,9 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// Whether `name` is `coll.member`.
-const fn is_member_name(name: &str, coll: Coll, member: &str) -> bool {
-    let (n, c, m) = (name.as_bytes(), coll.name().as_bytes(), member.as_bytes());
+/// Whether `name` is `owner.member`.
+const fn is_member_name(name: &str, owner: Owner, member: &str) -> bool {
+    let (n, c, m) = (name.as_bytes(), owner.name().as_bytes(), member.as_bytes());
     if n.len() != c.len() + 1 + m.len() || n[c.len()] != b'.' {
         return false;
     }
@@ -886,6 +1157,9 @@ const fn shape_ok(
     }
     match s {
         Shape::Leaf(Leaf::Handle(h)) => plain && h.def().group as u8 == group as u8,
+        // A value type is named only by natives of its own group (so a catalog that has the native has the type); it
+        // may appear anywhere a leaf may, collections included.
+        Shape::Leaf(Leaf::Value(v)) => v.def().group as u8 == group as u8,
         Shape::Leaf(_) => true,
         Shape::Param(i) => (*i as usize) < tparams,
         Shape::Coll(c, args) => {
@@ -930,6 +1204,21 @@ const fn is_receiver(s: &Shape, coll: Coll, tparams: usize) -> bool {
     }
 }
 
+/// Whether `s` is the leaf type of a non-collection `owner` (the receiver of its methods). `Option`/`Result` owners have
+/// no leaf receiver (they cannot appear in parameters), so no native can be their method yet.
+const fn is_owner_leaf(s: &Shape, owner: Owner) -> bool {
+    match (s, owner) {
+        (Shape::Leaf(Leaf::Str), Owner::Str)
+        | (Shape::Leaf(Leaf::Int), Owner::Int)
+        | (Shape::Leaf(Leaf::Float), Owner::Float)
+        | (Shape::Leaf(Leaf::Bool), Owner::Bool)
+        | (Shape::Leaf(Leaf::Error), Owner::Error) => true,
+        (Shape::Leaf(Leaf::Value(v)), Owner::Value(o)) => *v as u8 == o as u8,
+        (Shape::Leaf(Leaf::Handle(h)), Owner::Handle(o)) => *h as u8 == o as u8,
+        _ => false,
+    }
+}
+
 const fn is_handle(s: &Shape, h: HandleType) -> bool {
     matches!(s, Shape::Leaf(Leaf::Handle(x)) if *x as u8 == h as u8)
 }
@@ -958,9 +1247,12 @@ const _: () = {
         }
         match d.surface {
             Surface::Function => assert!(!has_dot(d.name)),
-            Surface::Method { coll, member, .. } | Surface::Associated { coll, member } => {
-                assert!(is_member_name(d.name, coll, member));
-                assert!(matches!(d.group, Group::Collections));
+            Surface::Method { owner, member, .. } | Surface::Associated { owner, member } => {
+                // The catalog name is `Owner.member`, and a member of an owner that fixes a group belongs to it.
+                assert!(is_member_name(d.name, owner, member));
+                if let Some(g) = owner.group() {
+                    assert!(d.group as u8 == g as u8);
+                }
             }
         }
         let sig = &d.signature;
@@ -987,9 +1279,17 @@ const _: () = {
             0
         ));
         if plain {
-            // A plain native is a free function, and the extra arguments of a variadic one are printable (the only
-            // bound the analyser reports for them).
-            assert!(matches!(d.surface, Surface::Function));
+            // A plain native is a free function or a member of a non-collection owner whose receiver is the owner's
+            // leaf type, and the extra arguments of a variadic one are printable (the only bound the analyser reports
+            // for them).
+            match d.surface {
+                Surface::Function => {}
+                Surface::Method { owner, .. } => {
+                    assert!(!matches!(owner, Owner::Coll(_)));
+                    assert!(!sig.params.is_empty() && is_owner_leaf(&sig.params[0], owner));
+                }
+                Surface::Associated { owner, .. } => assert!(!matches!(owner, Owner::Coll(_))),
+            }
             assert!(matches!(sig.rest, None | Some(Bound::Printable)));
         } else {
             // A typed native is not variadic.
@@ -998,13 +1298,16 @@ const _: () = {
                 // A free typed native has no type parameter: the analyser binds type parameters through a member's
                 // receiver only.
                 Surface::Function => assert!(sig.tparams.is_empty()),
-                // A method's receiver is its collection applied to the type parameters in order, so the receiver's
-                // type arguments are the signature's type arguments.
-                Surface::Method { coll, .. } => {
-                    assert!(
-                        !sig.params.is_empty()
-                            && is_receiver(&sig.params[0], coll, sig.tparams.len())
-                    );
+                // A collection method's receiver is its collection applied to the type parameters in order, so the
+                // receiver's type arguments are the signature's type arguments; another owner's receiver is its leaf.
+                Surface::Method { owner, .. } => {
+                    assert!(!sig.params.is_empty());
+                    match owner {
+                        Owner::Coll(coll) => {
+                            assert!(is_receiver(&sig.params[0], coll, sig.tparams.len()))
+                        }
+                        _ => assert!(is_owner_leaf(&sig.params[0], owner)),
+                    }
                 }
                 Surface::Associated { .. } => {}
             }
@@ -1046,7 +1349,33 @@ const _: () = {
         }
         h += 1;
     }
+    // Value types: one identity each, names unique among all catalog types, and only capabilities the runtime honours.
+    assert!(ValueType::COUNT <= u16::MAX as usize);
+    let mut v = 0;
+    while v < ValueType::COUNT {
+        let ty = ValueType::ALL[v];
+        assert!(ty as usize == v);
+        let def = ty.def();
+        assert!(def.contract_version >= 1);
+        assert!(value_caps_ok(def.caps));
+        let mut o = 0;
+        while o < v {
+            assert!(!str_eq(ValueType::ALL[o].def().name, def.name));
+            o += 1;
+        }
+        let mut h = 0;
+        while h < HandleType::COUNT {
+            assert!(!str_eq(HandleType::ALL[h].def().name, def.name));
+            h += 1;
+        }
+        v += 1;
+    }
 };
+
+/// Whether `caps` can be declared by an opaque value type: a subset of [`Caps::SUPPORTED`].
+const fn value_caps_ok(caps: Caps) -> bool {
+    Caps::SUPPORTED.contains(caps)
+}
 
 #[cfg(test)]
 mod tests;

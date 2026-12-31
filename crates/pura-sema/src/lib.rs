@@ -29,7 +29,7 @@ use pura_ast::{
     Pattern, Program, Stmt, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_natives::{Bound, Catalog, HandleType, Leaf, Native, Shape};
+use pura_natives::{Bound, Caps, Catalog, HandleType, Leaf, Native, Shape, ValueType};
 use pura_span::{SourceFile, Span};
 
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
@@ -410,6 +410,9 @@ pub enum Ty {
     /// no capability and is confined: it can only be acquired by a `using`, borrowed as a call argument whose
     /// parameter is exactly this type, and disposed by the runtime.
     Handle(u16),
+    /// An opaque **value** type of the native catalog (format v13), identified by its catalog value-type id. Its
+    /// capabilities are exactly the ones the catalog declares for it; two value types are distinct types.
+    Opaque(u16),
     Error,
 }
 
@@ -430,6 +433,7 @@ impl Ty {
             Ty::Func(_) | Ty::OpenFunc(_) => "function",
             Ty::ErrorValue => "Error",
             Ty::Handle(_) => "handle",
+            Ty::Opaque(_) => "opaque value",
             Ty::Error => "<error>",
         }
     }
@@ -2048,6 +2052,7 @@ impl Analyzer {
             let unknown = |s: &Shape| {
                 shape_any(s, &|l| match l {
                     Leaf::Handle(h) => self.catalog.handle_id(*h).is_none(),
+                    Leaf::Value(v) => self.catalog.value_type_id(*v).is_none(),
                     _ => false,
                 }) || shape_has_param(s)
             };
@@ -2087,7 +2092,36 @@ impl Analyzer {
             Leaf::Unit => Ty::Unit,
             Leaf::Error => Ty::ErrorValue,
             Leaf::Handle(h) => self.handle_ty(h),
+            Leaf::Value(v) => self.value_ty(v),
         }
+    }
+
+    /// The semantic type of opaque value type `v` of the active catalog; the error type when the catalog does not have
+    /// it (no registered native reaches it, see [`Analyzer::register_natives`]).
+    fn value_ty(&self, v: ValueType) -> Ty {
+        self.catalog.value_type_id(v).map_or(Ty::Error, Ty::Opaque)
+    }
+
+    /// The capabilities of opaque value type `id`: exactly the catalog's declaration (none for an id the catalog does
+    /// not have — fail closed).
+    fn opaque_caps(&self, id: u16) -> crate::identity::CapabilitySet {
+        use crate::identity::{Capability, CapabilitySet};
+        let Some(v) = self.catalog.value_type_at(id) else {
+            return CapabilitySet::EMPTY;
+        };
+        let caps = v.def().caps;
+        let mut out = Vec::with_capacity(4);
+        for (c, k) in [
+            (Caps::EQ, Capability::Equatable),
+            (Caps::HASH, Capability::Hashable),
+            (Caps::ORD, Capability::Comparable),
+            (Caps::PRINT, Capability::Printable),
+        ] {
+            if caps.contains(c) {
+                out.push(k);
+            }
+        }
+        CapabilitySet::from_slice(&out)
     }
 
     /// The prelude enum named `name` (`"Option"`/`"Result"`), when this program has it (it is absent when a top-level
@@ -2162,6 +2196,7 @@ impl Analyzer {
             | Ty::Enum(_)
             | Ty::Param(_)
             | Ty::ErrorValue
+            | Ty::Opaque(_)
             | Ty::Error => false,
         }
     }
@@ -4796,6 +4831,9 @@ impl Analyzer {
                 } else if let Some(h) = self.catalog.handle_type_named(other) {
                     // A handle type of the active native catalog (conformance only in A3).
                     self.handle_ty(h)
+                } else if let Some(v) = self.catalog.value_type_named(other) {
+                    // An opaque value type of the active native catalog (conformance only).
+                    self.value_ty(v)
                 } else {
                     if !self.name_failure(other, t.span, Ns::Type) {
                         self.error(
@@ -5599,6 +5637,8 @@ impl Analyzer {
                             Capability::Equatable,
                             Capability::Printable,
                         ]),
+                        // An opaque value type: exactly its declared capabilities, never derived.
+                        Ty::Opaque(v) => self.opaque_caps(v),
                         prim => primitive_capabilities(prim),
                     };
                     self.caps_memo.insert(ty, leaf);
@@ -7963,6 +8003,10 @@ impl Analyzer {
             Ty::Handle(h) => match self.catalog.handle_type_at(h) {
                 Some(d) => r.push(d.def().name),
                 None => r.push("handle"),
+            },
+            Ty::Opaque(v) => match self.catalog.value_type_at(v) {
+                Some(d) => r.push(d.def().name),
+                None => r.push("opaque value"),
             },
             other => r.push(other.name()),
         }

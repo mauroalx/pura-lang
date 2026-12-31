@@ -376,6 +376,7 @@ fn ty_name(t: ValTy) -> &'static str {
         ValTy::Cell => "cell",
         ValTy::Error => "Error",
         ValTy::Handle(_) => "handle",
+        ValTy::Opaque(_) => "opaque value",
         ValTy::Coll(_) | ValTy::CollKind(_) => "collection",
     }
 }

@@ -9,7 +9,7 @@ use pura_bytecode::{
     verify, BytecodeModule, ContractId, FunctionChunk, HandleTypeSig, Imports, Instr, NativeIdx,
     NativeRegistry, NativeSig, ParamSig, PrimTy, Reg, TypeExpr, ValTy, VerifyError,
 };
-use pura_natives::{Catalog, Native};
+use pura_natives::{Catalog, Group, Native};
 use pura_vm::{run, Limits, NativeHost, VmError};
 
 fn trivial_module() -> BytecodeModule {
@@ -58,10 +58,33 @@ fn registry(rows: Vec<Row>, handles: Vec<HandleTypeSig>) -> NativeRegistry {
         .take(handles.len())
         .map(|h| ContractId::new(h.def().name, h.def().contract_version))
         .collect();
+    // Value types are the catalog's (by position, like handle types): a catalog has them exactly when it has the shape
+    // test natives, which the rows' identities show (the alterations below change natives, not value types).
+    let has_shapes = ids.iter().any(|id: &ContractId| {
+        Catalog::CONFORMANCE
+            .natives()
+            .any(|n| n.name() == id.name && n.def().group == Group::TestShapes)
+    });
+    let values: Vec<_> = Catalog::CONFORMANCE
+        .value_types()
+        .filter(|_| has_shapes)
+        .collect();
+    let value_caps = (0..values.len())
+        .map(|i| {
+            NativeRegistry::of_catalog(Catalog::CONFORMANCE)
+                .value_type_caps(i as u16)
+                .expect("a conformance value type")
+        })
+        .collect();
+    let value_ids = values
+        .iter()
+        .map(|v| ContractId::new(v.def().name, v.def().contract_version))
+        .collect();
     NativeRegistry::from_parts(sigs, handles)
         .with_param_types(params)
         .with_param_sigs(psigs)
         .with_identities(ids, handle_ids)
+        .with_value_types(value_caps, value_ids)
 }
 
 /// How an altered registry is refused.

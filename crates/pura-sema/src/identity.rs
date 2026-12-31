@@ -370,6 +370,9 @@ pub fn primitive_capabilities(ty: Ty) -> CapabilitySet {
         // `Error` (A3) is printable only; a native handle provides no capability.
         Ty::ErrorValue => CapabilitySet::from_slice(&[Printable]),
         Ty::Handle(_) => CapabilitySet::EMPTY,
+        // An opaque value type's capabilities are its catalog declaration, which the analyser reads; this dictionary
+        // has no catalog, so it grants none (fail closed).
+        Ty::Opaque(_) => CapabilitySet::EMPTY,
         // Records, enums, generic instances and abstract type parameters are not primitives: their
         // capabilities come from structural derivation or declared bounds, not from this dictionary.
         Ty::Record(_)

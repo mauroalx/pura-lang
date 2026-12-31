@@ -21,7 +21,7 @@ use pura_bytecode::{CapabilityBits, NativeArity, NativeRet, NativeSig};
 use pura_bytecode::{ClosedArg, ClosedEntry, HandleTypeSig, NativeRegistry, TypeDef, ValTy};
 
 use crate::resources::{ErrorObj, Handle, HandleFault};
-use crate::value::{HObj, Heap, HeapError, Value};
+use crate::value::{HObj, Heap, HeapError, OpaquePayload, OpaqueTy, Value};
 
 /// Maximum nesting depth when formatting a composite value for `print` (resource limit). A value
 /// nested deeper than this yields a controlled [`NativeFailure::FormatLimitExceeded`], never a stack
@@ -132,7 +132,7 @@ pub(crate) use ctx::{
     member as coll_member, set_key_int as coll_set_key_int, Member as CollMember,
 };
 
-use pura_natives::{Catalog, HandleType, Native};
+use pura_natives::{Catalog, HandleType, Native, ValueType};
 
 /// The implementation of a native as a plain function.
 type NativeFn = fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
@@ -224,6 +224,11 @@ const fn implementation(native: Native) -> Binding {
         Native::TestSplit => Binding::Leaf(leaf_entries::TESTSPLIT),
         Native::TestLookup => Binding::Leaf(leaf_entries::TESTLOOKUP),
         Native::TestHalf => Binding::Leaf(leaf_entries::TESTHALF),
+        Native::TestGlob => Binding::Leaf(leaf_entries::TESTGLOB),
+        Native::TestPathOf => Binding::Leaf(leaf_entries::TESTPATHOF),
+        Native::TestPathText => Binding::Leaf(leaf_entries::TESTPATHTEXT),
+        Native::TestTagOf => Binding::Leaf(leaf_entries::TESTTAGOF),
+        Native::TestTagText => Binding::Leaf(leaf_entries::TESTTAGTEXT),
         Native::ListPush => Binding::Member(M::ListPush),
         Native::ListRemove => Binding::Leaf(leaf_entries::LISTREMOVE),
         Native::ListGet => Binding::Leaf(leaf_entries::LISTGET),
@@ -713,6 +718,81 @@ fn test_lookup(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, 
     ctx.build(out)
 }
 
+/// The id of a value type in the conformance catalog (the catalog that has the shape natives below). Every catalog that
+/// has these natives numbers the type the same way; a mismatch would be refused by the return check, never accepted.
+const fn conformance_value_type(v: ValueType) -> OpaqueTy {
+    match OpaqueTy::in_catalog(Catalog::CONFORMANCE, v) {
+        Some(t) => t,
+        None => panic!("the conformance catalog has the value types of its shape natives"),
+    }
+}
+const TEST_PATH: OpaqueTy = conformance_value_type(ValueType::TestPath);
+const TEST_TAG: OpaqueTy = conformance_value_type(ValueType::TestTag);
+
+/// The text of an opaque value argument of value type `ty` (any other value is an argument-contract failure).
+fn arg_opaque_text(
+    args: &[Value],
+    i: usize,
+    ty: OpaqueTy,
+    heap: &Heap,
+) -> Result<Rc<str>, NativeFailure> {
+    match args.get(i) {
+        Some(Value::Obj(h)) => match heap.get(h) {
+            Ok(HObj::Opaque {
+                ty: t,
+                payload: OpaquePayload::Text(s),
+            }) if *t == ty => Ok(Rc::clone(s)),
+            _ => Err(NativeFailure::ArgumentContract),
+        },
+        _ => Err(NativeFailure::ArgumentContract),
+    }
+}
+
+/// `test_glob(text: String) -> Result<List<TestPath>, Error>`: the comma-separated paths of `text` as opaque
+/// `TestPath` values, or `Err(error)` when `text` is empty; built by typed construction against the declared type.
+fn test_glob(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    use ctx::Out;
+    let text = arg_str(args, 0, ctx.view())?;
+    let out = if text.is_empty() {
+        Out::Err(Box::new(Out::Error(Rc::from("empty glob"))))
+    } else {
+        let paths = text
+            .split(',')
+            .map(|p| Out::Opaque {
+                ty: TEST_PATH,
+                payload: OpaquePayload::Text(Rc::from(p)),
+            })
+            .collect();
+        Out::Ok(Box::new(Out::List(paths)))
+    };
+    ctx.build(out)
+}
+
+/// `test_path(text: String) -> TestPath`: an opaque value through the ordinary native call.
+fn test_path_of(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_str(args, 0, ctx.view())?;
+    ctx.new_opaque(TEST_PATH, OpaquePayload::Text(text))
+}
+
+/// `test_path_text(p: TestPath) -> String`: the text of a path.
+fn test_path_text(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_opaque_text(args, 0, TEST_PATH, ctx.view())?;
+    ctx.new_str(text)
+}
+
+/// `test_tag(text: String) -> TestTag`: a value of an opaque type without capabilities.
+fn test_tag_of(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_str(args, 0, ctx.view())?;
+    ctx.new_opaque(TEST_TAG, OpaquePayload::Text(text))
+}
+
+/// `TestTag.text(t: TestTag) -> String`: a member of an opaque value type (in the member table; not reachable from
+/// source).
+fn test_tag_text(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_opaque_text(args, 0, TEST_TAG, ctx.view())?;
+    ctx.new_str(text)
+}
+
 /// `test_half(x: Float) -> Float`: a `Float` leaf through the ordinary native call.
 fn test_half(args: &[Value], _ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     match args.first() {
@@ -984,6 +1064,10 @@ fn format_top(
         Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
             HObj::Str(s) => buf.put(s), // top-level string: unquoted (M0)
+            // A top-level opaque value of a type that declares `Printable` renders its text unquoted, like a top-level
+            // string; one that does not is refused (a value whose static type was not proven reaches print through a
+            // merge; the declaration, never the value, decides).
+            HObj::Opaque { ty, payload } => put_opaque(*ty, payload, false, buf),
             // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget and,
             // under a finite step policy, its weight in steps, before it is rendered.
             HObj::Error(e) => {
@@ -993,6 +1077,29 @@ fn format_top(
             _ => format_nested(v, heap, type_defs, instances, 0, &mut work, buf),
         },
         _ => format_nested(v, heap, type_defs, instances, 0, &mut work, buf),
+    }
+}
+
+/// Renders an opaque value: its text, quoted when nested (like a string), when its type declares `Printable`; refused
+/// otherwise (the declaration, never the payload, decides). Kept out of line so the recursive formatter's frame does not
+/// grow with this rarely used case (the deepest accepted shapes must still run on the minimum supported stack).
+#[inline(never)]
+fn put_opaque(
+    ty: OpaqueTy,
+    payload: &OpaquePayload,
+    quoted: bool,
+    buf: &mut FmtBuf<'_>,
+) -> Result<(), NativeFailure> {
+    if !ty.declares(pura_natives::Caps::PRINT) {
+        return Err(NativeFailure::NotPrintable {
+            found: ValTy::Opaque(ty.id()),
+        });
+    }
+    let OpaquePayload::Text(s) = payload;
+    if quoted {
+        buf.put_quoted(s)
+    } else {
+        buf.put(s)
     }
 }
 
@@ -1266,6 +1373,9 @@ fn format_nested(
         }
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
             HObj::Str(s) => buf.put_quoted(s)?,
+            // A nested opaque value of a type that declares `Printable` renders like a nested string (quoted and
+            // escaped); one that does not is refused.
+            HObj::Opaque { ty, payload } => put_opaque(*ty, payload, true, buf)?,
             // A cell is never printed (verified); defensively, a controlled failure.
             HObj::Cell(_) | HObj::OpenCell(_) => {
                 return Err(NativeFailure::NotPrintable { found: ValTy::Cell })
@@ -3649,7 +3759,8 @@ mod leaf_entries {
     #[allow(unused_imports)]
     use super::{
         error_message, error_new, error_omitted_count, error_secondary, error_secondary_count,
-        test_half, test_lookup, test_split,
+        test_glob, test_half, test_lookup, test_path_of, test_path_text, test_split, test_tag_of,
+        test_tag_text,
     };
 
     /// A leaf native's entry point (constructed only by `leaf!`).
@@ -3690,4 +3801,92 @@ mod leaf_entries {
     leaf!(TESTSPLIT, test_split);
     leaf!(TESTLOOKUP, test_lookup);
     leaf!(TESTHALF, test_half);
+    leaf!(TESTGLOB, test_glob);
+    leaf!(TESTPATHOF, test_path_of);
+    leaf!(TESTPATHTEXT, test_path_text);
+    leaf!(TESTTAGOF, test_tag_of);
+    leaf!(TESTTAGTEXT, test_tag_text);
+}
+
+#[cfg(test)]
+mod opaque_arg_tests {
+    use super::*;
+
+    /// A native reads an opaque argument only as the value type it declares: a value of another opaque type, or a
+    /// string, is an argument-contract failure (a verified module cannot pass one; the check is the native's own).
+    #[test]
+    fn an_opaque_argument_is_read_only_as_its_declared_type() {
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let mk = |heap: &mut Heap, o: HObj| crate::value::alloc_or_release(heap, o).unwrap();
+        let path = mk(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_PATH,
+                payload: OpaquePayload::Text(Rc::from("p")),
+            },
+        );
+        let tag = mk(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_TAG,
+                payload: OpaquePayload::Text(Rc::from("t")),
+            },
+        );
+        let s = mk(&mut heap, HObj::Str(Rc::from("s")));
+        let args = [path, tag, s];
+        assert_eq!(
+            arg_opaque_text(&args, 0, TEST_PATH, &heap).as_deref(),
+            Ok("p")
+        );
+        assert_eq!(
+            arg_opaque_text(&args, 1, TEST_PATH, &heap),
+            Err(NativeFailure::ArgumentContract)
+        );
+        assert_eq!(
+            arg_opaque_text(&args, 2, TEST_PATH, &heap),
+            Err(NativeFailure::ArgumentContract)
+        );
+        assert_eq!(
+            arg_opaque_text(&args, 3, TEST_PATH, &heap),
+            Err(NativeFailure::ArgumentContract)
+        );
+        for v in args {
+            v.release(&mut heap);
+        }
+    }
+
+    /// Printing an opaque value is decided by its type's declaration: a `TestPath` (declares `Printable`) renders its
+    /// text, a `TestTag` (declares nothing) is refused even though its payload is a text.
+    #[test]
+    fn printing_an_opaque_value_follows_its_declaration() {
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let path = crate::value::alloc_or_release(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_PATH,
+                payload: OpaquePayload::Text(Rc::from("a/b")),
+            },
+        )
+        .unwrap();
+        let tag = crate::value::alloc_or_release(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_TAG,
+                payload: OpaquePayload::Text(Rc::from("t")),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            format_printable(&path, &heap, &[], &[]).as_deref(),
+            Ok("a/b")
+        );
+        assert_eq!(
+            format_printable(&tag, &heap, &[], &[]),
+            Err(NativeFailure::NotPrintable {
+                found: ValTy::Opaque(TEST_TAG.id())
+            })
+        );
+        path.release(&mut heap);
+        tag.release(&mut heap);
+    }
 }

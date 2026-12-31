@@ -34,7 +34,16 @@ const RESOURCES: [&str; 9] = [
     "test_lock_opt",
     "test_touch",
 ];
-const SHAPES: [&str; 3] = ["test_split", "test_lookup", "test_half"];
+const SHAPES: [&str; 8] = [
+    "test_split",
+    "test_lookup",
+    "test_half",
+    "test_glob",
+    "test_path",
+    "test_path_text",
+    "test_tag",
+    "TestTag.text",
+];
 const COLLECTIONS: [&str; 20] = [
     "List.push",
     "List.remove",
@@ -91,7 +100,7 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
         names(Catalog::CONFORMANCE.with_collections()),
         concat(&[&LANGUAGE, &RESOURCES, &SHAPES, &COLLECTIONS])
     );
-    assert_eq!(Native::COUNT, 38);
+    assert_eq!(Native::COUNT, 43);
     assert_eq!(
         Catalog::language(false),
         Catalog::STANDARD.with_collections()
@@ -102,12 +111,12 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
     );
 }
 
-/// The lengths: 0, 1, 6, 15 and each plus the 20 collection natives. No two catalogs have the same length, so a
+/// The lengths: 0, 1, 6, 23 and each plus the 20 collection natives. No two catalogs have the same length, so a
 /// registry built from one catalog is never equal to the registry of another.
 #[test]
 fn the_catalogs_have_distinct_lengths() {
     let lens: Vec<usize> = CATALOGS.iter().map(|c| c.len()).collect();
-    assert_eq!(lens, vec![0, 1, 6, 18, 20, 21, 26, 38]);
+    assert_eq!(lens, vec![0, 1, 6, 23, 20, 21, 26, 43]);
     for (i, a) in CATALOGS.iter().enumerate() {
         assert_eq!(a.is_empty(), a.natives().next().is_none());
         for b in &CATALOGS[i + 1..] {
@@ -155,9 +164,12 @@ fn the_indices_of_the_language_catalogs_are_the_established_ones() {
     assert_eq!(conformance.index_of(Native::TestTouch), Some(14));
     assert_eq!(conformance.index_of(Native::TestSplit), Some(15));
     assert_eq!(conformance.index_of(Native::TestHalf), Some(17));
-    assert_eq!(conformance.index_of(Native::ListPush), Some(18));
-    assert_eq!(conformance.index_of(Native::SetFrom), Some(34));
-    assert_eq!(conformance.index_of(Native::SetClone), Some(37));
+    assert_eq!(conformance.index_of(Native::TestGlob), Some(18));
+    assert_eq!(conformance.index_of(Native::TestTagOf), Some(21));
+    assert_eq!(conformance.index_of(Native::TestTagText), Some(22));
+    assert_eq!(conformance.index_of(Native::ListPush), Some(23));
+    assert_eq!(conformance.index_of(Native::SetFrom), Some(39));
+    assert_eq!(conformance.index_of(Native::SetClone), Some(42));
     assert_eq!(standard.index_of(Native::TestSplit), None);
     assert_eq!(Catalog::STANDARD.index_of(Native::ListPush), None);
     assert_eq!(
@@ -206,8 +218,15 @@ fn free_functions_resolve_by_name_only_in_a_catalog_that_has_them() {
     assert_eq!(all.function("push"), None);
     assert_eq!(all.function(""), None);
     assert_eq!(all.function("Print"), None);
+    assert_eq!(all.function("TestTag.text"), None);
+    assert_eq!(all.function("text"), None);
     let functions: Vec<&str> = all.functions().map(Native::name).collect();
-    assert_eq!(functions, concat(&[&LANGUAGE, &RESOURCES, &SHAPES]));
+    let free_shapes: Vec<&str> = SHAPES
+        .iter()
+        .copied()
+        .filter(|n| !n.contains('.'))
+        .collect();
+    assert_eq!(functions, concat(&[&LANGUAGE, &RESOURCES, &free_shapes]));
 }
 
 #[test]
@@ -267,16 +286,22 @@ fn every_member_resolves_to_itself() {
         match n.def().surface {
             Surface::Function => assert_eq!(c.function(n.name()), Some(n)),
             Surface::Method {
-                coll,
+                owner,
                 member,
                 keeps,
             } => {
-                assert_eq!(c.method(coll, member), Some((n, keeps)));
-                assert_eq!(n.name(), format!("{}.{member}", coll.name()));
+                assert_eq!(c.member(owner, member), Some((n, keeps)));
+                if let Owner::Coll(coll) = owner {
+                    assert_eq!(c.method(coll, member), Some((n, keeps)));
+                }
+                assert_eq!(n.name(), format!("{}.{member}", owner.name()));
             }
-            Surface::Associated { coll, member } => {
-                assert_eq!(c.associated(coll, member), Some(n));
-                assert_eq!(n.name(), format!("{}.{member}", coll.name()));
+            Surface::Associated { owner, member } => {
+                assert_eq!(c.associated_of(owner, member), Some(n));
+                if let Owner::Coll(coll) = owner {
+                    assert_eq!(c.associated(coll, member), Some(n));
+                }
+                assert_eq!(n.name(), format!("{}.{member}", owner.name()));
             }
         }
     }
@@ -508,4 +533,133 @@ fn malformed_shapes_are_refused_by_the_table_rules() {
     assert!(ok(&Shape::Option(&L3), 0, true, false, Group::TestShapes));
     assert!(!ok(&L5, 0, true, false, Group::TestShapes));
     assert!(!ok(&Shape::Option(&L4), 0, true, false, Group::TestShapes));
+}
+
+/// The opaque value types belong to the catalogs with the shape test natives, are numbered apart from handle types,
+/// and declare exactly their capabilities.
+#[test]
+fn the_value_types_belong_to_the_shape_catalogs_only() {
+    for c in CATALOGS {
+        let expected: Vec<ValueType> = if c.has(Group::TestShapes) {
+            vec![ValueType::TestPath, ValueType::TestTag]
+        } else {
+            vec![]
+        };
+        assert_eq!(c.value_types().collect::<Vec<_>>(), expected, "{c:?}");
+        assert_eq!(c.value_type_count(), expected.len());
+        for (id, v) in expected.iter().enumerate() {
+            let id = u16::try_from(id).unwrap();
+            assert_eq!(c.value_type_id(*v), Some(id));
+            assert_eq!(c.value_type_at(id), Some(*v));
+        }
+        assert_eq!(
+            c.value_type_at(u16::try_from(expected.len()).unwrap()),
+            None
+        );
+        assert_eq!(c.value_type_at(u16::MAX), None);
+        if expected.is_empty() {
+            assert_eq!(c.value_type_id(ValueType::TestPath), None);
+            assert_eq!(c.value_type_named("TestPath"), None);
+        }
+    }
+    let c = Catalog::CONFORMANCE;
+    // Value types and handle types have separate id spaces: both start at 0.
+    assert_eq!(c.value_type_id(ValueType::TestPath), Some(0));
+    assert_eq!(c.handle_id(HandleType::TestFile), Some(0));
+    assert_eq!(c.value_type_named("TestPath"), Some(ValueType::TestPath));
+    assert_eq!(c.value_type_named("TestFile"), None);
+    assert_eq!(c.handle_type_named("TestPath"), None);
+    let path = ValueType::TestPath.def();
+    assert!(path.caps.contains(Caps::EQ) && path.caps.contains(Caps::PRINT));
+    assert!(!path.caps.contains(Caps::HASH) && !path.caps.contains(Caps::ORD));
+    assert_eq!(ValueType::TestTag.def().caps, Caps::NONE);
+}
+
+/// Only capabilities the runtime honours can be declared; a value type is named only by natives of its group.
+#[test]
+fn value_type_declarations_are_checked_by_the_table_rules() {
+    assert!(value_caps_ok(Caps::NONE));
+    assert!(value_caps_ok(Caps::EQ));
+    assert!(value_caps_ok(Caps::EQ.with(Caps::PRINT)));
+    assert!(!value_caps_ok(Caps::HASH));
+    assert!(!value_caps_ok(Caps::ORD));
+    assert!(!value_caps_ok(Caps::EQ.with(Caps::HASH)));
+    const PATH: Shape = Shape::Leaf(Leaf::Value(ValueType::TestPath));
+    const LIST_PATH: Shape = Shape::Coll(Coll::List, &[PATH]);
+    // Allowed in plain and typed signatures, in collections and results, of its own group.
+    assert!(shape_ok(&PATH, 0, false, true, Group::TestShapes, 0));
+    assert!(shape_ok(&LIST_PATH, 0, true, false, Group::TestShapes, 0));
+    assert!(shape_ok(
+        &Shape::Result(&LIST_PATH, &Shape::Leaf(Leaf::Error)),
+        0,
+        true,
+        false,
+        Group::TestShapes,
+        0
+    ));
+    // Refused for a native of another group.
+    assert!(!shape_ok(&PATH, 0, false, true, Group::Errors, 0));
+    assert!(!shape_ok(&LIST_PATH, 0, true, false, Group::Collections, 0));
+}
+
+/// The member table: `owner -> member name -> native`, for collection and non-collection owners alike, scoped to the
+/// owner's group when it fixes one; a member of one owner is never found under another owner, as a free function, or
+/// in a catalog without its group.
+#[test]
+fn the_member_table_resolves_by_owner_and_name() {
+    let c = Catalog::language(true);
+    let tag = Owner::Value(ValueType::TestTag);
+    assert_eq!(c.member(tag, "text"), Some((Native::TestTagText, false)));
+    assert_eq!(c.member(Owner::Value(ValueType::TestPath), "text"), None);
+    assert_eq!(c.member(Owner::Str, "text"), None);
+    assert_eq!(c.associated_of(tag, "text"), None);
+    assert_eq!(Catalog::language(false).member(tag, "text"), None);
+    assert_eq!(
+        c.members(tag).collect::<Vec<_>>(),
+        vec![(Native::TestTagText, "text", true)]
+    );
+    assert_eq!(
+        c.member(Owner::Coll(Coll::List), "push"),
+        Some((Native::ListPush, true))
+    );
+    assert_eq!(
+        c.associated_of(Owner::Coll(Coll::Set), "from"),
+        Some(Native::SetFrom)
+    );
+    let list_members: Vec<&str> = c
+        .members(Owner::Coll(Coll::List))
+        .map(|(_, m, _)| m)
+        .collect();
+    assert_eq!(
+        list_members,
+        ["push", "remove", "get", "is_empty", "clear", "clone"]
+    );
+    for o in [
+        Owner::Str,
+        Owner::Int,
+        Owner::Float,
+        Owner::Bool,
+        Owner::Error,
+        Owner::Option,
+        Owner::Result,
+    ] {
+        assert_eq!(c.members(o).count(), 0, "{o:?}");
+        assert_eq!(o.group(), None);
+    }
+    assert_eq!(tag.name(), "TestTag");
+    assert_eq!(tag.group(), Some(Group::TestShapes));
+    assert_eq!(Owner::Coll(Coll::Map).group(), Some(Group::Collections));
+    assert_eq!(Owner::Handle(HandleType::TestFile).name(), "TestFile");
+    // Receivers: an owner's leaf, never an `Option`/`Result` (they cannot be parameters).
+    assert!(is_owner_leaf(&Shape::Leaf(Leaf::Str), Owner::Str));
+    assert!(!is_owner_leaf(&Shape::Leaf(Leaf::Str), Owner::Int));
+    assert!(is_owner_leaf(
+        &Shape::Leaf(Leaf::Value(ValueType::TestTag)),
+        tag
+    ));
+    assert!(!is_owner_leaf(
+        &Shape::Leaf(Leaf::Value(ValueType::TestPath)),
+        tag
+    ));
+    assert!(!is_owner_leaf(&Shape::Leaf(Leaf::Str), Owner::Option));
 }

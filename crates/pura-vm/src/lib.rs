@@ -72,6 +72,8 @@ mod metering_tests;
 #[cfg(test)]
 mod move_region_tests;
 #[cfg(test)]
+mod native_opaque_tests;
+#[cfg(test)]
 mod native_shape_tests;
 #[cfg(test)]
 mod ownership_paths_tests;

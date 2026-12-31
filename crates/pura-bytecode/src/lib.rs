@@ -64,8 +64,9 @@ pub(crate) fn test_imported<'m>(
 mod catalog;
 mod imports;
 pub use imports::{
-    ContractId, HandleImport, ImportError, Imports, NativeImport, MAX_HANDLE_IMPORTS,
-    MAX_IMPORT_NAME_BYTES, MAX_NATIVE_IMPORTS,
+    ContractId, HandleImport, ImportError, Imports, NativeImport, ValueTypeImport,
+    MAX_HANDLE_IMPORTS, MAX_IMPORT_NAME_BYTES, MAX_NATIVE_IMPORTS, MAX_TYPE_IMPORTS,
+    MAX_VALUE_TYPE_IMPORTS,
 };
 mod function_free;
 mod regmap;
@@ -995,6 +996,9 @@ pub enum PrimTy {
     /// An opaque native resource handle of the native catalog's handle type `id` (v6). Confined by the verifier
     /// to registers, native boundaries and disposal entries.
     Handle(u16),
+    /// An opaque **value** of the native catalog's value type `id` (format v13): immutable, with exactly the
+    /// capabilities the catalog declares for the type. Value types and handle types are numbered separately.
+    Opaque(u16),
 }
 
 impl PrimTy {
@@ -1010,6 +1014,8 @@ impl PrimTy {
             PrimTy::Error => 0x0A,
             // The wire form is this byte followed by the `u16` handle-type id (written by the encoder).
             PrimTy::Handle(_) => 0x0B,
+            // Followed by the `u16` value-type id (format v13).
+            PrimTy::Opaque(_) => 0x10,
         }
     }
 
@@ -1044,6 +1050,7 @@ impl PrimTy {
             PrimTy::Str => "String",
             PrimTy::Error => "Error",
             PrimTy::Handle(_) => "handle",
+            PrimTy::Opaque(_) => "opaque value",
         }
     }
 }
