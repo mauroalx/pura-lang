@@ -1,0 +1,31 @@
+// Float literal extremes: the largest finite literal is accepted, underflow keeps the nearest representable value
+// (a subnormal or zero), and constant folding agrees with run-time evaluation, including negation and overflow of
+// arithmetic to infinity.
+const MAX: Float = 1.7976931348623157e308
+const NEG_MAX: Float = -1.7976931348623157e308
+const TINY: Float = 5e-324
+const UNDER: Float = 1e-400
+const NEG_UNDER: Float = -1e-400
+const MAX_TIMES_TEN: Float = 1.7976931348623157e308 * 10.0
+const NEG_OF_MAX: Float = -MAX
+fn neg(x: Float) -> Float { return -x }
+fn times(x: Float, y: Float) -> Float { return x * y }
+fn main() {
+    let max = 1.7976931348623157e308
+    print(MAX == max)
+    print(NEG_MAX == neg(max))
+    print(NEG_OF_MAX == neg(max))
+    print(TINY == 5e-324)
+    print(TINY / 2.0)
+    print(UNDER)
+    print(NEG_UNDER)
+    print(1.0 / NEG_UNDER)
+    print(MAX_TIMES_TEN)
+    print(times(max, 10.0))
+    print(MAX_TIMES_TEN == times(max, 10.0))
+    print(-MAX_TIMES_TEN)
+    print(1.7976931348623158e308 == max)
+    print(2.2250738585072014e-308 > 0.0)
+    match 0.0 { 1e-400 => print("zero"), _ => print("not zero") }
+    match -0.0 { -1e-400 => print("negative zero"), _ => print("no") }
+}

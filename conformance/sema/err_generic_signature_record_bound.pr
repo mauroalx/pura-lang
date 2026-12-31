@@ -1,0 +1,5 @@
+// A record's declared bound applies to every use of the record in a signature: `U: Equatable` does not
+// provide the `Hashable` that `Keyed` requires.
+record Keyed<T: Hashable> { k: T }
+fn key<U: Equatable>(x: Keyed<U>) -> Int { return 1 }
+fn main() { print(1) }

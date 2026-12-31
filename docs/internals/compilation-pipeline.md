@@ -12,7 +12,7 @@ the **phase gating** that stops the pipeline on errors.
 
 | # | Phase | Crate | Input | Output | Diagnostics |
 |---|-------|-------|-------|--------|-------------|
-| 1 | Lexing | `pura-lexer` | UTF-8 source | tokens (ends with `Eof`) | `lexical:L0001..L0008` |
+| 1 | Lexing | `pura-lexer` | UTF-8 source | tokens (ends with `Eof`) | `lexical:L0001..L0009` |
 | 2 | Parsing | `pura-parser` | tokens | AST (`Program`, with `NodeId`) | `syntax:S0001..S0021` |
 | 3 | Semantic analysis | `pura-sema` | AST | `Analysis { diagnostics, model }` | `semantic:E0001..E0064` |
 | 4 | Lowering → bytecode | `pura-compile` | AST + `SemanticModel` | bytecode (then the evaluated inlining pass, [lowering-and-registers.md](lowering-and-registers.md#evaluated-inlining-experimental)) | IMPLEMENTED (M0.3) |

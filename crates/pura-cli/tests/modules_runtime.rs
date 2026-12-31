@@ -10,7 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pura_cli::{compile_path_to_bytecode, exit, run_path_with, RunArgs, RunOptions};
+use pura_cli::{
+    compile_path_to_bytecode, exit, run_path_with, ResourcePolicy, RunArgs, RunOptions,
+};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -72,6 +74,29 @@ fn run(t: &Tree, entry: &str) -> Run {
         path: t.path(entry).into(),
         ..RunArgs::default()
     })
+}
+
+/// [`run`] with the source limit raised to the resolver's own default (64 MiB): for tests whose subject needs a program
+/// larger than the command line's default source limit.
+fn run_large(t: &Tree, entry: &str) -> Run {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let options = RunOptions {
+        resources: ResourcePolicy {
+            max_source_bytes: 64 << 20,
+            ..ResourcePolicy::DEFAULT
+        },
+        ..RunOptions::default()
+    };
+    let args = RunArgs {
+        path: t.path(entry).into(),
+        ..RunArgs::default()
+    };
+    let code = run_path_with(&args, &mut out, &mut err, options);
+    Run {
+        code,
+        out: String::from_utf8_lossy(&out).into_owned(),
+        err: String::from_utf8_lossy(&err).into_owned(),
+    }
 }
 
 fn ok(r: &Run) -> &str {
@@ -1027,7 +1052,7 @@ fn long_names_reaching_many_importers_are_charged_or_shared_not_copied() {
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect();
     let t = Tree::new(&refs);
-    assert_eq!(ok(&run(&t, "main.pr")), "2\n");
+    assert_eq!(ok(&run_large(&t, "main.pr")), "2\n");
 
     let mut files: Vec<(String, String)> = vec![(
         "p.pr".to_string(),
@@ -1048,7 +1073,7 @@ fn long_names_reaching_many_importers_are_charged_or_shared_not_copied() {
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect();
     let t = Tree::new(&refs);
-    let r = run(&t, "main.pr");
+    let r = run_large(&t, "main.pr");
     assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
     assert!(
         r.err.contains("name-binding bytes"),

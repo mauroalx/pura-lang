@@ -6,6 +6,43 @@
 
 ## [Unreleased]
 
+### Added (lexer, EXPERIMENTAL)
+
+- Integer literals in hexadecimal (`0x`), octal (`0o`) and binary (`0b`); `_` digit separators in every numeric literal
+  (`1_000_000`, `0xDEAD_BEEF`, `6.022_140_76e23`); the `\u{...}` escape (a Unicode scalar value by its hexadecimal
+  code); raw strings (`r"..."`, `r#"..."#`) without escapes; and multi-line strings (`"""..."""`). A malformed
+  numeric literal is the new lexical error `L0009`. Radix literals follow the range rule of decimal literals (their value
+  is a magnitude, never a two's-complement pattern). None of these forms was valid before, so no existing program
+  changes meaning.
+
+### Fixed (generic function signatures)
+
+- A generic function's parameter and return types are now checked against the bounds of the generic types they apply
+  when the function is declared, whether or not it is ever called: `fn size<K>(s: Set<K>) -> Int` (a set element or
+  map key must be `Hashable`), `fn f<U: Equatable>(x: Keyed<U>)` with `record Keyed<T: Hashable>`, the same inside a
+  function type (`fn(Set<K>) -> Int`), a return type (`-> Option<Set<K>>`) or a nested application
+  (`Box<Pair<U, U>>`). Such a program is rejected with `semantic:E0031`, located on the offending type argument.
+  Before, the semantic analysis recorded these checks but never performed them, and the program was refused only by
+  the bytecode verifier, without a source location. The verifier's own check is unchanged.
+
+### Changed (`Float` literals)
+
+- A `Float` literal that rounds to infinity (`1e400`, `1.7976931348623159e308`) is now a lexical error
+  (`lexical:L0008`, located on the literal) instead of silently denoting `inf`; `-1e400` is rejected too, since the
+  sign is the unary minus. The largest finite value (`1.7976931348623157e308`) and literals that round down to it are
+  accepted. A literal below the smallest subnormal keeps its nearest representable value (a subnormal or `0.0`), as
+  before. `Float` arithmetic is unchanged: it can still produce infinities, identically in constant folding and at run
+  time.
+### Changed (command line, EXPERIMENTAL)
+
+- `pura run` now runs every program under finite, fixed resource limits instead of none: 384 MiB of object payload
+  bytes, 2^22 live objects, 1,024 active calls, 2^24 units of preparation work, 64 MiB of decoded program data and 4 MiB
+  of source for the whole program (previously 64 MiB of source, and no limit on the others). A program above a limit now
+  stops with the existing resource-limit error (exit status 1; `module:M0008` for the source size) followed by a
+  `help:` line naming the flag. New flags `--max-heap-bytes`, `--max-objects`, `--max-call-depth`, `--max-prepare-work`,
+  `--max-decoded-bytes` and `--max-source-bytes` change each limit; `unlimited` removes the first, second, fourth or
+  fifth. The defaults do not depend on the machine. The VM library's own defaults are unchanged.
+
 ### Changed (bytecode format, EXPERIMENTAL)
 
 - The bytecode format is now **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be

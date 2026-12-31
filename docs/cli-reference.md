@@ -5,7 +5,7 @@
 ## `pura run`
 
 ```
-pura run <file.pr> [--package-root DIR] [--root ALIAS=DIR]... [--max-steps N]
+pura run <file.pr> [--package-root DIR] [--root ALIAS=DIR]... [--max-steps N] [LIMIT FLAGS]
 ```
 
 Compiles the program whose **entry file** is `<file.pr>` — together with every module it imports — to verified
@@ -18,6 +18,12 @@ bytecode and runs it. There is no separate compile step. Program output goes to 
 | `--package-root DIR` | the application package root, against which absolute imports (`geo.shapes`) resolve. Default: the entry file's directory. The entry file must be inside it |
 | `--root ALIAS=DIR` | adds a library package rooted at `DIR`, imported from the application as `@ALIAS.path`. `ALIAS` is lowercase (`[a-z][a-z0-9_]*`, at most 64 bytes) and not `std`; may be repeated with different aliases |
 | `--max-steps N` | runs the program under a **finite step budget** of `N` execution steps (decimal, `0` to `4611686018427387904` = 2^62); see *Execution policy* below. At most once. Without it there is no limit on the number of instructions |
+| `--max-heap-bytes SIZE` | object payload bytes the program may hold at once (default 384 MiB); `unlimited` removes the limit. See *Resource limits* below |
+| `--max-objects N` | live objects (default 4,194,304 = 2^22); `unlimited` removes the limit |
+| `--max-call-depth N` | active calls (default 1,024; `0` to 4,194,304) |
+| `--max-prepare-work N` | work done on the program before its first instruction (default 16,777,216 = 2^24 units); `unlimited` removes the limit |
+| `--max-decoded-bytes SIZE` | per-run decoded program data (default 64 MiB); `unlimited` removes the limit |
+| `--max-source-bytes SIZE` | bytes of all source files of the program together, which also bounds one file (default 4 MiB; `1` to 256 MiB) |
 
 Options may appear before or after the entry file. Paths are taken as given (they need not be valid UTF-8); an alias
 must be valid UTF-8.
@@ -56,6 +62,36 @@ wall-clock time or memory. The number of steps a program takes is a property of 
 a compiler that generates fewer instructions (for example by writing a result directly where a copy was needed, or by
 inlining a small function instead of calling it) makes the same program take fewer steps.
 
+## Resource limits
+
+Every program runs under **finite, fixed** resource limits, so a runaway program (one that keeps growing a collection,
+recursing or allocating) stops with a controlled error instead of exhausting the machine's memory. The defaults are the
+same on every machine: they do not depend on how much memory it has. Each can be changed with its flag; `unlimited`
+(where accepted) removes the limit deliberately, and with it the protection.
+
+| Limit | Default | Error when exceeded (exit status 1) |
+|---|---|---|
+| object payload bytes (`--max-heap-bytes`) | 384 MiB | `object payload bytes exceeded the limit of N` |
+| live objects (`--max-objects`) | 2^22 | `live objects exceeded the limit of N` |
+| active calls (`--max-call-depth`) | 1,024 | `call depth exceeded the limit of N` |
+| preparation work (`--max-prepare-work`) | 2^24 units | `program preparation exceeded the limit of N work units` |
+| decoded program data (`--max-decoded-bytes`) | 64 MiB | `decoded program data exceeded the limit of N bytes` |
+| source of the whole program (`--max-source-bytes`) | 4 MiB | `module:M0008` (exit status 2, or 66 when the entry file itself is too large) |
+
+After a limit error, a `help:` line names the flag that sets the limit. `SIZE` is a decimal number of bytes, optionally
+followed by `KiB`, `MiB` or `GiB` (powers of 1,024): `--max-heap-bytes 2GiB`. A malformed or out-of-range value, or a
+flag given twice, is a usage error (exit status 64).
+
+These are **logical** limits, not a bound on the memory the process uses. Object payload bytes are counted by
+allocated capacity, but the memory of each object's bookkeeping, of the allocator, of the interpreter itself and of
+compilation is outside them. With the defaults, programs measured on a 64-bit Linux machine stayed below about 620 MiB of
+resident memory at the point of refusal (the largest when a program fills the object limit with small objects and the
+byte limit at once); compilation of a program at the source limit needs, by the measured ratios below, up to about
+430 MiB. The source limit exists for
+that reason: compilation needs memory roughly proportional to the source (about 40 to 110 bytes per source byte,
+depending on its shape) before any other limit applies. The library behind the command line keeps its own defaults,
+which refuse no program on memory grounds; a program embedding the VM chooses its own limits.
+
 ## Warnings
 
 Warnings never prevent a program from running. At most 50 warnings (half of the compilation's diagnostic budget of
@@ -71,7 +107,7 @@ run.
 | `0` | success |
 | `1` | runtime failure: a panic, a resource-limit termination in the VM, or an exhausted `--max-steps` budget (`R0001`) |
 | `2` | compile failure: lexical, syntax, module resolution (`module:M…`), semantic, constant evaluation, lowering or verification |
-| `64` | usage error (wrong arguments, malformed `--root`, invalid or repeated `--max-steps`) |
+| `64` | usage error (wrong arguments, malformed `--root`, invalid or repeated `--max-steps` or limit flag) |
 | `66` | input error: the entry file or a root could not be read (see below) |
 | `74` | program output could not be written (flush failure) |
 

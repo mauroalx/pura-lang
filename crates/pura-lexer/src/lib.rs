@@ -200,8 +200,12 @@ impl<'a> Lexer<'a> {
             };
             let tok = if c.is_ascii_digit() {
                 self.lex_number()
+            } else if c == 'r' && self.raw_string_ahead() {
+                self.lex_raw_string()
             } else if c == '_' || c.is_ascii_alphabetic() {
                 self.lex_ident_or_keyword()
+            } else if self.src[self.i..].starts_with("\"\"\"") {
+                self.lex_multiline_string()
             } else if c == '"' {
                 self.lex_string()
             } else {
@@ -242,39 +246,112 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Consumes the digits of a numeric literal in `radix`, with `_` separators, appending the digits (without the
+    /// separators) to `out`. Returns whether every separator stands between two digits (no leading, trailing or
+    /// doubled `_`) and, with `alnum_tail`, the first ASCII alphanumeric character that follows and is not a digit of
+    /// `radix` (such characters are consumed as part of the literal, so `0x1G` is one malformed literal).
+    fn scan_digits(
+        &mut self,
+        radix: u32,
+        out: &mut String,
+        alnum_tail: bool,
+    ) -> (bool, Option<char>) {
+        let mut separators_ok = true;
+        let mut after_digit = false;
+        let mut bad = None;
+        loop {
+            match self.peek() {
+                Some('_') => {
+                    self.bump();
+                    let digit_follows = matches!(self.peek(), Some(c) if c.is_digit(radix));
+                    separators_ok &= after_digit && digit_follows;
+                    after_digit = false;
+                }
+                Some(c) if c.is_digit(radix) => {
+                    out.push(c);
+                    self.bump();
+                    after_digit = true;
+                }
+                Some(c) if alnum_tail && c.is_ascii_alphanumeric() => {
+                    bad.get_or_insert(c);
+                    self.bump();
+                    after_digit = true;
+                }
+                _ => break,
+            }
+        }
+        (separators_ok, bad)
+    }
+
     fn lex_number(&mut self) -> Option<TokenKind> {
         let start = self.offset();
-        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-            self.bump();
+        if self.peek() == Some('0') {
+            let radix = match self.peek2() {
+                Some('x') => 16,
+                Some('o') => 8,
+                Some('b') => 2,
+                _ => 0,
+            };
+            if radix != 0 {
+                return Some(self.lex_radix_int(start, radix));
+            }
         }
+        let mut digits = String::new();
+        let (mut separators_ok, _) = self.scan_digits(10, &mut digits, false);
         let mut is_float = false;
         // fraction: '.' followed by a digit
         if self.peek() == Some('.') && matches!(self.peek2(), Some(d) if d.is_ascii_digit()) {
             is_float = true;
             self.bump(); // '.'
-            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                self.bump();
-            }
+            digits.push('.');
+            separators_ok &= self.scan_digits(10, &mut digits, false).0;
         }
         // exponent
         if matches!(self.peek(), Some('e' | 'E')) {
             is_float = true;
             self.bump();
-            if matches!(self.peek(), Some('+' | '-')) {
+            digits.push('e');
+            if let Some(sign @ ('+' | '-')) = self.peek() {
                 self.bump();
+                digits.push(sign);
             }
             if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
                 let span = Span::new(start, self.offset());
                 self.error("L0007", "numeric exponent without digits", span);
             }
-            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                self.bump();
-            }
+            separators_ok &= self.scan_digits(10, &mut digits, false).0;
         }
         let end = self.offset();
-        let text = &self.src[start as usize..end as usize];
+        let source_text = &self.src[start as usize..end as usize];
+        if !separators_ok {
+            self.error(
+                "L0009",
+                format!("misplaced digit separator in `{source_text}`: `_` must stand between two digits"),
+                Span::new(start, end),
+            );
+            return Some(if is_float {
+                TokenKind::Float(0.0)
+            } else {
+                TokenKind::Int(0)
+            });
+        }
+        let text = digits.as_str();
         if is_float {
+            // The literal's value is the nearest binary64 (round-half-to-even). A value that rounds to infinity is not
+            // a valid `Float` literal (the largest finite value, about 1.7976931348623157e308, is accepted); a value
+            // below the smallest subnormal rounds to a subnormal or to zero, which are ordinary representable values.
+            // The sign is not part of the literal (`-1e400` is the negation of `1e400`), so one check covers both.
             match text.parse::<f64>() {
+                Ok(v) if v.is_infinite() => {
+                    self.error(
+                        "L0008",
+                        format!(
+                            "float literal out of range for Float (f64): {source_text} rounds to infinity"
+                        ),
+                        Span::new(start, end),
+                    );
+                    Some(TokenKind::Float(0.0))
+                }
                 Ok(v) => Some(TokenKind::Float(v)),
                 Err(_) => {
                     self.error("L0008", "invalid float literal", Span::new(start, end));
@@ -282,22 +359,74 @@ impl<'a> Lexer<'a> {
                 }
             }
         } else {
-            // Parse by MAGNITUDE (u64): the sign decision (incl. i64::MIN) is the parser's,
-            // separating the unary minus from the literal (T-B/T-C).
-            const I64_MIN_MAG: u64 = (i64::MAX as u64) + 1; // 9223372036854775808
-            match text.parse::<u64>() {
-                Ok(v) if v <= i64::MAX as u64 => Some(TokenKind::Int(v as i64)),
-                Ok(v) if v == I64_MIN_MAG => Some(TokenKind::IntMinMag),
-                _ => {
-                    self.error(
-                        "L0004",
-                        format!("integer literal out of range for Int (i64): {text}"),
-                        Span::new(start, end),
-                    );
-                    Some(TokenKind::Int(0))
-                }
+            Some(self.int_from_magnitude(
+                text.parse::<u64>().ok(),
+                source_text,
+                Span::new(start, end),
+            ))
+        }
+    }
+
+    /// The token of an integer literal whose magnitude is `magnitude` (`None` when it does not fit in `u64`). The
+    /// magnitude is checked against the range of `Int`: the sign decision (including `i64::MIN`) is the parser's, which
+    /// keeps the unary minus apart from the literal.
+    fn int_from_magnitude(
+        &mut self,
+        magnitude: Option<u64>,
+        source_text: &str,
+        span: Span,
+    ) -> TokenKind {
+        const I64_MIN_MAG: u64 = (i64::MAX as u64) + 1; // 9223372036854775808
+        match magnitude {
+            Some(v) if v <= i64::MAX as u64 => TokenKind::Int(v as i64),
+            Some(v) if v == I64_MIN_MAG => TokenKind::IntMinMag,
+            _ => {
+                self.error(
+                    "L0004",
+                    format!("integer literal out of range for Int (i64): {source_text}"),
+                    span,
+                );
+                TokenKind::Int(0)
             }
         }
+    }
+
+    /// An integer literal with a radix prefix: `0x` (hexadecimal, digits `0-9`, `a-f`, `A-F`), `0o` (octal) or `0b`
+    /// (binary), with `_` separators between digits. Its value is a magnitude like a decimal literal's: it must fit in
+    /// `Int` (`0x8000_0000_0000_0000` only as the operand of a unary minus), and is never reinterpreted as a negative
+    /// two's-complement bit pattern.
+    fn lex_radix_int(&mut self, start: u32, radix: u32) -> TokenKind {
+        self.bump(); // '0'
+        self.bump(); // radix letter
+        let mut digits = String::new();
+        let (separators_ok, bad) = self.scan_digits(radix, &mut digits, true);
+        let end = self.offset();
+        let span = Span::new(start, end);
+        let source_text = &self.src[start as usize..end as usize];
+        let name = match radix {
+            16 => "hexadecimal",
+            8 => "octal",
+            _ => "binary",
+        };
+        let problem = if let Some(c) = bad {
+            Some(format!(
+                "invalid digit `{c}` in {name} literal `{source_text}`"
+            ))
+        } else if digits.is_empty() {
+            Some(format!("{name} literal `{source_text}` has no digits"))
+        } else if !separators_ok {
+            Some(format!(
+                "misplaced digit separator in `{source_text}`: `_` must stand between two digits"
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            self.error("L0009", message, span);
+            return TokenKind::Int(0);
+        }
+        let magnitude = u64::from_str_radix(&digits, radix).ok();
+        self.int_from_magnitude(magnitude, source_text, span)
     }
 
     fn lex_ident_or_keyword(&mut self) -> Option<TokenKind> {
@@ -335,6 +464,86 @@ impl<'a> Lexer<'a> {
         Some(kind)
     }
 
+    /// Records a string literal's value and returns its token.
+    fn push_string(&mut self, value: String) -> TokenKind {
+        // A literal takes at least its two quotes and offsets fit in `u32`, so there are fewer than 2^31 literals and
+        // the index always fits.
+        let index = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
+        self.strings.push(value);
+        TokenKind::Str(index)
+    }
+
+    /// One escape sequence of a (non-raw) string literal, at a `\`: `\n`, `\t`, `\r`, `\\`, `\"`, `\0`, or `\u{H…}`
+    /// with 1 to 6 hexadecimal digits naming a Unicode scalar value (not a surrogate, at most `10FFFF`). An invalid
+    /// escape is `L0003` and contributes nothing to the value.
+    fn lex_escape(&mut self, value: &mut String) {
+        let esc_start = self.offset();
+        self.bump(); // '\'
+        let simple = match self.peek() {
+            Some('n') => Some('\n'),
+            Some('t') => Some('\t'),
+            Some('r') => Some('\r'),
+            Some('\\') => Some('\\'),
+            Some('"') => Some('"'),
+            Some('0') => Some('\0'),
+            _ => None,
+        };
+        if let Some(c) = simple {
+            value.push(c);
+            self.bump();
+            return;
+        }
+        if self.peek() == Some('u') {
+            self.bump(); // 'u'
+            let mut code: u32 = 0;
+            let mut count = 0usize;
+            let mut closed = false;
+            if self.peek() == Some('{') {
+                self.bump();
+                while let Some(c) = self.peek() {
+                    if c == '}' {
+                        self.bump();
+                        closed = true;
+                        break;
+                    }
+                    let Some(d) = c.to_digit(16) else { break };
+                    if count < 6 {
+                        code = code * 16 + d;
+                    }
+                    count += 1;
+                    self.bump();
+                }
+            }
+            let span = Span::new(esc_start, self.offset());
+            if !closed || count == 0 || count > 6 {
+                self.error(
+                    "L0003",
+                    "invalid Unicode escape: `\\u{...}` takes 1 to 6 hexadecimal digits between braces",
+                    span,
+                );
+            } else if let Some(c) = char::from_u32(code) {
+                value.push(c);
+            } else {
+                self.error(
+                    "L0003",
+                    format!("invalid Unicode escape: U+{code:X} is not a Unicode scalar value"),
+                    span,
+                );
+            }
+            return;
+        }
+        let other = self.peek();
+        let end = other.map_or(self.offset(), |c| self.offset() + c.len_utf8() as u32);
+        self.error(
+            "L0003",
+            "invalid escape sequence",
+            Span::new(esc_start, end),
+        );
+        if other.is_some() {
+            self.bump();
+        }
+    }
+
     fn lex_string(&mut self) -> Option<TokenKind> {
         let start = self.offset();
         self.bump(); // opening quote
@@ -351,55 +560,109 @@ impl<'a> Lexer<'a> {
                 }
                 Some('"') => {
                     self.bump();
-                    // A literal takes at least its two quotes and offsets fit in `u32`, so there are fewer than
-                    // 2^31 literals and the index always fits.
-                    let index = u32::try_from(self.strings.len()).unwrap_or(u32::MAX);
-                    self.strings.push(value);
-                    return Some(TokenKind::Str(index));
+                    return Some(self.push_string(value));
                 }
-                Some('\\') => {
-                    let esc_start = self.offset();
-                    self.bump(); // '\'
-                    match self.peek() {
-                        Some('n') => {
-                            value.push('\n');
-                            self.bump();
-                        }
-                        Some('t') => {
-                            value.push('\t');
-                            self.bump();
-                        }
-                        Some('r') => {
-                            value.push('\r');
-                            self.bump();
-                        }
-                        Some('\\') => {
-                            value.push('\\');
-                            self.bump();
-                        }
-                        Some('"') => {
-                            value.push('"');
-                            self.bump();
-                        }
-                        Some('0') => {
-                            value.push('\0');
-                            self.bump();
-                        }
-                        other => {
-                            let end = other.map_or(self.offset(), |_| self.offset() + 1);
-                            self.error(
-                                "L0003",
-                                "invalid escape sequence",
-                                Span::new(esc_start, end),
-                            );
-                            if other.is_some() {
-                                self.bump();
-                            }
-                        }
-                    }
-                }
+                Some('\\') => self.lex_escape(&mut value),
                 Some(c) => {
                     value.push(c);
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// A multi-line string literal: `"""`, then any characters (newlines included) and the escapes of an ordinary
+    /// string, then `"""`. A line break directly after the opening delimiter is not part of the value; nothing else is
+    /// removed (no indentation stripping). The first `"""` closes the literal.
+    fn lex_multiline_string(&mut self) -> Option<TokenKind> {
+        let start = self.offset();
+        for _ in 0..3 {
+            self.bump();
+        }
+        if self.peek() == Some('\n') {
+            self.bump();
+        } else if self.peek() == Some('\r') && self.peek2() == Some('\n') {
+            self.bump();
+            self.bump();
+        }
+        let mut value = String::new();
+        loop {
+            match self.peek() {
+                None => {
+                    self.error(
+                        "L0002",
+                        "unterminated multi-line string",
+                        Span::new(start, self.offset()),
+                    );
+                    return None;
+                }
+                Some('"') if self.src[self.i..].starts_with("\"\"\"") => {
+                    for _ in 0..3 {
+                        self.bump();
+                    }
+                    return Some(self.push_string(value));
+                }
+                Some('\\') => self.lex_escape(&mut value),
+                Some(c) => {
+                    value.push(c);
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// `r`, then zero or more `#`, then `"`: the start of a raw string literal.
+    fn raw_string_ahead(&self) -> bool {
+        let mut rest = self.src[self.i..].chars();
+        rest.next(); // 'r'
+        for c in rest {
+            match c {
+                '#' => {}
+                '"' => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// A raw string literal: `r`, N `#` (N >= 0), `"`, any characters (newlines included, no escapes), `"`, N `#`.
+    /// The value is the text between the quotes exactly as written. Each `"` is checked against at most the `#` run
+    /// that follows it, so lexing stays linear in the literal's length.
+    fn lex_raw_string(&mut self) -> Option<TokenKind> {
+        let start = self.offset();
+        self.bump(); // 'r'
+        let mut hashes = 0usize;
+        while self.peek() == Some('#') {
+            self.bump();
+            hashes += 1;
+        }
+        self.bump(); // opening quote
+        let body_start = self.i;
+        loop {
+            match self.peek() {
+                None => {
+                    self.error(
+                        "L0002",
+                        "unterminated raw string",
+                        Span::new(start, self.offset()),
+                    );
+                    return None;
+                }
+                Some('"') => {
+                    let after = &self.src.as_bytes()[self.i + 1..];
+                    let closes =
+                        after.len() >= hashes && after[..hashes].iter().all(|&b| b == b'#');
+                    if closes {
+                        let value = self.src[body_start..self.i].to_string();
+                        self.bump();
+                        for _ in 0..hashes {
+                            self.bump();
+                        }
+                        return Some(self.push_string(value));
+                    }
+                    self.bump();
+                }
+                Some(_) => {
                     self.bump();
                 }
             }
@@ -644,6 +907,100 @@ mod tests {
         );
     }
 
+    /// The single diagnostic of lexing `src` as `(id, source text under its span)`, and the first token.
+    fn one_diag(src: &str) -> ((String, String), TokenKind) {
+        let out = lex(src);
+        let items = out.diagnostics.items();
+        assert_eq!(
+            items.len(),
+            1,
+            "for {src}: {:?}",
+            out.diagnostics.semantic_ids()
+        );
+        let d = &items[0];
+        let text = src[d.span.lo as usize..d.span.hi as usize].to_string();
+        ((d.semantic_id(), text), out.tokens[0].kind)
+    }
+
+    /// The value of the single `Float` token of `src`, which must lex without diagnostics.
+    fn float_of(src: &str) -> f64 {
+        let out = lex(src);
+        assert!(
+            out.diagnostics.is_empty(),
+            "for {src}: {:?}",
+            out.diagnostics.semantic_ids()
+        );
+        match out.tokens[0].kind {
+            TokenKind::Float(v) => v,
+            ref k => panic!("for {src}: not a Float token: {k:?}"),
+        }
+    }
+
+    /// The exact decimal value halfway between `f64::MAX` and 2^1024 (that is, 2^1024 - 2^970). Ties round to even,
+    /// and `f64::MAX`'s significand is odd, so this value rounds to infinity.
+    const OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+
+    #[test]
+    fn float_literal_rounding_to_infinity_is_a_lexical_error() {
+        let halfway = format!("{OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792}.0");
+        for src in [
+            "1e400",
+            "1.0e309",
+            "1.7976931348623159e308",
+            halfway.as_str(),
+            "1e99999999999999999999",
+        ] {
+            let ((id, text), kind) = one_diag(src);
+            assert_eq!(id, "lexical:L0008", "for {src}");
+            // Located on the whole literal; the token keeps a finite placeholder so parsing can continue.
+            assert_eq!(text, src);
+            assert_eq!(kind, TokenKind::Float(0.0), "for {src}");
+        }
+        // The sign is not part of the literal: `-1e400` is `-` applied to an invalid literal.
+        let out = lex("-1e400");
+        assert_eq!(
+            out.diagnostics.semantic_ids(),
+            vec!["lexical:L0008".to_string()]
+        );
+        let d = &out.diagnostics.items()[0];
+        assert_eq!((d.span.lo, d.span.hi), (1, 6));
+        // In context, the error does not stop lexing what follows.
+        let out = lex("let x = 1e400 + 2.5");
+        assert_eq!(
+            out.diagnostics.semantic_ids(),
+            vec!["lexical:L0008".to_string()]
+        );
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::Float(2.5)));
+    }
+
+    #[test]
+    fn largest_finite_float_literal_is_accepted() {
+        assert_eq!(float_of("1.7976931348623157e308"), f64::MAX);
+        // Values above `f64::MAX` but below the halfway point round down to it.
+        assert_eq!(float_of("1.7976931348623158e308"), f64::MAX);
+        let below_halfway = format!("{}1.0", &OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792[..OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792.len() - 1]);
+        assert_eq!(float_of(&below_halfway), f64::MAX);
+        // Zero with a huge exponent is zero, not an overflow.
+        assert_eq!(float_of("0e999999").to_bits(), 0);
+        assert_eq!(float_of("0.0e400").to_bits(), 0);
+    }
+
+    #[test]
+    fn float_literal_underflow_keeps_the_nearest_representable_value() {
+        // Below half the smallest subnormal: positive zero.
+        assert_eq!(float_of("1e-400").to_bits(), 0);
+        assert_eq!(float_of("2e-324").to_bits(), 0);
+        // The smallest subnormal and values that round to it.
+        assert_eq!(float_of("5e-324").to_bits(), 1);
+        assert_eq!(float_of("4.9406564584124654e-324").to_bits(), 1);
+        assert_eq!(float_of("3e-324").to_bits(), 1);
+        // The smallest normal value.
+        assert_eq!(float_of("2.2250738585072014e-308"), f64::MIN_POSITIVE);
+        // A subnormal between them is kept exactly.
+        assert_eq!(float_of("1e-310"), 1e-310);
+        assert!(float_of("1e-310").is_subnormal());
+    }
+
     #[test]
     fn operators_two_char() {
         let k = kinds("a == b && c -> d");
@@ -703,5 +1060,179 @@ mod tests {
             out.diagnostics.semantic_ids(),
             vec!["lexical:L0001".to_string()]
         );
+    }
+
+    fn ids(src: &str) -> Vec<String> {
+        lex(src).diagnostics.semantic_ids()
+    }
+
+    fn one_string(src: &str) -> String {
+        let l = lex(src);
+        assert!(
+            l.diagnostics.semantic_ids().is_empty(),
+            "{src}: {:?}",
+            l.diagnostics.semantic_ids()
+        );
+        assert!(matches!(l.tokens[0].kind, TokenKind::Str(0)), "{src}");
+        assert_eq!(l.tokens.len(), 2, "{src}");
+        l.strings[0].clone()
+    }
+
+    #[test]
+    fn radix_literals_have_the_value_of_their_digits() {
+        for (src, v) in [
+            ("0x0", 0),
+            ("0xff", 255),
+            ("0xFF", 255),
+            ("0xDead_Beef", 0xDEAD_BEEF),
+            ("0o17", 15),
+            ("0o7_7_7", 0o777),
+            ("0b0", 0),
+            ("0b1010_1010", 0b1010_1010),
+            ("0x7fff_ffff_ffff_ffff", i64::MAX),
+            (
+                "0b111111111111111111111111111111111111111111111111111111111111111",
+                i64::MAX,
+            ),
+            ("0o777777777777777777777", i64::MAX),
+        ] {
+            assert_eq!(kinds(src), vec![TokenKind::Int(v), TokenKind::Eof], "{src}");
+            assert!(ids(src).is_empty(), "{src}");
+        }
+        // The magnitude of i64::MIN is only the operand of a unary minus, as in decimal.
+        assert_eq!(kinds("0x8000_0000_0000_0000")[0], TokenKind::IntMinMag);
+        // One past it, and anything wider than 64 bits, is out of range.
+        for src in [
+            "0x8000_0000_0000_0001",
+            "0xffff_ffff_ffff_ffff",
+            "0x1_0000_0000_0000_0000",
+        ] {
+            assert_eq!(ids(src), vec!["lexical:L0004"], "{src}");
+        }
+    }
+
+    #[test]
+    fn malformed_radix_literals_are_one_diagnosed_literal() {
+        for src in [
+            "0x", "0b", "0o", "0x_1", "0x1_", "0x1__2", "0xg", "0x1G", "0b102", "0o8", "0b1e5",
+        ] {
+            let got = ids(src);
+            assert_eq!(got, vec!["lexical:L0009"], "{src}");
+            assert_eq!(kinds(src), vec![TokenKind::Int(0), TokenKind::Eof], "{src}");
+        }
+        // A `.` ends a radix literal (there are no radix floats): `0o1.x` is `0o1`, `.`, `x`.
+        assert_eq!(
+            kinds("0o1.x")[..3],
+            [TokenKind::Int(1), TokenKind::Dot, TokenKind::Ident]
+        );
+        // Uppercase prefixes are not radix prefixes: `0X1F` is `0` followed by the identifier `X1F`.
+        assert_eq!(kinds("0X1F")[..2], [TokenKind::Int(0), TokenKind::Ident]);
+    }
+
+    #[test]
+    fn digit_separators_stand_between_digits() {
+        for (src, k) in [
+            ("1_000", TokenKind::Int(1000)),
+            ("1_2_3", TokenKind::Int(123)),
+            ("9_223_372_036_854_775_807", TokenKind::Int(i64::MAX)),
+            ("1_000.000_1", TokenKind::Float(1000.0001)),
+            ("1e1_0", TokenKind::Float(1e10)),
+            ("6.022_140_76e2_3", TokenKind::Float(6.022_140_76e23)),
+        ] {
+            assert_eq!(kinds(src), vec![k, TokenKind::Eof], "{src}");
+            assert!(ids(src).is_empty(), "{src}");
+        }
+        for src in [
+            "1_",
+            "1__0",
+            "1_.5",
+            "1.5_",
+            "1e_5",
+            "1e5_",
+            "1_e5",
+            "9_223_372_036_854_775_80_8_",
+        ] {
+            let got = ids(src);
+            assert!(
+                got.iter()
+                    .any(|i| i == "lexical:L0009" || i == "lexical:L0007"),
+                "{src}: {got:?}"
+            );
+        }
+        // Out of range after removing the separators is still L0004.
+        assert_eq!(ids("9_223_372_036_854_775_809"), vec!["lexical:L0004"]);
+        // A leading underscore makes an identifier, as before.
+        assert_eq!(kinds("_1")[0], TokenKind::Ident);
+    }
+
+    #[test]
+    fn unicode_escapes_name_scalar_values() {
+        assert_eq!(one_string(r#""\u{41}""#), "A");
+        assert_eq!(one_string(r#""\u{e9}\u{00E9}""#), "éé");
+        assert_eq!(one_string(r#""\u{1F600}""#), "😀");
+        assert_eq!(one_string(r#""\u{10FFFF}""#), "\u{10FFFF}");
+        assert_eq!(one_string(r#""\u{0}""#), "\0");
+        assert_eq!(one_string(r#""\u{00000A}""#), "\n");
+        for src in [
+            r#""\u{}""#,
+            r#""\u{1234567}""#,
+            r#""\u{110000}""#,
+            r#""\u{D800}""#,
+            r#""\u{DFFF}""#,
+            r#""\u41""#,
+            r#""\u{41""#,
+            r#""\u{4g}""#,
+            r#""\u{_41}""#,
+        ] {
+            let got = ids(src);
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some("lexical:L0003"),
+                "{src}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_strings_keep_their_text() {
+        assert_eq!(one_string(r#"r"a\nb""#), "a\\nb");
+        assert_eq!(one_string(r#"r"""#), "");
+        assert_eq!(one_string("r#\"say \"hi\"\"#"), "say \"hi\"");
+        assert_eq!(one_string("r##\"a \"# b\"##"), "a \"# b");
+        assert_eq!(one_string("r\"line 1\nline 2\""), "line 1\nline 2");
+        assert_eq!(one_string("r\"é😀\""), "é😀");
+        // Unterminated, also when the closing quote lacks its hashes.
+        assert_eq!(ids("r\"abc"), vec!["lexical:L0002"]);
+        assert_eq!(ids("r#\"abc\""), vec!["lexical:L0002"]);
+        // `r` not followed by hashes and a quote is an identifier, as before.
+        assert_eq!(kinds("r")[0], TokenKind::Ident);
+        assert_eq!(kinds("raw")[0], TokenKind::Ident);
+        assert_eq!(kinds("r #")[0], TokenKind::Ident);
+        // Linear time with many quotes inside a many-hash literal.
+        let n = 20_000;
+        let src = format!(
+            "r{h}\"{body}\"{h}",
+            h = "#".repeat(n),
+            body = format!("\"{}", "#".repeat(n - 1)).repeat(50)
+        );
+        let l = lex(&src);
+        assert!(l.diagnostics.semantic_ids().is_empty());
+        assert_eq!(l.strings[0].len(), 50 * n);
+    }
+
+    #[test]
+    fn multiline_strings_span_lines_and_take_escapes() {
+        assert_eq!(
+            one_string("\"\"\"\nline 1\n  line 2\n\"\"\""),
+            "line 1\n  line 2\n"
+        );
+        assert_eq!(one_string("\"\"\"a\"b\"\"c\"\"\""), "a\"b\"\"c");
+        assert_eq!(one_string("\"\"\"x\\ty\\u{41}\"\"\""), "x\tyA");
+        assert_eq!(one_string("\"\"\"\r\nz\"\"\""), "z");
+        assert_eq!(one_string("\"\"\"\"\"\""), "");
+        assert_eq!(ids("\"\"\"abc"), vec!["lexical:L0002"]);
+        assert_eq!(ids("\"\"\"abc\"\""), vec!["lexical:L0002"]);
+        // An ordinary string still may not contain an unescaped newline.
+        assert_eq!(ids("\"a\nb\""), vec!["lexical:L0002", "lexical:L0002"]);
     }
 }

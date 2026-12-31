@@ -25,6 +25,8 @@ use pura_modules::{
 use pura_sema::{analyze_modules, AnalysisOptions, BindingLimits, UnitInput};
 use pura_source_linux::{AcquireError, LinuxSources};
 use pura_span::{SourceFile, SourceSet};
+/// The largest `--max-call-depth` the VM supports (re-exported for the command line).
+pub use pura_vm::limits::MAX_SUPPORTED_CALL_DEPTH;
 use pura_vm::native::{render_error_for_report, ReportBudget};
 use pura_vm::{run, Limits, NativeHost, PanicReport, Secondary, VmError};
 /// The execution-step policy of `RunOptions::steps` (re-exported for embedders and the command line).
@@ -67,7 +69,94 @@ pub struct RunOptions {
     /// The execution-step policy: ordinary (no cumulative instruction ceiling, the default) or a finite budget
     /// (`pura run --max-steps N`).
     pub steps: StepPolicy,
+    /// The memory and preparation admission limits of the run (finite by default; see [`ResourcePolicy`]).
+    pub resources: ResourcePolicy,
 }
+
+/// The resource admission policy of a `pura run` execution.
+///
+/// The VM library's own [`Limits::default`] refuses no program on memory grounds: an embedder chooses its policy. The
+/// command line instead runs every program under **finite, fixed** limits ([`ResourcePolicy::DEFAULT`]), so a runaway
+/// program stops with a controlled resource-limit error instead of exhausting the machine. The defaults do not depend
+/// on the memory of the machine; each can be changed with its flag, and `unlimited` (where accepted) removes the limit
+/// explicitly. A logical limit is not a bound on the process's resident memory: the allocator's overhead, the
+/// interpreter's own structures and compilation are outside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourcePolicy {
+    /// [`Limits::max_heap_bytes`] (`--max-heap-bytes`).
+    pub max_heap_bytes: u64,
+    /// [`Limits::max_objects`] (`--max-objects`).
+    pub max_objects: u32,
+    /// [`Limits::max_call_depth`] (`--max-call-depth`; no `unlimited`: its supported maximum is finite).
+    pub max_call_depth: u32,
+    /// [`Limits::max_prepare_work`] (`--max-prepare-work`).
+    pub max_prepare_work: u64,
+    /// [`Limits::max_decoded_bytes`] (`--max-decoded-bytes`).
+    pub max_decoded_bytes: u64,
+    /// Bytes of all source files of the program together (`--max-source-bytes`), which also caps one file. Compilation
+    /// memory grows with the source, before any runtime limit applies, so this is the bound on it.
+    pub max_source_bytes: u64,
+}
+
+impl ResourcePolicy {
+    /// The command line's default limits.
+    pub const DEFAULT: Self = Self {
+        max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+        max_objects: DEFAULT_MAX_OBJECTS,
+        max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+        max_prepare_work: DEFAULT_MAX_PREPARE_WORK,
+        max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
+        max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
+    };
+
+    /// `limits` with this policy's five limits in place of its own.
+    #[must_use]
+    pub fn apply(self, limits: Limits) -> Limits {
+        Limits {
+            max_heap_bytes: self.max_heap_bytes,
+            max_objects: self.max_objects,
+            max_call_depth: self.max_call_depth,
+            max_prepare_work: self.max_prepare_work,
+            max_decoded_bytes: self.max_decoded_bytes,
+            ..limits
+        }
+    }
+}
+
+impl ResourcePolicy {
+    /// The module-resolution limits of a compilation under this policy: the resolver's defaults with the total source
+    /// size (and so the size of one file) bounded by `max_source_bytes`.
+    #[must_use]
+    pub fn resolution_limits(self) -> ResolutionLimits {
+        let d = ResolutionLimits::DEFAULT;
+        ResolutionLimits {
+            max_total_source_bytes: self.max_source_bytes,
+            max_file_bytes: d.max_file_bytes.min(self.max_source_bytes),
+            ..d
+        }
+    }
+}
+
+impl Default for ResourcePolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Default `--max-heap-bytes`: 384 MiB of object payload.
+pub const DEFAULT_MAX_HEAP_BYTES: u64 = 384 << 20;
+/// Default `--max-objects`: 2^22 live objects.
+pub const DEFAULT_MAX_OBJECTS: u32 = 1 << 22;
+/// Default `--max-call-depth`: the VM's own default call depth.
+pub const DEFAULT_MAX_CALL_DEPTH: u32 = 1024;
+/// Default `--max-prepare-work`: 2^24 preparation units.
+pub const DEFAULT_MAX_PREPARE_WORK: u64 = 1 << 24;
+/// Default `--max-decoded-bytes`: 64 MiB of per-run decoded program data.
+pub const DEFAULT_MAX_DECODED_BYTES: u64 = 64 << 20;
+/// Default `--max-source-bytes`: 4 MiB of source for the whole program.
+pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 4 << 20;
+/// The largest `--max-source-bytes` the module resolver supports.
+pub const MAX_SUPPORTED_SOURCE_BYTES: u64 = ResolutionLimits::CEILING.max_total_source_bytes;
 
 /// Compiles and runs `src` (named `name` for diagnostics), writing program output to `out` and
 /// diagnostics to `err`. Returns the process exit code. This is the full pipeline + VM; the caller
@@ -126,7 +215,7 @@ struct Compiled {
 /// stage succeeded.
 fn compile_input(input: ResolvedProgramInput, source_name: &str, options: RunOptions) -> Compiled {
     let mut diags = Diagnostics::new();
-    let limits = ResolutionLimits::DEFAULT;
+    let limits = options.resources.resolution_limits();
     let graph = resolve(input, limits, DEFAULT_DIAGNOSTIC_BUDGET);
     diags.absorb(&graph.diagnostics);
     let Some(order) = graph.order.clone() else {
@@ -275,10 +364,7 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
         }
     };
 
-    let limits = Limits {
-        steps: options.steps,
-        ..Limits::default()
-    };
+    let limits = run_limits(&options);
     match run(&verified, &host, out, &limits) {
         Ok(_) => {
             // Output finalization: the CLI owns the final flush of program output. A detectable
@@ -292,6 +378,7 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
         }
         Err(e) => {
             render_runtime_error(&e, &low.source_map, &sources, err);
+            render_limit_note(&e, err);
             exit::RUNTIME_ERROR
         }
     }
@@ -654,7 +741,13 @@ fn entry_error_text(e: &SourceError) -> String {
 /// returned. This is the diagnostic contract a future `pura check` would use.
 #[must_use]
 pub fn compile_diagnostics(name: &str, src: &str) -> Diagnostics {
-    compile_input(memory_input(name, src), name, RunOptions::default()).diags
+    compile_diagnostics_with(name, src, RunOptions::default())
+}
+
+/// [`compile_diagnostics`] under explicit options (for instance a larger `ResourcePolicy::max_source_bytes`).
+#[must_use]
+pub fn compile_diagnostics_with(name: &str, src: &str, options: RunOptions) -> Diagnostics {
+    compile_input(memory_input(name, src), name, options).diags
 }
 
 fn render_compile_diagnostics(diags: &Diagnostics, sources: &SourceSet, err: &mut dyn Write) {
@@ -734,6 +827,31 @@ fn relocated(e: &VmError, to_func: u32, to_pc: u32) -> VmError {
         _ => {}
     }
     e
+}
+
+/// The VM limits of a run with `options`: the library defaults, the step policy and the resource policy.
+fn run_limits(options: &RunOptions) -> Limits {
+    options.resources.apply(Limits {
+        steps: options.steps,
+        ..Limits::default()
+    })
+}
+
+/// After a resource-limit termination caused by one of the command line's [`ResourcePolicy`] limits, names the flag
+/// that sets it, so the user can raise it (or remove it) deliberately.
+fn render_limit_note(e: &VmError, err: &mut dyn Write) {
+    let flag = match e {
+        VmError::HeapBytesExceeded { .. } => "--max-heap-bytes",
+        VmError::ObjectLimitExceeded { .. } => "--max-objects",
+        VmError::CallDepthExceeded { .. } => "--max-call-depth",
+        VmError::PrepareWorkExceeded { .. } => "--max-prepare-work",
+        VmError::DecodedBytesExceeded { .. } => "--max-decoded-bytes",
+        _ => return,
+    };
+    let _ = writeln!(
+        err,
+        "help: this limit is set by `{flag}` (see `pura run` usage)"
+    );
 }
 
 /// Renders a runtime error. A controlled panic whose unwinding recorded more than its primary failure also lists, in
@@ -1511,5 +1629,74 @@ mod loadable_tests {
         ] {
             assert_eq!(ensure_loadable(&bytes, limits), Ok(()));
         }
+    }
+}
+
+#[cfg(test)]
+mod resource_policy_tests {
+    use super::*;
+
+    /// The command line's run limits are finite by default and equal the documented constants; the library defaults
+    /// stay permissive (an embedder chooses its own policy).
+    #[test]
+    fn default_run_limits_are_the_finite_cli_policy() {
+        let l = run_limits(&RunOptions::default());
+        assert_eq!(l.max_heap_bytes, 384 << 20);
+        assert_eq!(l.max_objects, 1 << 22);
+        assert_eq!(l.max_call_depth, 1024);
+        assert_eq!(l.max_prepare_work, 1 << 24);
+        assert_eq!(l.max_decoded_bytes, 64 << 20);
+        assert!(l.validate().is_ok());
+        let r = RunOptions::default().resources.resolution_limits();
+        assert_eq!(r.max_total_source_bytes, 4 << 20);
+        assert_eq!(r.max_file_bytes, 4 << 20);
+        assert!(r.validate().is_ok());
+        assert_eq!(
+            ResolutionLimits {
+                max_total_source_bytes: ResolutionLimits::DEFAULT.max_total_source_bytes,
+                max_file_bytes: ResolutionLimits::DEFAULT.max_file_bytes,
+                ..r
+            },
+            ResolutionLimits::DEFAULT
+        );
+        let lib = Limits::default();
+        assert_eq!((lib.max_heap_bytes, lib.max_objects), (u64::MAX, u32::MAX));
+        // Every other limit is the library's own default.
+        let rest = Limits {
+            max_heap_bytes: lib.max_heap_bytes,
+            max_objects: lib.max_objects,
+            max_call_depth: lib.max_call_depth,
+            max_prepare_work: lib.max_prepare_work,
+            max_decoded_bytes: lib.max_decoded_bytes,
+            ..l
+        };
+        assert_eq!(rest, lib);
+    }
+
+    /// The options' policy reaches the VM: a tiny heap limit refuses a program the default accepts.
+    #[test]
+    fn the_resource_policy_of_the_options_is_applied() {
+        let src = "fn main() {\n    let xs: List<Int> = [1, 2, 3, 4, 5, 6, 7, 8]\n    print(xs.len())\n}\n";
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run_source("m.pr", src, &mut out, &mut err), exit::SUCCESS);
+        let tiny = RunOptions {
+            resources: ResourcePolicy {
+                max_heap_bytes: 8,
+                ..ResourcePolicy::DEFAULT
+            },
+            ..RunOptions::default()
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_source_with("m.pr", src, &mut out, &mut err, tiny),
+            exit::RUNTIME_ERROR
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("object payload bytes exceeded the limit of 8"),
+            "{err}"
+        );
+        assert!(err.contains("`--max-heap-bytes`"), "{err}");
+        assert!(out.is_empty());
     }
 }

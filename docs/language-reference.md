@@ -43,6 +43,35 @@ module, each module starts with its import declarations, and top-level items may
 - Comments, escapes, and literals are as defined by the M0 grammar. Statement terminator `;` is
   **optional**, with **deterministic** termination rules (no ASI-style ambiguity).
 - **Source spans** (explicit unit: bytes) are preserved for diagnostics. (MILESTONE_0 §2, §6.)
+- **Numeric literals:** an `Int` literal must fit in `i64` (`lexical:L0004` otherwise; the magnitude of `i64::MIN` is
+  accepted only after a unary minus). A `Float` literal denotes the nearest IEEE 754 binary64 value (ties to even). A
+  literal that rounds to infinity is a lexical error (`lexical:L0008`), so `1e400` and `-1e400` are rejected; the
+  largest finite value, `1.7976931348623157e308`, is accepted, and so is any literal that rounds down to it. A literal
+  smaller than the smallest positive subnormal value keeps its nearest representable value: a subnormal, or `0.0`
+  (`1e-400` is `0.0`; `-1e-400` is the negation of `0.0`, that is `-0.0`). The sign is never part of a literal: `-x`
+  is the unary minus applied to `x`, in expressions and in patterns. This is a rule about literals only: arithmetic
+  on `Float` values still follows IEEE 754 and can produce infinities (`1.7976931348623157e308 * 10.0` is `inf`, the
+  same whether it is folded in a `const` or computed at run time).
+- **Integer literals in other radixes:** `0x` (hexadecimal, digits `0-9`, `a-f`, `A-F`), `0o` (octal) and `0b`
+  (binary), lowercase prefixes only (`0X1F` is `0` followed by the identifier `X1F`). Their value is the magnitude their
+  digits denote, under the same rule as decimal literals: it must fit in `Int` (`lexical:L0004`), `0x8000_0000_0000_0000`
+  only after a unary minus; it is never reinterpreted as a negative two's-complement bit pattern (so
+  `0xffff_ffff_ffff_ffff` is out of range, and `-1` is written `-1`). A prefix without digits, or a character that is not a
+  digit of the radix (`0x1G`, `0b102`), is `lexical:L0009`. There are no radix floats: a `.` ends the literal.
+- **Digit separators:** `_` may stand between two digits of any numeric literal, in the integer part, the fraction and
+  the exponent (`1_000_000`, `0xDEAD_BEEF`, `6.022_140_76e23`); it does not change the value. A separator that does not
+  stand between two digits (`1_`, `1__0`, `1_.5`, `0x_1`, `1e_5`) is `lexical:L0009`. A leading `_` makes an identifier.
+- **Escapes** in ordinary and multi-line strings: `\n`, `\t`, `\r`, `\\`, `\"`, `\0`, and `\u{H...}` with 1 to 6
+  hexadecimal digits naming a Unicode scalar value (`\u{41}` is `A`, `\u{1F600}` is 😀). A value above `10FFFF` or in the
+  surrogate range `D800`-`DFFF`, no digits, more than six digits or a missing brace is `lexical:L0003`, like any other
+  invalid escape.
+- **Raw strings:** `r"..."`, or `r#"..."#` with any number N of `#` on both sides, hold their text exactly as written:
+  no escapes, and line breaks are part of the value (`r"C:\dir"` is the 6 characters `C:\dir`). The literal ends at the
+  first `"` followed by N `#`, so `r#"say "hi""#` contains `say "hi"`.
+- **Multi-line strings:** `"""` ... `"""` may contain line breaks and the escapes of ordinary strings; a line break right
+  after the opening `"""` is not part of the value, and nothing else is removed (no indentation stripping). The first `"""`
+  ends the literal (write `\"` for a quote just before it). An ordinary `"..."` string still may not contain an unescaped
+  line break (`lexical:L0002`).
 
 ## 3. Types
 
@@ -115,7 +144,8 @@ capability; it does **not** introduce user-defined variadic functions. Printable
   - `Int` → signed decimal
   - `Float` → shortest round-trippable decimal; special cases `NaN` → `NaN`, `+∞` → `inf`,
     `-∞` → `-inf`, negative zero `-0.0` → `-0` (distinct from `0`); no thousands separators; decimal
-    point `.`
+    point `.`; positional notation, never an exponent, and no `.0` for integral values (`2.0` prints `2`, `1e300` prints
+    `1` followed by 300 zeros)
 
 Reserved native names: in M0's global namespace, native-function names are **reserved** — an
 `fn`/`const` with such a name is a diagnostic (`semantic:E0022`). A local binding may use the name, but
@@ -317,7 +347,12 @@ exactly its declared bound.
   payloads do not fix every type argument) takes the missing arguments from its expected type (§14.2) or needs the
   turbofish when nothing else determines them.
 - Every type argument must satisfy the parameter's bound (`semantic:E0031` otherwise); the number of type
-  arguments must match.
+  arguments must match. The check applies wherever a type is written: in a generic function's parameter and return
+  types (including inside function types such as `fn(Set<K>) -> Int`), it is made at the declaration, whether or not
+  the function is ever called, with the type parameters standing for their declared bounds. So
+  `fn size<K>(s: Set<K>) -> Int` is rejected (a set element must be `Hashable`, and `K` has no bound), while
+  `fn size<K: Hashable>(s: Set<K>) -> Int` is accepted; likewise `Keyed<U>` with `record Keyed<T: Hashable>` needs
+  `U: Hashable`.
 - Equal applications are one type (`Pair<Int, String>` built twice); `Pair<Int, String>` and
   `Pair<String, Int>` are distinct.
 - Generic values keep the value semantics of §11.4: copy-on-write field mutation, structural equality, and
@@ -416,7 +451,9 @@ as `print` is not a value (`E0006`). A function value is not a constant expressi
 
 The callee of a call is any postfix expression: a name, the result of a call, a field, or a parenthesized
 expression — `pick(true)(10)`, `handler.run(9)`, `(inc)(1)`. Calls chain to the left (`f(a)(b)` calls the result
-of `f(a)`), and a postfix chain binds tighter than unary operators (`-f(x)` is `-(f(x))`). The callee is
+of `f(a)`), and a postfix chain binds tighter than unary operators (`-f(x)` is `-(f(x))`). Each call, index or `?`
+suffix of a postfix chain counts one level of syntactic depth (limit 256), so one expression can hold a chain of about
+250 calls; chains of field accesses, binary operators and `else if` are not limited by syntactic depth. The callee is
 evaluated first, then the arguments from left to right. Calling a value whose type is not a function type is
 `E0007`; the argument count and types must match the function type (`E0008`, `E0009`).
 
