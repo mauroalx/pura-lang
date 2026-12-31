@@ -303,6 +303,69 @@ fn code(s: Status) -> Int {
   exceed its work budget (2^22 units) or its depth limit (512 nested pattern columns) is rejected with
   `semantic:E0054`, never assumed exhaustive.
 
+### 11.6 Members: methods and associated functions (EXPERIMENTAL)
+
+A record or enum may declare **member functions** in its body, after its fields or variants:
+
+```pura
+pub record Point {
+    x: Int,
+    y: Int,
+
+    pub fn new(x: Int, y: Int) -> Point {      // associated function: Point::new(1, 2)
+        return Point { x: x, y: y }
+    }
+
+    pub fn moved(self, dx: Int, dy: Int) -> Point {   // method: p.moved(1, 0)
+        return Point { x: self.x + dx, y: self.y + dy }
+    }
+}
+
+record Box<T> {
+    value: T,
+
+    fn get(self) -> T { return self.value }                       // T comes from the receiver's type
+    fn pair<U>(self, other: U) -> Pair<T, U> { return Pair { a: self.value, b: other } }
+}
+```
+
+Grammar (in addition to §11.1–§11.2):
+
+```ebnf
+record_decl = "record" IDENT [ generic_params ] "{" [ fields ] { member } "}" ;
+enum_decl   = "enum" IDENT [ generic_params ] "{" [ variants ] { member } "}" ;
+member      = [ "pub" ] "fn" IDENT [ generic_params ] "(" [ member_params ] ")" [ "->" type ] block ;
+member_params = "self" [ "," [ params ] ] | params ;
+```
+
+- A member whose first parameter is `self` (written without a type) is a **method**; any other member is an
+  **associated function**. `self` has the type that declares the member, applied to its own type parameters
+  (`Box<T>`), and is an immutable parameter. `self` is special only in that position: elsewhere it is an ordinary name.
+- Members can only be declared in the body of their type, so they always belong to the module that declares the type.
+  There are no extension members.
+- **Calls are resolved statically.** `recv.name(args)` is a field call when the receiver's type has a field `name`;
+  otherwise it calls the method `name` of the receiver's type. `Type::name(args)` names a variant of an enum first,
+  otherwise an associated function. A call is a direct call of the member: nothing is dispatched at run time.
+- **Evaluation order:** the receiver is evaluated exactly once, before the arguments, which are evaluated left to right
+  (also for the built-in members of §17.3).
+- **Receivers are values.** A method works on a copy of a record or enum receiver; it cannot change the caller's
+  binding (assigning to a field of `self` is `semantic:E0012`). Return a new value instead.
+- **Generic members.** The type parameters of a generic type are in scope in its members and, in a method call, come
+  from the receiver's type. A member may declare its own type parameters; they are inferred from arguments whose
+  parameter type is exactly the type parameter (as for generic functions, §12.2), otherwise the call is
+  `semantic:E0031`. On a path, `Box::<Int>::new(1)` gives the type's own type arguments.
+- **Visibility.** A member is private to its module unless declared `pub fn`. Using a private member from another
+  module is `semantic:E0043`. A public member of a public type cannot expose a non-public type in its signature
+  (`semantic:E0045`).
+- **Names.** Members are not bound in any scope: a member is reachable only through a value or its type, a top-level
+  function with the same name is unrelated, and local bindings never affect member lookup. A member named like a field
+  or variant of its type, two members with the same name, or a member type parameter that repeats one of the type's
+  are `semantic:E0021`. A member named without a call (`p.moved`, `Point::new`) is `semantic:E0062`: members are not
+  values. Calling a method through the type path (`Point::moved(p, 1, 0)`), an associated function on a value, or an
+  unknown member of a type that declares members is `semantic:E0061`.
+- **Syntax errors** (`syntax:S0022`): a type written on `self`, `pub` before anything but `fn` in a type body, a field
+  or variant after a member.
+
 ## 12. Generics — minimal subset (Alpha A1.3)
 
 > **Scope.** Minimal generics, compiled to bytecode **v4** with shared generic bodies (no monomorphization, no
@@ -1123,7 +1186,8 @@ operand; a line starting with `[` starts a new statement. Assigning to a field o
 | `insert(x: T) -> Bool` (whether it was absent), `remove(x: T) -> Bool`, `contains(x: T) -> Bool` | | | ✓ |
 
 A weak reference has `upgrade() -> Option<C>`. `weak(c)` creates one from a list, map or set. Any other member name is
-`semantic:E0061`; a member named without a call (`xs.len`) is `semantic:E0062`.
+`semantic:E0061`; a member named without a call (`xs.len`) is `semantic:E0062`. The receiver of a member call is evaluated exactly once, before the
+arguments.
 
 ### 17.4 Iteration
 

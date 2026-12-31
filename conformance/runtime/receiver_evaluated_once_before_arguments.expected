@@ -1,0 +1,23 @@
+exit=0
+receiver
+argument 1
+Option::Some(20)
+receiver
+3
+receiver
+true
+receiver
+argument 2
+true
+receiver
+Option::Some(1)
+receiver
+argument 21
+42
+receiver
+argument 2
+30
+receiver
+3
+argument 5
+[5]

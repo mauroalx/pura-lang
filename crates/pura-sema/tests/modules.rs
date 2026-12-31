@@ -1116,6 +1116,26 @@ fn declaration_names_are_charged_per_copy_before_registration_at_the_exact_limit
     assert_eq!(below.errors().len(), 1, "{:?}", below.messages);
 }
 
+fn type_with_members() -> Prog {
+    // `$app:a.R` (8 bytes) ×3 = 24; the method `$app:a.R::m` (11 bytes) ×2 = 22; the generic associated function
+    // `$app:a.R::g` (11 bytes) ×4 = 44: 90 bytes.
+    prog("import a\nfn main() {\n    a.f()\n}\n").module(
+        "a",
+        "pub record R {\n    v: Int,\n    pub fn m(self) {\n    }\n    pub fn g<T>(x: T) -> T {\n        return x\n    }\n}\npub fn f() {}\n",
+    )
+}
+
+#[test]
+fn member_function_names_are_charged_with_the_declarations_at_the_exact_limit() {
+    // `$app:a.f` (8 bytes) ×2 = 16 more: 106 bytes in all.
+    let at = type_with_members().limits(limits_decl_names(106)).run();
+    assert!(at.ok(), "{:?}", at.messages);
+    assert_eq!(at.model.expect("model").declaration_name_bytes_used(), 106);
+    let below = type_with_members().limits(limits_decl_names(105)).run();
+    assert!(below.has("module:M0008"), "{:?}", below.messages);
+    assert_eq!(below.errors().len(), 1, "{:?}", below.messages);
+}
+
 #[test]
 fn the_charge_grows_with_the_canonical_name_and_the_entry_is_not_charged() {
     // The same declarations one directory deeper cost their longer canonical name; declarations of the entry module

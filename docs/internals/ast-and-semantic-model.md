@@ -24,6 +24,16 @@ A minimal tree for the M0 subset, carrying a `Span` (location) and, since M0.3, 
   `Expr::Index { base, index }`, `Stmt::SetIndex { target, value }` (the target is an `Expr::Index`),
   `Stmt::For(ForStmt { first, second, iterable, body })`, `Stmt::Break` and `Stmt::Continue`.
 
+### Members of records and enums
+
+A `RecordDecl` or `EnumDecl` holds its member functions (`MemberDecl`) after its fields or variants. The parser makes
+each member an ordinary `FuncDecl`: a method's receiver becomes the first parameter `self`, typed as the owner applied
+to its type parameters, and the owner's type parameters (with fresh node identities) are prepended to the member's
+own. `Program::functions()` is the one canonical order of every function declaration (each top-level function at its
+position, a type's members at the type's position); semantic analysis numbers functions in that order and lowering
+emits them in it. Member functions are bound in no scope: the semantic model records, by call node, the direct target
+of a method call (`is_member_call`) or of an associated-function call (`is_assoc_call`).
+
 ### `to_sexpr` (test oracle)
 
 `to_sexpr(&Program) -> String` is a deterministic textual form used by the golden conformance tests.

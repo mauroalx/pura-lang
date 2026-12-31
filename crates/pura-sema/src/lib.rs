@@ -46,6 +46,7 @@ mod a5_sema_tests;
 pub mod identity;
 #[cfg(test)]
 mod member_index_tests;
+mod members;
 /// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
 pub mod modules;
 mod names;
@@ -1009,6 +1010,21 @@ pub struct GenericCallResolution {
     pub type_args: Vec<Ty>,
 }
 
+/// A call site of a generic function as the call typing sees it: the function, the name diagnostics use, the span
+/// they point at, and the type arguments already fixed (the owner parameters of a member).
+pub(crate) struct GenericSite<'a> {
+    pub(crate) geid: u32,
+    pub(crate) name: &'a str,
+    pub(crate) span: Span,
+    pub(crate) fixed: &'a [Ty],
+}
+
+/// The callee of a generic call, for its diagnostics.
+struct GenericCallee<'a> {
+    name: &'a str,
+    span: Span,
+}
+
 /// The resolved semantic model consumed by the bytecode compiler (M0.3). All information the
 /// lowering needs — node types, resolved references, symbol/function/native identities,
 /// mutability, scopes and spans — without any re-resolution.
@@ -1018,6 +1034,12 @@ pub struct SemanticModel {
     coll_ops: HashMap<NodeId, CollOp>,
     /// A5: the iteration of each `for` statement, by node.
     for_loops: HashMap<NodeId, ForLoop>,
+    /// Member calls `recv.name(args)` of user-declared methods, by the call node: a direct call (its target in `calls`
+    /// or `generic_calls`) whose first argument is the receiver `recv`, evaluated once, before the arguments.
+    member_calls: std::collections::HashSet<NodeId>,
+    /// Associated-function calls `Type::name(args)` of user-declared members, by the path node: a direct call (its
+    /// target in `calls` or `generic_calls`) with exactly the written arguments.
+    assoc_calls: std::collections::HashSet<NodeId>,
     /// The native catalog the program was analysed against (a native's index is its position in this catalog).
     catalog: Catalog,
     /// Closure literals (by literal node): captures, self binding, signature and escape sites.
@@ -1100,6 +1122,16 @@ pub struct SemanticModel {
 }
 
 impl SemanticModel {
+    /// Whether call node `id` is a call of a user-declared method `recv.name(args)` (see `member_calls`).
+    #[must_use]
+    pub fn is_member_call(&self, id: NodeId) -> bool {
+        self.member_calls.contains(&id)
+    }
+    /// Whether path node `id` is a call of a user-declared associated function `Type::name(args)`.
+    #[must_use]
+    pub fn is_assoc_call(&self, id: NodeId) -> bool {
+        self.assoc_calls.contains(&id)
+    }
     /// Whether generic enum `g` is emitted into the module (A3 prelude demand materialization): always for a user
     /// declaration; for a prelude enum, only if the program uses it.
     #[must_use]
@@ -1671,6 +1703,8 @@ struct Analyzer {
     /// A4: each module's own top-level names → whether `pub` (for E0043 on qualified access).
     unit_decls: Vec<HashMap<String, bool>>,
     decl_targets: HashMap<DeclRef, DeclTarget>,
+    /// The member tables of the user-declared record and enum members.
+    members: members::MemberTables,
     /// A4: the declaring module and visibility of each nominal type, parallel to the tables (the prelude enums are
     /// public).
     record_owner: Vec<(u32, bool)>,
@@ -1942,6 +1976,7 @@ impl Analyzer {
             unit_scopes: Vec::new(),
             unit_decls: Vec::new(),
             decl_targets: HashMap::new(),
+            members: members::MemberTables::default(),
             record_owner: Vec::new(),
             enum_owner: Vec::new(),
             generic_record_owner: Vec::new(),
@@ -2294,6 +2329,7 @@ impl Analyzer {
             self.leave_unit();
         }
         self.check_private_in_public(units);
+        self.check_members_private_in_public(units);
         // No obligation may outlive the analysis: every deferred bound recorded after the last scheduled discharge is
         // validated here (fail closed), rather than being dropped with the checker.
         self.discharge_deferred_bounds();
@@ -2692,11 +2728,29 @@ impl Analyzer {
         let mut total: u64 = 0;
         for unit in units.iter().filter(|u| !u.is_entry) {
             let prefix = (unit.canonical.len() as u64).saturating_add(1);
-            for item in &unit.program.items {
+            // Each declaration with its name length and copies: every item, then (at the type's position) each
+            // member function, whose program-wide name is `<module>.Type::member`.
+            let decls = unit.program.items.iter().flat_map(|item| {
                 let name = modules::item_name(item);
-                let cost = prefix
-                    .checked_add(name.name.len() as u64)
-                    .and_then(|q| q.checked_mul(modules::declaration_name_copies(item)));
+                let members: &[pura_ast::MemberDecl] = match item {
+                    Item::Record(r) => &r.members,
+                    Item::Enum(e) => &e.members,
+                    _ => &[],
+                };
+                std::iter::once((
+                    name,
+                    name.name.len() as u64,
+                    modules::declaration_name_copies(item),
+                ))
+                .chain(members.iter().map(move |m| {
+                    let len = (name.name.len() as u64)
+                        .saturating_add(2)
+                        .saturating_add(m.func.name.name.len() as u64);
+                    (&m.func.name, len, modules::function_name_copies(&m.func))
+                }))
+            });
+            for (name, len, copies) in decls {
+                let cost = prefix.checked_add(len).and_then(|q| q.checked_mul(copies));
                 match cost.and_then(|c| total.checked_add(c)) {
                     Some(t) if t <= limit => total = t,
                     _ => {
@@ -4098,8 +4152,24 @@ impl Analyzer {
     // ---- pass 1: function signatures (forward references) ------------------------------
 
     fn collect_functions(&mut self, program: &Program) {
+        // Functions are numbered in the canonical order of `Program::functions` (a type's members at the type's
+        // position), which lowering also follows.
         for (item_ix, item) in program.items.iter().enumerate() {
-            let Item::Func(f) = item else { continue };
+            let f = match item {
+                Item::Func(f) => f,
+                Item::Record(r) => {
+                    let taken: Vec<&str> = r.fields.iter().map(|f| f.name.name.as_str()).collect();
+                    self.collect_members(item_ix, &r.name, &taken, false, &r.members);
+                    continue;
+                }
+                Item::Enum(e) => {
+                    let taken: Vec<&str> =
+                        e.variants.iter().map(|v| v.name.name.as_str()).collect();
+                    self.collect_members(item_ix, &e.name, &taken, true, &e.members);
+                    continue;
+                }
+                Item::Const(_) => continue,
+            };
             if !self.members_fit(f.params.len(), "parameters", &f.name) {
                 continue;
             }
@@ -4242,8 +4312,7 @@ impl Analyzer {
     // ---- pass 3: function bodies -------------------------------------------------------
 
     fn check_bodies(&mut self, program: &Program) {
-        for item in &program.items {
-            let Item::Func(f) = item else { continue };
+        for (f, _) in program.functions() {
             self.check_func(f);
         }
     }
@@ -4290,8 +4359,13 @@ impl Analyzer {
     /// the parameter's identity, so returning the wrong parameter is a type error (the pass-through
     /// class). Call-site substitution (`infer_generic_call`) checks concrete arguments separately.
     fn check_generic_func(&mut self, f: &FuncDecl) {
-        let Some(&geid) = self.generic_func_index.get(&f.name.name) else {
-            return; // a duplicate/native-named generic function was skipped at collection
+        // A member function is found by its declaration (its name is bound in no scope); a top-level one by name.
+        let geid = match self.members.generic_of(f.name.id) {
+            Some(g) => g,
+            None => match self.generic_func_index.get(&f.name.name) {
+                Some(&g) => g,
+                None => return, // a duplicate/native-named generic function was skipped at collection
+            },
         };
         let def = self.generic_funcs[geid as usize].clone();
         self.current_generic_bounds = def.params.clone();
@@ -6827,6 +6901,10 @@ impl Analyzer {
                     if self.coll_parts(bt).is_some() {
                         return self.infer_coll_method(*id, bt, field, args, *span);
                     }
+                    // A method declared by the receiver's type, when the type has no field of that name.
+                    if let Some(t) = self.try_infer_method_call(*id, bt, field, args, *span) {
+                        return t;
+                    }
                     let ct = self.infer_field(bt, field, *fspan);
                     self.model.expr_types.insert(callee.id(), ct);
                     self.check_intrinsic_use(ct, callee.span());
@@ -6914,6 +6992,19 @@ impl Analyzer {
                     .coll_ctor_named(&enum_name.name)
                     .expect("checked by the guard");
                 self.infer_coll_assoc(*id, k, type_args, variant, args, *span)
+            }
+            Expr::EnumCtor {
+                id,
+                enum_name,
+                type_args,
+                variant,
+                args,
+                span,
+            } if self.assoc_member_of(enum_name, &variant.name).is_some() => {
+                let key = self
+                    .assoc_member_of(enum_name, &variant.name)
+                    .expect("checked by the guard");
+                self.infer_assoc_call(*id, key, enum_name, type_args, variant, args, *span)
             }
             Expr::EnumCtor {
                 enum_name,
@@ -7818,6 +7909,9 @@ impl Analyzer {
     fn infer_field(&mut self, base_ty: Ty, field: &Ident, span: Span) -> Ty {
         if self.coll_parts(base_ty).is_some() {
             return self.coll_field_misuse(base_ty, field);
+        }
+        if let Some(t) = self.member_named_without_call(base_ty, field) {
+            return t;
         }
         match base_ty {
             Ty::Record(idx) => {
@@ -9302,6 +9396,33 @@ impl Analyzer {
         arg_spans: &[Span],
     ) -> Ty {
         let geid = self.generic_func_index[&callee.name];
+        let site = GenericSite {
+            geid,
+            name: &callee.name,
+            span: callee.span,
+            fixed: &[],
+        };
+        self.infer_generic_call_at(call_id, &site, type_args, pre_targs, arg_tys, arg_spans)
+    }
+
+    /// Types a call of generic function `site.geid` (see [`Self::infer_generic_call`]). The first `site.fixed.len()`
+    /// type arguments are already known (a member's owner parameters, fixed by its receiver or path); only the
+    /// remaining ones come from `type_args` or from the arguments. Diagnostics name the callee `site.name`.
+    pub(crate) fn infer_generic_call_at(
+        &mut self,
+        call_id: NodeId,
+        site: &GenericSite<'_>,
+        type_args: &[pura_ast::TypeRef],
+        pre_targs: Option<Vec<Ty>>,
+        arg_tys: &[Ty],
+        arg_spans: &[Span],
+    ) -> Ty {
+        let geid = site.geid;
+        let callee = GenericCallee {
+            name: site.name,
+            span: site.span,
+        };
+        let fixed = site.fixed;
         // Bound the COMPLETE inference operation against the aggregate L8 budget **before** doing it,
         // including before cloning any metadata. The charge is the precomputed **signature** structural
         // cost (params + param_types + return — read O(1), no re-traversal) plus the provided arguments; it
@@ -9318,12 +9439,22 @@ impl Analyzer {
         let ret = self.generic_funcs[geid as usize].ret.clone();
         let nparams = params.len();
 
-        // Concrete type arguments: turbofish, else inferred from the arguments at `Param` positions.
+        // Concrete type arguments: the fixed prefix, then turbofish, else inferred from the arguments at `Param`
+        // positions. A fixed parameter is never inferred: an argument at its position is checked against it below.
+        if fixed.len() > nparams {
+            return Ty::Error;
+        }
         let targs: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            for (slot, &t) in inferred.iter_mut().zip(fixed) {
+                *slot = Some(t);
+            }
             if arg_tys.len() == param_types.len() {
                 for (pty, &aty) in param_types.iter().zip(arg_tys.iter()) {
                     let FieldTy::Param(k) = pty else { continue };
+                    if (*k as usize) < fixed.len() {
+                        continue;
+                    }
                     match inferred[*k as usize] {
                         None => inferred[*k as usize] = Some(aty),
                         Some(prev) if prev != aty && prev != Ty::Error && aty != Ty::Error => {
@@ -9360,23 +9491,24 @@ impl Analyzer {
                 })
                 .collect()
         } else {
-            if type_args.len() != nparams {
+            if fixed.len().saturating_add(type_args.len()) != nparams {
                 self.error(
                     codes::GENERICS_SEMA_PENDING,
                     format!(
                         "generic function `{}` expects {} type argument(s), found {}",
                         callee.name,
-                        nparams,
+                        nparams - fixed.len(),
                         type_args.len()
                     ),
                     callee.span,
                 );
                 return Ty::Error;
             }
-            match pre_targs {
+            let given: Vec<Ty> = match pre_targs {
                 Some(t) => t,
                 None => type_args.iter().map(|t| self.resolve_type(t)).collect(),
-            }
+            };
+            fixed.iter().copied().chain(given).collect()
         };
 
         // Record the resolved generic model for this call site: the resolved generic function and

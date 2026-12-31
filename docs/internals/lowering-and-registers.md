@@ -201,6 +201,12 @@ it never re-infers them.
   `weak(c)` to `MakeWeak`. Every other member or associated function is a generic native: the receiver (if any) and
   the arguments are evaluated into one consecutive window, then `CallNativeT` names the native (its index is the
   catalog length plus the member's position in the collection-native list) and declares the call's result type.
+- **Declared members.** A method or associated function declared in a record or enum body is an ordinary function
+  (named `Type::member` in the module). A method call `recv.m(args)` lowers to the direct `Call` of that function with
+  the receiver as the first argument of the call window: the receiver is evaluated once, into the window's first slot,
+  then the arguments into the following slots (`lower_call_with`). `Type::f(args)` lowers to the direct `Call`. A
+  generic member is a generic function whose leading type parameters are its type's, so the call carries the
+  receiver's type arguments like any generic call. No instruction or format is added.
 - **`for`.** The collection is evaluated once — for `enumerate()`, `keys()`, `values()` and `entries()` the view's
   receiver. `IterInit` writes three dedicated state registers that only `IterNext` reads; each iteration's `IterNext`
   writes the binding registers (a binding captured by a closure gets a fresh cell per iteration) or, at the end, jumps

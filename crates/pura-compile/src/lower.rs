@@ -20,8 +20,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use pura_ast::{
-    BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, Pattern, Program,
-    Stmt, UnOp,
+    member_display_name, BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, MatchArm, MatchBody,
+    Pattern, Program, Stmt, UnOp,
 };
 use pura_bytecode::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
@@ -1075,22 +1075,28 @@ pub(crate) fn lower_units_with_budgets(
     // a single shared body, in `GenericFuncId` order (declaration order).
     // Across modules, in canonical order: semantic analysis assigned function and generic-function identities in
     // exactly this order. Each generic declaration is paired with its program-wide name.
+    // Both follow `Program::functions` (a type's members at the type's position), the order semantic analysis numbers
+    // functions in; a member's program-wide name is `Type::member`.
     let generic_decls: Vec<(&FuncDecl, String)> = units
         .iter()
         .flat_map(|u| {
-            u.program.items.iter().filter_map(move |it| match it {
-                Item::Func(f) if !f.generic_params.is_empty() => {
-                    Some((f, u.decl_name(&f.name.name)))
-                }
-                _ => None,
-            })
+            u.program
+                .functions()
+                .filter(|(f, _)| !f.generic_params.is_empty())
+                .map(move |(f, owner)| {
+                    let name = match owner {
+                        Some(o) => u.decl_name(&member_display_name(&o.name.name, &f.name.name)),
+                        None => u.decl_name(&f.name.name),
+                    };
+                    (f, name)
+                })
         })
         .collect();
     let nongeneric_decls = units.iter().flat_map(|u| {
-        u.program.items.iter().filter_map(|it| match it {
-            Item::Func(f) if f.generic_params.is_empty() => Some(f),
-            _ => None,
-        })
+        u.program
+            .functions()
+            .filter(|(f, _)| f.generic_params.is_empty())
+            .map(|(f, _)| f)
     });
     let mut jobs: Vec<(&FuncDecl, Option<&GenericFuncDef>)> =
         nongeneric_decls.map(|f| (f, None)).collect();
@@ -2030,7 +2036,7 @@ impl<'a> Lowerer<'a> {
 
     fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
         let saved = self.cells_direct;
-        self.cells_direct = stmt_call_free(st);
+        self.cells_direct = stmt_call_free(st, self.model);
         let r = self.lower_stmt_inner(st);
         self.cells_direct = saved;
         r
@@ -2837,6 +2843,19 @@ impl<'a> Lowerer<'a> {
                 callee,
                 args,
                 span,
+            } if self.model.is_member_call(*id) => {
+                // A user-declared method: a direct call whose first argument is the receiver, evaluated once,
+                // before the arguments.
+                let Expr::Field { base, .. } = &**callee else {
+                    return None;
+                };
+                self.lower_call_with(*id, Some(base), args, *span)
+            }
+            Expr::Apply {
+                id,
+                callee,
+                args,
+                span,
             } => {
                 // The callee expression is evaluated first, then the arguments, left to right.
                 let callee_reg = self.lower_expr(callee)?;
@@ -2849,6 +2868,10 @@ impl<'a> Lowerer<'a> {
             Expr::RecordLit {
                 id, fields, span, ..
             } => self.lower_record_lit(*id, fields, *span),
+            // A user-declared associated function `Type::name(args)`: a direct call.
+            Expr::EnumCtor { id, args, span, .. } if self.model.is_assoc_call(*id) => {
+                self.lower_call(*id, args, *span)
+            }
             Expr::EnumCtor {
                 id,
                 variant,
@@ -4024,6 +4047,18 @@ impl<'a> Lowerer<'a> {
     /// result is assigned directly to a local or is an argument of an enclosing call). The callee identity
     /// comes from the semantic model (`Func` vs `Native`) — no re-resolution.
     fn lower_call(&mut self, call_id: pura_ast::NodeId, args: &[Expr], span: Span) -> Option<Reg> {
+        self.lower_call_with(call_id, None, args, span)
+    }
+
+    /// Lowers a direct call. With a `receiver` (a user-declared method call), the receiver is the call's first
+    /// argument: it is evaluated once, into the first window slot, before the arguments.
+    fn lower_call_with(
+        &mut self,
+        call_id: pura_ast::NodeId,
+        receiver: Option<&Expr>,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
         // A generic call carries its resolved callee and type arguments (in this function's scope); any other
         // call resolves to a non-generic function or a native.
         let target = match self.model.generic_call(call_id) {
@@ -4043,7 +4078,8 @@ impl<'a> Lowerer<'a> {
         };
         // Controlled limit (not a silent truncation): the calling convention encodes the argument
         // count in a u16. A call exceeding that is reported, failing this function's lowering.
-        if args.len() > u16::MAX as usize {
+        let all = args.len().saturating_add(usize::from(receiver.is_some()));
+        if all > u16::MAX as usize {
             let diag_span = args.first().map_or(span, Expr::span);
             self.diags.push(Diagnostic::error(
                 Category::Semantic,
@@ -4053,9 +4089,9 @@ impl<'a> Lowerer<'a> {
             ));
             return None;
         }
-        let argc = args.len() as u32;
+        let argc = all as u32;
         let base = self.temp_top;
-        for (i, arg) in args.iter().enumerate() {
+        for (i, arg) in receiver.into_iter().chain(args.iter()).enumerate() {
             // Argument evaluation uses registers above the [base, base+argc) block, so earlier
             // arguments and nested-call arguments stay intact.
             self.temp_top = base + argc;
@@ -4358,7 +4394,7 @@ impl LoweringMark {
 /// statements). Conservative: a call or application anywhere in them, a `match` with a block arm, or a `return` (its
 /// cleanups run after the value is computed) is not call-free. Closure literals are not entered (creating a closure does
 /// not run it). Iterative.
-fn stmt_call_free(st: &Stmt) -> bool {
+fn stmt_call_free(st: &Stmt, model: &SemanticModel) -> bool {
     let roots: Vec<&Expr> = match st {
         Stmt::Binding { init, .. } => vec![init],
         Stmt::Assign { value, .. } => vec![value],
@@ -4378,6 +4414,8 @@ fn stmt_call_free(st: &Stmt) -> bool {
     while let Some(e) = stack.pop() {
         match e {
             Expr::Call { .. } | Expr::Apply { .. } => return false,
+            // A user-declared associated function `Type::name(args)` is a call.
+            Expr::EnumCtor { id, .. } if model.is_assoc_call(*id) => return false,
             Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(expr),
             Expr::Binary { lhs, rhs, .. } => {
                 stack.push(lhs);

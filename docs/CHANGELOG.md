@@ -15,6 +15,19 @@
   is a magnitude, never a two's-complement pattern). None of these forms was valid before, so no existing program
   changes meaning.
 
+### Added (members of records and enums, EXPERIMENTAL)
+
+- A record or enum may declare member functions in its body, after its fields or variants: **methods**, whose first
+  parameter is `self` (`p.moved(1, 0)`), and **associated functions** (`Point::new(1, 2)`). Calls are resolved
+  statically and compile to direct calls; the receiver is evaluated once, before the arguments. Members of a generic
+  type take the type's arguments from the receiver (or from `Type::<A>::name`) and may declare their own type
+  parameters. A member is private to its module unless declared `pub fn` (`semantic:E0043` from another module;
+  `semantic:E0045` when a public member exposes a non-public type). Members are not values (`semantic:E0062`) and are
+  not bound as names; a member named like a field or variant, or declared twice, is `semantic:E0021`. Receivers are
+  values: `self` is immutable and a method cannot change the caller's binding. New syntax error `syntax:S0022` for a
+  malformed member declaration. No bytecode or VM change: programs without members compile to the same bytecode as
+  before. See the language reference §11.6.
+
 ### Fixed (generic function signatures)
 
 - A generic function's parameter and return types are now checked against the bounds of the generic types they apply

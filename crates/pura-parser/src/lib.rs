@@ -11,8 +11,8 @@
 use pura_ast::{
     BinOp, Block, ClosureLit, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit,
     FnTypeRef, FuncDecl, GenericParam, Ident, ImportDecl, ImportItem, ImportKind, Item, MatchArm,
-    MatchBody, ModulePath, NodeId, Param, PathRoot, Pattern, Program, QualifiedVariantPattern,
-    RecordDecl, Stmt, TypeRef, UnOp, VariantDecl, Visibility,
+    MatchBody, MemberDecl, ModulePath, NodeId, Param, PathRoot, Pattern, Program,
+    QualifiedVariantPattern, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl, Visibility,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_base, lex_with_budget, Lexed, Token, TokenKind};
@@ -849,7 +849,11 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::LParen, "S0003", "(") {
             return None;
         }
-        let mut params = Vec::new();
+        self.parse_params_rest(Vec::new())
+    }
+
+    /// The rest of a parameter list after `(` (and after a member's receiver), through the closing `)`.
+    fn parse_params_rest(&mut self, mut params: Vec<Param>) -> Option<Vec<Param>> {
         if !matches!(self.peek(), TokenKind::RParen) {
             loop {
                 let p_name = self.expect_ident("S0002")?;
@@ -985,7 +989,10 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut fields = Vec::new();
-        if !matches!(self.peek(), TokenKind::RBrace) {
+        if !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+        ) {
             loop {
                 let f_name = self.expect_ident("S0002")?;
                 if !self.expect(&TokenKind::Colon, "S0003", ":") {
@@ -999,7 +1006,10 @@ impl<'a> Parser<'a> {
                     span: f_span,
                 });
                 if self.eat(&TokenKind::Comma) {
-                    if matches!(self.peek(), TokenKind::RBrace) {
+                    if matches!(
+                        self.peek(),
+                        TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+                    ) {
                         break; // trailing comma
                     }
                     continue;
@@ -1007,6 +1017,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let members = self.parse_members(&name, &generic_params)?;
         let end = self.peek_span();
         if !self.expect(&TokenKind::RBrace, "S0003", "}") {
             return None;
@@ -1016,6 +1027,7 @@ impl<'a> Parser<'a> {
             vis: Visibility::Private,
             generic_params,
             fields: exact(fields),
+            members,
             span: start.to(end),
         })
     }
@@ -1032,7 +1044,10 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut variants = Vec::new();
-        if !matches!(self.peek(), TokenKind::RBrace) {
+        if !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+        ) {
             loop {
                 let v_name = self.expect_ident("S0002")?;
                 let mut payloads = Vec::new();
@@ -1070,7 +1085,10 @@ impl<'a> Parser<'a> {
                     span: v_span,
                 });
                 if self.eat(&TokenKind::Comma) {
-                    if matches!(self.peek(), TokenKind::RBrace) {
+                    if matches!(
+                        self.peek(),
+                        TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+                    ) {
                         break; // trailing comma
                     }
                     continue;
@@ -1078,6 +1096,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let members = self.parse_members(&name, &generic_params)?;
         let end = self.peek_span();
         if !self.expect(&TokenKind::RBrace, "S0003", "}") {
             return None;
@@ -1087,8 +1106,166 @@ impl<'a> Parser<'a> {
             vis: Visibility::Private,
             generic_params,
             variants: exact(variants),
+            members,
             span: start.to(end),
         })
+    }
+
+    /// The member functions at the end of a record or enum body: `[pub] fn name[<…>](params) [-> R] { … }`, each a
+    /// method when its first parameter is the receiver `self` (written without a type), otherwise an associated
+    /// function. The parser desugars the receiver into a first parameter `self: Owner<P…>` and prepends the owner's
+    /// type parameters to the member's own (see [`MemberDecl`]).
+    fn parse_members(
+        &mut self,
+        owner: &Ident,
+        owner_generics: &[GenericParam],
+    ) -> Option<Vec<MemberDecl>> {
+        let mut members = Vec::new();
+        while matches!(self.peek(), TokenKind::KwFn | TokenKind::KwPub) {
+            let start = self.peek_span();
+            let vis = if self.eat(&TokenKind::KwPub) {
+                if !matches!(self.peek(), TokenKind::KwFn) {
+                    self.error(
+                        "S0022",
+                        "only a member function can follow `pub` in a type body: `pub fn name(…) { … }`",
+                        self.peek_span(),
+                    );
+                    self.skip_type_body();
+                    return None;
+                }
+                Visibility::Public
+            } else {
+                Visibility::Private
+            };
+            self.bump(); // fn
+            let name = self.expect_ident("S0002")?;
+            let own_generics = self.parse_generic_params()?;
+            if !self.expect(&TokenKind::LParen, "S0003", "(") {
+                return None;
+            }
+            let mut params = Vec::new();
+            let mut receiver = false;
+            if matches!(self.peek(), TokenKind::Ident)
+                && self.ident_text(self.peek_span()) == "self"
+            {
+                let self_ident = self.expect_ident("S0002")?;
+                if matches!(self.peek(), TokenKind::Colon) {
+                    self.error(
+                        "S0022",
+                        "the receiver `self` is written without a type: its type is the type that declares the member",
+                        self.peek_span(),
+                    );
+                    self.skip_type_body();
+                    return None;
+                }
+                let ty = self.owner_type_ref(owner, owner_generics, self_ident.span);
+                params.push(Param {
+                    span: self_ident.span,
+                    name: self_ident,
+                    ty,
+                });
+                receiver = true;
+                if self.eat(&TokenKind::Comma) {
+                    // The remaining parameters (or the closing parenthesis after a trailing comma).
+                } else if !matches!(self.peek(), TokenKind::RParen) {
+                    self.error("S0003", "',' or ')' expected", self.peek_span());
+                    return None;
+                }
+            }
+            let params = self.parse_params_rest(params)?;
+            let ret = if self.eat(&TokenKind::Arrow) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            let span = start.to(body.span);
+            let mut generic_params = Vec::with_capacity(owner_generics.len() + own_generics.len());
+            for g in owner_generics {
+                // A copy with fresh node identities: the member declares the owner's parameters again.
+                let id = self.fresh();
+                let bounds = g
+                    .bounds
+                    .iter()
+                    .map(|b| Ident {
+                        id: self.fresh(),
+                        name: b.name.clone(),
+                        span: b.span,
+                    })
+                    .collect();
+                generic_params.push(GenericParam {
+                    name: Ident {
+                        id,
+                        name: g.name.name.clone(),
+                        span: g.name.span,
+                    },
+                    bounds,
+                    span: g.span,
+                });
+            }
+            generic_params.extend(own_generics);
+            members.push(MemberDecl {
+                func: FuncDecl {
+                    name,
+                    vis,
+                    generic_params,
+                    params,
+                    ret,
+                    body,
+                    span,
+                },
+                receiver,
+                owner_params: owner_generics.len(),
+            });
+        }
+        if !matches!(self.peek(), TokenKind::RBrace) && !members.is_empty() {
+            self.error(
+                "S0022",
+                "fields and variants come before the member functions of a type",
+                self.peek_span(),
+            );
+            self.skip_type_body();
+            return None;
+        }
+        Some(exact(members))
+    }
+
+    /// Recovery after a malformed member declaration at the level of a type body (not inside a nested block): skips
+    /// to the type's closing `}` (balancing nested braces) and consumes it, so the error does not cascade into the
+    /// following declarations.
+    fn skip_type_body(&mut self) {
+        let mut depth: u32 = 0;
+        loop {
+            match self.peek() {
+                TokenKind::Eof => return,
+                TokenKind::LBrace => depth = depth.saturating_add(1),
+                TokenKind::RBrace if depth == 0 => {
+                    self.bump();
+                    return;
+                }
+                TokenKind::RBrace => depth -= 1,
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    /// The type of a member's receiver: the owner type applied to its own type parameters (`Box<T>`), at `span`.
+    fn owner_type_ref(&mut self, owner: &Ident, generics: &[GenericParam], span: Span) -> TypeRef {
+        TypeRef {
+            name: owner.name.clone(),
+            args: generics
+                .iter()
+                .map(|g| TypeRef {
+                    name: g.name.name.clone(),
+                    args: Vec::new(),
+                    func: None,
+                    span,
+                })
+                .collect(),
+            func: None,
+            span,
+        }
     }
 
     // ---- blocks / statements ----------------------------------------------------------
@@ -3072,3 +3249,5 @@ mod a4_tests;
 mod a5_tests;
 #[cfg(test)]
 mod capacity_tests;
+#[cfg(test)]
+mod member_tests;

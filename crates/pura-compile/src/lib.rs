@@ -191,10 +191,8 @@ pub fn evaluate_program_consts_with_budget(
         }
     }
     for u in units {
-        for item in &u.program.items {
-            if let Item::Func(f) = item {
-                ev.eval_block_consts(&f.body);
-            }
+        for (f, _) in u.program.functions() {
+            ev.eval_block_consts(&f.body);
         }
     }
     ConstValues {
