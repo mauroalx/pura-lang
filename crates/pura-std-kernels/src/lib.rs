@@ -20,7 +20,7 @@
 //! A kernel context cannot be constructed outside the VM (private fields):
 //!
 //! ```compile_fail,E0451
-//! let _ = pura_vm::kernel::KernelCtx { cx: todo!(), args: &[], result: None };
+//! let _ = pura_vm::kernel::KernelCtx { cx: todo!(), args: &[], catalog: todo!(), result: None };
 //! ```
 //!
 //! The proof of an installed result cannot be fabricated (private field):
