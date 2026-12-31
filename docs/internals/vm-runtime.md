@@ -306,7 +306,7 @@ Load-time lowering (`ext::lower`, from verified code only) may turn an instructi
 operands inline, in the same 16-byte entry and at the same pc. The simple loop has exactly one arm for all of them,
 which leaves the loop through `leave!`; the driver then runs the operation out of line (`ext::step`): one step charge
 (under a finite step policy), then a call through a 256-row table indexed by the slot, whose rows without an operation
-fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Three
+fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Four
 families go through the table:
 
 - **collection:** `IndexGet`, `IndexSet` and `Len`, run by the same collection implementation as the general dispatch,
@@ -320,9 +320,13 @@ families go through the table:
   argument reads, the integrity check, the member's single implementation, the return-type check, the write;
 - **upvalue:** `GetUpval`/`SetUpval` (format 9), run by the general dispatch's own bodies. The simple loop and the
   switch window (below) run `GetUpval` in place, through the same step function, and read an open upvalue with a
-  scalar content directly from its register (same step, value and register effect).
+  scalar content directly from its register (same step, value and register effect);
+- **integer:** `IntBits` (format 13; the sub-operation byte rides in the entry), run by the general dispatch's own
+  body (`exec::int_bits`: both operands read as `Int`, `ops::int_bits`, `dst` written only on success). It is a scalar
+  operation placed in this tier, rather than given a simple-loop arm, so that adding it leaves the simple loop's
+  machine code unchanged; in a contained loop it runs from the stretch's window like any other extension operation.
 
-A fourth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
+A fifth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
 integrity fault) and is run by the driver itself, because it needs the frame stack. Every reserved slot is distinct
 from the member range and from every other (a compile-time assertion).
 

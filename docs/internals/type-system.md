@@ -28,7 +28,8 @@ return annotation means `Unit`.
 - **Equality** `== !=`: same type (not `Unit`) → `Bool`.
 - **Logical** `&& ||`: both `Bool` → `Bool`. **Both operands are type-checked** even though the
   operators short-circuit at runtime (checking is independent of runtime evaluation).
-- **Unary** `-` requires numeric; `!` requires `Bool`.
+- **Bitwise and shifts** `& | ^ << >> >>>`: both operands `Int` → `Int` (any other type, `Bool` included, is `E0016`).
+- **Unary** `-` requires numeric; `!` requires `Bool`; `~` requires `Int`.
 - `if`/`while` conditions must be `Bool` (`E0015`) — there is no truthiness.
 
 ## Local inference

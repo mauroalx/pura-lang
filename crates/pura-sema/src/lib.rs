@@ -8708,6 +8708,14 @@ impl Analyzer {
                     Ty::Error
                 }
             }
+            UnOp::BitNot => {
+                if t == Ty::Int {
+                    Ty::Int
+                } else {
+                    self.operand_error("unary `~` requires an `Int` operand", t, span);
+                    Ty::Error
+                }
+            }
         }
     }
 
@@ -8767,6 +8775,21 @@ impl Analyzer {
                 } else {
                     self.binop_error(op, lt, rt, span);
                     Ty::Bool
+                }
+            }
+            // Bitwise operators and shifts are defined on `Int` only (no non-short-circuit `Bool` form: `&&` / `||`
+            // are the logical operators).
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => {
+                if lt == Ty::Int && rt == Ty::Int {
+                    Ty::Int
+                } else {
+                    self.binop_error(op, lt, rt, span);
+                    Ty::Error
                 }
             }
         }
@@ -9853,7 +9876,17 @@ fn item_is_pub(item: &Item) -> bool {
 
 fn nominal_result(op: BinOp) -> Ty {
     match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Error,
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::UShr => Ty::Error,
         _ => Ty::Bool,
     }
 }

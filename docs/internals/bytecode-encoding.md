@@ -34,8 +34,15 @@ with a format that is an **explicit, stable byte layout** — independent of the
 
 ## Format version 13 (current): native identity
 
-Version 13 adds one section, **imports**, between the closed type table and the function table; every other section
-and every instruction encoding is unchanged byte for byte. The header carries `format_version: u16 = 13`.
+Version 13 adds one section, **imports**, between the closed type table and the function table, and one instruction,
+the integer bit operation (opcode 55, below); every other section and every existing instruction encoding is unchanged
+byte for byte. The header carries `format_version: u16 = 13`.
+
+| Opcode | Instruction | Operands, in wire order |
+|---|---|---|
+| 55 | `IntBits` | `op: u8` (`0` `&`, `1` `\|`, `2` `^`, `3` `<<`, `4` `>>`, `5` `>>>`; any other value is `BadTag { what: "integer bit operation" }`), `dst`, `a`, `b` |
+
+Opcodes `≥ 56` are `BadOpcode`.
 
 ```text
 imports := n_natives: u32, n_natives × (index: u32, name: u32 len + UTF-8, contract_version: u16)
@@ -73,7 +80,7 @@ version 4, as everywhere.
 | 11 | 53 | `MapMatch` | `op: u8` (`0` `Map.get`, `1` `Map.remove`; any other value is `BadTag`), `map`, `key`, a flag byte (`0` no destination, `1` followed by `dst`; any other value is `BadTag`), `val: u8` (the primitive tag of `Unit` `0`, `Bool` `1`, `Int` `2` or `Float` `3`; any other value is `BadTag`), `none: u32` |
 | 12 | 54 | `MapSetInt` | `map`, `key`, `src`, `val: u8` (as `MapMatch`'s) |
 
-Opcodes `≥ 55` are `BadOpcode`. The decoder's same-module well-formedness pass checks `UpvalOpen`'s `TypeRef` as
+(Version 13 adds opcode 55; see above.) The decoder's same-module well-formedness pass checks `UpvalOpen`'s `TypeRef` as
 `CellNew`'s (a closed-table id in range; an open-table entry only in a generic function or as a cell element type, and
 in range) and `MapMatch`'s `none` target (in range, `IndexOutOfRange { what: "map match target" }`); every other
 operand is checked by the verifier (`bytecode-verification.md`).

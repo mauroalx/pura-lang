@@ -229,6 +229,31 @@ impl<'a> Parser<'a> {
         t
     }
 
+    /// The binary operator at the current position: the operator, its left binding power and the number of tokens it
+    /// spans. The shifts are not tokens: `<<` is two `<` and `>>` / `>>>` two / three `>` whose spans are **adjacent**
+    /// (no space, comment or line break between them), so `a > > b` stays two comparisons (a syntax error), and nested
+    /// type arguments (`List<List<Int>>`, parsed by the type parser, never here) keep closing with separate `>` tokens.
+    /// The longest adjacent run of at most three is taken.
+    fn peek_bin_op(&self) -> Option<(BinOp, u8, usize)> {
+        let adjacent = |i: usize, kind: TokenKind| {
+            let at = |j: usize| &self.toks[(self.pos + j).min(self.toks.len() - 1)];
+            self.pos + i < self.toks.len()
+                && at(i).kind == kind
+                && at(i - 1).span.hi == at(i).span.lo
+        };
+        match self.peek() {
+            TokenKind::Lt if adjacent(1, TokenKind::Lt) => Some((BinOp::Shl, BP_SHIFT, 2)),
+            TokenKind::Gt if adjacent(1, TokenKind::Gt) => {
+                if adjacent(2, TokenKind::Gt) {
+                    Some((BinOp::UShr, BP_SHIFT, 3))
+                } else {
+                    Some((BinOp::Shr, BP_SHIFT, 2))
+                }
+            }
+            k => bin_op(k).map(|(op, bp)| (op, bp, 1)),
+        }
+    }
+
     /// The kind of the token after the current one (the end-of-file token at the end).
     fn peek_second(&self) -> &TokenKind {
         &self.toks[(self.pos + 1).min(self.toks.len() - 1)].kind
@@ -1668,11 +1693,13 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Option<Expr> {
         let mut lhs = self.parse_prefix()?;
-        while let Some((op, lbp)) = bin_op(self.peek()) {
+        while let Some((op, lbp, ntoks)) = self.peek_bin_op() {
             if lbp < min_bp {
                 break;
             }
-            self.bump(); // operator
+            for _ in 0..ntoks {
+                self.bump(); // operator (one token, or the 2–3 adjacent `<` / `>` of a shift)
+            }
             let rhs = self.parse_expr_bp(lbp + 1)?; // left-assoc
             let span = lhs.span().to(rhs.span());
             let id = self.fresh();
@@ -1722,7 +1749,12 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            TokenKind::Bang => {
+            TokenKind::Bang | TokenKind::Tilde => {
+                let op = if matches!(self.peek(), TokenKind::Bang) {
+                    UnOp::Not
+                } else {
+                    UnOp::BitNot
+                };
                 let start = self.peek_span();
                 self.bump();
                 let e = self.parse_prefix()?;
@@ -1730,7 +1762,7 @@ impl<'a> Parser<'a> {
                 let id = self.fresh();
                 Some(Expr::Unary {
                     id,
-                    op: UnOp::Not,
+                    op,
                     expr: Box::new(e),
                     span,
                 })
@@ -2555,7 +2587,13 @@ fn stmt_span(s: &Stmt) -> Span {
     }
 }
 
-/// Binary operator and its *left binding power* (higher = binds tighter). All left-assoc.
+/// The left binding power of the shifts `<<`, `>>`, `>>>` (recognized from adjacent tokens by
+/// `Parser::peek_bin_op`): above `&`, below `+` / `-`.
+const BP_SHIFT: u8 = 8;
+
+/// Single-token binary operator and its *left binding power* (higher = binds tighter). All left-assoc. From loosest to
+/// tightest: `||`; `&&`; `==` `!=`; `<` `<=` `>` `>=`; `|`; `^`; `&`; the shifts ([`BP_SHIFT`]); `+` `-`; `*` `/` `%`.
+/// The bitwise operators bind tighter than the comparisons, so `x & 1 == 0` is `(x & 1) == 0`.
 fn bin_op(k: &TokenKind) -> Option<(BinOp, u8)> {
     let r = match k {
         TokenKind::PipePipe => (BinOp::Or, 1),
@@ -2566,11 +2604,14 @@ fn bin_op(k: &TokenKind) -> Option<(BinOp, u8)> {
         TokenKind::Le => (BinOp::Le, 4),
         TokenKind::Gt => (BinOp::Gt, 4),
         TokenKind::Ge => (BinOp::Ge, 4),
-        TokenKind::Plus => (BinOp::Add, 5),
-        TokenKind::Minus => (BinOp::Sub, 5),
-        TokenKind::Star => (BinOp::Mul, 6),
-        TokenKind::Slash => (BinOp::Div, 6),
-        TokenKind::Percent => (BinOp::Rem, 6),
+        TokenKind::Pipe => (BinOp::BitOr, 5),
+        TokenKind::Caret => (BinOp::BitXor, 6),
+        TokenKind::Amp => (BinOp::BitAnd, 7),
+        TokenKind::Plus => (BinOp::Add, 9),
+        TokenKind::Minus => (BinOp::Sub, 9),
+        TokenKind::Star => (BinOp::Mul, 10),
+        TokenKind::Slash => (BinOp::Div, 10),
+        TokenKind::Percent => (BinOp::Rem, 10),
         _ => return None,
     };
     Some(r)
@@ -3339,6 +3380,8 @@ mod tests {
 mod a4_tests;
 #[cfg(test)]
 mod a5_tests;
+#[cfg(test)]
+mod bitwise_tests;
 #[cfg(test)]
 mod capacity_tests;
 #[cfg(test)]

@@ -24,8 +24,8 @@ use std::fmt;
 use crate::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
     CollCtor, CollEntry, Const, ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry,
-    FunctionChunk, FunctionKind, InstanceEntry, Instr, Intrinsic, IterMode, NativeIdx, NumBinOp,
-    PrimTy, Reg, TypeDef, TypeExpr, TypeRef, BYTECODE_FORMAT_VERSION, MAGIC,
+    FunctionChunk, FunctionKind, InstanceEntry, Instr, IntBitsOp, Intrinsic, IterMode, NativeIdx,
+    NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef, BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -437,6 +437,8 @@ mod op {
     pub const MAP_MATCH: u8 = 53;
     // Typed map index write (format 12). Appended; no renumbering.
     pub const MAP_SET_INT: u8 = 54;
+    // Integer bit operation (format 13). Appended; no renumbering.
+    pub const INT_BITS: u8 = 55;
 }
 
 /// `TypeExpr` wire tags (format v8). `0x00..=0x04` and `0x0A` (`Error`) primitives, `0x0B` + `u16` a handle leaf,
@@ -1098,6 +1100,13 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
         }
         Instr::IntArith { op, dst, a, b } => enc_arith(w, op::INT_ARITH, op, dst, a, b),
         Instr::FloatArith { op, dst, a, b } => enc_arith(w, op::FLOAT_ARITH, op, dst, a, b),
+        Instr::IntBits { op: bop, dst, a, b } => {
+            w.u8(op::INT_BITS);
+            w.u8(bop.to_byte());
+            w.reg(dst);
+            w.reg(a);
+            w.reg(b);
+        }
         Instr::NegInt { dst, a } => {
             w.u8(op::NEG_INT);
             w.reg(dst);
@@ -2298,6 +2307,19 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
                 b: r.reg()?,
             }
         }
+        op::INT_BITS => {
+            let b = r.u8()?;
+            let op = IntBitsOp::from_byte(b).ok_or(DecodeError::BadTag {
+                what: "integer bit operation",
+                value: b,
+            })?;
+            Instr::IntBits {
+                op,
+                dst: r.reg()?,
+                a: r.reg()?,
+                b: r.reg()?,
+            }
+        }
         op::NEG_INT => Instr::NegInt {
             dst: r.reg()?,
             a: r.reg()?,
@@ -2833,6 +2855,12 @@ mod tests {
                 a: Reg(3),
                 b: Reg(3),
             },
+            Instr::IntBits {
+                op: IntBitsOp::Shr,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
             Instr::NegInt {
                 dst: Reg(2),
                 a: Reg(2),
@@ -2937,6 +2965,81 @@ mod tests {
         let bytes = enc(&m);
         let back = decode(&bytes).expect("decodes");
         assert!(modules_eq(&m, &back), "round-trip must be identity");
+    }
+
+    /// Format 13: every `IntBits` sub-operation round-trips with its operands, and its layout is opcode 55, the
+    /// sub-operation byte and the three registers.
+    #[test]
+    fn int_bits_round_trips_every_operation() {
+        for op in IntBitsOp::ALL {
+            let mut m = BytecodeModule::new();
+            let mut f = FunctionChunk::new("f", 0);
+            f.num_registers = 3;
+            f.ret_ty = TypeExpr::Prim(PrimTy::Int);
+            f.code = vec![
+                Instr::IntBits {
+                    op,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                Instr::Return { src: Some(Reg(2)) },
+            ];
+            m.functions.push(f);
+            let bytes = enc(&m);
+            let back = decode(&bytes).expect("decodes");
+            assert!(
+                modules_eq(&m, &back),
+                "IntBits round-trip identity ({op:?})"
+            );
+            assert_eq!(op::INT_BITS, 55);
+        }
+    }
+
+    /// Format 13: a sub-operation byte outside `0..=5` is a controlled `BadTag`, and a truncated instruction is a
+    /// controlled end of input.
+    #[test]
+    fn int_bits_rejects_an_unknown_operation_and_truncation() {
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 3;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Int);
+        f.code = vec![Instr::IntBits {
+            op: IntBitsOp::UShr,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        }];
+        m.functions.push(f);
+        let bytes = enc(&m);
+        let positions: Vec<usize> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, &x)| x == op::INT_BITS)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            positions.len(),
+            1,
+            "the opcode byte is unique in this module"
+        );
+        let pos = positions[0];
+        assert_eq!(bytes[pos + 1], IntBitsOp::UShr.to_byte());
+        for bad in [6u8, 7, 0x80, 0xFF] {
+            let mut b = bytes.clone();
+            b[pos + 1] = bad;
+            assert!(
+                matches!(
+                    decode(&b),
+                    Err(DecodeError::BadTag {
+                        what: "integer bit operation",
+                        ..
+                    })
+                ),
+                "sub-operation byte {bad}"
+            );
+        }
+        assert!(decode(&bytes[..pos + 2]).is_err());
     }
 
     #[test]

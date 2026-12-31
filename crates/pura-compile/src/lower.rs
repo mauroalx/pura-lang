@@ -26,7 +26,8 @@ use pura_ast::{
 use pura_bytecode::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
     CodeOffset, CollCtor, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk,
-    FunctionKind, InstanceEntry, Instr, IterMode, KeyOp, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    FunctionKind, InstanceEntry, Instr, IntBitsOp, IterMode, KeyOp, NativeIdx, PrimTy, Reg,
+    TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
@@ -2810,6 +2811,17 @@ impl<'a> Lowerer<'a> {
                     (UnOp::Neg, Ty::Int) => Instr::NegInt { dst, a },
                     (UnOp::Neg, Ty::Float) => Instr::NegFloat { dst, a },
                     (UnOp::Not, Ty::Bool) => Instr::Not { dst, a },
+                    // `~a` is `a ^ -1`: the constant `-1` is loaded after the operand (the operand is evaluated first,
+                    // as for every unary operator), and the bit operation writes the result.
+                    (UnOp::BitNot, Ty::Int) => {
+                        let m = self.load_const(Const::Int(-1), *span)?;
+                        Instr::IntBits {
+                            op: IntBitsOp::Xor,
+                            dst,
+                            a,
+                            b: m,
+                        }
+                    }
                     _ => return None,
                 };
                 self.emit(instr, *span);
@@ -4289,6 +4301,20 @@ impl<'a> Lowerer<'a> {
                     _ => return None,
                 }
             }
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => match lty {
+                Ty::Int => Instr::IntBits {
+                    op: crate::bits_op(op),
+                    dst,
+                    a,
+                    b,
+                },
+                _ => return None,
+            },
             BinOp::And | BinOp::Or => return None,
         };
         Some(instr)
@@ -4713,6 +4739,8 @@ fn retargetable_dst(instr: &mut Instr) -> Option<&mut Reg> {
     match instr {
         Instr::LoadConst { dst, .. }
         | Instr::IntArith { dst, .. }
+        // Format 13: reads both operands, then writes `dst` only on success (`exec::int_bits`).
+        | Instr::IntBits { dst, .. }
         | Instr::FloatArith { dst, .. }
         | Instr::NegInt { dst, .. }
         | Instr::NegFloat { dst, .. }
@@ -5196,6 +5224,37 @@ mod tests {
         assert!(!may_redirect(x, x, 3, 10, None, None));
         // The first temporary is a temporary.
         assert!(may_redirect(Reg(3), x, 3, 10, None, None));
+    }
+
+    /// Format 13: a bit operation writes the binding directly (no copy), also when the binding is an operand.
+    #[test]
+    fn a_bit_operation_result_is_written_directly_into_its_binding() {
+        let r = lower("fn f(a: Int, b: Int) -> Int {\n  var x = a & b\n  x = x << b\n  return x\n}\nfn main() {\n  print(f(6, 3))\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(f.name, "f");
+        assert!(
+            matches!(
+                f.code[..],
+                [
+                    Instr::IntBits {
+                        dst: Reg(2),
+                        a: Reg(0),
+                        b: Reg(1),
+                        ..
+                    },
+                    Instr::IntBits {
+                        dst: Reg(2),
+                        a: Reg(2),
+                        b: Reg(1),
+                        ..
+                    },
+                    Instr::Return { src: Some(Reg(2)) },
+                ]
+            ),
+            "code: {:?}",
+            f.code
+        );
     }
 
     #[test]

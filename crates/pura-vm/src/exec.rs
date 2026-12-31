@@ -214,6 +214,7 @@ fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
         ArithError::IntOverflow => VmError::IntOverflow { func, pc },
         ArithError::DivByZero => VmError::DivByZero { func, pc },
         ArithError::RemByZero => VmError::RemByZero { func, pc },
+        ArithError::ShiftCount => VmError::ShiftCount { func, pc },
     }
 }
 
@@ -754,6 +755,13 @@ fn execute_mode<const METERED: bool>(
                                 host, verified, module, instances, &resolver, &mut state, out,
                                 limits, native.0, base, argc, dst, ret, func_id, pcu,
                             )?;
+                        }
+                        // Format 13: the integer bit operation (one out-of-line call, shared with its extension
+                        // operation).
+                        Instr::IntBits { op, dst, a, b } => {
+                            let mut f = top(&mut state);
+                            int_bits(&mut f, op, dst, a, b, func_id, pcu)?;
+                            f.pc += 1;
                         }
                         Instr::StrEq { ne, dst, a, b } => {
                             let f = state.top();
@@ -6714,6 +6722,27 @@ fn field_error(
     }
 }
 
+/// `IntBits` (format 13): `dst := a <op> b` on `Int`, by [`ops::int_bits`] (the semantics constant evaluation uses).
+/// The single implementation of the instruction, run by the general dispatch and by its extension operation: both
+/// operands are read first (a non-`Int` operand is a controlled type error, defense in depth behind the verifier), and
+/// `dst` is written only on success, so a refused shift count leaves it unchanged. The caller charges the instruction's
+/// one step and advances the pc.
+#[inline(never)]
+pub(crate) fn int_bits(
+    f: &mut crate::frame::FrameMut<'_>,
+    op: pura_bytecode::IntBitsOp,
+    dst: Reg,
+    a: Reg,
+    b: Reg,
+    func: u32,
+    pc: u32,
+) -> Result<(), VmError> {
+    let (av, bv) = (f.read_int(a, pc)?, f.read_int(b, pc)?);
+    let r = ops::int_bits(op, av, bv).map_err(|e| arith_to_vm(e, func, pc))?;
+    f.write_int(dst, r);
+    Ok(())
+}
+
 #[inline(always)]
 fn top(state: &mut ExecState) -> crate::frame::FrameMut<'_> {
     state.top_mut()
@@ -6788,6 +6817,7 @@ mod tests {
             | Instr::IterNext { .. }
             | Instr::MapMatch { .. }
             | Instr::MapSetInt { .. }
+            | Instr::IntBits { .. }
             | Instr::MakeWeak { .. }
             | Instr::Upgrade { .. }
             | Instr::CallNativeT { .. } => false,

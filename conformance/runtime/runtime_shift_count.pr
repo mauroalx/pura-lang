@@ -1,0 +1,2 @@
+fn f(a: Int, n: Int) -> Int { return a >>> n }
+fn main() { let x = f(1, -1) }

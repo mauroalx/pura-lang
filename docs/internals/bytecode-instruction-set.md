@@ -65,6 +65,7 @@ documents its operands, register effects, preconditions, and possible failures.
 | `IntArith { op, dst, a, b }` | `Int` `+ - * / %` | checked: overflow / `/0` → controlled panic |
 | `FloatArith { op, dst, a, b }` | `Float` `+ - * / %` | IEEE-754 |
 | `NegInt`/`NegFloat { dst, a }` | unary `-` | `NegInt` checked (`-i64::MIN`) |
+| `IntBits { op, dst, a, b }` | `Int` `& \| ^ << >> >>>` (format 13) | shift count outside `0..=63` → controlled panic; `~a` lowers to `a ^ -1` |
 | `Not { dst, a }` | `Bool` `!` | |
 | `IntCmp`/`FloatCmp { op, dst, a, b }` | numeric `< <= > >= == !=` → Bool | NaN per IEEE-754 |
 | `BoolEq`/`StrEq { ne, dst, a, b }` | `== / !=` on Bool / String | String by exact content |
@@ -147,6 +148,18 @@ the generic lowering.
 The compiler emits `MapSetInt` for an index assignment whose receiver's static type is a closed `Map<Int, V>` with `V`
 an inline scalar; every other index assignment keeps `IndexSet`. The verifier requires `map` to hold exactly
 `Map<Int, val>`, `key` an `Int` and `src` a `val`.
+
+### Integer bit operation (format 13, EXPERIMENTAL)
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 55 | `IntBits op, dst, a, b` | `dst := a op b` on `Int` (two's complement): `&`, `\|`, `^` never fail; `<<` discards the bits shifted out (no overflow check), `>>` replicates the sign bit, `>>>` shifts in zeros. A shift count `b` outside `0..=63` is a controlled panic (`VmError::ShiftCount`), never masked; `dst` is written only on success. One step. |
+
+One opcode with a sub-operation byte (as `CollKey`), not six. The bitwise complement has no opcode: `~a` is lowered to
+`IntBits Xor a, k` with `k` a register holding the constant `-1`. The semantics are `pura_bytecode::ops::int_bits`, the
+function constant evaluation also uses, so a folded `const` and the executed instruction agree on every result and
+refusal. The verifier requires `a` and `b` to be `Int` and types `dst` as `Int`. The VM runs it as an extension-tier
+operation (`vm-runtime.md`): the simple loop has no arm of its own for it.
 
 ### Open upvalues (format v9, EXPERIMENTAL)
 

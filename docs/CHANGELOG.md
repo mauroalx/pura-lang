@@ -6,6 +6,21 @@
 
 ## [Unreleased]
 
+### Added (bitwise operators and shifts, EXPERIMENTAL)
+
+- On `Int`: `&`, `|`, `^` (bitwise and, or, exclusive or), the prefix complement `~`, and the shifts `<<`, `>>`
+  (arithmetic) and `>>>` (logical). They bind tighter than the comparisons and looser than `+`/`-` (`x & 1 == 0` is
+  `(x & 1) == 0`; `1 + 2 << 3` is `24`); see the precedence table in the language reference §5. A shift count outside
+  `0..=63` is a controlled panic at run time ("shift count out of range") and the new error `semantic:E0065` in a
+  `const`; the count is never masked. `<<` discards the bits shifted out. Other operand types are `semantic:E0016`.
+- The shifts are written without spaces (`a > > b` is not a shift); the lexer still emits single `<` / `>`, so nested
+  type arguments (`List<List<Int>>`, `f::<List<Int>>(x)`) are unchanged.
+- Bytecode format 13 (unreleased) gains one instruction, `IntBits` (opcode 55, a sub-operation byte and three
+  registers); `~a` compiles to `a ^ -1`. No other encoding changes, and programs that do not use these operators
+  compile to the same bytecode as before. The VM runs the instruction in its extension tier.
+- `lexical:L0005` (a lone `&` or `|`) is no longer produced, since both are now operators; the code stays reserved.
+  A program that used them was already invalid and still is: `|x| x` (not closure syntax) is now `syntax:S0004`.
+
 ### Added (lexer, EXPERIMENTAL)
 
 - Integer literals in hexadecimal (`0x`), octal (`0o`) and binary (`0b`); `_` digit separators in every numeric literal

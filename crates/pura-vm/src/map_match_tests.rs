@@ -516,10 +516,11 @@ fn the_decoder_refuses_malformed_map_match_bytes() {
 /// ownership test of the table counts it as unowned).
 #[test]
 fn reserved_extension_slots_and_their_owners() {
-    let want: [(u8, &str); 10] = [
+    let want: [(u8, &str); 11] = [
         (0, "IndexGet"),
         (1, "IndexSet"),
         (2, "Len"),
+        (u8::MAX - 7, "IntBits"),
         (u8::MAX - 6, "CollKey set"),
         (u8::MAX - 5, "MapSetInt"),
         (u8::MAX - 4, "MapMatch"),
@@ -561,7 +562,7 @@ fn reserved_extension_slots_and_their_owners() {
             unowned += 1;
         }
     }
-    assert_eq!((member, reserved, free, unowned), (8, 10, 238, 239));
+    assert_eq!((member, reserved, free, unowned), (8, 11, 237, 238));
 }
 
 /// Each slot handler dispatches on its own slot only. For every slot and both labels (the collection family

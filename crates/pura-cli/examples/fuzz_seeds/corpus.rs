@@ -130,6 +130,9 @@ pub const EXEC_PROGRAMS: &[&str] = &[
     // A self-recursive function whose body is a loop: the loop latch runs inside the typed switch window of a
     // recursive call chain.
     "fuzz/seeds/exec_programs/switch_window_latch.pr",
+    // Format 13: the integer bit operation (every sub-operation, in a contained loop and in a callee), ending with a
+    // shift count out of range.
+    "fuzz/seeds/exec_programs/int_bits.pr",
 ];
 
 /// Seed file name of an [`EXEC_PROGRAMS`] entry: `x_<file stem>.bc`.
@@ -698,6 +701,43 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
             main_with(vec![ret.clone()], 1),
         ])),
         Expect::Run("AmbiguousEntryPoint"),
+    ));
+    // Format 13: an integer bit operation with a sub-operation byte outside `0..=5`, and one with a `Float` operand.
+    // (`module` interns `Int(1)` at index 0; a `Float` constant is interned at index 1.)
+    let bits = |op: pura_bytecode::IntBitsOp, k: u32| {
+        let mut m = module(vec![main_with(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(k),
+                },
+                Instr::IntBits {
+                    op,
+                    dst: Reg(1),
+                    a: Reg(0),
+                    b: Reg(0),
+                },
+                ret.clone(),
+            ],
+            2,
+        )]);
+        m.consts
+            .intern(Const::Float(pura_bytecode::FloatBits::from_f64(1.0)));
+        m
+    };
+    out.push((
+        "int_bits_op_invalid",
+        patched(
+            &bits(pura_bytecode::IntBitsOp::And, 0),
+            &bits(pura_bytecode::IntBitsOp::Or, 0),
+            6,
+        ),
+        Expect::Decode("BadTag"),
+    ));
+    out.push((
+        "int_bits_float_operand",
+        enc(&bits(pura_bytecode::IntBitsOp::Shl, 1)),
+        Expect::Verify("TypeMismatch"),
     ));
     out.into_iter()
         .map(|(n, b, e)| (format!("v8m_{n}.bc"), b, e))

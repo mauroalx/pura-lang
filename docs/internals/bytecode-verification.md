@@ -60,7 +60,8 @@ uninitialized register is **not** `Unit`, `nil`, or any language value.
 ### 4. Static type safety
 Each register carries an abstract type in the two-point lattice `Ty(ValTy) ⊐ Unknown` ("not yet
 reached in the fixpoint" is the absence of a frame, not a type). `LoadConst` gives the constant's
-exact type; the typed opcodes give their result types (`IntArith` → `Int`, comparisons → `Bool`, …);
+exact type; the typed opcodes give their result types (`IntArith` and `IntBits` → `Int`, comparisons → `Bool`, …;
+`IntBits`, format 13, requires both operands `Int` like `IntArith`);
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;

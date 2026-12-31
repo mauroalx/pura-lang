@@ -1598,6 +1598,7 @@ fn value_reads(instr: &Instr, per_entry: u32) -> Vec<u32> {
         | Instr::GetUpval { .. } => Vec::new(),
         Instr::UpvalOpen { src, .. } | Instr::SetUpval { src, .. } => vec![src.0],
         Instr::IntArith { a, b, .. }
+        | Instr::IntBits { a, b, .. }
         | Instr::FloatArith { a, b, .. }
         | Instr::IntCmp { a, b, .. }
         | Instr::FloatCmp { a, b, .. }
@@ -1847,6 +1848,7 @@ fn for_each_read<E>(
         | Instr::GetUpval { .. } => {}
         Instr::UpvalOpen { src, .. } | Instr::SetUpval { src, .. } => f(src.0)?,
         Instr::IntArith { a, b, .. }
+        | Instr::IntBits { a, b, .. }
         | Instr::FloatArith { a, b, .. }
         | Instr::IntCmp { a, b, .. }
         | Instr::FloatCmp { a, b, .. }
@@ -3932,6 +3934,7 @@ fn defined_register(instr: &Instr) -> Option<u32> {
         Instr::LoadConst { dst, .. }
         | Instr::Move { dst, .. }
         | Instr::IntArith { dst, .. }
+        | Instr::IntBits { dst, .. }
         | Instr::FloatArith { dst, .. }
         | Instr::NegInt { dst, .. }
         | Instr::NegFloat { dst, .. }
@@ -5554,7 +5557,7 @@ fn transfer_write<'m>(
             let ty = classify(in_map, src.0, &ft.params).unwrap_or(AbsTy::Unknown);
             write = Some((dst.0, ty));
         }
-        Instr::IntArith { dst, .. } | Instr::NegInt { dst, .. } => {
+        Instr::IntArith { dst, .. } | Instr::IntBits { dst, .. } | Instr::NegInt { dst, .. } => {
             write = Some((dst.0, known(VTy::C(ValTy::Int))));
         }
         Instr::FloatArith { dst, .. } | Instr::NegFloat { dst, .. } => {
@@ -6207,7 +6210,11 @@ fn check_reads_and_types<'m>(
                     evidence.set_scalar_move(fi, pc);
                 }
             }
-            Instr::IntArith { a, b, .. } | Instr::IntCmp { a, b, .. } => {
+            // Format 13: `IntBits` requires two `Int` operands, as `IntArith` (its sub-operation was validated at
+            // decode; a module built in memory can only hold a valid `IntBitsOp`).
+            Instr::IntArith { a, b, .. }
+            | Instr::IntBits { a, b, .. }
+            | Instr::IntCmp { a, b, .. } => {
                 require_ty(
                     state,
                     params,
@@ -7282,7 +7289,9 @@ fn registers_of(instr: &Instr) -> Vec<u32> {
     match instr {
         Instr::LoadConst { dst, .. } => vec![dst.0],
         Instr::Move { dst, src } => vec![dst.0, src.0],
-        Instr::IntArith { dst, a, b, .. } | Instr::FloatArith { dst, a, b, .. } => {
+        Instr::IntArith { dst, a, b, .. }
+        | Instr::IntBits { dst, a, b, .. }
+        | Instr::FloatArith { dst, a, b, .. } => {
             vec![dst.0, a.0, b.0]
         }
         Instr::NegInt { dst, a } | Instr::NegFloat { dst, a } | Instr::Not { dst, a } => {
@@ -7391,7 +7400,9 @@ mod window_range_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CodeOffset, Const, ConstIdx, FuncIdx, Instr, NativeIdx, NumBinOp, PrimTy, Reg};
+    use crate::{
+        CodeOffset, Const, ConstIdx, FuncIdx, Instr, IntBitsOp, NativeIdx, NumBinOp, PrimTy, Reg,
+    };
 
     #[test]
     fn a_reachable_instruction_without_a_computed_state_is_rejected() {
@@ -8183,6 +8194,71 @@ mod tests {
                 found: "Str",
             }
         );
+    }
+
+    /// Format 13: `IntBits` requires both operands `Int` (a `Float` or `Bool` operand in either position is a static
+    /// type mismatch at the instruction) and writes an `Int` (returning it as a `Float` is refused at the return).
+    #[test]
+    fn int_bits_requires_int_operands_and_writes_an_int() {
+        let reg = empty_registry();
+        let module = |op: IntBitsOp, pa: PrimTy, pb: PrimTy, ret: PrimTy| {
+            let mut m = one_fn(
+                2,
+                3,
+                vec![
+                    Instr::IntBits {
+                        op,
+                        dst: Reg(2),
+                        a: Reg(0),
+                        b: Reg(1),
+                    },
+                    Instr::Return { src: Some(Reg(2)) },
+                ],
+            );
+            sig0(
+                &mut m,
+                vec![TypeExpr::Prim(pa), TypeExpr::Prim(pb)],
+                TypeExpr::Prim(ret),
+            );
+            m
+        };
+        for op in IntBitsOp::ALL {
+            let ok = module(op, PrimTy::Int, PrimTy::Int, PrimTy::Int);
+            let imported = crate::test_imported(&ok, &reg);
+            let v = verify(&imported, &reg).expect("Int operands verify");
+            assert!(v.obligations().is_empty(), "{op:?}: {:?}", v.obligations());
+            for (pa, pb, found) in [
+                (PrimTy::Float, PrimTy::Int, "Float"),
+                (PrimTy::Int, PrimTy::Float, "Float"),
+                (PrimTy::Bool, PrimTy::Int, "Bool"),
+                (PrimTy::Int, PrimTy::Bool, "Bool"),
+            ] {
+                let bad = module(op, pa, pb, PrimTy::Int);
+                assert_eq!(
+                    verify(&crate::test_imported(&bad, &reg), &reg).unwrap_err(),
+                    VerifyError::TypeMismatch {
+                        func: 0,
+                        pc: 0,
+                        expected: "Int",
+                        found,
+                    },
+                    "{op:?} with operands {pa:?}, {pb:?}"
+                );
+            }
+            // Returned as a `Float`, the result is refused exactly as an `IntArith` result in the same place: both
+            // write an `Int`.
+            let float_ret = module(op, PrimTy::Int, PrimTy::Int, PrimTy::Float);
+            let mut arith_ret = float_ret.clone();
+            arith_ret.functions[0].code[0] = Instr::IntArith {
+                op: NumBinOp::Add,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            };
+            let bits_err = verify(&crate::test_imported(&float_ret, &reg), &reg).unwrap_err();
+            let arith_err = verify(&crate::test_imported(&arith_ret, &reg), &reg).unwrap_err();
+            assert_eq!(bits_err, arith_err, "{op:?}: the result is an Int");
+        }
     }
 
     #[test]

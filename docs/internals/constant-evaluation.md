@@ -38,15 +38,15 @@ An arithmetic failure in `ops` is a typed `ArithError` (overflow / divide-by-zer
 remainder-by-zero). At runtime it will be a controlled Pura panic (M0.4); during constant evaluation
 it is a **diagnostic** (the compiler never panics on user input):
 
-- `E0023` integer overflow · `E0024` division by zero · `E0025` remainder by zero (category
-  `semantic`). A `const` whose evaluation fails has no value and does not block the others.
+- `E0023` integer overflow · `E0024` division by zero · `E0025` remainder by zero · `E0065` shift count outside
+  `0..=63` (`<<`, `>>`, `>>>`) (category `semantic`). A `const` whose evaluation fails has no value and does not block the others.
 
 ## How it works
 
 `evaluate_consts(program, model) -> ConstValues` evaluates top-level consts in source order, then
 function-local consts, using the resolved `SemanticModel` to look up references to other constants
 (`use_symbol`) — it never re-resolves names or types. It assumes a **valid** model (one is produced
-only when sema has no errors). Output: a `SymbolId → Const` map plus any `E0023..E0025` diagnostics.
+only when sema has no errors). Output: a `SymbolId → Const` map plus any `E0023..E0025` / `E0065` diagnostics.
 
 The produced values are the serialized constants (`pura_bytecode::Const`) that lowering (step 4) will
 intern into the module's constant pool.

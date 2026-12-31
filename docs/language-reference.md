@@ -104,6 +104,44 @@ M0 defines a complete precedence/associativity table for arithmetic, comparison,
 operators. Evaluation order is **deterministic, left→right**. `&&` and `||` **short-circuit**.
 (MILESTONE_0 §4; RFC-0001.)
 
+Precedence, from the tightest to the loosest binding (every binary operator is left-associative):
+
+| Level | Operators | Operands |
+|-------|-----------|----------|
+| prefix | `-` `!` `~` | `-`: `Int` or `Float`; `!`: `Bool`; `~`: `Int` |
+| 1 | `*` `/` `%` | numeric |
+| 2 | `+` `-` | numeric |
+| 3 | `<<` `>>` `>>>` | `Int` |
+| 4 | `&` | `Int` |
+| 5 | `^` | `Int` |
+| 6 | `\|` | `Int` |
+| 7 | `<` `<=` `>` `>=` | comparable |
+| 8 | `==` `!=` | equatable |
+| 9 | `&&` | `Bool` |
+| 10 | `\|\|` | `Bool` |
+
+The bitwise operators bind tighter than the comparisons, so `x & 1 == 0` means `(x & 1) == 0`, and the shifts bind
+looser than `+` and `-`, so `1 + 2 << 3` is `24`.
+
+### Bitwise operators and shifts (EXPERIMENTAL)
+
+Defined on `Int` only, on its 64-bit two's-complement representation; any other operand type is `semantic:E0016`.
+There is no non-short-circuit `Bool` form: `&&` and `||` remain the logical operators.
+
+- `a & b`, `a | b`, `a ^ b`: bitwise and, or, exclusive or. They never fail.
+- `~a`: bitwise complement (`~a` is `a ^ -1`, so `~0` is `-1`).
+- `a << n`: shift left; the bits shifted out are discarded (a shift is a bit operation, not a multiplication: it never
+  overflows, and `1 << 63` is `-9223372036854775808`).
+- `a >> n`: arithmetic shift right; the sign bit is replicated (`-16 >> 2` is `-4`).
+- `a >>> n`: logical shift right; zeros are shifted in and the result is the bit pattern read as an `Int`
+  (`-1 >>> 60` is `15`).
+- The shift count `n` must be in `0..=63`. Any other count (`64`, `-1`, …) is a **controlled panic** ("shift count out of
+  range") at run time, and `semantic:E0065` when the shift is evaluated in a `const`. The count is never reduced to its
+  low six bits.
+- `<<`, `>>` and `>>>` are written without spaces between their characters: `a > > b` is two comparisons (a syntax
+  error), not a shift. Type arguments are unaffected: `List<List<Int>>` and `f::<List<Int>>(x)` close with separate `>`.
+- There are no compound assignments (`<<=`, `&=`, …).
+
 ### Numeric semantics
 
 - **Overflow is checked by default**, producing a **controlled panic** (identical behavior in debug
@@ -113,7 +151,9 @@ operators. Evaluation order is **deterministic, left→right**. `&&` and `||` **
   panic**; the sign of the remainder is formalized.
 - **Float division** follows IEEE 754 (÷0 → ±Inf/NaN); negative zero and NaN comparisons are
   formalized.
-- **Constant folding equals runtime**: the same result and the same error category. (MILESTONE_0 §3.)
+- **Constant folding equals runtime**: the same result and the same error category. (MILESTONE_0 §3.) This includes the
+  bitwise operators and shifts: an invalid shift count is `semantic:E0065` in a `const` and a controlled panic at run
+  time.
 
 ## 6. Control flow
 
@@ -157,7 +197,7 @@ never silently falls back to the native. (MILESTONE_0 §9, §9.1.)
 Diagnostics are **structured** (category, code, message, location, minimal context). The runtime
 distinguishes a **controlled Pura panic** (a controlled VM failure — not necessarily a Rust `panic!`)
 from compilation diagnostics, bytecode-validation errors, and execution errors. Arithmetic errors (overflow,
-division by zero) are controlled panics. Recoverable failures are ordinary values: a function that can fail
+division by zero, a shift count outside `0..=63`) are controlled panics. Recoverable failures are ordinary values: a function that can fail
 returns the prelude `Result<T, E>` (or `Option<T>` for an absent value) and the caller handles it with `match` or
 propagates it with `?` (§14); the prelude `Error` type describes a failure (§15.1). A `Result` or `Option` left
 unused in an expression statement is reported (warning `E0036`). A controlled panic runs the registered cleanups
@@ -675,7 +715,7 @@ called. This is the only behavior change for previously accepted programs.
 
 ### 13.7 Limitations
 
-`|x|` remains a lexical error (`L0005`). Type arguments of a generic function value are inferred only from an
+`|x|` is not closure syntax (a syntax error, `syntax:S0004`; `|` is the bitwise or). Type arguments of a generic function value are inferred only from an
 expected type as listed in §13.2, never from later uses of the value. Very long
 expressions and assignment paths are bounded by the register, instruction and verifier budgets. See
 [`known-limitations.md`](known-limitations.md) (KL-A2-01 to KL-A2-07).

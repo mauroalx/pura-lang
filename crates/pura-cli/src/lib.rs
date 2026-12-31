@@ -775,6 +775,7 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
         | E::IntOverflow { func, pc }
         | E::DivByZero { func, pc }
         | E::RemByZero { func, pc }
+        | E::ShiftCount { func, pc }
         | E::OutputWriteFailed { func, pc }
         | E::NativeNotFound { func, pc, .. }
         | E::NotPrintable { func, pc, .. }
@@ -807,6 +808,7 @@ fn relocated(e: &VmError, to_func: u32, to_pc: u32) -> VmError {
         | E::IntOverflow { func, pc }
         | E::DivByZero { func, pc }
         | E::RemByZero { func, pc }
+        | E::ShiftCount { func, pc }
         | E::OutputWriteFailed { func, pc }
         | E::NativeNotFound { func, pc, .. }
         | E::NotPrintable { func, pc, .. }

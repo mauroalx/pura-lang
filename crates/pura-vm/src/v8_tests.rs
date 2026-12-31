@@ -2783,9 +2783,9 @@ fn an_entry_with_a_slot_no_operation_owns_is_an_integrity_error() {
         );
     }
     assert_eq!(
-        unowned, 239,
+        unowned, 238,
         "3 collection slots, 8 member slots, 2 collection key slots (set and other), 1 map match slot, 1 typed map \
-         index write slot and 2 upvalue slots are owned"
+         index write slot, 1 integer bit operation slot and 2 upvalue slots are owned"
     );
 }
 

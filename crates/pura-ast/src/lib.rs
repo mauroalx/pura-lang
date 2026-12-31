@@ -910,6 +910,8 @@ fn detach_else(s: &mut Stmt) -> Option<Box<ElseBranch>> {
 pub enum UnOp {
     Neg, // -
     Not, // !
+    /// `~` (bitwise complement of an `Int`).
+    BitNot,
 }
 
 impl UnOp {
@@ -918,6 +920,7 @@ impl UnOp {
         match self {
             UnOp::Neg => "-",
             UnOp::Not => "!",
+            UnOp::BitNot => "~",
         }
     }
 }
@@ -937,6 +940,18 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `&` (bitwise and of `Int`s).
+    BitAnd,
+    /// `|` (bitwise or of `Int`s).
+    BitOr,
+    /// `^` (bitwise exclusive or of `Int`s).
+    BitXor,
+    /// `<<` (left shift of an `Int`).
+    Shl,
+    /// `>>` (arithmetic right shift of an `Int`).
+    Shr,
+    /// `>>>` (logical right shift of an `Int`).
+    UShr,
 }
 
 impl BinOp {
@@ -956,6 +971,12 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::UShr => ">>>",
         }
     }
 }

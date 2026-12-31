@@ -16,7 +16,8 @@ responsibility**, not the semantic model's.
 
 - **Expressions:** literals (interned into the constant pool), name reads (parameter/local →
   register; constant → `LoadConst` of its evaluated value), unary (`NegInt`/`NegFloat`/`Not`),
-  binary arithmetic (`IntArith`/`FloatArith`), comparisons (`IntCmp`/`FloatCmp`), equality
+  binary arithmetic (`IntArith`/`FloatArith`), bitwise operators and shifts (`IntBits`, format 13; the complement
+  `~a` as `IntBits Xor` with a `LoadConst` of `-1` after the operand), comparisons (`IntCmp`/`FloatCmp`), equality
   (`IntCmp`/`FloatCmp`/`BoolEq`/`StrEq`). Opcodes are selected by the operand type from the semantic
   model — no re-inference.
 - **Straight-line statements:** `let`/`var` (allocate a register, lower the initializer, and write
@@ -229,7 +230,8 @@ then sees. The bytecode format, the verifier and the VM are unchanged.
   whose arguments leave one open or composite keeps its call.
 - **Leaf body.** `g`'s code contains only `LoadConst` of an `Int`/`Float`/`Bool` constant, `Move`, `IntArith`,
   `FloatArith`, `NegInt`, `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, **forward** `Jump`/`JumpIfFalse` and
-  `Return` of a register. It therefore makes no call (it is not recursive and in no call cycle), touches no heap, pushes
+  `Return` of a register (`IntBits` is not in this set: a function using bitwise operators is not inlined). It therefore
+  makes no call (it is not recursive and in no call cycle), touches no heap, pushes
   no cleanup and has no loop: one inlined execution runs at most as many instructions as `g` has.
 - **Scalar signature.** Every parameter and the result are `Int`, `Float` or `Bool`.
 - **Size.** `g` has at most 12 instructions.

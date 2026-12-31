@@ -43,10 +43,10 @@ diagnostic rather than a cascade (tested by `primary_error_does_not_cascade`).
 
 | Category | Range | Phase |
 |----------|-------|-------|
-| `lexical:` | `L0001`–`L0009` | lexer |
+| `lexical:` | `L0001`–`L0009` (`L0005` retired: no longer produced, never reused) | lexer |
 | `syntax:` | `S0001`–`S0008` | parser |
 | `semantic:` | `E0001`–`E0022` | sema |
-| `semantic:` | `E0023`–`E0025` | constant evaluation (`pura-compile`) |
+| `semantic:` | `E0023`–`E0025`, `E0065` | constant evaluation (`pura-compile`; `E0065`: a shift count outside `0..=63`) |
 | `semantic:` | `E0026` | lowering guard — a valid program never silently yields an incomplete module, and bytecode representation limits enforced while lowering (call-argument count; a program's total instructions, 4,194,304) (`pura-compile`) |
 
 The authoritative list lives in code: `pura_sema::codes` (documented constants) and the lexer/parser

@@ -794,6 +794,9 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
         Instr::MapMatch { .. } => CInstr::General,
         // Format 12: the typed map index write is lowered to an extension entry by `ext::lower`.
         Instr::MapSetInt { .. } => CInstr::General,
+        // Format 13: the integer bit operation is lowered to an extension entry by `ext::lower`, so the simple loop
+        // has no arm of its own for it (its machine code does not depend on the operation).
+        Instr::IntBits { .. } => CInstr::General,
     }
 }
 
@@ -1037,7 +1040,7 @@ mod tests;
 /// reference (non-scalar, or any parameter of a generic function), or the destination of an instruction that may write
 /// a reference — every instruction outside the inline-result list below, except a direct non-generic `Call` whose
 /// callee declares a scalar return, and except a `Move` whose source the verifier proved to be an inline scalar — or the
-/// destination of a `LoadConst` of a string. Inline-result instructions: `IntArith`, `FloatArith`, `NegInt`,
+/// destination of a `LoadConst` of a string. Inline-result instructions: `IntArith`, `IntBits`, `FloatArith`, `NegInt`,
 /// `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, `StrEq`, `CompositeEq`, `ValueEq`, `ValueCmp`, `GetTag`,
 /// `LoadConst` of a non-string, `Len` (an `Int`), `CollKey` (a `Bool`, `Unit` for `List.push`; see
 /// [`pura_bytecode::Instr::CollKey`] for when its destination is written), `MakeWeak` (a weak reference, which owns
@@ -2102,6 +2105,8 @@ fn written(i: &Instr, consts: &pura_bytecode::ConstPool) -> Option<(Reg, bool)> 
             !matches!(consts.get(*k), Some(pura_bytecode::Const::Str(_)) | None),
         ),
         I::IntArith { dst, .. }
+        // Format 13: the bit operation's result is an `Int`.
+        | I::IntBits { dst, .. }
         | I::FloatArith { dst, .. }
         | I::NegInt { dst, .. }
         | I::NegFloat { dst, .. }

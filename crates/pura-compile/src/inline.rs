@@ -296,6 +296,7 @@ fn may_write(i: &Instr, x: u32) -> bool {
         I::LoadConst { dst, .. }
         | I::Move { dst, .. }
         | I::IntArith { dst, .. }
+        | I::IntBits { dst, .. }
         | I::FloatArith { dst, .. }
         | I::NegInt { dst, .. }
         | I::NegFloat { dst, .. }
@@ -828,6 +829,7 @@ fn ref_regs_k(
                 }
             }
             I::IntArith { .. }
+            | I::IntBits { .. }
             | I::FloatArith { .. }
             | I::NegInt { .. }
             | I::NegFloat { .. }

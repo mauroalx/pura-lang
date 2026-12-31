@@ -32,7 +32,7 @@ deliberate, documented trade-off, not a performance claim.
 ### Diagnostics (stable codes)
 
 `L0001` unexpected character · `L0002` unterminated string · `L0003` invalid escape · `L0004`
-integer out of `i64` range · `L0005` lone `&`/`|` · `L0007` exponent without digits · `L0008`
+integer out of `i64` range · `L0005` (retired: a lone `&`/`|` before the bitwise operators existed; no longer produced and never reused) · `L0007` exponent without digits · `L0008`
 invalid float literal: malformed, or a value that rounds to infinity (`1e400`; the largest finite value is accepted,
 and a value below the smallest subnormal rounds to a subnormal or to zero). · `L0009` malformed numeric literal: a
 radix prefix without digits, a character that is not a digit of the radix (`0x1G`), or a `_` separator that does not stand
@@ -49,6 +49,11 @@ Build the AST from the token stream, with deterministic precedence/associativity
 
 - **Recursive descent** for items/statements + a **Pratt parser** for expressions (deterministic
   binding powers, T-K; all binary operators are left-associative).
+- **Shifts from adjacent tokens.** The lexer has no `<<`, `>>` or `>>>` token. In binary-operator position the
+  expression parser reads two `<`, or two or three `>`, whose spans are adjacent (no space, comment or line break
+  between them) as one shift operator (`Parser::peek_bin_op`; the longest run of at most three). So nested type
+  arguments (`List<List<Int>>`, `f::<List<Int>>(x)`), which the type parser reads token by token, never need a token to
+  be split, and `a > > b` stays two comparisons (a syntax error). `&`, `|`, `^` and `~` are single-character tokens.
 - **Statement termination** is deterministic: `;` **or** a newline **or** `}`/`EOF` (no JavaScript
   ASI ambiguity). Newline detection uses `SourceFile::different_lines` over byte offsets.
 - **Error recovery** by synchronization to the next statement/item boundary.

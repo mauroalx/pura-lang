@@ -139,7 +139,8 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 /// ([`Imports`]): for every native index the module calls, the qualified name and contract version it expects there,
 /// and the same for every catalog handle type it relies on. Verification binds them to the host registry's identities
 /// before any instruction runs. Instruction encodings are unchanged byte for byte; a v12 module is refused by version
-/// (it is recompiled).
+/// (it is recompiled). Format 13 also adds the integer bit operation (opcode 55, [`Instr::IntBits`]); no earlier
+/// opcode's encoding changes.
 pub const BYTECODE_FORMAT_VERSION: u16 = 13;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
@@ -294,6 +295,70 @@ pub enum NumBinOp {
     Rem,
 }
 
+/// A bitwise or shift operation on `Int` (i64, two's complement): the sub-operation of [`Instr::IntBits`]. Wire values
+/// `0..=5`; any other is rejected at decode.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum IntBitsOp {
+    /// `a & b`.
+    And,
+    /// `a | b`.
+    Or,
+    /// `a ^ b`.
+    Xor,
+    /// `a << b`: bits shifted out are discarded (no overflow check). `b` must be in `0..=63`.
+    Shl,
+    /// `a >> b`: arithmetic shift (the sign bit is replicated). `b` must be in `0..=63`.
+    Shr,
+    /// `a >>> b`: logical shift (zeros are shifted in; the result is the bit pattern read as an `Int`). `b` must be in
+    /// `0..=63`.
+    UShr,
+}
+
+impl IntBitsOp {
+    /// Every operation, in wire order.
+    pub const ALL: [IntBitsOp; 6] = [
+        IntBitsOp::And,
+        IntBitsOp::Or,
+        IntBitsOp::Xor,
+        IntBitsOp::Shl,
+        IntBitsOp::Shr,
+        IntBitsOp::UShr,
+    ];
+
+    /// The wire byte.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            IntBitsOp::And => 0,
+            IntBitsOp::Or => 1,
+            IntBitsOp::Xor => 2,
+            IntBitsOp::Shl => 3,
+            IntBitsOp::Shr => 4,
+            IntBitsOp::UShr => 5,
+        }
+    }
+
+    /// The operation for a wire byte, or `None`.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<IntBitsOp> {
+        Some(match b {
+            0 => IntBitsOp::And,
+            1 => IntBitsOp::Or,
+            2 => IntBitsOp::Xor,
+            3 => IntBitsOp::Shl,
+            4 => IntBitsOp::Shr,
+            5 => IntBitsOp::UShr,
+            _ => return None,
+        })
+    }
+
+    /// Whether the operation is a shift (its right operand is a count that must be in `0..=63`).
+    #[must_use]
+    pub const fn is_shift(self) -> bool {
+        matches!(self, IntBitsOp::Shl | IntBitsOp::Shr | IntBitsOp::UShr)
+    }
+}
+
 /// A comparison producing a `Bool`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CmpOp {
@@ -339,6 +404,16 @@ pub enum Instr {
     },
     /// `dst := -a` on `Int` (checked: `-i64::MIN` overflows → controlled panic). Writes `dst`.
     NegInt { dst: Reg, a: Reg },
+    /// `dst := a <op> b` on `Int` (format 13; opcode 55): a bitwise operation (`&`, `|`, `^`) or a shift (`<<`, `>>`
+    /// arithmetic, `>>>` logical) with the semantics of [`ops::int_bits`]. Failure: a shift count outside `0..=63` →
+    /// controlled Pura panic at runtime. Pre: `a`, `b` are `Int`. Writes `dst` (an `Int`) only on success. The bitwise
+    /// complement `~a` is `a ^ -1` (no unary opcode).
+    IntBits {
+        op: IntBitsOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     /// `dst := -a` on `Float`. Writes `dst`.
     NegFloat { dst: Reg, a: Reg },
     /// `dst := !a` on `Bool`. Writes `dst`.
@@ -1407,7 +1482,7 @@ impl BytecodeModule {
 /// operates on raw scalars that each side extracts from its own representation. The "constant
 /// folding = runtime" equivalence (MILESTONE_0 §3) is upheld by both calling these functions.
 pub mod ops {
-    use super::{CmpOp, NumBinOp};
+    use super::{CmpOp, IntBitsOp, NumBinOp};
 
     /// A controlled failure of an integer operation. At runtime this becomes a controlled Pura
     /// panic (M0.4); during constant evaluation it becomes a compile-time diagnostic. The *kind*
@@ -1417,6 +1492,8 @@ pub mod ops {
         IntOverflow,
         DivByZero,
         RemByZero,
+        /// A shift count outside `0..=63` (format 13: `<<`, `>>`, `>>>`).
+        ShiftCount,
     }
 
     /// Integer arithmetic (i64), **checked**. Division truncates toward zero; the remainder takes
@@ -1442,6 +1519,37 @@ pub mod ops {
                     a.checked_rem(b).ok_or(ArithError::IntOverflow)
                 }
             }
+        }
+    }
+
+    /// Integer bit operations (i64, two's complement). `&`, `|` and `^` never fail. A shift requires its count `b` in
+    /// `0..=63` and otherwise fails with [`ArithError::ShiftCount`] (the count is never masked); `<<` discards the bits
+    /// shifted out (a shift is a bit operation, not a multiplication: it has no overflow), `>>` replicates the sign bit
+    /// and `>>>` shifts in zeros, the result being the bit pattern read back as an `Int`.
+    #[inline]
+    pub fn int_bits(op: IntBitsOp, a: i64, b: i64) -> Result<i64, ArithError> {
+        match op {
+            IntBitsOp::And => Ok(a & b),
+            IntBitsOp::Or => Ok(a | b),
+            IntBitsOp::Xor => Ok(a ^ b),
+            IntBitsOp::Shl | IntBitsOp::Shr | IntBitsOp::UShr => {
+                let n = shift_count(b)?;
+                Ok(match op {
+                    IntBitsOp::Shl => ((a as u64) << n) as i64,
+                    IntBitsOp::Shr => a >> n,
+                    _ => ((a as u64) >> n) as i64,
+                })
+            }
+        }
+    }
+
+    /// The count of a shift: `b` itself when it is in `0..=63`.
+    #[inline]
+    fn shift_count(b: i64) -> Result<u32, ArithError> {
+        if (0..=63).contains(&b) {
+            Ok(b as u32)
+        } else {
+            Err(ArithError::ShiftCount)
         }
     }
 
@@ -1630,6 +1738,99 @@ mod tests {
     // ---- shared scalar ops (MILESTONE_0 §3 boundaries) -------------------------------
 
     use ops::ArithError;
+
+    /// Hand-derived values of the bit operations (independent of `ops::int_bits`), including the extremes.
+    #[test]
+    fn int_bits_hand_derived_values() {
+        use IntBitsOp as B;
+        let cases: &[(B, i64, i64, i64)] = &[
+            (B::And, 0b1100, 0b1010, 0b1000),
+            (B::Or, 0b1100, 0b1010, 0b1110),
+            (B::Xor, 0b1100, 0b1010, 0b0110),
+            (B::And, -1, i64::MIN, i64::MIN),
+            (B::Or, i64::MAX, i64::MIN, -1),
+            (B::Xor, i64::MAX, -1, i64::MIN),
+            (B::Xor, 0, -1, -1),
+            (B::Shl, 1, 0, 1),
+            (B::Shl, 1, 1, 2),
+            (B::Shl, 1, 63, i64::MIN),
+            (B::Shl, 3, 62, i64::MIN | (1 << 62)),
+            (B::Shl, i64::MAX, 1, -2),
+            (B::Shl, -1, 63, i64::MIN),
+            (B::Shr, -8, 1, -4),
+            (B::Shr, i64::MIN, 63, -1),
+            (B::Shr, i64::MAX, 63, 0),
+            (B::Shr, -1, 63, -1),
+            (B::UShr, -8, 1, i64::MAX - 3),
+            (B::UShr, -8, 60, 15),
+            (B::UShr, i64::MIN, 63, 1),
+            (B::UShr, -1, 1, i64::MAX),
+            (B::UShr, -1, 0, -1),
+            (B::Shr, 5, 0, 5),
+        ];
+        for &(op, a, b, want) in cases {
+            assert_eq!(ops::int_bits(op, a, b), Ok(want), "{op:?} {a} {b}");
+        }
+    }
+
+    /// Every operation over the extremes and every in-range count, against Rust's own operators (an oracle that does not
+    /// go through `ops::int_bits`); every out-of-range count is refused for each shift and never masked.
+    #[test]
+    fn int_bits_extremes_and_shift_counts() {
+        use IntBitsOp as B;
+        let xs = [
+            i64::MIN,
+            i64::MIN + 1,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for &a in &xs {
+            for &b in &xs {
+                assert_eq!(ops::int_bits(B::And, a, b), Ok(a & b));
+                assert_eq!(ops::int_bits(B::Or, a, b), Ok(a | b));
+                assert_eq!(ops::int_bits(B::Xor, a, b), Ok(a ^ b));
+            }
+            for n in 0..64u32 {
+                let c = i64::from(n);
+                assert_eq!(ops::int_bits(B::Shl, a, c), Ok(a.wrapping_shl(n)));
+                assert_eq!(ops::int_bits(B::Shr, a, c), Ok(a.wrapping_shr(n)));
+                assert_eq!(
+                    ops::int_bits(B::UShr, a, c),
+                    Ok((a as u64).wrapping_shr(n) as i64)
+                );
+            }
+            for c in [64, 65, 127, 128, -1, -64, i64::MAX, i64::MIN] {
+                for op in [B::Shl, B::Shr, B::UShr] {
+                    assert_eq!(
+                        ops::int_bits(op, a, c),
+                        Err(ArithError::ShiftCount),
+                        "{op:?} {a} by {c}"
+                    );
+                }
+            }
+        }
+        // `>>` and `>>>` differ exactly on negative operands with a non-zero count.
+        assert_ne!(ops::int_bits(B::Shr, -2, 1), ops::int_bits(B::UShr, -2, 1));
+        assert_eq!(ops::int_bits(B::Shr, 2, 1), ops::int_bits(B::UShr, 2, 1));
+    }
+
+    /// The sub-operation's wire bytes are stable (`0..=5`); every other byte is refused.
+    #[test]
+    fn int_bits_op_wire_bytes() {
+        for (i, op) in IntBitsOp::ALL.iter().enumerate() {
+            assert_eq!(op.to_byte(), i as u8);
+            assert_eq!(IntBitsOp::from_byte(i as u8), Some(*op));
+            assert_eq!(op.is_shift(), i >= 3);
+        }
+        for b in 6..=u8::MAX {
+            assert_eq!(IntBitsOp::from_byte(b), None);
+        }
+    }
 
     #[test]
     fn int_arith_checked_boundaries() {

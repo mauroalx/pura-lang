@@ -891,3 +891,92 @@ print(g(true, 4))\n    print(g(\"s\", 9))\n    print(h())\n}\n";
     let lean = run_in(Tier::Extension, &m, &Limits::default(), || ()).outcome;
     assert_eq!(lean, reference, "lean run differs");
 }
+
+const INT: usize = crate::ext::FAM_INT as usize;
+
+/// A bit-mixing loop: 9 integer bit operations per iteration, 50 iterations (`~i` is one `IntBits Xor`).
+const BITS_LOOP: &str = "fn main() {\n    var i = 0\n    var h = 0\n    while i < 50 {\n        h = h ^ (i << 7) & 16777215 | (h >>> 3)\n        h = h ^ (h >> 2) ^ ~i\n        i = i + 1\n    }\n    print(h)\n}\n";
+
+/// Format 13: the integer bit operation runs through its extension operation (one entry per executed instruction),
+/// with the same outcome and the same exact boundary of every limit as the general dispatch.
+#[test]
+fn integer_bit_operations_are_equal_in_both_tiers_at_every_limit_boundary() {
+    let n = equivalent("integer bit operations", BITS_LOOP);
+    assert_eq!(
+        n[INT],
+        50 * 9,
+        "integer family entered once per operation: {n:?}"
+    );
+    assert_eq!(n[COLL] + n[MEMBER], 0, "no other family: {n:?}");
+}
+
+/// Format 13: in a contained loop the operation runs from the extension stretch's window (the in-window path is
+/// reached), and with that path switched off it runs through the stretch's own step: same outcome and counters.
+#[test]
+fn integer_bit_operations_in_a_contained_loop_run_from_the_window() {
+    let m = compile(BITS_LOOP);
+    crate::exec::EXT_IN_WINDOW.with(|c| c.set(0));
+    let e = run_in(Tier::Extension, &m, &Limits::default(), || ());
+    let in_window = crate::exec::EXT_IN_WINDOW.with(std::cell::Cell::get);
+    assert!(
+        in_window > 0 && in_window <= 50 * 9,
+        "operations run from the window: {in_window}"
+    );
+    assert_eq!(e.entered[INT], 50 * 9);
+    assert_eq!(e.completed[INT], 50 * 9);
+    crate::exec::EXT_IN_WINDOW_OFF.with(|c| c.set(true));
+    crate::exec::EXT_IN_WINDOW.with(|c| c.set(0));
+    let off = run_in(Tier::Extension, &m, &Limits::default(), || ());
+    crate::exec::EXT_IN_WINDOW_OFF.with(|c| c.set(false));
+    assert_eq!(crate::exec::EXT_IN_WINDOW.with(std::cell::Cell::get), 0);
+    assert_eq!(off.outcome, e.outcome);
+    assert_eq!((off.entered, off.completed), (e.entered, e.completed));
+}
+
+/// Format 13: an invalid shift count is the same controlled panic (function, pc, cleanup output) in both tiers at every
+/// step budget; the failing operation is entered and not completed.
+#[test]
+fn an_invalid_shift_count_is_equal_in_both_tiers_at_every_step_budget() {
+    let src = "fn main() {\n    var n = 0\n    var x = 1\n    defer {\n        print(\"cleanup\", x, n)\n    }\n    while n < 100 {\n        x = x ^ (1 << n)\n        n = n + 9\n    }\n    print(\"unreachable\")\n}\n";
+    every_step_budget("shift count, with cleanup", src);
+    let m = compile(src);
+    let e = run_in(Tier::Extension, &m, &Limits::default(), || ());
+    assert!(
+        e.outcome.result.contains("ShiftCount"),
+        "{}",
+        e.outcome.result
+    );
+    assert!(
+        e.outcome.output.starts_with("cleanup "),
+        "{}",
+        e.outcome.output
+    );
+    // Counts 0, 9, …, 63 succeed (8 shifts and 8 xors); the count 72 fails at its shift.
+    assert_eq!((e.entered[INT], e.completed[INT]), (17, 16));
+}
+
+/// Format 13: an integer bit operation is metered as one step, exactly as the arithmetic instruction in the same place:
+/// the two programs below differ only in their operator, and their step boundaries are equal.
+#[test]
+fn an_integer_bit_operation_costs_one_step_like_integer_arithmetic() {
+    let program = |op: &str| {
+        format!("fn main() {{\n    var i = 0\n    var h = 3\n    while i < 40 {{\n        h = (h {op} i) % 1000\n        i = i + 1\n    }}\n    print(h)\n}}\n")
+    };
+    let set: fn(&mut Limits, u64) = |l, x| l.steps = finite(x);
+    let mut bounds = Vec::new();
+    for op in ["+", "^", "&", "|", "<<", ">>", ">>>"] {
+        let m = compile(&program(op));
+        let (reference, _) = both(&m, &Limits::default(), op);
+        let b = boundary(Tier::Extension, &m, &reference, 1 << 20, &set);
+        assert_eq!(
+            b,
+            boundary(Tier::General, &m, &reference, 1 << 20, &set),
+            "{op}"
+        );
+        bounds.push((op, b));
+    }
+    assert!(
+        bounds.iter().all(|(_, b)| *b == bounds[0].1),
+        "every operator costs the same steps: {bounds:?}"
+    );
+}

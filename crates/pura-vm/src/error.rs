@@ -63,6 +63,8 @@ pub enum VmError {
     DivByZero { func: u32, pc: u32 },
     /// Integer remainder by zero.
     RemByZero { func: u32, pc: u32 },
+    /// A shift count outside `0..=63` (format 13: `<<`, `>>`, `>>>`).
+    ShiftCount { func: u32, pc: u32 },
     /// Writing program output failed (e.g. a broken stdout pipe).
     OutputWriteFailed { func: u32, pc: u32 },
     /// A `CallNative` named a native with no implementation in the host (never a silent success).
@@ -294,6 +296,7 @@ impl VmError {
             E::IntOverflow { .. }
             | E::DivByZero { .. }
             | E::RemByZero { .. }
+            | E::ShiftCount { .. }
             | E::OutputWriteFailed { .. }
             | E::EqLimitExceeded { .. }
             | E::IndexOutOfBounds { .. }
@@ -434,6 +437,9 @@ impl fmt::Display for VmError {
             }
             E::DivByZero { func, pc } => write!(f, "function {func} instr {pc}: division by zero"),
             E::RemByZero { func, pc } => write!(f, "function {func} instr {pc}: remainder by zero"),
+            E::ShiftCount { func, pc } => {
+                write!(f, "function {func} instr {pc}: shift count out of range")
+            }
             E::OutputWriteFailed { func, pc } => {
                 write!(f, "function {func} instr {pc}: output write failed")
             }
@@ -636,6 +642,7 @@ mod tests {
             VmError::IntOverflow { func: 0, pc: 1 },
             VmError::DivByZero { func: 0, pc: 1 },
             VmError::RemByZero { func: 0, pc: 1 },
+            VmError::ShiftCount { func: 0, pc: 1 },
             VmError::OutputWriteFailed { func: 0, pc: 1 },
             VmError::NativeNotFound {
                 func: 0,

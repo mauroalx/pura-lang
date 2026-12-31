@@ -28,12 +28,15 @@ pub(crate) const FAM_UPVAL: u8 = 2;
 /// [`lower`]): run by `exec::extension_entry` itself (it needs the frame stack), never through [`step`] or the table
 /// (its row stays unassigned: reaching it there is an integrity fault). Not counted in [`FAMILIES`].
 pub(crate) const FAM_SELF: u8 = 3;
+/// The integer bit operation `IntBits` (format 13; owner: `exec::int_bits`, shared with the general dispatch).
+pub(crate) const FAM_INT: u8 = 4;
 
 /// Lowering switches per family (both on). With a switch off, that family's instructions stay `General` and run in the
 /// general dispatch, whose behavior the extension operations must reproduce exactly (see the module contract).
 const LOWER_COLL: bool = true;
 const LOWER_MEMBER: bool = true;
 const LOWER_UPVAL: bool = true;
+const LOWER_INT: bool = true;
 
 /// What load-time lowering may consult: the verification witness, **one** type resolver over its frozen universe and
 /// the host whose registry is the one the module was verified against. It can only be built by [`LowerCtx::new`],
@@ -164,6 +167,10 @@ pub(crate) fn lower(
                 Reg(none.0),
             )
         }
+        // Format 13: the integer bit operation (`x` = the sub-operation's wire byte, `a` = dst, `b` = a, `c` = b).
+        Instr::IntBits { op, dst, a, b } if LOWER_INT => {
+            e(FAM_INT, SLOT_INT_BITS, op.to_byte(), dst, a, b)
+        }
         Instr::GetUpval { dst, idx } if LOWER_UPVAL => e(
             FAM_UPVAL,
             SLOT_GET_UPVAL,
@@ -282,6 +289,7 @@ static OPS: [ExtOp; 256] = {
     t[SLOT_SET_KEY as usize] = op_set_key;
     t[SLOT_GET_UPVAL as usize] = op_get_upval;
     t[SLOT_SET_UPVAL as usize] = op_set_upval;
+    t[SLOT_INT_BITS as usize] = op_int_bits;
     t
 };
 // The slot is a `u8` and the table has a row for each of its values.
@@ -310,14 +318,17 @@ const SLOT_MAP_SET_INT: u8 = u8::MAX - 5;
 /// The slot of `CollKey` `SetContains` / `SetInsert` (load-time selection; same format 12, the
 /// bytecode is unchanged): below the typed map index write's slot, above every member slot.
 const SLOT_SET_KEY: u8 = u8::MAX - 6;
+/// The integer bit operation's slot (format 13): below the set key slot, above every member slot.
+const SLOT_INT_BITS: u8 = u8::MAX - 7;
 
 /// Every slot reserved for one operation outside the member range (`SLOT_MEMBER..SLOT_MEMBER + CollMember::COUNT`), with
 /// its owner. Any dispatch on a slot (the table, [`step`], `exec::extension_entry`, the switch window) relies on these
 /// being pairwise distinct; the assertion below makes a collision a build error.
-pub(crate) const RESERVED_SLOTS: [(u8, &str); 10] = [
+pub(crate) const RESERVED_SLOTS: [(u8, &str); 11] = [
     (SLOT_INDEX_GET, "IndexGet"),
     (SLOT_INDEX_SET, "IndexSet"),
     (SLOT_LEN, "Len"),
+    (SLOT_INT_BITS, "IntBits"),
     (SLOT_SET_KEY, "CollKey set"),
     (SLOT_MAP_SET_INT, "MapSetInt"),
     (SLOT_MAP_MATCH, "MapMatch"),
@@ -351,7 +362,8 @@ const fn check_reserved_slots(slots: &[(u8, &str)]) {
 }
 const _: () = check_reserved_slots(&RESERVED_SLOTS);
 const _: () = assert!(
-    (SLOT_MEMBER as usize + crate::native::CollMember::COUNT as usize) < SLOT_SET_KEY as usize
+    (SLOT_MEMBER as usize + crate::native::CollMember::COUNT as usize) < SLOT_INT_BITS as usize
+        && SLOT_INT_BITS < SLOT_SET_KEY
         && SLOT_SET_KEY < SLOT_MAP_SET_INT
         && SLOT_MAP_SET_INT < SLOT_MAP_MATCH
         && SLOT_MAP_MATCH < SLOT_SELF_CALL
@@ -365,6 +377,7 @@ pub(crate) fn slot_is_assigned(slot: u8) -> bool {
         || slot - SLOT_MEMBER < crate::native::CollMember::COUNT
         || slot == SLOT_COLL_KEY
         || slot == SLOT_SET_KEY
+        || slot == SLOT_INT_BITS
         || slot == SLOT_MAP_MATCH
         || slot == SLOT_MAP_SET_INT
         || slot == SLOT_GET_UPVAL
@@ -498,6 +511,18 @@ fn op_set_upval(cx: &mut OpCtx<'_, '_>, e: &CInstr) -> Result<(), VmError> {
     };
     let idx = u16::try_from(a.0).map_err(|_| VmError::HeapIntegrity)?;
     crate::exec::set_upval(cx.f, idx, b, cx.func, cx.pc)
+}
+
+/// `IntBits` (format 13; `x` = the sub-operation's wire byte, `a` = `dst`, `b` = `a`, `c` = `b`): the general dispatch's
+/// own operation. A byte that names no operation is an integrity fault (before any effect): lowering only writes the
+/// byte of a decoded, verified `IntBitsOp`.
+#[inline(never)]
+fn op_int_bits(cx: &mut OpCtx<'_, '_>, e: &CInstr) -> Result<(), VmError> {
+    let CInstr::Ext { x, a, b, c, .. } = *e else {
+        return Err(VmError::HeapIntegrity);
+    };
+    let op = pura_bytecode::IntBitsOp::from_byte(x).ok_or(VmError::HeapIntegrity)?;
+    crate::exec::int_bits(cx.f, op, a, b, c, cx.func, cx.pc)
 }
 
 /// Collection member `M` (the single owner is `exec::member_call`, shared with nothing else: the general tier reaches
@@ -649,15 +674,22 @@ fn family_of(e: &CInstr) -> u8 {
     }
 }
 
-/// The number of extension families. Family ids are `0..FAMILIES`, each used once. A family is a label of the lowering (tests count by it); execution selects by operation slot only.
-pub(crate) const FAMILIES: usize = 3;
+/// The number of extension family ids. Family ids are `0..FAMILIES`, each used once; id [`FAM_SELF`] is the self call's
+/// label, whose entries never reach [`step`], so its counters stay zero. A family is a label of the lowering (tests count
+/// by it); execution selects by operation slot only.
+pub(crate) const FAMILIES: usize = 5;
 const _: () = assert!(
     (FAM_COLL as usize) < FAMILIES
         && (FAM_MEMBER as usize) < FAMILIES
         && (FAM_UPVAL as usize) < FAMILIES
+        && (FAM_INT as usize) < FAMILIES
         && FAM_COLL != FAM_MEMBER
         && FAM_UPVAL != FAM_COLL
         && FAM_UPVAL != FAM_MEMBER
+        && FAM_INT != FAM_COLL
+        && FAM_INT != FAM_MEMBER
+        && FAM_INT != FAM_UPVAL
+        && FAM_INT != FAM_SELF
 );
 // Every family id has a label: an id past the label's range would make its operations fall back to the general
 // dispatch, so the range is a build-time bound of the family count.
