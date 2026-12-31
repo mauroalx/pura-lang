@@ -120,7 +120,9 @@
   recompiled. Format 13 adds an **imports** section (between the closed type table and the function table) that
   records, for every native index a module calls, the identity of the operation it was compiled against — the
   catalog's qualified name and a contract version — and the same for every catalog handle type it relies on.
-  Instruction encodings are unchanged; the fuzz seed manifest is regenerated.
+  The encodings of format 12 are unchanged; format 13 also adds the `IntBits` instruction (opcode 55, see *bitwise
+  operators and shifts*) and record type definition kind 3 for records with private fields (see *members of records and
+  enums*). The fuzz seed manifest is regenerated.
 - Every catalog native and handle type now has a contract version (all start at 1), and the native registry carries
   each one's identity. Verification binds a module's imports to the registry before any function is verified: an
   import naming another operation or another contract version, an index the host catalog does not have, or a native

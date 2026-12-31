@@ -36,8 +36,8 @@ RFC/ADR, and will be written as it is implemented (no anticipation).
 | Type System Internals | PARTIAL (local inference) | [type-system.md](type-system.md) | `pura-sema` | RFC-0003, MILESTONE_0 §2/§3 |
 | Constant Evaluation | IMPLEMENTED (M0.3 step 3) | [constant-evaluation.md](constant-evaluation.md) | `pura-compile`, `pura-bytecode::ops` | MILESTONE_0 §3/§5 |
 | Diagnostics | IMPLEMENTED | [diagnostics.md](diagnostics.md) | `pura-diagnostics` | MILESTONE_0 §10 |
-| Bytecode Instruction Set | IMPLEMENTED (model/ISA, format v13 — instructions as in v12: core, composite, generic, function-value, cleanup, collection, upvalue, collection key, map match and typed map index write instructions) | [bytecode-instruction-set.md](bytecode-instruction-set.md) | `pura-bytecode` | MILESTONE_0 §7, RFC-0002 |
-| Bytecode Encoding and Decoding | IMPLEMENTED (format v13 only: v12 plus the native-identity imports section) | [bytecode-encoding.md](bytecode-encoding.md) | `pura-bytecode` (`encode`) | MILESTONE_0 §7/§11 |
+| Bytecode Instruction Set | IMPLEMENTED (model/ISA, format v13 — the v12 instructions (core, composite, generic, function-value, cleanup, collection, upvalue, collection key, map match and typed map index write) plus `IntBits`) | [bytecode-instruction-set.md](bytecode-instruction-set.md) | `pura-bytecode` | MILESTONE_0 §7, RFC-0002 |
+| Bytecode Encoding and Decoding | IMPLEMENTED (format v13 only: v12 plus the native and catalog-type imports section, the opaque value leaf and record type kind 3) | [bytecode-encoding.md](bytecode-encoding.md) | `pura-bytecode` (`encode`) | MILESTONE_0 §7/§11 |
 | Bytecode Verification | IMPLEMENTED (M0.3 step 7) | [bytecode-verification.md](bytecode-verification.md) | `pura-bytecode` (`verify`) | MILESTONE_0 §7/§11, RFC-0002 |
 | Source Mapping | IMPLEMENTED (M0.3 step 8) | [source-mapping.md](source-mapping.md) | `pura-compile` (`source_map`) | MILESTONE_0 §6, RFC-0002 |
 | Modules: Resolution and Name Binding | IMPLEMENTED (A4; resolution, analysis and lowering; run by `pura run`) | [modules.md](modules.md) | `pura-modules`, `pura-sema` (`modules`) | RFC-0007 (modules) |
