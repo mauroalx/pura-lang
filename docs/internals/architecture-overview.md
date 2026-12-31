@@ -1,7 +1,7 @@
 # Architecture Overview
 
 **Status:** IMPLEMENTED, EXPERIMENTAL (Alpha). The frontend (lexer, parser, AST, whole-program semantic
-analysis with modules), constant evaluation, lowering to bytecode format v12, the bytecode verifier and the
+analysis with modules), constant evaluation, lowering to bytecode format v13, the bytecode verifier and the
 register VM are implemented and run end to end by `pura run`. Concurrency, reactivity, the standard library
 beyond the built-in natives, the Desktop SDK, a public FFI and packaging are PLANNED. See the
 [status taxonomy](README.md#status-taxonomy) and [feature-matrix.md](../feature-matrix.md).
@@ -44,7 +44,7 @@ crates/
   pura-sema          Whole-program name binding, type checking and inference, SemanticModel   [frontend]
   pura-compile       Constant evaluation; lowering to bytecode; source map
   pura-natives       Declarative native catalog: every native's key, class, name, signature and index (no dependencies)
-  pura-bytecode      Bytecode model (format v12), instruction set, constant pool, encoder/decoder, verifier
+  pura-bytecode      Bytecode model (format v13), instruction set, constant pool, encoder/decoder, verifier
   pura-vm            Register VM: compact runtime, per-run heap, frames, natives, errors, resource limits
   pura-cli           `pura` driver: assembles the pipeline and the VM, renders diagnostics and runtime errors
 conformance/         Implementation-independent fixtures (parser, sema, modules, pipeline, runtime, resources)
@@ -83,7 +83,7 @@ entry file + package roots (pura run)          in-memory source (run_source_with
         ▼
    pura-compile::evaluate_program_consts_with_budget ──► constant values (errors stop here)
         ▼
-   pura-compile::lower_program_with_budget ──► BytecodeModule (format v12) + SourceMap
+   pura-compile::lower_program_with_budget ──► BytecodeModule (format v13) + SourceMap
         │   stop if the shared diagnostic budget was exhausted anywhere
         ▼
    pura-bytecode::verify(&module, &registry) ──► Verified<'_> witness (or a VerifyError, exit 2)

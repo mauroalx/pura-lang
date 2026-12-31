@@ -221,7 +221,7 @@ fn verify_with(
     limits: &VerifyLimits,
 ) -> Result<(), VerifyError> {
     let mut st = PhaseStats::default();
-    verify_impl(m, reg, limits, &mut st).map(|_| ())
+    verify_impl(&crate::test_imported(m, reg), reg, limits, &mut st).map(|_| ())
 }
 
 /// Verifies `m` directly **and** after an encode/decode round trip (which must reproduce the module exactly); both

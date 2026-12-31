@@ -8258,7 +8258,8 @@ mod tests {
     fn verified_run(m: &BytecodeModule, limits: &Limits) -> Result<Value, VmError> {
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(m, &reg).expect("module verifies");
+        let __imp1 = crate::test_imported(m, &reg);
+        let v = verify(&__imp1, &reg).expect("module verifies");
         let mut out = std::io::sink();
         run(&v, &host, &mut out, limits)
     }
@@ -8410,7 +8411,8 @@ mod tests {
     fn run_capturing(m: &BytecodeModule) -> String {
         let host = NativeHost::with_print();
         let reg = host.registry();
-        let v = verify(m, &reg).expect("module verifies");
+        let __imp2 = crate::test_imported(m, &reg);
+        let v = verify(&__imp2, &reg).expect("module verifies");
         let mut out: Vec<u8> = Vec::new();
         run(&v, &host, &mut out, &Limits::default()).expect("runs");
         String::from_utf8(out).unwrap()
@@ -8508,7 +8510,8 @@ mod tests {
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp3 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp3, &reg).expect("verifies");
         let mut out = std::io::sink();
         let limits = Limits {
             steps: crate::StepPolicy::finite(1000).expect("supported step budget"),
@@ -8566,7 +8569,8 @@ mod tests {
             m.functions.push(f);
             let host = NativeHost::new();
             let reg = host.registry();
-            let v = verify(&m, &reg).expect("verifies");
+            let __imp4 = crate::test_imported(&m, &reg);
+            let v = verify(&__imp4, &reg).expect("verifies");
             let mut out = std::io::sink();
             let limits = Limits {
                 max_eq_work: 2,
@@ -8968,7 +8972,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp5 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp5, &reg).expect("verifies");
         let mut out: Vec<u8> = Vec::new();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap(),
@@ -9006,7 +9011,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp6 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp6, &reg).expect("verifies");
         let mut out = std::io::sink();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
@@ -9024,7 +9030,8 @@ mod tests {
         // Verified against an empty registry, but run with a host that declares a native: mismatch.
         let m = main_only(vec![Instr::Return { src: None }], 0);
         let empty = NativeRegistry::new();
-        let v = verify(&m, &empty).expect("verifies");
+        let __imp7 = crate::test_imported(&m, &empty);
+        let v = verify(&__imp7, &empty).expect("verifies");
         let host = NativeHost::with_print();
         let mut out = std::io::sink();
         assert_eq!(
@@ -9048,7 +9055,8 @@ mod tests {
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp8 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp8, &reg).expect("verifies");
         let mut out = std::io::sink();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
@@ -9099,7 +9107,8 @@ mod tests {
         let m = join_return_module();
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies (return type is a VM obligation)");
+        let __imp9 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp9, &reg).expect("verifies (return type is a VM obligation)");
         // cond = true → returns the Int branch: accepted.
         let mut out = std::io::sink();
         assert_eq!(
@@ -9164,7 +9173,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp10 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp10, &reg).expect("verifies");
         // Budget admits K loads + the call instruction + return (K + 3), but not the +K arg-window
         // charge; without that charge this would run to completion.
         let limits = Limits {
@@ -9232,7 +9242,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp11 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp11, &reg).expect("verifies");
         // Admits the K loads + the call instruction's base step, but not the +K arg-window charge.
         let limits = Limits {
             steps: crate::StepPolicy::finite(u64::from(K) + 1).expect("supported step budget"),
@@ -9300,7 +9311,8 @@ mod tests {
 
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies (call arg type is a VM obligation)");
+        let __imp12 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp12, &reg).expect("verifies (call arg type is a VM obligation)");
         let mut out = std::io::sink();
         // cond = true → Int argument: the call succeeds and the identity callee returns it.
         assert_eq!(
@@ -9345,7 +9357,8 @@ mod tests {
     fn verify_then_run(m: &BytecodeModule) -> Result<Value, VmError> {
         let host = NativeHost::with_print();
         let reg = host.registry();
-        let v = verify(m, &reg).expect("the module verifies");
+        let __imp13 = crate::test_imported(m, &reg);
+        let v = verify(&__imp13, &reg).expect("the module verifies");
         let mut out = std::io::sink();
         run(&v, &host, &mut out, &Limits::default())
     }
@@ -9403,7 +9416,8 @@ mod tests {
         );
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp14 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp14, &reg).expect("verifies");
         assert_eq!(
             execute_value(
                 &v,

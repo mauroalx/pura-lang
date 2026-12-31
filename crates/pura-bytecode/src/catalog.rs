@@ -132,9 +132,18 @@ impl NativeRegistry {
                 }
             })
             .collect();
+        let ids = catalog
+            .natives()
+            .map(|n| crate::ContractId::new(n.name(), n.contract_version()))
+            .collect();
+        let handle_ids = catalog
+            .handle_types()
+            .map(|h| crate::ContractId::new(h.def().name, h.def().contract_version))
+            .collect();
         NativeRegistry::from_parts(sigs, handles)
             .with_param_types(params)
             .with_param_sigs(param_sigs)
+            .with_identities(ids, handle_ids)
     }
 }
 

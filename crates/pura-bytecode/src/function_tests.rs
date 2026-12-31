@@ -85,7 +85,8 @@ fn module(
 fn run(m: &BytecodeModule, limits: &VerifyLimits) -> (Result<(), VerifyError>, PhaseStats) {
     let reg = natives();
     let mut st = PhaseStats::default();
-    let r = verify_impl(m, &reg, limits, &mut st).map(|_| ());
+    let __imp1 = crate::test_imported(m, &reg);
+    let r = verify_impl(&__imp1, &reg, limits, &mut st).map(|_| ());
     (r, st)
 }
 
@@ -1022,7 +1023,8 @@ fn a_merged_callee_type_fails_closed() {
 fn make_func_interns_the_signature_identity() {
     let m = with_inc(vec![ret_unit()], 1, unit());
     let reg = natives();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp2 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp2, &reg).expect("verifies");
     let sig = v.sig_id(FuncIdx(1)).expect("Sig(inc) interned");
     assert_eq!(v.func_type(sig), Some((&[ValTy::Int][..], ValTy::Int)));
     assert!(matches!(
@@ -1081,7 +1083,8 @@ fn generic_function_values_are_executable_instances() {
         Err(VerifyError::FunctionInstantiationBudget)
     );
     let reg = natives();
-    let v = verify(&m, &reg).unwrap();
+    let __imp3 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp3, &reg).unwrap();
     let funcs: Vec<&FuncTypeEntry> = v
         .frozen_instances()
         .iter()
@@ -1376,8 +1379,10 @@ fn generated_duplicates_charge_interning_twice_and_retention_once() {
     let reg = natives();
     let m1 = duplicate_sites(1);
     let m2 = duplicate_sites(2);
-    let v1 = verify(&m1, &reg).unwrap();
-    let v2 = verify(&m2, &reg).unwrap();
+    let __imp4 = crate::test_imported(&m1, &reg);
+    let v1 = verify(&__imp4, &reg).unwrap();
+    let __imp5 = crate::test_imported(&m2, &reg);
+    let v2 = verify(&__imp5, &reg).unwrap();
     assert_eq!(v1.frozen_instances(), v2.frozen_instances());
     assert_eq!(v1.generated_instances(), 1);
 }

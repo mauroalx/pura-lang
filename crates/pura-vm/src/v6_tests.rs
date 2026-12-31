@@ -172,7 +172,8 @@ fn ret_unit() -> Instr {
 fn exec_with(m: &BytecodeModule, entry: u32, limits: &Limits) -> (Result<Value, VmError>, String) {
     let host = NativeHost::conformance();
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
     let mut out: Vec<u8> = Vec::new();
     let res = crate::exec::execute_value(&v, &host, FuncIdx(entry), &[], &mut out, limits);
     out.flush().ok();
@@ -786,7 +787,8 @@ fn unsupported_limits_are_rejected_before_execution() {
     // The public entry point validates too.
     let host = NativeHost::conformance();
     let reg = host.registry();
-    let v = verify(&m, &reg).unwrap();
+    let __imp2 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp2, &reg).unwrap();
     let mut out = Vec::new();
     assert!(matches!(
         crate::run(&v, &host, &mut out, &bad),
@@ -813,7 +815,8 @@ fn a_module_verified_against_the_conformance_catalog_cannot_run_on_the_standard_
         &["a"],
     );
     let reg = NativeHost::conformance().registry();
-    let v = verify(&m, &reg).unwrap();
+    let __imp3 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp3, &reg).unwrap();
     let mut out = Vec::new();
     assert_eq!(
         crate::exec::execute_value(
@@ -1108,7 +1111,8 @@ fn a_disposal_panic_on_an_exit_path_carries_the_error_in_flight() {
     );
     let host = NativeHost::conformance();
     let reg = host.registry();
-    let v = verify(&m, &reg).unwrap();
+    let __imp4 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp4, &reg).unwrap();
     let mut out = FailAfter(7, Vec::new());
     let e = crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default())
         .unwrap_err();
@@ -1265,7 +1269,8 @@ fn the_vm_releases_the_slot_before_any_disposer_runs() {
         &["l"],
     );
     let reg = host.registry();
-    let v = verify(&m, &reg).unwrap();
+    let __imp5 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp5, &reg).unwrap();
     let mut out = Vec::new();
     let e = crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default())
         .unwrap_err();
@@ -1304,7 +1309,8 @@ fn a_disposer_of_another_handle_type_releases_and_transfers_nothing() {
     host.set_disposer(LOCK_TY, careless);
     let m = module(vec![func("main", unit(), 1, vec![ret_unit()])], &[]);
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp6 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp6, &reg).expect("verifies");
     let instances = v.frozen_instances();
     let limits = Limits::default();
     let mut state = ExecState::with_handle_slots(4);
@@ -1431,7 +1437,8 @@ fn no_verified_execution_route_reaches_a_mismatched_disposal() {
         ("CleanupRun of a disposal entry", &entry, true),
         ("disposal while unwinding", &unwinding, false),
     ] {
-        let v = verify(m, &registry).expect("verifies against the conformance catalog");
+        let __imp7 = crate::test_imported(m, &registry);
+        let v = verify(&__imp7, &registry).expect("verifies against the conformance catalog");
         let mut out = Vec::new();
         let r =
             crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, &Limits::default());

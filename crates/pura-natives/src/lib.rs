@@ -227,6 +227,11 @@ pub struct NativeDef {
     pub class: Class,
     pub surface: Surface,
     pub signature: Signature,
+    /// The version of the native's contract: what the operation does, its signature and its class. Together with the
+    /// catalog name it is the native's identity, which a compiled module records for every native it calls and which
+    /// is compared with the host's catalog before the module runs. It starts at 1 and changes whenever the contract
+    /// changes incompatibly. It identifies a contract; it does not authenticate a module.
+    pub contract_version: u16,
 }
 
 ordered_enum! {
@@ -248,6 +253,8 @@ pub struct HandleTypeDef {
     pub disposer: Native,
     /// Whether disposal can fail.
     pub fallible: bool,
+    /// The version of the type's contract (see [`NativeDef::contract_version`]); with the name, the type's identity.
+    pub contract_version: u16,
 }
 
 impl HandleType {
@@ -260,12 +267,14 @@ impl HandleType {
                 group: Group::TestResources,
                 disposer: Native::TestClose,
                 fallible: true,
+                contract_version: 1,
             },
             HandleType::TestLock => HandleTypeDef {
                 name: "TestLock",
                 group: Group::TestResources,
                 disposer: Native::TestUnlock,
                 fallible: false,
+                contract_version: 1,
             },
         }
     }
@@ -305,6 +314,7 @@ macro_rules! natives {
                 class: Class::$class,
                 surface: natives!(@surface $kind $args),
                 signature: $sig,
+                contract_version: 1,
             }, )*
         ];
     };
@@ -435,6 +445,12 @@ impl Native {
     #[must_use]
     pub const fn name(self) -> &'static str {
         self.def().name
+    }
+
+    /// The version of this native's contract (see [`NativeDef::contract_version`]).
+    #[must_use]
+    pub const fn contract_version(self) -> u16 {
+        self.def().contract_version
     }
 
     /// The execution class of this native.
@@ -848,6 +864,8 @@ const _: () = {
         }
         // Evaluated here for every native, so it cannot fail when the program runs.
         let _ = Native::ALL[i].arity();
+        // Contract versions start at 1 (0 is never a catalog version).
+        assert!(d.contract_version >= 1);
         // Names are unique, and say how the native is reached.
         let mut j = 0;
         while j < i {
@@ -873,6 +891,8 @@ const _: () = {
                     Ret::Val(a) | Ret::Option(a) => assert!(leaf_group_ok(a, d.group)),
                     Ret::Result(a, b) => {
                         assert!(leaf_group_ok(a, d.group) && leaf_group_ok(b, d.group));
+                        // The error of an expected failure is the prelude `Error` (one error model for every native).
+                        assert!(matches!(b, Leaf::Error));
                     }
                 }
                 // A plain native is a free function, and the extra arguments of a variadic one are printable (the
@@ -923,6 +943,13 @@ const _: () = {
         let ty = HandleType::ALL[h];
         assert!(ty as usize == h);
         let def = ty.def();
+        assert!(def.contract_version >= 1);
+        // Handle type names are unique.
+        let mut o = 0;
+        while o < h {
+            assert!(!str_eq(HandleType::ALL[o].def().name, def.name));
+            o += 1;
+        }
         let d = &DEFS[def.disposer as usize];
         assert!(d.group as u8 == def.group as u8);
         match d.signature {

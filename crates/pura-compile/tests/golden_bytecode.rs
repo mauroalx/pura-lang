@@ -126,7 +126,16 @@ fn golden_native_print_call() {
         arity: NativeArity::AtLeast(0),
         ret: pura_bytecode::NativeRet::Val(ValTy::Unit),
         arg_caps: pura_bytecode::CapabilityBits::PRINTABLE,
-    }]);
+    }])
+    .with_identities(vec![pura_bytecode::ContractId::new("print", 1)], Vec::new());
+    // Format v13: the module records the identity of the native it calls.
+    assert_eq!(
+        r.module.imports.natives,
+        vec![pura_bytecode::NativeImport {
+            index: 0,
+            id: pura_bytecode::ContractId::new("print", 1)
+        }]
+    );
     roundtrip_and_verify(&r.module, &natives);
 }
 

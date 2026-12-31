@@ -43,9 +43,28 @@
   `--max-decoded-bytes` and `--max-source-bytes` change each limit; `unlimited` removes the first, second, fourth or
   fifth. The defaults do not depend on the machine. The VM library's own defaults are unchanged.
 
+### Changed (bytecode format 13: native identity, EXPERIMENTAL)
+
+- The bytecode format is now **13**; modules of formats 1–12 are refused (`UnsupportedVersion`) and must be
+  recompiled. Format 13 adds an **imports** section (between the closed type table and the function table) that
+  records, for every native index a module calls, the identity of the operation it was compiled against — the
+  catalog's qualified name and a contract version — and the same for every catalog handle type it relies on.
+  Instruction encodings are unchanged; the fuzz seed manifest is regenerated.
+- Every catalog native and handle type now has a contract version (all start at 1), and the native registry carries
+  each one's identity. Verification binds a module's imports to the registry before any function is verified: an
+  import naming another operation or another contract version, an index the host catalog does not have, or a native
+  call whose index is not imported is refused, so a module built for one catalog never runs on another, even where the
+  two catalogs have equal contracts at the same index. Choosing one operation rather than another of the same
+  signature (for example `Map.remove` rather than `Map.get`) remains an ordinary program. Two registries with the
+  same contracts but different identities are no longer equal, so a host refuses such a module before execution.
+- The binding happens during verification and adds nothing to native calls at run time. An identity names a contract;
+  it does not authenticate a module.
+- The error of a `Result` returned by a catalog native is the prelude `Error` (now checked when the catalog is built;
+  no native changes).
+
 ### Changed (bytecode format, EXPERIMENTAL)
 
-- The bytecode format is now **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be
+- The bytecode format became **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be
   recompiled. Each new format adds instructions and keeps every existing encoding unchanged; the fuzz seed manifest is
   regenerated. The native catalog is unchanged.
   - Format 9: open upvalues (`UpvalOpen`, `UpvalClose`, `GetUpval`, `SetUpval`, opcodes 48–51). A captured `var` lives

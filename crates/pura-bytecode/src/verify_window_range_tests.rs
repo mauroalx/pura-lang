@@ -111,7 +111,9 @@ fn a_window_whose_end_wraps_in_32_bits_is_refused_by_the_range_check() {
     let mut shapes = call_shapes(&reg, base, 3);
     shapes.extend(state_shapes(base));
     for (name, i) in shapes {
-        let r = verify(&module(u32::MAX, i), &reg).map(|_| ());
+        let __imp1_src = module(u32::MAX, i);
+        let __imp1 = crate::test_imported(&__imp1_src, &reg);
+        let r = verify(&__imp1, &reg).map(|_| ());
         assert!(
             range_refused(&r),
             "{name}: a wrapping window must be refused by the range check, got {r:?}"
@@ -126,7 +128,9 @@ fn a_window_ending_at_the_frame_size_passes_the_range_check_and_one_more_is_refu
     let mut fit = call_shapes(&reg, 5, 3);
     fit.extend(state_shapes(5));
     for (name, i) in fit {
-        let r = verify(&module(8, i), &reg).map(|_| ());
+        let __imp2_src = module(8, i);
+        let __imp2 = crate::test_imported(&__imp2_src, &reg);
+        let r = verify(&__imp2, &reg).map(|_| ());
         assert!(
             !range_refused(&r),
             "{name}: an exact fit is not a range error: {r:?}"
@@ -135,7 +139,9 @@ fn a_window_ending_at_the_frame_size_passes_the_range_check_and_one_more_is_refu
     let mut past = call_shapes(&reg, 6, 3);
     past.extend(state_shapes(6));
     for (name, i) in past {
-        let r = verify(&module(8, i), &reg).map(|_| ());
+        let __imp3_src = module(8, i);
+        let __imp3 = crate::test_imported(&__imp3_src, &reg);
+        let r = verify(&__imp3, &reg).map(|_| ());
         assert!(
             range_refused(&r),
             "{name}: one register past the frame must be refused, got {r:?}"
@@ -143,7 +149,9 @@ fn a_window_ending_at_the_frame_size_passes_the_range_check_and_one_more_is_refu
     }
     // The largest representable frame: a window ending exactly at `u32::MAX` passes the range check.
     for (name, i) in call_shapes(&reg, u32::MAX - 3, 3) {
-        let r = verify(&module(u32::MAX, i), &reg).map(|_| ());
+        let __imp4_src = module(u32::MAX, i);
+        let __imp4 = crate::test_imported(&__imp4_src, &reg);
+        let r = verify(&__imp4, &reg).map(|_| ());
         assert!(
             !range_refused(&r),
             "{name}: an exact fit at the largest frame: {r:?}"

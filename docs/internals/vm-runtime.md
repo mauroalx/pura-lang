@@ -1,6 +1,6 @@
 # VM Runtime
 
-**Status:** IMPLEMENTED for bytecode format v12 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
+**Status:** IMPLEMENTED for bytecode format v13 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
 Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
@@ -362,7 +362,10 @@ yields the `NativeRegistry` to verify against, and `run` checks that the host's 
 same (`NativeRegistryMismatch` otherwise). A `CallNative` to an index with no implementation is a controlled
 `NativeNotFound` (never a silent success). Adding a native = one catalog row plus one binding line; a native index
 is a bytecode identifier, and a test pins the whole catalog text, so reordering or removing natives is a bytecode
-format decision.
+format decision. Since format 13 every native and handle type also has an identity (catalog name + contract version)
+in the registry, a module records the identities it was compiled against, and verification binds them before any
+function is verified; registry equality includes identities, so a host whose natives are other operations with the
+same signatures fails `has_registry`. The native call path itself is unchanged (no lookup per call).
 
 **Native implementations and leaf natives.** An implementation receives its arguments as a shared slice of values
 that are neither `Copy` nor `Clone`, and a context with no path to frames, code or the interpreter loop; these

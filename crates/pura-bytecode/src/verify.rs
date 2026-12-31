@@ -239,11 +239,13 @@ pub struct HandleTypeSig {
 }
 
 /// The registry of native-function contracts, indexed by [`NativeIdx`](crate::NativeIdx). Injected
-/// into [`verify`]; the verifier validates `CallNative` against it without knowing any native's
-/// name or implementation.
-/// `PartialEq`/`Eq` let the VM assert that its execution registry is **identical** to the one a
-/// module was verified against (same `NativeIdx` identity, ordering, arity, and return types) — the
-/// single-source-of-native-contracts requirement.
+/// into [`verify`]; the verifier validates `CallNative` against it without per-name logic.
+///
+/// Every native and every handle type has an **identity** ([`ContractId`](crate::ContractId): a qualified name and a
+/// contract version). A module's imports (format v13) are bound to these identities before any instruction is
+/// verified, so a module compiled against another catalog is refused even when the contracts at the same indices are
+/// equal. `PartialEq`/`Eq` compare identities, contracts and handle types, so the VM's check that its registry equals
+/// the verified one also refuses a host whose natives are other operations with the same signatures.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeRegistry {
     sigs: Vec<NativeSig>,
@@ -255,6 +257,21 @@ pub struct NativeRegistry {
     /// The parametric signatures (format v8), by native index (`None`: an ordinary native). A parametric native is
     /// called only with `CallNativeT`; an ordinary one only with `CallNative`.
     param_sigs: Vec<Option<ParamSig>>,
+    /// The identity of every native (format v13), by index.
+    ids: Vec<crate::ContractId>,
+    /// The identity of every handle type (format v13), by id.
+    handle_ids: Vec<crate::ContractId>,
+}
+
+/// The identity a native gets when a registry is built without names: `#<index>`, version 1. A module calling it
+/// must import exactly that identity, like any other.
+fn anonymous_native(idx: usize) -> crate::ContractId {
+    crate::ContractId::new(format!("#{idx}"), 1)
+}
+
+/// The identity a handle type gets when a registry is built without names: `#handle<id>`, version 1.
+fn anonymous_handle(id: usize) -> crate::ContractId {
+    crate::ContractId::new(format!("#handle{id}"), 1)
 }
 
 impl NativeRegistry {
@@ -266,23 +283,48 @@ impl NativeRegistry {
     /// Builds a registry from an ordered list of signatures; index = `NativeIdx`.
     #[must_use]
     pub fn from_sigs(sigs: Vec<NativeSig>) -> Self {
-        NativeRegistry {
-            sigs,
-            handles: Vec::new(),
-            params: None,
-            param_sigs: Vec::new(),
-        }
+        Self::from_parts(sigs, Vec::new())
     }
 
     /// Builds a registry from ordered native signatures and handle types (v6).
+    /// Every native and handle type gets an anonymous identity (`#<index>`, `#handle<id>`); see
+    /// [`with_identities`](NativeRegistry::with_identities).
     #[must_use]
     pub fn from_parts(sigs: Vec<NativeSig>, handles: Vec<HandleTypeSig>) -> Self {
         NativeRegistry {
+            ids: (0..sigs.len()).map(anonymous_native).collect(),
+            handle_ids: (0..handles.len()).map(anonymous_handle).collect(),
             sigs,
             handles,
             params: None,
             param_sigs: Vec::new(),
         }
+    }
+
+    /// Declares the identity of every native (index order) and of every handle type (id order). The catalog check of
+    /// each verification refuses a registry whose identity lists do not have one entry per native and per handle type,
+    /// or that repeat an identity.
+    #[must_use]
+    pub fn with_identities(
+        mut self,
+        natives: Vec<crate::ContractId>,
+        handles: Vec<crate::ContractId>,
+    ) -> Self {
+        self.ids = natives;
+        self.handle_ids = handles;
+        self
+    }
+
+    /// The identity of native `idx` (format v13).
+    #[must_use]
+    pub fn identity(&self, idx: usize) -> Option<&crate::ContractId> {
+        self.ids.get(idx)
+    }
+
+    /// The identity of handle type `id` (format v13).
+    #[must_use]
+    pub fn handle_identity(&self, id: u16) -> Option<&crate::ContractId> {
+        self.handle_ids.get(usize::from(id))
     }
 
     /// Declares the fixed parameter types of every native (index = `NativeIdx`; a variadic native lists its required
@@ -328,8 +370,15 @@ impl NativeRegistry {
         self.handles.len()
     }
 
-    /// Appends a native, returning its index.
+    /// Appends a native with an anonymous identity (`#<index>`), returning its index.
     pub fn push(&mut self, sig: NativeSig) -> usize {
+        let id = anonymous_native(self.sigs.len());
+        self.push_named(id, sig)
+    }
+
+    /// Appends a native with identity `id`, returning its index.
+    pub fn push_named(&mut self, id: crate::ContractId, sig: NativeSig) -> usize {
+        self.ids.push(id);
         self.sigs.push(sig);
         if let Some(params) = &mut self.params {
             // A catalog that declares parameter types declares them for every native: none for the new one.
@@ -344,13 +393,25 @@ impl NativeRegistry {
     /// # Panics
     /// If the signature has more parameters than an arity can state.
     pub fn push_generic(&mut self, sig: ParamSig) -> usize {
+        let id = anonymous_native(self.sigs.len());
+        self.push_generic_named(id, sig)
+    }
+
+    /// Like [`push_generic`](NativeRegistry::push_generic), with identity `id`.
+    ///
+    /// # Panics
+    /// If the signature has more parameters than an arity can state.
+    pub fn push_generic_named(&mut self, id: crate::ContractId, sig: ParamSig) -> usize {
         let n = u16::try_from(sig.params.len()).expect("a native has few parameters");
-        let idx = self.push(NativeSig {
-            arity: NativeArity::Fixed(n),
-            // The result is the call site's declared type; this leaf is never used.
-            ret: NativeRet::Val(ValTy::Unit),
-            arg_caps: crate::CapabilityBits::empty(),
-        });
+        let idx = self.push_named(
+            id,
+            NativeSig {
+                arity: NativeArity::Fixed(n),
+                // The result is the call site's declared type; this leaf is never used.
+                ret: NativeRet::Val(ValTy::Unit),
+                arg_caps: crate::CapabilityBits::empty(),
+            },
+        );
         self.param_sigs.resize(idx, None);
         self.param_sigs.push(Some(sig));
         idx
@@ -417,6 +478,29 @@ pub enum VerifyError {
     FuncIndexOutOfRange { func: u32, pc: u32 },
     /// A `CallNative` native index is not in the registry.
     NativeIndexOutOfRange { func: u32, pc: u32 },
+    /// The module's imports (format v13) are malformed (named by `what`): out of order, or a name empty or too long.
+    ImportsMalformed { what: &'static str },
+    /// The module imports a native index the registry does not have (a required operation is missing).
+    NativeImportUnbound { index: u32 },
+    /// The registry's native at `index` is not the operation the module was compiled against: another name or
+    /// another contract version (format v13).
+    NativeIdentityMismatch {
+        index: u32,
+        expected: crate::ContractId,
+        found: crate::ContractId,
+    },
+    /// An instruction calls a native index the module does not import (format v13).
+    NativeNotImported { func: u32, pc: u32, index: u32 },
+    /// The module imports a handle type id the registry does not have.
+    HandleImportUnbound { handle: u16 },
+    /// The registry's handle type `handle` is not the type the module was compiled against (format v13).
+    HandleIdentityMismatch {
+        handle: u16,
+        expected: crate::ContractId,
+        found: crate::ContractId,
+    },
+    /// The module disposes, or an imported native names, a handle type the module does not import (format v13).
+    HandleNotImported { handle: u16 },
     /// A register operand lies outside `[0, num_registers)`.
     RegisterOutOfFrame {
         func: u32,
@@ -780,6 +864,38 @@ impl fmt::Display for VerifyError {
             }
             E::NativeIndexOutOfRange { func, pc } => {
                 write!(f, "function {func} instr {pc}: native index out of range")
+            }
+            E::ImportsMalformed { what } => write!(f, "malformed imports: {what}"),
+            E::NativeImportUnbound { index } => write!(
+                f,
+                "the module imports native {index}, which the host's catalog does not have"
+            ),
+            E::NativeIdentityMismatch {
+                index,
+                expected,
+                found,
+            } => write!(
+                f,
+                "native {index}: the module expects `{expected}` but the host's catalog has `{found}`"
+            ),
+            E::NativeNotImported { func, pc, index } => write!(
+                f,
+                "function {func} instr {pc}: native {index} is called but not imported"
+            ),
+            E::HandleImportUnbound { handle } => write!(
+                f,
+                "the module imports handle type {handle}, which the host's catalog does not have"
+            ),
+            E::HandleIdentityMismatch {
+                handle,
+                expected,
+                found,
+            } => write!(
+                f,
+                "handle type {handle}: the module expects `{expected}` but the host's catalog has `{found}`"
+            ),
+            E::HandleNotImported { handle } => {
+                write!(f, "handle type {handle} is used but not imported")
             }
             E::RegisterOutOfFrame {
                 func,
@@ -2013,6 +2129,8 @@ pub(crate) fn verify_impl<'a>(
     // The injected native catalog is validated before any module-dependent work (its size is the embedder's, not the
     // module's).
     check_native_catalog(natives)?;
+    // Format v13: the module's imports are bound to the catalog's identities before any module-dependent analysis.
+    crate::imports::check_imports(module, natives)?;
     let n_consts = module.consts.len();
     let mut obligations = Vec::new();
     let mut instruction_evidence = InstructionEvidence::default();
@@ -2881,6 +2999,7 @@ fn verify_function<'m>(
             st.n_consts,
             st.func_arities,
             st.natives,
+            &st.module.imports,
         )?;
     }
 
@@ -3222,6 +3341,29 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
 }
 
 fn check_native_catalog(natives: &NativeRegistry) -> Result<(), VerifyError> {
+    // Format v13: one identity per native and per handle type, none repeated (an identity denotes one operation).
+    if natives.ids.len() != natives.len() || natives.handle_ids.len() != natives.handle_type_count()
+    {
+        return Err(VerifyError::NativeCatalogMalformed {
+            what: "the identities do not list every native and handle type",
+        });
+    }
+    let mut seen = std::collections::HashSet::with_capacity(natives.ids.len());
+    if !natives.ids.iter().all(|id| seen.insert(id.name.as_str())) {
+        return Err(VerifyError::NativeCatalogMalformed {
+            what: "two natives have the same identity name",
+        });
+    }
+    seen.clear();
+    if !natives
+        .handle_ids
+        .iter()
+        .all(|id| seen.insert(id.name.as_str()))
+    {
+        return Err(VerifyError::NativeCatalogMalformed {
+            what: "two handle types have the same identity name",
+        });
+    }
     let n_handles = natives.handle_type_count();
     if n_handles > usize::from(u16::MAX) + 1 {
         return Err(VerifyError::NativeCatalogMalformed {
@@ -3547,6 +3689,7 @@ fn check_structural(
     n_consts: usize,
     func_arities: &[u16],
     natives: &NativeRegistry,
+    imports: &crate::Imports,
 ) -> Result<(), VerifyError> {
     // Every register operand must lie within the frame.
     for &r in &registers_of(instr) {
@@ -3569,6 +3712,9 @@ fn check_structural(
                 pc,
                 what: "disposal of a handle type the native catalog does not declare",
             });
+        }
+        Instr::CleanupPushDispose { ty, .. } if !imports.has_handle(ty) => {
+            return Err(VerifyError::HandleNotImported { handle: ty });
         }
         Instr::Jump { target } if !offset_in_range(target, code_len) => {
             return Err(VerifyError::JumpTargetOutOfRange {
@@ -3620,6 +3766,13 @@ fn check_structural(
             match natives.get(native.0 as usize) {
                 None => return Err(VerifyError::NativeIndexOutOfRange { func: fi, pc }),
                 Some(sig) => check_native_arity(sig, argc, fi, pc)?,
+            }
+            if !imports.has_native(native.0) {
+                return Err(VerifyError::NativeNotImported {
+                    func: fi,
+                    pc,
+                    index: native.0,
+                });
             }
             if natives.param_sig(native.0 as usize).is_some() {
                 return Err(VerifyError::CollectionContract {
@@ -3712,6 +3865,13 @@ fn check_structural(
             match natives.get(native.0 as usize) {
                 None => return Err(VerifyError::NativeIndexOutOfRange { func: fi, pc }),
                 Some(sig) => check_native_arity(sig, argc, fi, pc)?,
+            }
+            if !imports.has_native(native.0) {
+                return Err(VerifyError::NativeNotImported {
+                    func: fi,
+                    pc,
+                    index: native.0,
+                });
             }
             check_arg_range(base.0, argc, nreg, fi, pc)?;
         }
@@ -7446,7 +7606,11 @@ mod tests {
             )],
         });
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::TypeDefMalformed { .. }
         ));
     }
@@ -7479,7 +7643,11 @@ mod tests {
             )],
         });
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::TypeDefMalformed { .. }
         ));
     }
@@ -7509,7 +7677,11 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CompositeContract { .. }
         ));
     }
@@ -7562,7 +7734,11 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CompositeContract { .. }
         ));
     }
@@ -7601,7 +7777,11 @@ mod tests {
         ];
         seed_instances(&mut m);
         m.functions.push(f);
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -7644,7 +7824,11 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CompositeContract { .. }
         ));
     }
@@ -7668,7 +7852,11 @@ mod tests {
             2,
         );
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CompositeContract { .. }
         ));
     }
@@ -7692,7 +7880,11 @@ mod tests {
             2,
         );
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CompositeContract { .. }
         ));
     }
@@ -7715,7 +7907,11 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CompositeContract { .. }
         ));
     }
@@ -7734,7 +7930,11 @@ mod tests {
     #[test]
     fn minimal_function_verifies() {
         let m = one_fn(0, 0, vec![Instr::Return { src: None }]);
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -7801,7 +8001,11 @@ mod tests {
         ];
         seed_instances(&mut m);
         m.functions.push(f);
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -7832,7 +8036,11 @@ mod tests {
             vec![TypeExpr::Prim(PrimTy::Int)],
             TypeExpr::Prim(PrimTy::Int),
         );
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -7860,7 +8068,8 @@ mod tests {
             TypeExpr::Prim(PrimTy::Int),
         );
         let reg = empty_registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp2 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp2, &reg).expect("verifies");
         assert!(
             v.obligations().is_empty(),
             "typed parameters need no runtime obligation under v2, got {:?}",
@@ -7892,7 +8101,11 @@ mod tests {
             TypeExpr::Prim(PrimTy::Str),
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::TypeMismatch {
                 func: 0,
                 pc: 0,
@@ -7909,7 +8122,11 @@ mod tests {
         m.functions[0].arity = 1;
         m.functions[0].params_ty = vec![TypeExpr::Prim(PrimTy::Int), TypeExpr::Prim(PrimTy::Int)];
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::SignatureArityMismatch {
                 func: 0,
                 declared_params: 2,
@@ -7950,7 +8167,11 @@ mod tests {
         m.functions.push(f0);
         m.functions.push(f1);
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::CallArgTypeMismatch {
                 func: 0,
                 pc: 1,
@@ -7976,7 +8197,11 @@ mod tests {
         );
         sig0(&mut m, vec![], TypeExpr::Prim(PrimTy::Str)); // declared return Str, but r0 is an Int constant
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::ReturnTypeMismatch {
                 func: 0,
                 pc: 1,
@@ -7992,7 +8217,11 @@ mod tests {
         let mut m = one_fn(0, 0, vec![Instr::Return { src: None }]);
         sig0(&mut m, vec![], TypeExpr::Prim(PrimTy::Int));
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::MissingReturnValue { func: 0, pc: 0 }
         );
     }
@@ -8016,7 +8245,11 @@ mod tests {
             ],
             2,
         );
-        assert!(verify(&m, &print_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &print_registry()),
+            &print_registry()
+        )
+        .is_ok());
     }
 
     // ---- invalid modules ----------------------------------------------------------------
@@ -8025,7 +8258,11 @@ mod tests {
     fn read_of_uninitialized_register_rejected() {
         let m = one_fn(0, 1, vec![Instr::Return { src: Some(Reg(0)) }]);
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::UseOfUninitializedRegister {
                 func: 0,
                 pc: 0,
@@ -8064,7 +8301,11 @@ mod tests {
             TypeExpr::Prim(PrimTy::Int),
         ); // r0 is a Bool parameter (initialized)
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::UseOfUninitializedRegister {
                 func: 0,
                 pc: 4,
@@ -8077,7 +8318,11 @@ mod tests {
     fn register_out_of_frame_rejected() {
         let m = one_fn(0, 1, vec![Instr::Return { src: Some(Reg(5)) }]);
         assert!(matches!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::RegisterOutOfFrame { reg: 5, .. }
         ));
     }
@@ -8097,7 +8342,11 @@ mod tests {
             ],
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::ConstIndexOutOfRange { func: 0, pc: 0 }
         );
     }
@@ -8119,7 +8368,11 @@ mod tests {
             ],
         );
         assert_eq!(
-            verify(&m, &print_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &print_registry()),
+                &print_registry()
+            )
+            .unwrap_err(),
             VerifyError::ArgRangeOutOfFrame { func: 0, pc: 0 }
         );
     }
@@ -8148,7 +8401,11 @@ mod tests {
         m.functions.push(f0);
         m.functions.push(f1);
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::ArityMismatch {
                 func: 0,
                 pc: 0,
@@ -8180,7 +8437,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            verify(&m, &nat).unwrap_err(),
+            verify(&crate::test_imported(&m, &nat), &nat).unwrap_err(),
             VerifyError::ArityMismatch {
                 func: 0,
                 pc: 0,
@@ -8206,7 +8463,11 @@ mod tests {
             ],
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::NativeIndexOutOfRange { func: 0, pc: 0 }
         );
     }
@@ -8221,7 +8482,11 @@ mod tests {
             }],
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::JumpTargetOutOfRange {
                 func: 0,
                 pc: 0,
@@ -8241,7 +8506,11 @@ mod tests {
             1,
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::InvalidFallthrough { func: 0, pc: 0 }
         );
     }
@@ -8262,7 +8531,11 @@ mod tests {
             ],
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::ConstIndexOutOfRange { func: 0, pc: 1 }
         );
     }
@@ -8291,7 +8564,11 @@ mod tests {
             3,
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::TypeMismatch {
                 func: 0,
                 pc: 2,
@@ -8318,7 +8595,12 @@ mod tests {
             ..VerifyLimits::default()
         };
         assert_eq!(
-            verify_with_limits(&m, &empty_registry(), &limits).unwrap_err(),
+            verify_with_limits(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry(),
+                &limits
+            )
+            .unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "total instructions"
             }
@@ -8351,8 +8633,9 @@ mod tests {
         let reg = empty_registry();
         assert_eq!(evidence_words(&m), 3);
         assert_eq!(call_free_call_window_work(&m), 5);
-        assert!(verify_with_limits(&m, &reg, &lim(16, 2)).is_ok());
-        let what = |w: u64| match verify_with_limits(&m, &reg, &lim(w, 2)).unwrap_err() {
+        assert!(verify_with_limits(&crate::test_imported(&m, &reg), &reg, &lim(16, 2)).is_ok());
+        let __imp3 = crate::test_imported(&m, &reg);
+        let what = |w: u64| match verify_with_limits(&__imp3, &reg, &lim(w, 2)).unwrap_err() {
             VerifyError::ResourceLimitExceeded { what } => what,
             other => panic!("{other:?}"),
         };
@@ -8369,7 +8652,7 @@ mod tests {
             assert_eq!(what(w), "call-window analysis work", "{w}");
         }
         assert_eq!(
-            verify_with_limits(&m, &reg, &lim(16, 1)).unwrap_err(),
+            verify_with_limits(&crate::test_imported(&m, &reg), &reg, &lim(16, 1)).unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "total instructions"
             }
@@ -8409,14 +8692,23 @@ mod tests {
         m.functions.push(f1);
 
         // Generous budget: verifies.
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
         // A budget that admits the (tiny) fixpoint but not the call-site argument scan is rejected.
         let limits = VerifyLimits {
             max_fixpoint_work: 60,
             ..VerifyLimits::default()
         };
         assert_eq!(
-            verify_with_limits(&m, &empty_registry(), &limits).unwrap_err(),
+            verify_with_limits(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry(),
+                &limits
+            )
+            .unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "read/type analysis work"
             }
@@ -8452,7 +8744,12 @@ mod tests {
             ..VerifyLimits::default()
         };
         assert_eq!(
-            verify_with_limits(&m, &empty_registry(), &limits).unwrap_err(),
+            verify_with_limits(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry(),
+                &limits
+            )
+            .unwrap_err(),
             VerifyError::ResourceLimitExceeded {
                 what: "fixpoint work"
             }
@@ -8463,7 +8760,11 @@ mod tests {
     fn empty_function_rejected() {
         let m = one_fn(0, 0, vec![]);
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::EmptyFunctionCode { func: 0 }
         );
     }
@@ -8493,7 +8794,11 @@ mod tests {
             }],
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::UseOfUninitializedRegister {
                 func: 0,
                 pc: 0,
@@ -8518,7 +8823,11 @@ mod tests {
             u32::MAX,
         );
         sig0(&mut m, vec![], TypeExpr::Prim(PrimTy::Int)); // returns an Int constant
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     // ---- dataflow / fixed-point correctness ---------------------------------------
@@ -8557,7 +8866,11 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::UseOfUninitializedRegister {
                 func: 0,
                 pc: 2,
@@ -8589,7 +8902,11 @@ mod tests {
             vec![TypeExpr::Prim(PrimTy::Bool)],
             TypeExpr::Prim(PrimTy::Unit),
         );
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -8611,7 +8928,11 @@ mod tests {
             ],
         );
         assert_eq!(
-            verify(&m, &empty_registry()).unwrap_err(),
+            verify(
+                &crate::test_imported(&m, &empty_registry()),
+                &empty_registry()
+            )
+            .unwrap_err(),
             VerifyError::UseOfUninitializedRegister {
                 func: 0,
                 pc: 0,
@@ -8664,7 +8985,11 @@ mod tests {
             m.functions.push(f);
             m
         };
-        assert!(verify(&m, &empty_registry()).is_ok());
+        assert!(verify(
+            &crate::test_imported(&m, &empty_registry()),
+            &empty_registry()
+        )
+        .is_ok());
     }
 
     // ---- dynamic type obligations -------------------------------------------------
@@ -8691,7 +9016,8 @@ mod tests {
             2,
         );
         let reg = print_registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp4 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp4, &reg).expect("verifies");
         assert!(v.obligations().iter().any(|o| matches!(
             o,
             VmObligation::CallArgumentTypes {
@@ -8749,7 +9075,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = empty_registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp5 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp5, &reg).expect("verifies");
         assert!(v.obligations().iter().any(|o| matches!(
             o,
             VmObligation::DynamicTypeCheck {

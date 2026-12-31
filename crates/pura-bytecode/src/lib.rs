@@ -45,7 +45,28 @@ pub use verify::{
     MAX_SUPPORTED_STATE_ENTRIES, MAX_SUPPORTED_SUBSTITUTION_WORK, MAX_SUPPORTED_TOTAL_INSTRUCTIONS,
     MAX_SUPPORTED_TYPE_EXPR_NODES,
 };
+/// A hand-built test module with the imports (format v13) that `reg` requires for the natives it calls: the module
+/// itself when it already has them (no copy), otherwise a copy that has them (no imports when it calls an index the
+/// registry does not have).
+#[cfg(test)]
+pub(crate) fn test_imported<'m>(
+    m: &'m BytecodeModule,
+    reg: &NativeRegistry,
+) -> std::borrow::Cow<'m, BytecodeModule> {
+    let imports = Imports::required(m, reg).unwrap_or_default();
+    if imports == m.imports {
+        return std::borrow::Cow::Borrowed(m);
+    }
+    let mut m = m.clone();
+    m.imports = imports;
+    std::borrow::Cow::Owned(m)
+}
 mod catalog;
+mod imports;
+pub use imports::{
+    ContractId, HandleImport, ImportError, Imports, NativeImport, MAX_HANDLE_IMPORTS,
+    MAX_IMPORT_NAME_BYTES, MAX_NATIVE_IMPORTS,
+};
 mod function_free;
 mod regmap;
 mod verify_generic;
@@ -113,7 +134,13 @@ pub const MAGIC: [u8; 4] = *b"PURb";
 ///
 /// **v12:** v11 plus the typed map index write (opcode 54, [`Instr::MapSetInt`]). Existing encodings are
 /// unchanged byte for byte; a v11 module is refused by version (it is recompiled).
-pub const BYTECODE_FORMAT_VERSION: u16 = 12;
+///
+/// **v13 (native identity):** v12 plus the **imports** section between the closed type table and the function table
+/// ([`Imports`]): for every native index the module calls, the qualified name and contract version it expects there,
+/// and the same for every catalog handle type it relies on. Verification binds them to the host registry's identities
+/// before any instruction runs. Instruction encodings are unchanged byte for byte; a v12 module is refused by version
+/// (it is recompiled).
+pub const BYTECODE_FORMAT_VERSION: u16 = 13;
 
 // ---- Strongly-typed indices ------------------------------------------------------------
 
@@ -1339,6 +1366,9 @@ pub struct BytecodeModule {
     /// structural function types, structurally interned and topologically ordered. An entry's index is its
     /// type identity. A non-generic composite `Foo` appears here as the single instance `App(Foo, [])`.
     pub closed: Vec<ClosedEntry>,
+    /// The natives and catalog handle types the module uses, with the identities it was compiled against (format
+    /// v13). Bound to the host registry by verification.
+    pub imports: Imports,
     pub functions: Vec<FunctionChunk>,
 }
 
@@ -1349,6 +1379,7 @@ impl Default for BytecodeModule {
             consts: ConstPool::new(),
             type_defs: Vec::new(),
             closed: Vec::new(),
+            imports: Imports::default(),
             functions: Vec::new(),
         }
     }
@@ -1477,12 +1508,11 @@ mod tests {
 
     #[test]
     fn format_identity_is_stable() {
-        // Current format is v12: v11 (v10 plus the map match instruction, opcode 53) plus the typed map index
-        // write (opcode 54).
+        // Current format is v13: v12 plus the imports section (native identity).
         // Historical identities are preserved in the Git history of this test.
         assert_eq!(&MAGIC, b"PURb");
-        assert_eq!(BYTECODE_FORMAT_VERSION, 12);
-        assert_eq!(BytecodeModule::new().format_version, 12);
+        assert_eq!(BYTECODE_FORMAT_VERSION, 13);
+        assert_eq!(BytecodeModule::new().format_version, 13);
     }
 
     #[test]

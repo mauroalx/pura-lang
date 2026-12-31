@@ -220,8 +220,47 @@ fn main_with(code: Vec<Instr>, regs: u32) -> FunctionChunk {
     func("main", vec![], unit(), regs, code)
 }
 
+/// Encodes a hand-built seed with the imports (format v13) of the natives and handle types it uses, as the conformance
+/// catalog with the collection natives defines them (the catalogs the seeds are verified against agree with it on every
+/// index they share). A native index or handle type that catalog does not have is left unimported, so a seed that uses
+/// one is still rejected for the reason it was built for (the out-of-range check precedes the import check).
 fn enc(m: &BytecodeModule) -> Vec<u8> {
-    pura_bytecode::encode(m).expect("a hand-built seed encodes")
+    use pura_bytecode::{ImportError, Imports};
+    let registry = pura_bytecode::NativeRegistry::of_catalog(pura_natives::Catalog::language(true));
+    // The imports are computed on a probe copy from which each use the catalog cannot name is removed.
+    let mut probe = m.clone();
+    let imports = loop {
+        match Imports::required(&probe, &registry) {
+            Ok(i) => break i,
+            Err(e) => {
+                let mut replaced = false;
+                for f in &mut probe.functions {
+                    for i in &mut f.code {
+                        let unknown = match (&e, &*i) {
+                            (
+                                ImportError::UnknownNative { index },
+                                Instr::CallNative { native, .. }
+                                | Instr::CallNativeT { native, .. },
+                            ) => native.0 == *index,
+                            (
+                                ImportError::UnknownHandleType { handle },
+                                Instr::CleanupPushDispose { ty, .. },
+                            ) => ty == handle,
+                            _ => false,
+                        };
+                        if unknown {
+                            *i = Instr::Return { src: None };
+                            replaced = true;
+                        }
+                    }
+                }
+                assert!(replaced, "an import error names a use of the seed: {e}");
+            }
+        }
+    };
+    let mut m = m.clone();
+    m.imports = imports;
+    pura_bytecode::encode(&m).expect("a hand-built seed encodes")
 }
 
 /// Encodes `a`, then sets to `value` the single byte where `a` and `b` (which differ in one encoded byte) differ.

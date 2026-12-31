@@ -1,14 +1,14 @@
 # Bytecode Encoding and Decoding
 
-**Status:** IMPLEMENTED; the current format is **version 12** (EXPERIMENTAL). Crate: `pura-bytecode` (module
+**Status:** IMPLEMENTED; the current format is **version 13** (EXPERIMENTAL). Crate: `pura-bytecode` (module
 `encode`). The semantic **verifier** and **execution** by the VM are separate steps (`bytecode-verification.md`,
 `vm-runtime.md`). Spec: `MILESTONE_0.md` §7/§11.
 
 > **Format versions.** The sections *Format*, *Binary-format fixtures* and the fixture tests describe the
-> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 12**
-> (§ *Format versions 9–12* below, which build on the layouts of versions 4–8 described after them); versions 1–11
-> are rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible encoder and limit layers
-> apply unchanged to version 12.
+> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 13**
+> (§ *Format version 13* and § *Format versions 9–12* below, which build on the layouts of versions 4–8 described after
+> them); versions 1–12 are rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible
+> encoder and limit layers apply unchanged to version 13.
 
 ## Objective
 
@@ -32,11 +32,35 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format versions 9–12 (current: 12)
+## Format version 13 (current): native identity
+
+Version 13 adds one section, **imports**, between the closed type table and the function table; every other section
+and every instruction encoding is unchanged byte for byte. The header carries `format_version: u16 = 13`.
+
+```text
+imports := n_natives: u32, n_natives × (index: u32, name: u32 len + UTF-8, contract_version: u16)
+           n_handles: u32, n_handles × (handle: u16, name: u32 len + UTF-8, contract_version: u16)
+```
+
+- A **native import** states, for a native index the module's `CallNative`/`CallNativeT` instructions use, the
+  identity of the operation the module was compiled against: the catalog's qualified name and the contract version.
+  A **handle import** does the same for a catalog handle type the module relies on (one its cleanup instructions
+  dispose, or one the contract of an imported native names).
+- Decoding bounds: each count is checked against its supported ceiling (`MAX_NATIVE_IMPORTS`, `MAX_HANDLE_IMPORTS`,
+  both 2^16) before any entry is read, and the lists grow only with the bytes present; a name is at most
+  `MAX_IMPORT_NAME_BYTES` (256) bytes, checked with the string limits (and charged to the aggregate string-byte budget)
+  before its bytes are taken; invalid UTF-8 is `BadUtf8`.
+- Order and meaning are the verifier's: it requires both lists in strictly increasing order and binds every entry to
+  the host registry's identities before any function is verified (`bytecode-verification.md`, *Native identity*).
+- An identity names a contract. It is **not** an authentication of the module: it does not prove where a module came
+  from, that it is unmodified, or that its author is trusted.
+- A version 12 module (no imports, so no identity for its natives) is refused by version and recompiled.
+
+## Format versions 9–12 (previous)
 
 Each of versions 9 to 12 extends the previous one with new opcodes and leaves every existing encoding unchanged byte
 for byte; a module headed by an earlier version is refused by version (`UnsupportedVersion`) and recompiled, never
-reinterpreted. The header carries `format_version: u16 = 12`. Registers are `u32` and a `TypeRef` is encoded as in
+reinterpreted. Version 12's header carried `format_version: u16 = 12`. Registers are `u32` and a `TypeRef` is encoded as in
 version 4, as everywhere.
 
 | Version | Opcode | Instruction | Operands, in wire order |

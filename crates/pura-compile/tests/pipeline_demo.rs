@@ -59,8 +59,9 @@ fn registry_for(m: &BytecodeModule) -> NativeRegistry {
             }
         }
     }
+    let n = usize::try_from(max_native + 1).unwrap();
     NativeRegistry::from_sigs(
-        (0..=max_native)
+        (0..n)
             .map(|_| NativeSig {
                 arity: NativeArity::AtLeast(0),
                 ret: pura_bytecode::NativeRet::Val(ValTy::Unit),
@@ -68,6 +69,16 @@ fn registry_for(m: &BytecodeModule) -> NativeRegistry {
             })
             .collect(),
     )
+    .with_identities(language_identities(n), Vec::new())
+}
+
+/// The identities (bytecode v13) of the first `n` natives of the language catalog the programs are compiled against.
+fn language_identities(n: usize) -> Vec<pura_bytecode::ContractId> {
+    pura_natives::Catalog::language(false)
+        .natives()
+        .take(n)
+        .map(|x| pura_bytecode::ContractId::new(x.name(), x.contract_version()))
+        .collect()
 }
 
 #[test]

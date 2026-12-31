@@ -693,12 +693,35 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     for e in &module.closed {
         enc_closed_entry(&mut w, e)?;
     }
+    // Imports (format v13): placed after the closed type table and before the function table.
+    enc_imports(&mut w, &module.imports)?;
     // Functions.
     w.u32(field_u32(module.functions.len(), "function-table count")?);
     for f in &module.functions {
         enc_function(&mut w, f)?;
     }
     Ok(w.out)
+}
+
+/// Encode the imports section (format v13): the native imports (`u32` index, name, `u16` contract version), then the
+/// handle-type imports (`u16` id, name, `u16` contract version), each list preceded by its `u32` count.
+fn enc_imports(w: &mut Writer, imports: &crate::Imports) -> Result<(), EncodeError> {
+    w.u32(field_u32(imports.natives.len(), "native-import count")?);
+    for i in &imports.natives {
+        w.u32(i.index);
+        w.bytes(i.id.name.as_bytes(), "import-name length")?;
+        w.u16(i.id.version);
+    }
+    w.u32(field_u32(
+        imports.handle_types.len(),
+        "handle-import count",
+    )?);
+    for i in &imports.handle_types {
+        w.u16(i.handle);
+        w.bytes(i.id.name.as_bytes(), "import-name length")?;
+        w.u16(i.id.version);
+    }
+    Ok(())
 }
 
 /// Encode a `CapabilityBits` byte (format v4). The in-memory value already satisfies the reserved-bit
@@ -1602,6 +1625,8 @@ pub fn decode_with_limits(
         closed.push(e);
     }
 
+    let imports = dec_imports(&mut r, limits, &mut total_str)?;
+
     let n_funcs = r.u32()?;
     if n_funcs > limits.max_functions {
         return Err(DecodeError::LimitExceeded {
@@ -1632,6 +1657,7 @@ pub fn decode_with_limits(
         consts,
         type_defs,
         closed,
+        imports,
         functions,
     };
     check_well_formed(&module)?;
@@ -2019,6 +2045,74 @@ fn dec_type_def(
         }
         other => Err(DecodeError::BadTypeDefKind { kind: other }),
     }
+}
+
+/// Decodes the imports section (format v13). Each count is checked against its supported ceiling before any entry is
+/// read, and every list grows only with the bytes present (no capacity is reserved from a declared count). A name is
+/// limited to [`MAX_IMPORT_NAME_BYTES`](crate::MAX_IMPORT_NAME_BYTES) and charged to the aggregate string budget before
+/// its bytes are taken. Order and identity are the verifier's (it binds the imports to the host registry).
+fn dec_imports(
+    r: &mut Reader,
+    limits: &DecodeLimits,
+    total: &mut u64,
+) -> Result<crate::Imports, DecodeError> {
+    let mut imports = crate::Imports::default();
+    let n = r.u32()?;
+    if n > crate::MAX_NATIVE_IMPORTS {
+        return Err(DecodeError::LimitExceeded {
+            what: "native-import count",
+        });
+    }
+    for _ in 0..n {
+        let index = r.u32()?;
+        let name = dec_import_name(r, limits, total)?;
+        let version = r.u16()?;
+        imports.natives.push(crate::NativeImport {
+            index,
+            id: crate::ContractId { name, version },
+        });
+    }
+    let n = r.u32()?;
+    if n > crate::MAX_HANDLE_IMPORTS {
+        return Err(DecodeError::LimitExceeded {
+            what: "handle-import count",
+        });
+    }
+    for _ in 0..n {
+        let handle = r.u16()?;
+        let name = dec_import_name(r, limits, total)?;
+        let version = r.u16()?;
+        imports.handle_types.push(crate::HandleImport {
+            handle,
+            id: crate::ContractId { name, version },
+        });
+    }
+    Ok(imports)
+}
+
+/// Reads an import name: at most [`MAX_IMPORT_NAME_BYTES`](crate::MAX_IMPORT_NAME_BYTES), checked with the string
+/// limits before the bytes are taken.
+fn dec_import_name(
+    r: &mut Reader,
+    limits: &DecodeLimits,
+    total: &mut u64,
+) -> Result<String, DecodeError> {
+    let len = r.u32()?;
+    if len > crate::MAX_IMPORT_NAME_BYTES || len > limits.max_string_len {
+        return Err(DecodeError::LimitExceeded {
+            what: "import-name length",
+        });
+    }
+    *total = total.saturating_add(u64::from(len));
+    if *total > limits.max_total_string_bytes {
+        return Err(DecodeError::LimitExceeded {
+            what: "total string bytes",
+        });
+    }
+    let b = r.take(len as usize)?;
+    std::str::from_utf8(b)
+        .map(ToString::to_string)
+        .map_err(|_| DecodeError::BadUtf8)
 }
 
 /// Reads a length-prefixed UTF-8 string, enforcing the per-string and aggregate string-byte limits
@@ -3148,15 +3242,16 @@ mod tests {
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // v7 header and section layout (unchanged since v5), hand-derived from the format (NOT the encoder):
-        // MAGIC + version(7) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
+        // v13 header and section layout, hand-derived from the format (NOT the encoder):
+        // MAGIC + version(13) + n_consts(0) + n_typedefs(0) + n_closed(0) + imports(0, 0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x0C,
-            0x00, // format version = 12 (u16 LE; v11 plus the typed map index write, opcode 54)
+            0x0D, 0x00, // format version = 13 (u16 LE; v12 plus the imports section)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
+            0x00, 0x00, 0x00, 0x00, // n_native_imports = 0 (v13)
+            0x00, 0x00, 0x00, 0x00, // n_handle_imports = 0 (v13)
             0x00, 0x00, 0x00, 0x00, // n_funcs = 0
         ];
         let m = BytecodeModule::new();
@@ -3181,9 +3276,9 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x0C,
-            0x00, // version 12 (v8 layout; v9's open-upvalue forms; the collection key operation, opcode 52, the
-            // map match instruction, opcode 53, and the typed map index write, opcode 54)
+            0x0D,
+            0x00, // version 13 (v8 layout; v9's open-upvalue forms; the collection key operation, opcode 52, the
+            // map match instruction, opcode 53, the typed map index write, opcode 54, and the v13 imports section)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3195,6 +3290,8 @@ mod tests {
             0x04, // type-definition section: count = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
+            0x00, 0x00, 0x00, 0x00, // n_native_imports = 0 (v13)
+            0x00, 0x00, 0x00, 0x00, // n_handle_imports = 0 (v13)
             // function table: count = 1
             0x01, 0x00, 0x00, 0x00, // fn name "f": len(1) + 'f'
             0x01, 0x00, 0x00, 0x00, 0x66, // arity = 1 (u16 LE)
@@ -3271,6 +3368,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(u32::MAX); // n_funcs
         assert_eq!(
             decode(&w.out).unwrap_err(),
@@ -3313,6 +3412,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(n_funcs);
         w
     }
@@ -3413,6 +3514,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -3442,6 +3545,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(u16::MAX); // arity: enormous
@@ -3461,6 +3566,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -3526,7 +3633,7 @@ mod tests {
         });
         let bytes = enc(&m);
         let back = decode(&bytes).expect("module with type-defs decodes");
-        assert_eq!(back.format_version, 12);
+        assert_eq!(back.format_version, 13);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -3613,13 +3720,13 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v11_are_rejected_only_v12_accepted() {
-        // The active pipeline accepts only v12: v1 through v11 headers are UnsupportedVersion (no dual runtime; an
+    fn v1_to_v12_are_rejected_only_v13_accepted() {
+        // The active pipeline accepts only v13: v1 through v12 headers are UnsupportedVersion (no dual runtime; an
         // older module is recompiled). v6 in particular is never reinterpreted (copied argument windows); v8 is not
-        // either (its captured `var`s are heap cells, v9's are open upvalues). Each later format adds opcodes, so v9
-        // (without opcode 52), v10 (without opcode 53) and v11 (without opcode 54) are rejected as well, and 13 stays
-        // unknown.
-        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, u16::MAX] {
+        // either (its captured `var`s are heap cells, v9's are open upvalues). Each later format adds opcodes or
+        // sections, so v9 (without opcode 52), v10 (without opcode 53), v11 (without opcode 54) and v12 (without the
+        // imports section, so its natives have no identity) are rejected as well, and 14 stays unknown.
+        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, u16::MAX] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -3630,7 +3737,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 12,
+                    expected: 13,
                 },
                 "version {bad} must be rejected"
             );
@@ -4130,6 +4237,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(3); // arity

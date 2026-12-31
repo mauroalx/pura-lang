@@ -1184,6 +1184,13 @@ pub(crate) fn lower_units_with_budgets(
         module.functions.push(chunk);
         source_map.push_function(FunctionSpans::with_origins(spans, origin));
     }
+    // Format v13: the module records the identity of every native and handle type it uses, as the catalog it was
+    // analysed against defines them (after inlining: these are the calls the module actually makes).
+    let registry = pura_bytecode::NativeRegistry::of_catalog(model.native_catalog());
+    match pura_bytecode::Imports::required(&module, &registry) {
+        Ok(imports) => module.imports = imports,
+        Err(e) => diagnostics.push(internal(format!("internal: {e}"))),
+    }
     if tm.node_budget_exceeded() {
         // One controlled diagnostic for the whole module: the generics limit family (L5).
         diagnostics.push(Diagnostic::error(

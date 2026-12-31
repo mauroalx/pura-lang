@@ -141,7 +141,8 @@ fn run_with(m: &BytecodeModule, limits: &Limits) -> (Result<Value, VmError>, Str
     );
     let host = NativeHost::with_print().with_collections();
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
     let mut out: Vec<u8> = Vec::new();
     crate::exec::test_hooks::LAST_LIVE.with(|l| l.set(None));
     let res = crate::exec::execute_value(&v, &host, FuncIdx(0), &[], &mut out, limits);
@@ -157,7 +158,8 @@ fn run(m: &BytecodeModule) -> (Result<Value, VmError>, String) {
 
 fn verify_err(m: &BytecodeModule) -> VerifyError {
     let host = NativeHost::with_print().with_collections();
-    verify(m, &host.registry()).expect_err("the module is rejected")
+    verify(&crate::test_imported(m, &host.registry()), &host.registry())
+        .expect_err("the module is rejected")
 }
 
 /// Prints the elements of a `List<Int>` in register `c` one per line (index reads; uses registers 20..23).
@@ -1581,7 +1583,7 @@ fn a_new_key_insertion_admits_exactly_its_none_result() {
 
 fn verifies(m: &BytecodeModule) -> Result<(), VerifyError> {
     let host = NativeHost::with_print().with_collections();
-    verify(m, &host.registry()).map(|_| ())
+    verify(&crate::test_imported(m, &host.registry()), &host.registry()).map(|_| ())
 }
 
 fn callee_unit() -> FunctionChunk {
@@ -1881,7 +1883,7 @@ fn min_work(m: &BytecodeModule) -> u64 {
             max_fixpoint_work: w,
             ..pura_bytecode::VerifyLimits::default()
         };
-        pura_bytecode::verify_with_limits(m, &reg, &limits).is_ok()
+        pura_bytecode::verify_with_limits(&crate::test_imported(m, &reg), &reg, &limits).is_ok()
     };
     assert!(
         ok(pura_bytecode::VerifyLimits::default().max_fixpoint_work),
@@ -1928,7 +1930,11 @@ fn a_collection_extension_window_is_charged_before_the_read_pass_scans_it() {
         max_fixpoint_work: budget,
         ..pura_bytecode::VerifyLimits::default()
     };
-    match pura_bytecode::verify_with_limits(&build(true), &reg, &limits) {
+    match pura_bytecode::verify_with_limits(
+        &crate::test_imported(&build(true), &reg),
+        &reg,
+        &limits,
+    ) {
         Err(VerifyError::ResourceLimitExceeded { what }) => {
             assert_eq!(
                 what, "read/type analysis work",
@@ -1950,7 +1956,7 @@ fn past_pass(m: &BytecodeModule, label: &str) -> u64 {
             ..pura_bytecode::VerifyLimits::default()
         };
         !matches!(
-            pura_bytecode::verify_with_limits(m, &reg, &limits),
+            pura_bytecode::verify_with_limits(&crate::test_imported(m, &reg), &reg, &limits),
             Err(VerifyError::ResourceLimitExceeded { what }) if what == label
         )
     };
@@ -2071,7 +2077,8 @@ fn lending_host() -> (NativeHost, Vec<u32>, Vec<u32>) {
 
 fn run_host(m: &BytecodeModule, host: &NativeHost) -> (Result<Value, VmError>, String) {
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let __imp2 = crate::test_imported(m, &reg);
+    let v = verify(&__imp2, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
     let mut out: Vec<u8> = Vec::new();
     crate::exec::test_hooks::LAST_LIVE.with(|l| l.set(None));
     let res = crate::exec::execute_value(&v, host, FuncIdx(0), &[], &mut out, &Limits::default());
@@ -2221,7 +2228,8 @@ fn run_tier(
     crate::ext::GENERAL_ONLY.with(|g| g.set(general));
     let host = NativeHost::with_print().with_collections();
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+    let __imp3 = crate::test_imported(m, &reg);
+    let v = verify(&__imp3, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
     let mut out: Vec<u8> = Vec::new();
     crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
     crate::ext::COMPLETED.with(|c| c.set([0; crate::ext::FAMILIES]));
@@ -2513,7 +2521,8 @@ fn an_unclassified_native_is_never_lent_its_argument_window() {
         assert_eq!(lent, u64::from(leaf), "leaf={leaf}: windows lent");
         // The exact step boundary does not depend on how the arguments are passed.
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp4 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp4, &reg).expect("verifies");
         let boundary = (0..64u64)
             .find(|n| {
                 let mut o: Vec<u8> = Vec::new();
@@ -2839,7 +2848,8 @@ fn a_member_that_disagrees_with_its_call_site_is_not_lowered() {
             host.rebind_member_for_test(native as usize, member);
         }
         let reg = host.registry();
-        let v = verify(m, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
+        let __imp5 = crate::test_imported(m, &reg);
+        let v = verify(&__imp5, &reg).unwrap_or_else(|e| panic!("the module verifies: {e:?}"));
         let mut out: Vec<u8> = Vec::new();
         crate::ext::EXECUTED.with(|c| c.set([0; crate::ext::FAMILIES]));
         crate::ext::COMPLETED.with(|c| c.set([0; crate::ext::FAMILIES]));

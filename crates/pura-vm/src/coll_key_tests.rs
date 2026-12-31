@@ -61,7 +61,8 @@ fn lower(src: &str, ck: bool) -> LowerResult {
 fn run(m: &BytecodeModule, limits: &Limits) -> (String, String) {
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("verifies: {e:?}"));
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).unwrap_or_else(|e| panic!("verifies: {e:?}"));
     let main = m
         .functions
         .iter()
@@ -391,7 +392,7 @@ fn the_verifier_and_the_codec_check_coll_key() {
     let on = lower(src, true);
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
-    assert!(verify(&on.module, &reg).is_ok());
+    assert!(verify(&crate::test_imported(&on.module, &reg), &reg).is_ok());
     let bytes = pura_bytecode::encode(&on.module).expect("encode");
     let back = pura_bytecode::decode(&bytes).expect("decode");
     assert_eq!(key_ops(&back), key_ops(&on.module), "round trip");
@@ -408,7 +409,10 @@ fn the_verifier_and_the_codec_check_coll_key() {
             }
         }
     }
-    assert!(verify(&bad, &reg).is_err(), "wrong collection kind");
+    assert!(
+        verify(&crate::test_imported(&bad, &reg), &reg).is_err(),
+        "wrong collection kind"
+    );
     // A key register of the wrong type: the map itself as the key.
     let mut bad = on.module.clone();
     for f in &mut bad.functions {
@@ -418,7 +422,10 @@ fn the_verifier_and_the_codec_check_coll_key() {
             }
         }
     }
-    assert!(verify(&bad, &reg).is_err(), "key type differs");
+    assert!(
+        verify(&crate::test_imported(&bad, &reg), &reg).is_err(),
+        "key type differs"
+    );
     // Wire values: 0..=3 round-trip, anything else has no operation (the decoder's `BadTag`).
     for b in 0..=u8::MAX {
         match KeyOp::from_byte(b) {
@@ -744,19 +751,19 @@ fn format_versions_are_separate_in_every_run() {
         assert_eq!(&bytes[..4], &pura_bytecode::MAGIC[..], "{name}");
         assert_eq!(
             u16::from_le_bytes([bytes[4], bytes[5]]),
-            12,
+            13,
             "{name}: header"
         );
         let back = pura_bytecode::decode(&bytes).expect("decode");
-        assert_eq!(back.format_version, 12, "{name}");
-        for v in [9u16, 10, 11, 13] {
+        assert_eq!(back.format_version, 13, "{name}");
+        for v in [9u16, 10, 11, 12, 14] {
             let mut x = bytes.clone();
             x[4..6].copy_from_slice(&v.to_le_bytes());
             assert_eq!(
                 pura_bytecode::decode(&x).unwrap_err(),
                 pura_bytecode::DecodeError::UnsupportedVersion {
                     found: v,
-                    expected: 12
+                    expected: 13
                 },
                 "{name}: version {v}"
             );

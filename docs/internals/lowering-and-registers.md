@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 steps 4–5, crate `pura-compile`, module `lower`): expression and
 statement lowering with register allocation, **control flow (`if`/`while`), short-circuit
 (`&&`/`||`), and function calls**; extended for composite types, minimal generics, functions and closures, error handling, modules
-and built-in collections (current bytecode format v12, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
+and built-in collections (current bytecode format v13, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
 is M0.4. Spec: `MILESTONE_0.md` §7.
 
 ## Objective

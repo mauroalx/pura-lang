@@ -1,7 +1,7 @@
 # Compilation Pipeline
 
 **Status:** IMPLEMENTED (EXPERIMENTAL) — lexing, parsing, semantic analysis with modules, bytecode lowering,
-encoding (format v12), verification, and execution.
+encoding (format v13), verification, and execution.
 
 ## Objective
 

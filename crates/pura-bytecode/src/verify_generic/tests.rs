@@ -133,7 +133,8 @@ fn natives() -> NativeRegistry {
 fn run(m: &BytecodeModule, limits: &VerifyLimits) -> (Result<usize, VerifyError>, PhaseStats) {
     let reg = natives();
     let mut stats = PhaseStats::default();
-    let r = verify_impl(m, &reg, limits, &mut stats).map(|v| v.generated_instances());
+    let __imp1 = crate::test_imported(m, &reg);
+    let r = verify_impl(&__imp1, &reg, limits, &mut stats).map(|v| v.generated_instances());
     (r, stats)
 }
 
@@ -1937,7 +1938,7 @@ fn rejected_modules_produce_no_witness_and_other_budget_errors_stay_controlled()
         Err(VerifyError::TypeExprBudget)
     );
     let reg = natives();
-    assert!(verify(&m, &reg).is_ok());
+    assert!(verify(&crate::test_imported(&m, &reg), &reg).is_ok());
 }
 
 #[test]
@@ -2383,6 +2384,7 @@ fn acceptance_signature_introduced_composite_joins_the_closure_through_the_insta
     assert!(m.closed.is_empty());
     let reg = natives();
     let mut stats = PhaseStats::default();
+    let m = crate::test_imported(&m, &reg);
     let v =
         verify_impl(&m, &reg, &VerifyLimits::default(), &mut stats).expect("the module verifies");
     // The only generated entry is `Box<Int>`, from `mk<Int>`'s substituted return type. (No function value is

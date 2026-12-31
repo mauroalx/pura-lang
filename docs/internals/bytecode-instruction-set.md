@@ -1,6 +1,6 @@
 # Bytecode Instruction Set and Model
 
-**Status:** IMPLEMENTED (M0; extended through bytecode **v12** — composite and generic opcodes, function values,
+**Status:** IMPLEMENTED (M0; extended through bytecode **v12**, unchanged in **v13** (which adds the imports section, `bytecode-encoding.md`) — composite and generic opcodes, function values,
 cleanup and native resources, overlapping call windows, collections and weak references, open upvalues, register-operand
 collection key operations, map match and the typed map index write; EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
 (M0.3 step 2, crate `pura-bytecode`); **encoding/decoding** (step 6), the **verifier** (step 7),

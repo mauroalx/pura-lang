@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
 composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
 (module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
-The only accepted format is v12; v1–v11 are rejected by the decoder (`UnsupportedVersion`).
+The only accepted format is v13; v1–v12 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -183,9 +183,34 @@ native registry** immutably for `'a`. Consequences:
   doctests pin this (a forged literal and a mutate-while-borrowed both fail to compile).
 - **Single source of native contracts.** The witness carries the exact registry it was verified
   against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The VM must execute
-  against a registry **equal** to that one — same `NativeIdx` identity/ordering, arity, and return
-  types — so the native contracts used at execution match those used at verification. The compiler,
-  verifier, and VM thus share one registry contract (owned by `pura-bytecode`, injected by the caller).
+  against a registry **equal** to that one — the same identity (qualified name and contract version), contract and
+  handle types at every index — so the operations executed are the ones verified. The compiler, verifier, and VM thus
+  share one registry contract (owned by `pura-bytecode`, injected by the caller).
+
+### Native identity (format v13)
+
+A native call carries the native's index in the host catalog. An index says *where* an operation is, not *which*
+one: two catalogs may place different operations of the same signature at one index (`Map.get` and `Map.remove`
+have equal contracts), so contracts alone cannot tell a module built for one catalog from a module built for another.
+Every registry entry therefore has an identity (`ContractId`: qualified catalog name + contract version), and a module
+lists the identities it was compiled against (`BytecodeModule::imports`).
+
+- **Binding, before any module-dependent analysis.** Right after the registry's own catalog check (which also requires
+  one identity per native and per handle type, no name repeated), the verifier binds the imports: both lists must be in
+  strictly increasing order and no longer than the registry's; every native import must name the registry's identity
+  at that index (`NativeIdentityMismatch`; an index the registry lacks is `NativeImportUnbound`); every handle import
+  likewise (`HandleIdentityMismatch`, `HandleImportUnbound`); and every handle type that the contract of an imported
+  native names must be imported (`HandleNotImported`).
+- **Use requires import.** In the structural pass, a `CallNative`/`CallNativeT` whose index is not imported is refused
+  at the instruction (`NativeNotImported`, after the range check), and so is a `CleanupPushDispose` of a handle type
+  that is not imported.
+- **What is accepted.** A program that calls one operation rather than another of the same signature imports the one
+  it calls and is accepted; what is refused is a module whose expected operation is not the one the registry binds at
+  that index — another name, another contract version, or no native at all.
+- **No execution cost.** The binding is positional: instruction operands stay catalog indices and nothing is looked up
+  when a native is called. A catalog whose order changed is refused, not remapped.
+- **Not authentication.** Identity of contract says which operation each index denotes; it does not authenticate the
+  module, its origin or its integrity.
 
 A successful verification means **structurally sound, control-flow valid, definitely-initialized, and
 type-checked where statically possible** — it does **not** mean the module will terminate, nor that it

@@ -130,7 +130,8 @@ fn exec_with(
 ) -> (Result<Value, VmError>, String) {
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(m, &reg).expect("the module verifies");
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).expect("the module verifies");
     let mut out: Vec<u8> = Vec::new();
     // A heap-valued result is inspected before teardown (only inline values are exported from a run); these tests
     // check success, failure and charges, so a heap result is reported as `Unit` here (test seam only).
@@ -150,7 +151,8 @@ fn exec(m: &BytecodeModule, entry: u32) -> Result<Value, VmError> {
 fn id_of(m: &BytecodeModule, base: u32, args: Vec<ClosedArg>) -> u32 {
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v: Verified = verify(m, &reg).expect("the module verifies");
+    let __imp2 = crate::test_imported(m, &reg);
+    let v: Verified = verify(&__imp2, &reg).expect("the module verifies");
     v.type_resolver()
         .lookup(&pura_bytecode::ClosedEntry::Instance(InstanceEntry {
             base,
@@ -164,7 +166,8 @@ fn id_of(m: &BytecodeModule, base: u32, args: Vec<ClosedArg>) -> u32 {
 fn composite_of(m: &BytecodeModule, entry: u32) -> (u32, Value) {
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(m, &reg).expect("the module verifies");
+    let __imp3 = crate::test_imported(m, &reg);
+    let v = verify(&__imp3, &reg).expect("the module verifies");
     crate::exec::test_hooks::capture(
         || {
             crate::exec::execute_value(
@@ -1214,7 +1217,8 @@ fn decoder_load_limits_are_not_verifier_admissibility_limits() {
     );
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("the verifier accepts it");
+    let __imp4 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp4, &reg).expect("the verifier accepts it");
     let mut out = Vec::new();
     assert_eq!(
         crate::exec::run(&v, &host, &mut out, &Limits::default()),
@@ -1231,16 +1235,17 @@ fn super_linear_verifier_work_over_many_definitions_is_budgeted_first() {
     let m = many_defs(70_000, 16);
     let reg = NativeHost::with_print().registry();
     assert_eq!(
-        verify(&m, &reg).unwrap_err(),
+        verify(&crate::test_imported(&m, &reg), &reg).unwrap_err(),
         pura_bytecode::VerifyError::SubstitutionBudget
     );
-    assert!(verify(&many_defs(60_000, 16), &reg).is_ok());
+    assert!(verify(&crate::test_imported(&many_defs(60_000, 16), &reg), &reg).is_ok());
     let limits = pura_bytecode::VerifyLimits {
         max_substitution_work: 2_000_000,
         ..pura_bytecode::VerifyLimits::default()
     };
     assert_eq!(
-        pura_bytecode::verify_with_limits(&m, &reg, &limits).unwrap_err(),
+        pura_bytecode::verify_with_limits(&crate::test_imported(&m, &reg), &reg, &limits)
+            .unwrap_err(),
         pura_bytecode::VerifyError::UnsupportedLimit {
             what: "max_substitution_work",
             configured: 2_000_000,
@@ -1262,7 +1267,7 @@ fn malformed_hand_built_references_are_controlled_verifier_errors() {
     .map(pura_bytecode::ClosedEntry::from)
     .collect::<Vec<_>>();
     assert_eq!(
-        verify(&m, &reg).unwrap_err(),
+        verify(&crate::test_imported(&m, &reg), &reg).unwrap_err(),
         pura_bytecode::VerifyError::InstanceMalformed {
             what: "instance base out of range"
         }
@@ -1278,7 +1283,7 @@ fn malformed_hand_built_references_are_controlled_verifier_errors() {
         Instr::Return { src: None },
     ];
     assert_eq!(
-        verify(&m, &reg).unwrap_err(),
+        verify(&crate::test_imported(&m, &reg), &reg).unwrap_err(),
         pura_bytecode::VerifyError::CompositeContract {
             func: 0,
             pc: 0,
@@ -1292,7 +1297,7 @@ fn malformed_hand_built_references_are_controlled_verifier_errors() {
         Instr::Return { src: None },
     ];
     assert_eq!(
-        verify(&m, &reg).unwrap_err(),
+        verify(&crate::test_imported(&m, &reg), &reg).unwrap_err(),
         pura_bytecode::VerifyError::FuncIndexOutOfRange { func: 0, pc: 0 }
     );
 }
@@ -1696,7 +1701,8 @@ fn l3_outcome(m: &BytecodeModule) -> (Result<(), String>, Result<(), String>) {
     let host = NativeHost::with_print();
     let reg = host.registry();
     let run_it = |m: &BytecodeModule| -> Result<(), String> {
-        let v = verify(m, &reg).map_err(|e| format!("verify: {e:?}"))?;
+        let __imp5 = crate::test_imported(m, &reg);
+        let v = verify(&__imp5, &reg).map_err(|e| format!("verify: {e:?}"))?;
         crate::run(&v, &host, &mut std::io::sink(), &Limits::default())
             .map(|_| ())
             .map_err(|e| format!("run: {e:?}"))
@@ -1835,7 +1841,8 @@ fn deep_paths_on(stack: usize) -> Result<(), String> {
                 max_instantiation_depth: d,
                 ..pura_bytecode::VerifyLimits::default()
             };
-            let v = pura_bytecode::verify_with_limits(&decoded, &reg, &vl)
+            let __imp6 = crate::test_imported(&decoded, &reg);
+            let v = pura_bytecode::verify_with_limits(&__imp6, &reg, &vl)
                 .map_err(|e| format!("{e:?}"))?;
             crate::run(&v, &host, &mut std::io::sink(), &Limits::default())
                 .map_err(|e| format!("{e:?}"))?;
@@ -1888,7 +1895,7 @@ fn depth_one_past_the_supported_maximum_is_a_controlled_error() {
         ..pura_bytecode::VerifyLimits::default()
     };
     assert_eq!(
-        pura_bytecode::verify_with_limits(&over, &reg, &vl).err(),
+        pura_bytecode::verify_with_limits(&crate::test_imported(&over, &reg), &reg, &vl).err(),
         Some(pura_bytecode::VerifyError::InstantiationTooDeep)
     );
 }
@@ -1925,7 +1932,8 @@ fn verifier_rejects_an_over_deep_in_memory_type_without_recursing() {
             )];
             let host = NativeHost::with_print();
             let reg = host.registry();
-            let r = verify(&m, &reg).err();
+            let __imp7 = crate::test_imported(&m, &reg);
+            let r = verify(&__imp7, &reg).err();
             drop_iteratively(m.functions[0].params_ty.pop().unwrap());
             r
         })
@@ -2050,7 +2058,8 @@ fn verified_signature_matches_the_frozen_universe_resolution() {
     let m = shared_signature_loop(13);
     let host = NativeHost::new();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp8 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp8, &reg).expect("verifies");
     let resolver = v.type_resolver();
     let (params, ret) = v.closed_signature(FuncIdx(0)).expect("non-generic");
     assert_eq!(
@@ -2063,7 +2072,8 @@ fn verified_signature_matches_the_frozen_universe_resolution() {
         functions: vec![id_fn()],
         ..BytecodeModule::new()
     };
-    let vg = verify(&g, &reg).expect("verifies");
+    let __imp9 = crate::test_imported(&g, &reg);
+    let vg = verify(&__imp9, &reg).expect("verifies");
     assert_eq!(vg.closed_signature(FuncIdx(0)), None);
     assert_eq!(vg.closed_signature(FuncIdx(7)), None);
 }
@@ -2083,7 +2093,8 @@ fn non_generic_call_cost_does_not_grow_with_signature_size() {
     };
     let time = |k: u32| {
         let m = shared_signature_loop(k);
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp10 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp10, &reg).expect("verifies");
         let t = std::time::Instant::now();
         let r = crate::run(&v, &host, &mut std::io::sink(), &lim);
         assert_eq!(r.err(), Some(VmError::StepBudgetExceeded { max: 100_000 }));

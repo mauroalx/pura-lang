@@ -414,7 +414,9 @@ impl NativeHost {
             opt: None,
             class: pura_natives::Class::Unclassified,
         });
-        let i = self.registry.push(sig);
+        let i = self
+            .registry
+            .push_named(pura_bytecode::ContractId::new(name, 1), sig);
         assert_eq!(i, self.entries.len() - 1);
         i
     }
@@ -433,7 +435,9 @@ impl NativeHost {
             opt: None,
             class: pura_natives::Class::Unclassified,
         });
-        let i = self.registry.push_generic(param_sig);
+        let i = self
+            .registry
+            .push_generic_named(pura_bytecode::ContractId::new(name, 1), param_sig);
         assert_eq!(i, self.entries.len() - 1);
         i
     }
@@ -498,7 +502,8 @@ impl NativeHost {
     }
 
     /// Whether `verified` is the registry a module must have been verified against to run on this host: this
-    /// host's own registry (the same object), or one equal to it contract by contract.
+    /// host's own registry (the same object), or one equal to it identity by identity and contract by contract (a host
+    /// whose natives are other operations with the same signatures does not have the registry).
     #[must_use]
     pub fn has_registry(&self, verified: &NativeRegistry) -> bool {
         std::ptr::eq(&self.registry, verified) || self.registry == *verified
