@@ -234,7 +234,7 @@ fn reordered_entries_of_different_contracts_are_refused() {
 #[test]
 fn a_wrong_signature_of_the_same_shape_is_refused() {
     use pura_bytecode::{CapabilityBits, NTy, NativeRet};
-    let c = Catalog::language(true);
+    let c = Catalog::CONFORMANCE.with_collections();
     let host = NativeHost::of_catalog(c);
     let altered = |f: &dyn Fn(&mut Vec<Row>, &mut Vec<HandleTypeSig>)| {
         let (mut r, mut h) = rows(host.registry_ref());

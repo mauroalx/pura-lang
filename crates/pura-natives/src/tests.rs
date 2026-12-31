@@ -4,15 +4,17 @@
 use super::*;
 
 /// Every catalog that can be built.
-const CATALOGS: [Catalog; 8] = [
+const CATALOGS: [Catalog; 10] = [
     Catalog::EMPTY,
     Catalog::PRINT,
     Catalog::STANDARD,
     Catalog::CONFORMANCE,
+    Catalog::CONFORMANCE_WITH_KERNELS,
     Catalog::EMPTY.with_collections(),
     Catalog::PRINT.with_collections(),
     Catalog::STANDARD.with_collections(),
     Catalog::CONFORMANCE.with_collections(),
+    Catalog::CONFORMANCE_WITH_KERNELS.with_collections(),
 ];
 
 const LANGUAGE: [&str; 6] = [
@@ -34,6 +36,7 @@ const RESOURCES: [&str; 9] = [
     "test_lock_opt",
     "test_touch",
 ];
+const KERNELS: [&str; 1] = ["test_kernel_upper"];
 const SHAPES: [&str; 8] = [
     "test_split",
     "test_lookup",
@@ -100,23 +103,31 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
         names(Catalog::CONFORMANCE.with_collections()),
         concat(&[&LANGUAGE, &RESOURCES, &SHAPES, &COLLECTIONS])
     );
-    assert_eq!(Native::COUNT, 43);
+    assert_eq!(
+        names(Catalog::CONFORMANCE_WITH_KERNELS),
+        concat(&[&LANGUAGE, &RESOURCES, &KERNELS, &SHAPES])
+    );
+    assert_eq!(
+        names(Catalog::CONFORMANCE_WITH_KERNELS.with_collections()),
+        concat(&[&LANGUAGE, &RESOURCES, &KERNELS, &SHAPES, &COLLECTIONS])
+    );
+    assert_eq!(Native::COUNT, 44);
     assert_eq!(
         Catalog::language(false),
         Catalog::STANDARD.with_collections()
     );
     assert_eq!(
         Catalog::language(true),
-        Catalog::CONFORMANCE.with_collections()
+        Catalog::CONFORMANCE_WITH_KERNELS.with_collections()
     );
 }
 
-/// The lengths: 0, 1, 6, 23 and each plus the 20 collection natives. No two catalogs have the same length, so a
+/// The lengths: 0, 1, 6, 23, 24 and each plus the 20 collection natives. No two catalogs have the same length, so a
 /// registry built from one catalog is never equal to the registry of another.
 #[test]
 fn the_catalogs_have_distinct_lengths() {
     let lens: Vec<usize> = CATALOGS.iter().map(|c| c.len()).collect();
-    assert_eq!(lens, vec![0, 1, 6, 23, 20, 21, 26, 43]);
+    assert_eq!(lens, vec![0, 1, 6, 23, 24, 20, 21, 26, 43, 44]);
     for (i, a) in CATALOGS.iter().enumerate() {
         assert_eq!(a.is_empty(), a.natives().next().is_none());
         for b in &CATALOGS[i + 1..] {
@@ -162,14 +173,22 @@ fn the_indices_of_the_language_catalogs_are_the_established_ones() {
     assert_eq!(standard.index_of(Native::SetClone), Some(25));
     assert_eq!(conformance.index_of(Native::TestOpen), Some(6));
     assert_eq!(conformance.index_of(Native::TestTouch), Some(14));
-    assert_eq!(conformance.index_of(Native::TestSplit), Some(15));
-    assert_eq!(conformance.index_of(Native::TestHalf), Some(17));
-    assert_eq!(conformance.index_of(Native::TestGlob), Some(18));
-    assert_eq!(conformance.index_of(Native::TestTagOf), Some(21));
-    assert_eq!(conformance.index_of(Native::TestTagText), Some(22));
-    assert_eq!(conformance.index_of(Native::ListPush), Some(23));
-    assert_eq!(conformance.index_of(Native::SetFrom), Some(39));
-    assert_eq!(conformance.index_of(Native::SetClone), Some(42));
+    assert_eq!(conformance.index_of(Native::TestKernelUpper), Some(15));
+    assert_eq!(conformance.index_of(Native::TestSplit), Some(16));
+    assert_eq!(conformance.index_of(Native::TestHalf), Some(18));
+    assert_eq!(conformance.index_of(Native::TestGlob), Some(19));
+    assert_eq!(conformance.index_of(Native::TestTagOf), Some(22));
+    assert_eq!(conformance.index_of(Native::TestTagText), Some(23));
+    assert_eq!(conformance.index_of(Native::ListPush), Some(24));
+    assert_eq!(conformance.index_of(Native::SetFrom), Some(40));
+    assert_eq!(conformance.index_of(Native::SetClone), Some(43));
+    // The conformance natives the VM implements, without the kernel group, keep their indices.
+    let vm_only = Catalog::CONFORMANCE.with_collections();
+    assert_eq!(vm_only.index_of(Native::TestKernelUpper), None);
+    assert_eq!(vm_only.index_of(Native::TestSplit), Some(15));
+    assert_eq!(vm_only.index_of(Native::TestTagText), Some(22));
+    assert_eq!(vm_only.index_of(Native::ListPush), Some(23));
+    assert_eq!(vm_only.index_of(Native::SetClone), Some(42));
     assert_eq!(standard.index_of(Native::TestSplit), None);
     assert_eq!(Catalog::STANDARD.index_of(Native::ListPush), None);
     assert_eq!(
@@ -226,7 +245,10 @@ fn free_functions_resolve_by_name_only_in_a_catalog_that_has_them() {
         .copied()
         .filter(|n| !n.contains('.'))
         .collect();
-    assert_eq!(functions, concat(&[&LANGUAGE, &RESOURCES, &free_shapes]));
+    assert_eq!(
+        functions,
+        concat(&[&LANGUAGE, &RESOURCES, &KERNELS, &free_shapes])
+    );
 }
 
 #[test]
@@ -354,7 +376,9 @@ fn the_handle_types_belong_to_the_conformance_catalogs_only() {
 fn the_leaf_class_is_claimed_for_exactly_the_error_and_collection_natives() {
     for n in Native::ALL {
         let expected = match n.def().group {
-            Group::Errors | Group::Collections | Group::TestShapes => Class::Leaf,
+            Group::Errors | Group::Collections | Group::TestShapes | Group::TestKernels => {
+                Class::Leaf
+            }
             Group::Output | Group::TestResources => Class::Unclassified,
         };
         assert_eq!(n.class(), expected, "{n:?}");
@@ -662,4 +686,26 @@ fn the_member_table_resolves_by_owner_and_name() {
         tag
     ));
     assert!(!is_owner_leaf(&Shape::Leaf(Leaf::Str), Owner::Option));
+}
+
+/// The kernel provider: exactly the kernel group, absent from the language catalog `pura run` uses, present in the
+/// conformance language catalog; a host of a catalog needs kernels exactly when it has that group.
+#[test]
+fn kernel_groups_are_provided_by_injected_kernels() {
+    for g in Group::ALL {
+        let kernel = matches!(g.provider(), Provider::Kernel);
+        assert_eq!(kernel, g == Group::TestKernels, "{g:?}");
+    }
+    assert!(!Catalog::language(false).needs_kernels());
+    assert!(!Catalog::CONFORMANCE.needs_kernels());
+    assert!(Catalog::CONFORMANCE_WITH_KERNELS.needs_kernels());
+    assert!(Catalog::language(true).needs_kernels());
+    assert_eq!(
+        Catalog::language(false).index_of(Native::TestKernelUpper),
+        None
+    );
+    assert!(Catalog::language(true)
+        .index_of(Native::TestKernelUpper)
+        .is_some());
+    assert_eq!(Native::TestKernelUpper.class(), Class::Leaf);
 }

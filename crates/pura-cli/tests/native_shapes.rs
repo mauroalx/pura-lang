@@ -7,7 +7,6 @@ use pura_compile::{evaluate_consts, lower_module};
 use pura_natives::{Catalog, Native};
 use pura_parser::parse_source;
 use pura_sema::{analyze_with_options, codes, AnalysisOptions};
-use pura_vm::NativeHost;
 
 /// The semantic diagnostic codes of `src` analysed against the language catalog (`conformance` selects the
 /// conformance one).
@@ -95,7 +94,9 @@ fn the_test_natives_are_absent_from_the_language_catalog() {
 #[test]
 fn the_declared_result_is_checked_against_the_signature() {
     let src = "fn main() {\n let r = test_lookup(\"k=v\", \"k\")\n let p = test_split(\"a\")\n}\n";
-    let reg = NativeHost::of_catalog(Catalog::language(true)).registry();
+    let reg = pura_cli::native_host(true)
+        .expect("the driver provides every kernel")
+        .registry();
     let good = compile(src);
     assert!(verify(&good, &reg).is_ok());
     let split = Catalog::language(true)

@@ -9,8 +9,13 @@ use pura_vm::{run, Limits, NativeHost};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(module) = decode(data) else { return };
-    // The conformance catalog with the generic collection natives (format v8), so typed native calls are reached.
-    let host = NativeHost::conformance().with_collections();
+    // The conformance language catalog (with the generic collection natives, format v8, so typed native calls are
+    // reached, and the kernel natives, injected as the driver injects them).
+    let host = NativeHost::with_services(
+        pura_natives::Catalog::language(true),
+        pura_vm::HostServices { kernels: Some(&pura_std_kernels::KERNELS), platform: None },
+    )
+    .expect("every kernel is provided");
     let reg = host.registry();
     let Ok(verified) = verify(&module, &reg) else { return };
     let limits = Limits {

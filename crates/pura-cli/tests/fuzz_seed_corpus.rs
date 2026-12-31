@@ -402,7 +402,7 @@ fn retained_v5_seeds_are_rejected_by_version() {
 /// completion, stops with its controlled error, or is rejected by the verifier or the decoder for its reason.
 #[test]
 fn collection_seeds_reach_their_intended_outcome() {
-    let host = NativeHost::conformance().with_collections();
+    let host = pura_cli::native_host(true).expect("the driver provides every kernel");
     let reg = host.registry();
     let seeds = corpus::collections();
     assert_eq!(seeds.len(), 14);

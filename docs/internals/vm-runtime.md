@@ -358,9 +358,10 @@ Natives dispatch generically through a [`NativeHost`] table — **no per-native 
 `print` opcode**. Every native is **declared** in one place, the `pura-natives` crate: one row gives its key, group,
 class (`Leaf` or `Unclassified`), catalog name and signature, and a `Catalog` is a selection of groups whose order
 fixes the native indices. The bytecode registry (`NativeRegistry::of_catalog`), semantic analysis and the host are
-all derived from the same catalog. A host is built only from a catalog (`NativeHost::of_catalog`); each native's
-**Rust implementation** (in `pura-vm`, so the VM stays frontend-independent) is bound in one exhaustive `match`, so a
-native without an implementation does not compile. The host is the single source of contracts: `host.registry_ref()`
+all derived from the same catalog. A host is built only from a catalog (`NativeHost::of_catalog`, or
+`NativeHost::with_services` when the catalog has kernel natives); each native's **Rust implementation** is bound in one
+exhaustive `match`, so a native without an implementation does not compile: either an implementation in `pura-vm` (so
+the VM stays frontend-independent) or, for a group whose provider is `Kernel`, a kernel injected by the host (below). The host is the single source of contracts: `host.registry_ref()`
 yields the `NativeRegistry` to verify against, and `run` checks that the host's registry equals the verified one
 (`has_registry`) **before** executing — the verified contract and the executed implementation are then provably the
 same (`NativeRegistryMismatch` otherwise). A `CallNative` to an index with no implementation is a controlled
@@ -433,7 +434,46 @@ refused with `NativeReturnContract` (an integrity failure) before the value exis
 released. Work is charged before the first object exists (one unit per node), each list's storage is admitted for
 its exact length before its elements are built, and the recursion follows the declared type (whose nesting the
 verifier bounds) and is also refused beyond 64 levels. The tree itself is built by the native in ordinary Rust memory
-before the context charges for it (see the known limitations).
+before the context charges for it, so it is for results of a bounded shape: a tree of more than 256 nodes is refused
+(`NativeReturnContract`), and its texts are borrowed from the native and copied only after each is admitted (scoped
+admission, below). A result whose size follows the input is built through a list admission instead (`test_split`,
+`test_glob`).
+
+**Scoped admission.** A native that builds an input-sized result admits its memory and work **before** anything is
+built, and builds it only through the admission (`native::ctx::admit`). The builder *is* the admission: it owns the heap
+reservation and borrows the run's heap mutably while it lives, so nothing else allocates through the native's context
+meanwhile, and it cannot outlive the admission. Opening a string admission charges `work + cap` units (64 per step, as
+collection operations), then reserves one object and `cap` payload bytes (`Heap::reserve`; a refusal changes no count),
+and only then allocates the buffer, exactly sized. Appending past `cap` is an integrity failure of the native
+(nothing appended). Finishing admits the momentary copy of the text into the heap's shared string (`Rc<str>` is built by
+copying, so the buffer and the copy coexist: `Heap::admit_transient_bytes` checks that `len` more bytes fit beside what is
+charged and reserved), then installs the object from the builder's own reservation (`Heap::alloc`: the reservation becomes
+the object's charge, with no second admission and no window). Dropping a builder without finishing it drops the buffer and
+then returns the reservation, so the heap's counts are as before. A list admission admits the list object and its storage
+for exactly `len` elements (`list::new`), then admits each element before it exists; more elements than admitted are
+refused, and a list dropped before it is finished releases itself and every element already pushed. The admission records
+its events in test builds, which is how the tests show that the real natives and kernels take this path and in which order.
+Sites that build a payload before charging it remain only where a structural limit bounds the payload (record and enum
+fields, closure captures, error secondaries and weight, the print budget) — see the known limitations.
+
+**Kernels implemented outside the VM.** A catalog group whose provider (`pura_natives::Provider`) is `Kernel` is
+implemented outside the VM: the host injects a kernel set (`pura_vm::kernel::StdKernels`) when it builds its native host
+(`NativeHost::with_services(catalog, HostServices { kernels, platform })`), and every kernel native of the catalog is
+resolved to a plain function then, once. A catalog with kernel natives and no kernel set, or a set that lacks one of them,
+is refused there (`HostError`), before any module is verified or run; `NativeHost::of_catalog` panics for such a catalog.
+A kernel native is a `Leaf` over the language's own types (catalog assertions: no handle or opaque type in its signature),
+and it receives a `KernelCtx` and nothing else: typed argument reads (`arg_str`, `arg_int`, …) and typed construction of its
+result (`ret_int`, …, or `admit_str`, a string under scoped admission). The context is sealed — no public constructor, no
+heap, frame, register, value, output sink, resource table or platform service — and so are the proof of an installed
+result (`KernelValue`) and the failure type (`KernelError`). A kernel's result never leaves the VM: finishing installs it
+in the call; a kernel that returns without installing one, installs two, installs one of another type than declared, or
+fails after installing is refused (`NativeReturnContract`, or its own failure), and what it built is released. The VM checks
+the returned value against the declared type again, as for every native. The call goes through the host's ordinary native
+dispatch (one more arm in `NativeHost::call`, calling an out-of-line function), not through the instruction dispatch.
+Platform services are a separate capability (`PlatformServices`, no service defined yet) that a kernel context never gives;
+an operation that needs one, or that changes the control of the run, is not a kernel of this kind. The workspace's kernel
+crate is `pura-std-kernels` (today only the conformance suite's test-only `test_kernel_upper: String -> String`); the
+driver injects it, and no crate of the language core depends on it.
 
 **Native-call context.** The context holds only borrows and plain values (`needs_drop` is false, asserted at compile
 time), so building and leaving it runs no drop code; a disposer call lends the released resource slot it owns

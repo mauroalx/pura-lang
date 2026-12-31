@@ -110,7 +110,8 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
 /// Programs that reach the extension tier of the `exec` target on the conformance catalog with the collection
 /// natives (loops over collections, failures inside loops, ownership of collections, step budget inside a stretch).
 /// Compiled with the conformance catalog, written as `x_<file stem>.bc`. Each was first produced as an external
-/// corrective seed and is kept byte-identical to it (checked by the manifest).
+/// corrective seed; the generator's output is pinned by the manifest, which changes when the conformance catalog's
+/// native indices do (a seed records the indices of the natives it calls).
 pub const EXEC_PROGRAMS: &[&str] = &[
     "fuzz/seeds/exec_programs/budget_in_stretch.pr",
     "fuzz/seeds/exec_programs/contained_list.pr",
@@ -227,9 +228,13 @@ fn main_with(code: Vec<Instr>, regs: u32) -> FunctionChunk {
 /// catalog with the collection natives defines them (the catalogs the seeds are verified against agree with it on every
 /// index they share). A native index or handle type that catalog does not have is left unimported, so a seed that uses
 /// one is still rejected for the reason it was built for (the out-of-range check precedes the import check).
+/// The catalog the seeds are built against: the conformance language catalog (the catalog programs compiled for the
+/// conformance suite use; its host needs the injected kernels).
+pub(crate) const SEED_CATALOG: pura_natives::Catalog = pura_natives::Catalog::language(true);
+
 fn enc(m: &BytecodeModule) -> Vec<u8> {
     use pura_bytecode::{ImportError, Imports};
-    let registry = pura_bytecode::NativeRegistry::of_catalog(pura_natives::Catalog::language(true));
+    let registry = pura_bytecode::NativeRegistry::of_catalog(SEED_CATALOG);
     // The imports are computed on a probe copy from which each use the catalog cannot name is removed.
     let mut probe = m.clone();
     let imports = loop {
@@ -919,7 +924,7 @@ pub fn collections() -> Vec<(String, Vec<u8>, CollExpect)> {
     // Native indices of the conformance catalog extended with the collection natives (appended after its other
     // natives), computed from the catalog.
     const fn conformance_index(n: pura_natives::Native) -> u32 {
-        match pura_natives::Catalog::language(true).index_of(n) {
+        match SEED_CATALOG.index_of(n) {
             Some(i) => i,
             None => panic!("a native of the conformance catalog"),
         }

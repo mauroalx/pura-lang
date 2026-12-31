@@ -342,6 +342,43 @@ fn handle_types_are_bound_by_identity() {
         verify(&no_handle, &reg).map(|_| ()),
         Err(VerifyError::HandleNotImported { handle: 0 })
     );
+    // A handle import of the same type at another contract version is refused, and so is a registry whose type moved
+    // to another version (the module was compiled for version 1). The error names the import's identity as expected
+    // and the registry's as found.
+    let mut v2 = m.clone();
+    v2.imports = imports.clone();
+    v2.imports.handle_types[0].id = ContractId::new("TestFile", 2);
+    assert_eq!(
+        verify(&v2, &reg).map(|_| ()),
+        Err(VerifyError::HandleIdentityMismatch {
+            handle: 0,
+            expected: ContractId::new("TestFile", 2),
+            found: ContractId::new("TestFile", 1),
+        })
+    );
+    let n = reg.len();
+    let ids: Vec<ContractId> = (0..n).map(|k| reg.identity(k).unwrap().clone()).collect();
+    let mut handle_ids: Vec<ContractId> = (0..reg.handle_type_count())
+        .map(|h| reg.handle_identity(h as u16).unwrap().clone())
+        .collect();
+    handle_ids[0] = ContractId::new("TestFile", 2);
+    let reg_v2 = reg.clone().with_identities(ids, handle_ids);
+    let mut current = m.clone();
+    current.imports = imports.clone();
+    assert_eq!(
+        verify(&current, &reg_v2).map(|_| ()),
+        Err(VerifyError::HandleIdentityMismatch {
+            handle: 0,
+            expected: ContractId::new("TestFile", 1),
+            found: ContractId::new("TestFile", 2),
+        })
+    );
+    // Control: with the registry the module was compiled for, the identities bind and verification proceeds past the
+    // imports (this hand-built module then stops at its first function check, which is not an identity check).
+    assert!(matches!(
+        verify(&current, &reg),
+        Err(VerifyError::NativeReturnUnresolved { .. })
+    ));
     let mut wrong = m.clone();
     wrong.imports = imports;
     wrong.imports.handle_types[0].id = ContractId::new("TestLock", 1);

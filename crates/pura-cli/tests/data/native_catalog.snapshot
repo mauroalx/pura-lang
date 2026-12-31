@@ -161,7 +161,7 @@ compile.standard 2 name=- id=error_message@1 sig=Some(NativeSig { arity: Fixed(1
 compile.standard 3 name=- id=error_secondary_count@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
 compile.standard 4 name=- id=error_secondary@1 sig=Some(NativeSig { arity: Fixed(2), ret: Option(Error), arg_caps: CapabilityBits(0) }) params=Some([Error, Int]) psig=None
 compile.standard 5 name=- id=error_omitted_count@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Int), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
-compile.conformance len=23 handles=2
+compile.conformance len=24 handles=2
 compile.conformance 0 name=- id=print@1 sig=Some(NativeSig { arity: AtLeast(0), ret: Val(Unit), arg_caps: CapabilityBits(8) }) params=Some([]) psig=None
 compile.conformance 1 name=- id=error@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Error), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
 compile.conformance 2 name=- id=error_message@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Error]) psig=None
@@ -177,14 +177,15 @@ compile.conformance 11 name=- id=test_lock@1 sig=Some(NativeSig { arity: Fixed(1
 compile.conformance 12 name=- id=test_unlock@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
 compile.conformance 13 name=- id=test_lock_opt@1 sig=Some(NativeSig { arity: Fixed(1), ret: Option(Handle(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
 compile.conformance 14 name=- id=test_touch@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([Handle(1)]) psig=None
-compile.conformance 15 name=- id=test_split@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [], params: [Leaf(Str)], ret: Coll(List, [Leaf(Str)]) })
-compile.conformance 16 name=- id=test_lookup@1 sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [], params: [Leaf(Str), Leaf(Str)], ret: Result(Option(Leaf(Str)), Leaf(Error)) })
-compile.conformance 17 name=- id=test_half@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Float), arg_caps: CapabilityBits(0) }) params=Some([Float]) psig=None
-compile.conformance 18 name=- id=test_glob@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [], params: [Leaf(Str)], ret: Result(Coll(List, [Leaf(Opaque(0))]), Leaf(Error)) })
-compile.conformance 19 name=- id=test_path@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Opaque(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
-compile.conformance 20 name=- id=test_path_text@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Opaque(0)]) psig=None
-compile.conformance 21 name=- id=test_tag@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Opaque(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
-compile.conformance 22 name=- id=TestTag.text@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Opaque(1)]) psig=None
+compile.conformance 15 name=- id=test_kernel_upper@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 16 name=- id=test_split@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [], params: [Leaf(Str)], ret: Coll(List, [Leaf(Str)]) })
+compile.conformance 17 name=- id=test_lookup@1 sig=Some(NativeSig { arity: Fixed(2), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [], params: [Leaf(Str), Leaf(Str)], ret: Result(Option(Leaf(Str)), Leaf(Error)) })
+compile.conformance 18 name=- id=test_half@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Float), arg_caps: CapabilityBits(0) }) params=Some([Float]) psig=None
+compile.conformance 19 name=- id=test_glob@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Unit), arg_caps: CapabilityBits(0) }) params=Some([]) psig=Some(ParamSig { tparams: [], params: [Leaf(Str)], ret: Result(Coll(List, [Leaf(Opaque(0))]), Leaf(Error)) })
+compile.conformance 20 name=- id=test_path@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Opaque(0)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 21 name=- id=test_path_text@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Opaque(0)]) psig=None
+compile.conformance 22 name=- id=test_tag@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Opaque(1)), arg_caps: CapabilityBits(0) }) params=Some([Str]) psig=None
+compile.conformance 23 name=- id=TestTag.text@1 sig=Some(NativeSig { arity: Fixed(1), ret: Val(Str), arg_caps: CapabilityBits(0) }) params=Some([Opaque(1)]) psig=None
 compile.conformance handle 0 id=TestFile@1 Some(HandleTypeSig { disposer: 10, fallible: true })
 compile.conformance handle 1 id=TestLock@1 Some(HandleTypeSig { disposer: 12, fallible: false })
 compile.conformance value 0 id=TestPath@1 caps=Some(CapabilityBits(9))
@@ -210,13 +211,14 @@ sema.conformance 11 test_lock@1 (String) -> Handle(1) form=plain conformance_onl
 sema.conformance 12 test_unlock@1 (Handle(1)) -> Unit form=plain conformance_only=true
 sema.conformance 13 test_lock_opt@1 (String) -> Option<Handle(1)> form=plain conformance_only=true
 sema.conformance 14 test_touch@1 (Handle(1)) -> Unit form=plain conformance_only=true
-sema.conformance 15 test_split@1 (String) -> List<String> form=typed conformance_only=true
-sema.conformance 16 test_lookup@1 (String, String) -> Result<Option<String>, Error> form=typed conformance_only=true
-sema.conformance 17 test_half@1 (Float) -> Float form=plain conformance_only=true
-sema.conformance 18 test_glob@1 (String) -> Result<List<Opaque(0)>, Error> form=typed conformance_only=true
-sema.conformance 19 test_path@1 (String) -> Opaque(0) form=plain conformance_only=true
-sema.conformance 20 test_path_text@1 (Opaque(0)) -> String form=plain conformance_only=true
-sema.conformance 21 test_tag@1 (String) -> Opaque(1) form=plain conformance_only=true
+sema.conformance 15 test_kernel_upper@1 (String) -> String form=plain conformance_only=true
+sema.conformance 16 test_split@1 (String) -> List<String> form=typed conformance_only=true
+sema.conformance 17 test_lookup@1 (String, String) -> Result<Option<String>, Error> form=typed conformance_only=true
+sema.conformance 18 test_half@1 (Float) -> Float form=plain conformance_only=true
+sema.conformance 19 test_glob@1 (String) -> Result<List<Opaque(0)>, Error> form=typed conformance_only=true
+sema.conformance 20 test_path@1 (String) -> Opaque(0) form=plain conformance_only=true
+sema.conformance 21 test_path_text@1 (Opaque(0)) -> String form=plain conformance_only=true
+sema.conformance 22 test_tag@1 (String) -> Opaque(1) form=plain conformance_only=true
 sema.conformance handle 0 TestFile@1 disposer=test_close fallible=true
 sema.conformance handle 1 TestLock@1 disposer=test_unlock fallible=false
 sema.conformance value 0 TestPath@1 caps=9
@@ -253,30 +255,30 @@ emit.conformance site error_message -> 1,2
 emit.conformance site error_secondary_count -> 1,3
 emit.conformance site error_secondary -> 1,4
 emit.conformance site error_omitted_count -> 1,5
-emit.conformance site List.push -> T23
-emit.conformance site List.remove -> T24
-emit.conformance site List.get -> T25
-emit.conformance site List.is_empty -> T26
-emit.conformance site List.clear -> T27
-emit.conformance site List.clone -> T28
-emit.conformance site Map.get -> T29
-emit.conformance site Map.insert -> T30
-emit.conformance site Map.remove -> T31
-emit.conformance site Map.contains_key -> T32
-emit.conformance site Map.is_empty -> T33
-emit.conformance site Map.clear -> T34
-emit.conformance site Map.clone -> T35
-emit.conformance site Set.insert -> T36
-emit.conformance site Set.remove -> T37
-emit.conformance site Set.contains -> T38
-emit.conformance site Set.from -> T39
-emit.conformance site Set.is_empty -> T40
-emit.conformance site Set.clear -> T41
-emit.conformance site Set.clone -> T42
-emit.conformance site test_split -> T15
-emit.conformance site test_lookup -> T16
-emit.conformance site test_half -> 17
-emit.conformance site test_glob -> T18
-emit.conformance site test_path -> 19
-emit.conformance site test_path_text -> 19,20
-emit.conformance site test_tag -> 21
+emit.conformance site List.push -> T24
+emit.conformance site List.remove -> T25
+emit.conformance site List.get -> T26
+emit.conformance site List.is_empty -> T27
+emit.conformance site List.clear -> T28
+emit.conformance site List.clone -> T29
+emit.conformance site Map.get -> T30
+emit.conformance site Map.insert -> T31
+emit.conformance site Map.remove -> T32
+emit.conformance site Map.contains_key -> T33
+emit.conformance site Map.is_empty -> T34
+emit.conformance site Map.clear -> T35
+emit.conformance site Map.clone -> T36
+emit.conformance site Set.insert -> T37
+emit.conformance site Set.remove -> T38
+emit.conformance site Set.contains -> T39
+emit.conformance site Set.from -> T40
+emit.conformance site Set.is_empty -> T41
+emit.conformance site Set.clear -> T42
+emit.conformance site Set.clone -> T43
+emit.conformance site test_split -> T16
+emit.conformance site test_lookup -> T17
+emit.conformance site test_half -> 18
+emit.conformance site test_glob -> T19
+emit.conformance site test_path -> 20
+emit.conformance site test_path_text -> 20,21
+emit.conformance site test_tag -> 22

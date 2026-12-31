@@ -107,10 +107,18 @@ impl NativeFailure {
 mod collections;
 mod ctx;
 #[cfg(test)]
+pub(crate) use ctx::take_admission_events;
+#[cfg(test)]
 pub(crate) use ctx::CollKind as CollKindForTest;
 pub use ctx::NativeCtx;
+/// The scoped-admission builders (tests only).
+#[cfg(test)]
+pub(crate) mod ctx_admit {
+    pub(crate) use super::ctx::{ElemKind, ListAdmission, StrAdmission};
+}
 #[cfg(test)]
 pub(crate) use ctx::Out;
+pub(crate) use ctx::StrAdmission;
 
 /// The deepest result typed construction builds (tests only).
 #[cfg(test)]
@@ -169,19 +177,11 @@ enum Impl {
     /// A collection member: the context-free implementation `ctx::member`, which the VM may also call directly
     /// (load-time specialization of the typed native call). One implementation, whoever calls it.
     Member(ctx::Member),
+    /// A kernel injected by the host (`crate::kernel`), resolved when the host was built.
+    Kernel(crate::kernel::KernelFn),
     /// A function with captured state (test hosts only).
     #[cfg(test)]
     Boxed(Box<BoxedFn>),
-}
-
-impl From<Binding> for Impl {
-    fn from(b: Binding) -> Impl {
-        match b {
-            Binding::Function(f) => Impl::Function(f),
-            Binding::Leaf(f) => Impl::Function(f.entry()),
-            Binding::Member(m) => Impl::Member(m),
-        }
-    }
 }
 
 /// A catalog native returning `Option` whose result a load-time fusion may consume without building it.
@@ -193,12 +193,14 @@ pub(crate) enum OptNative {
     MapRemove,
 }
 
-/// The implementation the catalog binding gives a native: a plain function or a collection member.
+/// The implementation the catalog binding gives a native: a plain function, a collection member, or a kernel the host
+/// injects (the natives of a group provided by kernels).
 #[derive(Clone, Copy)]
 enum Binding {
     Function(NativeFn),
     Leaf(leaf_entries::LeafEntry),
     Member(ctx::Member),
+    Kernel,
 }
 
 /// The implementation of every native of the catalog. This `match` is the only place where a native is bound to
@@ -229,6 +231,7 @@ const fn implementation(native: Native) -> Binding {
         Native::TestPathText => Binding::Leaf(leaf_entries::TESTPATHTEXT),
         Native::TestTagOf => Binding::Leaf(leaf_entries::TESTTAGOF),
         Native::TestTagText => Binding::Leaf(leaf_entries::TESTTAGTEXT),
+        Native::TestKernelUpper => Binding::Kernel,
         Native::ListPush => Binding::Member(M::ListPush),
         Native::ListRemove => Binding::Leaf(leaf_entries::LISTREMOVE),
         Native::ListGet => Binding::Leaf(leaf_entries::LISTGET),
@@ -263,7 +266,7 @@ const _: () = {
         };
         match implementation(m.native()) {
             Binding::Member(bound) => assert!(bound as u8 == m as u8),
-            Binding::Function(_) | Binding::Leaf(_) => {
+            Binding::Function(_) | Binding::Leaf(_) | Binding::Kernel => {
                 panic!("a member's native is not bound to the member")
             }
         }
@@ -287,11 +290,20 @@ const _: () = {
         let leaf_class = matches!(Native::ALL[i].class(), pura_natives::Class::Leaf);
         let leaf_binding = matches!(
             implementation(Native::ALL[i]),
-            Binding::Leaf(_) | Binding::Member(_)
+            Binding::Leaf(_) | Binding::Member(_) | Binding::Kernel
         );
         assert!(
             leaf_class == leaf_binding,
             "catalog class Leaf <=> leaf-capability binding"
+        );
+        // A native is bound to an injected kernel exactly when its group is provided by kernels.
+        let kernel_group = matches!(
+            Native::ALL[i].def().group.provider(),
+            pura_natives::Provider::Kernel
+        );
+        assert!(
+            kernel_group == matches!(implementation(Native::ALL[i]), Binding::Kernel),
+            "kernel provider <=> kernel binding"
         );
         i += 1;
     }
@@ -341,27 +353,77 @@ impl std::fmt::Debug for NativeHost {
 
 impl NativeHost {
     /// The host of `catalog`: one entry per native of the catalog, at the native's index, bound to its
-    /// implementation; the registry is the catalog's.
+    /// implementation; the registry is the catalog's. For a catalog with kernel natives see
+    /// [`with_services`](NativeHost::with_services).
+    ///
+    /// # Panics
+    /// When the catalog has natives provided by kernels ([`Catalog::needs_kernels`]): such a host needs injected
+    /// kernels.
     #[must_use]
     pub fn of_catalog(catalog: Catalog) -> Self {
-        let entries = catalog
-            .natives()
-            .map(|native| NativeEntry {
+        match Self::build(catalog, None) {
+            Ok(h) => h,
+            Err(e) => panic!("{e}: build the host with `NativeHost::with_services`"),
+        }
+    }
+
+    /// The host of `catalog` with the services the host injects: each kernel native of the catalog is bound to the
+    /// implementation the injected kernel set gives for it. Every kernel native is resolved here, once.
+    ///
+    /// # Errors
+    /// The catalog has kernel natives and no kernel set was injected, or the set does not provide one of them: the
+    /// host is refused, before any module is verified or run.
+    pub fn with_services(
+        catalog: Catalog,
+        services: crate::kernel::HostServices<'_>,
+    ) -> Result<Self, crate::kernel::HostError> {
+        match services.kernels {
+            Some(k) => Self::build(catalog, Some(&|n| k.kernel(n))),
+            None => Self::build(catalog, None),
+        }
+    }
+
+    /// The host of `catalog`, kernel natives bound by `kernel` (`None`: no kernel set was injected).
+    fn build(
+        catalog: Catalog,
+        kernel: Option<&dyn Fn(Native) -> Option<crate::kernel::KernelFn>>,
+    ) -> Result<Self, crate::kernel::HostError> {
+        let mut entries = Vec::with_capacity(catalog.len());
+        for native in catalog.natives() {
+            let func = match implementation(native) {
+                Binding::Function(f) => Impl::Function(f),
+                Binding::Leaf(f) => Impl::Function(f.entry()),
+                Binding::Member(m) => Impl::Member(m),
+                Binding::Kernel => match kernel.map(|k| k(native)) {
+                    Some(Some(k)) => Impl::Kernel(k),
+                    Some(None) => {
+                        return Err(crate::kernel::HostError::KernelMissing {
+                            native: native.name(),
+                        })
+                    }
+                    None => {
+                        return Err(crate::kernel::HostError::NoKernels {
+                            native: native.name(),
+                        })
+                    }
+                },
+            };
+            entries.push(NativeEntry {
                 name: native.name(),
-                func: implementation(native).into(),
+                func,
                 opt: match native {
                     Native::MapGet => Some(OptNative::MapGet),
                     Native::MapRemove => Some(OptNative::MapRemove),
                     _ => None,
                 },
                 class: native.class(),
-            })
-            .collect();
-        NativeHost {
+            });
+        }
+        Ok(NativeHost {
             catalog,
             entries,
             registry: NativeRegistry::of_catalog(catalog),
-        }
+        })
     }
 
     /// An empty host (for modules that call no natives).
@@ -407,7 +469,22 @@ impl NativeHost {
         if self.catalog == self.catalog.with_collections() {
             return self;
         }
-        Self::of_catalog(self.catalog.with_collections())
+        // The kernels this host was built with stay bound to the same natives.
+        let kernels: Vec<(Native, crate::kernel::KernelFn)> = self
+            .catalog
+            .natives()
+            .zip(&self.entries)
+            .filter_map(|(n, e)| match e.func {
+                Impl::Kernel(k) => Some((n, k)),
+                _ => None,
+            })
+            .collect();
+        let lookup = |n: Native| kernels.iter().find(|(m, _)| *m == n).map(|(_, k)| *k);
+        match Self::build(self.catalog.with_collections(), Some(&lookup)) {
+            Ok(h) => h,
+            // Unreachable: every kernel native of the extended catalog is one of this host's.
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// The catalog this host was built from.
@@ -601,6 +678,7 @@ impl NativeHost {
             let v = match &e.func {
                 Impl::Function(f) => f(args, ctx)?,
                 Impl::Member(m) => call_member(*m, args, ctx)?,
+                Impl::Kernel(k) => crate::kernel::invoke(*k, args, ctx)?,
                 #[cfg(test)]
                 Impl::Boxed(f) => f(args, ctx)?,
             };
@@ -690,12 +768,22 @@ fn error_new(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, Na
 
 // ---- test-only natives of composite signatures (conformance catalog; not a standard library) ----------------------
 
-/// `test_split(s: String) -> List<String>`: the comma-separated parts of `s`, built by typed construction against
-/// the declared `List<String>`.
+/// The number of parts of `s` split at `sep` (one more than the separators).
+fn part_count(s: &str, sep: char) -> u64 {
+    1 + s.matches(sep).count() as u64
+}
+
+/// `test_split(s: String) -> List<String>`: the comma-separated parts of `s`. The result's size follows the input, so
+/// it is built through a list admission against the declared `List<String>`: the list (one element per part, counted
+/// first and charged as work) is admitted before any part exists, and each part is admitted before it is copied.
 fn test_split(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     let s = arg_str(args, 0, ctx.view())?;
-    let parts = s.split(',').map(|p| ctx::Out::Str(Rc::from(p))).collect();
-    ctx.build(ctx::Out::List(parts))
+    let want = ctx.declared_ret();
+    let mut list = ctx.admit_list(want, None, part_count(&s, ','), s.len() as u64)?;
+    for part in s.split(',') {
+        list.push_str(part)?;
+    }
+    list.finish()
 }
 
 /// `test_lookup(text: String, key: String) -> Result<Option<String>, Error>`: in a `k=v;k=v` text, `Ok(Some(v))` for
@@ -706,13 +794,13 @@ fn test_lookup(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, 
     let text = arg_str(args, 0, ctx.view())?;
     let key = arg_str(args, 1, ctx.view())?;
     let out = if text.contains("fail") {
-        Out::Err(Box::new(Out::Error(Rc::from("lookup failed"))))
+        Out::Err(Box::new(Out::Error("lookup failed")))
     } else {
         let found = text
             .split(';')
             .filter_map(|e| e.split_once('='))
             .find(|(k, _)| *k == &*key)
-            .map(|(_, v)| Out::Some(Box::new(Out::Str(Rc::from(v)))));
+            .map(|(_, v)| Out::Some(Box::new(Out::Str(v))));
         Out::Ok(Box::new(found.unwrap_or(Out::None)))
     };
     ctx.build(out)
@@ -749,23 +837,31 @@ fn arg_opaque_text(
 }
 
 /// `test_glob(text: String) -> Result<List<TestPath>, Error>`: the comma-separated paths of `text` as opaque
-/// `TestPath` values, or `Err(error)` when `text` is empty; built by typed construction against the declared type.
+/// `TestPath` values, or `Err(error)` when `text` is empty. The list follows the input, so it is built through a list
+/// admission against the declared `Ok` payload type (each path admitted before it is copied), then wrapped in `Ok`.
 fn test_glob(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     use ctx::Out;
     let text = arg_str(args, 0, ctx.view())?;
-    let out = if text.is_empty() {
-        Out::Err(Box::new(Out::Error(Rc::from("empty glob"))))
-    } else {
-        let paths = text
-            .split(',')
-            .map(|p| Out::Opaque {
-                ty: TEST_PATH,
-                payload: OpaquePayload::Text(Rc::from(p)),
-            })
-            .collect();
-        Out::Ok(Box::new(Out::List(paths)))
+    if text.is_empty() {
+        return ctx.build(Out::Err(Box::new(Out::Error("empty glob"))));
+    }
+    let Some(want) = ctx.declared_payload(pura_bytecode::Intrinsic::Result, 0) else {
+        return Err(NativeFailure::ReturnContract {
+            expected: ctx.declared_ret(),
+            found: ValTy::CollKind(pura_bytecode::CollCtor::List),
+        });
     };
-    ctx.build(out)
+    let mut list = ctx.admit_list(
+        want,
+        Some(TEST_PATH),
+        part_count(&text, ','),
+        text.len() as u64,
+    )?;
+    for part in text.split(',') {
+        list.push_opaque_text(TEST_PATH, part)?;
+    }
+    let paths = list.finish()?;
+    ctx.wrap(0, Some(paths))
 }
 
 /// `test_path(text: String) -> TestPath`: an opaque value through the ordinary native call.

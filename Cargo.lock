@@ -58,6 +58,7 @@ dependencies = [
  "pura-sema",
  "pura-source-linux",
  "pura-span",
+ "pura-std-kernels",
  "pura-vm",
 ]
 
@@ -137,6 +138,14 @@ dependencies = [
 [[package]]
 name = "pura-span"
 version = "0.0.0"
+
+[[package]]
+name = "pura-std-kernels"
+version = "0.0.0"
+dependencies = [
+ "pura-natives",
+ "pura-vm",
+]
 
 [[package]]
 name = "pura-vm"

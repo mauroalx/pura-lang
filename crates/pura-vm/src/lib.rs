@@ -19,12 +19,15 @@ pub mod exec;
 mod export;
 mod ext;
 pub mod frame;
+pub mod kernel;
 pub mod limits;
 pub mod native;
 pub mod resources;
 mod rheap;
 pub mod value;
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod coll_key_tests;
 #[cfg(test)]
@@ -53,6 +56,8 @@ mod inline_typed_evidence_tests;
 mod inline_write_tests;
 #[cfg(test)]
 mod integrated_call_tests;
+#[cfg(test)]
+mod kernel_tests;
 #[cfg(test)]
 mod list_push_key_tests;
 #[cfg(test)]
@@ -117,6 +122,7 @@ mod weak_release_tests;
 pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;
 pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
+pub use kernel::{HostError, HostServices};
 pub use limits::{Limits, StepBudget, StepPolicy, MAX_STEP_BUDGET};
 pub use native::{NativeFailure, NativeHost};
 pub use value::{Slot, Value};

@@ -16,7 +16,7 @@
 | `parse` | `pura_parser::parse_source` | parser (incl. the deep/degenerate class) |
 | `decode` | `pura_bytecode::decode(&[u8])` | bytecode decoder (DecodeLimits) |
 | `verify` | `decode` then `pura_bytecode::verify` (conformance catalog: standard natives, test resource natives and handle types) | bytecode verifier (VerifyLimits) |
-| `exec` | `decode`, `verify` (conformance catalog), then `pura_vm::run` on the conformance host under tight `Limits` | execution of verified modules (VM limits, cleanup entries, handle table) |
+| `exec` | `decode`, `verify` (conformance catalog), then `pura_vm::run` on the conformance host (with the kernels of `pura-std-kernels` injected, as the driver injects them) under tight `Limits` | execution of verified modules (VM limits, cleanup entries, handle table) |
 
 Each target must **never** panic / hit UB / OOM / hang on arbitrary input — only produce a controlled
 result (tokens/diagnostics, or a controlled `DecodeError`/`VerifyError`/`VmError`).

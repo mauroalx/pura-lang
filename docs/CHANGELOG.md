@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+### Added (native kernels outside the VM and scoped admission, EXPERIMENTAL)
+
+- A catalog group can now be implemented outside the VM: the host injects a set of kernels when it builds its native
+  host (`NativeHost::with_services`), and a catalog whose kernels are not all provided is refused there, before any
+  module runs. Kernels reach a run only through the sealed kernel interface `pura_vm::kernel` (typed arguments; typed
+  construction of the result under a scoped admission). New workspace crate `pura-std-kernels`, injected by the driver;
+  no crate of the language core depends on it. Its only kernel is the conformance suite's test-only
+  `test_kernel_upper` (not in the catalog `pura run` uses). `Catalog::CONFORMANCE_WITH_KERNELS` and
+  `Catalog::needs_kernels` are new; the conformance language catalog includes the kernel group, so the indices of its
+  collection natives moved by one (the language catalog is unchanged).
+- Scoped admission: a native that builds an input-sized result admits its memory and work before anything exists,
+  cancel releases exactly, and finishing transfers the admitted memory to the heap object. The momentary copy of a
+  built string into the heap's shared string is admitted. The test-only natives `test_split` and `test_glob` build
+  their results this way; typed construction (`Out`) admits each text before copying it and refuses trees of more than
+  256 nodes.
+- The dependency gate also refuses a core crate that reaches a workspace crate outside the core.
+
 ### Added (bitwise operators and shifts, EXPERIMENTAL)
 
 - On `Int`: `&`, `|`, `^` (bitwise and, or, exclusive or), the prefix complement `~`, and the shifts `<<`, `>>`

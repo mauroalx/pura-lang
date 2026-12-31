@@ -1,0 +1,19 @@
+[package]
+name = "pura-std-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Native kernels implemented outside the VM and injected by the host (currently only a test-only kernel of the conformance suite)."
+publish = false
+
+# Only the VM's kernel interface and the native catalog; no external dependency. No crate of the language core depends
+# on this crate.
+[dependencies]
+pura-vm = { path = "../pura-vm" }
+pura-natives = { path = "../pura-natives" }
+
+[lints]
+workspace = true

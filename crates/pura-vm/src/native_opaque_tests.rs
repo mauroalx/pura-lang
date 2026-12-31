@@ -43,7 +43,7 @@ fn compile(src: &str) -> BytecodeModule {
 }
 
 fn host() -> NativeHost {
-    NativeHost::of_catalog(Catalog::language(true))
+    crate::kernel::test_kernels::conformance_host()
 }
 
 fn index(n: Native) -> usize {
@@ -156,7 +156,7 @@ fn an_opaque_value_of_another_type_is_refused_by_typed_construction() {
         (ValTy::Opaque(path.id()), ValTy::Opaque(tag.id()))
     );
     let (expected, found) = refused(GLOB, Native::TestGlob, |_, cx| {
-        cx.build(Out::Ok(Box::new(Out::List(vec![Out::Str(Rc::from("a"))]))))
+        cx.build(Out::Ok(Box::new(Out::List(vec![Out::Str("a")]))))
     });
     assert_eq!((expected, found), (ValTy::Opaque(path.id()), ValTy::Str));
 }

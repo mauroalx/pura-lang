@@ -7,8 +7,6 @@
 
 #![cfg(test)]
 
-use std::rc::Rc;
-
 use pura_bytecode::{verify, BytecodeModule, Instr, ValTy};
 use pura_compile::{evaluate_consts, lower_module};
 use pura_natives::{Catalog, Native};
@@ -42,7 +40,7 @@ fn compile(src: &str) -> BytecodeModule {
 }
 
 fn host() -> NativeHost {
-    NativeHost::of_catalog(Catalog::language(true))
+    crate::kernel::test_kernels::conformance_host()
 }
 
 fn index(n: Native) -> usize {
@@ -146,7 +144,7 @@ fn refused(
 #[test]
 fn a_list_element_of_the_wrong_type_is_refused() {
     let (expected, found) = refused(SPLIT, Native::TestSplit, |_, cx| {
-        cx.build(Out::List(vec![Out::Str(Rc::from("a")), Out::Int(1)]))
+        cx.build(Out::List(vec![Out::Str("a"), Out::Int(1)]))
     });
     assert_eq!((expected, found), (ValTy::Str, ValTy::Int));
 }
@@ -170,22 +168,22 @@ fn a_result_of_the_wrong_outer_shape_is_refused() {
 #[test]
 fn nested_shapes_are_checked_at_every_level() {
     refused(LOOKUP, Native::TestLookup, |_, cx| {
-        cx.build(Out::Some(Box::new(Out::Str(Rc::from("v")))))
+        cx.build(Out::Some(Box::new(Out::Str("v"))))
     });
     // `Some` is variant 1 of `Option`, `Err` variant 1 of `Result`, and an `Error` payload fits `Err`: only the enum
     // comparison refuses it.
     let (expected, found) = refused(LOOKUP, Native::TestLookup, |_, cx| {
-        cx.build(Out::Some(Box::new(Out::Error(Rc::from("e")))))
+        cx.build(Out::Some(Box::new(Out::Error("e"))))
     });
     assert!(matches!(expected, ValTy::Composite(_)), "{expected:?}");
     assert_eq!(found, ValTy::Unit);
     let (expected, found) = refused(LOOKUP, Native::TestLookup, |_, cx| {
-        cx.build(Out::Ok(Box::new(Out::Str(Rc::from("v")))))
+        cx.build(Out::Ok(Box::new(Out::Str("v"))))
     });
     assert!(matches!(expected, ValTy::Composite(_)), "{expected:?}");
     assert_eq!(found, ValTy::Str);
     let (expected, found) = refused(LOOKUP, Native::TestLookup, |_, cx| {
-        cx.build(Out::Err(Box::new(Out::Str(Rc::from("e")))))
+        cx.build(Out::Err(Box::new(Out::Str("e"))))
     });
     assert_eq!((expected, found), (ValTy::Error, ValTy::Str));
     let (expected, found) = refused(LOOKUP, Native::TestLookup, |_, cx| {
@@ -200,7 +198,7 @@ fn nested_shapes_are_checked_at_every_level() {
 #[test]
 fn a_result_deeper_than_the_bound_is_refused() {
     let nest = |levels: u32| {
-        let mut o = Out::Str(Rc::from("x"));
+        let mut o = Out::Str("x");
         for _ in 0..levels {
             o = Out::List(vec![o]);
         }

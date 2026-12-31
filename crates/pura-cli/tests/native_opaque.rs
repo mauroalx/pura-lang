@@ -13,7 +13,7 @@ use pura_compile::{evaluate_consts, lower_module};
 use pura_natives::{Catalog, Native, ValueType};
 use pura_parser::parse_source;
 use pura_sema::{analyze_with_options, codes, AnalysisOptions};
-use pura_vm::{run, Limits, NativeHost};
+use pura_vm::{run, Limits};
 
 fn codes_of(src: &str, conformance: bool) -> Vec<String> {
     let (_, parsed) = parse_source("t.pr", src);
@@ -54,7 +54,9 @@ fn compile(src: &str) -> BytecodeModule {
 }
 
 fn reg() -> NativeRegistry {
-    NativeHost::of_catalog(Catalog::language(true)).registry()
+    pura_cli::native_host(true)
+        .expect("the driver provides every kernel")
+        .registry()
 }
 
 fn idx(n: Native) -> u32 {
@@ -135,7 +137,7 @@ fn a_legitimate_module_imports_its_value_types_and_runs() {
         .map(|i| format!("{}:{}", i.ty, i.id))
         .collect();
     assert_eq!(names, [format!("{}:TestPath@1", vid(ValueType::TestPath))]);
-    let host = NativeHost::of_catalog(Catalog::language(true));
+    let host = pura_cli::native_host(true).expect("the driver provides every kernel");
     let reg = host.registry();
     let v = verify(&m, &reg).expect("verifies");
     let mut out = Vec::new();
@@ -267,7 +269,7 @@ fn undeclared_capabilities_and_type_confusions_are_refused_by_the_verifier() {
     // native's run-time contract for concrete types; the verifier records the obligation and the VM refuses it.
     let conf = "fn main() {\n print(test_path_text(test_path(\"x\")))\n}\n";
     let confused = retarget(conf);
-    let host = NativeHost::of_catalog(Catalog::language(true));
+    let host = pura_cli::native_host(true).expect("the driver provides every kernel");
     let v = verify(&confused, &reg)
         .expect("argument types of concrete values are a run-time obligation");
     let mut out = Vec::new();

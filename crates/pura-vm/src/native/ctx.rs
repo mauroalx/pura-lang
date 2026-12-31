@@ -9,10 +9,16 @@ use pura_bytecode::{ClosedArg, ClosedEntry, PrimTy, TypeDef};
 
 use super::NativeFailure;
 
+mod admit;
 mod build;
 mod coll;
 use crate::limits::Limits;
 use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
+#[cfg(test)]
+pub(crate) use admit::take_events as take_admission_events;
+#[cfg(test)]
+pub(crate) use admit::ElemKind;
+pub(crate) use admit::{ListAdmission, StrAdmission};
 pub(crate) use build::Out;
 #[cfg(test)]
 pub(crate) use build::MAX_BUILD_DEPTH;
@@ -334,6 +340,54 @@ impl<'a> NativeCtx<'a> {
         })
     }
 
+    /// Opens the admission of a string result of at most `cap` bytes, charging `work + cap` units first (see
+    /// `admit`). While it lives, nothing else allocates through this context.
+    ///
+    /// # Errors
+    /// `StepBudget`, `HeapBytes`, `HeapObjectLimit`, `HeapStorage` or `HeapIntegrity` when admission refuses; nothing
+    /// changed in the heap.
+    pub(crate) fn admit_str(
+        &mut self,
+        cap: usize,
+        work: u64,
+    ) -> Result<StrAdmission<'_>, NativeFailure> {
+        StrAdmission::admit(self.heap, self.steps, self.limits, cap, work)
+    }
+
+    /// Opens the admission of a list of at most `len` elements against the declared list type `want` (the call's
+    /// declared return type, or a payload position of it), charging `work` units first. `opaque` names the opaque
+    /// text type the elements may have. A `want` that is not a list of strings or of that opaque type is refused
+    /// (`ReturnContract`) before anything is admitted.
+    ///
+    /// # Errors
+    /// As [`admit_str`](NativeCtx::admit_str), plus `CollectionLength` beyond the collection length cap.
+    pub(crate) fn admit_list(
+        &mut self,
+        want: ValTy,
+        opaque: Option<crate::value::OpaqueTy>,
+        len: u64,
+        work: u64,
+    ) -> Result<ListAdmission<'_>, NativeFailure> {
+        let Some(elem) = admit::list_elem_kind(self.instances, want, opaque) else {
+            return Err(NativeFailure::ReturnContract {
+                expected: want,
+                found: ValTy::CollKind(pura_bytecode::CollCtor::List),
+            });
+        };
+        ListAdmission::admit(self.heap, self.steps, self.limits, elem, len, work)
+    }
+
+    /// The instantiated payload type of variant `variant` of the declared return type, when the declared return type
+    /// is an instance of the intrinsic enum `kind` and that variant has a payload.
+    pub(crate) fn declared_payload(
+        &self,
+        kind: pura_bytecode::Intrinsic,
+        variant: u32,
+    ) -> Option<ValTy> {
+        self.intrinsic_payload(self.declared_ret, kind, variant)
+            .and_then(|(_, t)| t)
+    }
+
     /// A new string (typed constructor of the native surface).
     pub(crate) fn new_str(&mut self, s: Rc<str>) -> Result<Value, NativeFailure> {
         self.alloc(HObj::Str(s))
@@ -470,6 +524,25 @@ impl<'c, 'a> LeafCtx<'c, 'a> {
     }
     pub(crate) fn build(&mut self, out: Out) -> Result<Value, NativeFailure> {
         self.0.build(out)
+    }
+    pub(crate) fn declared_ret(&self) -> ValTy {
+        self.0.declared_ret()
+    }
+    pub(crate) fn declared_payload(
+        &self,
+        kind: pura_bytecode::Intrinsic,
+        variant: u32,
+    ) -> Option<ValTy> {
+        self.0.declared_payload(kind, variant)
+    }
+    pub(crate) fn admit_list(
+        &mut self,
+        want: ValTy,
+        opaque: Option<crate::value::OpaqueTy>,
+        len: u64,
+        work: u64,
+    ) -> Result<ListAdmission<'_>, NativeFailure> {
+        self.0.admit_list(want, opaque, len, work)
     }
     pub(super) fn wrap(
         &mut self,

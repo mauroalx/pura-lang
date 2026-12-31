@@ -284,7 +284,10 @@ fn sema_lines(out: &mut String, label: &str, conformance: bool) {
                 CallForm::Plain => "plain",
                 CallForm::Typed => "typed",
             },
-            matches!(n.def().group, Group::TestResources | Group::TestShapes)
+            matches!(
+                n.def().group,
+                Group::TestResources | Group::TestKernels | Group::TestShapes
+            )
         ));
     }
     for (id, h) in catalog.handle_types().enumerate() {
@@ -365,5 +368,5 @@ fn the_native_catalog_is_the_frozen_one() {
     }
     assert_eq!(frozen.lines().count(), now.lines().count());
     assert_eq!(frozen, now);
-    assert_eq!(frozen.lines().count(), 282);
+    assert_eq!(frozen.lines().count(), 284);
 }

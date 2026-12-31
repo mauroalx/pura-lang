@@ -10,9 +10,10 @@ Every check fails closed:
      crates.io source. Every package without a source is a workspace crate named in the policy, with its manifest
      inside the workspace. Git and other sources are refused. Provenance is read from the structured `source` field,
      never from formatted text.
-  2. Core sovereignty, per target: no core crate reaches a registry package or the provider crate, directly or
-     transitively, through normal, build or development edges. (`cargo metadata` lists every edge whose target matches,
-     optional or not, a superset of what compiles; that makes this check stricter, never weaker.)
+  2. Core sovereignty, per target: no core crate reaches a registry package, the provider crate or any workspace crate
+     outside the core (the driver, the platform provider, the standard-library kernels), directly or transitively,
+     through normal, build or development edges. (`cargo metadata` lists every edge whose target matches, optional or
+     not, a superset of what compiles; that makes this check stricter, never weaker.)
   3. Ownership: only the provider depends directly on a registry package with a direct owner. Each authorized
      transitive consumer reaches registry packages only through its named provider dependency, and directly depends
      on no registry package.
@@ -188,7 +189,7 @@ def main():
         # 2. Core sovereignty.
         for c in sorted(core):
             bad = sorted(name_of[x] for x in closure(ws_ids[c], all_kinds)
-                         if is_registry(x) or name_of[x] == provider)
+                         if is_registry(x) or name_of[x] == provider or name_of[x] not in core)
             if bad:
                 fail(f"{target}: core crate `{c}` reaches {bad}")
         # 3. Ownership.

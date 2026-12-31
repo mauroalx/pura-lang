@@ -320,6 +320,9 @@ ordered_enum! {
         Errors,
         /// The test-only resource natives of the conformance suite (not a standard library).
         TestResources,
+        /// The test-only natives of the conformance suite whose implementation is provided by injected kernels
+        /// outside the VM (not a standard library).
+        TestKernels,
         /// The test-only natives of the conformance suite that demonstrate composite native signatures (not a
         /// standard library).
         TestShapes,
@@ -332,6 +335,33 @@ impl Group {
     const fn bit(self) -> u8 {
         1 << (self as u8)
     }
+
+    /// Who provides the implementations of this group's natives.
+    #[must_use]
+    pub const fn provider(self) -> Provider {
+        match self {
+            Group::Output
+            | Group::Errors
+            | Group::TestResources
+            | Group::TestShapes
+            | Group::Collections => Provider::Vm,
+            Group::TestKernels => Provider::Kernel,
+        }
+    }
+}
+
+/// Who provides the implementations of a group's natives. The provider is a property of the group (a group is wholly
+/// implemented by one provider); it is not part of a native's contract or identity.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Provider {
+    /// The virtual machine binds the natives to its own implementations.
+    Vm,
+    /// The natives are kernels implemented outside the virtual machine and injected by the host when it is built. A
+    /// kernel native is always [`Class::Leaf`]: it reaches the run only through the VM's kernel interface (typed
+    /// arguments and admitted, typed construction of its result), never the output sink, the resource table or any
+    /// platform service. An operation that needs a platform service or changes the control of the run is not a
+    /// kernel of this kind.
+    Kernel,
 }
 
 /// The definition of one native.
@@ -610,6 +640,10 @@ natives! {
     TestTouch: TestResources, Unclassified, function("test_touch"),
         plain(&[LOCK], UNIT);
 
+    // A kernel implemented outside the VM and injected by the host: the ASCII upper case of a text.
+    TestKernelUpper: TestKernels, Leaf, function("test_kernel_upper"),
+        plain(&[STR], STR);
+
     // `String -> List<String>`: the parts of a comma-separated text.
     TestSplit: TestShapes, Leaf, function("test_split"),
         typed(&[], &[STR], LIST_STR);
@@ -634,6 +668,7 @@ natives! {
     // syntax reaches collection members only).
     TestTagText: TestShapes, Leaf, value_method(TestTag, "text"),
         plain(&[TAG], STR);
+
 
     ListPush: Collections, Leaf, method(List, "push", true),
         typed(ANY, &[LIST, T0], UNIT);
@@ -766,20 +801,26 @@ impl Catalog {
         groups: Group::Output.bit() | Group::Errors.bit(),
     };
     /// The language natives and the test-only natives of the conformance suite (resources and composite
-    /// signatures).
+    /// signatures) that the VM implements.
     pub const CONFORMANCE: Catalog = Catalog {
         groups: Group::Output.bit()
             | Group::Errors.bit()
             | Group::TestResources.bit()
             | Group::TestShapes.bit(),
     };
+    /// [`CONFORMANCE`](Catalog::CONFORMANCE) and the test-only kernel natives: a host of this catalog needs injected
+    /// kernels (see [`Provider::Kernel`]).
+    pub const CONFORMANCE_WITH_KERNELS: Catalog = Catalog {
+        groups: Catalog::CONFORMANCE.groups | Group::TestKernels.bit(),
+    };
 
     /// The language catalog a program is analysed and compiled against: [`STANDARD`](Catalog::STANDARD), or
-    /// [`CONFORMANCE`](Catalog::CONFORMANCE) when `conformance` is set, with the collection natives.
+    /// [`CONFORMANCE_WITH_KERNELS`](Catalog::CONFORMANCE_WITH_KERNELS) when `conformance` is set, with the collection
+    /// natives.
     #[must_use]
     pub const fn language(conformance: bool) -> Catalog {
         if conformance {
-            Catalog::CONFORMANCE.with_collections()
+            Catalog::CONFORMANCE_WITH_KERNELS.with_collections()
         } else {
             Catalog::STANDARD.with_collections()
         }
@@ -815,6 +856,19 @@ impl Catalog {
         } else {
             0
         }
+    }
+
+    /// Whether a host of this catalog needs injected kernels (a selected group is provided by kernels).
+    #[must_use]
+    pub const fn needs_kernels(self) -> bool {
+        let mut g = 0;
+        while g < Group::COUNT {
+            if self.has(Group::ALL[g]) && matches!(Group::ALL[g].provider(), Provider::Kernel) {
+                return true;
+            }
+            g += 1;
+        }
+        false
     }
 
     /// The number of natives.
@@ -1219,6 +1273,26 @@ const fn is_owner_leaf(s: &Shape, owner: Owner) -> bool {
     }
 }
 
+/// Whether a shape mentions a catalog type (a handle type or an opaque value type) at any depth.
+const fn shape_has_catalog_type(s: &Shape) -> bool {
+    match s {
+        Shape::Leaf(Leaf::Handle(_) | Leaf::Value(_)) => true,
+        Shape::Leaf(_) | Shape::Param(_) => false,
+        Shape::Option(x) => shape_has_catalog_type(x),
+        Shape::Result(a, b) => shape_has_catalog_type(a) || shape_has_catalog_type(b),
+        Shape::Coll(_, args) => {
+            let mut i = 0;
+            while i < args.len() {
+                if shape_has_catalog_type(&args[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+    }
+}
+
 const fn is_handle(s: &Shape, h: HandleType) -> bool {
     matches!(s, Shape::Leaf(Leaf::Handle(x)) if *x as u8 == h as u8)
 }
@@ -1237,6 +1311,18 @@ const _: () = {
         }
         // Evaluated here for every native, so it cannot fail when the program runs.
         let _ = Native::ALL[i].arity();
+        // A kernel native is a leaf over the language's own types: no resource handle and no opaque value type (the
+        // kernel interface constructs neither).
+        if matches!(d.group.provider(), Provider::Kernel) {
+            assert!(matches!(d.class, Class::Leaf));
+            assert!(d.signature.rest.is_none());
+            let mut p = 0;
+            while p < d.signature.params.len() {
+                assert!(!shape_has_catalog_type(&d.signature.params[p]));
+                p += 1;
+            }
+            assert!(!shape_has_catalog_type(&d.signature.ret));
+        }
         // Contract versions start at 1 (0 is never a catalog version).
         assert!(d.contract_version >= 1);
         // Names are unique, and say how the native is reached.

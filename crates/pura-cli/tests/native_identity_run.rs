@@ -99,7 +99,7 @@ fn a_module_bound_to_another_catalog_runs_no_instruction() {
         index: get,
         id: ContractId::new("Map.get", 1),
     });
-    let other = NativeHost::of_catalog(Catalog::language(true));
+    let other = pura_cli::native_host(true).expect("the driver provides every kernel");
     let found = other.registry_ref().identity(get as usize).unwrap().clone();
     assert_ne!(found.name, "Map.get");
     assert_eq!(
@@ -120,7 +120,14 @@ fn a_module_bound_to_another_catalog_runs_no_instruction() {
         Catalog::STANDARD,
         Catalog::CONFORMANCE,
     ] {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::with_services(
+            c,
+            pura_vm::HostServices {
+                kernels: Some(&pura_std_kernels::KERNELS),
+                platform: None,
+            },
+        )
+        .expect("every kernel is provided");
         let mut out = Vec::new();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).map(|_| ()),
