@@ -34,7 +34,10 @@ deliberate, documented trade-off, not a performance claim.
 `L0001` unexpected character · `L0002` unterminated string · `L0003` invalid escape · `L0004`
 integer out of `i64` range · `L0005` lone `&`/`|` · `L0007` exponent without digits · `L0008`
 invalid float literal: malformed, or a value that rounds to infinity (`1e400`; the largest finite value is accepted,
-and a value below the smallest subnormal rounds to a subnormal or to zero).
+and a value below the smallest subnormal rounds to a subnormal or to zero). · `L0009` malformed numeric literal: a
+radix prefix without digits, a character that is not a digit of the radix (`0x1G`), or a `_` separator that does not stand
+between two digits. Radix literals (`0x`/`0o`/`0b`) and separators are scanned by one digit routine (`scan_digits`); raw
+strings (`r#"..."#`) are matched against the `#` run after each `"` only, so lexing stays linear in the literal's length.
 
 ## Parser (`pura-parser`)
 

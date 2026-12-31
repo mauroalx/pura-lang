@@ -43,7 +43,7 @@ diagnostic rather than a cascade (tested by `primary_error_does_not_cascade`).
 
 | Category | Range | Phase |
 |----------|-------|-------|
-| `lexical:` | `L0001`–`L0008` | lexer |
+| `lexical:` | `L0001`–`L0009` | lexer |
 | `syntax:` | `S0001`–`S0008` | parser |
 | `semantic:` | `E0001`–`E0022` | sema |
 | `semantic:` | `E0023`–`E0025` | constant evaluation (`pura-compile`) |

@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### Added (lexer, EXPERIMENTAL)
+
+- Integer literals in hexadecimal (`0x`), octal (`0o`) and binary (`0b`); `_` digit separators in every numeric literal
+  (`1_000_000`, `0xDEAD_BEEF`, `6.022_140_76e23`); the `\u{...}` escape (a Unicode scalar value by its hexadecimal
+  code); raw strings (`r"..."`, `r#"..."#`) without escapes; and multi-line strings (`"""..."""`). A malformed
+  numeric literal is the new lexical error `L0009`. Radix literals follow the range rule of decimal literals (their value
+  is a magnitude, never a two's-complement pattern). None of these forms was valid before, so no existing program
+  changes meaning.
+
 ### Fixed (generic function signatures)
 
 - A generic function's parameter and return types are now checked against the bounds of the generic types they apply

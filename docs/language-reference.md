@@ -52,6 +52,26 @@ module, each module starts with its import declarations, and top-level items may
   is the unary minus applied to `x`, in expressions and in patterns. This is a rule about literals only: arithmetic
   on `Float` values still follows IEEE 754 and can produce infinities (`1.7976931348623157e308 * 10.0` is `inf`, the
   same whether it is folded in a `const` or computed at run time).
+- **Integer literals in other radixes:** `0x` (hexadecimal, digits `0-9`, `a-f`, `A-F`), `0o` (octal) and `0b`
+  (binary), lowercase prefixes only (`0X1F` is `0` followed by the identifier `X1F`). Their value is the magnitude their
+  digits denote, under the same rule as decimal literals: it must fit in `Int` (`lexical:L0004`), `0x8000_0000_0000_0000`
+  only after a unary minus; it is never reinterpreted as a negative two's-complement bit pattern (so
+  `0xffff_ffff_ffff_ffff` is out of range, and `-1` is written `-1`). A prefix without digits, or a character that is not a
+  digit of the radix (`0x1G`, `0b102`), is `lexical:L0009`. There are no radix floats: a `.` ends the literal.
+- **Digit separators:** `_` may stand between two digits of any numeric literal, in the integer part, the fraction and
+  the exponent (`1_000_000`, `0xDEAD_BEEF`, `6.022_140_76e23`); it does not change the value. A separator that does not
+  stand between two digits (`1_`, `1__0`, `1_.5`, `0x_1`, `1e_5`) is `lexical:L0009`. A leading `_` makes an identifier.
+- **Escapes** in ordinary and multi-line strings: `\n`, `\t`, `\r`, `\\`, `\"`, `\0`, and `\u{H...}` with 1 to 6
+  hexadecimal digits naming a Unicode scalar value (`\u{41}` is `A`, `\u{1F600}` is 😀). A value above `10FFFF` or in the
+  surrogate range `D800`-`DFFF`, no digits, more than six digits or a missing brace is `lexical:L0003`, like any other
+  invalid escape.
+- **Raw strings:** `r"..."`, or `r#"..."#` with any number N of `#` on both sides, hold their text exactly as written:
+  no escapes, and line breaks are part of the value (`r"C:\dir"` is the 6 characters `C:\dir`). The literal ends at the
+  first `"` followed by N `#`, so `r#"say "hi""#` contains `say "hi"`.
+- **Multi-line strings:** `"""` ... `"""` may contain line breaks and the escapes of ordinary strings; a line break right
+  after the opening `"""` is not part of the value, and nothing else is removed (no indentation stripping). The first `"""`
+  ends the literal (write `\"` for a quote just before it). An ordinary `"..."` string still may not contain an unescaped
+  line break (`lexical:L0002`).
 
 ## 3. Types
 

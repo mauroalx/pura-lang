@@ -52,13 +52,22 @@ call         = IDENT "(" [ expr { "," expr } [ "," ] ] ")" ;
 
 (* Lexical. *)
 IDENT        = ( "_" | ascii_letter ) { "_" | ascii_letter | ascii_digit } ;  (* ASCII in M0.1 *)
-INT          = ascii_digit { ascii_digit } ;                                   (* must fit in i64 *)
-FLOAT        = ascii_digit { ascii_digit } "." ascii_digit { ascii_digit } [ exponent ]
-             | ascii_digit { ascii_digit } exponent ;               (* nearest binary64, ties to even;
+INT          = digits10                                                         (* must fit in i64 *)
+             | "0x" hex_digit { [ "_" ] hex_digit }
+             | "0o" oct_digit { [ "_" ] oct_digit }
+             | "0b" bin_digit { [ "_" ] bin_digit } ;     (* value = magnitude of the digits; same range rule *)
+digits10     = ascii_digit { [ "_" ] ascii_digit } ;         (* "_" only between two digits *)
+FLOAT        = digits10 "." digits10 [ exponent ]
+             | digits10 exponent ;               (* nearest binary64, ties to even;
                                                                        must not round to infinity *)
-exponent     = ( "e" | "E" ) [ "+" | "-" ] ascii_digit { ascii_digit } ;
-STRING       = '"' { char | escape } '"' ;        (* no unescaped newline *)
-escape       = "\\" ( "n" | "t" | "r" | "\\" | '"' | "0" ) ;
+exponent     = ( "e" | "E" ) [ "+" | "-" ] digits10 ;
+STRING       = '"' { char | escape } '"'                    (* no unescaped newline *)
+             | '"""' { char | newline | escape } '"""'       (* ends at the first '"""'; a newline right after
+                                                                the opening delimiter is dropped *)
+             | "r" { "#" } '"' { any_char } '"' { "#" } ;   (* raw: no escapes; same number of "#" on both
+                                                                sides; ends at the first '"' followed by them *)
+escape       = "\\" ( "n" | "t" | "r" | "\\" | '"' | "0" | "u{" hex_digit { hex_digit } "}" ) ;
+                                                             (* \u{...}: 1 to 6 digits, a Unicode scalar value *)
 comment      = "//" { not_newline } ;             (* ignored *)
 
 (* Outside M0 (rejected with a diagnostic): objects, modules, generics, declarative UI,
