@@ -229,6 +229,16 @@ impl<'a> Parser<'a> {
         t
     }
 
+    /// The kind of the token after the current one (the end-of-file token at the end).
+    fn peek_second(&self) -> &TokenKind {
+        &self.toks[(self.pos + 1).min(self.toks.len() - 1)].kind
+    }
+
+    /// Whether the current token is the identifier `word` (a contextual word, not a reserved one).
+    fn at_contextual(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Ident) && self.ident_text(self.peek_span()) == word
+    }
+
     /// End (byte hi) of the last consumed token.
     fn prev_hi(&self) -> u32 {
         if self.pos == 0 {
@@ -994,15 +1004,37 @@ impl<'a> Parser<'a> {
             TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
         ) {
             loop {
+                // `priv` is a contextual marker, not a reserved word: it marks the field private only when another
+                // identifier follows it (`priv days: Int`); `priv: Int` is a field named `priv`.
+                let marker = self.at_contextual("priv")
+                    && matches!(self.peek_second(), TokenKind::Ident | TokenKind::KwFn);
+                let marker_span = self.peek_span();
+                if marker {
+                    self.bump(); // priv
+                    if matches!(self.peek(), TokenKind::KwFn) {
+                        self.error(
+                            "S0022",
+                            "`priv` marks a field; a member function is private to its module unless declared `pub fn`",
+                            marker_span,
+                        );
+                        self.skip_type_body();
+                        return None;
+                    }
+                }
                 let f_name = self.expect_ident("S0002")?;
                 if !self.expect(&TokenKind::Colon, "S0003", ":") {
                     return None;
                 }
                 let ty = self.parse_type()?;
-                let f_span = f_name.span.to(ty.span);
+                let f_span = if marker { marker_span } else { f_name.span }.to(ty.span);
                 fields.push(FieldDecl {
                     name: f_name,
                     ty,
+                    vis: if marker {
+                        Visibility::Private
+                    } else {
+                        Visibility::Public
+                    },
                     span: f_span,
                 });
                 if self.eat(&TokenKind::Comma) {
@@ -1741,6 +1773,47 @@ impl<'a> Parser<'a> {
                     field,
                     span,
                 };
+                // A method call with explicit type arguments, `recv.name::<T, …>(args)`. `::` never follows a field
+                // otherwise, and the call is required: a member is not a value. Nested closing `>` are separate
+                // tokens, so `recv.name::<List<Int>>(x)` closes both lists.
+                if matches!(self.peek(), TokenKind::ColonColon)
+                    && matches!(self.peek_second(), TokenKind::Lt)
+                {
+                    self.bump(); // ::
+                    let (type_args, _) = self.parse_type_args_angle()?;
+                    if !matches!(self.peek(), TokenKind::LParen)
+                        || self.lines_differ(self.prev_hi(), self.peek_span().lo)
+                    {
+                        self.error(
+                            "S0003",
+                            "'(' expected: a method with type arguments must be called, `recv.name::<…>(…)`",
+                            self.peek_span(),
+                        );
+                        return None;
+                    }
+                    if !self.enter() {
+                        return None;
+                    }
+                    *held += 1;
+                    let (args, end) = self.parse_call_args()?;
+                    let span = e.span().to(end);
+                    let id = self.fresh();
+                    let callee = std::mem::replace(
+                        e,
+                        Expr::Name(Ident {
+                            id,
+                            name: self.intern(""),
+                            span,
+                        }),
+                    );
+                    *e = Expr::Apply {
+                        id,
+                        callee: Box::new(callee),
+                        type_args: type_args.into_boxed_slice(),
+                        args,
+                        span,
+                    };
+                }
             } else if matches!(self.peek(), TokenKind::LParen)
                 && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
             {
@@ -1762,6 +1835,7 @@ impl<'a> Parser<'a> {
                 *e = Expr::Apply {
                     id,
                     callee: Box::new(callee),
+                    type_args: Box::new([]),
                     args,
                     span,
                 };
@@ -2125,6 +2199,23 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident("S0002")?
         };
+        // An associated-function call with explicit type arguments of its own, `Type::name::<T, …>(args)`; the call
+        // is required (a member is not a value).
+        let mut member_type_args = Vec::new();
+        if matches!(self.peek(), TokenKind::ColonColon)
+            && matches!(self.peek_second(), TokenKind::Lt)
+        {
+            self.bump(); // ::
+            member_type_args = self.parse_type_args_angle()?.0;
+            if !matches!(self.peek(), TokenKind::LParen) {
+                self.error(
+                    "S0003",
+                    "'(' expected: a function with type arguments must be called, `Type::name::<…>(…)`",
+                    self.peek_span(),
+                );
+                return None;
+            }
+        }
         let mut args = Vec::new();
         let mut end = variant.span;
         if matches!(self.peek(), TokenKind::LParen) {
@@ -2161,6 +2252,7 @@ impl<'a> Parser<'a> {
             enum_name: Box::new(enum_name),
             type_args: type_args.into_boxed_slice(),
             variant: Box::new(variant),
+            member_type_args: member_type_args.into_boxed_slice(),
             args: args.into_boxed_slice(),
             span,
         })

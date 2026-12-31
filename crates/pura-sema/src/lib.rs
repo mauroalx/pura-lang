@@ -47,9 +47,13 @@ pub mod identity;
 #[cfg(test)]
 mod member_index_tests;
 mod members;
+use unify::InferRoot;
 /// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
 pub mod modules;
 mod names;
+mod unify;
+#[cfg(test)]
+mod unify_tests;
 pub use modules::{BindingLimits, UnitInput, MD_CANDIDATES};
 use modules::{Candidate, DeclRef, Ns};
 
@@ -492,6 +496,13 @@ pub struct GenericFuncDef {
     /// Declaration-scoped open function-type table; `Ty::OpenFunc(i)` in this function's body ↔ `open_funcs[i]`
     /// (components may be `Param`/`OpenApp`/`OpenFunc` of the same function, each created before its user).
     pub open_funcs: Vec<FuncTypeData>,
+}
+
+/// A record declaration: a non-generic record (index into the record table) or a generic one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecordRef {
+    Plain(u32),
+    Generic(u32),
 }
 
 /// The generic base of a concrete instantiation: either a generic record or a generic enum.
@@ -3050,8 +3061,16 @@ impl Analyzer {
                 let mut tys: Vec<Ty> = Vec::new();
                 let mut fields: Vec<FieldTy> = Vec::new();
                 match target {
+                    // A private field may have a non-public type: only the declaring module can name it.
                     DeclTarget::Record(r) => {
-                        tys.extend(self.records[r as usize].fields().iter().map(|f| f.1))
+                        let def = &self.records[r as usize];
+                        tys.extend(
+                            def.fields()
+                                .iter()
+                                .enumerate()
+                                .filter(|&(k, _)| !def.field_is_private(k))
+                                .map(|(_, f)| f.1),
+                        );
                     }
                     DeclTarget::Enum(e) => {
                         for v in self.enums[e as usize].variants() {
@@ -3059,11 +3078,13 @@ impl Analyzer {
                         }
                     }
                     DeclTarget::GenericRecord(g) => {
+                        let def = &self.generic_records[g as usize];
                         fields.extend(
-                            self.generic_records[g as usize]
-                                .fields()
+                            def.fields()
                                 .iter()
-                                .map(|f| f.1.clone()),
+                                .enumerate()
+                                .filter(|&(k, _)| !def.field_is_private(k))
+                                .map(|(_, f)| f.1.clone()),
                         );
                     }
                     DeclTarget::GenericEnum(g) => {
@@ -3786,7 +3807,7 @@ impl Analyzer {
                     let Some(&idx) = self.record_index.get(&r.name.name) else {
                         continue; // a duplicate-name record was skipped above
                     };
-                    let mut fields: Vec<(String, Ty)> = Vec::new();
+                    let mut fields: Vec<(String, Ty, bool)> = Vec::new();
                     // Names seen so far (a set: duplicate detection is linear in the member count).
                     let mut seen: HashSet<&str> = HashSet::new();
                     for fd in &r.fields {
@@ -3805,7 +3826,11 @@ impl Analyzer {
                         let fty = self.resolve_type(&fd.ty);
                         self.check_resource_position(fty, "a record field type", fd.ty.span);
                         seen.insert(fd.name.name.as_str());
-                        fields.push((fd.name.name.to_string(), fty));
+                        fields.push((
+                            fd.name.name.to_string(),
+                            fty,
+                            fd.vis == pura_ast::Visibility::Private,
+                        ));
                     }
                     self.records[idx as usize].set_fields(fields);
                 }
@@ -3822,7 +3847,7 @@ impl Analyzer {
                         .map(|(k, p)| (p.name.name.to_string(), k as u32))
                         .collect();
                     let encl_bounds = self.generic_records[gid as usize].params.clone();
-                    let mut fields: Vec<(String, FieldTy)> = Vec::new();
+                    let mut fields: Vec<(String, FieldTy, bool)> = Vec::new();
                     // Names seen so far (a set: duplicate detection is linear in the member count).
                     let mut seen: HashSet<&str> = HashSet::new();
                     for fd in &r.fields {
@@ -3842,7 +3867,11 @@ impl Analyzer {
                             self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
                         self.check_field_resource_position(&fty, "a record field type", fd.ty.span);
                         seen.insert(fd.name.name.as_str());
-                        fields.push((fd.name.name.to_string(), fty));
+                        fields.push((
+                            fd.name.name.to_string(),
+                            fty,
+                            fd.vis == pura_ast::Visibility::Private,
+                        ));
                     }
                     self.generic_records[gid as usize].set_fields(fields);
                 }
@@ -6886,6 +6915,7 @@ impl Analyzer {
             Expr::Apply {
                 id,
                 callee,
+                type_args,
                 args,
                 span,
             } => {
@@ -6899,11 +6929,19 @@ impl Analyzer {
                 {
                     let bt = self.infer_expr(base);
                     if self.coll_parts(bt).is_some() {
+                        if !type_args.is_empty() {
+                            return self.reject_member_type_args(bt, field, args);
+                        }
                         return self.infer_coll_method(*id, bt, field, args, *span);
                     }
                     // A method declared by the receiver's type, when the type has no field of that name.
-                    if let Some(t) = self.try_infer_method_call(*id, bt, field, args, *span) {
+                    if let Some(t) =
+                        self.try_infer_method_call(*id, bt, field, type_args, args, *span)
+                    {
                         return t;
+                    }
+                    if !type_args.is_empty() {
+                        return self.reject_member_type_args(bt, field, args);
                     }
                     let ct = self.infer_field(bt, field, *fspan);
                     self.model.expr_types.insert(callee.id(), ct);
@@ -6911,6 +6949,19 @@ impl Analyzer {
                     let t = self.infer_apply_typed(callee, ct, args, *span);
                     self.note_escapes(args, EscapeKind::PassedAsArgument);
                     return t;
+                }
+                // The parser attaches type arguments only to a method call (a field callee); a syntax tree built
+                // otherwise is rejected, never silently accepted.
+                if !type_args.is_empty() {
+                    for x in args {
+                        self.infer_expr(x);
+                    }
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        "type arguments are only allowed on a method call, `recv.name::<…>(…)`",
+                        *span,
+                    );
+                    return Ty::Error;
                 }
                 let t = self.infer_apply(callee, args, *span);
                 self.note_escapes(args, EscapeKind::PassedAsArgument);
@@ -6981,12 +7032,35 @@ impl Analyzer {
                 t
             }
             Expr::EnumCtor {
+                enum_name,
+                variant,
+                member_type_args,
+                args,
+                ..
+            } if !member_type_args.is_empty()
+                && self.assoc_member_of(enum_name, &variant.name).is_none() =>
+            {
+                for x in args.iter() {
+                    self.infer_expr(x);
+                }
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "`{}::{}` is not a generic associated function: it takes no type arguments of its own",
+                        enum_name.name, variant.name
+                    ),
+                    variant.span,
+                );
+                Ty::Error
+            }
+            Expr::EnumCtor {
                 id,
                 enum_name,
                 type_args,
                 variant,
                 args,
                 span,
+                ..
             } if self.coll_ctor_named(&enum_name.name).is_some() => {
                 let k = self
                     .coll_ctor_named(&enum_name.name)
@@ -6998,13 +7072,23 @@ impl Analyzer {
                 enum_name,
                 type_args,
                 variant,
+                member_type_args,
                 args,
                 span,
             } if self.assoc_member_of(enum_name, &variant.name).is_some() => {
                 let key = self
                     .assoc_member_of(enum_name, &variant.name)
                     .expect("checked by the guard");
-                self.infer_assoc_call(*id, key, enum_name, type_args, variant, args, *span)
+                self.infer_assoc_call(
+                    *id,
+                    key,
+                    enum_name,
+                    type_args,
+                    variant,
+                    member_type_args,
+                    args,
+                    *span,
+                )
             }
             Expr::EnumCtor {
                 enum_name,
@@ -7405,24 +7489,18 @@ impl Analyzer {
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
             if arg_tys.len() == open_payloads.len() {
-                for (pfty, (vty, vspan)) in open_payloads.iter().zip(arg_tys.iter()) {
-                    let FieldTy::Param(k) = pfty else { continue };
-                    match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(*vty),
-                        Some(prev) if prev != *vty && prev != Ty::Error && *vty != Ty::Error => {
-                            self.error(
-                                codes::GENERICS_SEMA_PENDING,
-                                format!(
-                                    "conflicting types for type parameter #{} of `{}`",
-                                    *k + 1,
-                                    enum_name.name
-                                ),
-                                *vspan,
-                            );
-                            inferred[*k as usize] = Some(Ty::Error);
-                        }
-                        _ => {}
-                    }
+                // Local structural inference over the payload types, within the work charged above.
+                let roots: Vec<InferRoot<'_>> = open_payloads
+                    .iter()
+                    .zip(arg_tys.iter())
+                    .map(|(declared, &(actual, span))| InferRoot {
+                        declared,
+                        actual,
+                        span,
+                    })
+                    .collect();
+                if !self.unify_structural(&roots, 0, &mut inferred, &enum_name.name, infer_cost) {
+                    return Ty::Error;
                 }
             }
             (0..nparams)
@@ -7581,6 +7659,12 @@ impl Analyzer {
             }
             return Ty::Error;
         };
+        // A record with a private field is constructed with a literal only in its own module. The values were
+        // inferred above (their own diagnostics stand); the shape is not checked against fields the module may not
+        // name.
+        if !self.check_construction_visible(RecordRef::Plain(idx), type_name) {
+            return Ty::Record(idx);
+        }
         // Every check below is linear in the literal and the declaration (no pairwise scan), and reports what a
         // pairwise scan reports, in the same order.
         //
@@ -7657,6 +7741,11 @@ impl Analyzer {
         span: Span,
     ) -> Ty {
         let gid = self.generic_record_index[&type_name.name];
+        // A record with a private field is constructed with a literal only in its own module (an O(1) check, before
+        // any inference work).
+        if !self.check_construction_visible(RecordRef::Generic(gid), type_name) {
+            return Ty::Error;
+        }
         // Bound the COMPLETE construction-inference operation against L8 **before** doing any of it,
         // including before cloning the declaration. The charge is the record's precomputed structural cost
         // (declared fields + their nested TypeExpr nodes + type parameters, read O(1) with no re-traversal)
@@ -7692,26 +7781,22 @@ impl Analyzer {
         // Concrete type arguments: turbofish when given, else inferred from the field values.
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
-            for (fname, fty) in def.fields() {
-                let FieldTy::Param(k) = fty else { continue };
-                if let Some(&(vty, vspan)) = value_index.get(fname.as_str()) {
-                    match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(vty),
-                        Some(prev) if prev != vty && prev != Ty::Error && vty != Ty::Error => {
-                            self.error(
-                                codes::GENERICS_SEMA_PENDING,
-                                format!(
-                                    "conflicting types for type parameter #{} of `{}`",
-                                    *k + 1,
-                                    type_name.name
-                                ),
-                                vspan,
-                            );
-                            inferred[*k as usize] = Some(Ty::Error);
-                        }
-                        _ => {}
-                    }
-                }
+            // Local structural inference over the declared field types (declaration order), within the work
+            // charged above.
+            let roots: Vec<InferRoot<'_>> = def
+                .fields()
+                .iter()
+                .filter_map(|(fname, declared)| {
+                    let &(actual, span) = value_index.get(fname.as_str())?;
+                    Some(InferRoot {
+                        declared,
+                        actual,
+                        span,
+                    })
+                })
+                .collect();
+            if !self.unify_structural(&roots, 0, &mut inferred, &type_name.name, infer_cost) {
+                return Ty::Error;
             }
             (0..nparams)
                 .map(|k| {
@@ -7903,6 +7988,85 @@ impl Analyzer {
         r.push(close);
     }
 
+    /// The module that declares record `r`, and the record's display name.
+    fn record_owner_and_name(&self, r: RecordRef) -> (u32, String) {
+        match r {
+            RecordRef::Plain(i) => (
+                self.record_owner[i as usize].0,
+                presented(&self.records[i as usize].name).into_owned(),
+            ),
+            RecordRef::Generic(g) => (
+                self.generic_record_owner[g as usize].0,
+                presented(&self.generic_records[g as usize].name).into_owned(),
+            ),
+        }
+    }
+
+    /// The display name of module `unit`.
+    fn unit_display_name(&self, unit: u32) -> String {
+        self.unit_names
+            .get(unit as usize)
+            .map_or_else(String::new, |m| presented(m).into_owned())
+    }
+
+    /// Whether the current module is module `unit`.
+    fn in_unit(&self, unit: u32) -> bool {
+        u32::try_from(self.cur_unit).ok() == Some(unit)
+    }
+
+    /// `E0043` unless the current module may name field `position` of record `r`: the field is public, or the current
+    /// module declares the record. Privacy belongs to the declaration, so a generic record's field is private under
+    /// every type argument. Every read and write of a field (`v.f`, `v.f = x`, `v.f(args)`) is typed by
+    /// [`Self::infer_field`], which calls this check.
+    fn check_field_visible(&mut self, r: RecordRef, position: usize, field: &Ident) -> bool {
+        let private = match r {
+            RecordRef::Plain(i) => self.records[i as usize].field_is_private(position),
+            RecordRef::Generic(g) => self.generic_records[g as usize].field_is_private(position),
+        };
+        let (owner, rname) = self.record_owner_and_name(r);
+        if !private || self.in_unit(owner) {
+            return true;
+        }
+        let module = self.unit_display_name(owner);
+        self.error(
+            modules::codes::PRIVATE_DECL,
+            format!(
+                "field `{}` of `{rname}` is private to module `{module}`",
+                field.name
+            ),
+            field.span,
+        );
+        false
+    }
+
+    /// `E0043` unless the current module may construct record `r` with a literal: the record has no private field, or
+    /// the current module declares it. Outside the declaring module such a record is built by a function of that
+    /// module (for example an associated function).
+    fn check_construction_visible(&mut self, r: RecordRef, type_name: &Ident) -> bool {
+        let first = match r {
+            RecordRef::Plain(i) => self.records[i as usize].first_private_field(),
+            RecordRef::Generic(g) => self.generic_records[g as usize].first_private_field(),
+        }
+        .map(str::to_string);
+        let Some(first) = first else {
+            return true;
+        };
+        let (owner, rname) = self.record_owner_and_name(r);
+        if self.in_unit(owner) {
+            return true;
+        }
+        let module = self.unit_display_name(owner);
+        self.error(
+            modules::codes::PRIVATE_DECL,
+            format!(
+                "cannot construct `{rname}` outside module `{module}`: its field `{first}` is private; \
+                 use a function of `{module}` such as an associated function"
+            ),
+            type_name.span,
+        );
+        false
+    }
+
     /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]): `base` must be
     /// a record (or generic instance) that declares `field`; the result is the field's type (substituted, for an
     /// instance).
@@ -7916,8 +8080,14 @@ impl Analyzer {
         match base_ty {
             Ty::Record(idx) => {
                 let def = &self.records[idx as usize];
-                match def.field_position(&field.name).map(|i| def.fields()[i].1) {
-                    Some(fty) => fty,
+                match def
+                    .field_position(&field.name)
+                    .map(|i| (i, def.fields()[i].1))
+                {
+                    Some((pos, fty)) => {
+                        self.check_field_visible(RecordRef::Plain(idx), pos, field);
+                        fty
+                    }
                     None => {
                         let rname = self.records[idx as usize].name.clone();
                         self.error(
@@ -7950,9 +8120,12 @@ impl Analyzer {
                 let def = &self.generic_records[r as usize];
                 let fty = def
                     .field_position(&field.name)
-                    .map(|i| def.fields()[i].1.clone());
+                    .map(|i| (i, def.fields()[i].1.clone()));
                 match fty {
-                    Some(ft) => self.subst_field(&ft, &inst.args, span),
+                    Some((pos, ft)) => {
+                        self.check_field_visible(RecordRef::Generic(r), pos, field);
+                        self.subst_field(&ft, &inst.args, span)
+                    }
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -7987,9 +8160,12 @@ impl Analyzer {
                 let def = &self.generic_records[r as usize];
                 let fty = def
                     .field_position(&field.name)
-                    .map(|i| def.fields()[i].1.clone());
+                    .map(|i| (i, def.fields()[i].1.clone()));
                 match fty {
-                    Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
+                    Some((pos, ft)) => {
+                        self.check_field_visible(RecordRef::Generic(r), pos, field);
+                        self.subst_field_open(&ft, &open.args, Span::point(0))
+                    }
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -9450,27 +9626,24 @@ impl Analyzer {
                 *slot = Some(t);
             }
             if arg_tys.len() == param_types.len() {
-                for (pty, &aty) in param_types.iter().zip(arg_tys.iter()) {
-                    let FieldTy::Param(k) = pty else { continue };
-                    if (*k as usize) < fixed.len() {
-                        continue;
-                    }
-                    match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(aty),
-                        Some(prev) if prev != aty && prev != Ty::Error && aty != Ty::Error => {
-                            self.error(
-                                codes::GENERICS_SEMA_PENDING,
-                                format!(
-                                    "conflicting types for type parameter #{} of `{}`",
-                                    *k + 1,
-                                    callee.name
-                                ),
-                                callee.span,
-                            );
-                            inferred[*k as usize] = Some(Ty::Error);
-                        }
-                        _ => {}
-                    }
+                // Local structural inference over the parameter types, within the work charged above.
+                let roots: Vec<InferRoot<'_>> = param_types
+                    .iter()
+                    .zip(arg_tys.iter())
+                    .map(|(declared, &actual)| InferRoot {
+                        declared,
+                        actual,
+                        span: callee.span,
+                    })
+                    .collect();
+                if !self.unify_structural(
+                    &roots,
+                    fixed.len(),
+                    &mut inferred,
+                    callee.name,
+                    infer_cost,
+                ) {
+                    return Ty::Error;
                 }
             }
             (0..nparams)
@@ -11068,16 +11241,30 @@ mod tests {
     }
 
     #[test]
-    fn generic_record_literal_inference_through_open_app_is_fail_closed() {
-        // Known limitation, explicit (never silently wrong): type-argument inference for a generic record
-        // literal matches only top-level `Param` fields, so a type argument that appears ONLY inside an
-        // open-application field (`Wrap<T> { inner: Box<T> }`) cannot be inferred — this is rejected with a
-        // controlled diagnostic directing the user to turbofish, consistent with generic-call inference.
+    fn generic_record_literal_inference_through_open_app_infers_the_nested_parameter() {
+        // Local structural inference: a type argument that appears only inside an open-application field
+        // (`Wrap<T> { inner: Box<T> }`) is inferred from the field value's type (`Box<Int>` gives `T = Int`). This
+        // replaces the earlier fail-closed rejection of the same literal, now that the nested position is matched.
+        ok(
+            "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+            fn f() { var w = Wrap { inner: Box { v: 7 } }\n let n: Int = w.inner.v }\nfn main() {}",
+        );
+        // The inferred instance is the concrete one: a use at another type is a mismatch.
         err_has(
             "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
-             fn f() { var w = Wrap { inner: Box { v: 7 } } }\nfn main() {}",
+             fn f() { var w = Wrap { inner: Box { v: 7 } }\n let b: Bool = w.inner.v }\nfn main() {}",
+            codes::ANNOTATION_MISMATCH,
+        );
+        // Two nested positions that disagree are a conflict, not a silent choice.
+        err_has(
+            "record Box<T> { v: T }\nrecord Two<T> { a: Box<T>, b: Box<T> }\n\
+             fn f() { var w = Two { a: Box { v: 7 }, b: Box { v: true } } }\nfn main() {}",
             codes::GENERICS_SEMA_PENDING,
         );
+        // Inside a generic body the nested position binds the body's own parameter (an open application, never a
+        // concrete instance).
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+            fn f<U>(b: Box<U>) -> Wrap<U> { return Wrap { inner: b } }\nfn main() {}");
     }
 
     // ---- Audit: all-primitive / Unit generic call is consistent at sema --------------------------------

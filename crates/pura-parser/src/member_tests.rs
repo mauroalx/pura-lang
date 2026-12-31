@@ -92,3 +92,51 @@ fn self_is_an_ordinary_name_outside_a_member() {
     let (_, diags) = parse("fn f(self: Int) -> Int {\n    let self2 = self\n    return self2\n}\n");
     assert!(diags.is_empty(), "{diags:?}");
 }
+
+#[test]
+fn priv_marks_a_field_only_when_a_field_name_follows_it() {
+    let src = "record P {\n    priv days: Int,\n    priv: Bool,\n    priv priv: String,\n}\n";
+    let (program, diags) = parse(src);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(
+        to_sexpr(&program),
+        "(program (record P (fields (priv days:Int) (priv:Bool) (priv priv:String))))"
+    );
+    // `priv` before a member function is not a field marker.
+    assert_eq!(
+        parse("record P {\n    x: Int,\n    priv fn f(self) {\n    }\n}\n").1,
+        ["syntax:S0022"]
+    );
+    // An enum has no field markers: `priv` is a variant name there, and a second name after it is an error.
+    assert!(!parse("enum E {\n    priv days\n}\n").1.is_empty());
+}
+
+#[test]
+fn member_calls_take_explicit_type_arguments_after_the_member_name() {
+    let src = "fn main() {\n    let a = b.m::<List<Int>>(1)?.n::<T, U>()\n    let c = Box::<Int>::wrap::<Bool>(1, true)\n    let d = Maker::none::<Int>()\n    let e = x.y < z\n}\n";
+    let (program, diags) = parse(src);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(
+        to_sexpr(&program),
+        "(program (fn main (params) (block \
+         (let a (apply (field (try (apply (field (name b) m) (type-args List<Int>) (int 1))) n) (type-args T, U))) \
+         (let c (enum-ctor Box::wrap (type-args Int) (member (type-args Bool)) (int 1) (bool true))) \
+         (let d (enum-ctor Maker::none (member (type-args Int)))) \
+         (let e (binary < (field (name x) y) (name z))))))"
+    );
+    // The call is required after member type arguments.
+    assert_eq!(
+        parse("fn main() {\n    let f = b.m::<Int>\n}\n")
+            .1
+            .first()
+            .map(String::as_str),
+        Some("syntax:S0003")
+    );
+    assert_eq!(
+        parse("fn main() {\n    let f = T::m::<Int>\n}\n")
+            .1
+            .first()
+            .map(String::as_str),
+        Some("syntax:S0003")
+    );
+}

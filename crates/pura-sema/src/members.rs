@@ -258,6 +258,7 @@ impl Analyzer {
         id: NodeId,
         recv_ty: Ty,
         field: &Ident,
+        type_args: &[pura_ast::TypeRef],
         args: &[Expr],
         span: Span,
     ) -> Option<Ty> {
@@ -318,12 +319,35 @@ impl Analyzer {
             field.span,
             Some(recv_ty),
             &recv_args,
-            &[],
+            type_args,
             args,
             span,
         );
         self.model.member_calls.insert(id);
         Some(ty)
+    }
+
+    /// `E0031` for type arguments written on a call `recv.name::<…>(…)` whose callee is not a generic method: a member
+    /// of a collection, or a field of function type. The arguments are still typed for their own diagnostics.
+    pub(crate) fn reject_member_type_args(
+        &mut self,
+        recv_ty: Ty,
+        field: &Ident,
+        args: &[Expr],
+    ) -> Ty {
+        for x in args {
+            self.infer_expr(x);
+        }
+        let shown = self.ty_display(recv_ty);
+        self.error(
+            codes::GENERICS_SEMA_PENDING,
+            format!(
+                "`{}` of `{shown}` takes no type arguments: only a generic method does",
+                field.name
+            ),
+            field.span,
+        );
+        Ty::Error
     }
 
     /// `E0062` for `recv.name` (no call) naming a method or associated function of the receiver's type, if the type
@@ -383,6 +407,7 @@ impl Analyzer {
         owner: &Ident,
         type_args: &[pura_ast::TypeRef],
         name: &Ident,
+        member_type_args: &[pura_ast::TypeRef],
         args: &[Expr],
         span: Span,
     ) -> Ty {
@@ -460,6 +485,23 @@ impl Analyzer {
                 return Ty::Error;
             }
         }
+        // A member's own type arguments are written after the owner's: when the owner is generic, its type arguments
+        // are written too (`Type::<A>::name::<B>(…)`), so no type argument is half given and half inferred.
+        if !member_type_args.is_empty() && entry.owner_params > 0 && type_args.is_empty() {
+            for x in args {
+                self.infer_expr(x);
+            }
+            self.error(
+                codes::GENERICS_SEMA_PENDING,
+                format!(
+                    "the type arguments of `{owner_name}` must be written with those of `{}`: \
+                     `{owner_name}::<…>::{}::<…>(…)`",
+                    name.name, name.name
+                ),
+                owner.span,
+            );
+            return Ty::Error;
+        }
         let display = member_display_name(&owner_name, &name.name);
         let ty = self.type_member_call(
             id,
@@ -468,7 +510,7 @@ impl Analyzer {
             name.span,
             None,
             &fixed,
-            &[],
+            member_type_args,
             args,
             span,
         );
@@ -494,6 +536,17 @@ impl Analyzer {
     ) -> Ty {
         let given = usize::from(recv_ty.is_some());
         match entry.target {
+            MemberTarget::Func(_) if !type_args.is_empty() => {
+                for x in args {
+                    self.infer_expr(x);
+                }
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!("`{name}` is not generic and takes no type arguments"),
+                    name_span,
+                );
+                Ty::Error
+            }
             MemberTarget::Func(fid) => {
                 let (params, ret) = {
                     let info = &self.model.functions[fid.0 as usize];

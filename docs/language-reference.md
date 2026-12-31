@@ -286,7 +286,8 @@ fn code(s: Status) -> Int {
   ```
 
 - **Printing:** `print` renders a record as `Type { field: value, … }` and an enum as `Type::Variant` or
-  `Type::Variant(p0, p1)`, recursively; nested strings are quoted.
+  `Type::Variant(p0, p1)`, recursively; nested strings are quoted. Private fields (§11.7) are currently printed
+  like the others (KL-MEM-02).
 
 ### 11.5 Limitations (Alpha; see [`known-limitations.md`](known-limitations.md))
 
@@ -336,6 +337,8 @@ record_decl = "record" IDENT [ generic_params ] "{" [ fields ] { member } "}" ;
 enum_decl   = "enum" IDENT [ generic_params ] "{" [ variants ] { member } "}" ;
 member      = [ "pub" ] "fn" IDENT [ generic_params ] "(" [ member_params ] ")" [ "->" type ] block ;
 member_params = "self" [ "," [ params ] ] | params ;
+method_call = postfix "." IDENT [ "::" type_args ] call_suffix ;
+assoc_call  = IDENT [ "::" type_args ] "::" IDENT [ "::" type_args ] call_suffix ;
 ```
 
 - A member whose first parameter is `self` (written without a type) is a **method**; any other member is an
@@ -351,9 +354,14 @@ member_params = "self" [ "," [ params ] ] | params ;
 - **Receivers are values.** A method works on a copy of a record or enum receiver; it cannot change the caller's
   binding (assigning to a field of `self` is `semantic:E0012`). Return a new value instead.
 - **Generic members.** The type parameters of a generic type are in scope in its members and, in a method call, come
-  from the receiver's type. A member may declare its own type parameters; they are inferred from arguments whose
-  parameter type is exactly the type parameter (as for generic functions, §12.2), otherwise the call is
-  `semantic:E0031`. On a path, `Box::<Int>::new(1)` gives the type's own type arguments.
+  from the receiver's type. A member may declare its own type parameters; they are inferred from the arguments as for
+  generic functions (§12.2), or written explicitly after the member name: `b.empty::<String>()`,
+  `Maker::none::<Int>()`. On a path, `Box::<Int>::new(1)` gives the type's own type arguments, and
+  `Box::<Int>::wrap::<Bool>(1, true)` gives both; when a generic type's member takes explicit type arguments, the
+  type's own are written too (`Box::wrap::<Bool>(…)` is `semantic:E0031`). Explicit type arguments are only for a
+  generic member and require the call (`b.empty::<Int>` alone is `syntax:S0003`); on a non-generic member, a
+  collection member, a field of function type or an enum variant they are `semantic:E0031`, as is a wrong number of
+  them. A type argument list closes with separate `>` tokens, so `b.empty::<List<Int>>()` needs no space.
 - **Visibility.** A member is private to its module unless declared `pub fn`. Using a private member from another
   module is `semantic:E0043`. A public member of a public type cannot expose a non-public type in its signature
   (`semantic:E0045`).
@@ -364,7 +372,45 @@ member_params = "self" [ "," [ params ] ] | params ;
   values. Calling a method through the type path (`Point::moved(p, 1, 0)`), an associated function on a value, or an
   unknown member of a type that declares members is `semantic:E0061`.
 - **Syntax errors** (`syntax:S0022`): a type written on `self`, `pub` before anything but `fn` in a type body, a field
-  or variant after a member.
+  or variant after a member, `priv` before a member function.
+
+### 11.7 Private fields (EXPERIMENTAL)
+
+A record field is public unless it is declared with the marker `priv`, which makes it **private to the module that
+declares the record**:
+
+```pura
+pub record Date {
+    priv days: Int,          // private to this module
+    label: String,           // public
+
+    pub fn new(days: Int, label: String) -> Date { return Date { days: days, label: label } }
+    pub fn day_count(self) -> Int { return self.days }   // a member cannot share a field's name
+}
+```
+
+```ebnf
+field = [ "priv" ] IDENT ":" type ;
+```
+
+- `priv` is a contextual marker, not a reserved word: it marks a field only when a field name follows it, so
+  `priv: Int` is a field named `priv` and `let priv = 1` is an ordinary binding.
+- **Access.** Only the declaring module may read a private field, write it (`d.days = 1`), or call it when it has a
+  function type (`h.run(1)`). In that module every function may, members and top-level functions alike. From another
+  module each of these is `semantic:E0043`; public fields of the same record stay usable.
+- **Construction.** A record literal of a type that has a private field may be written only in the declaring module;
+  elsewhere it is `semantic:E0043`, whichever fields it names. Other modules obtain such values from functions of the
+  declaring module, typically an associated function (`Date::new(…)`). A record without private fields is
+  constructed anywhere, as before.
+- **Patterns.** There are no record patterns; a binding pattern names the whole value, and a field access on it is
+  checked as above.
+- **Generics.** Privacy belongs to the declaration: a private field of `record Cell<T>` is private under every type
+  argument, including inside a generic function of another module.
+- **Signatures.** A private field may have a type that is not public; a public field of a public record still cannot
+  (`semantic:E0045`).
+- **Not a sandbox.** Privacy is a compile-time rule about which modules may *name* a field. It does not hide the
+  value: structural equality (§11.4) compares private fields too, `print` currently shows them (KL-MEM-02), and the
+  bytecode and the running program contain them. Enum payloads have no privacy.
 
 ## 12. Generics — minimal subset (Alpha A1.3)
 
@@ -403,12 +449,23 @@ exactly its declared bound.
 
 - **Type applications** name concrete instances: `Box<Int>`, `Pair<Int, Opt<Bool>>`.
 - **Type arguments** are inferred from the construction (`Box { v: 1 }`, `Opt::Some(3)`) or, for a generic
-  function, from the arguments passed for parameters whose declared type is a type parameter itself (`max(1, 2)`
-  with `fn max<T: Comparable>(a: T, b: T)`), or written explicitly with the turbofish: `max::<Int>(1, 2)`,
-  `Box::<Int> { v: 1 }`, `Opt::<Int>::None`. A parameter such as `p: Pair<A, B>` does not determine `A` and `B`:
-  such a call needs the turbofish (`semantic:E0031` otherwise). A nullary variant (or any constructor whose
-  payloads do not fix every type argument) takes the missing arguments from its expected type (§14.2) or needs the
-  turbofish when nothing else determines them.
+  function, from the arguments (`max(1, 2)` with `fn max<T: Comparable>(a: T, b: T)`), or written explicitly with
+  the turbofish: `max::<Int>(1, 2)`, `Box::<Int> { v: 1 }`, `Opt::<Int>::None`.
+- **Local structural inference.** Each argument's type is matched against the declared type of its position (a
+  parameter, field or payload type), descending into generic applications and function types with the same
+  constructor and arity: `p: Pair<A, B>` against `Pair<Int, Bool>` gives `A = Int` and `B = Bool`; `xs: List<T>`
+  against `List<String>` gives `T = String`; `f: fn(T) -> U` against `fn(String) -> Int` gives both. Positions are
+  matched left to right; the first binding of a parameter wins and a different later one is `semantic:E0031`
+  (“conflicting types for type parameter”). A mismatch of constructor or arity binds nothing; the argument is then
+  checked against the declared type with the parameters substituted (`semantic:E0009`). The inference is **local**:
+  it uses only the arguments of the call or construction, never how the result is used later, so a type parameter
+  that appears only in the result (`fn none<T>() -> List<T>`) needs the turbofish (`semantic:E0031`). A nullary
+  variant (or any constructor whose payloads do not fix every type argument) takes the missing arguments from its
+  expected type (§14.2) or needs the turbofish when nothing else determines them. Inferred type arguments are
+  checked against their bounds like explicit ones.
+- **Inference work is bounded.** Every inference is charged its declaration's structural size before it runs,
+  against a per-program inference work budget (2^20 units); a program that exhausts the budget is rejected with
+  `semantic:E0031`, never accepted with a partial inference.
 - Every type argument must satisfy the parameter's bound (`semantic:E0031` otherwise); the number of type
   arguments must match. The check applies wherever a type is written: in a generic function's parameter and return
   types (including inside function types such as `fn(Set<K>) -> Int`), it is made at the declaration, whether or not
@@ -443,9 +500,8 @@ exactly its declared bound.
 
 ### 12.4 Limitations
 
-No generic methods or classes, no default type arguments, no variance annotations, no hashing surface, no
-higher-kinded types, and no inference of a generic function's type arguments from structured parameter types
-(§12.2). The collection types `List`, `Map`, `Set` and `Weak` are described in §17; `using`
+No classes, no default type arguments, no variance annotations, no hashing surface, no higher-kinded types, and no
+inference from how a result is used (§12.2). Generic members are described in §11.6. The collection types `List`, `Map`, `Set` and `Weak` are described in §17; `using`
 and `defer` are described in §15; function values, closures and indirect calls are described in §13, optional and fallible values and
 the `?` operator in §14. A runnable example is
 [`examples/generics.pr`](../examples/generics.pr). See [`known-limitations.md`](known-limitations.md)

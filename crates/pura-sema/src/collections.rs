@@ -1005,12 +1005,17 @@ impl Analyzer {
 
     /// The iteration of a `for` header: its kind, whether it is a view call, and the binding types.
     fn for_iterable(&mut self, f: &ForStmt) -> (Option<IterKind>, bool, Option<Vec<Ty>>) {
+        // A view call with explicit type arguments is not a view: it is typed (and rejected) as an ordinary call.
         if let Expr::Apply {
-            callee, args, span, ..
+            callee,
+            type_args,
+            args,
+            span,
+            ..
         } = &f.iterable
         {
             if let Expr::Field { base, field, .. } = &**callee {
-                if VIEWS.contains(&field.name.as_str()) {
+                if type_args.is_empty() && VIEWS.contains(&field.name.as_str()) {
                     let bt = self.infer_expr(base);
                     if bt == Ty::Error {
                         for x in args.iter() {

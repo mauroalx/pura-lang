@@ -79,9 +79,13 @@ fn check_expr(e: &Expr) {
             args.iter().for_each(check_expr);
         }
         Expr::EnumCtor {
-            type_args, args, ..
+            type_args,
+            member_type_args,
+            args,
+            ..
         } => {
             type_args.iter().for_each(check_type);
+            member_type_args.iter().for_each(check_type);
             args.iter().for_each(check_expr);
         }
         Expr::RecordLit { fields, .. } => {
@@ -100,8 +104,14 @@ fn check_expr(e: &Expr) {
                 }
             }
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
             check_expr(callee);
+            type_args.iter().for_each(check_type);
             exact("applied arguments", args, args.capacity());
             args.iter().for_each(check_expr);
         }

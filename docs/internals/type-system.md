@@ -37,6 +37,17 @@ return annotation means `Unit`.
 Inference is local (no Hindley–Milner, no cross-statement unification): each expression's type is
 computed bottom-up from its operands and recorded in `SemanticModel.expr_types`.
 
+The type arguments of a generic call, record literal or enum constructor written without them are inferred by
+**local structural inference** (`pura-sema/src/unify.rs`): each argument's already inferred type is matched against
+the open declared type of its position (`FieldTy`), descending into applications and function types of the same
+constructor and arity; a `Param(k)` position binds parameter `k` or compares with its first binding (a different one
+is `E0031`). The walk is iterative (explicit stack), left to right and pre-order, and never iterates a hash map, so its
+result and diagnostics are deterministic. It is driven by the declared types only, so it takes at most one step per
+node of them: the declaration's precomputed structural cost, which counts those nodes, is charged to the aggregate
+inference budget (`max_inference_work`) **before** the walk, and the walk receives the charged amount as its allowance,
+counts its steps and fails closed (`E0031`) if they would exceed it. An exhausted budget is never a successful
+inference.
+
 ## Names, scopes, mutability (MILESTONE_0 §5)
 
 - `let` (immutable) / `var` (mutable) / `const` (compile-time constant expression) / parameter

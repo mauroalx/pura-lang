@@ -183,7 +183,8 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
-/// Visibility of a top-level declaration (A4): module-private unless marked `pub`.
+/// Visibility of a declaration: a top-level declaration or member is module-private unless marked `pub` (A4); a record
+/// field is public unless marked with the contextual `priv`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Visibility {
     Private,
@@ -267,6 +268,9 @@ pub struct RecordDecl {
 pub struct FieldDecl {
     pub name: Ident,
     pub ty: TypeRef,
+    /// `Public` unless the field is declared with the contextual marker `priv`, which makes it private to the module
+    /// that declares the record: only that module may name the field or construct the record with a literal.
+    pub vis: Visibility,
     pub span: Span,
 }
 
@@ -554,6 +558,9 @@ pub enum Expr {
     Apply {
         id: NodeId,
         callee: Box<Expr>,
+        /// Explicit type arguments of a method call `recv.name::<T, …>(args)`: the method's own type parameters.
+        /// Empty for every other call (and for a method call that infers them).
+        type_args: Box<[TypeRef]>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -589,6 +596,9 @@ pub enum Expr {
         /// Turbofish type arguments `EnumName::<…>::Variant(args)` (A1.3). Empty ⇒ inferred / non-generic.
         type_args: Box<[TypeRef]>,
         variant: Box<Ident>,
+        /// Explicit type arguments of an associated-function call `Type::name::<T, …>(args)`: the function's own type
+        /// parameters. Empty for an enum constructor (a variant has no type parameters of its own).
+        member_type_args: Box<[TypeRef]>,
         args: Box<[Expr]>,
         span: Span,
     },
@@ -1074,7 +1084,12 @@ fn item_sexpr(item: &Item, s: &mut String) {
             s.push_str(&generics_sexpr(&r.generic_params));
             s.push_str(" (fields");
             for fd in &r.fields {
-                s.push_str(&format!(" ({}:{})", fd.name.name, fd.ty.render()));
+                let marker = if fd.vis == Visibility::Private {
+                    "priv "
+                } else {
+                    ""
+                };
+                s.push_str(&format!(" ({marker}{}:{})", fd.name.name, fd.ty.render()));
             }
             s.push(')');
             members_sexpr(&r.members, s);
@@ -1369,9 +1384,15 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             expr_sexpr(index, s);
             s.push(')');
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
             s.push_str("(apply ");
             expr_sexpr(callee, s);
+            s.push_str(&type_args_sexpr(type_args));
             for a in args {
                 s.push(' ');
                 expr_sexpr(a, s);
@@ -1404,11 +1425,17 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             enum_name,
             type_args,
             variant,
+            member_type_args,
             args,
             ..
         } => {
             s.push_str(&format!("(enum-ctor {}::{}", enum_name.name, variant.name));
             s.push_str(&type_args_sexpr(type_args));
+            if !member_type_args.is_empty() {
+                s.push_str(" (member");
+                s.push_str(&type_args_sexpr(member_type_args));
+                s.push(')');
+            }
             for a in args {
                 s.push(' ');
                 expr_sexpr(a, s);

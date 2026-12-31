@@ -27,6 +27,26 @@
   values: `self` is immutable and a method cannot change the caller's binding. New syntax error `syntax:S0022` for a
   malformed member declaration. No bytecode or VM change: programs without members compile to the same bytecode as
   before. See the language reference §11.6.
+- **Explicit type arguments on member calls:** `recv.name::<T>(…)` gives a generic method its own type arguments,
+  `Type::name::<T>(…)` an associated function's, and `Type::<A>::name::<B>(…)` both. The call is required
+  (`syntax:S0003` otherwise); on a non-generic member, a collection member, a field of function type or an enum variant
+  they are `semantic:E0031`. Nested lists close with separate `>` tokens (`b.m::<List<Int>>()`). No bytecode change.
+- **Private record fields (`priv`):** a field declared `priv days: Int` can be read, written and called, and a record
+  literal of its type written, only in the module that declares the record; elsewhere each is `semantic:E0043`, and
+  values come from the module's functions. `priv` is a contextual marker, not a reserved word. Privacy belongs to the
+  declaration (independent of type arguments); a private field may have a non-public type. It is a compile-time
+  access rule, not a sandbox: equality compares private fields and `print` still shows them (known limitation
+  KL-MEM-02). See the language reference §11.7.
+
+### Changed (type-argument inference)
+
+- **Local structural inference:** generic calls, record literals and enum constructors now infer type arguments from
+  arguments of structured types — through generic applications, collections and function types (`size(xs)` with
+  `fn size<T>(xs: List<T>)`, `swap(p)` with `p: Pair<Int, Bool>`, `apply(f, x)` with `f: fn(T) -> U`) — where an
+  explicit type argument list was needed before. Programs accepted before infer the same type arguments and compile
+  to the same bytecode. A parameter bound to two different types by nested positions is reported as a conflict
+  (`semantic:E0031`); the inference never uses how a result is used. The inference is charged to the existing
+  inference work budget before it runs and fails closed when the budget is exhausted.
 
 ### Fixed (generic function signatures)
 

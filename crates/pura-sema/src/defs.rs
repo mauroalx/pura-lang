@@ -43,6 +43,10 @@ pub struct RecordDef {
     pub name: String,
     fields: Vec<(String, Ty)>,
     field_index: MemberIndex,
+    /// Per field, in declaration order: whether it is private to the declaring module (`priv`).
+    private: Box<[bool]>,
+    /// The position of the first private field (computed with `private`, so a construction check is O(1)).
+    first_private: Option<usize>,
 }
 
 impl RecordDef {
@@ -52,6 +56,8 @@ impl RecordDef {
             name,
             fields: Vec::new(),
             field_index: MemberIndex::default(),
+            private: Box::default(),
+            first_private: None,
         }
     }
 
@@ -68,9 +74,27 @@ impl RecordDef {
             .position(&self.fields, |f| f.0.as_str(), name)
     }
 
-    pub(crate) fn set_fields(&mut self, fields: Vec<(String, Ty)>) {
+    /// Whether the field at `position` is private to the declaring module.
+    #[must_use]
+    pub fn field_is_private(&self, position: usize) -> bool {
+        self.private.get(position).copied().unwrap_or(false)
+    }
+
+    /// The first private field, in declaration order, if the record has one.
+    #[must_use]
+    pub fn first_private_field(&self) -> Option<&str> {
+        Some(self.fields.get(self.first_private?)?.0.as_str())
+    }
+
+    /// Sets the fields as `(name, type, private)` triples; the field index and the privacy flags are rebuilt from
+    /// the same list, so they always describe the fields.
+    pub(crate) fn set_fields(&mut self, fields: Vec<(String, Ty, bool)>) {
+        let (fields, private): (Vec<(String, Ty)>, Vec<bool>) =
+            fields.into_iter().map(|(n, t, p)| ((n, t), p)).unzip();
         self.field_index = MemberIndex::new(&fields, |f| f.0.as_str());
         self.fields = fields;
+        self.first_private = private.iter().position(|&p| p);
+        self.private = private.into_boxed_slice();
     }
 }
 
@@ -121,6 +145,10 @@ pub struct GenericRecordDef {
     pub params: Vec<crate::identity::CapabilitySet>,
     fields: Vec<(String, FieldTy)>,
     field_index: MemberIndex,
+    /// Per field, in declaration order: whether it is private to the declaring module (`priv`).
+    private: Box<[bool]>,
+    /// The position of the first private field (computed with `private`, so a construction check is O(1)).
+    first_private: Option<usize>,
 }
 
 impl GenericRecordDef {
@@ -131,6 +159,8 @@ impl GenericRecordDef {
             params,
             fields: Vec::new(),
             field_index: MemberIndex::default(),
+            private: Box::default(),
+            first_private: None,
         }
     }
 
@@ -147,9 +177,27 @@ impl GenericRecordDef {
             .position(&self.fields, |f| f.0.as_str(), name)
     }
 
-    pub(crate) fn set_fields(&mut self, fields: Vec<(String, FieldTy)>) {
+    /// Whether the field at `position` is private to the declaring module.
+    #[must_use]
+    pub fn field_is_private(&self, position: usize) -> bool {
+        self.private.get(position).copied().unwrap_or(false)
+    }
+
+    /// The first private field, in declaration order, if the record has one.
+    #[must_use]
+    pub fn first_private_field(&self) -> Option<&str> {
+        Some(self.fields.get(self.first_private?)?.0.as_str())
+    }
+
+    /// Sets the fields as `(name, type, private)` triples; the field index and the privacy flags are rebuilt from
+    /// the same list, so they always describe the fields.
+    pub(crate) fn set_fields(&mut self, fields: Vec<(String, FieldTy, bool)>) {
+        let (fields, private): (Vec<(String, FieldTy)>, Vec<bool>) =
+            fields.into_iter().map(|(n, t, p)| ((n, t), p)).unzip();
         self.field_index = MemberIndex::new(&fields, |f| f.0.as_str());
         self.fields = fields;
+        self.first_private = private.iter().position(|&p| p);
+        self.private = private.into_boxed_slice();
     }
 }
 

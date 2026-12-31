@@ -2751,6 +2751,7 @@ impl<'a> Lowerer<'a> {
                 callee,
                 args,
                 span,
+                ..
             } if self.model.coll_op(*id).is_some() => {
                 let op = self.model.coll_op(*id)?;
                 let Expr::Field { base, .. } = &**callee else {
@@ -2843,6 +2844,7 @@ impl<'a> Lowerer<'a> {
                 callee,
                 args,
                 span,
+                ..
             } if self.model.is_member_call(*id) => {
                 // A user-declared method: a direct call whose first argument is the receiver, evaluated once,
                 // before the arguments.
@@ -2856,6 +2858,7 @@ impl<'a> Lowerer<'a> {
                 callee,
                 args,
                 span,
+                ..
             } => {
                 // The callee expression is evaluated first, then the arguments, left to right.
                 let callee_reg = self.lower_expr(callee)?;
