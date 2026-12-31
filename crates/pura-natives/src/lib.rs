@@ -323,6 +323,10 @@ ordered_enum! {
         /// The test-only natives of the conformance suite whose implementation is provided by injected kernels
         /// outside the VM (not a standard library).
         TestKernels,
+        /// The test-only kernel natives that produce and consume an opaque value type with a binary representation
+        /// and return a composite result (not a standard library). Selected only by
+        /// [`Catalog::CONFORMANCE_WITH_KERNEL_VALUES`]: the conformance language catalog does not have them.
+        TestKernelValues,
         /// The test-only natives of the conformance suite that demonstrate composite native signatures (not a
         /// standard library).
         TestShapes,
@@ -345,7 +349,7 @@ impl Group {
             | Group::TestResources
             | Group::TestShapes
             | Group::Collections => Provider::Vm,
-            Group::TestKernels => Provider::Kernel,
+            Group::TestKernels | Group::TestKernelValues => Provider::Kernel,
         }
     }
 }
@@ -473,7 +477,20 @@ ordered_enum! {
         TestPath,
         /// A test tag: a text with no capability at all.
         TestTag,
+        /// A test blob: a byte string (not a text) with equality, built and read only by kernels.
+        TestBlob,
     }
+}
+
+/// How the values of an opaque value type are represented: part of the type's contract, so every value of the type has
+/// this representation (a native can build and read a value of the type only in it).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ValueRepr {
+    /// A text (valid UTF-8).
+    Text,
+    /// A byte string (any bytes). A type with this representation cannot declare [`Caps::PRINT`] (no printed form is
+    /// defined for bytes).
+    Bytes,
 }
 
 /// The definition of one opaque value type.
@@ -485,6 +502,8 @@ pub struct ValueTypeDef {
     pub group: Group,
     /// The declared capabilities (the only ones the type has).
     pub caps: Caps,
+    /// The representation of every value of the type.
+    pub repr: ValueRepr,
     /// The version of the type's contract (see [`NativeDef::contract_version`]); with the name, the type's identity.
     pub contract_version: u16,
 }
@@ -498,12 +517,21 @@ impl ValueType {
                 name: "TestPath",
                 group: Group::TestShapes,
                 caps: Caps::EQ.with(Caps::PRINT),
+                repr: ValueRepr::Text,
                 contract_version: 1,
             },
             ValueType::TestTag => ValueTypeDef {
                 name: "TestTag",
                 group: Group::TestShapes,
                 caps: Caps::NONE,
+                repr: ValueRepr::Text,
+                contract_version: 1,
+            },
+            ValueType::TestBlob => ValueTypeDef {
+                name: "TestBlob",
+                group: Group::TestKernelValues,
+                caps: Caps::EQ,
+                repr: ValueRepr::Bytes,
                 contract_version: 1,
             },
         }
@@ -581,6 +609,7 @@ const fn leaf(l: Leaf) -> Shape {
 const FILE: Shape = leaf(Leaf::Handle(HandleType::TestFile));
 const PATH: Shape = leaf(Leaf::Value(ValueType::TestPath));
 const TAG: Shape = leaf(Leaf::Value(ValueType::TestTag));
+const BLOB: Shape = leaf(Leaf::Value(ValueType::TestBlob));
 const LOCK: Shape = leaf(Leaf::Handle(HandleType::TestLock));
 
 /// Type parameters: one unbounded (`List<T>`), one hashable (`Set<T>`), a hashable key and a value (`Map<K, V>`).
@@ -604,6 +633,7 @@ const OPTION_T1: Shape = Shape::Option(&T1);
 const LIST_STR: Shape = Shape::Coll(Coll::List, &[STR]);
 const OPTION_STR: Shape = Shape::Option(&STR);
 const LIST_PATH: Shape = Shape::Coll(Coll::List, &[PATH]);
+const LIST_BLOB: Shape = Shape::Coll(Coll::List, &[BLOB]);
 
 natives! {
     // `print(...)`: any number of printable arguments.
@@ -643,6 +673,13 @@ natives! {
     // A kernel implemented outside the VM and injected by the host: the ASCII upper case of a text.
     TestKernelUpper: TestKernels, Leaf, function("test_kernel_upper"),
         plain(&[STR], STR);
+
+    // Kernels over an opaque value type with a binary representation: the blobs of the comma-separated fields of a
+    // text (`Err` when a field is empty), and the text a blob encodes.
+    TestBlobPack: TestKernelValues, Leaf, function("test_blob_pack"),
+        typed(&[], &[STR], Shape::Result(&LIST_BLOB, &ERROR));
+    TestBlobUnpack: TestKernelValues, Leaf, function("test_blob_unpack"),
+        plain(&[BLOB], STR);
 
     // `String -> List<String>`: the parts of a comma-separated text.
     TestSplit: TestShapes, Leaf, function("test_split"),
@@ -812,6 +849,12 @@ impl Catalog {
     /// kernels (see [`Provider::Kernel`]).
     pub const CONFORMANCE_WITH_KERNELS: Catalog = Catalog {
         groups: Catalog::CONFORMANCE.groups | Group::TestKernels.bit(),
+    };
+    /// [`CONFORMANCE_WITH_KERNELS`](Catalog::CONFORMANCE_WITH_KERNELS) and the test-only kernel natives over an opaque
+    /// value type with a binary representation ([`Group::TestKernelValues`]). A test catalog only: neither `pura run`
+    /// nor the conformance language catalog selects it, so the native indices of those catalogs are unaffected.
+    pub const CONFORMANCE_WITH_KERNEL_VALUES: Catalog = Catalog {
+        groups: Catalog::CONFORMANCE_WITH_KERNELS.groups | Group::TestKernelValues.bit(),
     };
 
     /// The language catalog a program is analysed and compiled against: [`STANDARD`](Catalog::STANDARD), or
@@ -1273,17 +1316,17 @@ const fn is_owner_leaf(s: &Shape, owner: Owner) -> bool {
     }
 }
 
-/// Whether a shape mentions a catalog type (a handle type or an opaque value type) at any depth.
-const fn shape_has_catalog_type(s: &Shape) -> bool {
+/// Whether a shape mentions a resource handle type at any depth.
+const fn shape_has_handle(s: &Shape) -> bool {
     match s {
-        Shape::Leaf(Leaf::Handle(_) | Leaf::Value(_)) => true,
+        Shape::Leaf(Leaf::Handle(_)) => true,
         Shape::Leaf(_) | Shape::Param(_) => false,
-        Shape::Option(x) => shape_has_catalog_type(x),
-        Shape::Result(a, b) => shape_has_catalog_type(a) || shape_has_catalog_type(b),
+        Shape::Option(x) => shape_has_handle(x),
+        Shape::Result(a, b) => shape_has_handle(a) || shape_has_handle(b),
         Shape::Coll(_, args) => {
             let mut i = 0;
             while i < args.len() {
-                if shape_has_catalog_type(&args[i]) {
+                if shape_has_handle(&args[i]) {
                     return true;
                 }
                 i += 1;
@@ -1291,6 +1334,15 @@ const fn shape_has_catalog_type(s: &Shape) -> bool {
             false
         }
     }
+}
+
+/// Whether a kernel native may take a parameter of shape `s`: a leaf the kernel interface reads (`Int`, `Float`, `Bool`,
+/// `String`, or an opaque value type).
+const fn kernel_param_ok(s: &Shape) -> bool {
+    matches!(
+        s,
+        Shape::Leaf(Leaf::Int | Leaf::Float | Leaf::Bool | Leaf::Str | Leaf::Value(_))
+    )
 }
 
 const fn is_handle(s: &Shape, h: HandleType) -> bool {
@@ -1311,17 +1363,18 @@ const _: () = {
         }
         // Evaluated here for every native, so it cannot fail when the program runs.
         let _ = Native::ALL[i].arity();
-        // A kernel native is a leaf over the language's own types: no resource handle and no opaque value type (the
-        // kernel interface constructs neither).
+        // A kernel native is a leaf: no resource handle anywhere in its signature (resources need the resource table
+        // and platform services, which the kernel interface does not give), parameters the kernel interface can read
+        // (a scalar, a string or an opaque value), and no extra arguments.
         if matches!(d.group.provider(), Provider::Kernel) {
             assert!(matches!(d.class, Class::Leaf));
             assert!(d.signature.rest.is_none());
             let mut p = 0;
             while p < d.signature.params.len() {
-                assert!(!shape_has_catalog_type(&d.signature.params[p]));
+                assert!(kernel_param_ok(&d.signature.params[p]));
                 p += 1;
             }
-            assert!(!shape_has_catalog_type(&d.signature.ret));
+            assert!(!shape_has_handle(&d.signature.ret));
         }
         // Contract versions start at 1 (0 is never a catalog version).
         assert!(d.contract_version >= 1);
@@ -1444,6 +1497,8 @@ const _: () = {
         let def = ty.def();
         assert!(def.contract_version >= 1);
         assert!(value_caps_ok(def.caps));
+        // Only a text has a printed form.
+        assert!(!def.caps.contains(Caps::PRINT) || matches!(def.repr, ValueRepr::Text));
         let mut o = 0;
         while o < v {
             assert!(!str_eq(ValueType::ALL[o].def().name, def.name));

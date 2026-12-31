@@ -59,6 +59,8 @@ mod integrated_call_tests;
 #[cfg(test)]
 mod kernel_tests;
 #[cfg(test)]
+mod kernel_value_tests;
+#[cfg(test)]
 mod list_push_key_tests;
 #[cfg(test)]
 mod loop_latch_tests;

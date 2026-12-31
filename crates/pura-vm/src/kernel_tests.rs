@@ -52,11 +52,14 @@ fn a_host_missing_a_required_kernel_is_refused_when_it_is_built() {
             native: "test_kernel_upper"
         })
     );
-    let r = std::panic::catch_unwind(|| NativeHost::of_catalog(cat));
-    assert!(
-        r.is_err(),
-        "of_catalog refuses a catalog that needs kernels"
+    // The kernel-less constructor refuses the catalog with the same controlled error (no panic, no host).
+    assert_eq!(
+        NativeHost::of_catalog(cat).map(|_| ()),
+        Err(HostError::NoKernels {
+            native: "test_kernel_upper"
+        })
     );
+    assert!(NativeHost::of_catalog(Catalog::language(false)).is_ok());
     // The same catalog with the kernels, and the language catalog without any, build.
     assert!(NativeHost::with_services(
         cat,

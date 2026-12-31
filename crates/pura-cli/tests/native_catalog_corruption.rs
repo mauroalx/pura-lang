@@ -143,7 +143,7 @@ const HOSTS: [Catalog; 4] = [
 #[test]
 fn the_rebuilt_registry_of_a_catalog_runs_on_its_host() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         let (r, h) = rows(host.registry_ref());
         let same = registry(r, h);
         assert_eq!(&same, host.registry_ref());
@@ -154,7 +154,7 @@ fn the_rebuilt_registry_of_a_catalog_runs_on_its_host() {
 #[test]
 fn a_missing_entry_is_refused() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         // The last native removed (the limit minus one), and the first.
         let (mut r, h) = rows(host.registry_ref());
         r.pop();
@@ -175,7 +175,7 @@ fn a_missing_entry_is_refused() {
 #[test]
 fn a_duplicated_entry_is_refused() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         // The last native listed twice (the limit plus one), and the first native listed twice: an identity repeated,
         // which the verifier's catalog check refuses before any module is examined.
         let (mut r, h) = rows(host.registry_ref());
@@ -209,7 +209,7 @@ fn a_duplicated_entry_is_refused() {
 #[test]
 fn reordered_entries_of_different_contracts_are_refused() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         let (mut r, h) = rows(host.registry_ref());
         r.swap(at(c, Native::Error), at(c, Native::ErrorMessage));
         assert_eq!(
@@ -220,7 +220,7 @@ fn reordered_entries_of_different_contracts_are_refused() {
     }
     // Two collection natives of different parametric signatures.
     let c = Catalog::language(false);
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let (mut r, h) = rows(host.registry_ref());
     r.swap(at(c, Native::ListPush), at(c, Native::ListGet));
     assert_eq!(
@@ -235,7 +235,7 @@ fn reordered_entries_of_different_contracts_are_refused() {
 fn a_wrong_signature_of_the_same_shape_is_refused() {
     use pura_bytecode::{CapabilityBits, NTy, NativeRet};
     let c = Catalog::CONFORMANCE.with_collections();
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let altered = |f: &dyn Fn(&mut Vec<Row>, &mut Vec<HandleTypeSig>)| {
         let (mut r, mut h) = rows(host.registry_ref());
         f(&mut r, &mut h);
@@ -305,7 +305,7 @@ fn a_wrong_signature_of_the_same_shape_is_refused() {
 #[test]
 fn a_wrong_handle_type_is_refused() {
     let c = Catalog::CONFORMANCE;
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let (r, mut h) = rows(host.registry_ref());
     h[1].fallible = true;
     assert!(matches!(
@@ -329,7 +329,7 @@ fn a_wrong_handle_type_is_refused() {
 fn a_module_verified_for_another_catalog_is_refused() {
     for a in HOSTS {
         for b in HOSTS {
-            let host = NativeHost::of_catalog(b);
+            let host = NativeHost::of_catalog(b).expect("a catalog without kernels");
             let reg = NativeRegistry::of_catalog(a);
             let expected = if a == b {
                 Ok(())
@@ -348,7 +348,7 @@ fn a_module_verified_for_another_catalog_is_refused() {
 #[test]
 fn natives_of_one_contract_exchanged_are_refused_by_identity() {
     let c = Catalog::language(false);
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     for (x, y) in [
         (Native::SetInsert, Native::SetRemove),
         (Native::SetRemove, Native::SetContains),

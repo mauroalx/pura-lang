@@ -2238,6 +2238,8 @@ impl ExecState {
                 v.release(&mut self.heap);
             }
         }
+        // A reservation outstanding at the end of the run is a broken contract of trusted code: fail closed.
+        self.heap.latch_if_reservations_outstanding();
         #[cfg(test)]
         crate::exec::test_hooks::LAST_LIVE.with(|l| l.set(Some(self.heap.live())));
         #[cfg(test)]

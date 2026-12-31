@@ -107,14 +107,22 @@ impl OpaqueTy {
     pub(crate) const fn declares(self, c: pura_natives::Caps) -> bool {
         self.key.def().caps.contains(c)
     }
+
+    /// The representation every value of the type has (its catalog definition).
+    pub(crate) const fn repr(self) -> pura_natives::ValueRepr {
+        self.key.def().repr
+    }
 }
 
-/// The payload of an opaque value: a closed set of representations (no type-erased payload), chosen by the native
-/// that builds the value. The value's type is the object's `ty`, never inferred from the payload.
+/// The payload of an opaque value: a closed set of representations (no type-erased payload). The representation is
+/// the one the value's type declares (`OpaqueTy::repr`): the typed constructors refuse any other, so every value of a
+/// type has the same representation. The value's type is the object's `ty`, never inferred from the payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OpaquePayload {
-    /// A text.
+    /// A text (`ValueRepr::Text`).
     Text(Rc<str>),
+    /// A byte string (`ValueRepr::Bytes`).
+    Bytes(Rc<[u8]>),
 }
 
 impl OpaquePayload {
@@ -122,6 +130,23 @@ impl OpaquePayload {
     pub(crate) fn bytes(&self) -> u64 {
         match self {
             OpaquePayload::Text(s) => s.len() as u64,
+            OpaquePayload::Bytes(b) => b.len() as u64,
+        }
+    }
+
+    /// The representation of the payload.
+    pub(crate) fn repr(&self) -> pura_natives::ValueRepr {
+        match self {
+            OpaquePayload::Text(_) => pura_natives::ValueRepr::Text,
+            OpaquePayload::Bytes(_) => pura_natives::ValueRepr::Bytes,
+        }
+    }
+
+    /// The payload's bytes (a text's UTF-8 encoding).
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            OpaquePayload::Text(s) => s.as_bytes(),
+            OpaquePayload::Bytes(b) => b,
         }
     }
 }
@@ -719,7 +744,8 @@ fn eq_pair<'h>(
                 Ok(s == t)
             }
             // Opaque values (declared `Equatable`, checked statically): equal when of the same type with equal
-            // payloads; a text payload is charged like a string.
+            // payloads, compared byte by byte and charged like a string (a type has one representation, so equal
+            // types have payloads of the same kind).
             (
                 HObj::Opaque {
                     ty: ta,
@@ -730,9 +756,9 @@ fn eq_pair<'h>(
                     payload: pb,
                 },
             ) => {
-                let (OpaquePayload::Text(s), OpaquePayload::Text(t)) = (pa, pb);
+                let (s, t) = (pa.as_bytes(), pb.as_bytes());
                 budget.charge(s.len().min(t.len()) as u64)?;
-                Ok(ta == tb && s == t)
+                Ok(ta == tb && pa.repr() == pb.repr() && s == t)
             }
             (
                 HObj::Comp {

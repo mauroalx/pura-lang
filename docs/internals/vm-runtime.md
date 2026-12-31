@@ -460,20 +460,69 @@ fields, closure captures, error secondaries and weight, the print budget) — se
 implemented outside the VM: the host injects a kernel set (`pura_vm::kernel::StdKernels`) when it builds its native host
 (`NativeHost::with_services(catalog, HostServices { kernels, platform })`), and every kernel native of the catalog is
 resolved to a plain function then, once. A catalog with kernel natives and no kernel set, or a set that lacks one of them,
-is refused there (`HostError`), before any module is verified or run; `NativeHost::of_catalog` panics for such a catalog.
-A kernel native is a `Leaf` over the language's own types (catalog assertions: no handle or opaque type in its signature),
-and it receives a `KernelCtx` and nothing else: typed argument reads (`arg_str`, `arg_int`, …) and typed construction of its
-result (`ret_int`, …, or `admit_str`, a string under scoped admission). The context is sealed — no public constructor, no
-heap, frame, register, value, output sink, resource table or platform service — and so are the proof of an installed
-result (`KernelValue`) and the failure type (`KernelError`). A kernel's result never leaves the VM: finishing installs it
-in the call; a kernel that returns without installing one, installs two, installs one of another type than declared, or
-fails after installing is refused (`NativeReturnContract`, or its own failure), and what it built is released. The VM checks
-the returned value against the declared type again, as for every native. The call goes through the host's ordinary native
+is refused there (`HostError`), before any module is verified or run; `NativeHost::of_catalog`, the constructor without
+injected services, returns the same `HostError::NoKernels` for such a catalog (no host is built, nothing panics).
+A kernel native is a `Leaf` (catalog assertions: no resource handle anywhere in its signature, no extra arguments, and
+parameters the kernel interface can read: `Int`, `Float`, `Bool`, `String` or an opaque value type). It receives a
+`KernelCtx` and nothing else: typed argument reads (`arg_str`, `arg_int`, …, and `arg_bytes(i, ty)`, the shared bytes of an
+opaque value of value type `ty`) and typed construction of its result (`ret_int`, …; `admit_str`, a string under scoped
+admission; `ok_list(ty, len, work)`, an `Ok(list)` of opaque values of type `ty` whose wrapper and list storage are
+admitted when it opens and each element when it is pushed, through a buffer the VM admitted; `ret_err(msg)`, the `Err` of a
+declared `Result`). The context is sealed — no public constructor, no heap, frame, register, value, output sink, resource
+table or platform service — and so are the proof of an installed result (`KernelValue`), the failure type (`KernelError`),
+the builders and an element's buffer (`BytesWriter`). A kernel's result never leaves the VM: finishing installs it in the
+call; a kernel that returns without installing one, installs two, installs one of another type than declared, or fails
+after installing is refused (`NativeReturnContract`, or its own failure), and what it built is released. The VM checks the
+returned value against the declared type again, as for every native. The call goes through the host's ordinary native
 dispatch (one more arm in `NativeHost::call`, calling an out-of-line function), not through the instruction dispatch.
-Platform services are a separate capability (`PlatformServices`, no service defined yet) that a kernel context never gives;
-an operation that needs one, or that changes the control of the run, is not a kernel of this kind. The workspace's kernel
-crate is `pura-std-kernels` (today only the conformance suite's test-only `test_kernel_upper: String -> String`); the
-driver injects it, and no crate of the language core depends on it.
+
+**Kernel arguments are checked before the kernel runs.** Before calling a kernel, the VM checks every argument against
+the parameter type the native's catalog signature declares: a scalar or a string by its type, an opaque value by its
+exact type (catalog id and key) in the host's catalog. An argument of another type — which the verifier can leave to this
+run-time check, since it does not pin the concrete argument types of an ordinary native call — is refused
+(`NativeArgumentContract`) before any kernel code runs, so a kernel never acts on an argument of the wrong type. The typed
+readers check again.
+
+**Opaque values across the kernel boundary.** A kernel names a catalog value type (`pura_natives::ValueType`) to read or
+build an opaque value, and the VM resolves it against the host's catalog. Every value type declares its representation
+(`pura_natives::ValueRepr`: a text or a byte string) and every value of the type has it: the typed constructors refuse
+another representation, a type the catalog does not have, or a type other than the one the declared type has at that
+position (`NativeReturnContract`, before anything is admitted). A byte-string type cannot declare printing. Equality of
+opaque values compares type and bytes, charged like strings. The heap holds the payload as `OpaquePayload::Text(Rc<str>)`
+or `OpaquePayload::Bytes(Rc<[u8]>)`; the object keeps its size (`HObj` 40 bytes, `Value` 16 bytes). The test-only kernels
+over the byte-string type `TestBlob` (`test_blob_pack: String -> Result<List<TestBlob>, Error>` and
+`test_blob_unpack: TestBlob -> String`, in the external kernel crate, with a binary format of that crate) are in a test
+catalog (`Catalog::CONFORMANCE_WITH_KERNEL_VALUES`) that neither `pura run` nor the conformance language catalog selects,
+so the native indices of those catalogs are unchanged. What this establishes is the mechanism — catalog-declared value
+types with a declared representation in kernel signatures, typed construction at a declared position under scoped
+admission, the argument check, identity bound by the module's imports; the construction positions offered today are the
+ones these kernels use (`Ok(list)` of opaque values, `Err`, a string, a scalar), and other positions (a direct opaque result,
+`Some`, nested collections, maps) and other representations are interface extensions over the same mechanism.
+
+**Platform services.** `PlatformServices` is a separate capability that a kernel context never gives. It is a
+foundation only: the trait has no method, no service is defined, the host retains nothing of what it is given, and no
+native of any catalog uses it; there is no file, clock or network capability. An operation that needs a platform service,
+or that changes the control of the run, is not a kernel of this kind. The workspace's kernel crate is `pura-std-kernels`
+(today only test-only kernels of the conformance suite); the driver injects it, and no crate of the language core depends
+on it.
+
+**The trusted-kernel boundary.** Kernels are trusted implementation code of the project, compiled into the host; the
+kernel interface is not a sandbox for arbitrary third-party Rust. The interface makes the intended use the only one that
+compiles (sealed types, typed construction, scoped admission, no route to the heap, frames, the output or the resource
+table), but safe Rust cannot prevent everything:
+
+* **Leaks.** `std::mem::forget` is safe. A kernel that forgets a builder keeps its admission charged for the rest of the
+  run (an over-charge: later admissions see less room; never an unaccounted allocation), and the builder's Rust buffer
+  is leaked to the process. Every heap reservation is resolved inside the operation that made it, so a reservation still
+  outstanding when the run ends is detected at teardown and the run ends as an integrity error (`HeapIntegrity`), even if
+  the program completed. A forgotten list builder also leaves its list object charged until the heap is dropped at the
+  end of the run, when its storage is freed. A kernel that forgets a shared argument (`KernelStr`, `KernelBytes`) keeps
+  that text or byte string alive in the process after the heap released it: the one path where memory outlives the
+  run's accounting, and only by explicit leaking code.
+* **Declared work.** The work an admission charges is what the kernel declares plus the bytes it writes. The VM cannot
+  measure a kernel's own computation; a kernel that understates its work, or loops, is a defect of trusted code.
+* **No other effects.** A kernel cannot reach the run except through its context, cannot re-enter the VM or run program
+  code (no shape names a function), and cannot fabricate a failure, a result proof or a context.
 
 **Native-call context.** The context holds only borrows and plain values (`needs_drop` is false, asserted at compile
 time), so building and leaving it runs no drop code; a disposer call lends the released resource slot it owns
@@ -489,7 +538,7 @@ implementation conformance:
 | Native **identity** (which impl runs) | VM | dispatch by `NativeIdx` into the host table |
 | **Index in range** | Verifier | `CallNative` native index checked against the registry |
 | **Arity** | Verifier | `argc` vs `NativeArity` (`Fixed`/`AtLeast`) |
-| **Argument types** | VM / native impl | native parameter types are not in the registry signature (variadic `print`) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
+| **Argument types** | VM / native impl | the verifier pins handle parameters and the capabilities of abstract and opaque arguments, not the concrete argument types of an ordinary native call → checked by the VM before a kernel runs (against the catalog signature), and by each VM-implemented native before its effects (`print` rejects a non-printable arg → `NotPrintable`; a resource native refuses a wrong argument before acquiring); typed-op uses are tag-checked |
 | **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` |
 | **Registry compatibility** | VM (boundary) | `host.has_registry(verified.natives())` (registry equality) before execution → `NativeRegistryMismatch` |
 | **Missing implementation** | NativeHost → VM | `call` returns `None` → `NativeNotFound` (never a silent success) |

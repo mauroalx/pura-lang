@@ -199,7 +199,7 @@ impl NativeCtx<'_> {
                 })
             }
             (Out::Opaque { ty, payload }, ValTy::Opaque(w)) if ty.id() == w => {
-                self.alloc(HObj::Opaque { ty, payload })
+                self.new_opaque(ty, payload)
             }
             (Out::List(xs), ValTy::Coll(id)) => {
                 let elem = match self.instances.get(id as usize) {

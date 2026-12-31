@@ -6,6 +6,27 @@
 
 ## [Unreleased]
 
+### Added (opaque values across the kernel boundary, EXPERIMENTAL)
+
+- Kernels implemented outside the VM can read and build opaque values of catalog value types: `KernelCtx::arg_bytes`
+  reads an opaque argument's bytes; `KernelCtx::ok_list` builds an `Ok(list)` of opaque values of a declared type, the
+  wrapper and the list admitted when it opens and each element when it is pushed (`ListBuilder::push_bytes`,
+  `BytesWriter`); `KernelCtx::ret_err` returns the `Err` of a declared `Result`. A value type now declares its
+  representation (`pura_natives::ValueRepr`: a text or a byte string); every value of the type has it, and a byte-string
+  type cannot declare printing. Kernel signatures may name opaque value types (never resource handles).
+- The VM checks a kernel's arguments against the declared parameter types before the kernel runs
+  (`NativeArgumentContract` otherwise).
+- Test-only: the byte-string value type `TestBlob` and the kernels `test_blob_pack`/`test_blob_unpack` of
+  `pura-std-kernels`, in the new test catalog `Catalog::CONFORMANCE_WITH_KERNEL_VALUES`, which neither `pura run` nor the
+  conformance language catalog selects (their native indices are unchanged).
+
+### Changed
+
+- `NativeHost::of_catalog` now returns `Result<NativeHost, HostError>`: a catalog that needs kernels is refused with
+  `HostError::NoKernels` instead of a panic.
+- A run that ends with a heap reservation still outstanding (trusted code leaked an admission's builder) ends as an
+  integrity error (`HeapIntegrity`).
+
 ### Added (native kernels outside the VM and scoped admission, EXPERIMENTAL)
 
 - A catalog group can now be implemented outside the VM: the host injects a set of kernels when it builds its native

@@ -76,7 +76,7 @@ fn module(catalog: Catalog) -> BytecodeModule {
 #[test]
 fn the_module_runs_on_the_host_it_was_built_for() {
     let c = Catalog::language(false);
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let m = module(c);
     let v = verify(&m, host.registry_ref()).expect("verifies");
     let mut out = Vec::new();

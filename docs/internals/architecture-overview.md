@@ -46,7 +46,7 @@ crates/
   pura-natives       Declarative native catalog: every native's key, class, name, signature and index (no dependencies)
   pura-bytecode      Bytecode model (format v13), instruction set, constant pool, encoder/decoder, verifier
   pura-vm            Register VM: compact runtime, per-run heap, frames, natives, errors, resource limits
-  pura-std-kernels   Native kernels implemented outside the VM, injected by the driver (today one test-only kernel)
+  pura-std-kernels   Native kernels implemented outside the VM, injected by the driver (today test-only kernels)
   pura-cli           `pura` driver: assembles the pipeline and the VM, renders diagnostics and runtime errors
 conformance/         Implementation-independent fixtures (parser, sema, modules, pipeline, runtime, resources)
 fuzz/                Development-only fuzzing harness (not part of the distributed product)

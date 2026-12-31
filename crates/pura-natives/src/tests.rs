@@ -4,7 +4,7 @@
 use super::*;
 
 /// Every catalog that can be built.
-const CATALOGS: [Catalog; 10] = [
+const CATALOGS: [Catalog; 12] = [
     Catalog::EMPTY,
     Catalog::PRINT,
     Catalog::STANDARD,
@@ -15,6 +15,8 @@ const CATALOGS: [Catalog; 10] = [
     Catalog::STANDARD.with_collections(),
     Catalog::CONFORMANCE.with_collections(),
     Catalog::CONFORMANCE_WITH_KERNELS.with_collections(),
+    Catalog::CONFORMANCE_WITH_KERNEL_VALUES,
+    Catalog::CONFORMANCE_WITH_KERNEL_VALUES.with_collections(),
 ];
 
 const LANGUAGE: [&str; 6] = [
@@ -37,6 +39,7 @@ const RESOURCES: [&str; 9] = [
     "test_touch",
 ];
 const KERNELS: [&str; 1] = ["test_kernel_upper"];
+const KERNEL_VALUES: [&str; 2] = ["test_blob_pack", "test_blob_unpack"];
 const SHAPES: [&str; 8] = [
     "test_split",
     "test_lookup",
@@ -111,7 +114,18 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
         names(Catalog::CONFORMANCE_WITH_KERNELS.with_collections()),
         concat(&[&LANGUAGE, &RESOURCES, &KERNELS, &SHAPES, &COLLECTIONS])
     );
-    assert_eq!(Native::COUNT, 44);
+    assert_eq!(
+        names(Catalog::CONFORMANCE_WITH_KERNEL_VALUES.with_collections()),
+        concat(&[
+            &LANGUAGE,
+            &RESOURCES,
+            &KERNELS,
+            &KERNEL_VALUES,
+            &SHAPES,
+            &COLLECTIONS
+        ])
+    );
+    assert_eq!(Native::COUNT, 46);
     assert_eq!(
         Catalog::language(false),
         Catalog::STANDARD.with_collections()
@@ -122,12 +136,12 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
     );
 }
 
-/// The lengths: 0, 1, 6, 23, 24 and each plus the 20 collection natives. No two catalogs have the same length, so a
+/// The lengths: 0, 1, 6, 23, 24, 26 and each plus the 20 collection natives. No two catalogs have the same length, so a
 /// registry built from one catalog is never equal to the registry of another.
 #[test]
 fn the_catalogs_have_distinct_lengths() {
     let lens: Vec<usize> = CATALOGS.iter().map(|c| c.len()).collect();
-    assert_eq!(lens, vec![0, 1, 6, 23, 24, 20, 21, 26, 43, 44]);
+    assert_eq!(lens, vec![0, 1, 6, 23, 24, 20, 21, 26, 43, 44, 26, 46]);
     for (i, a) in CATALOGS.iter().enumerate() {
         assert_eq!(a.is_empty(), a.natives().next().is_none());
         for b in &CATALOGS[i + 1..] {
@@ -303,7 +317,8 @@ fn members_resolve_by_collection_and_name() {
 
 #[test]
 fn every_member_resolves_to_itself() {
-    let c = Catalog::language(true);
+    // The catalog with every group.
+    let c = Catalog::CONFORMANCE_WITH_KERNEL_VALUES.with_collections();
     for n in Native::ALL {
         match n.def().surface {
             Surface::Function => assert_eq!(c.function(n.name()), Some(n)),
@@ -376,9 +391,11 @@ fn the_handle_types_belong_to_the_conformance_catalogs_only() {
 fn the_leaf_class_is_claimed_for_exactly_the_error_and_collection_natives() {
     for n in Native::ALL {
         let expected = match n.def().group {
-            Group::Errors | Group::Collections | Group::TestShapes | Group::TestKernels => {
-                Class::Leaf
-            }
+            Group::Errors
+            | Group::Collections
+            | Group::TestShapes
+            | Group::TestKernels
+            | Group::TestKernelValues => Class::Leaf,
             Group::Output | Group::TestResources => Class::Unclassified,
         };
         assert_eq!(n.class(), expected, "{n:?}");
@@ -564,11 +581,14 @@ fn malformed_shapes_are_refused_by_the_table_rules() {
 #[test]
 fn the_value_types_belong_to_the_shape_catalogs_only() {
     for c in CATALOGS {
-        let expected: Vec<ValueType> = if c.has(Group::TestShapes) {
+        let mut expected: Vec<ValueType> = if c.has(Group::TestShapes) {
             vec![ValueType::TestPath, ValueType::TestTag]
         } else {
             vec![]
         };
+        if c.has(Group::TestKernelValues) {
+            expected.push(ValueType::TestBlob);
+        }
         assert_eq!(c.value_types().collect::<Vec<_>>(), expected, "{c:?}");
         assert_eq!(c.value_type_count(), expected.len());
         for (id, v) in expected.iter().enumerate() {
@@ -597,6 +617,24 @@ fn the_value_types_belong_to_the_shape_catalogs_only() {
     assert!(path.caps.contains(Caps::EQ) && path.caps.contains(Caps::PRINT));
     assert!(!path.caps.contains(Caps::HASH) && !path.caps.contains(Caps::ORD));
     assert_eq!(ValueType::TestTag.def().caps, Caps::NONE);
+    // The blob is a byte string with equality only, numbered after the shape types in the catalog that has it, and
+    // absent from the language catalogs (whose value-type ids are unchanged).
+    let blob = ValueType::TestBlob.def();
+    assert_eq!(blob.caps, Caps::EQ);
+    assert_eq!(blob.repr, ValueRepr::Bytes);
+    assert_eq!(path.repr, ValueRepr::Text);
+    assert_eq!(
+        Catalog::CONFORMANCE_WITH_KERNEL_VALUES.value_type_id(ValueType::TestBlob),
+        Some(2)
+    );
+    assert_eq!(
+        Catalog::language(true).value_type_id(ValueType::TestBlob),
+        None
+    );
+    assert_eq!(
+        Catalog::language(true).value_type_id(ValueType::TestPath),
+        Some(0)
+    );
 }
 
 /// Only capabilities the runtime honours can be declared; a value type is named only by natives of its group.
@@ -694,8 +732,43 @@ fn the_member_table_resolves_by_owner_and_name() {
 fn kernel_groups_are_provided_by_injected_kernels() {
     for g in Group::ALL {
         let kernel = matches!(g.provider(), Provider::Kernel);
-        assert_eq!(kernel, g == Group::TestKernels, "{g:?}");
+        assert_eq!(
+            kernel,
+            g == Group::TestKernels || g == Group::TestKernelValues,
+            "{g:?}"
+        );
     }
+    // The kernels over an opaque value type are in a test catalog only: not in either language catalog.
+    for c in [Catalog::language(false), Catalog::language(true)] {
+        assert_eq!(c.index_of(Native::TestBlobPack), None);
+        assert_eq!(c.index_of(Native::TestBlobUnpack), None);
+        assert!(!c.has(Group::TestKernelValues));
+    }
+    assert!(Catalog::CONFORMANCE_WITH_KERNEL_VALUES.needs_kernels());
+    // A kernel may take a scalar, a string or an opaque value, never a handle, an `Error` or a collection; its result
+    // may name opaque value types (built by typed construction), never a handle.
+    assert!(kernel_param_ok(&Shape::Leaf(Leaf::Str)));
+    assert!(kernel_param_ok(&Shape::Leaf(Leaf::Value(
+        ValueType::TestBlob
+    ))));
+    assert!(!kernel_param_ok(&Shape::Leaf(Leaf::Handle(
+        HandleType::TestFile
+    ))));
+    assert!(!kernel_param_ok(&Shape::Leaf(Leaf::Error)));
+    assert!(!kernel_param_ok(&Shape::Coll(
+        Coll::List,
+        &[Shape::Leaf(Leaf::Str)]
+    )));
+    const BLOBS: Shape = Shape::Coll(Coll::List, &[Shape::Leaf(Leaf::Value(ValueType::TestBlob))]);
+    assert!(!shape_has_handle(&Shape::Result(
+        &BLOBS,
+        &Shape::Leaf(Leaf::Error)
+    )));
+    const FILES: Shape = Shape::Coll(
+        Coll::List,
+        &[Shape::Leaf(Leaf::Handle(HandleType::TestFile))],
+    );
+    assert!(shape_has_handle(&Shape::Option(&FILES)));
     assert!(!Catalog::language(false).needs_kernels());
     assert!(!Catalog::CONFORMANCE.needs_kernels());
     assert!(Catalog::CONFORMANCE_WITH_KERNELS.needs_kernels());

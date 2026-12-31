@@ -18,7 +18,7 @@ use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
 pub(crate) use admit::take_events as take_admission_events;
 #[cfg(test)]
 pub(crate) use admit::ElemKind;
-pub(crate) use admit::{ListAdmission, StrAdmission};
+pub(crate) use admit::{BytesSink, ListAdmission, StrAdmission};
 pub(crate) use build::Out;
 #[cfg(test)]
 pub(crate) use build::MAX_BUILD_DEPTH;
@@ -377,6 +377,36 @@ impl<'a> NativeCtx<'a> {
         ListAdmission::admit(self.heap, self.steps, self.limits, elem, len, work)
     }
 
+    /// Opens the admission of a list of at most `len` opaque values of type `ty` that becomes the `Ok` payload of the
+    /// declared `Result` (the wrapper is reserved with the list; see `admit`), charging `work` units first. The declared
+    /// return type must be a `Result` whose `Ok` type is a list of exactly `ty`; otherwise `ReturnContract`, before
+    /// anything is admitted.
+    ///
+    /// # Errors
+    /// As [`admit_list`](NativeCtx::admit_list).
+    pub(crate) fn admit_ok_list(
+        &mut self,
+        ty: crate::value::OpaqueTy,
+        len: u64,
+        work: u64,
+    ) -> Result<ListAdmission<'_>, NativeFailure> {
+        let list = ValTy::CollKind(pura_bytecode::CollCtor::List);
+        let refused = NativeFailure::ReturnContract {
+            expected: self.declared_ret,
+            found: list,
+        };
+        let Some(want) = self.declared_payload(pura_bytecode::Intrinsic::Result, 0) else {
+            return Err(refused);
+        };
+        let Some(elem) = admit::list_elem_kind(self.instances, want, Some(ty)) else {
+            return Err(refused);
+        };
+        let Some(wrapper) = self.wrap_target(0, Some(list)) else {
+            return Err(refused);
+        };
+        ListAdmission::admit_wrapped(self.heap, self.steps, self.limits, elem, len, work, wrapper)
+    }
+
     /// The instantiated payload type of variant `variant` of the declared return type, when the declared return type
     /// is an instance of the intrinsic enum `kind` and that variant has a payload.
     pub(crate) fn declared_payload(
@@ -401,6 +431,13 @@ impl<'a> NativeCtx<'a> {
         ty: crate::value::OpaqueTy,
         payload: crate::value::OpaquePayload,
     ) -> Result<Value, NativeFailure> {
+        // A value of a type has the representation the type declares (no other is ever built).
+        if payload.repr() != ty.repr() {
+            return Err(NativeFailure::ReturnContract {
+                expected: self.declared_ret,
+                found: ValTy::Opaque(ty.id()),
+            });
+        }
         self.alloc(HObj::Opaque { ty, payload })
     }
 

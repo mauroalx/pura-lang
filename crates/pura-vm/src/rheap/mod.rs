@@ -534,6 +534,17 @@ impl<P: Payload> Heap<P> {
         Ok(())
     }
 
+    /// Run teardown: every reservation is resolved inside the operation that made it (committed by `alloc` or
+    /// returned by `unreserve`), so a reservation still outstanding when the run ends means trusted code broke that
+    /// contract (for example by leaking an admission's builder, which safe Rust permits). The heap latches its
+    /// integrity fault, so the run ends as an integrity error; until then the leaked reservation stayed charged
+    /// against the run's limits (an over-charge, never an unaccounted allocation).
+    pub(crate) fn latch_if_reservations_outstanding(&mut self) {
+        if self.reserved != 0 || self.reserved_bytes != 0 {
+            self.latch();
+        }
+    }
+
     /// Test-only: the reserved object count and reserved payload bytes.
     #[cfg(test)]
     pub(crate) fn reserved_for_test(&self) -> (u32, u64) {

@@ -116,9 +116,8 @@ pub use ctx::NativeCtx;
 pub(crate) mod ctx_admit {
     pub(crate) use super::ctx::{ElemKind, ListAdmission, StrAdmission};
 }
-#[cfg(test)]
 pub(crate) use ctx::Out;
-pub(crate) use ctx::StrAdmission;
+pub(crate) use ctx::{BytesSink, ListAdmission, StrAdmission};
 
 /// The deepest result typed construction builds (tests only).
 #[cfg(test)]
@@ -177,8 +176,9 @@ enum Impl {
     /// A collection member: the context-free implementation `ctx::member`, which the VM may also call directly
     /// (load-time specialization of the typed native call). One implementation, whoever calls it.
     Member(ctx::Member),
-    /// A kernel injected by the host (`crate::kernel`), resolved when the host was built.
-    Kernel(crate::kernel::KernelFn),
+    /// A kernel injected by the host (`crate::kernel`), resolved when the host was built, and the native it implements
+    /// (whose declared parameter types its arguments are checked against before it runs).
+    Kernel(crate::kernel::KernelFn, Native),
     /// A function with captured state (test hosts only).
     #[cfg(test)]
     Boxed(Box<BoxedFn>),
@@ -231,7 +231,7 @@ const fn implementation(native: Native) -> Binding {
         Native::TestPathText => Binding::Leaf(leaf_entries::TESTPATHTEXT),
         Native::TestTagOf => Binding::Leaf(leaf_entries::TESTTAGOF),
         Native::TestTagText => Binding::Leaf(leaf_entries::TESTTAGTEXT),
-        Native::TestKernelUpper => Binding::Kernel,
+        Native::TestKernelUpper | Native::TestBlobPack | Native::TestBlobUnpack => Binding::Kernel,
         Native::ListPush => Binding::Member(M::ListPush),
         Native::ListRemove => Binding::Leaf(leaf_entries::LISTREMOVE),
         Native::ListGet => Binding::Leaf(leaf_entries::LISTGET),
@@ -336,8 +336,27 @@ pub struct NativeHost {
 
 impl Default for NativeHost {
     fn default() -> Self {
-        Self::of_catalog(Catalog::EMPTY)
+        Self::kernel_free(KernelFree::EMPTY)
     }
+}
+
+/// A catalog that needs no kernels, proven when the program is compiled: the catalogs of the fixed hosts below.
+#[derive(Clone, Copy)]
+struct KernelFree(Catalog);
+
+impl KernelFree {
+    /// `catalog`, which must need no kernels (a constant assertion when used in a constant).
+    const fn new(catalog: Catalog) -> KernelFree {
+        assert!(
+            !catalog.needs_kernels(),
+            "a fixed host's catalog needs no kernels"
+        );
+        KernelFree(catalog)
+    }
+    const EMPTY: KernelFree = KernelFree::new(Catalog::EMPTY);
+    const PRINT: KernelFree = KernelFree::new(Catalog::PRINT);
+    const STANDARD: KernelFree = KernelFree::new(Catalog::STANDARD);
+    const CONFORMANCE: KernelFree = KernelFree::new(Catalog::CONFORMANCE);
 }
 
 impl std::fmt::Debug for NativeHost {
@@ -353,17 +372,23 @@ impl std::fmt::Debug for NativeHost {
 
 impl NativeHost {
     /// The host of `catalog`: one entry per native of the catalog, at the native's index, bound to its
-    /// implementation; the registry is the catalog's. For a catalog with kernel natives see
+    /// implementation; the registry is the catalog's. A catalog with kernel natives needs injected kernels: see
     /// [`with_services`](NativeHost::with_services).
     ///
-    /// # Panics
-    /// When the catalog has natives provided by kernels ([`Catalog::needs_kernels`]): such a host needs injected
-    /// kernels.
-    #[must_use]
-    pub fn of_catalog(catalog: Catalog) -> Self {
-        match Self::build(catalog, None) {
+    /// # Errors
+    /// [`HostError::NoKernels`](crate::kernel::HostError::NoKernels) when the catalog has natives provided by kernels
+    /// ([`Catalog::needs_kernels`]); no host is built.
+    pub fn of_catalog(catalog: Catalog) -> Result<Self, crate::kernel::HostError> {
+        Self::build(catalog, None)
+    }
+
+    /// The host of a catalog proven to need no kernels.
+    fn kernel_free(catalog: KernelFree) -> Self {
+        match Self::build(catalog.0, None) {
             Ok(h) => h,
-            Err(e) => panic!("{e}: build the host with `NativeHost::with_services`"),
+            // Unreachable: `build` refuses only a kernel native of the catalog, and `KernelFree` has none (asserted
+            // when the constant was evaluated).
+            Err(e) => unreachable!("{e}"),
         }
     }
 
@@ -395,7 +420,7 @@ impl NativeHost {
                 Binding::Leaf(f) => Impl::Function(f.entry()),
                 Binding::Member(m) => Impl::Member(m),
                 Binding::Kernel => match kernel.map(|k| k(native)) {
-                    Some(Some(k)) => Impl::Kernel(k),
+                    Some(Some(k)) => Impl::Kernel(k, native),
                     Some(None) => {
                         return Err(crate::kernel::HostError::KernelMissing {
                             native: native.name(),
@@ -429,19 +454,19 @@ impl NativeHost {
     /// An empty host (for modules that call no natives).
     #[must_use]
     pub fn new() -> Self {
-        Self::of_catalog(Catalog::EMPTY)
+        Self::kernel_free(KernelFree::EMPTY)
     }
 
     /// The M0 host: `print` at index 0 only.
     #[must_use]
     pub fn with_print() -> Self {
-        Self::of_catalog(Catalog::PRINT)
+        Self::kernel_free(KernelFree::PRINT)
     }
 
     /// The standard host of the language (v6): `print`, then the `Error` natives.
     #[must_use]
     pub fn standard() -> Self {
-        Self::of_catalog(Catalog::STANDARD)
+        Self::kernel_free(KernelFree::STANDARD)
     }
 
     /// The conformance host (v6): the standard host plus the **test-only** resource catalog used by the conformance
@@ -451,7 +476,7 @@ impl NativeHost {
     /// `fail-close` makes that operation fail. Every effective operation writes one line to the output.
     #[must_use]
     pub fn conformance() -> Self {
-        Self::of_catalog(Catalog::CONFORMANCE)
+        Self::kernel_free(KernelFree::CONFORMANCE)
     }
 
     /// The host of this host's catalog followed by the generic collection natives (format v8): the members of
@@ -475,7 +500,7 @@ impl NativeHost {
             .natives()
             .zip(&self.entries)
             .filter_map(|(n, e)| match e.func {
-                Impl::Kernel(k) => Some((n, k)),
+                Impl::Kernel(k, _) => Some((n, k)),
                 _ => None,
             })
             .collect();
@@ -678,7 +703,7 @@ impl NativeHost {
             let v = match &e.func {
                 Impl::Function(f) => f(args, ctx)?,
                 Impl::Member(m) => call_member(*m, args, ctx)?,
-                Impl::Kernel(k) => crate::kernel::invoke(*k, args, ctx)?,
+                Impl::Kernel(k, n) => crate::kernel::invoke(*k, *n, self.catalog, args, ctx)?,
                 #[cfg(test)]
                 Impl::Boxed(f) => f(args, ctx)?,
             };
@@ -1191,7 +1216,12 @@ fn put_opaque(
             found: ValTy::Opaque(ty.id()),
         });
     }
-    let OpaquePayload::Text(s) = payload;
+    // A type that declares `Printable` is a text (a catalog invariant); any other payload is refused, never rendered.
+    let OpaquePayload::Text(s) = payload else {
+        return Err(NativeFailure::NotPrintable {
+            found: ValTy::Opaque(ty.id()),
+        });
+    };
     if quoted {
         buf.put_quoted(s)
     } else {
