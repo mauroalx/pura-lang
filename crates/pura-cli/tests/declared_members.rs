@@ -329,7 +329,8 @@ fn semantic_codes(src: &str) -> Vec<String> {
 /// A call `recv.name(…)` on a record or enum that has neither a field nor a member `name` is `semantic:E0061`, whether
 /// or not the type declares members (records, enums, their generic forms, open receivers in generic code, with or
 /// without type arguments on the call); the arguments are still typed for their own diagnostics. Unchanged: `recv.name`
-/// without a call is `semantic:E0025`, as is a call on a receiver that is not a record or enum.
+/// without a call is `semantic:E0025`, as is a call on a receiver that is not a record or enum; an unknown name on the
+/// type path (`P::nope()`) is `semantic:E0027` with or without declared members.
 #[test]
 fn an_unknown_member_call_is_e0061_whether_or_not_the_type_declares_members() {
     let e0061 = || vec!["semantic:E0061".to_string()];
@@ -353,6 +354,15 @@ fn an_unknown_member_call_is_e0061_whether_or_not_the_type_declares_members() {
         ("record P { x: Int }\nfn main() {\n    let p = P { x: 1 }\n    let y = p.nope\n}\n", e0025()),
         ("enum E { A }\nfn main() {\n    let y = E::A.nope\n}\n", e0025()),
         ("fn main() {\n    let n = 1\n    print(n.nope())\n}\n", e0025()),
+        // The type path, with and without declared members.
+        (
+            "record P { x: Int }\nfn main() {\n    print(P::nope())\n}\n",
+            vec!["semantic:E0027".to_string()],
+        ),
+        (
+            "record P {\n    x: Int,\n\n    fn one() -> Int {\n        return 1\n    }\n}\nfn main() {\n    print(P::nope())\n}\n",
+            vec!["semantic:E0027".to_string()],
+        ),
     ];
     for (src, want) in cases {
         assert_eq!(semantic_codes(src), want, "{src}");
