@@ -355,7 +355,13 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
 
     // Verification + execution. The host is the single source of native contracts.
     // The collection member natives follow the catalog (their indices are the catalog length plus their position).
-    let host = NativeHost::of_catalog(pura_natives::Catalog::language(options.conformance_catalog));
+    let host = match native_host(options.conformance_catalog) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return exit::RUNTIME_ERROR;
+        }
+    };
     let verified = match verify(&low.module, host.registry_ref()) {
         Ok(v) => v,
         Err(e) => {
@@ -382,6 +388,22 @@ fn run_compiled(c: Compiled, out: &mut dyn Write, err: &mut dyn Write, options: 
             exit::RUNTIME_ERROR
         }
     }
+}
+
+/// The native host of a run: the language catalog (`conformance`: the conformance catalog), with the kernels this
+/// driver injects for its kernel natives. A host whose kernels are not all provided is refused here, before the module
+/// is verified or run.
+///
+/// # Errors
+/// The injected kernels do not provide every kernel native of the catalog.
+pub fn native_host(conformance: bool) -> Result<NativeHost, pura_vm::HostError> {
+    NativeHost::with_services(
+        pura_natives::Catalog::language(conformance),
+        pura_vm::HostServices {
+            kernels: Some(&pura_std_kernels::KERNELS),
+            platform: None,
+        },
+    )
 }
 
 /// Keeps a module graph's sources and releases everything else it holds (every module's syntax tree, the resolver's
@@ -775,6 +797,7 @@ fn error_location(e: &VmError) -> Option<(u32, u32)> {
         | E::IntOverflow { func, pc }
         | E::DivByZero { func, pc }
         | E::RemByZero { func, pc }
+        | E::ShiftCount { func, pc }
         | E::OutputWriteFailed { func, pc }
         | E::NativeNotFound { func, pc, .. }
         | E::NotPrintable { func, pc, .. }
@@ -807,6 +830,7 @@ fn relocated(e: &VmError, to_func: u32, to_pc: u32) -> VmError {
         | E::IntOverflow { func, pc }
         | E::DivByZero { func, pc }
         | E::RemByZero { func, pc }
+        | E::ShiftCount { func, pc }
         | E::OutputWriteFailed { func, pc }
         | E::NativeNotFound { func, pc, .. }
         | E::NotPrintable { func, pc, .. }

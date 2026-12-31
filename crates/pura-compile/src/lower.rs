@@ -20,13 +20,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use pura_ast::{
-    BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, Item, MatchArm, MatchBody, Pattern, Program,
-    Stmt, UnOp,
+    member_display_name, BinOp, Block, ElseBranch, Expr, FuncDecl, Ident, MatchArm, MatchBody,
+    Pattern, Program, Stmt, UnOp,
 };
 use pura_bytecode::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
     CodeOffset, CollCtor, Const, ConstPool, FloatBits, FuncIdx, FuncTypeEntry, FunctionChunk,
-    FunctionKind, InstanceEntry, Instr, IterMode, KeyOp, NativeIdx, PrimTy, Reg, TypeExpr, TypeRef,
+    FunctionKind, InstanceEntry, Instr, IntBitsOp, IterMode, KeyOp, NativeIdx, PrimTy, Reg,
+    TypeExpr, TypeRef,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::identity::{Capability, CapabilitySet};
@@ -73,6 +74,7 @@ fn prim_of(ty: Ty) -> Option<PrimTy> {
         Ty::Str => Some(PrimTy::Str),
         Ty::ErrorValue => Some(PrimTy::Error),
         Ty::Handle(id) => Some(PrimTy::Handle(id)),
+        Ty::Opaque(id) => Some(PrimTy::Opaque(id)),
         Ty::Record(_)
         | Ty::Enum(_)
         | Ty::Instance(_)
@@ -905,11 +907,17 @@ pub(crate) fn lower_units_with_budgets(
     };
     // Type-definition section (see `TypeMap` for the order): non-generic records, non-generic enums, then
     // the generic records and generic enums with their parameter bounds and open slot types.
+    // A record's field privacy is carried per field (format v13); a field whose type is not representable is not
+    // emitted (lowering then fails with a diagnostic), and its flag goes with it.
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields().len());
-        for (fname, fty) in rd.fields() {
+        let mut private = Vec::with_capacity(rd.fields().len());
+        for (k, (fname, fty)) in rd.fields().iter().enumerate() {
             match tm.ty_expr(*fty, Open::NONE) {
-                Some(te) => fields.push((fname.clone(), te)),
+                Some(te) => {
+                    fields.push((fname.clone(), te));
+                    private.push(rd.field_is_private(k));
+                }
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
                     "internal: record `{}` field `{}` has no representable type",
@@ -922,6 +930,7 @@ pub(crate) fn lower_units_with_budgets(
             name: rd.name.clone(),
             params: Vec::new(),
             fields,
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(private),
         });
     }
     for ed in model.enum_defs() {
@@ -953,9 +962,13 @@ pub(crate) fn lower_units_with_budgets(
     }
     for gr in model.generic_records() {
         let mut fields = Vec::with_capacity(gr.fields().len());
-        for (fname, ft) in gr.fields() {
+        let mut private = Vec::with_capacity(gr.fields().len());
+        for (k, (fname, ft)) in gr.fields().iter().enumerate() {
             match tm.field_expr(ft) {
-                Some(te) => fields.push((fname.clone(), te)),
+                Some(te) => {
+                    fields.push((fname.clone(), te));
+                    private.push(gr.field_is_private(k));
+                }
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
                     "internal: generic record `{}` field `{}` has no representable type",
@@ -968,6 +981,7 @@ pub(crate) fn lower_units_with_budgets(
             name: gr.name.clone(),
             params: gr.params.iter().map(|c| caps_of(*c)).collect(),
             fields,
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(private),
         });
     }
     for (g, ge) in model.generic_enums().iter().enumerate() {
@@ -1075,22 +1089,28 @@ pub(crate) fn lower_units_with_budgets(
     // a single shared body, in `GenericFuncId` order (declaration order).
     // Across modules, in canonical order: semantic analysis assigned function and generic-function identities in
     // exactly this order. Each generic declaration is paired with its program-wide name.
+    // Both follow `Program::functions` (a type's members at the type's position), the order semantic analysis numbers
+    // functions in; a member's program-wide name is `Type::member`.
     let generic_decls: Vec<(&FuncDecl, String)> = units
         .iter()
         .flat_map(|u| {
-            u.program.items.iter().filter_map(move |it| match it {
-                Item::Func(f) if !f.generic_params.is_empty() => {
-                    Some((f, u.decl_name(&f.name.name)))
-                }
-                _ => None,
-            })
+            u.program
+                .functions()
+                .filter(|(f, _)| !f.generic_params.is_empty())
+                .map(move |(f, owner)| {
+                    let name = match owner {
+                        Some(o) => u.decl_name(&member_display_name(&o.name.name, &f.name.name)),
+                        None => u.decl_name(&f.name.name),
+                    };
+                    (f, name)
+                })
         })
         .collect();
     let nongeneric_decls = units.iter().flat_map(|u| {
-        u.program.items.iter().filter_map(|it| match it {
-            Item::Func(f) if f.generic_params.is_empty() => Some(f),
-            _ => None,
-        })
+        u.program
+            .functions()
+            .filter(|(f, _)| f.generic_params.is_empty())
+            .map(|(f, _)| f)
     });
     let mut jobs: Vec<(&FuncDecl, Option<&GenericFuncDef>)> =
         nongeneric_decls.map(|f| (f, None)).collect();
@@ -1183,6 +1203,13 @@ pub(crate) fn lower_units_with_budgets(
     for ((chunk, spans, _), origin) in pending.into_iter().zip(origins) {
         module.functions.push(chunk);
         source_map.push_function(FunctionSpans::with_origins(spans, origin));
+    }
+    // Format v13: the module records the identity of every native and handle type it uses, as the catalog it was
+    // analysed against defines them (after inlining: these are the calls the module actually makes).
+    let registry = pura_bytecode::NativeRegistry::of_catalog(model.native_catalog());
+    match pura_bytecode::Imports::required(&module, &registry) {
+        Ok(imports) => module.imports = imports,
+        Err(e) => diagnostics.push(internal(format!("internal: {e}"))),
     }
     if tm.node_budget_exceeded() {
         // One controlled diagnostic for the whole module: the generics limit family (L5).
@@ -2023,7 +2050,7 @@ impl<'a> Lowerer<'a> {
 
     fn lower_stmt(&mut self, st: &Stmt) -> Option<()> {
         let saved = self.cells_direct;
-        self.cells_direct = stmt_call_free(st);
+        self.cells_direct = stmt_call_free(st, self.model);
         let r = self.lower_stmt_inner(st);
         self.cells_direct = saved;
         r
@@ -2738,6 +2765,7 @@ impl<'a> Lowerer<'a> {
                 callee,
                 args,
                 span,
+                ..
             } if self.model.coll_op(*id).is_some() => {
                 let op = self.model.coll_op(*id)?;
                 let Expr::Field { base, .. } = &**callee else {
@@ -2796,6 +2824,17 @@ impl<'a> Lowerer<'a> {
                     (UnOp::Neg, Ty::Int) => Instr::NegInt { dst, a },
                     (UnOp::Neg, Ty::Float) => Instr::NegFloat { dst, a },
                     (UnOp::Not, Ty::Bool) => Instr::Not { dst, a },
+                    // `~a` is `a ^ -1`: the constant `-1` is loaded after the operand (the operand is evaluated first,
+                    // as for every unary operator), and the bit operation writes the result.
+                    (UnOp::BitNot, Ty::Int) => {
+                        let m = self.load_const(Const::Int(-1), *span)?;
+                        Instr::IntBits {
+                            op: IntBitsOp::Xor,
+                            dst,
+                            a,
+                            b: m,
+                        }
+                    }
                     _ => return None,
                 };
                 self.emit(instr, *span);
@@ -2830,6 +2869,21 @@ impl<'a> Lowerer<'a> {
                 callee,
                 args,
                 span,
+                ..
+            } if self.model.is_member_call(*id) => {
+                // A user-declared method: a direct call whose first argument is the receiver, evaluated once,
+                // before the arguments.
+                let Expr::Field { base, .. } = &**callee else {
+                    return None;
+                };
+                self.lower_call_with(*id, Some(base), args, *span)
+            }
+            Expr::Apply {
+                id,
+                callee,
+                args,
+                span,
+                ..
             } => {
                 // The callee expression is evaluated first, then the arguments, left to right.
                 let callee_reg = self.lower_expr(callee)?;
@@ -2842,6 +2896,10 @@ impl<'a> Lowerer<'a> {
             Expr::RecordLit {
                 id, fields, span, ..
             } => self.lower_record_lit(*id, fields, *span),
+            // A user-declared associated function `Type::name(args)`: a direct call.
+            Expr::EnumCtor { id, args, span, .. } if self.model.is_assoc_call(*id) => {
+                self.lower_call(*id, args, *span)
+            }
             Expr::EnumCtor {
                 id,
                 variant,
@@ -4017,6 +4075,18 @@ impl<'a> Lowerer<'a> {
     /// result is assigned directly to a local or is an argument of an enclosing call). The callee identity
     /// comes from the semantic model (`Func` vs `Native`) — no re-resolution.
     fn lower_call(&mut self, call_id: pura_ast::NodeId, args: &[Expr], span: Span) -> Option<Reg> {
+        self.lower_call_with(call_id, None, args, span)
+    }
+
+    /// Lowers a direct call. With a `receiver` (a user-declared method call), the receiver is the call's first
+    /// argument: it is evaluated once, into the first window slot, before the arguments.
+    fn lower_call_with(
+        &mut self,
+        call_id: pura_ast::NodeId,
+        receiver: Option<&Expr>,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Reg> {
         // A generic call carries its resolved callee and type arguments (in this function's scope); any other
         // call resolves to a non-generic function or a native.
         let target = match self.model.generic_call(call_id) {
@@ -4036,7 +4106,8 @@ impl<'a> Lowerer<'a> {
         };
         // Controlled limit (not a silent truncation): the calling convention encodes the argument
         // count in a u16. A call exceeding that is reported, failing this function's lowering.
-        if args.len() > u16::MAX as usize {
+        let all = args.len().saturating_add(usize::from(receiver.is_some()));
+        if all > u16::MAX as usize {
             let diag_span = args.first().map_or(span, Expr::span);
             self.diags.push(Diagnostic::error(
                 Category::Semantic,
@@ -4046,9 +4117,9 @@ impl<'a> Lowerer<'a> {
             ));
             return None;
         }
-        let argc = args.len() as u32;
+        let argc = all as u32;
         let base = self.temp_top;
-        for (i, arg) in args.iter().enumerate() {
+        for (i, arg) in receiver.into_iter().chain(args.iter()).enumerate() {
             // Argument evaluation uses registers above the [base, base+argc) block, so earlier
             // arguments and nested-call arguments stay intact.
             self.temp_top = base + argc;
@@ -4077,12 +4148,35 @@ impl<'a> Lowerer<'a> {
                 dst,
                 targs,
             },
-            CallTarget::Native(n) => Instr::CallNative {
-                native: NativeIdx(n),
-                base: Reg(base),
-                argc: u16::try_from(argc).ok()?,
-                dst,
-            },
+            CallTarget::Native(n) => {
+                let native = self.model.native(pura_sema::NativeId(n))?.native;
+                match native.signature().call_form() {
+                    pura_natives::CallForm::Plain => Instr::CallNative {
+                        native: NativeIdx(n),
+                        base: Reg(base),
+                        argc: u16::try_from(argc).ok()?,
+                        dst,
+                    },
+                    // A composite result: the typed native call, with the call's result type declared (the verifier
+                    // checks it against the native's signature).
+                    pura_natives::CallForm::Typed => {
+                        let ret_ty = self.model.expr_type(call_id)?;
+                        let ret = self.value_type_ref(ret_ty)?;
+                        let at = self.emit(
+                            Instr::CallNativeT {
+                                native: NativeIdx(n),
+                                base: Reg(base),
+                                argc: u16::try_from(argc).ok()?,
+                                dst,
+                                ret,
+                            },
+                            span,
+                        );
+                        self.note_dst_type(at, ret_ty);
+                        return Some(dst);
+                    }
+                }
+            }
         };
         // The call instruction is attributed to the whole call expression.
         self.emit(instr, span);
@@ -4217,9 +4311,26 @@ impl<'a> Lowerer<'a> {
                     Ty::Param(_) | Ty::OpenApp(_) | Ty::Func(_) | Ty::OpenFunc(_) => {
                         Instr::ValueEq { ne, dst, a, b }
                     }
+                    // An opaque value type declared `Equatable`: the value-polymorphic opcode (the verifier checks the
+                    // declared capability; the analyser refused the comparison of a type that does not declare it).
+                    Ty::Opaque(_) => Instr::ValueEq { ne, dst, a, b },
                     _ => return None,
                 }
             }
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => match lty {
+                Ty::Int => Instr::IntBits {
+                    op: crate::bits_op(op),
+                    dst,
+                    a,
+                    b,
+                },
+                _ => return None,
+            },
             BinOp::And | BinOp::Or => return None,
         };
         Some(instr)
@@ -4328,7 +4439,7 @@ impl LoweringMark {
 /// statements). Conservative: a call or application anywhere in them, a `match` with a block arm, or a `return` (its
 /// cleanups run after the value is computed) is not call-free. Closure literals are not entered (creating a closure does
 /// not run it). Iterative.
-fn stmt_call_free(st: &Stmt) -> bool {
+fn stmt_call_free(st: &Stmt, model: &SemanticModel) -> bool {
     let roots: Vec<&Expr> = match st {
         Stmt::Binding { init, .. } => vec![init],
         Stmt::Assign { value, .. } => vec![value],
@@ -4348,6 +4459,8 @@ fn stmt_call_free(st: &Stmt) -> bool {
     while let Some(e) = stack.pop() {
         match e {
             Expr::Call { .. } | Expr::Apply { .. } => return false,
+            // A user-declared associated function `Type::name(args)` is a call.
+            Expr::EnumCtor { id, .. } if model.is_assoc_call(*id) => return false,
             Expr::Unary { expr, .. } | Expr::Try { expr, .. } => stack.push(expr),
             Expr::Binary { lhs, rhs, .. } => {
                 stack.push(lhs);
@@ -4642,6 +4755,8 @@ fn retargetable_dst(instr: &mut Instr) -> Option<&mut Reg> {
     match instr {
         Instr::LoadConst { dst, .. }
         | Instr::IntArith { dst, .. }
+        // Format 13: reads both operands, then writes `dst` only on success (`exec::int_bits`).
+        | Instr::IntBits { dst, .. }
         | Instr::FloatArith { dst, .. }
         | Instr::NegInt { dst, .. }
         | Instr::NegFloat { dst, .. }
@@ -5125,6 +5240,37 @@ mod tests {
         assert!(!may_redirect(x, x, 3, 10, None, None));
         // The first temporary is a temporary.
         assert!(may_redirect(Reg(3), x, 3, 10, None, None));
+    }
+
+    /// Format 13: a bit operation writes the binding directly (no copy), also when the binding is an operand.
+    #[test]
+    fn a_bit_operation_result_is_written_directly_into_its_binding() {
+        let r = lower("fn f(a: Int, b: Int) -> Int {\n  var x = a & b\n  x = x << b\n  return x\n}\nfn main() {\n  print(f(6, 3))\n}");
+        assert!(!r.diagnostics.has_errors());
+        let f = r.module.function(FuncIdx(0)).unwrap();
+        assert_eq!(f.name, "f");
+        assert!(
+            matches!(
+                f.code[..],
+                [
+                    Instr::IntBits {
+                        dst: Reg(2),
+                        a: Reg(0),
+                        b: Reg(1),
+                        ..
+                    },
+                    Instr::IntBits {
+                        dst: Reg(2),
+                        a: Reg(2),
+                        b: Reg(1),
+                        ..
+                    },
+                    Instr::Return { src: Some(Reg(2)) },
+                ]
+            ),
+            "code: {:?}",
+            f.code
+        );
     }
 
     #[test]

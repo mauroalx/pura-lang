@@ -56,7 +56,7 @@ enum Outcome {
     },
     /// Compiled fully; carries what the universal invariants need.
     Ok {
-        module: BytecodeModule,
+        module: Box<BytecodeModule>,
         source_map: SourceMap,
         src_len: u32,
     },
@@ -101,7 +101,7 @@ fn run_pipeline(name: &str, src: &str) -> Outcome {
         };
     }
     Outcome::Ok {
-        module,
+        module: Box::new(module),
         source_map,
         src_len: src.len() as u32,
     }
@@ -114,7 +114,7 @@ fn compile_artifacts(name: &str, src: &str) -> Option<(BytecodeModule, Vec<u8>, 
             module, source_map, ..
         } => {
             let bytes = encode(&module).expect("representable");
-            Some((module, bytes, source_map))
+            Some((*module, bytes, source_map))
         }
         Outcome::Failed { .. } => None,
     }
@@ -168,7 +168,7 @@ fn run_case(name: &str, src: &str, expected: &str) -> Result<(), String> {
             module,
             source_map,
             src_len,
-        } => (module, source_map, src_len),
+        } => (*module, source_map, src_len),
         Outcome::Failed { stage, ids } => {
             return Err(format!("expected OK, but failed at {stage}: {ids:?}"));
         }

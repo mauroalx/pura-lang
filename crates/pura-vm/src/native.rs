@@ -21,7 +21,7 @@ use pura_bytecode::{CapabilityBits, NativeArity, NativeRet, NativeSig};
 use pura_bytecode::{ClosedArg, ClosedEntry, HandleTypeSig, NativeRegistry, TypeDef, ValTy};
 
 use crate::resources::{ErrorObj, Handle, HandleFault};
-use crate::value::{HObj, Heap, HeapError, Value};
+use crate::value::{HObj, Heap, HeapError, OpaquePayload, OpaqueTy, Value};
 
 /// Maximum nesting depth when formatting a composite value for `print` (resource limit). A value
 /// nested deeper than this yields a controlled [`NativeFailure::FormatLimitExceeded`], never a stack
@@ -107,8 +107,23 @@ impl NativeFailure {
 mod collections;
 mod ctx;
 #[cfg(test)]
+pub(crate) use ctx::take_admission_events;
+#[cfg(test)]
 pub(crate) use ctx::CollKind as CollKindForTest;
 pub use ctx::NativeCtx;
+/// The scoped-admission builders (tests only).
+#[cfg(test)]
+pub(crate) mod ctx_admit {
+    pub(crate) use super::ctx::{ElemKind, ListAdmission, StrAdmission};
+}
+pub(crate) use ctx::Out;
+pub(crate) use ctx::{BytesSink, ListAdmission, StrAdmission};
+
+/// The deepest result typed construction builds (tests only).
+#[cfg(test)]
+pub(crate) const fn ctx_build_depth() -> u32 {
+    ctx::MAX_BUILD_DEPTH
+}
 pub(crate) use ctx::{
     map_get_fused, map_get_int_scalar, map_remove_fused, map_remove_fused_inl, opt_payload_of,
     OptPayload, Scalar,
@@ -124,7 +139,7 @@ pub(crate) use ctx::{
     member as coll_member, set_key_int as coll_set_key_int, Member as CollMember,
 };
 
-use pura_natives::{Catalog, HandleType, Native};
+use pura_natives::{Catalog, HandleType, Native, ValueType};
 
 /// The implementation of a native as a plain function.
 type NativeFn = fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure>;
@@ -161,19 +176,12 @@ enum Impl {
     /// A collection member: the context-free implementation `ctx::member`, which the VM may also call directly
     /// (load-time specialization of the typed native call). One implementation, whoever calls it.
     Member(ctx::Member),
+    /// A kernel injected by the host (`crate::kernel`), resolved when the host was built, and the native it implements
+    /// (whose declared parameter types its arguments are checked against before it runs).
+    Kernel(crate::kernel::KernelFn, Native),
     /// A function with captured state (test hosts only).
     #[cfg(test)]
     Boxed(Box<BoxedFn>),
-}
-
-impl From<Binding> for Impl {
-    fn from(b: Binding) -> Impl {
-        match b {
-            Binding::Function(f) => Impl::Function(f),
-            Binding::Leaf(f) => Impl::Function(f.entry()),
-            Binding::Member(m) => Impl::Member(m),
-        }
-    }
 }
 
 /// A catalog native returning `Option` whose result a load-time fusion may consume without building it.
@@ -185,12 +193,14 @@ pub(crate) enum OptNative {
     MapRemove,
 }
 
-/// The implementation the catalog binding gives a native: a plain function or a collection member.
+/// The implementation the catalog binding gives a native: a plain function, a collection member, or a kernel the host
+/// injects (the natives of a group provided by kernels).
 #[derive(Clone, Copy)]
 enum Binding {
     Function(NativeFn),
     Leaf(leaf_entries::LeafEntry),
     Member(ctx::Member),
+    Kernel,
 }
 
 /// The implementation of every native of the catalog. This `match` is the only place where a native is bound to
@@ -213,6 +223,15 @@ const fn implementation(native: Native) -> Binding {
         Native::TestUnlock => Binding::Function(test_unlock),
         Native::TestLockOpt => Binding::Function(test_lock_opt),
         Native::TestTouch => Binding::Function(test_touch),
+        Native::TestSplit => Binding::Leaf(leaf_entries::TESTSPLIT),
+        Native::TestLookup => Binding::Leaf(leaf_entries::TESTLOOKUP),
+        Native::TestHalf => Binding::Leaf(leaf_entries::TESTHALF),
+        Native::TestGlob => Binding::Leaf(leaf_entries::TESTGLOB),
+        Native::TestPathOf => Binding::Leaf(leaf_entries::TESTPATHOF),
+        Native::TestPathText => Binding::Leaf(leaf_entries::TESTPATHTEXT),
+        Native::TestTagOf => Binding::Leaf(leaf_entries::TESTTAGOF),
+        Native::TestTagText => Binding::Leaf(leaf_entries::TESTTAGTEXT),
+        Native::TestKernelUpper | Native::TestBlobPack | Native::TestBlobUnpack => Binding::Kernel,
         Native::ListPush => Binding::Member(M::ListPush),
         Native::ListRemove => Binding::Leaf(leaf_entries::LISTREMOVE),
         Native::ListGet => Binding::Leaf(leaf_entries::LISTGET),
@@ -247,7 +266,7 @@ const _: () = {
         };
         match implementation(m.native()) {
             Binding::Member(bound) => assert!(bound as u8 == m as u8),
-            Binding::Function(_) | Binding::Leaf(_) => {
+            Binding::Function(_) | Binding::Leaf(_) | Binding::Kernel => {
                 panic!("a member's native is not bound to the member")
             }
         }
@@ -271,11 +290,20 @@ const _: () = {
         let leaf_class = matches!(Native::ALL[i].class(), pura_natives::Class::Leaf);
         let leaf_binding = matches!(
             implementation(Native::ALL[i]),
-            Binding::Leaf(_) | Binding::Member(_)
+            Binding::Leaf(_) | Binding::Member(_) | Binding::Kernel
         );
         assert!(
             leaf_class == leaf_binding,
             "catalog class Leaf <=> leaf-capability binding"
+        );
+        // A native is bound to an injected kernel exactly when its group is provided by kernels.
+        let kernel_group = matches!(
+            Native::ALL[i].def().group.provider(),
+            pura_natives::Provider::Kernel
+        );
+        assert!(
+            kernel_group == matches!(implementation(Native::ALL[i]), Binding::Kernel),
+            "kernel provider <=> kernel binding"
         );
         i += 1;
     }
@@ -308,8 +336,27 @@ pub struct NativeHost {
 
 impl Default for NativeHost {
     fn default() -> Self {
-        Self::of_catalog(Catalog::EMPTY)
+        Self::kernel_free(KernelFree::EMPTY)
     }
+}
+
+/// A catalog that needs no kernels, proven when the program is compiled: the catalogs of the fixed hosts below.
+#[derive(Clone, Copy)]
+struct KernelFree(Catalog);
+
+impl KernelFree {
+    /// `catalog`, which must need no kernels (a constant assertion when used in a constant).
+    const fn new(catalog: Catalog) -> KernelFree {
+        assert!(
+            !catalog.needs_kernels(),
+            "a fixed host's catalog needs no kernels"
+        );
+        KernelFree(catalog)
+    }
+    const EMPTY: KernelFree = KernelFree::new(Catalog::EMPTY);
+    const PRINT: KernelFree = KernelFree::new(Catalog::PRINT);
+    const STANDARD: KernelFree = KernelFree::new(Catalog::STANDARD);
+    const CONFORMANCE: KernelFree = KernelFree::new(Catalog::CONFORMANCE);
 }
 
 impl std::fmt::Debug for NativeHost {
@@ -325,45 +372,101 @@ impl std::fmt::Debug for NativeHost {
 
 impl NativeHost {
     /// The host of `catalog`: one entry per native of the catalog, at the native's index, bound to its
-    /// implementation; the registry is the catalog's.
-    #[must_use]
-    pub fn of_catalog(catalog: Catalog) -> Self {
-        let entries = catalog
-            .natives()
-            .map(|native| NativeEntry {
+    /// implementation; the registry is the catalog's. A catalog with kernel natives needs injected kernels: see
+    /// [`with_services`](NativeHost::with_services).
+    ///
+    /// # Errors
+    /// [`HostError::NoKernels`](crate::kernel::HostError::NoKernels) when the catalog has natives provided by kernels
+    /// ([`Catalog::needs_kernels`]); no host is built.
+    pub fn of_catalog(catalog: Catalog) -> Result<Self, crate::kernel::HostError> {
+        Self::build(catalog, None)
+    }
+
+    /// The host of a catalog proven to need no kernels.
+    fn kernel_free(catalog: KernelFree) -> Self {
+        match Self::build(catalog.0, None) {
+            Ok(h) => h,
+            // Unreachable: `build` refuses only a kernel native of the catalog, and `KernelFree` has none (asserted
+            // when the constant was evaluated).
+            Err(e) => unreachable!("{e}"),
+        }
+    }
+
+    /// The host of `catalog` with the services the host injects: each kernel native of the catalog is bound to the
+    /// implementation the injected kernel set gives for it. Every kernel native is resolved here, once.
+    ///
+    /// # Errors
+    /// The catalog has kernel natives and no kernel set was injected, or the set does not provide one of them: the
+    /// host is refused, before any module is verified or run.
+    pub fn with_services(
+        catalog: Catalog,
+        services: crate::kernel::HostServices<'_>,
+    ) -> Result<Self, crate::kernel::HostError> {
+        match services.kernels {
+            Some(k) => Self::build(catalog, Some(&|n| k.kernel(n))),
+            None => Self::build(catalog, None),
+        }
+    }
+
+    /// The host of `catalog`, kernel natives bound by `kernel` (`None`: no kernel set was injected).
+    fn build(
+        catalog: Catalog,
+        kernel: Option<&dyn Fn(Native) -> Option<crate::kernel::KernelFn>>,
+    ) -> Result<Self, crate::kernel::HostError> {
+        let mut entries = Vec::with_capacity(catalog.len());
+        for native in catalog.natives() {
+            let func = match implementation(native) {
+                Binding::Function(f) => Impl::Function(f),
+                Binding::Leaf(f) => Impl::Function(f.entry()),
+                Binding::Member(m) => Impl::Member(m),
+                Binding::Kernel => match kernel.map(|k| k(native)) {
+                    Some(Some(k)) => Impl::Kernel(k, native),
+                    Some(None) => {
+                        return Err(crate::kernel::HostError::KernelMissing {
+                            native: native.name(),
+                        })
+                    }
+                    None => {
+                        return Err(crate::kernel::HostError::NoKernels {
+                            native: native.name(),
+                        })
+                    }
+                },
+            };
+            entries.push(NativeEntry {
                 name: native.name(),
-                func: implementation(native).into(),
+                func,
                 opt: match native {
                     Native::MapGet => Some(OptNative::MapGet),
                     Native::MapRemove => Some(OptNative::MapRemove),
                     _ => None,
                 },
                 class: native.class(),
-            })
-            .collect();
-        NativeHost {
+            });
+        }
+        Ok(NativeHost {
             catalog,
             entries,
             registry: NativeRegistry::of_catalog(catalog),
-        }
+        })
     }
 
     /// An empty host (for modules that call no natives).
     #[must_use]
     pub fn new() -> Self {
-        Self::of_catalog(Catalog::EMPTY)
+        Self::kernel_free(KernelFree::EMPTY)
     }
 
     /// The M0 host: `print` at index 0 only.
     #[must_use]
     pub fn with_print() -> Self {
-        Self::of_catalog(Catalog::PRINT)
+        Self::kernel_free(KernelFree::PRINT)
     }
 
     /// The standard host of the language (v6): `print`, then the `Error` natives.
     #[must_use]
     pub fn standard() -> Self {
-        Self::of_catalog(Catalog::STANDARD)
+        Self::kernel_free(KernelFree::STANDARD)
     }
 
     /// The conformance host (v6): the standard host plus the **test-only** resource catalog used by the conformance
@@ -373,7 +476,7 @@ impl NativeHost {
     /// `fail-close` makes that operation fail. Every effective operation writes one line to the output.
     #[must_use]
     pub fn conformance() -> Self {
-        Self::of_catalog(Catalog::CONFORMANCE)
+        Self::kernel_free(KernelFree::CONFORMANCE)
     }
 
     /// The host of this host's catalog followed by the generic collection natives (format v8): the members of
@@ -391,7 +494,22 @@ impl NativeHost {
         if self.catalog == self.catalog.with_collections() {
             return self;
         }
-        Self::of_catalog(self.catalog.with_collections())
+        // The kernels this host was built with stay bound to the same natives.
+        let kernels: Vec<(Native, crate::kernel::KernelFn)> = self
+            .catalog
+            .natives()
+            .zip(&self.entries)
+            .filter_map(|(n, e)| match e.func {
+                Impl::Kernel(k, _) => Some((n, k)),
+                _ => None,
+            })
+            .collect();
+        let lookup = |n: Native| kernels.iter().find(|(m, _)| *m == n).map(|(_, k)| *k);
+        match Self::build(self.catalog.with_collections(), Some(&lookup)) {
+            Ok(h) => h,
+            // Unreachable: every kernel native of the extended catalog is one of this host's.
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// The catalog this host was built from.
@@ -414,9 +532,26 @@ impl NativeHost {
             opt: None,
             class: pura_natives::Class::Unclassified,
         });
-        let i = self.registry.push(sig);
+        let i = self
+            .registry
+            .push_named(pura_bytecode::ContractId::new(name, 1), sig);
         assert_eq!(i, self.entries.len() - 1);
         i
+    }
+
+    /// Replaces the implementation of native `idx`, keeping its contract and identity (so a module verified against
+    /// the catalog still runs on this host): test hosts only, to exercise what the VM does with a native that does not
+    /// conform to its contract.
+    #[cfg(test)]
+    pub(crate) fn replace_impl(
+        &mut self,
+        idx: usize,
+        func: impl Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure> + 'static,
+    ) {
+        let e = self.entries.get_mut(idx).expect("a native of the host");
+        e.func = Impl::Boxed(Box::new(func));
+        // A replaced implementation is not the catalog's leaf: it receives the general context.
+        e.class = pura_natives::Class::Unclassified;
     }
 
     /// Appends a generic native with a parametric signature after the catalog's natives: test hosts only.
@@ -433,7 +568,9 @@ impl NativeHost {
             opt: None,
             class: pura_natives::Class::Unclassified,
         });
-        let i = self.registry.push_generic(param_sig);
+        let i = self
+            .registry
+            .push_generic_named(pura_bytecode::ContractId::new(name, 1), param_sig);
         assert_eq!(i, self.entries.len() - 1);
         i
     }
@@ -498,7 +635,8 @@ impl NativeHost {
     }
 
     /// Whether `verified` is the registry a module must have been verified against to run on this host: this
-    /// host's own registry (the same object), or one equal to it contract by contract.
+    /// host's own registry (the same object), or one equal to it identity by identity and contract by contract (a host
+    /// whose natives are other operations with the same signatures does not have the registry).
     #[must_use]
     pub fn has_registry(&self, verified: &NativeRegistry) -> bool {
         std::ptr::eq(&self.registry, verified) || self.registry == *verified
@@ -565,6 +703,7 @@ impl NativeHost {
             let v = match &e.func {
                 Impl::Function(f) => f(args, ctx)?,
                 Impl::Member(m) => call_member(*m, args, ctx)?,
+                Impl::Kernel(k, n) => crate::kernel::invoke(*k, *n, self.catalog, args, ctx)?,
                 #[cfg(test)]
                 Impl::Boxed(f) => f(args, ctx)?,
             };
@@ -650,6 +789,137 @@ fn int_of(n: u64) -> Value {
 fn error_new(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     let msg = arg_str(args, 0, ctx.view())?;
     ctx.new_error_obj(Rc::new(ErrorObj::new(msg)))
+}
+
+// ---- test-only natives of composite signatures (conformance catalog; not a standard library) ----------------------
+
+/// The number of parts of `s` split at `sep` (one more than the separators).
+fn part_count(s: &str, sep: char) -> u64 {
+    1 + s.matches(sep).count() as u64
+}
+
+/// `test_split(s: String) -> List<String>`: the comma-separated parts of `s`. The result's size follows the input, so
+/// it is built through a list admission against the declared `List<String>`: the list (one element per part, counted
+/// first and charged as work) is admitted before any part exists, and each part is admitted before it is copied.
+fn test_split(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let s = arg_str(args, 0, ctx.view())?;
+    let want = ctx.declared_ret();
+    let mut list = ctx.admit_list(want, None, part_count(&s, ','), s.len() as u64)?;
+    for part in s.split(',') {
+        list.push_str(part)?;
+    }
+    list.finish()
+}
+
+/// `test_lookup(text: String, key: String) -> Result<Option<String>, Error>`: in a `k=v;k=v` text, `Ok(Some(v))` for
+/// the first entry of `key`, `Ok(None)` when there is none, and `Err(error)` when the text contains `fail` (an expected
+/// failure), built by typed construction against the declared nested type.
+fn test_lookup(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    use ctx::Out;
+    let text = arg_str(args, 0, ctx.view())?;
+    let key = arg_str(args, 1, ctx.view())?;
+    let out = if text.contains("fail") {
+        Out::Err(Box::new(Out::Error("lookup failed")))
+    } else {
+        let found = text
+            .split(';')
+            .filter_map(|e| e.split_once('='))
+            .find(|(k, _)| *k == &*key)
+            .map(|(_, v)| Out::Some(Box::new(Out::Str(v))));
+        Out::Ok(Box::new(found.unwrap_or(Out::None)))
+    };
+    ctx.build(out)
+}
+
+/// The id of a value type in the conformance catalog (the catalog that has the shape natives below). Every catalog that
+/// has these natives numbers the type the same way; a mismatch would be refused by the return check, never accepted.
+const fn conformance_value_type(v: ValueType) -> OpaqueTy {
+    match OpaqueTy::in_catalog(Catalog::CONFORMANCE, v) {
+        Some(t) => t,
+        None => panic!("the conformance catalog has the value types of its shape natives"),
+    }
+}
+const TEST_PATH: OpaqueTy = conformance_value_type(ValueType::TestPath);
+const TEST_TAG: OpaqueTy = conformance_value_type(ValueType::TestTag);
+
+/// The text of an opaque value argument of value type `ty` (any other value is an argument-contract failure).
+fn arg_opaque_text(
+    args: &[Value],
+    i: usize,
+    ty: OpaqueTy,
+    heap: &Heap,
+) -> Result<Rc<str>, NativeFailure> {
+    match args.get(i) {
+        Some(Value::Obj(h)) => match heap.get(h) {
+            Ok(HObj::Opaque {
+                ty: t,
+                payload: OpaquePayload::Text(s),
+            }) if *t == ty => Ok(Rc::clone(s)),
+            _ => Err(NativeFailure::ArgumentContract),
+        },
+        _ => Err(NativeFailure::ArgumentContract),
+    }
+}
+
+/// `test_glob(text: String) -> Result<List<TestPath>, Error>`: the comma-separated paths of `text` as opaque
+/// `TestPath` values, or `Err(error)` when `text` is empty. The list follows the input, so it is built through a list
+/// admission against the declared `Ok` payload type (each path admitted before it is copied), then wrapped in `Ok`.
+fn test_glob(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    use ctx::Out;
+    let text = arg_str(args, 0, ctx.view())?;
+    if text.is_empty() {
+        return ctx.build(Out::Err(Box::new(Out::Error("empty glob"))));
+    }
+    let Some(want) = ctx.declared_payload(pura_bytecode::Intrinsic::Result, 0) else {
+        return Err(NativeFailure::ReturnContract {
+            expected: ctx.declared_ret(),
+            found: ValTy::CollKind(pura_bytecode::CollCtor::List),
+        });
+    };
+    let mut list = ctx.admit_list(
+        want,
+        Some(TEST_PATH),
+        part_count(&text, ','),
+        text.len() as u64,
+    )?;
+    for part in text.split(',') {
+        list.push_opaque_text(TEST_PATH, part)?;
+    }
+    let paths = list.finish()?;
+    ctx.wrap(0, Some(paths))
+}
+
+/// `test_path(text: String) -> TestPath`: an opaque value through the ordinary native call.
+fn test_path_of(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_str(args, 0, ctx.view())?;
+    ctx.new_opaque(TEST_PATH, OpaquePayload::Text(text))
+}
+
+/// `test_path_text(p: TestPath) -> String`: the text of a path.
+fn test_path_text(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_opaque_text(args, 0, TEST_PATH, ctx.view())?;
+    ctx.new_str(text)
+}
+
+/// `test_tag(text: String) -> TestTag`: a value of an opaque type without capabilities.
+fn test_tag_of(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_str(args, 0, ctx.view())?;
+    ctx.new_opaque(TEST_TAG, OpaquePayload::Text(text))
+}
+
+/// `TestTag.text(t: TestTag) -> String`: a member of an opaque value type (in the member table; not reachable from
+/// source).
+fn test_tag_text(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let text = arg_opaque_text(args, 0, TEST_TAG, ctx.view())?;
+    ctx.new_str(text)
+}
+
+/// `test_half(x: Float) -> Float`: a `Float` leaf through the ordinary native call.
+fn test_half(args: &[Value], _ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    match args.first() {
+        Some(Value::Float(x)) => Ok(Value::Float(x / 2.0)),
+        _ => Err(NativeFailure::ArgumentContract),
+    }
 }
 
 /// `error_message(e: Error) -> String`.
@@ -915,6 +1185,10 @@ fn format_top(
         Value::Unit => Err(NativeFailure::NotPrintable { found: ValTy::Unit }),
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
             HObj::Str(s) => buf.put(s), // top-level string: unquoted (M0)
+            // A top-level opaque value of a type that declares `Printable` renders its text unquoted, like a top-level
+            // string; one that does not is refused (a value whose static type was not proven reaches print through a
+            // merge; the declaration, never the value, decides).
+            HObj::Opaque { ty, payload } => put_opaque(*ty, payload, false, buf),
             // A top-level `Error`: its message and secondaries (v6), precharged against the print work budget and,
             // under a finite step policy, its weight in steps, before it is rendered.
             HObj::Error(e) => {
@@ -924,6 +1198,34 @@ fn format_top(
             _ => format_nested(v, heap, type_defs, instances, 0, &mut work, buf),
         },
         _ => format_nested(v, heap, type_defs, instances, 0, &mut work, buf),
+    }
+}
+
+/// Renders an opaque value: its text, quoted when nested (like a string), when its type declares `Printable`; refused
+/// otherwise (the declaration, never the payload, decides). Kept out of line so the recursive formatter's frame does not
+/// grow with this rarely used case (the deepest accepted shapes must still run on the minimum supported stack).
+#[inline(never)]
+fn put_opaque(
+    ty: OpaqueTy,
+    payload: &OpaquePayload,
+    quoted: bool,
+    buf: &mut FmtBuf<'_>,
+) -> Result<(), NativeFailure> {
+    if !ty.declares(pura_natives::Caps::PRINT) {
+        return Err(NativeFailure::NotPrintable {
+            found: ValTy::Opaque(ty.id()),
+        });
+    }
+    // A type that declares `Printable` is a text (a catalog invariant); any other payload is refused, never rendered.
+    let OpaquePayload::Text(s) = payload else {
+        return Err(NativeFailure::NotPrintable {
+            found: ValTy::Opaque(ty.id()),
+        });
+    };
+    if quoted {
+        buf.put_quoted(s)
+    } else {
+        buf.put(s)
     }
 }
 
@@ -1197,6 +1499,9 @@ fn format_nested(
         }
         Value::Obj(h) => match heap.get(h).map_err(|_| NativeFailure::HeapIntegrity)? {
             HObj::Str(s) => buf.put_quoted(s)?,
+            // A nested opaque value of a type that declares `Printable` renders like a nested string (quoted and
+            // escaped); one that does not is refused.
+            HObj::Opaque { ty, payload } => put_opaque(*ty, payload, true, buf)?,
             // A cell is never printed (verified); defensively, a controlled failure.
             HObj::Cell(_) | HObj::OpenCell(_) => {
                 return Err(NativeFailure::NotPrintable { found: ValTy::Cell })
@@ -1315,22 +1620,37 @@ fn format_composite(
         TypeDef::Record {
             name,
             fields: fdefs,
+            visibility,
             ..
         } => {
             buf.put(name)?;
             buf.put(" { ")?;
-            for (i, (fname, _)) in fdefs.iter().enumerate() {
-                if i > 0 {
+            // Every field public: `Name { a: 1, b: 2 }`. Some field private: the public fields, then `..`
+            // (`Name { a: 1, .. }`, `Name { .. }`). Only the shown positions are walked, so a private field costs
+            // neither print work nor a visit of its value. One loop serves both forms, which keeps this frame (on the
+            // recursion path of nested values) as small as the all-public rendering needs.
+            let public = visibility.public_positions();
+            let shown = public.map_or(fdefs.len(), <[usize]>::len);
+            for j in 0..shown {
+                // `j < shown`, so the position exists; an absent one would fail the field lookup below.
+                let i = public.map_or(j, |p| p.get(j).copied().unwrap_or(usize::MAX));
+                if j > 0 {
                     buf.put(", ")?;
                 }
+                let (Some((fname, _)), Some(fv)) = (fdefs.get(i), fields.get(i)) else {
+                    return Err(NativeFailure::NotPrintable {
+                        found: ValTy::Composite(type_idx),
+                    });
+                };
                 buf.put(fname)?;
                 buf.put(": ")?;
-                let fv = fields.get(i).ok_or(NativeFailure::NotPrintable {
-                    found: ValTy::Composite(type_idx),
-                })?;
                 format_nested(fv, heap, type_defs, instances, depth + 1, work, buf)?;
             }
-            buf.put(" }")?;
+            buf.put(match public {
+                None => " }",
+                Some(_) if shown == 0 => ".. }",
+                Some(_) => ", .. }",
+            })?;
         }
         TypeDef::Enum { name, variants, .. } => {
             let var = variants
@@ -2350,6 +2670,7 @@ mod tests {
                     ("hostname".to_string(), TypeExpr::Prim(PrimTy::Str)),
                     ("asn".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
+                visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "Status".to_string(),
@@ -2403,6 +2724,113 @@ mod tests {
         );
     }
 
+    /// A record definition with the given `(name, private)` fields, all of type `Int`.
+    fn record_def(name: &str, fields: &[(&str, bool)]) -> TypeDef {
+        TypeDef::Record {
+            name: name.to_string(),
+            params: vec![],
+            fields: fields
+                .iter()
+                .map(|(f, _)| ((*f).to_string(), TypeExpr::Prim(PrimTy::Int)))
+                .collect(),
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(
+                fields.iter().map(|(_, p)| *p),
+            ),
+        }
+    }
+
+    /// One instance per type definition (instance id == type-definition index).
+    fn identity_instances(n: u32) -> Vec<ClosedEntry> {
+        (0..n)
+            .map(|base| ClosedEntry::Instance(InstanceEntry { base, args: vec![] }))
+            .collect()
+    }
+
+    #[test]
+    fn private_fields_print_as_an_ellipsis_after_the_public_fields() {
+        let defs = vec![
+            record_def("Mixed", &[("a", false), ("secret", true), ("b", false)]),
+            record_def("Hidden", &[("x", true), ("y", true)]),
+            record_def("Open", &[("p", false), ("q", false)]),
+            record_def("Tail", &[("secret", true), ("z", false)]),
+        ];
+        let inst = identity_instances(4);
+        let mixed = vcomp(0, 0, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        assert_eq!(
+            format_printable(&mixed, &defs, &inst).unwrap(),
+            "Mixed { a: 1, b: 3, .. }"
+        );
+        let hidden = vcomp(1, 0, vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(
+            format_printable(&hidden, &defs, &inst).unwrap(),
+            "Hidden { .. }"
+        );
+        // No private field: unchanged rendering.
+        let open = vcomp(2, 0, vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(
+            format_printable(&open, &defs, &inst).unwrap(),
+            "Open { p: 1, q: 2 }"
+        );
+        // A private field before a public one.
+        let tail = vcomp(3, 0, vec![Value::Int(9), Value::Int(4)]);
+        assert_eq!(
+            format_printable(&tail, &defs, &inst).unwrap(),
+            "Tail { z: 4, .. }"
+        );
+    }
+
+    #[test]
+    fn a_private_field_value_is_never_visited() {
+        // The private field holds a value that cannot be printed (a cell, refused when visited): printing the record
+        // succeeds only because the value is not visited.
+        let defs = vec![record_def("Guarded", &[("shown", false), ("cell", true)])];
+        let inst = identity_instances(1);
+        let cell = with_heap(|h| alloc_or_release(h, HObj::Cell(Value::Int(5))).unwrap());
+        let g = vcomp(0, 0, vec![Value::Int(7), cell]);
+        assert_eq!(
+            format_printable(&g, &defs, &inst).unwrap(),
+            "Guarded { shown: 7, .. }"
+        );
+        // The same layout with the field public visits the cell and is refused.
+        let open = vec![record_def("Guarded", &[("shown", false), ("cell", false)])];
+        let cell = with_heap(|h| alloc_or_release(h, HObj::Cell(Value::Int(5))).unwrap());
+        let g = vcomp(0, 0, vec![Value::Int(7), cell]);
+        assert_eq!(
+            format_printable(&g, &open, &inst),
+            Err(NativeFailure::NotPrintable { found: ValTy::Cell })
+        );
+    }
+
+    #[test]
+    fn private_fields_cost_no_print_work_at_the_limit() {
+        // `P { a, b, priv c }` with `a`, `b` and `c` all sharing the level below: a level costs 1 + 2 × (level below)
+        // units when `c` is skipped, so level 19 costs 2^20 − 1 units. Wrapped in `W { x }` it is exactly
+        // `MAX_PRINT_WORK` (accepted); in `W2 { x, y }` one unit more (refused). Visiting `c`, or charging it even one
+        // unit, would exceed the limit at both sizes.
+        let defs = vec![
+            record_def("P", &[("a", false), ("b", false), ("c", true)]),
+            record_def("W", &[("x", false)]),
+            record_def("W2", &[("x", false), ("y", false)]),
+        ];
+        let inst = identity_instances(3);
+        let mut v = Value::Int(1);
+        for _ in 0..19 {
+            let (b, c) = (dup(&v), dup(&v));
+            v = vcomp(0, 0, vec![v, b, c]);
+        }
+        let at = vcomp(1, 0, vec![dup(&v)]);
+        let text = format_printable(&at, &defs, &inst).expect("exactly at the work limit");
+        assert!(text.starts_with("W { x: P { a: P { a: "));
+        assert!(text.ends_with(", .. }, .. } }"));
+        // 2^19 leaves `1` and 2^19 − 1 records `P { a: _, b: _, .. }` (18 bytes each), inside `W { x: _ }`.
+        assert_eq!(text.len(), (1 << 19) + 18 * ((1 << 19) - 1) + 9);
+        let over = vcomp(2, 0, vec![v, Value::Int(0)]);
+        assert_eq!(
+            format_printable(&over, &defs, &inst),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+    }
+
     // ---- output-byte accounting (shared subtrees, byte budget, output steps, atomicity, storage failure) ----------
 
     /// One record definition `P { a, b }` and its instance (instance id 0), for shared-subtree values.
@@ -2414,6 +2842,7 @@ mod tests {
                 ("a".to_string(), TypeExpr::Prim(PrimTy::Str)),
                 ("b".to_string(), TypeExpr::Prim(PrimTy::Str)),
             ],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         }];
         let inst = vec![ClosedEntry::Instance(InstanceEntry {
             base: 0,
@@ -3580,6 +4009,8 @@ mod leaf_entries {
     #[allow(unused_imports)]
     use super::{
         error_message, error_new, error_omitted_count, error_secondary, error_secondary_count,
+        test_glob, test_half, test_lookup, test_path_of, test_path_text, test_split, test_tag_of,
+        test_tag_text,
     };
 
     /// A leaf native's entry point (constructed only by `leaf!`).
@@ -3617,4 +4048,95 @@ mod leaf_entries {
     leaf!(SETFROM, c::set_from);
     leaf!(SETCLEAR, c::set_clear);
     leaf!(SETCLONE, c::set_clone);
+    leaf!(TESTSPLIT, test_split);
+    leaf!(TESTLOOKUP, test_lookup);
+    leaf!(TESTHALF, test_half);
+    leaf!(TESTGLOB, test_glob);
+    leaf!(TESTPATHOF, test_path_of);
+    leaf!(TESTPATHTEXT, test_path_text);
+    leaf!(TESTTAGOF, test_tag_of);
+    leaf!(TESTTAGTEXT, test_tag_text);
+}
+
+#[cfg(test)]
+mod opaque_arg_tests {
+    use super::*;
+
+    /// A native reads an opaque argument only as the value type it declares: a value of another opaque type, or a
+    /// string, is an argument-contract failure (a verified module cannot pass one; the check is the native's own).
+    #[test]
+    fn an_opaque_argument_is_read_only_as_its_declared_type() {
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let mk = |heap: &mut Heap, o: HObj| crate::value::alloc_or_release(heap, o).unwrap();
+        let path = mk(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_PATH,
+                payload: OpaquePayload::Text(Rc::from("p")),
+            },
+        );
+        let tag = mk(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_TAG,
+                payload: OpaquePayload::Text(Rc::from("t")),
+            },
+        );
+        let s = mk(&mut heap, HObj::Str(Rc::from("s")));
+        let args = [path, tag, s];
+        assert_eq!(
+            arg_opaque_text(&args, 0, TEST_PATH, &heap).as_deref(),
+            Ok("p")
+        );
+        assert_eq!(
+            arg_opaque_text(&args, 1, TEST_PATH, &heap),
+            Err(NativeFailure::ArgumentContract)
+        );
+        assert_eq!(
+            arg_opaque_text(&args, 2, TEST_PATH, &heap),
+            Err(NativeFailure::ArgumentContract)
+        );
+        assert_eq!(
+            arg_opaque_text(&args, 3, TEST_PATH, &heap),
+            Err(NativeFailure::ArgumentContract)
+        );
+        for v in args {
+            v.release(&mut heap);
+        }
+    }
+
+    /// Printing an opaque value is decided by its type's declaration: a `TestPath` (declares `Printable`) renders its
+    /// text, a `TestTag` (declares nothing) is refused even though its payload is a text.
+    #[test]
+    fn printing_an_opaque_value_follows_its_declaration() {
+        let mut heap = crate::value::new_heap(u32::MAX, u64::MAX).unwrap();
+        let path = crate::value::alloc_or_release(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_PATH,
+                payload: OpaquePayload::Text(Rc::from("a/b")),
+            },
+        )
+        .unwrap();
+        let tag = crate::value::alloc_or_release(
+            &mut heap,
+            HObj::Opaque {
+                ty: TEST_TAG,
+                payload: OpaquePayload::Text(Rc::from("t")),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            format_printable(&path, &heap, &[], &[]).as_deref(),
+            Ok("a/b")
+        );
+        assert_eq!(
+            format_printable(&tag, &heap, &[], &[]),
+            Err(NativeFailure::NotPrintable {
+                found: ValTy::Opaque(TEST_TAG.id())
+            })
+        );
+        path.release(&mut heap);
+        tag.release(&mut heap);
+    }
 }

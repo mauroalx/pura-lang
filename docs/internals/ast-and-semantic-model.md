@@ -24,6 +24,34 @@ A minimal tree for the M0 subset, carrying a `Span` (location) and, since M0.3, 
   `Expr::Index { base, index }`, `Stmt::SetIndex { target, value }` (the target is an `Expr::Index`),
   `Stmt::For(ForStmt { first, second, iterable, body })`, `Stmt::Break` and `Stmt::Continue`.
 
+### Members of records and enums
+
+A `RecordDecl` or `EnumDecl` holds its member functions (`MemberDecl`) after its fields or variants. The parser makes
+each member an ordinary `FuncDecl`: a method's receiver becomes the first parameter `self`, typed as the owner applied
+to its type parameters, and the owner's type parameters (with fresh node identities) are prepended to the member's
+own. `Program::functions()` is the one canonical order of every function declaration (each top-level function at its
+position, a type's members at the type's position); semantic analysis numbers functions in that order and lowering
+emits them in it. Member functions are bound in no scope: the semantic model records, by call node, the direct target
+of a method call (`is_member_call`) or of an associated-function call (`is_assoc_call`).
+
+Explicit type arguments of a member call are kept on the call node: `Expr::Apply.type_args` for
+`recv.name::<T>(args)` (empty for every other call) and `Expr::EnumCtor.member_type_args` for
+`Type[::<A>]::name::<B>(args)` (empty for an enum constructor). They are the member's own type parameters; the owner's
+come from the receiver's type or the path. A member call with type arguments is typed like one without, through the
+same generic-call path (`infer_generic_call_at`), and lowering reads the recorded resolution as for any generic call.
+
+### Private fields
+
+`FieldDecl.vis` is `Public` unless the field is declared with the contextual `priv`. Semantic analysis keeps the
+privacy of every field with the field list of `RecordDef`/`GenericRecordDef` (set together by `set_fields`, with the
+first private field precomputed) and the declaring module in the record owner tables. Every read, write and call of a
+field is typed by `infer_field`, which calls `check_field_visible`; every record literal goes through
+`check_construction_visible` before its shape is checked. Both report `E0043` outside the declaring module. The E0045
+check of public declarations skips private fields. Privacy is a compile-time rule. Lowering also carries each field's
+flag into the record's bytecode type definition (`RecordDef::field_is_private` / `GenericRecordDef::field_is_private`,
+format 13 kind `3`), where its only use is `print`, which shows the public fields followed by `..`; field access,
+construction, equality and hashing in the VM are unchanged by it.
+
 ### `to_sexpr` (test oracle)
 
 `to_sexpr(&Program) -> String` is a deterministic textual form used by the golden conformance tests.

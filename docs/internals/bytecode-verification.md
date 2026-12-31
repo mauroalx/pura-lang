@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 step 7; extended for bytecode format **v4** — authoritative signatures,
 composite types and generics, Alpha A1.0–A1.3 implementation candidate, EXPERIMENTAL). Crate: `pura-bytecode`
 (module `verify`). **Execution** is the VM (M0.4, IMPLEMENTED). Spec: `MILESTONE_0.md` §7/§11, RFC-0002.
-The only accepted format is v12; v1–v11 are rejected by the decoder (`UnsupportedVersion`).
+The only accepted format is v13; v1–v12 are rejected by the decoder (`UnsupportedVersion`).
 
 ## Objective
 
@@ -60,7 +60,8 @@ uninitialized register is **not** `Unit`, `nil`, or any language value.
 ### 4. Static type safety
 Each register carries an abstract type in the two-point lattice `Ty(ValTy) ⊐ Unknown` ("not yet
 reached in the fixpoint" is the absence of a frame, not a type). `LoadConst` gives the constant's
-exact type; the typed opcodes give their result types (`IntArith` → `Int`, comparisons → `Bool`, …);
+exact type; the typed opcodes give their result types (`IntArith` and `IntBits` → `Int`, comparisons → `Bool`, …;
+`IntBits`, format 13, requires both operands `Int` like `IntArith`);
 `Move` propagates its source's type. For each typed operand the verifier:
 
 - **rejects** a statically **known-wrong** type (`TypeMismatch`), e.g. `StrEq` on `Int` registers;
@@ -183,9 +184,49 @@ native registry** immutably for `'a`. Consequences:
   doctests pin this (a forged literal and a mutate-while-borrowed both fail to compile).
 - **Single source of native contracts.** The witness carries the exact registry it was verified
   against (`Verified::natives`), and `NativeRegistry` is `PartialEq`/`Eq`. The VM must execute
-  against a registry **equal** to that one — same `NativeIdx` identity/ordering, arity, and return
-  types — so the native contracts used at execution match those used at verification. The compiler,
-  verifier, and VM thus share one registry contract (owned by `pura-bytecode`, injected by the caller).
+  against a registry **equal** to that one — the same identity (qualified name and contract version), contract and
+  handle types at every index — so the operations executed are the ones verified. The compiler, verifier, and VM thus
+  share one registry contract (owned by `pura-bytecode`, injected by the caller).
+
+### Native identity (format v13)
+
+A native call carries the native's index in the host catalog. An index says *where* an operation is, not *which*
+one: two catalogs may place different operations of the same signature at one index (`Map.get` and `Map.remove`
+have equal contracts), so contracts alone cannot tell a module built for one catalog from a module built for another.
+Every registry entry therefore has an identity (`ContractId`: qualified catalog name + contract version), and a module
+lists the identities it was compiled against (`BytecodeModule::imports`).
+
+- **Binding, before any module-dependent analysis.** Right after the registry's own catalog check (which also requires
+  one identity per native and per handle type, no name repeated), the verifier binds the imports: both lists must be in
+  strictly increasing order and no longer than the registry's; every native import must name the registry's identity
+  at that index (`NativeIdentityMismatch`; an index the registry lacks is `NativeImportUnbound`); every handle import
+  likewise (`HandleIdentityMismatch`, `HandleImportUnbound`); and every handle type that the contract of an imported
+  native names must be imported (`HandleNotImported`).
+- **Use requires import.** In the structural pass, a `CallNative`/`CallNativeT` whose index is not imported is refused
+  at the instruction (`NativeNotImported`, after the range check), and so is a `CleanupPushDispose` of a handle type
+  that is not imported.
+- **Opaque value types.** A registry may declare opaque value types (`NativeRegistry::with_value_types`): per value-type
+  id, its declared capabilities and its identity. The catalog check refuses lists of different lengths, a repeated
+  identity, and any capability other than `Equatable` and `Printable` (the VM compares and prints opaque values but does
+  not hash or order them, so a declaration of `Hashable` or `Comparable` is refused before any module is examined).
+  Value-type imports are bound like handle imports (`ValueTypeIdentityMismatch`, `ValueTypeImportUnbound`, strictly
+  increasing ids); every value type the contract of an imported native names must be imported, and — right after the
+  structural pre-pass has bounded every type expression's depth, before any capability is derived — so must every value
+  type that **any type position** of the module names (type definitions, closed entries, signatures, open tables, capture
+  slots, call type arguments): `ValueTypeNotImported`. An opaque value type has exactly the registry's capabilities in
+  every derivation (map keys, set elements, bounds, `ValueEq`, the capabilities of composites and collections over it);
+  an id the registry does not declare has none. A native argument statically of an opaque value type that lacks the
+  native's required capability (`print` needs `Printable`) is refused (`CapabilityNotAvailable`); a value whose type was
+  not proven (a merged register) keeps the run-time check, where printing an opaque value of a type that does not
+  declare `Printable` fails with `NotPrintable`. Like other concrete native arguments, an opaque argument of another
+  type than the native's parameter is a run-time obligation (the native refuses it).
+- **What is accepted.** A program that calls one operation rather than another of the same signature imports the one
+  it calls and is accepted; what is refused is a module whose expected operation is not the one the registry binds at
+  that index — another name, another contract version, or no native at all.
+- **No execution cost.** The binding is positional: instruction operands stay catalog indices and nothing is looked up
+  when a native is called. A catalog whose order changed is refused, not remapped.
+- **Not authentication.** Identity of contract says which operation each index denotes; it does not authenticate the
+  module, its origin or its integrity.
 
 A successful verification means **structurally sound, control-flow valid, definitely-initialized, and
 type-checked where statically possible** — it does **not** mean the module will terminate, nor that it
@@ -230,7 +271,10 @@ A generic module is verified in a fixed order; every step fails closed with a sp
    built directly rather than decoded); this is checked before the table is traversed.
 2. **Definitions.** The definition graph must be acyclic, counting bases nested inside application
    arguments (`Box<Node>` inside `Node` is recursion). Every type application in a field/payload slot
-   must **entail** its base's declared bounds, using the definition's own parameter bounds.
+   must **entail** its base's declared bounds, using the definition's own parameter bounds. Before that, every
+   composite has at most 65,535 members and a record's field visibility (format 13) must describe its own fields
+   (`TypeDefMalformed` otherwise; a decoded module always satisfies both). The visibility is checked, never used:
+   no instruction's typing or admission depends on whether a field is private.
 3. **Growth check.** A parameter-level weighted graph over every application site (slots, signatures,
    open tables, call type arguments) must have no reachable strictly-positive-weight cycle, so the
    instantiation closure is finite. This check is sound and conservative: it rejects some programs that
@@ -468,16 +512,21 @@ and leaves nothing to the VM's type checks.
   unchanged. The type dataflow applies each edge's writes separately and charges them as it inserts them.
 - **Typed native calls.** The injected registry may give a native a **parametric signature** (`ParamSig`): type
   parameters with capability bounds, one pattern per parameter and a return pattern, where a pattern (`NTy`) is a
-  primitive leaf, a type parameter, a collection type over patterns, or — in the return only — the module's intrinsic
-  `Option` over a pattern. Before any module is verified the catalog's parametric signatures are checked
+  primitive or prelude `Error` leaf, a type parameter, a collection type over patterns, or — in the return only — the
+  module's intrinsic `Option` over a pattern or intrinsic `Result` over a pattern and the `Error` leaf. A typed native
+  may have no type parameter at all (a free native with a composite result such as `List<String>` or
+  `Result<Option<String>, Error>`). Before any module is verified the catalog's parametric signatures are checked
   (`NativeCatalogMalformed`): at most one per existing native; a fixed arity equal to the number of parameter
-  patterns; primitive leaves only; patterns nested at most 4 deep; every type parameter in range and bound inside a
+  patterns; primitive and `Error` leaves only (no handle); `Option`/`Result` only in the return, the error of a
+  `Result` being `Error`; patterns nested at most 4 deep; every type parameter in range and bound inside a
   collection parameter (so it never binds a bare argument such as a handle); every return type parameter occurring in a
   parameter. At a `CallNativeT` site the native must have a parametric signature and `argc` must equal its parameter
   count; each argument's exact type is matched against its pattern (first-order matching that binds every type
   parameter; `NativeSignatureMismatch` otherwise), every binding must satisfy its bound (`BoundNotSatisfied`), and the
-  declared `ret` must equal the substituted return pattern (`NativeSignatureMismatch`). A native with a parametric
-  signature called through a plain `CallNative` is rejected.
+  declared `ret` must equal the substituted return pattern (`NativeSignatureMismatch`); an `Option`/`Result` return
+  pattern substitutes to the module's intrinsic enum instance, and a module without the intrinsic definition cannot
+  form it (the site is refused). A native with a parametric signature called through a plain `CallNative` is
+  rejected.
 - **Charging before work.** In the read/type pass a `CollExtend` is charged `1 + 8·count` work units — its window at
   map size (two registers per entry), for each of the four checks that read it — and a `CallNativeT` `1 + 2·argc`,
   before the window is scanned. The window width actually used (one or two registers per entry, by the collection

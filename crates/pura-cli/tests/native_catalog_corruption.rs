@@ -2,13 +2,14 @@
 //! declarative catalog, so a host cannot disagree with its own catalog; what can still be presented is a module
 //! verified against **another** registry. Each case below alters the registry of a catalog in one way and checks that
 //! the run is refused before execution with the exact error (`NativeRegistryMismatch`), or that the registry is
-//! refused by the verifier (`NativeCatalogMalformed`) — and names the one alteration the registry cannot see.
+//! refused by the verifier (`NativeCatalogMalformed`). Every native carries its identity (bytecode v13), so natives of
+//! one contract exchanged — which a comparison of contracts alone cannot see — are refused too.
 
 use pura_bytecode::{
-    verify, BytecodeModule, FunctionChunk, HandleTypeSig, Instr, NativeRegistry, NativeSig,
-    ParamSig, PrimTy, TypeExpr, ValTy, VerifyError,
+    verify, BytecodeModule, ContractId, FunctionChunk, HandleTypeSig, Imports, Instr, NativeIdx,
+    NativeRegistry, NativeSig, ParamSig, PrimTy, Reg, TypeExpr, ValTy, VerifyError,
 };
-use pura_natives::{Catalog, Native};
+use pura_natives::{Catalog, Group, Native};
 use pura_vm::{run, Limits, NativeHost, VmError};
 
 fn trivial_module() -> BytecodeModule {
@@ -21,9 +22,9 @@ fn trivial_module() -> BytecodeModule {
     m
 }
 
-type Row = (NativeSig, Vec<ValTy>, Option<ParamSig>);
+type Row = (NativeSig, Vec<ValTy>, Option<ParamSig>, ContractId);
 
-/// The contracts of `reg`, one row per native, and its handle types.
+/// The contracts and identities of `reg`, one row per native, and its handle types.
 fn rows(reg: &NativeRegistry) -> (Vec<Row>, Vec<HandleTypeSig>) {
     let rows = (0..reg.len())
         .map(|i| {
@@ -31,6 +32,7 @@ fn rows(reg: &NativeRegistry) -> (Vec<Row>, Vec<HandleTypeSig>) {
                 *reg.get(i).unwrap(),
                 reg.param_types(i).unwrap().to_vec(),
                 reg.param_sig(i).cloned(),
+                reg.identity(i).unwrap().clone(),
             )
         })
         .collect();
@@ -40,16 +42,49 @@ fn rows(reg: &NativeRegistry) -> (Vec<Row>, Vec<HandleTypeSig>) {
     (rows, handles)
 }
 
+/// The registry of `rows` and `handles`. Handle types keep the identities of the catalog's handle types by position
+/// (an alteration of the handle rows changes their contracts, not their names).
 fn registry(rows: Vec<Row>, handles: Vec<HandleTypeSig>) -> NativeRegistry {
-    let (mut sigs, mut params, mut psigs) = (Vec::new(), Vec::new(), Vec::new());
-    for (s, p, ps) in rows {
+    let (mut sigs, mut params, mut psigs, mut ids) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (s, p, ps, id) in rows {
         sigs.push(s);
         params.push(p);
         psigs.push(ps);
+        ids.push(id);
     }
+    let handle_ids = Catalog::CONFORMANCE
+        .handle_types()
+        .take(handles.len())
+        .map(|h| ContractId::new(h.def().name, h.def().contract_version))
+        .collect();
+    // Value types are the catalog's (by position, like handle types): a catalog has them exactly when it has the shape
+    // test natives, which the rows' identities show (the alterations below change natives, not value types).
+    let has_shapes = ids.iter().any(|id: &ContractId| {
+        Catalog::CONFORMANCE
+            .natives()
+            .any(|n| n.name() == id.name && n.def().group == Group::TestShapes)
+    });
+    let values: Vec<_> = Catalog::CONFORMANCE
+        .value_types()
+        .filter(|_| has_shapes)
+        .collect();
+    let value_caps = (0..values.len())
+        .map(|i| {
+            NativeRegistry::of_catalog(Catalog::CONFORMANCE)
+                .value_type_caps(i as u16)
+                .expect("a conformance value type")
+        })
+        .collect();
+    let value_ids = values
+        .iter()
+        .map(|v| ContractId::new(v.def().name, v.def().contract_version))
+        .collect();
     NativeRegistry::from_parts(sigs, handles)
         .with_param_types(params)
         .with_param_sigs(psigs)
+        .with_identities(ids, handle_ids)
+        .with_value_types(value_caps, value_ids)
 }
 
 /// How an altered registry is refused.
@@ -108,7 +143,7 @@ const HOSTS: [Catalog; 4] = [
 #[test]
 fn the_rebuilt_registry_of_a_catalog_runs_on_its_host() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         let (r, h) = rows(host.registry_ref());
         let same = registry(r, h);
         assert_eq!(&same, host.registry_ref());
@@ -119,7 +154,7 @@ fn the_rebuilt_registry_of_a_catalog_runs_on_its_host() {
 #[test]
 fn a_missing_entry_is_refused() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         // The last native removed (the limit minus one), and the first.
         let (mut r, h) = rows(host.registry_ref());
         r.pop();
@@ -140,18 +175,33 @@ fn a_missing_entry_is_refused() {
 #[test]
 fn a_duplicated_entry_is_refused() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
-        // The last native listed twice (the limit plus one), and the first native listed twice.
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
+        // The last native listed twice (the limit plus one), and the first native listed twice: an identity repeated,
+        // which the verifier's catalog check refuses before any module is examined.
         let (mut r, h) = rows(host.registry_ref());
         r.push(r.last().unwrap().clone());
+        assert_eq!(
+            refusal(&registry(r, h), &host),
+            Some(Refused::Malformed),
+            "{c:?}"
+        );
+        let (mut r, h) = rows(host.registry_ref());
+        r.insert(0, r[0].clone());
+        assert_eq!(
+            refusal(&registry(r, h), &host),
+            Some(Refused::Malformed),
+            "{c:?}"
+        );
+        // The same contract listed twice under a new identity: the run is refused by the host.
+        let (mut r, h) = rows(host.registry_ref());
+        let mut extra = r.last().unwrap().clone();
+        extra.3 = ContractId::new("extra", 1);
+        r.push(extra);
         assert_eq!(
             run_against(&registry(r, h), &host),
             Err(VmError::NativeRegistryMismatch),
             "{c:?}"
         );
-        let (mut r, h) = rows(host.registry_ref());
-        r.insert(0, r[0].clone());
-        assert_eq!(refusal(&registry(r, h), &host), Some(shifted(c)), "{c:?}");
     }
 }
 
@@ -159,7 +209,7 @@ fn a_duplicated_entry_is_refused() {
 #[test]
 fn reordered_entries_of_different_contracts_are_refused() {
     for c in HOSTS {
-        let host = NativeHost::of_catalog(c);
+        let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
         let (mut r, h) = rows(host.registry_ref());
         r.swap(at(c, Native::Error), at(c, Native::ErrorMessage));
         assert_eq!(
@@ -170,7 +220,7 @@ fn reordered_entries_of_different_contracts_are_refused() {
     }
     // Two collection natives of different parametric signatures.
     let c = Catalog::language(false);
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let (mut r, h) = rows(host.registry_ref());
     r.swap(at(c, Native::ListPush), at(c, Native::ListGet));
     assert_eq!(
@@ -184,8 +234,8 @@ fn reordered_entries_of_different_contracts_are_refused() {
 #[test]
 fn a_wrong_signature_of_the_same_shape_is_refused() {
     use pura_bytecode::{CapabilityBits, NTy, NativeRet};
-    let c = Catalog::language(true);
-    let host = NativeHost::of_catalog(c);
+    let c = Catalog::CONFORMANCE.with_collections();
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let altered = |f: &dyn Fn(&mut Vec<Row>, &mut Vec<HandleTypeSig>)| {
         let (mut r, mut h) = rows(host.registry_ref());
         f(&mut r, &mut h);
@@ -255,7 +305,7 @@ fn a_wrong_signature_of_the_same_shape_is_refused() {
 #[test]
 fn a_wrong_handle_type_is_refused() {
     let c = Catalog::CONFORMANCE;
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     let (r, mut h) = rows(host.registry_ref());
     h[1].fallible = true;
     assert!(matches!(
@@ -279,7 +329,7 @@ fn a_wrong_handle_type_is_refused() {
 fn a_module_verified_for_another_catalog_is_refused() {
     for a in HOSTS {
         for b in HOSTS {
-            let host = NativeHost::of_catalog(b);
+            let host = NativeHost::of_catalog(b).expect("a catalog without kernels");
             let reg = NativeRegistry::of_catalog(a);
             let expected = if a == b {
                 Ok(())
@@ -291,14 +341,14 @@ fn a_module_verified_for_another_catalog_is_refused() {
     }
 }
 
-/// What a registry cannot see: natives of one contract exchanged (`Set.insert`/`Set.remove`, `Map.get`/`Map.remove`,
-/// `error_secondary_count`/`error_omitted_count`). The registries are equal, so nothing can be refused — which is
-/// why no layer orders natives or binds implementations by position: the order is the declarative catalog's, each
-/// layer selects by key, and the names at each index are frozen (see `native_catalog_frozen.rs`).
+/// Natives of one contract exchanged (`Set.insert`/`Set.remove`, `Map.get`/`Map.remove`,
+/// `error_secondary_count`/`error_omitted_count`): the contracts at every index are unchanged, but the operations bound
+/// at the two indices are not the host's. Their identities differ, so the host refuses the run before execution, and a
+/// module that calls one of them is refused by the verifier against the exchanged registry.
 #[test]
-fn natives_of_one_contract_are_indistinguishable_in_a_registry() {
+fn natives_of_one_contract_exchanged_are_refused_by_identity() {
     let c = Catalog::language(false);
-    let host = NativeHost::of_catalog(c);
+    let host = NativeHost::of_catalog(c).expect("a catalog without kernels");
     for (x, y) in [
         (Native::SetInsert, Native::SetRemove),
         (Native::SetRemove, Native::SetContains),
@@ -306,11 +356,61 @@ fn natives_of_one_contract_are_indistinguishable_in_a_registry() {
         (Native::ErrorSecondaryCount, Native::ErrorOmittedCount),
     ] {
         let (mut r, h) = rows(host.registry_ref());
-        r.swap(at(c, x), at(c, y));
-        assert_eq!(&registry(r, h), host.registry_ref(), "{x:?} {y:?}");
+        let (i, j) = (at(c, x), at(c, y));
+        // Same contract (what a comparison of contracts sees) ...
+        assert_eq!((&r[i].0, &r[i].1, &r[i].2), (&r[j].0, &r[j].1, &r[j].2));
+        r.swap(i, j);
+        let swapped = registry(r, h);
+        // ... but other operations: not the host's registry, and the run is refused before anything executes.
+        assert_ne!(&swapped, host.registry_ref(), "{x:?} {y:?}");
+        assert_eq!(
+            run_against(&swapped, &host),
+            Err(VmError::NativeRegistryMismatch),
+            "{x:?} {y:?}"
+        );
         // The host's own order is the catalog's: each name is at its key's index.
-        assert_eq!(host.name(at(c, x)), Some(x.name()));
-        assert_eq!(host.name(at(c, y)), Some(y.name()));
-        assert_ne!(x.name(), y.name());
+        assert_eq!(host.name(i), Some(x.name()));
+        assert_eq!(host.name(j), Some(y.name()));
     }
+    // A module calling `error_secondary_count`, compiled against the host's catalog, is refused by the exchanged
+    // registry at the call's import.
+    let (mut r, h) = rows(host.registry_ref());
+    let (i, j) = (
+        at(c, Native::ErrorSecondaryCount),
+        at(c, Native::ErrorOmittedCount),
+    );
+    r.swap(i, j);
+    let swapped = registry(r, h);
+    let mut m = BytecodeModule::new();
+    let k = m.consts.intern(pura_bytecode::Const::Str("x".into()));
+    let mut f = FunctionChunk::new("main", 0);
+    f.ret_ty = TypeExpr::Prim(PrimTy::Unit);
+    f.num_registers = 2;
+    f.code = vec![
+        Instr::LoadConst { dst: Reg(0), k },
+        Instr::CallNative {
+            native: NativeIdx(at(c, Native::Error) as u32),
+            base: Reg(0),
+            argc: 1,
+            dst: Reg(0),
+        },
+        Instr::CallNative {
+            native: NativeIdx(i as u32),
+            base: Reg(0),
+            argc: 1,
+            dst: Reg(1),
+        },
+        Instr::Return { src: None },
+    ];
+    m.functions.push(f);
+    m.imports = Imports::required(&m, host.registry_ref()).unwrap();
+    assert!(verify(&m, host.registry_ref()).is_ok());
+    assert_eq!(
+        verify(&m, &swapped).map(|_| ()),
+        Err(VerifyError::NativeIdentityMismatch {
+            index: i as u32,
+            expected: ContractId::new("error_secondary_count", 1),
+            found: ContractId::new("error_omitted_count", 1),
+        })
+    );
 }

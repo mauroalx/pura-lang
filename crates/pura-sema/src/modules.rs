@@ -116,14 +116,23 @@ impl BindingLimits {
 /// [`BindingLimits::max_declaration_name_bytes`]): kept next to the producers it describes.
 pub(crate) fn declaration_name_copies(item: &Item) -> u64 {
     match item {
-        // The model's function name and the bytecode chunk name.
-        Item::Func(f) if f.generic_params.is_empty() => 2,
-        // The analysis definition, the published model, the lowering consistency check and the chunk name.
-        Item::Func(_) => 4,
+        Item::Func(f) => function_name_copies(f),
         // The analysis definition, the published model and the bytecode type name.
         Item::Record(_) | Item::Enum(_) => 3,
         // Constants are evaluated; no qualified name is materialized.
         Item::Const(_) => 0,
+    }
+}
+
+/// The copies of a function's program-wide name (a top-level function or a member function, whose name is
+/// `Type::member`).
+pub(crate) fn function_name_copies(f: &pura_ast::FuncDecl) -> u64 {
+    if f.generic_params.is_empty() {
+        // The model's function name and the bytecode chunk name.
+        2
+    } else {
+        // The analysis definition, the published model, the lowering consistency check and the chunk name.
+        4
     }
 }
 

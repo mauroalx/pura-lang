@@ -1,14 +1,14 @@
 # Bytecode Encoding and Decoding
 
-**Status:** IMPLEMENTED; the current format is **version 12** (EXPERIMENTAL). Crate: `pura-bytecode` (module
+**Status:** IMPLEMENTED; the current format is **version 13** (EXPERIMENTAL). Crate: `pura-bytecode` (module
 `encode`). The semantic **verifier** and **execution** by the VM are separate steps (`bytecode-verification.md`,
 `vm-runtime.md`). Spec: `MILESTONE_0.md` §7/§11.
 
 > **Format versions.** The sections *Format*, *Binary-format fixtures* and the fixture tests describe the
-> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 12**
-> (§ *Format versions 9–12* below, which build on the layouts of versions 4–8 described after them); versions 1–11
-> are rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible encoder and limit layers
-> apply unchanged to version 12.
+> original M0 layout (version 1). The current encoder writes, and the decoder accepts, **only version 13**
+> (§ *Format version 13* and § *Format versions 9–12* below, which build on the layouts of versions 4–8 described after
+> them); versions 1–12 are rejected with `UnsupportedVersion`. The safe-decoding rules, resource bounds, fallible
+> encoder and limit layers apply unchanged to version 13.
 
 ## Objective
 
@@ -32,11 +32,69 @@ with a format that is an **explicit, stable byte layout** — independent of the
   a presence byte + register).
 - Encoding is **deterministic**: the same module encodes to the same bytes.
 
-## Format versions 9–12 (current: 12)
+## Format version 13 (current): native identity
+
+Version 13 adds one section, **imports**, between the closed type table and the function table, one instruction,
+the integer bit operation (opcode 55, below), and one type-definition kind, the **record with private fields** (kind
+`3`, below); every other section and every existing instruction and type-definition encoding is unchanged byte for
+byte. The header carries `format_version: u16 = 13`.
+
+| Opcode | Instruction | Operands, in wire order |
+|---|---|---|
+| 55 | `IntBits` | `op: u8` (`0` `&`, `1` `\|`, `2` `^`, `3` `<<`, `4` `>>`, `5` `>>>`; any other value is `BadTag { what: "integer bit operation" }`), `dst`, `a`, `b` |
+
+Opcodes `≥ 56` are `BadOpcode`.
+
+```text
+imports := n_natives: u32, n_natives × (index: u32, name: u32 len + UTF-8, contract_version: u16)
+           n_types: u32,   n_types × (kind: u8, id: u16, name: u32 len + UTF-8, contract_version: u16)
+```
+
+- A **native import** states, for a native index the module's `CallNative`/`CallNativeT` instructions use, the
+  identity of the operation the module was compiled against: the catalog's qualified name and the contract version.
+- A **catalog-type import** does the same for a catalog type the module relies on. `kind` `0` is a **handle type**
+  (an opaque resource type: one the module's cleanup instructions dispose, or one the contract of an imported native
+  names); `kind` `1` is an **opaque value type** (one any type position of the module names, or one the contract of an
+  imported native names). Handle-type imports come first; any other kind byte, or a handle-type import after a
+  value-type import, is `MalformedImport`. Handle types and value types are numbered separately (each from 0).
+- **Opaque value leaf:** `TypeExpr` and closed-table argument tag `0x10` followed by a `u16` value-type id (3 bytes,
+  charged like a handle leaf). Tags `0x05`, `0x08` and `≥ 0x11` remain `UnknownTypeExprTag`.
+- Decoding bounds: each count is checked against its supported ceiling (`MAX_NATIVE_IMPORTS` 2^16,
+  `MAX_TYPE_IMPORTS` 2^17) before any entry is read, and the lists grow only with the bytes present; a name is at most
+  `MAX_IMPORT_NAME_BYTES` (256) bytes, checked with the string limits (and charged to the aggregate string-byte budget)
+  before its bytes are taken; invalid UTF-8 is `BadUtf8`.
+- Order and meaning are the verifier's: it requires every list in strictly increasing order and binds every entry to
+  the host registry's identities before any function is verified (`bytecode-verification.md`, *Native identity*).
+- An identity names a contract. It is **not** an authentication of the module: it does not prove where a module came
+  from, that it is unmodified, or that its author is trusted.
+- A version 12 module (no imports, so no identity for its natives) is refused by version and recompiled.
+
+**Record with private fields (type-definition kind `3`).** A record that declares at least one private field is
+written with kind `3` and the kind-`0` layout, except that each field carries a **flags byte** after its `TypeExpr`:
+
+```text
+record3 := kind: u8 = 3, name, n_params: u16, n_params × capability byte,
+           n_fields: u16, n_fields × (name, TypeExpr, flags: u8)      flags bit 0 = private; bits 1–7 reserved
+```
+
+- A record without private fields is written as kind `0`, exactly as before, so every module whose records have no
+  private field encodes byte for byte as without this kind. The encoder chooses the kind from the flags it writes,
+  so the encoding stays canonical.
+- Decoding: a reserved flag bit is `BadTag { what: "record field flags" }`; a kind-`3` record with no private field
+  is `BadTag { what: "record field flags (kind 3 without a private field)" }` (it is not the canonical encoding of
+  any record); an input that ends where a flags byte is due is `UnexpectedEof`. The field count and every other
+  bound are those of kind `0`. Kinds `≥ 4` are `BadTypeDefKind`.
+- In memory the flags are the record's `FieldVisibility`. It has no execution semantics: construction, field access,
+  equality and hashing treat private fields like the others. The verifier only checks that the visibility describes
+  the record's fields (a module built in memory may not); `print` renders the public fields followed by `..`
+  (`vm-runtime.md`, *`print`*). Field privacy is a compile-time access rule of the declaring module; the flag in
+  the module is not an access control and gives no protection against a module that reads the field by index.
+
+## Format versions 9–12 (previous)
 
 Each of versions 9 to 12 extends the previous one with new opcodes and leaves every existing encoding unchanged byte
 for byte; a module headed by an earlier version is refused by version (`UnsupportedVersion`) and recompiled, never
-reinterpreted. The header carries `format_version: u16 = 12`. Registers are `u32` and a `TypeRef` is encoded as in
+reinterpreted. Version 12's header carried `format_version: u16 = 12`. Registers are `u32` and a `TypeRef` is encoded as in
 version 4, as everywhere.
 
 | Version | Opcode | Instruction | Operands, in wire order |
@@ -49,7 +107,7 @@ version 4, as everywhere.
 | 11 | 53 | `MapMatch` | `op: u8` (`0` `Map.get`, `1` `Map.remove`; any other value is `BadTag`), `map`, `key`, a flag byte (`0` no destination, `1` followed by `dst`; any other value is `BadTag`), `val: u8` (the primitive tag of `Unit` `0`, `Bool` `1`, `Int` `2` or `Float` `3`; any other value is `BadTag`), `none: u32` |
 | 12 | 54 | `MapSetInt` | `map`, `key`, `src`, `val: u8` (as `MapMatch`'s) |
 
-Opcodes `≥ 55` are `BadOpcode`. The decoder's same-module well-formedness pass checks `UpvalOpen`'s `TypeRef` as
+(Version 13 adds opcode 55; see above.) The decoder's same-module well-formedness pass checks `UpvalOpen`'s `TypeRef` as
 `CellNew`'s (a closed-table id in range; an open-table entry only in a generic function or as a cell element type, and
 in range) and `MapMatch`'s `none` target (in range, `IndexOutOfRange { what: "map match target" }`); every other
 operand is checked by the verifier (`bytecode-verification.md`).
@@ -114,7 +172,8 @@ resources:
    costs 3 metadata bytes (L10) and, where a primitive counts a node, one L5 node. Tags `0x05`, `0x08` and `≥ 0x0C`
    are `UnknownTypeExprTag`; a closed-table argument with another unknown tag is `MalformedClosedArg`.
 3. **Type definitions:** kind `2` is an **intrinsic** enum: a marker byte (`1` `Option`, `2` `Result`; any other value
-   is `BadTag { what: "intrinsic marker" }`) followed by the layout of kind `1`. Kinds `≥ 3` are `BadTypeDefKind`.
+   is `BadTag { what: "intrinsic marker" }`) followed by the layout of kind `1`. Kinds `≥ 3` were `BadTypeDefKind`
+   (format 13 defines kind `3`, the record with private fields).
    The decoder checks only the encoding; the exact shape of an intrinsic definition is the verifier's.
 4. **Instructions:** opcodes 34–37 — `CleanupPushClosure` (`func: u32`, `n_targs: u16` + `TypeExpr`s, `n_caps: u16`
    + registers), `CleanupPushDispose` (`handle`, `ty: u16`), `CleanupRun` (`dst`, a context flag byte `0`/`1`, then

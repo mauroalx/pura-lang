@@ -3,7 +3,7 @@
 **Status:** IMPLEMENTED (M0.3 steps 4–5, crate `pura-compile`, module `lower`): expression and
 statement lowering with register allocation, **control flow (`if`/`while`), short-circuit
 (`&&`/`||`), and function calls**; extended for composite types, minimal generics, functions and closures, error handling, modules
-and built-in collections (current bytecode format v12, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
+and built-in collections (current bytecode format v13, EXPERIMENTAL — see *Composite and generic lowering* below). Encoding (step 6) and the verifier (step 7) are separate; the VM
 is M0.4. Spec: `MILESTONE_0.md` §7.
 
 ## Objective
@@ -16,7 +16,8 @@ responsibility**, not the semantic model's.
 
 - **Expressions:** literals (interned into the constant pool), name reads (parameter/local →
   register; constant → `LoadConst` of its evaluated value), unary (`NegInt`/`NegFloat`/`Not`),
-  binary arithmetic (`IntArith`/`FloatArith`), comparisons (`IntCmp`/`FloatCmp`), equality
+  binary arithmetic (`IntArith`/`FloatArith`), bitwise operators and shifts (`IntBits`, format 13; the complement
+  `~a` as `IntBits Xor` with a `LoadConst` of `-1` after the operand), comparisons (`IntCmp`/`FloatCmp`), equality
   (`IntCmp`/`FloatCmp`/`BoolEq`/`StrEq`). Opcodes are selected by the operand type from the semantic
   model — no re-inference.
 - **Straight-line statements:** `let`/`var` (allocate a register, lower the initializer, and write
@@ -201,6 +202,12 @@ it never re-infers them.
   `weak(c)` to `MakeWeak`. Every other member or associated function is a generic native: the receiver (if any) and
   the arguments are evaluated into one consecutive window, then `CallNativeT` names the native (its index is the
   catalog length plus the member's position in the collection-native list) and declares the call's result type.
+- **Declared members.** A method or associated function declared in a record or enum body is an ordinary function
+  (named `Type::member` in the module). A method call `recv.m(args)` lowers to the direct `Call` of that function with
+  the receiver as the first argument of the call window: the receiver is evaluated once, into the window's first slot,
+  then the arguments into the following slots (`lower_call_with`). `Type::f(args)` lowers to the direct `Call`. A
+  generic member is a generic function whose leading type parameters are its type's, so the call carries the
+  receiver's type arguments like any generic call. No instruction or format is added.
 - **`for`.** The collection is evaluated once — for `enumerate()`, `keys()`, `values()` and `entries()` the view's
   receiver. `IterInit` writes three dedicated state registers that only `IterNext` reads; each iteration's `IterNext`
   writes the binding registers (a binding captured by a closure gets a fresh cell per iteration) or, at the end, jumps
@@ -223,7 +230,8 @@ then sees. The bytecode format, the verifier and the VM are unchanged.
   whose arguments leave one open or composite keeps its call.
 - **Leaf body.** `g`'s code contains only `LoadConst` of an `Int`/`Float`/`Bool` constant, `Move`, `IntArith`,
   `FloatArith`, `NegInt`, `NegFloat`, `Not`, `IntCmp`, `FloatCmp`, `BoolEq`, **forward** `Jump`/`JumpIfFalse` and
-  `Return` of a register. It therefore makes no call (it is not recursive and in no call cycle), touches no heap, pushes
+  `Return` of a register (`IntBits` is not in this set: a function using bitwise operators is not inlined). It therefore
+  makes no call (it is not recursive and in no call cycle), touches no heap, pushes
   no cleanup and has no loop: one inlined execution runs at most as many instructions as `g` has.
 - **Scalar signature.** Every parameter and the result are `Int`, `Float` or `Bool`.
 - **Size.** `g` has at most 12 instructions.

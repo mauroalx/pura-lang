@@ -92,7 +92,8 @@ fn exec_with(
 ) -> (Result<Value, VmError>, String) {
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(m, &reg).expect("the module verifies");
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).expect("the module verifies");
     let mut out: Vec<u8> = Vec::new();
     let r = crate::exec::execute_value(&v, &host, FuncIdx(entry), args, &mut out, limits);
     out.flush().ok();
@@ -378,7 +379,8 @@ fn indirect_call_checks_arguments_against_the_signature_at_run_time() {
     );
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("verifies with an obligation");
+    let __imp2 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp2, &reg).expect("verifies with an obligation");
     assert!(!v.obligations().is_empty());
     assert_eq!(
         exec(&m, 0).unwrap_err(),
@@ -496,7 +498,8 @@ fn make_func_charges_exactly_its_type_arguments_whatever_the_signature_size() {
     let m = repeated_make_func(200, 2);
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).unwrap();
+    let __imp3 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp3, &reg).unwrap();
     let int_arg = [ClosedArg::Prim(PrimTy::Int)];
     let sig = v
         .instance_sig(FuncIdx(1), &int_arg)
@@ -1123,6 +1126,7 @@ fn a_field_store_of_a_closure_capturing_its_target_copies_the_target() {
         name: "Box".into(),
         params: vec![],
         fields: vec![("f".into(), fty), ("n".into(), int())],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     m.closed = vec![ClosedEntry::Instance(InstanceEntry {
         base: 0,
@@ -1326,7 +1330,8 @@ fn call_indirect_refuses_a_mis_signed_function_value() {
     );
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("the module verifies");
+    let __imp4 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp4, &reg).expect("the module verifies");
     let other = v
         .sig_id(FuncIdx(2))
         .expect("is_pos has a signature identity");
@@ -1367,7 +1372,8 @@ fn entry_refuses_closure_body_function_values_and_keeps_e_argument_precedence() 
     let m = module(vec![takes2, main, cb], vec![Const::Int(5)]);
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp5 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp5, &reg).expect("verifies");
     let body_sig = v
         .sig_id(FuncIdx(2))
         .expect("the closure body has a signature identity");
@@ -1449,7 +1455,8 @@ fn entry_function_values_are_validated_after_the_argument_checks() {
     );
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp6 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp6, &reg).expect("verifies");
     let good = v.sig_id(FuncIdx(2)).expect("is_pos is a value");
     let pf = |func, sig, tenv| Value::Func(crate::value::PlainFunc { func, sig, tenv });
     // Surplus arguments are not type-checked (as before); the function-value rule still applies to them.
@@ -1549,7 +1556,8 @@ fn a_heap_valued_entry_result_is_exported_and_the_heap_is_torn_down() {
     let m = module(vec![main], vec![Const::Str("hello".into())]);
     let host = NativeHost::with_print();
     let reg = host.registry();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp7 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp7, &reg).expect("verifies");
     let x = crate::exec::execute(
         &v,
         &host,

@@ -214,6 +214,7 @@ fn arith_to_vm(e: ArithError, func: u32, pc: u32) -> VmError {
         ArithError::IntOverflow => VmError::IntOverflow { func, pc },
         ArithError::DivByZero => VmError::DivByZero { func, pc },
         ArithError::RemByZero => VmError::RemByZero { func, pc },
+        ArithError::ShiftCount => VmError::ShiftCount { func, pc },
     }
 }
 
@@ -754,6 +755,13 @@ fn execute_mode<const METERED: bool>(
                                 host, verified, module, instances, &resolver, &mut state, out,
                                 limits, native.0, base, argc, dst, ret, func_id, pcu,
                             )?;
+                        }
+                        // Format 13: the integer bit operation (one out-of-line call, shared with its extension
+                        // operation).
+                        Instr::IntBits { op, dst, a, b } => {
+                            let mut f = top(&mut state);
+                            int_bits(&mut f, op, dst, a, b, func_id, pcu)?;
+                            f.pc += 1;
                         }
                         Instr::StrEq { ne, dst, a, b } => {
                             let f = state.top();
@@ -6714,6 +6722,27 @@ fn field_error(
     }
 }
 
+/// `IntBits` (format 13): `dst := a <op> b` on `Int`, by [`ops::int_bits`] (the semantics constant evaluation uses).
+/// The single implementation of the instruction, run by the general dispatch and by its extension operation: both
+/// operands are read first (a non-`Int` operand is a controlled type error, defense in depth behind the verifier), and
+/// `dst` is written only on success, so a refused shift count leaves it unchanged. The caller charges the instruction's
+/// one step and advances the pc.
+#[inline(never)]
+pub(crate) fn int_bits(
+    f: &mut crate::frame::FrameMut<'_>,
+    op: pura_bytecode::IntBitsOp,
+    dst: Reg,
+    a: Reg,
+    b: Reg,
+    func: u32,
+    pc: u32,
+) -> Result<(), VmError> {
+    let (av, bv) = (f.read_int(a, pc)?, f.read_int(b, pc)?);
+    let r = ops::int_bits(op, av, bv).map_err(|e| arith_to_vm(e, func, pc))?;
+    f.write_int(dst, r);
+    Ok(())
+}
+
 #[inline(always)]
 fn top(state: &mut ExecState) -> crate::frame::FrameMut<'_> {
     state.top_mut()
@@ -6788,6 +6817,7 @@ mod tests {
             | Instr::IterNext { .. }
             | Instr::MapMatch { .. }
             | Instr::MapSetInt { .. }
+            | Instr::IntBits { .. }
             | Instr::MakeWeak { .. }
             | Instr::Upgrade { .. }
             | Instr::CallNativeT { .. } => false,
@@ -8258,7 +8288,8 @@ mod tests {
     fn verified_run(m: &BytecodeModule, limits: &Limits) -> Result<Value, VmError> {
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(m, &reg).expect("module verifies");
+        let __imp1 = crate::test_imported(m, &reg);
+        let v = verify(&__imp1, &reg).expect("module verifies");
         let mut out = std::io::sink();
         run(&v, &host, &mut out, limits)
     }
@@ -8410,7 +8441,8 @@ mod tests {
     fn run_capturing(m: &BytecodeModule) -> String {
         let host = NativeHost::with_print();
         let reg = host.registry();
-        let v = verify(m, &reg).expect("module verifies");
+        let __imp2 = crate::test_imported(m, &reg);
+        let v = verify(&__imp2, &reg).expect("module verifies");
         let mut out: Vec<u8> = Vec::new();
         run(&v, &host, &mut out, &Limits::default()).expect("runs");
         String::from_utf8(out).unwrap()
@@ -8426,6 +8458,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -8489,6 +8522,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -8508,7 +8542,8 @@ mod tests {
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp3 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp3, &reg).expect("verifies");
         let mut out = std::io::sink();
         let limits = Limits {
             steps: crate::StepPolicy::finite(1000).expect("supported step budget"),
@@ -8537,6 +8572,7 @@ mod tests {
                     ("b".to_string(), TypeExpr::Prim(PrimTy::Int)),
                     ("c".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
+                visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
             });
             let k = m.consts.intern(Const::Int(1));
             let mut f = FunctionChunk::new("main", 0);
@@ -8566,7 +8602,8 @@ mod tests {
             m.functions.push(f);
             let host = NativeHost::new();
             let reg = host.registry();
-            let v = verify(&m, &reg).expect("verifies");
+            let __imp4 = crate::test_imported(&m, &reg);
+            let v = verify(&__imp4, &reg).expect("verifies");
             let mut out = std::io::sink();
             let limits = Limits {
                 max_eq_work: 2,
@@ -8592,6 +8629,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k = m.consts.intern(Const::Int(5));
         let mut f = FunctionChunk::new("main", 0);
@@ -8637,6 +8675,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -8678,6 +8717,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Record {
             name: "Line".to_string(),
@@ -8689,6 +8729,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -8779,6 +8820,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -8968,7 +9010,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp5 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp5, &reg).expect("verifies");
         let mut out: Vec<u8> = Vec::new();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap(),
@@ -9006,7 +9049,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp6 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp6, &reg).expect("verifies");
         let mut out = std::io::sink();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
@@ -9024,7 +9068,8 @@ mod tests {
         // Verified against an empty registry, but run with a host that declares a native: mismatch.
         let m = main_only(vec![Instr::Return { src: None }], 0);
         let empty = NativeRegistry::new();
-        let v = verify(&m, &empty).expect("verifies");
+        let __imp7 = crate::test_imported(&m, &empty);
+        let v = verify(&__imp7, &empty).expect("verifies");
         let host = NativeHost::with_print();
         let mut out = std::io::sink();
         assert_eq!(
@@ -9048,7 +9093,8 @@ mod tests {
         m.functions.push(f);
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp8 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp8, &reg).expect("verifies");
         let mut out = std::io::sink();
         assert_eq!(
             run(&v, &host, &mut out, &Limits::default()).unwrap_err(),
@@ -9099,7 +9145,8 @@ mod tests {
         let m = join_return_module();
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies (return type is a VM obligation)");
+        let __imp9 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp9, &reg).expect("verifies (return type is a VM obligation)");
         // cond = true → returns the Int branch: accepted.
         let mut out = std::io::sink();
         assert_eq!(
@@ -9164,7 +9211,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp10 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp10, &reg).expect("verifies");
         // Budget admits K loads + the call instruction + return (K + 3), but not the +K arg-window
         // charge; without that charge this would run to completion.
         let limits = Limits {
@@ -9232,7 +9280,8 @@ mod tests {
         seed_instances(&mut m);
         m.functions.push(f);
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp11 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp11, &reg).expect("verifies");
         // Admits the K loads + the call instruction's base step, but not the +K arg-window charge.
         let limits = Limits {
             steps: crate::StepPolicy::finite(u64::from(K) + 1).expect("supported step budget"),
@@ -9300,7 +9349,8 @@ mod tests {
 
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies (call arg type is a VM obligation)");
+        let __imp12 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp12, &reg).expect("verifies (call arg type is a VM obligation)");
         let mut out = std::io::sink();
         // cond = true → Int argument: the call succeeds and the identity callee returns it.
         assert_eq!(
@@ -9345,7 +9395,8 @@ mod tests {
     fn verify_then_run(m: &BytecodeModule) -> Result<Value, VmError> {
         let host = NativeHost::with_print();
         let reg = host.registry();
-        let v = verify(m, &reg).expect("the module verifies");
+        let __imp13 = crate::test_imported(m, &reg);
+        let v = verify(&__imp13, &reg).expect("the module verifies");
         let mut out = std::io::sink();
         run(&v, &host, &mut out, &Limits::default())
     }
@@ -9403,7 +9454,8 @@ mod tests {
         );
         let host = NativeHost::new();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp14 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp14, &reg).expect("verifies");
         assert_eq!(
             execute_value(
                 &v,
@@ -9430,6 +9482,7 @@ mod tests {
             name: "Foo".into(),
             params: vec![],
             fields: vec![],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         }];
         let mut helper = FunctionChunk::new("helper", 1);
         helper.params_ty = vec![TypeExpr::App {

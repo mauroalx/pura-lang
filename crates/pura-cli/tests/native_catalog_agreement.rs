@@ -64,12 +64,21 @@ fn every_host_is_its_catalog() {
         &NativeHost::standard().with_collections(),
     );
     check(
-        Catalog::language(true),
+        Catalog::CONFORMANCE.with_collections(),
         &NativeHost::conformance().with_collections(),
+    );
+    let kernels = pura_vm::HostServices {
+        kernels: Some(&pura_std_kernels::KERNELS),
+        platform: None,
+    };
+    check(
+        Catalog::CONFORMANCE_WITH_KERNELS,
+        &NativeHost::with_services(Catalog::CONFORMANCE_WITH_KERNELS, kernels)
+            .expect("the kernels are provided"),
     );
     check(
         Catalog::language(true),
-        &NativeHost::of_catalog(Catalog::language(true)),
+        &pura_cli::native_host(true).expect("the driver provides every kernel"),
     );
 }
 
@@ -82,7 +91,15 @@ fn the_compilers_registry_is_the_hosts() {
     );
     assert_eq!(
         pura_compile::native_registry(true),
-        NativeHost::conformance().registry()
+        NativeHost::with_services(
+            Catalog::CONFORMANCE_WITH_KERNELS,
+            pura_vm::HostServices {
+                kernels: Some(&pura_std_kernels::KERNELS),
+                platform: None,
+            },
+        )
+        .expect("the kernels are provided")
+        .registry()
     );
 }
 
@@ -113,7 +130,7 @@ fn the_conformance_catalog_extends_the_language_catalog() {
     let lang: Vec<Native> = Catalog::STANDARD.natives().collect();
     let conf: Vec<Native> = Catalog::CONFORMANCE.natives().collect();
     assert_eq!(lang.len(), 6);
-    assert_eq!(conf.len(), 15);
+    assert_eq!(conf.len(), 23);
     assert_eq!(&conf[..lang.len()], &lang[..]);
     let names: Vec<&str> = lang.iter().map(|n| n.name()).collect();
     assert_eq!(

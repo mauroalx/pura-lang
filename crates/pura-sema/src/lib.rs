@@ -29,7 +29,7 @@ use pura_ast::{
     Pattern, Program, Stmt, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_natives::{Bound, Catalog, HandleType, Leaf, Native, Ret, Signature};
+use pura_natives::{Bound, Caps, Catalog, HandleType, Leaf, Native, Shape, ValueType};
 use pura_span::{SourceFile, Span};
 
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
@@ -46,9 +46,14 @@ mod a5_sema_tests;
 pub mod identity;
 #[cfg(test)]
 mod member_index_tests;
+mod members;
+use unify::InferRoot;
 /// Multi-module name binding (A4): module scopes, imports, visibility and wildcard tiers.
 pub mod modules;
 mod names;
+mod unify;
+#[cfg(test)]
+mod unify_tests;
 pub use modules::{BindingLimits, UnitInput, MD_CANDIDATES};
 use modules::{Candidate, DeclRef, Ns};
 
@@ -405,6 +410,9 @@ pub enum Ty {
     /// no capability and is confined: it can only be acquired by a `using`, borrowed as a call argument whose
     /// parameter is exactly this type, and disposed by the runtime.
     Handle(u16),
+    /// An opaque **value** type of the native catalog (format v13), identified by its catalog value-type id. Its
+    /// capabilities are exactly the ones the catalog declares for it; two value types are distinct types.
+    Opaque(u16),
     Error,
 }
 
@@ -425,6 +433,7 @@ impl Ty {
             Ty::Func(_) | Ty::OpenFunc(_) => "function",
             Ty::ErrorValue => "Error",
             Ty::Handle(_) => "handle",
+            Ty::Opaque(_) => "opaque value",
             Ty::Error => "<error>",
         }
     }
@@ -491,6 +500,13 @@ pub struct GenericFuncDef {
     /// Declaration-scoped open function-type table; `Ty::OpenFunc(i)` in this function's body ↔ `open_funcs[i]`
     /// (components may be `Param`/`OpenApp`/`OpenFunc` of the same function, each created before its user).
     pub open_funcs: Vec<FuncTypeData>,
+}
+
+/// A record declaration: a non-generic record (index into the record table) or a generic one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RecordRef {
+    Plain(u32),
+    Generic(u32),
 }
 
 /// The generic base of a concrete instantiation: either a generic record or a generic enum.
@@ -932,15 +948,38 @@ pub struct FuncInfo {
     pub decl_span: Span,
 }
 
-/// A free native of the active catalog as the analyser types it: its identity and its plain signature, taken from
-/// the catalog when it is registered.
+/// A free native of the active catalog as the analyser types it: its identity and its signature, taken from the
+/// catalog when it is registered. A free native has no type parameter (the catalog is built only if that holds), so
+/// every shape is closed.
 #[derive(Clone, Copy)]
 struct FreeNative {
     id: NativeId,
-    params: &'static [Leaf],
+    params: &'static [Shape],
     /// The bound of the arguments after the declared ones, when the native is variadic.
     rest: Option<Bound>,
-    ret: Ret,
+    ret: Shape,
+}
+
+/// Whether `s` names a type parameter.
+fn shape_has_param(s: &Shape) -> bool {
+    match s {
+        Shape::Leaf(_) => false,
+        Shape::Param(_) => true,
+        Shape::Coll(_, args) => args.iter().any(shape_has_param),
+        Shape::Option(a) => shape_has_param(a),
+        Shape::Result(a, b) => shape_has_param(a) || shape_has_param(b),
+    }
+}
+
+/// Whether some leaf of `s` satisfies `f`.
+fn shape_any(s: &Shape, f: &dyn Fn(&Leaf) -> bool) -> bool {
+    match s {
+        Shape::Leaf(l) => f(l),
+        Shape::Param(_) => false,
+        Shape::Coll(_, args) => args.iter().any(|a| shape_any(a, f)),
+        Shape::Option(a) => shape_any(a, f),
+        Shape::Result(a, b) => shape_any(a, f) || shape_any(b, f),
+    }
 }
 
 /// A resolved native function identity (the VM host holds the implementation).
@@ -986,6 +1025,21 @@ pub struct GenericCallResolution {
     pub type_args: Vec<Ty>,
 }
 
+/// A call site of a generic function as the call typing sees it: the function, the name diagnostics use, the span
+/// they point at, and the type arguments already fixed (the owner parameters of a member).
+pub(crate) struct GenericSite<'a> {
+    pub(crate) geid: u32,
+    pub(crate) name: &'a str,
+    pub(crate) span: Span,
+    pub(crate) fixed: &'a [Ty],
+}
+
+/// The callee of a generic call, for its diagnostics.
+struct GenericCallee<'a> {
+    name: &'a str,
+    span: Span,
+}
+
 /// The resolved semantic model consumed by the bytecode compiler (M0.3). All information the
 /// lowering needs — node types, resolved references, symbol/function/native identities,
 /// mutability, scopes and spans — without any re-resolution.
@@ -995,6 +1049,12 @@ pub struct SemanticModel {
     coll_ops: HashMap<NodeId, CollOp>,
     /// A5: the iteration of each `for` statement, by node.
     for_loops: HashMap<NodeId, ForLoop>,
+    /// Member calls `recv.name(args)` of user-declared methods, by the call node: a direct call (its target in `calls`
+    /// or `generic_calls`) whose first argument is the receiver `recv`, evaluated once, before the arguments.
+    member_calls: std::collections::HashSet<NodeId>,
+    /// Associated-function calls `Type::name(args)` of user-declared members, by the path node: a direct call (its
+    /// target in `calls` or `generic_calls`) with exactly the written arguments.
+    assoc_calls: std::collections::HashSet<NodeId>,
     /// The native catalog the program was analysed against (a native's index is its position in this catalog).
     catalog: Catalog,
     /// Closure literals (by literal node): captures, self binding, signature and escape sites.
@@ -1077,6 +1137,16 @@ pub struct SemanticModel {
 }
 
 impl SemanticModel {
+    /// Whether call node `id` is a call of a user-declared method `recv.name(args)` (see `member_calls`).
+    #[must_use]
+    pub fn is_member_call(&self, id: NodeId) -> bool {
+        self.member_calls.contains(&id)
+    }
+    /// Whether path node `id` is a call of a user-declared associated function `Type::name(args)`.
+    #[must_use]
+    pub fn is_assoc_call(&self, id: NodeId) -> bool {
+        self.assoc_calls.contains(&id)
+    }
     /// Whether generic enum `g` is emitted into the module (A3 prelude demand materialization): always for a user
     /// declaration; for a prelude enum, only if the program uses it.
     #[must_use]
@@ -1648,6 +1718,8 @@ struct Analyzer {
     /// A4: each module's own top-level names → whether `pub` (for E0043 on qualified access).
     unit_decls: Vec<HashMap<String, bool>>,
     decl_targets: HashMap<DeclRef, DeclTarget>,
+    /// The member tables of the user-declared record and enum members.
+    members: members::MemberTables,
     /// A4: the declaring module and visibility of each nominal type, parallel to the tables (the prelude enums are
     /// public).
     record_owner: Vec<(u32, bool)>,
@@ -1919,6 +1991,7 @@ impl Analyzer {
             unit_scopes: Vec::new(),
             unit_decls: Vec::new(),
             decl_targets: HashMap::new(),
+            members: members::MemberTables::default(),
             record_owner: Vec::new(),
             enum_owner: Vec::new(),
             generic_record_owner: Vec::new(),
@@ -1964,37 +2037,35 @@ impl Analyzer {
     /// Registers the active native catalog (chosen by the analysis options) and its free natives by name, each with
     /// its index in the catalog. Replaces any previous registration.
     ///
-    /// A free native is registered only when the analyser can type it: its signature is plain and every handle type
-    /// it names belongs to the catalog. Any other free native stays unknown to programs (a call of it is an unknown
-    /// function), never typed loosely.
+    /// A free native is registered only when the analyser can type it: it has no type parameter, no shape names a
+    /// type parameter, and every handle type it names belongs to the catalog. Any other free native stays unknown to
+    /// programs (a call of it is an unknown function), never typed loosely.
     fn register_natives(&mut self) {
         self.catalog = Catalog::language(self.options.conformance_catalog);
         self.model.catalog = self.catalog;
         self.native_ids.clear();
         for native in self.catalog.functions() {
-            let (Some(index), Signature::Plain { params, rest, ret }) =
-                (self.catalog.index_of(native), native.signature())
-            else {
+            let Some(index) = self.catalog.index_of(native) else {
                 continue;
             };
-            let known = |l: &Leaf| match l {
-                Leaf::Handle(h) => self.catalog.handle_id(*h).is_some(),
-                _ => true,
+            let sig = native.signature();
+            let unknown = |s: &Shape| {
+                shape_any(s, &|l| match l {
+                    Leaf::Handle(h) => self.catalog.handle_id(*h).is_none(),
+                    Leaf::Value(v) => self.catalog.value_type_id(*v).is_none(),
+                    _ => false,
+                }) || shape_has_param(s)
             };
-            let ret_known = match ret {
-                Ret::Val(a) | Ret::Option(a) => known(a),
-                Ret::Result(a, b) => known(a) && known(b),
-            };
-            if !params.iter().all(known) || !ret_known {
+            if !sig.tparams.is_empty() || sig.params.iter().any(unknown) || unknown(&sig.ret) {
                 continue;
             }
             self.native_ids.insert(
                 native.name(),
                 FreeNative {
                     id: NativeId(index),
-                    params,
-                    rest: *rest,
-                    ret: *ret,
+                    params: sig.params,
+                    rest: sig.rest,
+                    ret: sig.ret,
                 },
             );
         }
@@ -2015,12 +2086,42 @@ impl Analyzer {
     fn native_leaf_ty(&self, leaf: Leaf) -> Ty {
         match leaf {
             Leaf::Int => Ty::Int,
+            Leaf::Float => Ty::Float,
             Leaf::Bool => Ty::Bool,
             Leaf::Str => Ty::Str,
             Leaf::Unit => Ty::Unit,
             Leaf::Error => Ty::ErrorValue,
             Leaf::Handle(h) => self.handle_ty(h),
+            Leaf::Value(v) => self.value_ty(v),
         }
+    }
+
+    /// The semantic type of opaque value type `v` of the active catalog; the error type when the catalog does not have
+    /// it (no registered native reaches it, see [`Analyzer::register_natives`]).
+    fn value_ty(&self, v: ValueType) -> Ty {
+        self.catalog.value_type_id(v).map_or(Ty::Error, Ty::Opaque)
+    }
+
+    /// The capabilities of opaque value type `id`: exactly the catalog's declaration (none for an id the catalog does
+    /// not have — fail closed).
+    fn opaque_caps(&self, id: u16) -> crate::identity::CapabilitySet {
+        use crate::identity::{Capability, CapabilitySet};
+        let Some(v) = self.catalog.value_type_at(id) else {
+            return CapabilitySet::EMPTY;
+        };
+        let caps = v.def().caps;
+        let mut out = Vec::with_capacity(4);
+        for (c, k) in [
+            (Caps::EQ, Capability::Equatable),
+            (Caps::HASH, Capability::Hashable),
+            (Caps::ORD, Capability::Comparable),
+            (Caps::PRINT, Capability::Printable),
+        ] {
+            if caps.contains(c) {
+                out.push(k);
+            }
+        }
+        CapabilitySet::from_slice(&out)
     }
 
     /// The prelude enum named `name` (`"Option"`/`"Result"`), when this program has it (it is absent when a top-level
@@ -2033,17 +2134,33 @@ impl Analyzer {
         })
     }
 
-    /// The semantic return type of a native call: a leaf, or the prelude `Option`/`Result` instance (interned, so it
-    /// is emitted). When the program shadows the needed prelude enum the native cannot be used: reported at `span`.
-    fn native_ret_ty(&mut self, name: &str, ret: Ret, span: Span) -> Ty {
-        let (enum_name, args) = match ret {
-            Ret::Val(l) => return self.native_leaf_ty(l),
-            Ret::Option(a) => ("Option", vec![self.native_leaf_ty(a)]),
-            Ret::Result(a, b) => (
+    /// The semantic type of a closed shape of a free native's signature: a leaf, a collection type (interned), or the
+    /// prelude `Option`/`Result` instance (interned, so it is emitted). When the program shadows the needed prelude
+    /// enum the native cannot be used: reported at `span`. A type parameter never reaches here (a free native has none,
+    /// see [`Analyzer::register_natives`]); it is the error type.
+    fn native_shape_ty(&mut self, name: &str, shape: &Shape, span: Span) -> Ty {
+        let (enum_name, args) = match shape {
+            Shape::Leaf(l) => return self.native_leaf_ty(*l),
+            Shape::Param(_) => return Ty::Error,
+            Shape::Coll(c, args) => {
+                let mut tys = Vec::with_capacity(args.len());
+                for a in *args {
+                    tys.push(self.native_shape_ty(name, a, span));
+                }
+                return self.native_coll_ty(*c, tys, span);
+            }
+            Shape::Option(a) => ("Option", vec![self.native_shape_ty(name, a, span)]),
+            Shape::Result(a, b) => (
                 "Result",
-                vec![self.native_leaf_ty(a), self.native_leaf_ty(b)],
+                vec![
+                    self.native_shape_ty(name, a, span),
+                    self.native_shape_ty(name, b, span),
+                ],
             ),
         };
+        if args.contains(&Ty::Error) {
+            return Ty::Error;
+        }
         let Some(g) = self.prelude_geid(enum_name) else {
             self.error(
                 codes::NOT_CALLABLE,
@@ -2079,6 +2196,7 @@ impl Analyzer {
             | Ty::Enum(_)
             | Ty::Param(_)
             | Ty::ErrorValue
+            | Ty::Opaque(_)
             | Ty::Error => false,
         }
     }
@@ -2257,6 +2375,7 @@ impl Analyzer {
             self.leave_unit();
         }
         self.check_private_in_public(units);
+        self.check_members_private_in_public(units);
         // No obligation may outlive the analysis: every deferred bound recorded after the last scheduled discharge is
         // validated here (fail closed), rather than being dropped with the checker.
         self.discharge_deferred_bounds();
@@ -2655,11 +2774,29 @@ impl Analyzer {
         let mut total: u64 = 0;
         for unit in units.iter().filter(|u| !u.is_entry) {
             let prefix = (unit.canonical.len() as u64).saturating_add(1);
-            for item in &unit.program.items {
+            // Each declaration with its name length and copies: every item, then (at the type's position) each
+            // member function, whose program-wide name is `<module>.Type::member`.
+            let decls = unit.program.items.iter().flat_map(|item| {
                 let name = modules::item_name(item);
-                let cost = prefix
-                    .checked_add(name.name.len() as u64)
-                    .and_then(|q| q.checked_mul(modules::declaration_name_copies(item)));
+                let members: &[pura_ast::MemberDecl] = match item {
+                    Item::Record(r) => &r.members,
+                    Item::Enum(e) => &e.members,
+                    _ => &[],
+                };
+                std::iter::once((
+                    name,
+                    name.name.len() as u64,
+                    modules::declaration_name_copies(item),
+                ))
+                .chain(members.iter().map(move |m| {
+                    let len = (name.name.len() as u64)
+                        .saturating_add(2)
+                        .saturating_add(m.func.name.name.len() as u64);
+                    (&m.func.name, len, modules::function_name_copies(&m.func))
+                }))
+            });
+            for (name, len, copies) in decls {
+                let cost = prefix.checked_add(len).and_then(|q| q.checked_mul(copies));
                 match cost.and_then(|c| total.checked_add(c)) {
                     Some(t) if t <= limit => total = t,
                     _ => {
@@ -2959,8 +3096,16 @@ impl Analyzer {
                 let mut tys: Vec<Ty> = Vec::new();
                 let mut fields: Vec<FieldTy> = Vec::new();
                 match target {
+                    // A private field may have a non-public type: only the declaring module can name it.
                     DeclTarget::Record(r) => {
-                        tys.extend(self.records[r as usize].fields().iter().map(|f| f.1))
+                        let def = &self.records[r as usize];
+                        tys.extend(
+                            def.fields()
+                                .iter()
+                                .enumerate()
+                                .filter(|&(k, _)| !def.field_is_private(k))
+                                .map(|(_, f)| f.1),
+                        );
                     }
                     DeclTarget::Enum(e) => {
                         for v in self.enums[e as usize].variants() {
@@ -2968,11 +3113,13 @@ impl Analyzer {
                         }
                     }
                     DeclTarget::GenericRecord(g) => {
+                        let def = &self.generic_records[g as usize];
                         fields.extend(
-                            self.generic_records[g as usize]
-                                .fields()
+                            def.fields()
                                 .iter()
-                                .map(|f| f.1.clone()),
+                                .enumerate()
+                                .filter(|&(k, _)| !def.field_is_private(k))
+                                .map(|(_, f)| f.1.clone()),
                         );
                     }
                     DeclTarget::GenericEnum(g) => {
@@ -3695,7 +3842,7 @@ impl Analyzer {
                     let Some(&idx) = self.record_index.get(&r.name.name) else {
                         continue; // a duplicate-name record was skipped above
                     };
-                    let mut fields: Vec<(String, Ty)> = Vec::new();
+                    let mut fields: Vec<(String, Ty, bool)> = Vec::new();
                     // Names seen so far (a set: duplicate detection is linear in the member count).
                     let mut seen: HashSet<&str> = HashSet::new();
                     for fd in &r.fields {
@@ -3714,7 +3861,11 @@ impl Analyzer {
                         let fty = self.resolve_type(&fd.ty);
                         self.check_resource_position(fty, "a record field type", fd.ty.span);
                         seen.insert(fd.name.name.as_str());
-                        fields.push((fd.name.name.to_string(), fty));
+                        fields.push((
+                            fd.name.name.to_string(),
+                            fty,
+                            fd.vis == pura_ast::Visibility::Private,
+                        ));
                     }
                     self.records[idx as usize].set_fields(fields);
                 }
@@ -3731,7 +3882,7 @@ impl Analyzer {
                         .map(|(k, p)| (p.name.name.to_string(), k as u32))
                         .collect();
                     let encl_bounds = self.generic_records[gid as usize].params.clone();
-                    let mut fields: Vec<(String, FieldTy)> = Vec::new();
+                    let mut fields: Vec<(String, FieldTy, bool)> = Vec::new();
                     // Names seen so far (a set: duplicate detection is linear in the member count).
                     let mut seen: HashSet<&str> = HashSet::new();
                     for fd in &r.fields {
@@ -3751,7 +3902,11 @@ impl Analyzer {
                             self.resolve_generic_field(&fd.ty, &param_map, &encl_bounds, true);
                         self.check_field_resource_position(&fty, "a record field type", fd.ty.span);
                         seen.insert(fd.name.name.as_str());
-                        fields.push((fd.name.name.to_string(), fty));
+                        fields.push((
+                            fd.name.name.to_string(),
+                            fty,
+                            fd.vis == pura_ast::Visibility::Private,
+                        ));
                     }
                     self.generic_records[gid as usize].set_fields(fields);
                 }
@@ -4061,8 +4216,24 @@ impl Analyzer {
     // ---- pass 1: function signatures (forward references) ------------------------------
 
     fn collect_functions(&mut self, program: &Program) {
+        // Functions are numbered in the canonical order of `Program::functions` (a type's members at the type's
+        // position), which lowering also follows.
         for (item_ix, item) in program.items.iter().enumerate() {
-            let Item::Func(f) = item else { continue };
+            let f = match item {
+                Item::Func(f) => f,
+                Item::Record(r) => {
+                    let taken: Vec<&str> = r.fields.iter().map(|f| f.name.name.as_str()).collect();
+                    self.collect_members(item_ix, &r.name, &taken, false, &r.members);
+                    continue;
+                }
+                Item::Enum(e) => {
+                    let taken: Vec<&str> =
+                        e.variants.iter().map(|v| v.name.name.as_str()).collect();
+                    self.collect_members(item_ix, &e.name, &taken, true, &e.members);
+                    continue;
+                }
+                Item::Const(_) => continue,
+            };
             if !self.members_fit(f.params.len(), "parameters", &f.name) {
                 continue;
             }
@@ -4205,8 +4376,7 @@ impl Analyzer {
     // ---- pass 3: function bodies -------------------------------------------------------
 
     fn check_bodies(&mut self, program: &Program) {
-        for item in &program.items {
-            let Item::Func(f) = item else { continue };
+        for (f, _) in program.functions() {
             self.check_func(f);
         }
     }
@@ -4253,8 +4423,13 @@ impl Analyzer {
     /// the parameter's identity, so returning the wrong parameter is a type error (the pass-through
     /// class). Call-site substitution (`infer_generic_call`) checks concrete arguments separately.
     fn check_generic_func(&mut self, f: &FuncDecl) {
-        let Some(&geid) = self.generic_func_index.get(&f.name.name) else {
-            return; // a duplicate/native-named generic function was skipped at collection
+        // A member function is found by its declaration (its name is bound in no scope); a top-level one by name.
+        let geid = match self.members.generic_of(f.name.id) {
+            Some(g) => g,
+            None => match self.generic_func_index.get(&f.name.name) {
+                Some(&g) => g,
+                None => return, // a duplicate/native-named generic function was skipped at collection
+            },
         };
         let def = self.generic_funcs[geid as usize].clone();
         self.current_generic_bounds = def.params.clone();
@@ -4656,6 +4831,9 @@ impl Analyzer {
                 } else if let Some(h) = self.catalog.handle_type_named(other) {
                     // A handle type of the active native catalog (conformance only in A3).
                     self.handle_ty(h)
+                } else if let Some(v) = self.catalog.value_type_named(other) {
+                    // An opaque value type of the active native catalog (conformance only).
+                    self.value_ty(v)
                 } else {
                     if !self.name_failure(other, t.span, Ns::Type) {
                         self.error(
@@ -5459,6 +5637,8 @@ impl Analyzer {
                             Capability::Equatable,
                             Capability::Printable,
                         ]),
+                        // An opaque value type: exactly its declared capabilities, never derived.
+                        Ty::Opaque(v) => self.opaque_caps(v),
                         prim => primitive_capabilities(prim),
                     };
                     self.caps_memo.insert(ty, leaf);
@@ -6463,15 +6643,14 @@ impl Analyzer {
         let Some(Callable::Native(nid)) = self.model.calls.get(id) else {
             return None;
         };
-        let Signature::Plain { ret, .. } = self.model.native(*nid)?.native.signature() else {
-            return None;
+        let ret = self.model.native(*nid)?.native.signature().ret;
+        let h = match (ret, tried) {
+            (Shape::Leaf(Leaf::Handle(h)), false) => h,
+            (Shape::Result(Shape::Leaf(Leaf::Handle(h)), Shape::Leaf(Leaf::Error)), true)
+            | (Shape::Option(Shape::Leaf(Leaf::Handle(h))), true) => *h,
+            _ => return None,
         };
-        match (*ret, tried) {
-            (Ret::Val(Leaf::Handle(h)), false)
-            | (Ret::Result(Leaf::Handle(h), Leaf::Error), true)
-            | (Ret::Option(Leaf::Handle(h)), true) => self.catalog.handle_id(h),
-            _ => None,
-        }
+        self.catalog.handle_id(h)
     }
 
     /// Checks a `using` statement (A3). The initializer must acquire a resource ([`Analyzer::acquisition_of`];
@@ -6776,6 +6955,7 @@ impl Analyzer {
             Expr::Apply {
                 id,
                 callee,
+                type_args,
                 args,
                 span,
             } => {
@@ -6789,7 +6969,19 @@ impl Analyzer {
                 {
                     let bt = self.infer_expr(base);
                     if self.coll_parts(bt).is_some() {
+                        if !type_args.is_empty() {
+                            return self.reject_member_type_args(bt, field, args);
+                        }
                         return self.infer_coll_method(*id, bt, field, args, *span);
+                    }
+                    // On a record or enum without a field of that name: a declared method, or `E0061`.
+                    if let Some(t) =
+                        self.try_infer_method_call(*id, bt, field, type_args, args, *span)
+                    {
+                        return t;
+                    }
+                    if !type_args.is_empty() {
+                        return self.reject_member_type_args(bt, field, args);
                     }
                     let ct = self.infer_field(bt, field, *fspan);
                     self.model.expr_types.insert(callee.id(), ct);
@@ -6797,6 +6989,19 @@ impl Analyzer {
                     let t = self.infer_apply_typed(callee, ct, args, *span);
                     self.note_escapes(args, EscapeKind::PassedAsArgument);
                     return t;
+                }
+                // The parser attaches type arguments only to a method call (a field callee); a syntax tree built
+                // otherwise is rejected, never silently accepted.
+                if !type_args.is_empty() {
+                    for x in args {
+                        self.infer_expr(x);
+                    }
+                    self.error(
+                        codes::GENERICS_SEMA_PENDING,
+                        "type arguments are only allowed on a method call, `recv.name::<…>(…)`",
+                        *span,
+                    );
+                    return Ty::Error;
                 }
                 let t = self.infer_apply(callee, args, *span);
                 self.note_escapes(args, EscapeKind::PassedAsArgument);
@@ -6867,17 +7072,63 @@ impl Analyzer {
                 t
             }
             Expr::EnumCtor {
+                enum_name,
+                variant,
+                member_type_args,
+                args,
+                ..
+            } if !member_type_args.is_empty()
+                && self.assoc_member_of(enum_name, &variant.name).is_none() =>
+            {
+                for x in args.iter() {
+                    self.infer_expr(x);
+                }
+                self.error(
+                    codes::GENERICS_SEMA_PENDING,
+                    format!(
+                        "`{}::{}` is not a generic associated function: it takes no type arguments of its own",
+                        enum_name.name, variant.name
+                    ),
+                    variant.span,
+                );
+                Ty::Error
+            }
+            Expr::EnumCtor {
                 id,
                 enum_name,
                 type_args,
                 variant,
                 args,
                 span,
+                ..
             } if self.coll_ctor_named(&enum_name.name).is_some() => {
                 let k = self
                     .coll_ctor_named(&enum_name.name)
                     .expect("checked by the guard");
                 self.infer_coll_assoc(*id, k, type_args, variant, args, *span)
+            }
+            Expr::EnumCtor {
+                id,
+                enum_name,
+                type_args,
+                variant,
+                member_type_args,
+                args,
+                span,
+            } if self.assoc_member_of(enum_name, &variant.name).is_some() => {
+                let key = self
+                    .assoc_member_of(enum_name, &variant.name)
+                    .expect("checked by the guard");
+                self.infer_assoc_call(
+                    *id,
+                    key,
+                    enum_name,
+                    type_args,
+                    variant,
+                    member_type_args,
+                    args,
+                    *span,
+                )
             }
             Expr::EnumCtor {
                 enum_name,
@@ -7278,24 +7529,18 @@ impl Analyzer {
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
             if arg_tys.len() == open_payloads.len() {
-                for (pfty, (vty, vspan)) in open_payloads.iter().zip(arg_tys.iter()) {
-                    let FieldTy::Param(k) = pfty else { continue };
-                    match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(*vty),
-                        Some(prev) if prev != *vty && prev != Ty::Error && *vty != Ty::Error => {
-                            self.error(
-                                codes::GENERICS_SEMA_PENDING,
-                                format!(
-                                    "conflicting types for type parameter #{} of `{}`",
-                                    *k + 1,
-                                    enum_name.name
-                                ),
-                                *vspan,
-                            );
-                            inferred[*k as usize] = Some(Ty::Error);
-                        }
-                        _ => {}
-                    }
+                // Local structural inference over the payload types, within the work charged above.
+                let roots: Vec<InferRoot<'_>> = open_payloads
+                    .iter()
+                    .zip(arg_tys.iter())
+                    .map(|(declared, &(actual, span))| InferRoot {
+                        declared,
+                        actual,
+                        span,
+                    })
+                    .collect();
+                if !self.unify_structural(&roots, 0, &mut inferred, &enum_name.name, infer_cost) {
+                    return Ty::Error;
                 }
             }
             (0..nparams)
@@ -7454,6 +7699,12 @@ impl Analyzer {
             }
             return Ty::Error;
         };
+        // A record with a private field is constructed with a literal only in its own module. The values were
+        // inferred above (their own diagnostics stand); the shape is not checked against fields the module may not
+        // name.
+        if !self.check_construction_visible(RecordRef::Plain(idx), type_name) {
+            return Ty::Record(idx);
+        }
         // Every check below is linear in the literal and the declaration (no pairwise scan), and reports what a
         // pairwise scan reports, in the same order.
         //
@@ -7530,6 +7781,11 @@ impl Analyzer {
         span: Span,
     ) -> Ty {
         let gid = self.generic_record_index[&type_name.name];
+        // A record with a private field is constructed with a literal only in its own module (an O(1) check, before
+        // any inference work).
+        if !self.check_construction_visible(RecordRef::Generic(gid), type_name) {
+            return Ty::Error;
+        }
         // Bound the COMPLETE construction-inference operation against L8 **before** doing any of it,
         // including before cloning the declaration. The charge is the record's precomputed structural cost
         // (declared fields + their nested TypeExpr nodes + type parameters, read O(1) with no re-traversal)
@@ -7565,26 +7821,22 @@ impl Analyzer {
         // Concrete type arguments: turbofish when given, else inferred from the field values.
         let args: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
-            for (fname, fty) in def.fields() {
-                let FieldTy::Param(k) = fty else { continue };
-                if let Some(&(vty, vspan)) = value_index.get(fname.as_str()) {
-                    match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(vty),
-                        Some(prev) if prev != vty && prev != Ty::Error && vty != Ty::Error => {
-                            self.error(
-                                codes::GENERICS_SEMA_PENDING,
-                                format!(
-                                    "conflicting types for type parameter #{} of `{}`",
-                                    *k + 1,
-                                    type_name.name
-                                ),
-                                vspan,
-                            );
-                            inferred[*k as usize] = Some(Ty::Error);
-                        }
-                        _ => {}
-                    }
-                }
+            // Local structural inference over the declared field types (declaration order), within the work
+            // charged above.
+            let roots: Vec<InferRoot<'_>> = def
+                .fields()
+                .iter()
+                .filter_map(|(fname, declared)| {
+                    let &(actual, span) = value_index.get(fname.as_str())?;
+                    Some(InferRoot {
+                        declared,
+                        actual,
+                        span,
+                    })
+                })
+                .collect();
+            if !self.unify_structural(&roots, 0, &mut inferred, &type_name.name, infer_cost) {
+                return Ty::Error;
             }
             (0..nparams)
                 .map(|k| {
@@ -7752,6 +8004,10 @@ impl Analyzer {
                 Some(d) => r.push(d.def().name),
                 None => r.push("handle"),
             },
+            Ty::Opaque(v) => match self.catalog.value_type_at(v) {
+                Some(d) => r.push(d.def().name),
+                None => r.push("opaque value"),
+            },
             other => r.push(other.name()),
         }
     }
@@ -7776,6 +8032,85 @@ impl Analyzer {
         r.push(close);
     }
 
+    /// The module that declares record `r`, and the record's display name.
+    fn record_owner_and_name(&self, r: RecordRef) -> (u32, String) {
+        match r {
+            RecordRef::Plain(i) => (
+                self.record_owner[i as usize].0,
+                presented(&self.records[i as usize].name).into_owned(),
+            ),
+            RecordRef::Generic(g) => (
+                self.generic_record_owner[g as usize].0,
+                presented(&self.generic_records[g as usize].name).into_owned(),
+            ),
+        }
+    }
+
+    /// The display name of module `unit`.
+    fn unit_display_name(&self, unit: u32) -> String {
+        self.unit_names
+            .get(unit as usize)
+            .map_or_else(String::new, |m| presented(m).into_owned())
+    }
+
+    /// Whether the current module is module `unit`.
+    fn in_unit(&self, unit: u32) -> bool {
+        u32::try_from(self.cur_unit).ok() == Some(unit)
+    }
+
+    /// `E0043` unless the current module may name field `position` of record `r`: the field is public, or the current
+    /// module declares the record. Privacy belongs to the declaration, so a generic record's field is private under
+    /// every type argument. Every read and write of a field (`v.f`, `v.f = x`, `v.f(args)`) is typed by
+    /// [`Self::infer_field`], which calls this check.
+    fn check_field_visible(&mut self, r: RecordRef, position: usize, field: &Ident) -> bool {
+        let private = match r {
+            RecordRef::Plain(i) => self.records[i as usize].field_is_private(position),
+            RecordRef::Generic(g) => self.generic_records[g as usize].field_is_private(position),
+        };
+        let (owner, rname) = self.record_owner_and_name(r);
+        if !private || self.in_unit(owner) {
+            return true;
+        }
+        let module = self.unit_display_name(owner);
+        self.error(
+            modules::codes::PRIVATE_DECL,
+            format!(
+                "field `{}` of `{rname}` is private to module `{module}`",
+                field.name
+            ),
+            field.span,
+        );
+        false
+    }
+
+    /// `E0043` unless the current module may construct record `r` with a literal: the record has no private field, or
+    /// the current module declares it. Outside the declaring module such a record is built by a function of that
+    /// module (for example an associated function).
+    fn check_construction_visible(&mut self, r: RecordRef, type_name: &Ident) -> bool {
+        let first = match r {
+            RecordRef::Plain(i) => self.records[i as usize].first_private_field(),
+            RecordRef::Generic(g) => self.generic_records[g as usize].first_private_field(),
+        }
+        .map(str::to_string);
+        let Some(first) = first else {
+            return true;
+        };
+        let (owner, rname) = self.record_owner_and_name(r);
+        if self.in_unit(owner) {
+            return true;
+        }
+        let module = self.unit_display_name(owner);
+        self.error(
+            modules::codes::PRIVATE_DECL,
+            format!(
+                "cannot construct `{rname}` outside module `{module}`: its field `{first}` is private; \
+                 use a function of `{module}` such as an associated function"
+            ),
+            type_name.span,
+        );
+        false
+    }
+
     /// The type of `base.field`, given the already-inferred type of `base` (see [`Self::infer_spine`]): `base` must be
     /// a record (or generic instance) that declares `field`; the result is the field's type (substituted, for an
     /// instance).
@@ -7783,11 +8118,20 @@ impl Analyzer {
         if self.coll_parts(base_ty).is_some() {
             return self.coll_field_misuse(base_ty, field);
         }
+        if let Some(t) = self.member_named_without_call(base_ty, field) {
+            return t;
+        }
         match base_ty {
             Ty::Record(idx) => {
                 let def = &self.records[idx as usize];
-                match def.field_position(&field.name).map(|i| def.fields()[i].1) {
-                    Some(fty) => fty,
+                match def
+                    .field_position(&field.name)
+                    .map(|i| (i, def.fields()[i].1))
+                {
+                    Some((pos, fty)) => {
+                        self.check_field_visible(RecordRef::Plain(idx), pos, field);
+                        fty
+                    }
                     None => {
                         let rname = self.records[idx as usize].name.clone();
                         self.error(
@@ -7820,9 +8164,12 @@ impl Analyzer {
                 let def = &self.generic_records[r as usize];
                 let fty = def
                     .field_position(&field.name)
-                    .map(|i| def.fields()[i].1.clone());
+                    .map(|i| (i, def.fields()[i].1.clone()));
                 match fty {
-                    Some(ft) => self.subst_field(&ft, &inst.args, span),
+                    Some((pos, ft)) => {
+                        self.check_field_visible(RecordRef::Generic(r), pos, field);
+                        self.subst_field(&ft, &inst.args, span)
+                    }
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -7857,9 +8204,12 @@ impl Analyzer {
                 let def = &self.generic_records[r as usize];
                 let fty = def
                     .field_position(&field.name)
-                    .map(|i| def.fields()[i].1.clone());
+                    .map(|i| (i, def.fields()[i].1.clone()));
                 match fty {
-                    Some(ft) => self.subst_field_open(&ft, &open.args, Span::point(0)),
+                    Some((pos, ft)) => {
+                        self.check_field_visible(RecordRef::Generic(r), pos, field);
+                        self.subst_field_open(&ft, &open.args, Span::point(0))
+                    }
                     None => {
                         let rname = self.generic_records[r as usize].name.clone();
                         self.error(
@@ -8402,6 +8752,14 @@ impl Analyzer {
                     Ty::Error
                 }
             }
+            UnOp::BitNot => {
+                if t == Ty::Int {
+                    Ty::Int
+                } else {
+                    self.operand_error("unary `~` requires an `Int` operand", t, span);
+                    Ty::Error
+                }
+            }
         }
     }
 
@@ -8461,6 +8819,21 @@ impl Analyzer {
                 } else {
                     self.binop_error(op, lt, rt, span);
                     Ty::Bool
+                }
+            }
+            // Bitwise operators and shifts are defined on `Int` only (no non-short-circuit `Bool` form: `&&` / `||`
+            // are the logical operators).
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => {
+                if lt == Ty::Int && rt == Ty::Int {
+                    Ty::Int
+                } else {
+                    self.binop_error(op, lt, rt, span);
+                    Ty::Error
                 }
             }
         }
@@ -9088,7 +9461,7 @@ impl Analyzer {
                 self.native_def(&callee.name).map_or_else(Vec::new, |d| {
                     d.params
                         .iter()
-                        .map(|l| matches!(l, Leaf::Handle(_)))
+                        .map(|l| matches!(l, Shape::Leaf(Leaf::Handle(_))))
                         .collect()
                 })
             } else {
@@ -9224,12 +9597,8 @@ impl Analyzer {
             return Ty::Error;
         }
         if let Some(sig) = self.native_def(&callee.name) {
-            let uses_error = |l: &Leaf| *l == Leaf::Error;
-            let ret_uses_error = match sig.ret {
-                Ret::Val(a) | Ret::Option(a) => uses_error(&a),
-                Ret::Result(a, b) => uses_error(&a) || uses_error(&b),
-            };
-            if self.error_shadowed && (sig.params.iter().any(uses_error) || ret_uses_error) {
+            let uses_error = |s: &Shape| shape_any(s, &|l| *l == Leaf::Error);
+            if self.error_shadowed && (sig.params.iter().any(uses_error) || uses_error(&sig.ret)) {
                 self.error(
                     codes::NOT_CALLABLE,
                     format!(
@@ -9244,7 +9613,7 @@ impl Analyzer {
             let nid = sig.id;
             self.model.calls.insert(call_id, Callable::Native(nid));
             self.model.calls.insert(callee.id, Callable::Native(nid));
-            return self.native_ret_ty(&callee.name, sig.ret, callee.span);
+            return self.native_shape_ty(&callee.name, &sig.ret, callee.span);
         }
         if !self.name_failure(&callee.name, callee.span, Ns::Value) {
             self.error(
@@ -9270,6 +9639,33 @@ impl Analyzer {
         arg_spans: &[Span],
     ) -> Ty {
         let geid = self.generic_func_index[&callee.name];
+        let site = GenericSite {
+            geid,
+            name: &callee.name,
+            span: callee.span,
+            fixed: &[],
+        };
+        self.infer_generic_call_at(call_id, &site, type_args, pre_targs, arg_tys, arg_spans)
+    }
+
+    /// Types a call of generic function `site.geid` (see [`Self::infer_generic_call`]). The first `site.fixed.len()`
+    /// type arguments are already known (a member's owner parameters, fixed by its receiver or path); only the
+    /// remaining ones come from `type_args` or from the arguments. Diagnostics name the callee `site.name`.
+    pub(crate) fn infer_generic_call_at(
+        &mut self,
+        call_id: NodeId,
+        site: &GenericSite<'_>,
+        type_args: &[pura_ast::TypeRef],
+        pre_targs: Option<Vec<Ty>>,
+        arg_tys: &[Ty],
+        arg_spans: &[Span],
+    ) -> Ty {
+        let geid = site.geid;
+        let callee = GenericCallee {
+            name: site.name,
+            span: site.span,
+        };
+        let fixed = site.fixed;
         // Bound the COMPLETE inference operation against the aggregate L8 budget **before** doing it,
         // including before cloning any metadata. The charge is the precomputed **signature** structural
         // cost (params + param_types + return — read O(1), no re-traversal) plus the provided arguments; it
@@ -9286,28 +9682,35 @@ impl Analyzer {
         let ret = self.generic_funcs[geid as usize].ret.clone();
         let nparams = params.len();
 
-        // Concrete type arguments: turbofish, else inferred from the arguments at `Param` positions.
+        // Concrete type arguments: the fixed prefix, then turbofish, else inferred from the arguments at `Param`
+        // positions. A fixed parameter is never inferred: an argument at its position is checked against it below.
+        if fixed.len() > nparams {
+            return Ty::Error;
+        }
         let targs: Vec<Ty> = if type_args.is_empty() {
             let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+            for (slot, &t) in inferred.iter_mut().zip(fixed) {
+                *slot = Some(t);
+            }
             if arg_tys.len() == param_types.len() {
-                for (pty, &aty) in param_types.iter().zip(arg_tys.iter()) {
-                    let FieldTy::Param(k) = pty else { continue };
-                    match inferred[*k as usize] {
-                        None => inferred[*k as usize] = Some(aty),
-                        Some(prev) if prev != aty && prev != Ty::Error && aty != Ty::Error => {
-                            self.error(
-                                codes::GENERICS_SEMA_PENDING,
-                                format!(
-                                    "conflicting types for type parameter #{} of `{}`",
-                                    *k + 1,
-                                    callee.name
-                                ),
-                                callee.span,
-                            );
-                            inferred[*k as usize] = Some(Ty::Error);
-                        }
-                        _ => {}
-                    }
+                // Local structural inference over the parameter types, within the work charged above.
+                let roots: Vec<InferRoot<'_>> = param_types
+                    .iter()
+                    .zip(arg_tys.iter())
+                    .map(|(declared, &actual)| InferRoot {
+                        declared,
+                        actual,
+                        span: callee.span,
+                    })
+                    .collect();
+                if !self.unify_structural(
+                    &roots,
+                    fixed.len(),
+                    &mut inferred,
+                    callee.name,
+                    infer_cost,
+                ) {
+                    return Ty::Error;
                 }
             }
             (0..nparams)
@@ -9328,23 +9731,24 @@ impl Analyzer {
                 })
                 .collect()
         } else {
-            if type_args.len() != nparams {
+            if fixed.len().saturating_add(type_args.len()) != nparams {
                 self.error(
                     codes::GENERICS_SEMA_PENDING,
                     format!(
                         "generic function `{}` expects {} type argument(s), found {}",
                         callee.name,
-                        nparams,
+                        nparams - fixed.len(),
                         type_args.len()
                     ),
                     callee.span,
                 );
                 return Ty::Error;
             }
-            match pre_targs {
+            let given: Vec<Ty> = match pre_targs {
                 Some(t) => t,
                 None => type_args.iter().map(|t| self.resolve_type(t)).collect(),
-            }
+            };
+            fixed.iter().copied().chain(given).collect()
         };
 
         // Record the resolved generic model for this call site: the resolved generic function and
@@ -9442,8 +9846,8 @@ impl Analyzer {
             );
             return;
         }
-        for (i, leaf) in sig.params.iter().enumerate() {
-            let expected = &self.native_leaf_ty(*leaf);
+        for (i, shape) in sig.params.iter().enumerate() {
+            let expected = &self.native_shape_ty(name, shape, args[i].span());
             let got = arg_tys[i];
             if *expected != Ty::Error && got != Ty::Error && *expected != got {
                 self.error(
@@ -9516,7 +9920,17 @@ fn item_is_pub(item: &Item) -> bool {
 
 fn nominal_result(op: BinOp) -> Ty {
     match op {
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Error,
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::UShr => Ty::Error,
         _ => Ty::Bool,
     }
 }
@@ -10904,16 +11318,30 @@ mod tests {
     }
 
     #[test]
-    fn generic_record_literal_inference_through_open_app_is_fail_closed() {
-        // Known limitation, explicit (never silently wrong): type-argument inference for a generic record
-        // literal matches only top-level `Param` fields, so a type argument that appears ONLY inside an
-        // open-application field (`Wrap<T> { inner: Box<T> }`) cannot be inferred — this is rejected with a
-        // controlled diagnostic directing the user to turbofish, consistent with generic-call inference.
+    fn generic_record_literal_inference_through_open_app_infers_the_nested_parameter() {
+        // Local structural inference: a type argument that appears only inside an open-application field
+        // (`Wrap<T> { inner: Box<T> }`) is inferred from the field value's type (`Box<Int>` gives `T = Int`). This
+        // replaces the earlier fail-closed rejection of the same literal, now that the nested position is matched.
+        ok(
+            "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+            fn f() { var w = Wrap { inner: Box { v: 7 } }\n let n: Int = w.inner.v }\nfn main() {}",
+        );
+        // The inferred instance is the concrete one: a use at another type is a mismatch.
         err_has(
             "record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
-             fn f() { var w = Wrap { inner: Box { v: 7 } } }\nfn main() {}",
+             fn f() { var w = Wrap { inner: Box { v: 7 } }\n let b: Bool = w.inner.v }\nfn main() {}",
+            codes::ANNOTATION_MISMATCH,
+        );
+        // Two nested positions that disagree are a conflict, not a silent choice.
+        err_has(
+            "record Box<T> { v: T }\nrecord Two<T> { a: Box<T>, b: Box<T> }\n\
+             fn f() { var w = Two { a: Box { v: 7 }, b: Box { v: true } } }\nfn main() {}",
             codes::GENERICS_SEMA_PENDING,
         );
+        // Inside a generic body the nested position binds the body's own parameter (an open application, never a
+        // concrete instance).
+        ok("record Box<T> { v: T }\nrecord Wrap<T> { inner: Box<T> }\n\
+            fn f<U>(b: Box<U>) -> Wrap<U> { return Wrap { inner: b } }\nfn main() {}");
     }
 
     // ---- Audit: all-primitive / Unit generic call is consistent at sema --------------------------------

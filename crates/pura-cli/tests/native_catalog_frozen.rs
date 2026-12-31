@@ -1,8 +1,9 @@
-//! The frozen native catalog: every bytecode-visible fact about the natives — index, name, contract, parameter types,
-//! parametric signature, handle types — of the four hosts (language and conformance catalogs, each with and without
-//! the collection natives), the compiler's registries, the catalog semantic analysis types calls against, and the
-//! native index the compiler emits for each collection member and each language native, as one text. A native index
-//! is a bytecode identifier, so this text may change only together with a bytecode format decision.
+//! The frozen native catalog: every bytecode-visible fact about the natives — index, name, identity (catalog name and
+//! contract version), contract, parameter types, parametric signature, handle types and their identities — of the
+//! four hosts (language and conformance catalogs, each with and without the collection natives), the compiler's
+//! registries, the catalog semantic analysis types calls against, and the native index the compiler emits for each
+//! collection member and each language native, as one text. A native index and a contract version are bytecode
+//! identifiers, so this text may change only together with a bytecode format or contract decision.
 
 use pura_bytecode::{BytecodeModule, Instr, NativeRegistry};
 use pura_compile::{evaluate_consts, lower_module};
@@ -21,19 +22,33 @@ fn registry_lines(
         reg.len(),
         reg.handle_type_count()
     ));
+    // The identity (catalog name and contract version) is frozen with the contract: changing a native's or a handle
+    // type's contract version is an explicit change of this text.
+    let id = |c: Option<&pura_bytecode::ContractId>| {
+        c.map_or_else(|| "-".to_string(), ToString::to_string)
+    };
     for i in 0..reg.len() {
         out.push_str(&format!(
-            "{label} {i} name={} sig={:?} params={:?} psig={:?}\n",
+            "{label} {i} name={} id={} sig={:?} params={:?} psig={:?}\n",
             name(i),
+            id(reg.identity(i)),
             reg.get(i),
             reg.param_types(i),
             reg.param_sig(i)
         ));
     }
-    for id in 0..reg.handle_type_count() {
+    for h in 0..reg.handle_type_count() {
         out.push_str(&format!(
-            "{label} handle {id} {:?}\n",
-            reg.handle_type(id as u16)
+            "{label} handle {h} id={} {:?}\n",
+            id(reg.handle_identity(h as u16)),
+            reg.handle_type(h as u16)
+        ));
+    }
+    for v in 0..reg.value_type_count() {
+        out.push_str(&format!(
+            "{label} value {v} id={} caps={:?}\n",
+            id(reg.value_type_identity(v as u16)),
+            reg.value_type_caps(v as u16)
         ));
     }
 }
@@ -174,8 +189,20 @@ const SITES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The sites of the test-only free natives of the conformance catalog (composite results use the typed call).
+const CONFORMANCE_SITES: &[(&str, &str)] = &[
+    ("test_split", "let p = test_split(\"a,b\")"),
+    ("test_lookup", "let r = test_lookup(\"k=v\", \"k\")"),
+    ("test_half", "let h = test_half(1.0)"),
+    ("test_glob", "let g = test_glob(\"a,b\")"),
+    ("test_path", "let p = test_path(\"a\")"),
+    ("test_path_text", "let t = test_path_text(test_path(\"a\"))"),
+    ("test_tag", "let t = test_tag(\"a\")"),
+];
+
 fn site_lines(out: &mut String, label: &str, conformance: bool) {
-    for (what, body) in SITES {
+    let extra: &[(&str, &str)] = if conformance { CONFORMANCE_SITES } else { &[] };
+    for (what, body) in SITES.iter().chain(extra) {
         let src = format!("fn main() {{\n {body}\n}}\n");
         out.push_str(&format!(
             "{label} site {what} -> {}\n",
@@ -191,6 +218,7 @@ fn leaf(catalog: pura_natives::Catalog, l: pura_natives::Leaf) -> String {
     use pura_natives::Leaf as L;
     match l {
         L::Int => "Int".into(),
+        L::Float => "Float".into(),
         L::Bool => "Bool".into(),
         L::Str => "String".into(),
         L::Unit => "Unit".into(),
@@ -199,11 +227,35 @@ fn leaf(catalog: pura_natives::Catalog, l: pura_natives::Leaf) -> String {
             "Handle({})",
             catalog.handle_id(h).expect("a handle type of the catalog")
         ),
+        L::Value(v) => format!(
+            "Opaque({})",
+            catalog
+                .value_type_id(v)
+                .expect("a value type of the catalog")
+        ),
+    }
+}
+
+fn shape(catalog: pura_natives::Catalog, s: &pura_natives::Shape) -> String {
+    use pura_natives::Shape as S;
+    match s {
+        S::Leaf(l) => leaf(catalog, *l),
+        S::Param(i) => format!("T{i}"),
+        S::Coll(c, args) => format!(
+            "{}<{}>",
+            c.name(),
+            args.iter()
+                .map(|a| shape(catalog, a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        S::Option(a) => format!("Option<{}>", shape(catalog, a)),
+        S::Result(a, b) => format!("Result<{}, {}>", shape(catalog, a), shape(catalog, b)),
     }
 }
 
 fn sema_lines(out: &mut String, label: &str, conformance: bool) {
-    use pura_natives::{Bound, Catalog, Group, Ret as R, Signature};
+    use pura_natives::{Bound, CallForm, Catalog, Group};
     let catalog = Catalog::language(conformance);
     for (i, n) in catalog.functions().enumerate() {
         assert_eq!(
@@ -211,34 +263,50 @@ fn sema_lines(out: &mut String, label: &str, conformance: bool) {
             Some(i as u32),
             "free natives come first"
         );
-        let Signature::Plain { params, rest, ret } = n.signature() else {
-            panic!("a free native is plain");
-        };
-        let params: Vec<String> = params.iter().map(|l| leaf(catalog, *l)).collect();
-        let ret = match *ret {
-            R::Val(a) => leaf(catalog, a),
-            R::Option(a) => format!("Option<{}>", leaf(catalog, a)),
-            R::Result(a, b) => format!("Result<{}, {}>", leaf(catalog, a), leaf(catalog, b)),
-        };
+        let sig = n.signature();
+        assert!(
+            sig.tparams.is_empty(),
+            "a free native has no type parameter"
+        );
+        let params: Vec<String> = sig.params.iter().map(|p| shape(catalog, p)).collect();
         out.push_str(&format!(
-            "{label} {i} {}({}{}) -> {ret} conformance_only={}\n",
+            "{label} {i} {}@{} ({}{}) -> {} form={} conformance_only={}\n",
             n.name(),
+            n.contract_version(),
             params.join(", "),
-            if *rest == Some(Bound::Printable) {
+            if sig.rest == Some(Bound::Printable) {
                 "..printable"
             } else {
                 ""
             },
-            n.def().group == Group::TestResources
+            shape(catalog, &sig.ret),
+            match sig.call_form() {
+                CallForm::Plain => "plain",
+                CallForm::Typed => "typed",
+            },
+            matches!(
+                n.def().group,
+                Group::TestResources | Group::TestKernels | Group::TestShapes
+            )
         ));
     }
     for (id, h) in catalog.handle_types().enumerate() {
         let d = h.def();
         out.push_str(&format!(
-            "{label} handle {id} {} disposer={} fallible={}\n",
+            "{label} handle {id} {}@{} disposer={} fallible={}\n",
             d.name,
+            d.contract_version,
             d.disposer.name(),
             d.fallible
+        ));
+    }
+    for (id, v) in catalog.value_types().enumerate() {
+        let d = v.def();
+        out.push_str(&format!(
+            "{label} value {id} {}@{} caps={}\n",
+            d.name,
+            d.contract_version,
+            d.caps.bits()
         ));
     }
 }
@@ -300,5 +368,5 @@ fn the_native_catalog_is_the_frozen_one() {
     }
     assert_eq!(frozen.lines().count(), now.lines().count());
     assert_eq!(frozen, now);
-    assert_eq!(frozen.lines().count(), 236);
+    assert_eq!(frozen.lines().count(), 284);
 }

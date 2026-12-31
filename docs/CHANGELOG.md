@@ -6,6 +6,72 @@
 
 ## [Unreleased]
 
+### Added (opaque values across the kernel boundary, EXPERIMENTAL)
+
+- Kernels implemented outside the VM can read and build opaque values of catalog value types: `KernelCtx::arg_bytes`
+  reads an opaque argument's bytes; `KernelCtx::ok_list` builds an `Ok(list)` of opaque values of a declared type, the
+  wrapper and the list admitted when it opens and each element when it is pushed (`ListBuilder::push_bytes`,
+  `BytesWriter`); `KernelCtx::ret_err` returns the `Err` of a declared `Result`. A value type now declares its
+  representation (`pura_natives::ValueRepr`: a text or a byte string); every value of the type has it, and a byte-string
+  type cannot declare printing. Kernel signatures may name opaque value types (never resource handles).
+- The VM checks a kernel's arguments against the declared parameter types before the kernel runs
+  (`NativeArgumentContract` otherwise).
+- Test-only: the byte-string value type `TestBlob` and the kernels `test_blob_pack`/`test_blob_unpack` of
+  `pura-std-kernels`, in the new test catalog `Catalog::CONFORMANCE_WITH_KERNEL_VALUES`, which neither `pura run` nor the
+  conformance language catalog selects (their native indices are unchanged).
+
+### Changed
+
+- `NativeHost::of_catalog` now returns `Result<NativeHost, HostError>`: a catalog that needs kernels is refused with
+  `HostError::NoKernels` instead of a panic.
+- A run that ends with a heap reservation still outstanding (trusted code leaked an admission's builder) ends as an
+  integrity error (`HeapIntegrity`).
+
+### Changed (diagnostics: unknown member calls, EXPERIMENTAL)
+
+- A call `recv.name(…)` on a record or enum that has neither a field nor a member `name` is now always
+  `semantic:E0061` ("no field or method `name` on `T`"), whether or not the type declares members. Before, this code
+  was reported only when the type declared at least one member; on a record or enum without members the same call
+  was `semantic:E0025` ("record `T` has no field `name`", or "field access requires a record, found `T`" for an enum).
+  Only programs that were already invalid change: they now report `semantic:E0061` where they reported
+  `semantic:E0025`, including calls with explicit type arguments (`p.name::<Int>()`, before `semantic:E0031` on a type
+  without members) and calls on generic records and enums. Unchanged: `p.name` without a call is `semantic:E0025`; a
+  call on a receiver that is not a record, an enum or a collection (`n.name()` on an `Int`) is `semantic:E0025`;
+  calling a field of function type is unaffected; collection members keep their own rules. The arguments of the call
+  are still checked for their own errors. No bytecode change.
+
+### Added (native kernels outside the VM and scoped admission, EXPERIMENTAL)
+
+- A catalog group can now be implemented outside the VM: the host injects a set of kernels when it builds its native
+  host (`NativeHost::with_services`), and a catalog whose kernels are not all provided is refused there, before any
+  module runs. Kernels reach a run only through the sealed kernel interface `pura_vm::kernel` (typed arguments; typed
+  construction of the result under a scoped admission). New workspace crate `pura-std-kernels`, injected by the driver;
+  no crate of the language core depends on it. Its only kernel is the conformance suite's test-only
+  `test_kernel_upper` (not in the catalog `pura run` uses). `Catalog::CONFORMANCE_WITH_KERNELS` and
+  `Catalog::needs_kernels` are new; the conformance language catalog includes the kernel group, so the indices of its
+  collection natives moved by one (the language catalog is unchanged).
+- Scoped admission: a native that builds an input-sized result admits its memory and work before anything exists,
+  cancel releases exactly, and finishing transfers the admitted memory to the heap object. The momentary copy of a
+  built string into the heap's shared string is admitted. The test-only natives `test_split` and `test_glob` build
+  their results this way; typed construction (`Out`) admits each text before copying it and refuses trees of more than
+  256 nodes.
+- The dependency gate also refuses a core crate that reaches a workspace crate outside the core.
+
+### Added (bitwise operators and shifts, EXPERIMENTAL)
+
+- On `Int`: `&`, `|`, `^` (bitwise and, or, exclusive or), the prefix complement `~`, and the shifts `<<`, `>>`
+  (arithmetic) and `>>>` (logical). They bind tighter than the comparisons and looser than `+`/`-` (`x & 1 == 0` is
+  `(x & 1) == 0`; `1 + 2 << 3` is `24`); see the precedence table in the language reference §5. A shift count outside
+  `0..=63` is a controlled panic at run time ("shift count out of range") and the new error `semantic:E0065` in a
+  `const`; the count is never masked. `<<` discards the bits shifted out. Other operand types are `semantic:E0016`.
+- The shifts are written without spaces (`a > > b` is not a shift); the lexer still emits single `<` / `>`, so nested
+  type arguments (`List<List<Int>>`, `f::<List<Int>>(x)`) are unchanged.
+- Bytecode format 13 (unreleased) gains one instruction, `IntBits` (opcode 55, a sub-operation byte and three
+  registers); `~a` compiles to `a ^ -1`. No other encoding changes, and programs that do not use these operators
+  compile to the same bytecode as before. The VM runs the instruction in its extension tier.
+- `lexical:L0005` (a lone `&` or `|`) is no longer produced, since both are now operators; the code stays reserved.
+  A program that used them was already invalid and still is: `|x| x` (not closure syntax) is now `syntax:S0004`.
+
 ### Added (lexer, EXPERIMENTAL)
 
 - Integer literals in hexadecimal (`0x`), octal (`0o`) and binary (`0b`); `_` digit separators in every numeric literal
@@ -14,6 +80,45 @@
   numeric literal is the new lexical error `L0009`. Radix literals follow the range rule of decimal literals (their value
   is a magnitude, never a two's-complement pattern). None of these forms was valid before, so no existing program
   changes meaning.
+
+### Added (members of records and enums, EXPERIMENTAL)
+
+- A record or enum may declare member functions in its body, after its fields or variants: **methods**, whose first
+  parameter is `self` (`p.moved(1, 0)`), and **associated functions** (`Point::new(1, 2)`). Calls are resolved
+  statically and compile to direct calls; the receiver is evaluated once, before the arguments. Members of a generic
+  type take the type's arguments from the receiver (or from `Type::<A>::name`) and may declare their own type
+  parameters. A member is private to its module unless declared `pub fn` (`semantic:E0043` from another module;
+  `semantic:E0045` when a public member exposes a non-public type). Members are not values (`semantic:E0062`) and are
+  not bound as names; a member named like a field or variant, or declared twice, is `semantic:E0021`. Receivers are
+  values: `self` is immutable and a method cannot change the caller's binding. New syntax error `syntax:S0022` for a
+  malformed member declaration. No bytecode or VM change: programs without members compile to the same bytecode as
+  before. See the language reference §11.6.
+- **Explicit type arguments on member calls:** `recv.name::<T>(…)` gives a generic method its own type arguments,
+  `Type::name::<T>(…)` an associated function's, and `Type::<A>::name::<B>(…)` both. The call is required
+  (`syntax:S0003` otherwise); on a non-generic member, a collection member, a field of function type or an enum variant
+  they are `semantic:E0031`. Nested lists close with separate `>` tokens (`b.m::<List<Int>>()`). No bytecode change.
+- **Private record fields (`priv`):** a field declared `priv days: Int` can be read, written and called, and a record
+  literal of its type written, only in the module that declares the record; elsewhere each is `semantic:E0043`, and
+  values come from the module's functions. `priv` is a contextual marker, not a reserved word. Privacy belongs to the
+  declaration (independent of type arguments); a private field may have a non-public type. It is a compile-time
+  access rule, not a sandbox: equality compares private fields. See the language reference §11.7.
+- **Printing hides private fields:** `print` of a record with private fields shows its public fields followed by
+  `..` (`Date { label: "x", .. }`, `Counter { .. }`), in every module, without visiting a private field's value
+  (no print work is charged for it); records without private fields print exactly as before. The bytecode carries
+  the privacy of each field in a new record type-definition kind (`3`, one flags byte per field), used only for
+  records that declare a private field, so every other module encodes byte for byte as before. Privacy stays a
+  compile-time access rule; the printed form keeps output from exposing or fixing a representation, it does not
+  make values confidential.
+
+### Changed (type-argument inference)
+
+- **Local structural inference:** generic calls, record literals and enum constructors now infer type arguments from
+  arguments of structured types — through generic applications, collections and function types (`size(xs)` with
+  `fn size<T>(xs: List<T>)`, `swap(p)` with `p: Pair<Int, Bool>`, `apply(f, x)` with `f: fn(T) -> U`) — where an
+  explicit type argument list was needed before. Programs accepted before infer the same type arguments and compile
+  to the same bytecode. A parameter bound to two different types by nested positions is reported as a conflict
+  (`semantic:E0031`); the inference never uses how a result is used. The inference is charged to the existing
+  inference work budget before it runs and fails closed when the budget is exhausted.
 
 ### Fixed (generic function signatures)
 
@@ -43,9 +148,54 @@
   `--max-decoded-bytes` and `--max-source-bytes` change each limit; `unlimited` removes the first, second, fourth or
   fifth. The defaults do not depend on the machine. The VM library's own defaults are unchanged.
 
+### Changed (bytecode format 13: native identity, EXPERIMENTAL)
+
+- The bytecode format is now **13**; modules of formats 1–12 are refused (`UnsupportedVersion`) and must be
+  recompiled. Format 13 adds an **imports** section (between the closed type table and the function table) that
+  records, for every native index a module calls, the identity of the operation it was compiled against — the
+  catalog's qualified name and a contract version — and the same for every catalog handle type it relies on.
+  The encodings of format 12 are unchanged; format 13 also adds the `IntBits` instruction (opcode 55, see *bitwise
+  operators and shifts*) and record type definition kind 3 for records with private fields (see *members of records and
+  enums*). The fuzz seed manifest is regenerated.
+- Every catalog native and handle type now has a contract version (all start at 1), and the native registry carries
+  each one's identity. Verification binds a module's imports to the registry before any function is verified: an
+  import naming another operation or another contract version, an index the host catalog does not have, or a native
+  call whose index is not imported is refused, so a module built for one catalog never runs on another, even where the
+  two catalogs have equal contracts at the same index. Choosing one operation rather than another of the same
+  signature (for example `Map.remove` rather than `Map.get`) remains an ordinary program. Two registries with the
+  same contracts but different identities are no longer equal, so a host refuses such a module before execution.
+- The binding happens during verification and adds nothing to native calls at run time. An identity names a contract;
+  it does not authenticate a module.
+- The error of a `Result` returned by a catalog native is the prelude `Error` (now checked when the catalog is built;
+  no native changes).
+- Native signatures are written in one compositional vocabulary: leaves (now including `Float`), type parameters,
+  collections over shapes, and the prelude `Option`/`Result` over shapes in the result. A signature whose result is
+  composite (for example `List<String>` or `Result<Option<String>, Error>`) is called with the typed native call, whose
+  declared result type the verifier checks; the verifier's parametric patterns gain the intrinsic `Result` and the
+  `Error` leaf. A native builds a composite result by typed construction against the declared type: a result of the
+  wrong shape at any level is refused as an integrity failure before it exists, with everything built for it released.
+  The conformance catalog gains three test-only natives that exercise these forms (`test_split`, `test_lookup`,
+  `test_half`), so the conformance catalog's collection natives move three indices up; the language catalog is
+  unchanged. Contract versions are now part of the frozen catalog text, so changing one is an explicit change.
+- **Opaque value types.** The native catalog can declare opaque value types: immutable values whose capabilities are
+  exactly the ones declared (equality and printing today; declaring hashing or ordering is refused because the VM does
+  not hash or order opaque values yet). Each is a distinct type in the analyser, the verifier and the VM; there is no
+  "any opaque" type. Format 13 gains the opaque value leaf (`TypeExpr` and closed-argument tag `0x10` + `u16` id), and
+  its imports section now lists catalog types with a kind byte (handle types, then value types), so a module binds every
+  value type it names — in any type position or through an imported native's contract — by identity before it runs.
+  The verifier takes a value type's capabilities only from the registry; the VM checks an opaque value's type at every
+  native boundary and refuses to print a value whose type does not declare printing. The existing handle types are the
+  catalog's opaque resource types (unchanged). The conformance catalog gains test-only value types `TestPath` and
+  `TestTag` and natives `test_glob` (`String -> Result<List<TestPath>, Error>`), `test_path`, `test_path_text`,
+  `test_tag`, and the member `TestTag.text`, so its collection natives move five indices up; the language catalog is
+  unchanged.
+- Native members belong to an owner type (a collection, `String`, a primitive, `Error`, `Option`, `Result`, an opaque
+  value type or a handle type) and are found by owner and name in the catalog. Member syntax in programs still reaches
+  collection members only.
+
 ### Changed (bytecode format, EXPERIMENTAL)
 
-- The bytecode format is now **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be
+- The bytecode format became **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be
   recompiled. Each new format adds instructions and keeps every existing encoding unchanged; the fuzz seed manifest is
   regenerated. The native catalog is unchanged.
   - Format 9: open upvalues (`UpvalOpen`, `UpvalClose`, `GetUpval`, `SetUpval`, opcodes 48–51). A captured `var` lives

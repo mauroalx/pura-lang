@@ -92,6 +92,14 @@ pub enum TokenKind {
     Percent,
     AmpAmp,   // &&
     PipePipe, // ||
+    /// `&` (bitwise and). Before bitwise operators existed a lone `&` was the lexical error `L0005`.
+    Amp,
+    /// `|` (bitwise or). Before bitwise operators existed a lone `|` was the lexical error `L0005`.
+    Pipe,
+    /// `^` (bitwise exclusive or).
+    Caret,
+    /// `~` (bitwise complement).
+    Tilde,
     Bang,     // !
     Question, // ? (error propagation)
     /// `@` (A4): the start of a rooted module path. Produced only immediately after `import` or `from`; anywhere else
@@ -744,22 +752,14 @@ impl<'a> Lexer<'a> {
                     '!' => TokenKind::Bang,
                     '?' => TokenKind::Question,
                     '@' if self.at_allowed => TokenKind::At,
-                    '&' => {
-                        self.error(
-                            "L0005",
-                            "lone '&' operator; use '&&'",
-                            Span::new(start, self.offset()),
-                        );
-                        return None;
-                    }
-                    '|' => {
-                        self.error(
-                            "L0005",
-                            "lone '|' operator; use '||'",
-                            Span::new(start, self.offset()),
-                        );
-                        return None;
-                    }
+                    // Bitwise operators. `L0005` (the former "lone `&`/`|`" error) is no longer produced; the code
+                    // stays reserved and is never reused. `<<`, `>>` and `>>>` are not tokens: the expression parser
+                    // recognizes them from adjacent `<` / `>` tokens, so nested type arguments still close with
+                    // separate `>` tokens.
+                    '&' => TokenKind::Amp,
+                    '|' => TokenKind::Pipe,
+                    '^' => TokenKind::Caret,
+                    '~' => TokenKind::Tilde,
                     other => {
                         self.error(
                             "L0001",
@@ -826,6 +826,60 @@ mod tests {
         assert_eq!(l.diagnostics.semantic_ids(), vec!["lexical:L0001"]);
         let l = lex("import a @b");
         assert_eq!(l.diagnostics.semantic_ids(), vec!["lexical:L0001"]);
+    }
+
+    #[test]
+    fn bitwise_operator_tokens() {
+        use TokenKind as K;
+        assert_eq!(
+            kinds("a & b | c ^ ~d"),
+            vec![
+                K::Ident,
+                K::Amp,
+                K::Ident,
+                K::Pipe,
+                K::Ident,
+                K::Caret,
+                K::Tilde,
+                K::Ident,
+                K::Eof
+            ]
+        );
+        // `&&` / `||` stay single tokens (longest match); a third character starts a new token.
+        assert_eq!(
+            kinds("a&&&b||| c"),
+            vec![
+                K::Ident,
+                K::AmpAmp,
+                K::Amp,
+                K::Ident,
+                K::PipePipe,
+                K::Pipe,
+                K::Ident,
+                K::Eof
+            ]
+        );
+        // The lexer has no shift tokens: `<<`, `>>`, `>>>` are single `<` / `>` tokens (the parser joins adjacent ones),
+        // while `<=` / `>=` remain tokens.
+        assert_eq!(
+            kinds("<< >>> >>= <<="),
+            vec![
+                K::Lt,
+                K::Lt,
+                K::Gt,
+                K::Gt,
+                K::Gt,
+                K::Gt,
+                K::Ge,
+                K::Lt,
+                K::Le,
+                K::Eof
+            ]
+        );
+        // `L0005` (a lone `&` / `|`) is no longer produced.
+        for src in ["a & b", "a | b", "|x| x", "&"] {
+            assert!(lex(src).diagnostics.semantic_ids().is_empty(), "{src}");
+        }
     }
 
     #[test]

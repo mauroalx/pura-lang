@@ -1,0 +1,13 @@
+fn mix(h: Int, i: Int) -> Int {
+    return h ^ (i << 7) & 16777215 | (h >>> 3)
+}
+fn main() {
+    var i = 0
+    var h = -1
+    while i < 70 {
+        h = mix(h, i) ^ (h >> 2) ^ ~i
+        h = h ^ (1 << i)
+        i = i + 1
+    }
+    print(h)
+}

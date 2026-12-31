@@ -45,6 +45,7 @@ fn need_instance(bound: CapabilityBits, p: PrimTy, boxed: bool) -> BytecodeModul
         name: name.into(),
         params,
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     };
     m.type_defs = vec![
         def("Need", vec![bound]),

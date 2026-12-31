@@ -39,7 +39,8 @@ fn lower(src: &str, typed: bool) -> BytecodeModule {
 fn run(m: &BytecodeModule, limits: &Limits) -> (String, String) {
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("verifies: {e:?}"));
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).unwrap_or_else(|e| panic!("verifies: {e:?}"));
     let main = m
         .functions
         .iter()
@@ -286,7 +287,7 @@ fn the_verifier_refuses_malformed_typed_writes() {
     let good = lower(VSRC, true);
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
-    assert!(verify(&good, &reg).is_ok());
+    assert!(verify(&crate::test_imported(&good, &reg), &reg).is_ok());
     let main = good
         .functions
         .iter()
@@ -347,7 +348,9 @@ fn the_verifier_refuses_malformed_typed_writes() {
     let mutate = |f: &dyn Fn(&mut Instr)| {
         let mut m = good.clone();
         f(&mut m.functions[main].code[at]);
-        verify(&m, &reg).map(|_| ()).map_err(|e| format!("{e:?}"))
+        verify(&crate::test_imported(&m, &reg), &reg)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     };
     type Case = (&'static str, Box<dyn Fn(&mut Instr)>, &'static str);
     let set = |mm: Option<Reg>, kk: Option<Reg>, ss: Option<Reg>, vv: Option<PrimTy>| {
@@ -473,7 +476,7 @@ fn the_decoder_refuses_malformed_typed_write_bytes() {
         pura_bytecode::decode(&v11).unwrap_err(),
         pura_bytecode::DecodeError::UnsupportedVersion {
             found: 11,
-            expected: 12
+            expected: 13
         }
     );
 }
@@ -696,7 +699,8 @@ fn a_latched_fault_refuses_the_next_in_window_operation() {
         crate::exec::test_hooks::MAP_MATCHES.with(|c| c.set(0));
         let host = NativeHost::standard().with_collections();
         let reg = host.registry();
-        let v = verify(&m, &reg).expect("verifies");
+        let __imp2 = crate::test_imported(&m, &reg);
+        let v = verify(&__imp2, &reg).expect("verifies");
         let main = m
             .functions
             .iter()

@@ -1,6 +1,6 @@
 # Bytecode Instruction Set and Model
 
-**Status:** IMPLEMENTED (M0; extended through bytecode **v12** — composite and generic opcodes, function values,
+**Status:** IMPLEMENTED (M0; extended through bytecode **v12**, unchanged in **v13** (which adds the imports section, `bytecode-encoding.md`) — composite and generic opcodes, function values,
 cleanup and native resources, overlapping call windows, collections and weak references, open upvalues, register-operand
 collection key operations, map match and the typed map index write; EXPERIMENTAL) — the in-memory **model, instruction set, and constant pool**
 (M0.3 step 2, crate `pura-bytecode`); **encoding/decoding** (step 6), the **verifier** (step 7),
@@ -65,6 +65,7 @@ documents its operands, register effects, preconditions, and possible failures.
 | `IntArith { op, dst, a, b }` | `Int` `+ - * / %` | checked: overflow / `/0` → controlled panic |
 | `FloatArith { op, dst, a, b }` | `Float` `+ - * / %` | IEEE-754 |
 | `NegInt`/`NegFloat { dst, a }` | unary `-` | `NegInt` checked (`-i64::MIN`) |
+| `IntBits { op, dst, a, b }` | `Int` `& \| ^ << >> >>>` (format 13) | shift count outside `0..=63` → controlled panic; `~a` lowers to `a ^ -1` |
 | `Not { dst, a }` | `Bool` `!` | |
 | `IntCmp`/`FloatCmp { op, dst, a, b }` | numeric `< <= > >= == !=` → Bool | NaN per IEEE-754 |
 | `BoolEq`/`StrEq { ne, dst, a, b }` | `== / !=` on Bool / String | String by exact content |
@@ -113,7 +114,8 @@ are resolved against the marked definitions of the module being verified.
 ### Collection key operation (format v10, EXPERIMENTAL)
 
 Format 10 is format 9 plus one instruction. Each format from 9 to 12 adds instructions to the previous one and leaves
-every existing encoding unchanged; a decoder accepts only the current format (12), never an earlier one.
+every existing encoding unchanged. Format 13 adds `IntBits` and the sections described in the encoding page; a decoder
+accepts only the current format (13), never an earlier one.
 
 | Opcode | Instruction | Semantics |
 |---|---|---|
@@ -147,6 +149,18 @@ the generic lowering.
 The compiler emits `MapSetInt` for an index assignment whose receiver's static type is a closed `Map<Int, V>` with `V`
 an inline scalar; every other index assignment keeps `IndexSet`. The verifier requires `map` to hold exactly
 `Map<Int, val>`, `key` an `Int` and `src` a `val`.
+
+### Integer bit operation (format 13, EXPERIMENTAL)
+
+| Opcode | Instruction | Semantics |
+|---|---|---|
+| 55 | `IntBits op, dst, a, b` | `dst := a op b` on `Int` (two's complement): `&`, `\|`, `^` never fail; `<<` discards the bits shifted out (no overflow check), `>>` replicates the sign bit, `>>>` shifts in zeros. A shift count `b` outside `0..=63` is a controlled panic (`VmError::ShiftCount`), never masked; `dst` is written only on success. One step. |
+
+One opcode with a sub-operation byte (as `CollKey`), not six. The bitwise complement has no opcode: `~a` is lowered to
+`IntBits Xor a, k` with `k` a register holding the constant `-1`. The semantics are `pura_bytecode::ops::int_bits`, the
+function constant evaluation also uses, so a folded `const` and the executed instruction agree on every result and
+refusal. The verifier requires `a` and `b` to be `Int` and types `dst` as `Int`. The VM runs it as an extension-tier
+operation (`vm-runtime.md`): the simple loop has no arm of its own for it.
 
 ### Open upvalues (format v9, EXPERIMENTAL)
 

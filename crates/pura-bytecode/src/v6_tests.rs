@@ -128,6 +128,7 @@ fn box_def() -> TypeDef {
         name: "Box".into(),
         params: vec![CapabilityBits::empty()],
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     }
 }
 
@@ -221,7 +222,7 @@ fn verify_with(
     limits: &VerifyLimits,
 ) -> Result<(), VerifyError> {
     let mut st = PhaseStats::default();
-    verify_impl(m, reg, limits, &mut st).map(|_| ())
+    verify_impl(&crate::test_imported(m, reg), reg, limits, &mut st).map(|_| ())
 }
 
 /// Verifies `m` directly **and** after an encode/decode round trip (which must reproduce the module exactly); both
@@ -1101,6 +1102,7 @@ fn confinement_type_definitions() {
         name: "Bad".into(),
         params: vec![],
         fields: vec![("h".into(), handle(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     });
     assert_eq!(err(&m), confinement("a type definition mentions a handle"));
     let mut m = trivial();
@@ -1417,6 +1419,7 @@ fn function_types_taking_a_handle_are_no_route_for_storing_one() {
         name: "Holder".into(),
         params: vec![],
         fields: vec![("f".into(), fn_taking_lock())],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     });
     assert_eq!(err(&m), mentions);
     // A closure environment: a capture slot of type `fn(H)`, or of `Box<fn(H)>`.
@@ -1691,12 +1694,12 @@ fn intrinsic_marker_bytes_are_closed() {
             what: "an intrinsic definition does not have its exact shape"
         })
     );
-    // Kind 3 and above stay undefined.
+    // Kind 3 is the record with private fields (format 13); kind 4 and above stay undefined.
     let mut x = bytes;
-    x[at - 1] = 3;
+    x[at - 1] = 4;
     assert_eq!(
         crate::decode(&x).unwrap_err(),
-        crate::DecodeError::BadTypeDefKind { kind: 3 }
+        crate::DecodeError::BadTypeDefKind { kind: 4 }
     );
 }
 
@@ -1744,14 +1747,15 @@ fn v6_opcodes_round_trip_and_reject_malformed_operands() {
             value: 2
         }
     );
-    // Opcode 55 is the first undefined one (38..=47 are the v8 collection forms, 48..=51 the v9 upvalue forms, 52 the
-    // v10 collection key operation, 53 the v11 map match, 54 the v12 typed map index write).
+    // Opcode 56 is the first undefined one (38..=47 are the v8 collection forms, 48..=51 the v9 upvalue forms, 52 the
+    // v10 collection key operation, 53 the v11 map match, 54 the v12 typed map index write, 55 the format 13 integer
+    // bit operation).
     let op = find_once(&bytes, &[37, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
     let mut x = bytes;
-    x[op] = 55;
+    x[op] = 56;
     assert_eq!(
         crate::decode(&x).unwrap_err(),
-        crate::DecodeError::BadOpcode(55)
+        crate::DecodeError::BadOpcode(56)
     );
 }
 

@@ -88,6 +88,7 @@ impl Analyzer {
                         | Ty::Unit
                         | Ty::ErrorValue
                         | Ty::Handle(_)
+                        | Ty::Opaque(_)
                         | Ty::Error => None,
                         Ty::Func(_) | Ty::OpenFunc(_) | Ty::Param(_) | Ty::OpenApp(_) => {
                             top.free = false;

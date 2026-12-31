@@ -1,8 +1,10 @@
-record Pair<A, B> { a: A, b: B }
-fn flip<A, B>(p: Pair<A, B>) -> Pair<B, A> { return Pair::<B, A> { a: p.b, b: p.a } }
+fn none<T>() -> List<T> {
+    let out: List<T> = []
+    return out
+}
 fn main() {
-    // Type arguments are inferred only from arguments passed for a parameter declared as a bare type
-    // parameter (`x: T`); `p: Pair<A, B>` does not determine A and B, so the turbofish is required.
-    let ab: Pair<Int, String> = Pair::<Int, String> { a: 1, b: "one" }
-    print(flip(ab))
+    // Inference is local: a type parameter that appears only in the result is not inferred from how the result is
+    // used, so the turbofish is required.
+    let xs: List<Int> = none()
+    print(xs)
 }

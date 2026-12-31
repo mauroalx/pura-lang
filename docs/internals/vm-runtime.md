@@ -1,6 +1,6 @@
 # VM Runtime
 
-**Status:** IMPLEMENTED for bytecode format v12 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
+**Status:** IMPLEMENTED for bytecode format v13 (EXPERIMENTAL). Crates: `pura-vm` (runtime), `pura-cli` (driver).
 Spec: `MILESTONE_0.md` §7/§9/§10, RFC-0002/0004/0019.
 
 ## Boundary & dependencies
@@ -306,7 +306,7 @@ Load-time lowering (`ext::lower`, from verified code only) may turn an instructi
 operands inline, in the same 16-byte entry and at the same pc. The simple loop has exactly one arm for all of them,
 which leaves the loop through `leave!`; the driver then runs the operation out of line (`ext::step`): one step charge
 (under a finite step policy), then a call through a 256-row table indexed by the slot, whose rows without an operation
-fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Three
+fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Four
 families go through the table:
 
 - **collection:** `IndexGet`, `IndexSet` and `Len`, run by the same collection implementation as the general dispatch,
@@ -320,9 +320,13 @@ families go through the table:
   argument reads, the integrity check, the member's single implementation, the return-type check, the write;
 - **upvalue:** `GetUpval`/`SetUpval` (format 9), run by the general dispatch's own bodies. The simple loop and the
   switch window (below) run `GetUpval` in place, through the same step function, and read an open upvalue with a
-  scalar content directly from its register (same step, value and register effect).
+  scalar content directly from its register (same step, value and register effect);
+- **integer:** `IntBits` (format 13; the sub-operation byte rides in the entry), run by the general dispatch's own
+  body (`exec::int_bits`: both operands read as `Int`, `ops::int_bits`, `dst` written only on success). It is a scalar
+  operation placed in this tier, rather than given a simple-loop arm, so that adding it leaves the simple loop's
+  machine code unchanged; in a contained loop it runs from the stretch's window like any other extension operation.
 
-A fourth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
+A fifth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
 integrity fault) and is run by the driver itself, because it needs the frame stack. Every reserved slot is distinct
 from the member range and from every other (a compile-time assertion).
 
@@ -354,15 +358,19 @@ Natives dispatch generically through a [`NativeHost`] table — **no per-native 
 `print` opcode**. Every native is **declared** in one place, the `pura-natives` crate: one row gives its key, group,
 class (`Leaf` or `Unclassified`), catalog name and signature, and a `Catalog` is a selection of groups whose order
 fixes the native indices. The bytecode registry (`NativeRegistry::of_catalog`), semantic analysis and the host are
-all derived from the same catalog. A host is built only from a catalog (`NativeHost::of_catalog`); each native's
-**Rust implementation** (in `pura-vm`, so the VM stays frontend-independent) is bound in one exhaustive `match`, so a
-native without an implementation does not compile. The host is the single source of contracts: `host.registry_ref()`
+all derived from the same catalog. A host is built only from a catalog (`NativeHost::of_catalog`, or
+`NativeHost::with_services` when the catalog has kernel natives); each native's **Rust implementation** is bound in one
+exhaustive `match`, so a native without an implementation does not compile: either an implementation in `pura-vm` (so
+the VM stays frontend-independent) or, for a group whose provider is `Kernel`, a kernel injected by the host (below). The host is the single source of contracts: `host.registry_ref()`
 yields the `NativeRegistry` to verify against, and `run` checks that the host's registry equals the verified one
 (`has_registry`) **before** executing — the verified contract and the executed implementation are then provably the
 same (`NativeRegistryMismatch` otherwise). A `CallNative` to an index with no implementation is a controlled
 `NativeNotFound` (never a silent success). Adding a native = one catalog row plus one binding line; a native index
 is a bytecode identifier, and a test pins the whole catalog text, so reordering or removing natives is a bytecode
-format decision.
+format decision. Since format 13 every native and handle type also has an identity (catalog name + contract version)
+in the registry, a module records the identities it was compiled against, and verification binds them before any
+function is verified; registry equality includes identities, so a host whose natives are other operations with the
+same signatures fails `has_registry`. The native call path itself is unchanged (no lookup per call).
 
 **Native implementations and leaf natives.** An implementation receives its arguments as a shared slice of values
 that are neither `Copy` nor `Clone`, and a context with no path to frames, code or the interpreter loop; these
@@ -375,6 +383,146 @@ exactly when its binding is a `leaf!` entry or a context-free collection member.
 with at most four arguments, the argument window is **lent** instead of duplicated: after every check a duplication
 would make, the values are moved out of the registers and moved back after the call, on success and on failure alike,
 with no reference-count change and no allocation. Wider windows and other natives get duplicated arguments.
+
+**Native signatures.** A catalog signature is written in one compositional vocabulary (`pura_natives::Shape`): leaves
+(`Int`, `Float`, `Bool`, `String`, `Unit`, the prelude `Error`, a catalog handle type), type parameters, collections
+over shapes, and — in the result only — the prelude `Option` and `Result` over shapes (the error of a `Result` is
+always `Error`). There is no shape for "any value" and none for a function, so a native can never receive or return a
+function value. The call form follows from the signature: leaf parameters with a leaf, `Option<leaf>` or
+`Result<leaf, Error>` result and no type parameter use the ordinary `CallNative` (resolved against the module's
+intrinsic instance); anything else — a collection result, a nested `Option`/`Result`, a generic member — uses
+`CallNativeT`, whose declared result type the verifier checks against the signature. Build-time assertions in the
+catalog crate refuse an ill-formed signature (parameter out of range, wrong collection arity, `Option`/`Result` in a
+parameter, a `Result` whose error is not `Error`, a handle in a typed signature, nesting deeper than 4). The
+conformance catalog carries test-only natives that demonstrate the composite forms (`test_split: String ->
+List<String>`, `test_lookup: (String, String) -> Result<Option<String>, Error>`, `test_half: Float -> Float`); they
+are not in the language catalog `pura run` uses.
+
+**Opaque types.** The catalog declares two kinds of opaque types. *Resource* types are the handle types (acquired,
+borrowed and disposed by the resource regime; no capability). *Value* types (`ValueType`) are immutable values with
+exactly the capabilities their definition declares — today `Equatable` and `Printable` can be declared; `Hashable` and
+`Comparable` are refused when the catalog crate is built because the VM does not hash or order opaque values yet. There
+is no "any opaque" shape: a signature names one value type, and two value types are distinct types in every layer. An
+opaque value is a heap object (`HObj::Opaque`) holding its type (the value-type id in the run's catalog together with the
+catalog key whose definition declares the capabilities) and a closed payload (`OpaquePayload::Text` today; no
+type-erased payload); it holds no handle and no other object. Natives build one only through typed constructors
+(`new_opaque`, or `Out::Opaque` in typed construction): the ordinary call's return check compares the object's type with
+the declared one, and typed construction refuses an opaque node of another type than the declared position's — both as
+`NativeReturnContract`. A native reading an opaque argument checks its type (`ArgumentContract` otherwise). `==` on a
+value type that declares `Equatable` compiles to `ValueEq` (equal when of the same type with equal payloads, a text
+payload charged like a string); printing renders a text payload like a string (unquoted at top level, quoted when
+nested) when the type declares `Printable`, and is refused with `NotPrintable` otherwise (the declaration decides, never
+the payload). The conformance catalog's test-only value types are `TestPath` (`Equatable`, `Printable`) and `TestTag`
+(no capability), with `test_glob: String -> Result<List<TestPath>, Error>`, `test_path`, `test_path_text` and
+`test_tag`.
+
+**Member owners.** A native member belongs to an owner type (`pura_natives::Owner`: a collection, `String`, a primitive,
+`Error`, `Option`, `Result`, an opaque value type or a handle type) and is found by `Catalog::member(owner, name)` /
+`Catalog::associated_of(owner, name)` / `Catalog::members(owner)`, which denote one native (its identity is imported like
+any other). Member syntax in programs reaches collection members only; the conformance catalog's `TestTag.text` is a
+member of a value type present in the table and not reachable from source. A native member of `Option` or `Result`
+cannot be declared yet (their values cannot be native parameters).
+
+**Typed construction of results.** A native whose result is composite describes it as a tree of plain Rust data
+(`Out`: scalars, strings, a new `Error`, lists, `None`/`Some`/`Ok`/`Err`, opaque values) and the context builds the value against
+the call's declared return type, node by node: a list where the declared type is a `List` (each element built against
+its element type), a variant of the intrinsic `Option`/`Result` where the declared type is that instance (its payload
+built against the instantiated payload type), a string where it is `String`, and so on. The tree names no type, and
+it cannot carry an existing heap value, handle or function, so a native cannot choose what it is checked against or
+smuggle a value of another type into a position. A tree whose shape differs from the declared type at any level is
+refused with `NativeReturnContract` (an integrity failure) before the value exists; everything built for it so far is
+released. Work is charged before the first object exists (one unit per node), each list's storage is admitted for
+its exact length before its elements are built, and the recursion follows the declared type (whose nesting the
+verifier bounds) and is also refused beyond 64 levels. The tree itself is built by the native in ordinary Rust memory
+before the context charges for it, so it is for results of a bounded shape: a tree of more than 256 nodes is refused
+(`NativeReturnContract`), and its texts are borrowed from the native and copied only after each is admitted (scoped
+admission, below). A result whose size follows the input is built through a list admission instead (`test_split`,
+`test_glob`).
+
+**Scoped admission.** A native that builds an input-sized result admits its memory and work **before** anything is
+built, and builds it only through the admission (`native::ctx::admit`). The builder *is* the admission: it owns the heap
+reservation and borrows the run's heap mutably while it lives, so nothing else allocates through the native's context
+meanwhile, and it cannot outlive the admission. Opening a string admission charges `work + cap` units (64 per step, as
+collection operations), then reserves one object and `cap` payload bytes (`Heap::reserve`; a refusal changes no count),
+and only then allocates the buffer, exactly sized. Appending past `cap` is an integrity failure of the native
+(nothing appended). Finishing admits the momentary copy of the text into the heap's shared string (`Rc<str>` is built by
+copying, so the buffer and the copy coexist: `Heap::admit_transient_bytes` checks that `len` more bytes fit beside what is
+charged and reserved), then installs the object from the builder's own reservation (`Heap::alloc`: the reservation becomes
+the object's charge, with no second admission and no window). Dropping a builder without finishing it drops the buffer and
+then returns the reservation, so the heap's counts are as before. A list admission admits the list object and its storage
+for exactly `len` elements (`list::new`), then admits each element before it exists; more elements than admitted are
+refused, and a list dropped before it is finished releases itself and every element already pushed. The admission records
+its events in test builds, which is how the tests show that the real natives and kernels take this path and in which order.
+Sites that build a payload before charging it remain only where a structural limit bounds the payload (record and enum
+fields, closure captures, error secondaries and weight, the print budget) — see the known limitations.
+
+**Kernels implemented outside the VM.** A catalog group whose provider (`pura_natives::Provider`) is `Kernel` is
+implemented outside the VM: the host injects a kernel set (`pura_vm::kernel::StdKernels`) when it builds its native host
+(`NativeHost::with_services(catalog, HostServices { kernels, platform })`), and every kernel native of the catalog is
+resolved to a plain function then, once. A catalog with kernel natives and no kernel set, or a set that lacks one of them,
+is refused there (`HostError`), before any module is verified or run; `NativeHost::of_catalog`, the constructor without
+injected services, returns the same `HostError::NoKernels` for such a catalog (no host is built, nothing panics).
+A kernel native is a `Leaf` (catalog assertions: no resource handle anywhere in its signature, no extra arguments, and
+parameters the kernel interface can read: `Int`, `Float`, `Bool`, `String` or an opaque value type). It receives a
+`KernelCtx` and nothing else: typed argument reads (`arg_str`, `arg_int`, …, and `arg_bytes(i, ty)`, the shared bytes of an
+opaque value of value type `ty`) and typed construction of its result (`ret_int`, …; `admit_str`, a string under scoped
+admission; `ok_list(ty, len, work)`, an `Ok(list)` of opaque values of type `ty` whose wrapper and list storage are
+admitted when it opens and each element when it is pushed, through a buffer the VM admitted; `ret_err(msg)`, the `Err` of a
+declared `Result`). The context is sealed — no public constructor, no heap, frame, register, value, output sink, resource
+table or platform service — and so are the proof of an installed result (`KernelValue`), the failure type (`KernelError`),
+the builders and an element's buffer (`BytesWriter`). A kernel's result never leaves the VM: finishing installs it in the
+call; a kernel that returns without installing one, installs two, installs one of another type than declared, or fails
+after installing is refused (`NativeReturnContract`, or its own failure), and what it built is released. The VM checks the
+returned value against the declared type again, as for every native. The call goes through the host's ordinary native
+dispatch (one more arm in `NativeHost::call`, calling an out-of-line function), not through the instruction dispatch.
+
+**Kernel arguments are checked before the kernel runs.** Before calling a kernel, the VM checks every argument against
+the parameter type the native's catalog signature declares: a scalar or a string by its type, an opaque value by its
+exact type (catalog id and key) in the host's catalog. An argument of another type — which the verifier can leave to this
+run-time check, since it does not pin the concrete argument types of an ordinary native call — is refused
+(`NativeArgumentContract`) before any kernel code runs, so a kernel never acts on an argument of the wrong type. The typed
+readers check again.
+
+**Opaque values across the kernel boundary.** A kernel names a catalog value type (`pura_natives::ValueType`) to read or
+build an opaque value, and the VM resolves it against the host's catalog. Every value type declares its representation
+(`pura_natives::ValueRepr`: a text or a byte string) and every value of the type has it: the typed constructors refuse
+another representation, a type the catalog does not have, or a type other than the one the declared type has at that
+position (`NativeReturnContract`, before anything is admitted). A byte-string type cannot declare printing. Equality of
+opaque values compares type and bytes, charged like strings. The heap holds the payload as `OpaquePayload::Text(Rc<str>)`
+or `OpaquePayload::Bytes(Rc<[u8]>)`; the object keeps its size (`HObj` 40 bytes, `Value` 16 bytes). The test-only kernels
+over the byte-string type `TestBlob` (`test_blob_pack: String -> Result<List<TestBlob>, Error>` and
+`test_blob_unpack: TestBlob -> String`, in the external kernel crate, with a binary format of that crate) are in a test
+catalog (`Catalog::CONFORMANCE_WITH_KERNEL_VALUES`) that neither `pura run` nor the conformance language catalog selects,
+so the native indices of those catalogs are unchanged. What this establishes is the mechanism — catalog-declared value
+types with a declared representation in kernel signatures, typed construction at a declared position under scoped
+admission, the argument check, identity bound by the module's imports; the construction positions offered today are the
+ones these kernels use (`Ok(list)` of opaque values, `Err`, a string, a scalar), and other positions (a direct opaque result,
+`Some`, nested collections, maps) and other representations are interface extensions over the same mechanism.
+
+**Platform services.** `PlatformServices` is a separate capability that a kernel context never gives. It is a
+foundation only: the trait has no method, no service is defined, the host retains nothing of what it is given, and no
+native of any catalog uses it; there is no file, clock or network capability. An operation that needs a platform service,
+or that changes the control of the run, is not a kernel of this kind. The workspace's kernel crate is `pura-std-kernels`
+(today only test-only kernels of the conformance suite); the driver injects it, and no crate of the language core depends
+on it.
+
+**The trusted-kernel boundary.** Kernels are trusted implementation code of the project, compiled into the host; the
+kernel interface is not a sandbox for arbitrary third-party Rust. The interface makes the intended use the only one that
+compiles (sealed types, typed construction, scoped admission, no route to the heap, frames, the output or the resource
+table), but safe Rust cannot prevent everything:
+
+* **Leaks.** `std::mem::forget` is safe. A kernel that forgets a builder keeps its admission charged for the rest of the
+  run (an over-charge: later admissions see less room; never an unaccounted allocation), and the builder's Rust buffer
+  is leaked to the process. Every heap reservation is resolved inside the operation that made it, so a reservation still
+  outstanding when the run ends is detected at teardown and the run ends as an integrity error (`HeapIntegrity`), even if
+  the program completed. A forgotten list builder also leaves its list object charged until the heap is dropped at the
+  end of the run, when its storage is freed. A kernel that forgets a shared argument (`KernelStr`, `KernelBytes`) keeps
+  that text or byte string alive in the process after the heap released it: the one path where memory outlives the
+  run's accounting, and only by explicit leaking code.
+* **Declared work.** The work an admission charges is what the kernel declares plus the bytes it writes. The VM cannot
+  measure a kernel's own computation; a kernel that understates its work, or loops, is a defect of trusted code.
+* **No other effects.** A kernel cannot reach the run except through its context, cannot re-enter the VM or run program
+  code (no shape names a function), and cannot fabricate a failure, a result proof or a context.
 
 **Native-call context.** The context holds only borrows and plain values (`needs_drop` is false, asserted at compile
 time), so building and leaving it runs no drop code; a disposer call lends the released resource slot it owns
@@ -390,7 +538,7 @@ implementation conformance:
 | Native **identity** (which impl runs) | VM | dispatch by `NativeIdx` into the host table |
 | **Index in range** | Verifier | `CallNative` native index checked against the registry |
 | **Arity** | Verifier | `argc` vs `NativeArity` (`Fixed`/`AtLeast`) |
-| **Argument types** | VM / native impl | native parameter types are not in the registry signature (variadic `print`) → checked at the impl (`print` rejects a non-printable arg → `NotPrintable`); typed-op uses are tag-checked |
+| **Argument types** | VM / native impl | the verifier pins handle parameters and the capabilities of abstract and opaque arguments, not the concrete argument types of an ordinary native call → checked by the VM before a kernel runs (against the catalog signature), and by each VM-implemented native before its effects (`print` rejects a non-printable arg → `NotPrintable`; a resource native refuses a wrong argument before acquiring); typed-op uses are tag-checked |
 | **Return type** (impl conforms to contract) | NativeHost | `call` checks the returned value's tag against `sig.ret` → `NativeReturnContract` |
 | **Registry compatibility** | VM (boundary) | `host.has_registry(verified.natives())` (registry equality) before execution → `NativeRegistryMismatch` |
 | **Missing implementation** | NativeHost → VM | `call` returns `None` → `NativeNotFound` (never a silent success) |
@@ -417,6 +565,16 @@ argument, each checked before the text it guards is produced:
 | print depth | 128 nested values | the recursion of the formatter | `FormatLimitExceeded` |
 | print work | 2^20 visited values | the number of values rendered | `FormatLimitExceeded` |
 | print bytes | 16 MiB (16,777,216 bytes) of formatted text | the rendered size, and with it the temporary formatting storage | `FormatLimitExceeded` |
+
+**Records with private fields.** A record whose definition has a private field (format 13, `bytecode-encoding.md`)
+renders its public fields in declaration order followed by `..`: `Date { label: "x", .. }`, or `Counter { .. }` when
+every field is private. A record without private fields renders as `Type { field: value, … }`, unchanged. The
+formatter walks only the public positions (kept precomputed in the definition's `FieldVisibility`), so a private
+field costs no print work, no output bytes and no visit of its value: a value held only by private fields is never
+traversed, and a value that is not printable (a cell, say) may sit in a private field of a printed record. The print
+work of a record is one unit plus the work of its public field values. This keeps program output from exposing or
+freezing a type's representation; it is not a confidentiality mechanism (equality still compares every field, and
+privacy itself is a compile-time access rule).
 
 The byte limit exists because the value count does not bound the rendered size: a value whose fields share one large
 string renders that string once per occurrence, so a small heap graph can render to a text far larger than itself.

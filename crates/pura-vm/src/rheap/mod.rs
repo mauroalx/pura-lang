@@ -519,6 +519,38 @@ impl<P: Payload> Heap<P> {
         Ok(())
     }
 
+    /// The byte admission of storage that exists only for a moment beside what is charged and reserved (the copy of a
+    /// built text into the shared string the heap will hold, while the reservation still covers the buffer it is copied
+    /// from): `bytes` more must fit under `max_bytes`. Records nothing and changes nothing; it admits no object.
+    pub(crate) fn admit_transient_bytes(&self, bytes: u64) -> Result<(), HeapError> {
+        let total = self
+            .bytes
+            .checked_add(self.reserved_bytes)
+            .and_then(|n| n.checked_add(bytes))
+            .ok_or(HeapError::ByteLimit)?;
+        if total > self.limits.max_bytes {
+            return Err(HeapError::ByteLimit);
+        }
+        Ok(())
+    }
+
+    /// Run teardown: every reservation is resolved inside the operation that made it (committed by `alloc` or
+    /// returned by `unreserve`), so a reservation still outstanding when the run ends means trusted code broke that
+    /// contract (for example by leaking an admission's builder, which safe Rust permits). The heap latches its
+    /// integrity fault, so the run ends as an integrity error; until then the leaked reservation stayed charged
+    /// against the run's limits (an over-charge, never an unaccounted allocation).
+    pub(crate) fn latch_if_reservations_outstanding(&mut self) {
+        if self.reserved != 0 || self.reserved_bytes != 0 {
+            self.latch();
+        }
+    }
+
+    /// Test-only: the reserved object count and reserved payload bytes.
+    #[cfg(test)]
+    pub(crate) fn reserved_for_test(&self) -> (u32, u64) {
+        (self.reserved, self.reserved_bytes)
+    }
+
     /// Makes `wanted` allocations possible without further growth (free slots plus fresh capacity, with bitmaps and
     /// floors sized for every index that can be issued).
     #[cold]

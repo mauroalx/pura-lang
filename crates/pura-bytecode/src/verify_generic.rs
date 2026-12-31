@@ -121,9 +121,14 @@ impl<'l> Budget<'l> {
 
 /// The ratified **primitive capability dictionary**: `Int`/`String` provide all four capabilities; `Bool`
 /// is not `Comparable`; `Float` is not `Hashable`; `Unit` is `Equatable` only.
-pub(crate) fn prim_caps(p: PrimTy) -> CapabilityBits {
+///
+/// An opaque value type has exactly the capabilities the registry declares for it (`opaque`, by value-type id); an id
+/// the registry does not declare has none (fail closed: every requirement on it is refused). The ids a module names
+/// are imported, hence registry ids, before any capability is derived.
+pub(crate) fn prim_caps(p: PrimTy, opaque: &[CapabilityBits]) -> CapabilityBits {
     use CapabilityBits as C;
     match p {
+        PrimTy::Opaque(id) => opaque.get(usize::from(id)).copied().unwrap_or_default(),
         PrimTy::Int | PrimTy::Str => {
             CapabilityBits(C::EQUATABLE.0 | C::HASHABLE.0 | C::COMPARABLE.0 | C::PRINTABLE.0)
         }
@@ -222,9 +227,19 @@ enum SlotCaps {
 #[derive(Default)]
 pub(crate) struct CapsEval {
     memo: HashMap<(u32, Vec<u8>), CapabilityBits>,
+    /// The declared capabilities of the registry's opaque value types, by id (fixed for the verification).
+    pub(crate) opaque: Vec<CapabilityBits>,
 }
 
 impl CapsEval {
+    /// An evaluator for a registry whose opaque value types declare `opaque` (by id).
+    pub(crate) fn with_opaque(opaque: Vec<CapabilityBits>) -> Self {
+        CapsEval {
+            memo: HashMap::new(),
+            opaque,
+        }
+    }
+
     /// The capabilities of `App(base, args)` given the capability set of each argument (`argcaps`).
     pub(crate) fn app(
         &mut self,
@@ -293,7 +308,7 @@ impl CapsEval {
     ) -> Result<SlotCaps, VerifyError> {
         budget.l9(1)?;
         match te {
-            TypeExpr::Prim(p) => Ok(SlotCaps::Known(prim_caps(*p))),
+            TypeExpr::Prim(p) => Ok(SlotCaps::Known(prim_caps(*p, &self.opaque))),
             TypeExpr::Param(k) => argcaps
                 .get(*k as usize)
                 .map(|&c| SlotCaps::Known(CapabilityBits(c)))
@@ -344,7 +359,7 @@ impl CapsEval {
     ) -> Result<CapabilityBits, VerifyError> {
         budget.l9(1)?;
         match te {
-            TypeExpr::Prim(p) => Ok(prim_caps(*p)),
+            TypeExpr::Prim(p) => Ok(prim_caps(*p, &self.opaque)),
             TypeExpr::Param(k) => {
                 gamma
                     .get(*k as usize)
@@ -1891,7 +1906,7 @@ pub(crate) fn instance_caps(
                 let mut ks = Vec::with_capacity(c.args.len());
                 for a in &c.args {
                     ks.push(match a {
-                        ClosedArg::Prim(p) => prim_caps(*p),
+                        ClosedArg::Prim(p) => prim_caps(*p, &caps.opaque),
                         ClosedArg::Ref(j) => {
                             *out.get(*j as usize).ok_or(VerifyError::InstanceMalformed {
                                 what:
@@ -1915,7 +1930,7 @@ pub(crate) fn instance_caps(
         let mut ks = Vec::with_capacity(inst.args.len());
         for (a, bound) in inst.args.iter().zip(bounds) {
             let c = match a {
-                ClosedArg::Prim(p) => prim_caps(*p),
+                ClosedArg::Prim(p) => prim_caps(*p, &caps.opaque),
                 ClosedArg::Ref(j) => {
                     *out.get(*j as usize).ok_or(VerifyError::InstanceMalformed {
                         what: "closed-type reference is not acyclic / topologically ordered",
@@ -1962,6 +1977,7 @@ pub(crate) fn val_ty_of_prim(p: PrimTy) -> ValTy {
         PrimTy::Str => ValTy::Str,
         PrimTy::Error => ValTy::Error,
         PrimTy::Handle(id) => ValTy::Handle(id),
+        PrimTy::Opaque(id) => ValTy::Opaque(id),
     }
 }
 
@@ -1974,6 +1990,7 @@ fn prim_of(v: ValTy) -> Option<PrimTy> {
         ValTy::Str => Some(PrimTy::Str),
         ValTy::Error => Some(PrimTy::Error),
         ValTy::Handle(id) => Some(PrimTy::Handle(id)),
+        ValTy::Opaque(id) => Some(PrimTy::Opaque(id)),
         ValTy::Composite(_)
         | ValTy::Func(_)
         | ValTy::Coll(_)
@@ -2536,7 +2553,9 @@ impl<'m, 'l> Gen<'m, 'l> {
                     what: "instance id out of range",
                 }),
             VTy::C(ValTy::Func(_)) => Ok(FUNC_CAPS),
-            VTy::C(v) => Ok(prim_of(v).map(prim_caps).unwrap_or_default()),
+            VTy::C(v) => Ok(prim_of(v)
+                .map(|p| prim_caps(p, &self.caps.opaque))
+                .unwrap_or_default()),
             VTy::Param(k) => {
                 sc.gamma
                     .get(k as usize)

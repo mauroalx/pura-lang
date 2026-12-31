@@ -26,6 +26,8 @@ pura-vm = { path = "../crates/pura-vm" }
 pura-modules = { path = "../crates/pura-modules" }
 pura-sema = { path = "../crates/pura-sema" }
 pura-compile = { path = "../crates/pura-compile" }
+pura-natives = { path = "../crates/pura-natives" }
+pura-std-kernels = { path = "../crates/pura-std-kernels" }
 
 [profile.release]
 debug = 1

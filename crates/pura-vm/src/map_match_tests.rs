@@ -44,7 +44,8 @@ fn lower(src: &str, mm: bool) -> BytecodeModule {
 fn run(m: &BytecodeModule, limits: &Limits) -> (String, String) {
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
-    let v = verify(m, &reg).unwrap_or_else(|e| panic!("verifies: {e:?}"));
+    let __imp1 = crate::test_imported(m, &reg);
+    let v = verify(&__imp1, &reg).unwrap_or_else(|e| panic!("verifies: {e:?}"));
     let main = m
         .functions
         .iter()
@@ -307,7 +308,7 @@ fn the_verifier_refuses_malformed_map_matches() {
     let good = lower(&src, true);
     let host = NativeHost::standard().with_collections();
     let reg = host.registry();
-    assert!(verify(&good, &reg).is_ok());
+    assert!(verify(&crate::test_imported(&good, &reg), &reg).is_ok());
     let main = good
         .functions
         .iter()
@@ -336,7 +337,9 @@ fn the_verifier_refuses_malformed_map_matches() {
     let mutate = |f: &dyn Fn(&mut Instr)| {
         let mut m = good.clone();
         f(&mut m.functions[main].code[at]);
-        verify(&m, &reg).map(|_| ()).map_err(|e| format!("{e:?}"))
+        verify(&crate::test_imported(&m, &reg), &reg)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     };
     let cases: Vec<Case> = vec![
         (
@@ -434,7 +437,9 @@ fn the_verifier_refuses_malformed_map_matches() {
             }
             other => panic!("the Some arm starts with the addition: {other:?}"),
         }
-        verify(&m, &reg).map(|_| ()).map_err(|e| format!("{e:?}"))
+        verify(&crate::test_imported(&m, &reg), &reg)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     };
     assert_eq!(fresh(false), Ok(()), "defined on the Some edge");
     let e = fresh(true).expect_err("read on the None edge");
@@ -500,7 +505,7 @@ fn the_decoder_refuses_malformed_map_match_bytes() {
         pura_bytecode::decode(&v10).unwrap_err(),
         pura_bytecode::DecodeError::UnsupportedVersion {
             found: 10,
-            expected: 12
+            expected: 13
         }
     );
 }
@@ -511,10 +516,11 @@ fn the_decoder_refuses_malformed_map_match_bytes() {
 /// ownership test of the table counts it as unowned).
 #[test]
 fn reserved_extension_slots_and_their_owners() {
-    let want: [(u8, &str); 10] = [
+    let want: [(u8, &str); 11] = [
         (0, "IndexGet"),
         (1, "IndexSet"),
         (2, "Len"),
+        (u8::MAX - 7, "IntBits"),
         (u8::MAX - 6, "CollKey set"),
         (u8::MAX - 5, "MapSetInt"),
         (u8::MAX - 4, "MapMatch"),
@@ -556,7 +562,7 @@ fn reserved_extension_slots_and_their_owners() {
             unowned += 1;
         }
     }
-    assert_eq!((member, reserved, free, unowned), (8, 10, 238, 239));
+    assert_eq!((member, reserved, free, unowned), (8, 11, 237, 238));
 }
 
 /// Each slot handler dispatches on its own slot only. For every slot and both labels (the collection family

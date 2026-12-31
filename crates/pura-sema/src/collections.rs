@@ -12,7 +12,7 @@
 use pura_ast::{Expr, ForStmt, Ident, MapEntry, NodeId};
 use pura_span::Span;
 
-use pura_natives::{Coll, Native, Pat, Signature};
+use pura_natives::{Coll, Native, Shape};
 
 use crate::{codes, Analyzer, CollKind, EscapeKind, GenericBase, SymbolKind, Ty};
 
@@ -201,6 +201,33 @@ impl Analyzer {
             return Ty::Error;
         };
         self.intern_instance(GenericBase::Enum(g), vec![t], span)
+    }
+
+    /// The prelude `Result<t, e>` (a member result). When a declaration shadows the prelude enum the member cannot be
+    /// used: reported at `span`.
+    fn result_of(&mut self, what: &str, t: Ty, e: Ty, span: Span) -> Ty {
+        if t == Ty::Error || e == Ty::Error {
+            return Ty::Error;
+        }
+        let Some(g) = self.prelude_geid("Result") else {
+            self.error(
+                codes::NOT_CALLABLE,
+                format!("`{what}` returns the prelude `Result`, which a declaration in this module shadows"),
+                span,
+            );
+            return Ty::Error;
+        };
+        self.intern_instance(GenericBase::Enum(g), vec![t, e], span)
+    }
+
+    /// The collection type of a native shape `c<args>` (see [`Analyzer::coll_ty`]).
+    pub(crate) fn native_coll_ty(&mut self, c: Coll, args: Vec<Ty>, span: Span) -> Ty {
+        let k = match c {
+            Coll::List => CollKind::List,
+            Coll::Map => CollKind::Map,
+            Coll::Set => CollKind::Set,
+        };
+        self.coll_ty(k, args, span)
     }
 
     /// The collection type `k<args>`: the arguments are checked first, then the application is interned.
@@ -495,14 +522,8 @@ impl Analyzer {
         // A method's signature is generic, its first parameter is the receiver (the collection applied to the
         // signature's type parameters in order, so they are the receiver's type arguments `a`), and no type
         // parameter lies beyond them: the catalog is built only if that holds.
-        let Signature::Generic {
-            tparams,
-            params,
-            ret,
-        } = native.signature()
-        else {
-            return None;
-        };
+        let sig = native.signature();
+        let (tparams, params, ret) = (sig.tparams, sig.params, &sig.ret);
         let (receiver, rest) = params.split_first()?;
         if tparams.len() != a.len() {
             return None;
@@ -525,8 +546,8 @@ impl Analyzer {
     /// bound (never for a catalog method).
     fn pattern_ty(
         &mut self,
-        p: &Pat,
-        receiver: &Pat,
+        p: &Shape,
+        receiver: &Shape,
         a: &[Ty],
         recv: Ty,
         what: &str,
@@ -536,23 +557,23 @@ impl Analyzer {
             return Some(recv);
         }
         Some(match p {
-            Pat::Leaf(l) => self.native_leaf_ty(*l),
-            Pat::Param(i) => *a.get(usize::from(*i))?,
-            Pat::Coll(c, args) => {
-                let k = match c {
-                    Coll::List => CollKind::List,
-                    Coll::Map => CollKind::Map,
-                    Coll::Set => CollKind::Set,
-                };
+            Shape::Leaf(l) => self.native_leaf_ty(*l),
+            Shape::Param(i) => *a.get(usize::from(*i))?,
+            Shape::Coll(c, args) => {
                 let mut tys = Vec::with_capacity(args.len());
                 for x in *args {
                     tys.push(self.pattern_ty(x, receiver, a, recv, what, span)?);
                 }
-                self.coll_ty(k, tys, span)
+                self.native_coll_ty(*c, tys, span)
             }
-            Pat::Option(x) => {
+            Shape::Option(x) => {
                 let t = self.pattern_ty(x, receiver, a, recv, what, span)?;
                 self.option_of(what, t, span)
+            }
+            Shape::Result(x, e) => {
+                let t = self.pattern_ty(x, receiver, a, recv, what, span)?;
+                let e = self.pattern_ty(e, receiver, a, recv, what, span)?;
+                self.result_of(what, t, e, span)
             }
         })
     }
@@ -984,12 +1005,17 @@ impl Analyzer {
 
     /// The iteration of a `for` header: its kind, whether it is a view call, and the binding types.
     fn for_iterable(&mut self, f: &ForStmt) -> (Option<IterKind>, bool, Option<Vec<Ty>>) {
+        // A view call with explicit type arguments is not a view: it is typed (and rejected) as an ordinary call.
         if let Expr::Apply {
-            callee, args, span, ..
+            callee,
+            type_args,
+            args,
+            span,
+            ..
         } = &f.iterable
         {
             if let Expr::Field { base, field, .. } = &**callee {
-                if VIEWS.contains(&field.name.as_str()) {
+                if type_args.is_empty() && VIEWS.contains(&field.name.as_str()) {
                     let bt = self.infer_expr(base);
                     if bt == Ty::Error {
                         for x in args.iter() {

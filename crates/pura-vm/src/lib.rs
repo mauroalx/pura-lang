@@ -19,12 +19,15 @@ pub mod exec;
 mod export;
 mod ext;
 pub mod frame;
+pub mod kernel;
 pub mod limits;
 pub mod native;
 pub mod resources;
 mod rheap;
 pub mod value;
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod coll_key_tests;
 #[cfg(test)]
@@ -54,6 +57,10 @@ mod inline_write_tests;
 #[cfg(test)]
 mod integrated_call_tests;
 #[cfg(test)]
+mod kernel_tests;
+#[cfg(test)]
+mod kernel_value_tests;
+#[cfg(test)]
 mod list_push_key_tests;
 #[cfg(test)]
 mod loop_latch_tests;
@@ -71,6 +78,10 @@ mod map_set_int_tests;
 mod metering_tests;
 #[cfg(test)]
 mod move_region_tests;
+#[cfg(test)]
+mod native_opaque_tests;
+#[cfg(test)]
+mod native_shape_tests;
 #[cfg(test)]
 mod ownership_paths_tests;
 #[cfg(test)]
@@ -113,8 +124,27 @@ mod weak_release_tests;
 pub use error::{PanicReport, Secondary, TerminationClass, VmError};
 pub use exec::run;
 pub use frame::{CleanupEntry, ExecState, Frame, FrameKind};
+pub use kernel::{HostError, HostServices};
 pub use limits::{Limits, StepBudget, StepPolicy, MAX_STEP_BUDGET};
 pub use native::{NativeFailure, NativeHost};
 pub use value::{Slot, Value};
 #[cfg(test)]
 mod fused_pair_tests;
+
+/// A hand-built test module with the imports (bytecode v13) that `reg` requires for the natives it calls: the module
+/// itself when it already has them (no copy: some test modules are too deep to clone on a small stack), otherwise a
+/// copy that has them. A module calling an index the registry does not have gets no imports (its verification then
+/// fails at that call, as it would without imports).
+#[cfg(test)]
+pub(crate) fn test_imported<'m>(
+    m: &'m pura_bytecode::BytecodeModule,
+    reg: &pura_bytecode::NativeRegistry,
+) -> std::borrow::Cow<'m, pura_bytecode::BytecodeModule> {
+    let imports = pura_bytecode::Imports::required(m, reg).unwrap_or_default();
+    if imports == m.imports {
+        return std::borrow::Cow::Borrowed(m);
+    }
+    let mut m = m.clone();
+    m.imports = imports;
+    std::borrow::Cow::Owned(m)
+}

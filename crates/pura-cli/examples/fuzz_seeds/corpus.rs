@@ -110,7 +110,8 @@ pub fn compile_seed(program: &str) -> Result<Vec<u8>, String> {
 /// Programs that reach the extension tier of the `exec` target on the conformance catalog with the collection
 /// natives (loops over collections, failures inside loops, ownership of collections, step budget inside a stretch).
 /// Compiled with the conformance catalog, written as `x_<file stem>.bc`. Each was first produced as an external
-/// corrective seed and is kept byte-identical to it (checked by the manifest).
+/// corrective seed; the generator's output is pinned by the manifest, which changes when the conformance catalog's
+/// native indices do (a seed records the indices of the natives it calls).
 pub const EXEC_PROGRAMS: &[&str] = &[
     "fuzz/seeds/exec_programs/budget_in_stretch.pr",
     "fuzz/seeds/exec_programs/contained_list.pr",
@@ -130,6 +131,14 @@ pub const EXEC_PROGRAMS: &[&str] = &[
     // A self-recursive function whose body is a loop: the loop latch runs inside the typed switch window of a
     // recursive call chain.
     "fuzz/seeds/exec_programs/switch_window_latch.pr",
+    // Format 13: the integer bit operation (every sub-operation, in a contained loop and in a callee), ending with a
+    // shift count out of range.
+    "fuzz/seeds/exec_programs/int_bits.pr",
+    // Format 13: records with private fields printed (public fields then `..`), nested, generic and in collections.
+    "fuzz/seeds/exec_programs/private_print.pr",
+    // Format 13: opaque value leaves (the test-only `TestPath`) inside the open type expressions of generic functions:
+    // signatures, a type application beside a type parameter, a collection type and an enum payload.
+    "fuzz/seeds/exec_programs/opaque_open.pr",
 ];
 
 /// Seed file name of an [`EXEC_PROGRAMS`] entry: `x_<file stem>.bc`.
@@ -220,8 +229,51 @@ fn main_with(code: Vec<Instr>, regs: u32) -> FunctionChunk {
     func("main", vec![], unit(), regs, code)
 }
 
+/// Encodes a hand-built seed with the imports (format v13) of the natives and handle types it uses, as the conformance
+/// catalog with the collection natives defines them (the catalogs the seeds are verified against agree with it on every
+/// index they share). A native index or handle type that catalog does not have is left unimported, so a seed that uses
+/// one is still rejected for the reason it was built for (the out-of-range check precedes the import check).
+/// The catalog the seeds are built against: the conformance language catalog (the catalog programs compiled for the
+/// conformance suite use; its host needs the injected kernels).
+pub(crate) const SEED_CATALOG: pura_natives::Catalog = pura_natives::Catalog::language(true);
+
 fn enc(m: &BytecodeModule) -> Vec<u8> {
-    pura_bytecode::encode(m).expect("a hand-built seed encodes")
+    use pura_bytecode::{ImportError, Imports};
+    let registry = pura_bytecode::NativeRegistry::of_catalog(SEED_CATALOG);
+    // The imports are computed on a probe copy from which each use the catalog cannot name is removed.
+    let mut probe = m.clone();
+    let imports = loop {
+        match Imports::required(&probe, &registry) {
+            Ok(i) => break i,
+            Err(e) => {
+                let mut replaced = false;
+                for f in &mut probe.functions {
+                    for i in &mut f.code {
+                        let unknown = match (&e, &*i) {
+                            (
+                                ImportError::UnknownNative { index },
+                                Instr::CallNative { native, .. }
+                                | Instr::CallNativeT { native, .. },
+                            ) => native.0 == *index,
+                            (
+                                ImportError::UnknownHandleType { handle },
+                                Instr::CleanupPushDispose { ty, .. },
+                            ) => ty == handle,
+                            _ => false,
+                        };
+                        if unknown {
+                            *i = Instr::Return { src: None };
+                            replaced = true;
+                        }
+                    }
+                }
+                assert!(replaced, "an import error names a use of the seed: {e}");
+            }
+        }
+    };
+    let mut m = m.clone();
+    m.imports = imports;
+    pura_bytecode::encode(&m).expect("a hand-built seed encodes")
 }
 
 /// Encodes `a`, then sets to `value` the single byte where `a` and `b` (which differ in one encoded byte) differ.
@@ -501,6 +553,7 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         name: "Box".into(),
         params: vec![pura_bytecode::CapabilityBits::empty()],
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     closed_fn_cell.closed = vec![
         ClosedEntry::Func(FuncTypeEntry {
@@ -556,6 +609,7 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         name: "R".into(),
         params: vec![],
         fields: vec![],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     construct_func.closed = vec![
         ClosedEntry::Instance(InstanceEntry {
@@ -659,6 +713,75 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
             main_with(vec![ret.clone()], 1),
         ])),
         Expect::Run("AmbiguousEntryPoint"),
+    ));
+    // Format 13: an integer bit operation with a sub-operation byte outside `0..=5`, and one with a `Float` operand.
+    // (`module` interns `Int(1)` at index 0; a `Float` constant is interned at index 1.)
+    let bits = |op: pura_bytecode::IntBitsOp, k: u32| {
+        let mut m = module(vec![main_with(
+            vec![
+                Instr::LoadConst {
+                    dst: Reg(0),
+                    k: ConstIdx(k),
+                },
+                Instr::IntBits {
+                    op,
+                    dst: Reg(1),
+                    a: Reg(0),
+                    b: Reg(0),
+                },
+                ret.clone(),
+            ],
+            2,
+        )]);
+        m.consts
+            .intern(Const::Float(pura_bytecode::FloatBits::from_f64(1.0)));
+        m
+    };
+    out.push((
+        "int_bits_op_invalid",
+        patched(
+            &bits(pura_bytecode::IntBitsOp::And, 0),
+            &bits(pura_bytecode::IntBitsOp::Or, 0),
+            6,
+        ),
+        Expect::Decode("BadTag"),
+    ));
+    out.push((
+        "int_bits_float_operand",
+        enc(&bits(pura_bytecode::IntBitsOp::Shl, 1)),
+        Expect::Verify("TypeMismatch"),
+    ));
+    // Format 13: a record with private fields (type-definition kind 3, one flags byte per field). A reserved flag bit,
+    // and a kind-3 record whose flags mark no field private (not the canonical encoding of any record).
+    let flagged = |flags: [bool; 2]| {
+        let mut m = module(vec![main_with(vec![ret.clone()], 1)]);
+        m.type_defs.push(TypeDef::Record {
+            name: "Priv".into(),
+            params: vec![],
+            fields: vec![("a".into(), int()), ("b".into(), int())],
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(flags),
+        });
+        m
+    };
+    out.push((
+        "record_field_flags_reserved_bit",
+        patched(&flagged([true, true]), &flagged([true, false]), 0x02),
+        Expect::Decode("BadTag"),
+    ));
+    // Both flags bytes of the all-private record cleared: each is located against the unmodified encoding.
+    let both = enc(&flagged([true, true]));
+    let mut no_private = both.clone();
+    for other in [flagged([false, true]), flagged([true, false])] {
+        let y = enc(&other);
+        let at = (0..y.len())
+            .find(|&i| both[i] != y[i])
+            .expect("the modules differ in one flags byte");
+        no_private[at] = 0;
+    }
+    out.push((
+        "record_kind3_without_private_field",
+        no_private,
+        Expect::Decode("BadTag"),
     ));
     out.into_iter()
         .map(|(n, b, e)| (format!("v8m_{n}.bc"), b, e))
@@ -774,6 +897,7 @@ fn v6_families() -> Vec<(&'static str, Vec<u8>, Expect)> {
         name: "Holder".into(),
         params: vec![],
         fields: vec![("h".into(), TypeExpr::Prim(PrimTy::Handle(1)))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     });
     out.push((
         "handle_in_record_field",
@@ -837,11 +961,18 @@ pub enum CollExpect {
 pub fn collections() -> Vec<(String, Vec<u8>, CollExpect)> {
     use pura_bytecode::{CodeOffset, CollCtor, CollEntry, IterMode};
     const PRINT: u32 = 0;
-    // Native indices of the conformance catalog extended with the collection natives: appended after its 15.
-    const LIST_PUSH: u32 = 15;
-    const LIST_GET: u32 = 17;
-    const MAP_INSERT: u32 = 22;
-    const SET_FROM: u32 = 31;
+    // Native indices of the conformance catalog extended with the collection natives (appended after its other
+    // natives), computed from the catalog.
+    const fn conformance_index(n: pura_natives::Native) -> u32 {
+        match SEED_CATALOG.index_of(n) {
+            Some(i) => i,
+            None => panic!("a native of the conformance catalog"),
+        }
+    }
+    const LIST_PUSH: u32 = conformance_index(pura_natives::Native::ListPush);
+    const LIST_GET: u32 = conformance_index(pura_natives::Native::ListGet);
+    const MAP_INSERT: u32 = conformance_index(pura_natives::Native::MapInsert);
+    const SET_FROM: u32 = conformance_index(pura_natives::Native::SetFrom);
     let r = Reg;
     let ret = || Instr::Return { src: None };
     let load = |d: u32, k: u32| Instr::LoadConst {

@@ -765,9 +765,9 @@ fn an_entry_that_cannot_be_loaded_reports_why() {
 
 #[test]
 fn a_units_lexical_and_syntax_diagnostics_keep_the_parser_order() {
-    // The lexer reports both lone `|` (columns 19 and 26) before the parser reports anything: the resolver must not
-    // interleave them by offset, so a single file reports exactly what the parser reported.
-    let src = "fn main() {\n    let add_one = |x: Int| x + 1\n}\n";
+    // The lexer reports the unexpected `$` on line 3 before the parser reports the missing expression on line 2: the
+    // resolver must not interleave them by offset, so a single file reports exactly what the parser reported.
+    let src = "fn main() {\n    let a = )\n    let b = $\n}\n";
     let g = Case::new(src, MemoryPackage::new()).run();
     let (_, parsed) = pura_parser::parse_source("src/main.pr", src);
     let direct: Vec<(String, u32)> = parsed

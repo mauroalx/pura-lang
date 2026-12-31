@@ -85,7 +85,8 @@ fn module(
 fn run(m: &BytecodeModule, limits: &VerifyLimits) -> (Result<(), VerifyError>, PhaseStats) {
     let reg = natives();
     let mut st = PhaseStats::default();
-    let r = verify_impl(m, &reg, limits, &mut st).map(|_| ());
+    let __imp1 = crate::test_imported(m, &reg);
+    let r = verify_impl(&__imp1, &reg, limits, &mut st).map(|_| ());
     (r, st)
 }
 
@@ -130,11 +131,13 @@ fn v5_round_trip_of_every_new_structure() {
             name: "Op".into(),
             params: vec![],
             fields: vec![("f".into(), fty(vec![int()], int()))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
         TypeDef::Record {
             name: "Box".into(),
             params: vec![CapabilityBits::empty()],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
     ];
     let closed = vec![
@@ -271,6 +274,7 @@ fn decoder_rejects_malformed_kinds_and_slots() {
         name: "B".into(),
         params: vec![CapabilityBits::empty()],
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     }];
     let main = || plain("main", vec![], unit(), 1, vec![ret_unit()]);
     let inst = encode(&module(
@@ -782,6 +786,7 @@ fn closed_table_kind_and_order_rules() {
         name: "R".into(),
         params: vec![],
         fields: vec![],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     };
     let ft = ClosedEntry::Func(FuncTypeEntry {
         params: vec![],
@@ -837,6 +842,7 @@ fn definition_recursion_through_a_function_type_is_rejected() {
             name: "R".into(),
             params: vec![],
             fields: vec![("f".into(), fty(vec![app(0, vec![])], int()))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }],
         vec![],
         vec![plain("main", vec![], unit(), 1, vec![ret_unit()])],
@@ -1022,7 +1028,8 @@ fn a_merged_callee_type_fails_closed() {
 fn make_func_interns_the_signature_identity() {
     let m = with_inc(vec![ret_unit()], 1, unit());
     let reg = natives();
-    let v = verify(&m, &reg).expect("verifies");
+    let __imp2 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp2, &reg).expect("verifies");
     let sig = v.sig_id(FuncIdx(1)).expect("Sig(inc) interned");
     assert_eq!(v.func_type(sig), Some((&[ValTy::Int][..], ValTy::Int)));
     assert!(matches!(
@@ -1081,7 +1088,8 @@ fn generic_function_values_are_executable_instances() {
         Err(VerifyError::FunctionInstantiationBudget)
     );
     let reg = natives();
-    let v = verify(&m, &reg).unwrap();
+    let __imp3 = crate::test_imported(&m, &reg);
+    let v = verify(&__imp3, &reg).unwrap();
     let funcs: Vec<&FuncTypeEntry> = v
         .frozen_instances()
         .iter()
@@ -1240,6 +1248,7 @@ fn mixed_table_module() -> BytecodeModule {
                 name: "Box".into(),
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), TypeExpr::Param(0))],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Record {
                 name: "Pair".into(),
@@ -1248,6 +1257,7 @@ fn mixed_table_module() -> BytecodeModule {
                     ("a".into(), TypeExpr::Param(0)),
                     ("b".into(), TypeExpr::Param(1)),
                 ],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
         ],
         vec![
@@ -1376,8 +1386,10 @@ fn generated_duplicates_charge_interning_twice_and_retention_once() {
     let reg = natives();
     let m1 = duplicate_sites(1);
     let m2 = duplicate_sites(2);
-    let v1 = verify(&m1, &reg).unwrap();
-    let v2 = verify(&m2, &reg).unwrap();
+    let __imp4 = crate::test_imported(&m1, &reg);
+    let v1 = verify(&__imp4, &reg).unwrap();
+    let __imp5 = crate::test_imported(&m2, &reg);
+    let v2 = verify(&__imp5, &reg).unwrap();
     assert_eq!(v1.frozen_instances(), v2.frozen_instances());
     assert_eq!(v1.generated_instances(), 1);
 }
@@ -1392,6 +1404,7 @@ fn a_generated_instance_charges_l5_and_the_same_serialized_instance_does_not() {
             name: "Box".into(),
             params: vec![CapabilityBits::empty()],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }],
         vec![],
         vec![
@@ -1445,6 +1458,7 @@ fn depth_module(k: usize, make_value: bool, load_self: bool) -> BytecodeModule {
             name: "Box".into(),
             params: vec![CapabilityBits::empty()],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }],
         vec![],
         vec![
@@ -1522,6 +1536,7 @@ fn many_instances_module(m: usize, body_len: usize) -> BytecodeModule {
             name: "Box".into(),
             params: vec![CapabilityBits::empty()],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }],
         vec![],
         vec![plain("main", vec![], unit(), 1, main_code), g],
@@ -2008,6 +2023,7 @@ fn cell_defs() -> (Vec<TypeDef>, Vec<ClosedEntry>) {
                 name: "R".into(),
                 params: vec![],
                 fields: vec![("v".into(), int())],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "E".into(),
@@ -2330,16 +2346,19 @@ fn cell_element_types_must_be_function_free() {
             name: "WithFn".into(),
             params: vec![],
             fields: vec![("f".into(), fn_ty.clone())],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
         TypeDef::Record {
             name: "Outer".into(),
             params: vec![],
             fields: vec![("w".into(), app(0, vec![]))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
         TypeDef::Record {
             name: "Phantom".into(),
             params: vec![CapabilityBits::empty()],
             fields: vec![("n".into(), int())],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
     ];
     let cell_of = |te: TypeExpr| {
@@ -2510,6 +2529,7 @@ fn a_non_generic_table_is_checked_for_parameters_by_its_charged_walk() {
         name: "Box".into(),
         params: vec![CapabilityBits::empty()],
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     };
     let with_table = |te: TypeExpr| {
         let mut main = plain("main", vec![], unit(), 1, vec![ret_unit()]);
@@ -2669,6 +2689,7 @@ fn in_memory_composites_are_admitted_up_to_65535_members() {
         name: "R".into(),
         params: vec![],
         fields: (0..n).map(|i| (format!("f{i}"), int())).collect(),
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     };
     let over = VerifyError::TypeDefMalformed {
         what: "composite with more than 65,535 members",
@@ -2680,6 +2701,58 @@ fn in_memory_composites_are_admitted_up_to_65535_members() {
         assert_eq!(
             run(&module_with(def), &VerifyLimits::default()).0,
             Err(over.clone())
+        );
+    }
+}
+
+#[test]
+fn in_memory_record_visibility_must_match_its_fields() {
+    // Field visibility has no execution semantics, but a module built in memory must describe the fields it has: the
+    // verifier rejects a visibility built for more fields than the record declares, and accepts every fitting one
+    // (all public, a mix, all private).
+    let module_with = |n_fields: usize, flags: &[bool]| {
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "R".into(),
+            params: vec![],
+            fields: (0..n_fields).map(|i| (format!("f{i}"), int())).collect(),
+            visibility: crate::FieldVisibility::from_private_flags(flags.iter().copied()),
+        });
+        m.closed.push(ClosedEntry::from(InstanceEntry {
+            base: 0,
+            args: vec![],
+        }));
+        m
+    };
+    let malformed = VerifyError::TypeDefMalformed {
+        what: "record field visibility does not match its fields",
+    };
+    for (n, flags) in [
+        (2, &[][..]),
+        (2, &[false, false][..]),
+        (2, &[false, true][..]),
+        (2, &[true, false][..]),
+        (2, &[true, true][..]),
+        (0, &[][..]),
+    ] {
+        assert_eq!(
+            run(&module_with(n, flags), &VerifyLimits::default()).0,
+            Ok(()),
+            "{n} {flags:?}"
+        );
+    }
+    for (n, flags) in [
+        // Public position 2 does not exist in a two-field record.
+        (2, &[true, false, false][..]),
+        // Public positions 0 and 1 fit, but the only private field (2) is not one of the record's.
+        (2, &[false, false, true][..]),
+        // A visibility with a private field on a record with no fields.
+        (0, &[true][..]),
+    ] {
+        assert_eq!(
+            run(&module_with(n, flags), &VerifyLimits::default()).0,
+            Err(malformed.clone()),
+            "{n} {flags:?}"
         );
     }
 }

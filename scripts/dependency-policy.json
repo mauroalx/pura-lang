@@ -1,5 +1,5 @@
 {
-  "_comment": "The authoritative dependency policy of the workspace. scripts/check-deps.py enforces it; nothing else keeps an allowlist. Any change needs an explicit architectural decision.",
+  "_comment": "The authoritative dependency policy of the workspace. scripts/check-deps.py enforces it; nothing else keeps an allowlist. Any change needs an explicit architectural decision. Workspace crates outside `core` (the driver pura-cli, the platform provider pura-source-linux, the standard-library kernels pura-std-kernels) may depend on core crates; no core crate depends on any of them. pura-std-kernels depends only on core crates (pura-vm's kernel interface and pura-natives) and reaches no registry package.",
   "registry_source": "registry+https://github.com/rust-lang/crates.io-index",
   "registry": [
     {"name": "rustix", "version": "1.1.6", "checksum": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa", "status": "active", "direct_owner": "pura-source-linux", "features": ["alloc", "fs", "std"]},
@@ -10,7 +10,7 @@
     {"name": "windows-sys", "version": "0.61.2", "checksum": "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc", "status": "locked-inactive", "direct_owner": null, "features": []},
     {"name": "windows-link", "version": "0.2.1", "checksum": "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5", "status": "locked-inactive", "direct_owner": null, "features": []}
   ],
-  "workspace": ["pura-span", "pura-natives", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules", "pura-source-linux", "pura-cli"],
+  "workspace": ["pura-span", "pura-natives", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules", "pura-source-linux", "pura-cli", "pura-std-kernels"],
   "core": ["pura-span", "pura-natives", "pura-diagnostics", "pura-ast", "pura-lexer", "pura-parser", "pura-sema", "pura-bytecode", "pura-compile", "pura-vm", "pura-modules"],
   "provider": "pura-source-linux",
   "transitive_consumers": {"pura-cli": "pura-source-linux"},

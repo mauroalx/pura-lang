@@ -1,0 +1,42 @@
+record Handler {
+    run: fn(Int) -> Int
+}
+
+fn recv_list() -> List<Int> {
+    print("receiver")
+    return [10, 20, 30]
+}
+
+fn recv_set() -> Set<Int> {
+    print("receiver")
+    return Set::of(1, 2)
+}
+
+fn recv_map() -> Map<String, Int> {
+    print("receiver")
+    return ["a": 1]
+}
+
+fn handler() -> Handler {
+    print("receiver")
+    return Handler { run: fn(x: Int) -> Int { return x * 2 } }
+}
+
+fn arg(n: Int) -> Int {
+    print("argument", n)
+    return n
+}
+
+fn main() {
+    print(recv_list().get(arg(1)))
+    print(recv_list().len())
+    print(recv_set().contains(2))
+    print(recv_set().contains(arg(2)))
+    print(recv_map().get("a"))
+    print(handler().run(arg(21)))
+    print(recv_list()[arg(2)])
+    print(recv_list().clone().len())
+    let xs: List<Int> = []
+    xs.push(arg(5))
+    print(xs)
+}

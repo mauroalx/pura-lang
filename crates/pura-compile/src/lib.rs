@@ -105,7 +105,7 @@ use std::collections::HashMap;
 
 use pura_ast::{BinOp, Block, ConstDecl, ElseBranch, Expr, Item, MatchBody, Program, Stmt, UnOp};
 use pura_bytecode::ops::ArithError;
-use pura_bytecode::{ops, CmpOp, Const, FloatBits, NumBinOp};
+use pura_bytecode::{ops, CmpOp, Const, FloatBits, IntBitsOp, NumBinOp};
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_sema::{SemanticModel, SymbolId};
 use pura_span::Span;
@@ -120,6 +120,8 @@ pub mod codes {
     pub const CONST_DIV_BY_ZERO: &str = "E0024";
     /// Remainder by zero during constant evaluation.
     pub const CONST_REM_BY_ZERO: &str = "E0025";
+    /// A shift count outside `0..=63` during constant evaluation (`<<`, `>>`, `>>>`).
+    pub const CONST_SHIFT_COUNT: &str = "E0065";
     /// Internal: a function could not be lowered to bytecode. This is a guard so a valid M0
     /// program never silently produces an incomplete module (MILESTONE_0 step 5); it is not
     /// expected to occur for a program accepted by the semantic analysis.
@@ -191,10 +193,8 @@ pub fn evaluate_program_consts_with_budget(
         }
     }
     for u in units {
-        for item in &u.program.items {
-            if let Item::Func(f) = item {
-                ev.eval_block_consts(&f.body);
-            }
+        for (f, _) in u.program.functions() {
+            ev.eval_block_consts(&f.body);
         }
     }
     ConstValues {
@@ -381,6 +381,10 @@ impl Evaluator<'_> {
                 ops::float_neg(f.to_f64()),
             ))),
             (UnOp::Not, Const::Bool(b)) => Some(Const::Bool(!b)),
+            // `~a` is `a ^ -1`, exactly the operation lowering emits for it.
+            (UnOp::BitNot, Const::Int(i)) => {
+                self.int_result(ops::int_bits(IntBitsOp::Xor, i, -1), span)
+            }
             _ => None, // type-inconsistent: unreachable on a valid model
         }
     }
@@ -459,6 +463,17 @@ impl Evaluator<'_> {
                 };
                 Some(Const::Bool(if op == BinOp::Ne { !equal } else { equal }))
             }
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr => match (l, r) {
+                (Const::Int(a), Const::Int(b)) => {
+                    self.int_result(ops::int_bits(bits_op(op), a, b), span)
+                }
+                _ => None,
+            },
             BinOp::And | BinOp::Or => unreachable!("handled above"),
         }
     }
@@ -480,6 +495,10 @@ impl Evaluator<'_> {
                         codes::CONST_REM_BY_ZERO,
                         "remainder by zero in constant evaluation",
                     ),
+                    ArithError::ShiftCount => (
+                        codes::CONST_SHIFT_COUNT,
+                        "shift count out of range (0 to 63) in constant evaluation",
+                    ),
                 };
                 self.diags
                     .push(Diagnostic::error(Category::Semantic, code, msg, span));
@@ -497,6 +516,19 @@ pub(crate) fn num_op(op: BinOp) -> NumBinOp {
         BinOp::Div => NumBinOp::Div,
         BinOp::Rem => NumBinOp::Rem,
         _ => unreachable!("num_op on a non-arithmetic operator"),
+    }
+}
+
+/// The bytecode sub-operation of a bitwise or shift operator.
+pub(crate) fn bits_op(op: BinOp) -> IntBitsOp {
+    match op {
+        BinOp::BitAnd => IntBitsOp::And,
+        BinOp::BitOr => IntBitsOp::Or,
+        BinOp::BitXor => IntBitsOp::Xor,
+        BinOp::Shl => IntBitsOp::Shl,
+        BinOp::Shr => IntBitsOp::Shr,
+        BinOp::UShr => IntBitsOp::UShr,
+        _ => unreachable!("bits_op on a non-bitwise operator"),
     }
 }
 

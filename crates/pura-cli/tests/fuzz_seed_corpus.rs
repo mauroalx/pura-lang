@@ -284,7 +284,7 @@ fn malformed_seeds_are_rejected_for_the_intended_reason() {
     let host = NativeHost::conformance();
     let reg = host.registry();
     let seeds = corpus::malformed();
-    assert_eq!(seeds.len(), 29);
+    assert_eq!(seeds.len(), 33);
     for (name, bytes, expect) in seeds {
         match (decode(&bytes), expect) {
             (Err(e), corpus::Expect::Decode(want)) => {
@@ -402,7 +402,7 @@ fn retained_v5_seeds_are_rejected_by_version() {
 /// completion, stops with its controlled error, or is rejected by the verifier or the decoder for its reason.
 #[test]
 fn collection_seeds_reach_their_intended_outcome() {
-    let host = NativeHost::conformance().with_collections();
+    let host = pura_cli::native_host(true).expect("the driver provides every kernel");
     let reg = host.registry();
     let seeds = corpus::collections();
     assert_eq!(seeds.len(), 14);
@@ -427,6 +427,150 @@ fn collection_seeds_reach_their_intended_outcome() {
                 assert!(format!("{e:?}").starts_with(want), "{name}: {e:?}");
             }
             (got, want) => panic!("{name}: {:?} for {want:?}", got.map(|_| "decoded")),
+        }
+    }
+}
+
+/// Whether `t` contains a node satisfying `pred` (iterative walk).
+fn type_expr_any(
+    t: &pura_bytecode::TypeExpr,
+    pred: &dyn Fn(&pura_bytecode::TypeExpr) -> bool,
+) -> bool {
+    use pura_bytecode::TypeExpr;
+    let mut stack = vec![t];
+    while let Some(t) = stack.pop() {
+        if pred(t) {
+            return true;
+        }
+        match t {
+            TypeExpr::Prim(_) | TypeExpr::Param(_) => {}
+            TypeExpr::App { args, .. } | TypeExpr::Coll { args, .. } => stack.extend(args.iter()),
+            TypeExpr::Func { params, ret } => {
+                stack.extend(params.iter());
+                stack.push(ret);
+            }
+        }
+    }
+    false
+}
+
+/// The `x_opaque_open` seed carries opaque value leaves (the conformance catalog's `TestPath`) inside the open type
+/// expressions of generic functions — in a signature, in a type application next to a type parameter, in a
+/// collection type and in an enum payload — so the decoder's opaque leaf of an open `TypeExpr` is reached by the
+/// bytecode fuzz targets; the module then verifies against the catalog the targets use and runs to its output.
+#[test]
+fn the_opaque_open_seed_puts_opaque_leaves_in_open_type_expressions() {
+    use pura_bytecode::{PrimTy, TypeExpr};
+    let name = corpus::exec_seed_name("fuzz/seeds/exec_programs/opaque_open.pr");
+    let bytes = corpus::generate()
+        .unwrap()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("{name} is generated"))
+        .1;
+    let m = decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode {e:?}"));
+    assert_eq!(encode(&m).unwrap(), bytes, "{name}: re-encoding");
+    let opaque = |t: &TypeExpr| matches!(t, TypeExpr::Prim(PrimTy::Opaque(_)));
+    let param = |t: &TypeExpr| matches!(t, TypeExpr::Param(_));
+    let (mut in_signature, mut beside_param) = (0, 0);
+    for f in m.functions.iter().filter(|f| !f.generic_params.is_empty()) {
+        in_signature += f
+            .params_ty
+            .iter()
+            .chain(std::iter::once(&f.ret_ty))
+            .filter(|t| type_expr_any(t, &opaque))
+            .count();
+        beside_param += f
+            .params_ty
+            .iter()
+            .chain(std::iter::once(&f.ret_ty))
+            .chain(f.type_exprs.iter())
+            .filter(|t| type_expr_any(t, &opaque) && type_expr_any(t, &param))
+            .count();
+    }
+    assert!(
+        in_signature > 0,
+        "{name}: no opaque leaf in a generic signature"
+    );
+    assert!(
+        beside_param > 0,
+        "{name}: no open type expression with an opaque leaf and a type parameter"
+    );
+    let host = pura_cli::native_host(true).expect("the driver provides every kernel");
+    let reg = host.registry();
+    let v = verify(&m, &reg).unwrap_or_else(|e| panic!("{name}: verify {e:?}"));
+    let mut out = Vec::new();
+    run(&v, &host, &mut out, &Limits::default()).unwrap_or_else(|e| panic!("{name}: run {e:?}"));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Pair { a: 1, b: \"a/b\" }\na/b\nx c\n[\"a/b\", \"a/b\"]\ntrue false\n"
+    );
+}
+
+/// The `refusal_*` seeds of the `modules` fuzz target are the conformance programs of the same names, and the
+/// premise of the target's verification oracle holds for them: the front end and lowering accept each program without
+/// a diagnostic and the verifier refuses it with exactly the error its contract assigns (the only two verifier errors
+/// the target treats as controlled); the accepted side of the cleanup-depth boundary verifies.
+#[test]
+fn the_modules_refusal_seeds_pass_the_front_end_and_are_refused_by_the_verifier() {
+    let host = NativeHost::standard().with_collections();
+    let reg = host.registry();
+    for (seed, program, refusal) in [
+        (
+            "refusal_cleanup_depth_over_limit",
+            "conformance/runtime/cleanup_depth_over_limit.pr",
+            Some("CleanupDepthExceeded"),
+        ),
+        (
+            "refusal_generic_prohibited_growth",
+            "conformance/runtime/generic_prohibited_growth.pr",
+            Some("ExpandingInstantiation"),
+        ),
+        (
+            "limit_cleanup_depth_at_limit",
+            "conformance/runtime/cleanup_depth_at_limit.pr",
+            None,
+        ),
+    ] {
+        let root = corpus::repo_root();
+        let hex = std::fs::read_to_string(root.join(format!("fuzz/seeds/modules/{seed}.hex")))
+            .expect("seed file");
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert_eq!(digits.len() % 2, 0, "{seed}: odd hex length");
+        let bytes: Vec<u8> = digits
+            .chunks(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).expect("hex digit"))
+            .collect();
+        let src = std::fs::read(root.join(program)).expect("conformance program");
+        assert_eq!(bytes, src, "{seed}: differs from {program}");
+        let src = String::from_utf8(src).expect("UTF-8 program");
+        let (_, parsed) = pura_parser::parse_source("main.pr", &src);
+        assert!(!parsed.diagnostics.has_errors(), "{seed}: parse");
+        let a = pura_sema::analyze_with_options(
+            &parsed.program,
+            usize::MAX,
+            pura_sema::AnalysisOptions::default(),
+        );
+        let model = a.model.unwrap_or_else(|| panic!("{seed}: semantic errors"));
+        let consts = pura_compile::evaluate_consts(&parsed.program, &model);
+        assert!(!consts.diagnostics.has_errors(), "{seed}: const-eval");
+        let low = pura_compile::lower_module(&parsed.program, &model, &consts, "main.pr");
+        assert!(!low.diagnostics.has_errors(), "{seed}: lowering");
+        match (verify(&low.module, &reg), refusal) {
+            (Ok(_), None) => {}
+            (Err(e), Some(want)) => {
+                let shown = format!("{e:?}");
+                assert!(shown.starts_with(want), "{seed}: {shown}");
+                assert!(
+                    matches!(
+                        e,
+                        pura_bytecode::VerifyError::CleanupDepthExceeded { .. }
+                            | pura_bytecode::VerifyError::ExpandingInstantiation { .. }
+                    ),
+                    "{seed}: {shown}"
+                );
+            }
+            (got, want) => panic!("{seed}: {:?} for {want:?}", got.map(|_| "verified")),
         }
     }
 }

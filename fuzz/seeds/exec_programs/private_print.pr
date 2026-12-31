@@ -1,0 +1,27 @@
+record Inner {
+    shown: Int,
+    priv hidden: String,
+}
+
+record Holder<T> {
+    priv item: T,
+    tag: Int,
+}
+
+record Sealed {
+    priv a: Int,
+    priv b: List<Int>,
+}
+
+fn main() {
+    var xs: List<Inner> = []
+    var i = 0
+    while i < 4 {
+        xs.push(Inner { shown: i, hidden: "h" })
+        i = i + 1
+    }
+    print(xs)
+    print(Holder { item: xs, tag: 1 }, Holder { item: 2, tag: 3 })
+    print(Sealed { a: 1, b: [1, 2] }, Some(Sealed { a: 2, b: [] }))
+    print(["k": Inner { shown: 9, hidden: "z" }])
+}

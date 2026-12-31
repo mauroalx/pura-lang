@@ -11,8 +11,8 @@
 use pura_ast::{
     BinOp, Block, ClosureLit, ConstDecl, ElseBranch, EnumDecl, Expr, FieldDecl, FieldInit,
     FnTypeRef, FuncDecl, GenericParam, Ident, ImportDecl, ImportItem, ImportKind, Item, MatchArm,
-    MatchBody, ModulePath, NodeId, Param, PathRoot, Pattern, Program, QualifiedVariantPattern,
-    RecordDecl, Stmt, TypeRef, UnOp, VariantDecl, Visibility,
+    MatchBody, MemberDecl, ModulePath, NodeId, Param, PathRoot, Pattern, Program,
+    QualifiedVariantPattern, RecordDecl, Stmt, TypeRef, UnOp, VariantDecl, Visibility,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
 use pura_lexer::{lex_with_base, lex_with_budget, Lexed, Token, TokenKind};
@@ -227,6 +227,41 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         t
+    }
+
+    /// The binary operator at the current position: the operator, its left binding power and the number of tokens it
+    /// spans. The shifts are not tokens: `<<` is two `<` and `>>` / `>>>` two / three `>` whose spans are **adjacent**
+    /// (no space, comment or line break between them), so `a > > b` stays two comparisons (a syntax error), and nested
+    /// type arguments (`List<List<Int>>`, parsed by the type parser, never here) keep closing with separate `>` tokens.
+    /// The longest adjacent run of at most three is taken.
+    fn peek_bin_op(&self) -> Option<(BinOp, u8, usize)> {
+        let adjacent = |i: usize, kind: TokenKind| {
+            let at = |j: usize| &self.toks[(self.pos + j).min(self.toks.len() - 1)];
+            self.pos + i < self.toks.len()
+                && at(i).kind == kind
+                && at(i - 1).span.hi == at(i).span.lo
+        };
+        match self.peek() {
+            TokenKind::Lt if adjacent(1, TokenKind::Lt) => Some((BinOp::Shl, BP_SHIFT, 2)),
+            TokenKind::Gt if adjacent(1, TokenKind::Gt) => {
+                if adjacent(2, TokenKind::Gt) {
+                    Some((BinOp::UShr, BP_SHIFT, 3))
+                } else {
+                    Some((BinOp::Shr, BP_SHIFT, 2))
+                }
+            }
+            k => bin_op(k).map(|(op, bp)| (op, bp, 1)),
+        }
+    }
+
+    /// The kind of the token after the current one (the end-of-file token at the end).
+    fn peek_second(&self) -> &TokenKind {
+        &self.toks[(self.pos + 1).min(self.toks.len() - 1)].kind
+    }
+
+    /// Whether the current token is the identifier `word` (a contextual word, not a reserved one).
+    fn at_contextual(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Ident) && self.ident_text(self.peek_span()) == word
     }
 
     /// End (byte hi) of the last consumed token.
@@ -849,7 +884,11 @@ impl<'a> Parser<'a> {
         if !self.expect(&TokenKind::LParen, "S0003", "(") {
             return None;
         }
-        let mut params = Vec::new();
+        self.parse_params_rest(Vec::new())
+    }
+
+    /// The rest of a parameter list after `(` (and after a member's receiver), through the closing `)`.
+    fn parse_params_rest(&mut self, mut params: Vec<Param>) -> Option<Vec<Param>> {
         if !matches!(self.peek(), TokenKind::RParen) {
             loop {
                 let p_name = self.expect_ident("S0002")?;
@@ -985,21 +1024,49 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut fields = Vec::new();
-        if !matches!(self.peek(), TokenKind::RBrace) {
+        if !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+        ) {
             loop {
+                // `priv` is a contextual marker, not a reserved word: it marks the field private only when another
+                // identifier follows it (`priv days: Int`); `priv: Int` is a field named `priv`.
+                let marker = self.at_contextual("priv")
+                    && matches!(self.peek_second(), TokenKind::Ident | TokenKind::KwFn);
+                let marker_span = self.peek_span();
+                if marker {
+                    self.bump(); // priv
+                    if matches!(self.peek(), TokenKind::KwFn) {
+                        self.error(
+                            "S0022",
+                            "`priv` marks a field; a member function is private to its module unless declared `pub fn`",
+                            marker_span,
+                        );
+                        self.skip_type_body();
+                        return None;
+                    }
+                }
                 let f_name = self.expect_ident("S0002")?;
                 if !self.expect(&TokenKind::Colon, "S0003", ":") {
                     return None;
                 }
                 let ty = self.parse_type()?;
-                let f_span = f_name.span.to(ty.span);
+                let f_span = if marker { marker_span } else { f_name.span }.to(ty.span);
                 fields.push(FieldDecl {
                     name: f_name,
                     ty,
+                    vis: if marker {
+                        Visibility::Private
+                    } else {
+                        Visibility::Public
+                    },
                     span: f_span,
                 });
                 if self.eat(&TokenKind::Comma) {
-                    if matches!(self.peek(), TokenKind::RBrace) {
+                    if matches!(
+                        self.peek(),
+                        TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+                    ) {
                         break; // trailing comma
                     }
                     continue;
@@ -1007,6 +1074,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let members = self.parse_members(&name, &generic_params)?;
         let end = self.peek_span();
         if !self.expect(&TokenKind::RBrace, "S0003", "}") {
             return None;
@@ -1016,6 +1084,7 @@ impl<'a> Parser<'a> {
             vis: Visibility::Private,
             generic_params,
             fields: exact(fields),
+            members,
             span: start.to(end),
         })
     }
@@ -1032,7 +1101,10 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut variants = Vec::new();
-        if !matches!(self.peek(), TokenKind::RBrace) {
+        if !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+        ) {
             loop {
                 let v_name = self.expect_ident("S0002")?;
                 let mut payloads = Vec::new();
@@ -1070,7 +1142,10 @@ impl<'a> Parser<'a> {
                     span: v_span,
                 });
                 if self.eat(&TokenKind::Comma) {
-                    if matches!(self.peek(), TokenKind::RBrace) {
+                    if matches!(
+                        self.peek(),
+                        TokenKind::RBrace | TokenKind::KwFn | TokenKind::KwPub
+                    ) {
                         break; // trailing comma
                     }
                     continue;
@@ -1078,6 +1153,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let members = self.parse_members(&name, &generic_params)?;
         let end = self.peek_span();
         if !self.expect(&TokenKind::RBrace, "S0003", "}") {
             return None;
@@ -1087,8 +1163,166 @@ impl<'a> Parser<'a> {
             vis: Visibility::Private,
             generic_params,
             variants: exact(variants),
+            members,
             span: start.to(end),
         })
+    }
+
+    /// The member functions at the end of a record or enum body: `[pub] fn name[<…>](params) [-> R] { … }`, each a
+    /// method when its first parameter is the receiver `self` (written without a type), otherwise an associated
+    /// function. The parser desugars the receiver into a first parameter `self: Owner<P…>` and prepends the owner's
+    /// type parameters to the member's own (see [`MemberDecl`]).
+    fn parse_members(
+        &mut self,
+        owner: &Ident,
+        owner_generics: &[GenericParam],
+    ) -> Option<Vec<MemberDecl>> {
+        let mut members = Vec::new();
+        while matches!(self.peek(), TokenKind::KwFn | TokenKind::KwPub) {
+            let start = self.peek_span();
+            let vis = if self.eat(&TokenKind::KwPub) {
+                if !matches!(self.peek(), TokenKind::KwFn) {
+                    self.error(
+                        "S0022",
+                        "only a member function can follow `pub` in a type body: `pub fn name(…) { … }`",
+                        self.peek_span(),
+                    );
+                    self.skip_type_body();
+                    return None;
+                }
+                Visibility::Public
+            } else {
+                Visibility::Private
+            };
+            self.bump(); // fn
+            let name = self.expect_ident("S0002")?;
+            let own_generics = self.parse_generic_params()?;
+            if !self.expect(&TokenKind::LParen, "S0003", "(") {
+                return None;
+            }
+            let mut params = Vec::new();
+            let mut receiver = false;
+            if matches!(self.peek(), TokenKind::Ident)
+                && self.ident_text(self.peek_span()) == "self"
+            {
+                let self_ident = self.expect_ident("S0002")?;
+                if matches!(self.peek(), TokenKind::Colon) {
+                    self.error(
+                        "S0022",
+                        "the receiver `self` is written without a type: its type is the type that declares the member",
+                        self.peek_span(),
+                    );
+                    self.skip_type_body();
+                    return None;
+                }
+                let ty = self.owner_type_ref(owner, owner_generics, self_ident.span);
+                params.push(Param {
+                    span: self_ident.span,
+                    name: self_ident,
+                    ty,
+                });
+                receiver = true;
+                if self.eat(&TokenKind::Comma) {
+                    // The remaining parameters (or the closing parenthesis after a trailing comma).
+                } else if !matches!(self.peek(), TokenKind::RParen) {
+                    self.error("S0003", "',' or ')' expected", self.peek_span());
+                    return None;
+                }
+            }
+            let params = self.parse_params_rest(params)?;
+            let ret = if self.eat(&TokenKind::Arrow) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            let body = self.parse_block()?;
+            let span = start.to(body.span);
+            let mut generic_params = Vec::with_capacity(owner_generics.len() + own_generics.len());
+            for g in owner_generics {
+                // A copy with fresh node identities: the member declares the owner's parameters again.
+                let id = self.fresh();
+                let bounds = g
+                    .bounds
+                    .iter()
+                    .map(|b| Ident {
+                        id: self.fresh(),
+                        name: b.name.clone(),
+                        span: b.span,
+                    })
+                    .collect();
+                generic_params.push(GenericParam {
+                    name: Ident {
+                        id,
+                        name: g.name.name.clone(),
+                        span: g.name.span,
+                    },
+                    bounds,
+                    span: g.span,
+                });
+            }
+            generic_params.extend(own_generics);
+            members.push(MemberDecl {
+                func: FuncDecl {
+                    name,
+                    vis,
+                    generic_params,
+                    params,
+                    ret,
+                    body,
+                    span,
+                },
+                receiver,
+                owner_params: owner_generics.len(),
+            });
+        }
+        if !matches!(self.peek(), TokenKind::RBrace) && !members.is_empty() {
+            self.error(
+                "S0022",
+                "fields and variants come before the member functions of a type",
+                self.peek_span(),
+            );
+            self.skip_type_body();
+            return None;
+        }
+        Some(exact(members))
+    }
+
+    /// Recovery after a malformed member declaration at the level of a type body (not inside a nested block): skips
+    /// to the type's closing `}` (balancing nested braces) and consumes it, so the error does not cascade into the
+    /// following declarations.
+    fn skip_type_body(&mut self) {
+        let mut depth: u32 = 0;
+        loop {
+            match self.peek() {
+                TokenKind::Eof => return,
+                TokenKind::LBrace => depth = depth.saturating_add(1),
+                TokenKind::RBrace if depth == 0 => {
+                    self.bump();
+                    return;
+                }
+                TokenKind::RBrace => depth -= 1,
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    /// The type of a member's receiver: the owner type applied to its own type parameters (`Box<T>`), at `span`.
+    fn owner_type_ref(&mut self, owner: &Ident, generics: &[GenericParam], span: Span) -> TypeRef {
+        TypeRef {
+            name: owner.name.clone(),
+            args: generics
+                .iter()
+                .map(|g| TypeRef {
+                    name: g.name.name.clone(),
+                    args: Vec::new(),
+                    func: None,
+                    span,
+                })
+                .collect(),
+            func: None,
+            span,
+        }
     }
 
     // ---- blocks / statements ----------------------------------------------------------
@@ -1459,11 +1693,13 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Option<Expr> {
         let mut lhs = self.parse_prefix()?;
-        while let Some((op, lbp)) = bin_op(self.peek()) {
+        while let Some((op, lbp, ntoks)) = self.peek_bin_op() {
             if lbp < min_bp {
                 break;
             }
-            self.bump(); // operator
+            for _ in 0..ntoks {
+                self.bump(); // operator (one token, or the 2–3 adjacent `<` / `>` of a shift)
+            }
             let rhs = self.parse_expr_bp(lbp + 1)?; // left-assoc
             let span = lhs.span().to(rhs.span());
             let id = self.fresh();
@@ -1513,7 +1749,12 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
-            TokenKind::Bang => {
+            TokenKind::Bang | TokenKind::Tilde => {
+                let op = if matches!(self.peek(), TokenKind::Bang) {
+                    UnOp::Not
+                } else {
+                    UnOp::BitNot
+                };
                 let start = self.peek_span();
                 self.bump();
                 let e = self.parse_prefix()?;
@@ -1521,7 +1762,7 @@ impl<'a> Parser<'a> {
                 let id = self.fresh();
                 Some(Expr::Unary {
                     id,
-                    op: UnOp::Not,
+                    op,
                     expr: Box::new(e),
                     span,
                 })
@@ -1564,6 +1805,47 @@ impl<'a> Parser<'a> {
                     field,
                     span,
                 };
+                // A method call with explicit type arguments, `recv.name::<T, …>(args)`. `::` never follows a field
+                // otherwise, and the call is required: a member is not a value. Nested closing `>` are separate
+                // tokens, so `recv.name::<List<Int>>(x)` closes both lists.
+                if matches!(self.peek(), TokenKind::ColonColon)
+                    && matches!(self.peek_second(), TokenKind::Lt)
+                {
+                    self.bump(); // ::
+                    let (type_args, _) = self.parse_type_args_angle()?;
+                    if !matches!(self.peek(), TokenKind::LParen)
+                        || self.lines_differ(self.prev_hi(), self.peek_span().lo)
+                    {
+                        self.error(
+                            "S0003",
+                            "'(' expected: a method with type arguments must be called, `recv.name::<…>(…)`",
+                            self.peek_span(),
+                        );
+                        return None;
+                    }
+                    if !self.enter() {
+                        return None;
+                    }
+                    *held += 1;
+                    let (args, end) = self.parse_call_args()?;
+                    let span = e.span().to(end);
+                    let id = self.fresh();
+                    let callee = std::mem::replace(
+                        e,
+                        Expr::Name(Ident {
+                            id,
+                            name: self.intern(""),
+                            span,
+                        }),
+                    );
+                    *e = Expr::Apply {
+                        id,
+                        callee: Box::new(callee),
+                        type_args: type_args.into_boxed_slice(),
+                        args,
+                        span,
+                    };
+                }
             } else if matches!(self.peek(), TokenKind::LParen)
                 && !self.lines_differ(self.prev_hi(), self.peek_span().lo)
             {
@@ -1585,6 +1867,7 @@ impl<'a> Parser<'a> {
                 *e = Expr::Apply {
                     id,
                     callee: Box::new(callee),
+                    type_args: Box::new([]),
                     args,
                     span,
                 };
@@ -1948,6 +2231,23 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident("S0002")?
         };
+        // An associated-function call with explicit type arguments of its own, `Type::name::<T, …>(args)`; the call
+        // is required (a member is not a value).
+        let mut member_type_args = Vec::new();
+        if matches!(self.peek(), TokenKind::ColonColon)
+            && matches!(self.peek_second(), TokenKind::Lt)
+        {
+            self.bump(); // ::
+            member_type_args = self.parse_type_args_angle()?.0;
+            if !matches!(self.peek(), TokenKind::LParen) {
+                self.error(
+                    "S0003",
+                    "'(' expected: a function with type arguments must be called, `Type::name::<…>(…)`",
+                    self.peek_span(),
+                );
+                return None;
+            }
+        }
         let mut args = Vec::new();
         let mut end = variant.span;
         if matches!(self.peek(), TokenKind::LParen) {
@@ -1984,6 +2284,7 @@ impl<'a> Parser<'a> {
             enum_name: Box::new(enum_name),
             type_args: type_args.into_boxed_slice(),
             variant: Box::new(variant),
+            member_type_args: member_type_args.into_boxed_slice(),
             args: args.into_boxed_slice(),
             span,
         })
@@ -2286,7 +2587,13 @@ fn stmt_span(s: &Stmt) -> Span {
     }
 }
 
-/// Binary operator and its *left binding power* (higher = binds tighter). All left-assoc.
+/// The left binding power of the shifts `<<`, `>>`, `>>>` (recognized from adjacent tokens by
+/// `Parser::peek_bin_op`): above `&`, below `+` / `-`.
+const BP_SHIFT: u8 = 8;
+
+/// Single-token binary operator and its *left binding power* (higher = binds tighter). All left-assoc. From loosest to
+/// tightest: `||`; `&&`; `==` `!=`; `<` `<=` `>` `>=`; `|`; `^`; `&`; the shifts ([`BP_SHIFT`]); `+` `-`; `*` `/` `%`.
+/// The bitwise operators bind tighter than the comparisons, so `x & 1 == 0` is `(x & 1) == 0`.
 fn bin_op(k: &TokenKind) -> Option<(BinOp, u8)> {
     let r = match k {
         TokenKind::PipePipe => (BinOp::Or, 1),
@@ -2297,11 +2604,14 @@ fn bin_op(k: &TokenKind) -> Option<(BinOp, u8)> {
         TokenKind::Le => (BinOp::Le, 4),
         TokenKind::Gt => (BinOp::Gt, 4),
         TokenKind::Ge => (BinOp::Ge, 4),
-        TokenKind::Plus => (BinOp::Add, 5),
-        TokenKind::Minus => (BinOp::Sub, 5),
-        TokenKind::Star => (BinOp::Mul, 6),
-        TokenKind::Slash => (BinOp::Div, 6),
-        TokenKind::Percent => (BinOp::Rem, 6),
+        TokenKind::Pipe => (BinOp::BitOr, 5),
+        TokenKind::Caret => (BinOp::BitXor, 6),
+        TokenKind::Amp => (BinOp::BitAnd, 7),
+        TokenKind::Plus => (BinOp::Add, 9),
+        TokenKind::Minus => (BinOp::Sub, 9),
+        TokenKind::Star => (BinOp::Mul, 10),
+        TokenKind::Slash => (BinOp::Div, 10),
+        TokenKind::Percent => (BinOp::Rem, 10),
         _ => return None,
     };
     Some(r)
@@ -3071,4 +3381,8 @@ mod a4_tests;
 #[cfg(test)]
 mod a5_tests;
 #[cfg(test)]
+mod bitwise_tests;
+#[cfg(test)]
 mod capacity_tests;
+#[cfg(test)]
+mod member_tests;

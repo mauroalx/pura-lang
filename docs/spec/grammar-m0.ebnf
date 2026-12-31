@@ -1,8 +1,8 @@
 (* Pura-Lang — Normative grammar for Milestone 0 (EBNF).
    Normative source: docs/architecture/MILESTONE_0.md. M0 constructs only.
    Statement terminators: ';' OR a newline OR '}' / EOF (deterministic, no "magic" ASI).
-   Operator precedence (lowest binds weakest): || < && < (== !=) < (< <= > >=)
-     < (+ -) < (* / %) < unary(- !) < call/primary. All binary operators are left-associative. *)
+   Operator precedence (lowest binds weakest): || < && < (== !=) < (< <= > >=) < | < ^ < &
+     < (<< >> >>>) < (+ -) < (* / %) < unary(- ! ~) < call/primary. All binary operators are left-associative. *)
 
 program      = { item } EOF ;
 
@@ -40,10 +40,17 @@ expr         = or_expr ;
 or_expr      = and_expr { "||" and_expr } ;
 and_expr     = eq_expr  { "&&" eq_expr } ;
 eq_expr      = cmp_expr { ( "==" | "!=" ) cmp_expr } ;
-cmp_expr     = add_expr { ( "<" | "<=" | ">" | ">=" ) add_expr } ;
+cmp_expr     = bor_expr { ( "<" | "<=" | ">" | ">=" ) bor_expr } ;
+bor_expr     = bxor_expr  { "|" bxor_expr } ;      (* bitwise operators and shifts: Int only *)
+bxor_expr    = band_expr  { "^" band_expr } ;
+band_expr    = shift_expr { "&" shift_expr } ;
+shift_expr   = add_expr   { shift_op add_expr } ;
+shift_op     = "<<" | ">>" | ">>>" ;               (* written without spaces: the lexer emits single '<' / '>' and
+                                                     the parser joins adjacent ones, so "a > > b" is not a shift and
+                                                     nested type arguments close with separate '>' *)
 add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr     = unary    { ( "*" | "/" | "%" ) unary } ;
-unary        = ( "-" | "!" ) unary | primary ;
+unary        = ( "-" | "!" | "~" ) unary | primary ;
 primary      = INT | FLOAT | STRING | "true" | "false"
              | IDENT
              | call

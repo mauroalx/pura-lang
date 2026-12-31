@@ -1,7 +1,7 @@
 # Architecture Overview
 
 **Status:** IMPLEMENTED, EXPERIMENTAL (Alpha). The frontend (lexer, parser, AST, whole-program semantic
-analysis with modules), constant evaluation, lowering to bytecode format v12, the bytecode verifier and the
+analysis with modules), constant evaluation, lowering to bytecode format v13, the bytecode verifier and the
 register VM are implemented and run end to end by `pura run`. Concurrency, reactivity, the standard library
 beyond the built-in natives, the Desktop SDK, a public FFI and packaging are PLANNED. See the
 [status taxonomy](README.md#status-taxonomy) and [feature-matrix.md](../feature-matrix.md).
@@ -44,8 +44,9 @@ crates/
   pura-sema          Whole-program name binding, type checking and inference, SemanticModel   [frontend]
   pura-compile       Constant evaluation; lowering to bytecode; source map
   pura-natives       Declarative native catalog: every native's key, class, name, signature and index (no dependencies)
-  pura-bytecode      Bytecode model (format v12), instruction set, constant pool, encoder/decoder, verifier
+  pura-bytecode      Bytecode model (format v13), instruction set, constant pool, encoder/decoder, verifier
   pura-vm            Register VM: compact runtime, per-run heap, frames, natives, errors, resource limits
+  pura-std-kernels   Native kernels implemented outside the VM, injected by the driver (today test-only kernels)
   pura-cli           `pura` driver: assembles the pipeline and the VM, renders diagnostics and runtime errors
 conformance/         Implementation-independent fixtures (parser, sema, modules, pipeline, runtime, resources)
 fuzz/                Development-only fuzzing harness (not part of the distributed product)
@@ -64,10 +65,13 @@ Production dependency edges (from each crate's `[dependencies]`; no cycles):
 | `pura-source-linux` | `pura-modules` (+ `rustix` on supported Linux targets) |
 | `pura-compile` | `pura-span`, `pura-diagnostics`, `pura-ast`, `pura-sema`, `pura-bytecode`, `pura-natives` |
 | `pura-vm` | `pura-bytecode`, `pura-natives` |
-| `pura-cli` | `pura-span`, `pura-diagnostics`, `pura-parser`, `pura-sema`, `pura-compile`, `pura-bytecode`, `pura-vm`, `pura-natives`, `pura-modules`, `pura-source-linux` |
+| `pura-std-kernels` | `pura-vm` (its kernel interface), `pura-natives` |
+| `pura-cli` | `pura-span`, `pura-diagnostics`, `pura-parser`, `pura-sema`, `pura-compile`, `pura-bytecode`, `pura-vm`, `pura-natives`, `pura-modules`, `pura-source-linux`, `pura-std-kernels` |
 
 The VM's production dependencies are `pura-bytecode` and `pura-natives` (`crates/pura-vm/Cargo.toml`); the frontend
-crates are development dependencies used to compile test programs. The bytecode crate depends only on the native
+crates are development dependencies used to compile test programs. Kernel crates sit above the VM: `pura-std-kernels`
+depends on the VM's kernel interface, the driver injects it, and no crate of the language core depends on it (checked by
+`scripts/check-deps.sh`: a core crate reaches no workspace crate outside the core). The bytecode crate depends only on the native
 catalog, which has no dependency at all, so the verifier cannot rely on frontend facts.
 
 ## Data flow
@@ -83,7 +87,7 @@ entry file + package roots (pura run)          in-memory source (run_source_with
         ▼
    pura-compile::evaluate_program_consts_with_budget ──► constant values (errors stop here)
         ▼
-   pura-compile::lower_program_with_budget ──► BytecodeModule (format v12) + SourceMap
+   pura-compile::lower_program_with_budget ──► BytecodeModule (format v13) + SourceMap
         │   stop if the shared diagnostic budget was exhausted anywhere
         ▼
    pura-bytecode::verify(&module, &registry) ──► Verified<'_> witness (or a VerifyError, exit 2)

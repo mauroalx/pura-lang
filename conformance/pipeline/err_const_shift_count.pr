@@ -1,0 +1,2 @@
+const K = 1 << 64
+fn main() { let x = K }

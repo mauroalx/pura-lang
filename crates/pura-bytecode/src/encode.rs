@@ -23,9 +23,10 @@ use std::fmt;
 
 use crate::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
-    CollCtor, CollEntry, Const, ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry,
-    FunctionChunk, FunctionKind, InstanceEntry, Instr, Intrinsic, IterMode, NativeIdx, NumBinOp,
-    PrimTy, Reg, TypeDef, TypeExpr, TypeRef, BYTECODE_FORMAT_VERSION, MAGIC,
+    CollCtor, CollEntry, Const, ConstPool, EnumVariant, FieldVisibility, FloatBits, FuncIdx,
+    FuncTypeEntry, FunctionChunk, FunctionKind, InstanceEntry, Instr, IntBitsOp, Intrinsic,
+    IterMode, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef,
+    BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -112,7 +113,8 @@ pub enum DecodeError {
     BadOpcode(u8),
     /// An out-of-range tag for a small enum (named by `what`).
     BadTag { what: &'static str, value: u8 },
-    /// A composite type-definition `kind` byte was neither `0` (record) nor `1` (enum).
+    /// A composite type-definition `kind` byte was not `0` (record), `1` (enum), `2` (intrinsic enum) or `3` (record
+    /// with field flags, format v13).
     BadTypeDefKind { kind: u8 },
     /// A string field was not valid UTF-8.
     BadUtf8,
@@ -152,7 +154,8 @@ pub enum DecodeError {
     /// A closed-argument reference named this entry's own index or a later one (not acyclic /
     /// topologically ordered) — doubles as the closed-type occurs-check.
     ClosedCycle,
-    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x0C..=0xFF`) (format v6).
+    /// A `TypeExpr` tag byte is not a defined tag (`0x05`, `0x08`, `0x11..=0xFF`; `0x0C..=0x0F` are the format-8
+    /// collection tags and `0x10` the format-13 opaque value leaf).
     UnknownTypeExprTag { value: u8 },
     /// A closed-table entry kind byte was neither `0x00` (instance) nor `0x01` (function type).
     UnknownClosedKind { value: u8 },
@@ -165,8 +168,12 @@ pub enum DecodeError {
     TooManyFunctionTypeParams,
     /// A closure body declares more capture slots than `max_captures_per_closure` (L14).
     TooManyCaptures,
-    /// A closed-argument tag byte was not a primitive (`0x00..=0x04`) or a reference (`0x08`).
+    /// A closed-argument tag byte was not a primitive (`0x00..=0x04`, `0x0A`, the handle leaf `0x0B` or the opaque value
+    /// leaf `0x10`) or a reference (`0x08`).
     MalformedClosedArg { value: u8 },
+    /// A catalog-type import had a kind byte other than `0` (handle type) or `1` (value type), or a handle-type import
+    /// followed a value-type import (format v13).
+    MalformedImport { kind: u8 },
     /// A `TypeRef` tag byte was neither `Instance` (`0x00`) nor `Open` (`0x01`).
     UnknownTypeRefTag { value: u8 },
     /// A non-generic function used a `TypeRef::Open` other than as the element type of `CellNew` (it has no `tenv`
@@ -332,6 +339,10 @@ impl fmt::Display for DecodeError {
             DecodeError::MalformedClosedArg { value } => {
                 write!(f, "malformed closed-argument tag {value:#04x}")
             }
+            DecodeError::MalformedImport { kind } => write!(
+                f,
+                "malformed catalog-type import (kind {kind:#04x}, or a handle type after a value type)"
+            ),
             DecodeError::UnknownTypeExprTag { value } => {
                 write!(f, "unknown type-expression tag {value:#04x}")
             }
@@ -437,6 +448,8 @@ mod op {
     pub const MAP_MATCH: u8 = 53;
     // Typed map index write (format 12). Appended; no renumbering.
     pub const MAP_SET_INT: u8 = 54;
+    // Integer bit operation (format 13). Appended; no renumbering.
+    pub const INT_BITS: u8 = 55;
 }
 
 /// `TypeExpr` wire tags (format v8). `0x00..=0x04` and `0x0A` (`Error`) primitives, `0x0B` + `u16` a handle leaf,
@@ -693,6 +706,8 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     for e in &module.closed {
         enc_closed_entry(&mut w, e)?;
     }
+    // Imports (format v13): placed after the closed type table and before the function table.
+    enc_imports(&mut w, &module.imports)?;
     // Functions.
     w.u32(field_u32(module.functions.len(), "function-table count")?);
     for f in &module.functions {
@@ -700,6 +715,43 @@ pub fn encode(module: &BytecodeModule) -> Result<Vec<u8>, EncodeError> {
     }
     Ok(w.out)
 }
+
+/// Encode the imports section (format v13): the native imports (`u32` index, name, `u16` contract version), then the
+/// catalog-type imports, each list preceded by its `u32` count. A catalog-type import is a kind byte (`0` handle type,
+/// `1` opaque value type), the `u16` id, the name and the `u16` contract version; handle types come first.
+fn enc_imports(w: &mut Writer, imports: &crate::Imports) -> Result<(), EncodeError> {
+    w.u32(field_u32(imports.natives.len(), "native-import count")?);
+    for i in &imports.natives {
+        w.u32(i.index);
+        w.bytes(i.id.name.as_bytes(), "import-name length")?;
+        w.u16(i.id.version);
+    }
+    w.u32(field_u32(
+        imports
+            .handle_types
+            .len()
+            .saturating_add(imports.value_types.len()),
+        "catalog-type import count",
+    )?);
+    for i in &imports.handle_types {
+        w.u8(TYPE_IMPORT_HANDLE);
+        w.u16(i.handle);
+        w.bytes(i.id.name.as_bytes(), "import-name length")?;
+        w.u16(i.id.version);
+    }
+    for i in &imports.value_types {
+        w.u8(TYPE_IMPORT_VALUE);
+        w.u16(i.ty);
+        w.bytes(i.id.name.as_bytes(), "import-name length")?;
+        w.u16(i.id.version);
+    }
+    Ok(())
+}
+
+/// The kind byte of a handle-type import (format v13).
+const TYPE_IMPORT_HANDLE: u8 = 0;
+/// The kind byte of an opaque value-type import (format v13).
+const TYPE_IMPORT_VALUE: u8 = 1;
 
 /// Encode a `CapabilityBits` byte (format v4). The in-memory value already satisfies the reserved-bit
 /// invariant (constructed only by the decoder, which validates it, or the compiler).
@@ -752,7 +804,7 @@ fn enc_type_expr(w: &mut Writer, t: &TypeExpr) -> Result<(), EncodeError> {
 /// Encode a primitive leaf: its tag byte, followed by the `u16` handle-type id for a handle (v6).
 fn enc_prim(w: &mut Writer, p: PrimTy) {
     w.u8(p.to_byte());
-    if let PrimTy::Handle(id) = p {
+    if let PrimTy::Handle(id) | PrimTy::Opaque(id) = p {
         w.u16(id);
     }
 }
@@ -820,26 +872,41 @@ fn enc_type_ref(w: &mut Writer, t: TypeRef) {
     }
 }
 
-/// Encode one generic-capable type definition (format v4): `kind` byte (`0` record / `1` enum), name,
-/// `u16 n_params`, the `n_params` capability bytes, then the record fields / enum variants with open
-/// `TypeExpr` slots.
+/// Encode one generic-capable type definition (format v4): `kind` byte (`0` record / `1` enum / `2` intrinsic enum /
+/// `3` record with private fields), name, `u16 n_params`, the `n_params` capability bytes, then the record fields /
+/// enum variants with open `TypeExpr` slots. A record with no private field is kind `0`, with exactly the kind-`0`
+/// layout; one with a private field is kind `3`, whose fields each carry a flags byte after their type (bit 0:
+/// private). The kind is chosen from the flags actually written, so the encoding is canonical.
 fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
     match t {
         TypeDef::Record {
             name,
             params,
             fields,
+            visibility,
         } => {
-            w.u8(0);
+            let flagged = (0..fields.len()).any(|k| visibility.is_private(k));
+            w.u8(if flagged {
+                RECORD_KIND_WITH_FIELD_FLAGS
+            } else {
+                0
+            });
             w.bytes(name.as_bytes(), "type-definition name length")?;
             w.u16(field_u16(params.len(), "type-parameter count")?);
             for c in params {
                 enc_cap_bits(w, *c);
             }
             w.u16(field_u16(fields.len(), "record field count")?);
-            for (fname, fty) in fields {
+            for (k, (fname, fty)) in fields.iter().enumerate() {
                 w.bytes(fname.as_bytes(), "record field-name length")?;
                 enc_type_expr(w, fty)?;
+                if flagged {
+                    w.u8(if visibility.is_private(k) {
+                        FIELD_FLAG_PRIVATE
+                    } else {
+                        0
+                    });
+                }
             }
         }
         TypeDef::Enum {
@@ -1075,6 +1142,13 @@ fn enc_instr(w: &mut Writer, i: &Instr) -> Result<(), EncodeError> {
         }
         Instr::IntArith { op, dst, a, b } => enc_arith(w, op::INT_ARITH, op, dst, a, b),
         Instr::FloatArith { op, dst, a, b } => enc_arith(w, op::FLOAT_ARITH, op, dst, a, b),
+        Instr::IntBits { op: bop, dst, a, b } => {
+            w.u8(op::INT_BITS);
+            w.u8(bop.to_byte());
+            w.reg(dst);
+            w.reg(a);
+            w.reg(b);
+        }
         Instr::NegInt { dst, a } => {
             w.u8(op::NEG_INT);
             w.reg(dst);
@@ -1602,6 +1676,8 @@ pub fn decode_with_limits(
         closed.push(e);
     }
 
+    let imports = dec_imports(&mut r, limits, &mut total_str)?;
+
     let n_funcs = r.u32()?;
     if n_funcs > limits.max_functions {
         return Err(DecodeError::LimitExceeded {
@@ -1632,6 +1708,7 @@ pub fn decode_with_limits(
         consts,
         type_defs,
         closed,
+        imports,
         functions,
     };
     check_well_formed(&module)?;
@@ -1750,6 +1827,10 @@ fn dec_type_expr(r: &mut Reader, acct: &mut GenAcct, depth: u32) -> Result<TypeE
         acct.te_node(3)?; // tag + u16 handle-type id
         return Ok(TypeExpr::Prim(PrimTy::Handle(r.u16()?)));
     }
+    if tag == OPAQUE_TAG {
+        acct.te_node(3)?; // tag + u16 value-type id
+        return Ok(TypeExpr::Prim(PrimTy::Opaque(r.u16()?)));
+    }
     match tag {
         te::PARAM => {
             acct.te_node(3)?; // tag + u16
@@ -1846,6 +1927,14 @@ fn dec_closed_arg(
             acct.meta(3)?;
         }
         Ok(ClosedArg::Prim(PrimTy::Handle(r.u16()?)))
+    } else if tag == OPAQUE_TAG {
+        // An opaque value leaf: tag + u16 value-type id (charged like a handle leaf).
+        if charges_nodes {
+            acct.te_node(3)?;
+        } else {
+            acct.meta(3)?;
+        }
+        Ok(ClosedArg::Prim(PrimTy::Opaque(r.u16()?)))
     } else if tag == ia::CLOSED_REF {
         acct.meta(5)?; // tag + u32; a reference names an entry already charged (no L5 node)
         let idx = r.u32()?;
@@ -1864,6 +1953,9 @@ fn dec_closed_arg(
 
 /// The wire tag of a handle leaf (v6), followed by its `u16` handle-type id.
 const HANDLE_TAG: u8 = 0x0B;
+
+/// The wire tag of an opaque value leaf (format v13), followed by its `u16` value-type id.
+const OPAQUE_TAG: u8 = 0x10;
 
 /// The smallest encoded instruction (opcode byte + at least one operand byte: `Return` without a value is 2 bytes); used
 /// to bound a function's code reservation by the input actually present.
@@ -1933,6 +2025,14 @@ fn dec_closed_entry(
     }
 }
 
+/// The type-definition kind of a record whose fields carry a flags byte (format v13): written only when at least one
+/// field is private.
+const RECORD_KIND_WITH_FIELD_FLAGS: u8 = 3;
+
+/// Record field flags byte (format v13), bit 0: the field is private to the declaring module. Every other bit is
+/// reserved and rejected by the decoder.
+const FIELD_FLAG_PRIVATE: u8 = 0x01;
+
 /// Decode a [`TypeRef`] operand (format v4). Unknown tag ⇒ fail-closed.
 fn dec_type_ref(r: &mut Reader) -> Result<TypeRef, DecodeError> {
     let tag = r.u8()?;
@@ -1951,7 +2051,8 @@ fn dec_type_def(
 ) -> Result<TypeDef, DecodeError> {
     let kind = r.u8()?;
     match kind {
-        0 => {
+        0 | RECORD_KIND_WITH_FIELD_FLAGS => {
+            let flagged = kind == RECORD_KIND_WITH_FIELD_FLAGS;
             let name = dec_string_limited(r, limits, total)?;
             let n_params = dec_n_params(r, limits, "record definition")?;
             let params = dec_cap_bounds(r, n_params)?;
@@ -1962,15 +2063,35 @@ fn dec_type_def(
                 });
             }
             let mut fields = Vec::new();
+            let mut private = Vec::new();
             for _ in 0..n_fields {
                 let fname = dec_string_limited(r, limits, total)?;
                 let fty = dec_type_expr(r, acct, 0)?;
                 fields.push((fname, fty));
+                if flagged {
+                    let b = r.u8()?;
+                    if b & !FIELD_FLAG_PRIVATE != 0 {
+                        return Err(DecodeError::BadTag {
+                            what: "record field flags",
+                            value: b,
+                        });
+                    }
+                    private.push(b & FIELD_FLAG_PRIVATE != 0);
+                }
+            }
+            // Kind `3` is only for a record with a private field (the canonical encoding of every other record is
+            // kind `0`).
+            if flagged && !private.contains(&true) {
+                return Err(DecodeError::BadTag {
+                    what: "record field flags (kind 3 without a private field)",
+                    value: 0,
+                });
             }
             Ok(TypeDef::Record {
                 name,
                 params,
                 fields,
+                visibility: FieldVisibility::from_private_flags(private),
             })
         }
         1 | 2 => {
@@ -2019,6 +2140,85 @@ fn dec_type_def(
         }
         other => Err(DecodeError::BadTypeDefKind { kind: other }),
     }
+}
+
+/// Decodes the imports section (format v13). Each count is checked against its supported ceiling before any entry is
+/// read, and every list grows only with the bytes present (no capacity is reserved from a declared count). A name is
+/// limited to [`MAX_IMPORT_NAME_BYTES`](crate::MAX_IMPORT_NAME_BYTES) and charged to the aggregate string budget before
+/// its bytes are taken. Order and identity are the verifier's (it binds the imports to the host registry).
+fn dec_imports(
+    r: &mut Reader,
+    limits: &DecodeLimits,
+    total: &mut u64,
+) -> Result<crate::Imports, DecodeError> {
+    let mut imports = crate::Imports::default();
+    let n = r.u32()?;
+    if n > crate::MAX_NATIVE_IMPORTS {
+        return Err(DecodeError::LimitExceeded {
+            what: "native-import count",
+        });
+    }
+    for _ in 0..n {
+        let index = r.u32()?;
+        let name = dec_import_name(r, limits, total)?;
+        let version = r.u16()?;
+        imports.natives.push(crate::NativeImport {
+            index,
+            id: crate::ContractId { name, version },
+        });
+    }
+    let n = r.u32()?;
+    if n > crate::MAX_TYPE_IMPORTS {
+        return Err(DecodeError::LimitExceeded {
+            what: "catalog-type import count",
+        });
+    }
+    for _ in 0..n {
+        let kind = r.u8()?;
+        let id = r.u16()?;
+        let name = dec_import_name(r, limits, total)?;
+        let version = r.u16()?;
+        let cid = crate::ContractId { name, version };
+        match kind {
+            // Handle types precede value types, so the decoded lists re-encode to the same bytes.
+            TYPE_IMPORT_HANDLE if imports.value_types.is_empty() => {
+                imports.handle_types.push(crate::HandleImport {
+                    handle: id,
+                    id: cid,
+                });
+            }
+            TYPE_IMPORT_VALUE => imports
+                .value_types
+                .push(crate::ValueTypeImport { ty: id, id: cid }),
+            _ => return Err(DecodeError::MalformedImport { kind }),
+        }
+    }
+    Ok(imports)
+}
+
+/// Reads an import name: at most [`MAX_IMPORT_NAME_BYTES`](crate::MAX_IMPORT_NAME_BYTES), checked with the string
+/// limits before the bytes are taken.
+fn dec_import_name(
+    r: &mut Reader,
+    limits: &DecodeLimits,
+    total: &mut u64,
+) -> Result<String, DecodeError> {
+    let len = r.u32()?;
+    if len > crate::MAX_IMPORT_NAME_BYTES || len > limits.max_string_len {
+        return Err(DecodeError::LimitExceeded {
+            what: "import-name length",
+        });
+    }
+    *total = total.saturating_add(u64::from(len));
+    if *total > limits.max_total_string_bytes {
+        return Err(DecodeError::LimitExceeded {
+            what: "total string bytes",
+        });
+    }
+    let b = r.take(len as usize)?;
+    std::str::from_utf8(b)
+        .map(ToString::to_string)
+        .map_err(|_| DecodeError::BadUtf8)
 }
 
 /// Reads a length-prefixed UTF-8 string, enforcing the per-string and aggregate string-byte limits
@@ -2198,6 +2398,19 @@ fn dec_instr(r: &mut Reader, acct: &mut GenAcct) -> Result<Instr, DecodeError> {
         op::FLOAT_ARITH => {
             let op = num_binop_from(r.u8()?)?;
             Instr::FloatArith {
+                op,
+                dst: r.reg()?,
+                a: r.reg()?,
+                b: r.reg()?,
+            }
+        }
+        op::INT_BITS => {
+            let b = r.u8()?;
+            let op = IntBitsOp::from_byte(b).ok_or(DecodeError::BadTag {
+                what: "integer bit operation",
+                value: b,
+            })?;
+            Instr::IntBits {
                 op,
                 dst: r.reg()?,
                 a: r.reg()?,
@@ -2739,6 +2952,12 @@ mod tests {
                 a: Reg(3),
                 b: Reg(3),
             },
+            Instr::IntBits {
+                op: IntBitsOp::Shr,
+                dst: Reg(2),
+                a: Reg(0),
+                b: Reg(1),
+            },
             Instr::NegInt {
                 dst: Reg(2),
                 a: Reg(2),
@@ -2843,6 +3062,81 @@ mod tests {
         let bytes = enc(&m);
         let back = decode(&bytes).expect("decodes");
         assert!(modules_eq(&m, &back), "round-trip must be identity");
+    }
+
+    /// Format 13: every `IntBits` sub-operation round-trips with its operands, and its layout is opcode 55, the
+    /// sub-operation byte and the three registers.
+    #[test]
+    fn int_bits_round_trips_every_operation() {
+        for op in IntBitsOp::ALL {
+            let mut m = BytecodeModule::new();
+            let mut f = FunctionChunk::new("f", 0);
+            f.num_registers = 3;
+            f.ret_ty = TypeExpr::Prim(PrimTy::Int);
+            f.code = vec![
+                Instr::IntBits {
+                    op,
+                    dst: Reg(2),
+                    a: Reg(0),
+                    b: Reg(1),
+                },
+                Instr::Return { src: Some(Reg(2)) },
+            ];
+            m.functions.push(f);
+            let bytes = enc(&m);
+            let back = decode(&bytes).expect("decodes");
+            assert!(
+                modules_eq(&m, &back),
+                "IntBits round-trip identity ({op:?})"
+            );
+            assert_eq!(op::INT_BITS, 55);
+        }
+    }
+
+    /// Format 13: a sub-operation byte outside `0..=5` is a controlled `BadTag`, and a truncated instruction is a
+    /// controlled end of input.
+    #[test]
+    fn int_bits_rejects_an_unknown_operation_and_truncation() {
+        let mut m = BytecodeModule::new();
+        let mut f = FunctionChunk::new("f", 0);
+        f.num_registers = 3;
+        f.ret_ty = TypeExpr::Prim(PrimTy::Int);
+        f.code = vec![Instr::IntBits {
+            op: IntBitsOp::UShr,
+            dst: Reg(2),
+            a: Reg(0),
+            b: Reg(1),
+        }];
+        m.functions.push(f);
+        let bytes = enc(&m);
+        let positions: Vec<usize> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, &x)| x == op::INT_BITS)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            positions.len(),
+            1,
+            "the opcode byte is unique in this module"
+        );
+        let pos = positions[0];
+        assert_eq!(bytes[pos + 1], IntBitsOp::UShr.to_byte());
+        for bad in [6u8, 7, 0x80, 0xFF] {
+            let mut b = bytes.clone();
+            b[pos + 1] = bad;
+            assert!(
+                matches!(
+                    decode(&b),
+                    Err(DecodeError::BadTag {
+                        what: "integer bit operation",
+                        ..
+                    })
+                ),
+                "sub-operation byte {bad}"
+            );
+        }
+        assert!(decode(&bytes[..pos + 2]).is_err());
     }
 
     #[test]
@@ -3148,15 +3442,16 @@ mod tests {
 
     #[test]
     fn fixture_empty_module_exact_bytes() {
-        // v7 header and section layout (unchanged since v5), hand-derived from the format (NOT the encoder):
-        // MAGIC + version(7) + n_consts(0) + n_typedefs(0) + n_closed(0) + n_funcs(0).
+        // v13 header and section layout, hand-derived from the format (NOT the encoder):
+        // MAGIC + version(13) + n_consts(0) + n_typedefs(0) + n_closed(0) + imports(0, 0) + n_funcs(0).
         let expected: &[u8] = &[
             0x50, 0x55, 0x52, 0x62, // "PURb"
-            0x0C,
-            0x00, // format version = 12 (u16 LE; v11 plus the typed map index write, opcode 54)
+            0x0D, 0x00, // format version = 13 (u16 LE; v12 plus the imports section)
             0x00, 0x00, 0x00, 0x00, // n_consts = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
+            0x00, 0x00, 0x00, 0x00, // n_native_imports = 0 (v13)
+            0x00, 0x00, 0x00, 0x00, // n_handle_imports = 0 (v13)
             0x00, 0x00, 0x00, 0x00, // n_funcs = 0
         ];
         let m = BytecodeModule::new();
@@ -3181,9 +3476,9 @@ mod tests {
         let expected: &[u8] = &[
             // header
             0x50, 0x55, 0x52, 0x62, // MAGIC
-            0x0C,
-            0x00, // version 12 (v8 layout; v9's open-upvalue forms; the collection key operation, opcode 52, the
-            // map match instruction, opcode 53, and the typed map index write, opcode 54)
+            0x0D,
+            0x00, // version 13 (v8 layout; v9's open-upvalue forms; the collection key operation, opcode 52, the
+            // map match instruction, opcode 53, the typed map index write, opcode 54, and the v13 imports section)
             // constant pool: count = 5
             0x05, 0x00, 0x00, 0x00, // const0 Int(1): tag 0 + i64 LE
             0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3195,6 +3490,8 @@ mod tests {
             0x04, // type-definition section: count = 0
             0x00, 0x00, 0x00, 0x00, // n_typedefs = 0
             0x00, 0x00, 0x00, 0x00, // n_closed = 0 (v5 closed type table)
+            0x00, 0x00, 0x00, 0x00, // n_native_imports = 0 (v13)
+            0x00, 0x00, 0x00, 0x00, // n_handle_imports = 0 (v13)
             // function table: count = 1
             0x01, 0x00, 0x00, 0x00, // fn name "f": len(1) + 'f'
             0x01, 0x00, 0x00, 0x00, 0x66, // arity = 1 (u16 LE)
@@ -3271,6 +3568,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(u32::MAX); // n_funcs
         assert_eq!(
             decode(&w.out).unwrap_err(),
@@ -3313,6 +3612,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(n_funcs);
         w
     }
@@ -3413,6 +3714,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -3442,6 +3745,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(u16::MAX); // arity: enormous
@@ -3461,6 +3766,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(0); // arity
@@ -3489,6 +3796,7 @@ mod tests {
                 ("x".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ("y".to_string(), TypeExpr::Prim(PrimTy::Int)),
             ],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         // A record with a composite-typed field: Line { from: Point } ⇒ closed App(Point=0, []).
         m.type_defs.push(TypeDef::Record {
@@ -3501,6 +3809,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Enum {
             name: "Status".to_string(),
@@ -3526,7 +3835,7 @@ mod tests {
         });
         let bytes = enc(&m);
         let back = decode(&bytes).expect("module with type-defs decodes");
-        assert_eq!(back.format_version, 12);
+        assert_eq!(back.format_version, 13);
         assert_eq!(back.type_defs, m.type_defs);
     }
 
@@ -3539,6 +3848,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Enum {
             name: "E".to_string(),
@@ -3613,13 +3923,13 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v11_are_rejected_only_v12_accepted() {
-        // The active pipeline accepts only v12: v1 through v11 headers are UnsupportedVersion (no dual runtime; an
+    fn v1_to_v12_are_rejected_only_v13_accepted() {
+        // The active pipeline accepts only v13: v1 through v12 headers are UnsupportedVersion (no dual runtime; an
         // older module is recompiled). v6 in particular is never reinterpreted (copied argument windows); v8 is not
-        // either (its captured `var`s are heap cells, v9's are open upvalues). Each later format adds opcodes, so v9
-        // (without opcode 52), v10 (without opcode 53) and v11 (without opcode 54) are rejected as well, and 13 stays
-        // unknown.
-        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, u16::MAX] {
+        // either (its captured `var`s are heap cells, v9's are open upvalues). Each later format adds opcodes or
+        // sections, so v9 (without opcode 52), v10 (without opcode 53), v11 (without opcode 54) and v12 (without the
+        // imports section, so its natives have no identity) are rejected as well, and 14 stays unknown.
+        for bad in [0u16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, u16::MAX] {
             let mut w = Writer::default();
             w.out.extend_from_slice(&MAGIC);
             w.u16(bad);
@@ -3630,7 +3940,7 @@ mod tests {
                 decode(&w.out).unwrap_err(),
                 DecodeError::UnsupportedVersion {
                     found: bad,
-                    expected: 12,
+                    expected: 13,
                 },
                 "version {bad} must be rejected"
             );
@@ -3650,6 +3960,143 @@ mod tests {
             decode(&w.out).unwrap_err(),
             DecodeError::BadTypeDefKind { kind: 9 }
         );
+    }
+
+    #[test]
+    fn unknown_type_def_kinds_after_the_record_with_flags_are_rejected() {
+        // Kinds 0..=3 are defined (3: a record whose fields carry flags, format v13); 4 and above are unknown.
+        for kind in [4u8, 5, 0x7F, 0x80, 0xFF] {
+            let mut w = Writer::default();
+            w.out.extend_from_slice(&MAGIC);
+            w.u16(BYTECODE_FORMAT_VERSION);
+            w.u32(0); // n_consts
+            w.u32(1); // n_typedefs = 1
+            w.u8(kind);
+            assert_eq!(
+                decode(&w.out).unwrap_err(),
+                DecodeError::BadTypeDefKind { kind }
+            );
+        }
+    }
+
+    /// A module whose only type definition is `R { a: Int, b: Int }` with the given visibility.
+    fn record_ab_module(visibility: FieldVisibility) -> BytecodeModule {
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "R".to_string(),
+            params: vec![],
+            fields: vec![
+                ("a".to_string(), TypeExpr::Prim(PrimTy::Int)),
+                ("b".to_string(), TypeExpr::Prim(PrimTy::Int)),
+            ],
+            visibility,
+        });
+        m
+    }
+
+    /// The bytes of [`record_ab_module`] with its type definition written by hand: `kind`, then, when `flags` is
+    /// given, one flags byte after each field's type. Built from the encoder's all-public bytes by replacing exactly
+    /// the type-definition bytes, so everything else is the encoder's.
+    fn record_ab_bytes(kind: u8, flags: Option<[u8; 2]>) -> Vec<u8> {
+        let base = enc(&record_ab_module(FieldVisibility::ALL_PUBLIC));
+        let mut td0 = Writer::default();
+        enc_type_def(
+            &mut td0,
+            &record_ab_module(FieldVisibility::ALL_PUBLIC).type_defs[0],
+        )
+        .unwrap();
+        let at = base
+            .windows(td0.out.len())
+            .position(|w| w == td0.out.as_slice())
+            .expect("the type definition occurs in the module");
+        let mut td = Writer::default();
+        td.u8(kind);
+        td.bytes(b"R", "name").unwrap();
+        td.u16(0); // no type parameters
+        td.u16(2); // two fields
+        for (k, f) in ["a", "b"].iter().enumerate() {
+            td.bytes(f.as_bytes(), "field name").unwrap();
+            enc_type_expr(&mut td, &TypeExpr::Prim(PrimTy::Int)).unwrap();
+            if let Some(fl) = flags {
+                td.u8(fl[k]);
+            }
+        }
+        let mut out = base[..at].to_vec();
+        out.extend_from_slice(&td.out);
+        out.extend_from_slice(&base[at + td0.out.len()..]);
+        out
+    }
+
+    #[test]
+    fn record_field_privacy_encoding_is_canonical() {
+        // A record without a private field is kind 0 with no flag bytes (the bytes every earlier record had); one with
+        // a private field is kind 3 with one flags byte per field. The hand-written layouts equal the encoder's.
+        let public = enc(&record_ab_module(FieldVisibility::ALL_PUBLIC));
+        assert_eq!(record_ab_bytes(0, None), public);
+        assert_eq!(
+            enc(&record_ab_module(FieldVisibility::from_private_flags([
+                false, false
+            ]))),
+            public
+        );
+        let b_private = FieldVisibility::from_private_flags([false, true]);
+        let bytes = enc(&record_ab_module(b_private.clone()));
+        assert_eq!(bytes, record_ab_bytes(3, Some([0, 1])));
+        assert_eq!(bytes.len(), public.len() + 2);
+        let back = decode(&bytes).expect("a record with a private field decodes");
+        assert_eq!(back.type_defs, record_ab_module(b_private).type_defs);
+        for (flags, private) in [([1u8, 0], [true, false]), ([1, 1], [true, true])] {
+            let back = decode(&record_ab_bytes(3, Some(flags))).expect("decodes");
+            let TypeDef::Record { visibility, .. } = &back.type_defs[0] else {
+                panic!("a record");
+            };
+            assert_eq!(*visibility, FieldVisibility::from_private_flags(private));
+            assert_eq!(enc(&back), record_ab_bytes(3, Some(flags)));
+        }
+    }
+
+    #[test]
+    fn record_field_flags_reject_reserved_bits_and_non_canonical_kind() {
+        for flags in [[2u8, 0], [0, 2], [3, 0], [0x80, 1], [1, 0xFE], [0xFF, 0xFF]] {
+            let bad = flags.iter().copied().find(|b| b & !1 != 0).unwrap();
+            assert_eq!(
+                decode(&record_ab_bytes(3, Some(flags))).unwrap_err(),
+                DecodeError::BadTag {
+                    what: "record field flags",
+                    value: bad,
+                },
+                "{flags:?}"
+            );
+        }
+        // Kind 3 with no private field is not the canonical encoding of any record.
+        assert_eq!(
+            decode(&record_ab_bytes(3, Some([0, 0]))).unwrap_err(),
+            DecodeError::BadTag {
+                what: "record field flags (kind 3 without a private field)",
+                value: 0,
+            }
+        );
+        // An input that ends where a flags byte is due is a truncation, for the first and for the last field.
+        for cut_at_field in [0usize, 1] {
+            let mut w = Writer::default();
+            w.out.extend_from_slice(&MAGIC);
+            w.u16(BYTECODE_FORMAT_VERSION);
+            w.u32(0); // n_consts
+            w.u32(1); // n_typedefs = 1
+            w.u8(3);
+            w.bytes(b"R", "name").unwrap();
+            w.u16(0);
+            w.u16(2);
+            for (k, f) in ["a", "b"].iter().enumerate() {
+                w.bytes(f.as_bytes(), "field name").unwrap();
+                enc_type_expr(&mut w, &TypeExpr::Prim(PrimTy::Int)).unwrap();
+                if k == cut_at_field {
+                    break;
+                }
+                w.u8(1);
+            }
+            assert_eq!(decode(&w.out).unwrap_err(), DecodeError::UnexpectedEof);
+        }
     }
 
     #[test]
@@ -3778,6 +4225,7 @@ mod tests {
                 name: format!("R{i}"),
                 params: vec![],
                 fields: vec![],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             });
         }
         let n_defs = m.type_defs.len() as u64;
@@ -3872,6 +4320,7 @@ mod tests {
             name: "Box".into(),
             params: vec![bound],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }];
         m.closed = (instances)
             .into_iter()
@@ -4130,6 +4579,8 @@ mod tests {
         w.u32(0); // n_consts
         w.u32(0); // n_typedefs
         w.u32(0); // n_closed (v5)
+        w.u32(0); // native imports (v13)
+        w.u32(0); // handle imports (v13)
         w.u32(1); // n_funcs
         w.bytes(b"f", "test").unwrap(); // name
         w.u16(3); // arity
@@ -4153,6 +4604,7 @@ mod tests {
                 name: "Rec".into(),
                 params: vec![],
                 fields: vec![("ab".into(), int_te()), ("c".into(), int_te())],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "E".into(),
@@ -4216,6 +4668,7 @@ mod tests {
                 name: "R".into(),
                 params: vec![],
                 fields: vec![("a".into(), int_te()), ("b".into(), int_te())],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "E".into(),
@@ -4276,11 +4729,13 @@ mod tests {
                 name: "R".into(),
                 params: vec![],
                 fields: vec![],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Record {
                 name: "Box".into(),
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), TypeExpr::Param(0))],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
         ];
         m.closed = (instances)
@@ -4468,6 +4923,7 @@ mod tests {
                 name: "Box".into(),
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), TypeExpr::Param(0))],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             }];
             m.closed = ((0..n)
                 .map(|i| InstanceEntry {

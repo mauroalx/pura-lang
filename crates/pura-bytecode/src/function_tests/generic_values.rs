@@ -321,6 +321,7 @@ fn closure_creation_edges_join_the_growth_check() {
         name: "Box".into(),
         params: vec![CapabilityBits::empty()],
         fields: vec![("v".into(), param(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     };
     let mut grow = generic(
         plain(
@@ -471,6 +472,7 @@ fn a_cell_of_an_open_element_type_is_not_function_free() {
                 name: "Box".into(),
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), param(0))],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             }],
             vec![],
             vec![plain("main", vec![], unit(), 1, vec![ret_unit()]), g],

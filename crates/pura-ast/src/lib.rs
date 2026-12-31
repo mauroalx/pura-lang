@@ -183,7 +183,8 @@ pub struct Program {
     pub items: Vec<Item>,
 }
 
-/// Visibility of a top-level declaration (A4): module-private unless marked `pub`.
+/// Visibility of a declaration: a top-level declaration or member is module-private unless marked `pub` (A4); a record
+/// field is public unless marked with the contextual `priv`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Visibility {
     Private,
@@ -258,6 +259,8 @@ pub struct RecordDecl {
     /// Generic type parameters (A1.3). Empty ⇒ non-generic record.
     pub generic_params: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
+    /// Member functions declared in the record body, after the fields, in source order.
+    pub members: Vec<MemberDecl>,
     pub span: Span,
 }
 
@@ -265,6 +268,9 @@ pub struct RecordDecl {
 pub struct FieldDecl {
     pub name: Ident,
     pub ty: TypeRef,
+    /// `Public` unless the field is declared with the contextual marker `priv`, which makes it private to the module
+    /// that declares the record: only that module may name the field or construct the record with a literal.
+    pub vis: Visibility,
     pub span: Span,
 }
 
@@ -279,7 +285,66 @@ pub struct EnumDecl {
     /// Generic type parameters (A1.3). Empty ⇒ non-generic enum.
     pub generic_params: Vec<GenericParam>,
     pub variants: Vec<VariantDecl>,
+    /// Member functions declared in the enum body, after the variants, in source order.
+    pub members: Vec<MemberDecl>,
     pub span: Span,
+}
+
+/// A member function declared in the body of a record or enum: a **method** when its first parameter is the receiver
+/// `self`, otherwise an **associated function** (called as `Type::name(…)`). Members can only be declared in the body
+/// of their type, so they always belong to the module that declares the type.
+///
+/// The parser makes the member an ordinary function declaration: the receiver becomes the first parameter, named
+/// `self` and typed as the owner type applied to its own type parameters (`self: Box<T>`), and the owner's type
+/// parameters (with their bounds) are prepended to the member's own type parameters. `owner_params` counts those
+/// prepended parameters.
+#[derive(Clone, Debug)]
+pub struct MemberDecl {
+    pub func: FuncDecl,
+    /// Whether the first parameter of `func` is the receiver `self`.
+    pub receiver: bool,
+    /// How many leading entries of `func.generic_params` are the owner's type parameters.
+    pub owner_params: usize,
+}
+
+/// The program-wide display name of a member function: `Type::member`.
+#[must_use]
+pub fn member_display_name(owner: &str, member: &str) -> String {
+    let mut s = String::with_capacity(owner.len().saturating_add(2).saturating_add(member.len()));
+    s.push_str(owner);
+    s.push_str("::");
+    s.push_str(member);
+    s
+}
+
+/// The type that declares a member function, as written in its declaration.
+#[derive(Clone, Copy, Debug)]
+pub struct MemberOwner<'a> {
+    /// The owner type's name.
+    pub name: &'a Ident,
+    pub member: &'a MemberDecl,
+}
+
+impl Program {
+    /// Every function declaration of the program in one canonical order: each top-level function at its position,
+    /// and the members of each record or enum, in source order, at the position of the type's declaration. Every
+    /// phase that numbers functions iterates this order, so the numbering agrees across phases by construction.
+    pub fn functions(&self) -> impl Iterator<Item = (&FuncDecl, Option<MemberOwner<'_>>)> {
+        self.items.iter().flat_map(|item| {
+            let (single, owner, members): (Option<&FuncDecl>, Option<&Ident>, &[MemberDecl]) =
+                match item {
+                    Item::Func(f) => (Some(f), None, &[]),
+                    Item::Record(r) => (None, Some(&r.name), &r.members),
+                    Item::Enum(e) => (None, Some(&e.name), &e.members),
+                    Item::Const(_) => (None, None, &[]),
+                };
+            single.map(|f| (f, None)).into_iter().chain(
+                members
+                    .iter()
+                    .map(move |m| (&m.func, owner.map(|name| MemberOwner { name, member: m }))),
+            )
+        })
+    }
 }
 
 /// One `Variant` or `Variant(T, U, …)` in an enum declaration. `payloads` is empty for a nullary variant.
@@ -493,6 +558,9 @@ pub enum Expr {
     Apply {
         id: NodeId,
         callee: Box<Expr>,
+        /// Explicit type arguments of a method call `recv.name::<T, …>(args)`: the method's own type parameters.
+        /// Empty for every other call (and for a method call that infers them).
+        type_args: Box<[TypeRef]>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -528,6 +596,9 @@ pub enum Expr {
         /// Turbofish type arguments `EnumName::<…>::Variant(args)` (A1.3). Empty ⇒ inferred / non-generic.
         type_args: Box<[TypeRef]>,
         variant: Box<Ident>,
+        /// Explicit type arguments of an associated-function call `Type::name::<T, …>(args)`: the function's own type
+        /// parameters. Empty for an enum constructor (a variant has no type parameters of its own).
+        member_type_args: Box<[TypeRef]>,
         args: Box<[Expr]>,
         span: Span,
     },
@@ -839,6 +910,8 @@ fn detach_else(s: &mut Stmt) -> Option<Box<ElseBranch>> {
 pub enum UnOp {
     Neg, // -
     Not, // !
+    /// `~` (bitwise complement of an `Int`).
+    BitNot,
 }
 
 impl UnOp {
@@ -847,6 +920,7 @@ impl UnOp {
         match self {
             UnOp::Neg => "-",
             UnOp::Not => "!",
+            UnOp::BitNot => "~",
         }
     }
 }
@@ -866,6 +940,18 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `&` (bitwise and of `Int`s).
+    BitAnd,
+    /// `|` (bitwise or of `Int`s).
+    BitOr,
+    /// `^` (bitwise exclusive or of `Int`s).
+    BitXor,
+    /// `<<` (left shift of an `Int`).
+    Shl,
+    /// `>>` (arithmetic right shift of an `Int`).
+    Shr,
+    /// `>>>` (logical right shift of an `Int`).
+    UShr,
 }
 
 impl BinOp {
@@ -885,6 +971,12 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+            BinOp::UShr => ">>>",
         }
     }
 }
@@ -1005,22 +1097,7 @@ fn type_args_sexpr(args: &[TypeRef]) -> String {
 
 fn item_sexpr(item: &Item, s: &mut String) {
     match item {
-        Item::Func(f) => {
-            s.push_str("(fn ");
-            s.push_str(&f.name.name);
-            s.push_str(&generics_sexpr(&f.generic_params));
-            s.push_str(" (params");
-            for p in &f.params {
-                s.push_str(&format!(" ({}:{})", p.name.name, p.ty.render()));
-            }
-            s.push(')');
-            if let Some(r) = &f.ret {
-                s.push_str(&format!(" (ret {})", r.render()));
-            }
-            s.push(' ');
-            block_sexpr(&f.body, s);
-            s.push(')');
-        }
+        Item::Func(f) => func_sexpr(f, s),
         Item::Const(c) => const_sexpr(c, s),
         Item::Record(r) => {
             s.push_str("(record ");
@@ -1028,9 +1105,16 @@ fn item_sexpr(item: &Item, s: &mut String) {
             s.push_str(&generics_sexpr(&r.generic_params));
             s.push_str(" (fields");
             for fd in &r.fields {
-                s.push_str(&format!(" ({}:{})", fd.name.name, fd.ty.render()));
+                let marker = if fd.vis == Visibility::Private {
+                    "priv "
+                } else {
+                    ""
+                };
+                s.push_str(&format!(" ({marker}{}:{})", fd.name.name, fd.ty.render()));
             }
-            s.push_str("))");
+            s.push(')');
+            members_sexpr(&r.members, s);
+            s.push(')');
         }
         Item::Enum(e) => {
             s.push_str("(enum ");
@@ -1044,8 +1128,41 @@ fn item_sexpr(item: &Item, s: &mut String) {
                 }
                 s.push(')');
             }
-            s.push_str("))");
+            s.push(')');
+            members_sexpr(&e.members, s);
+            s.push(')');
         }
+    }
+}
+
+fn func_sexpr(f: &FuncDecl, s: &mut String) {
+    s.push_str("(fn ");
+    s.push_str(&f.name.name);
+    s.push_str(&generics_sexpr(&f.generic_params));
+    s.push_str(" (params");
+    for p in &f.params {
+        s.push_str(&format!(" ({}:{})", p.name.name, p.ty.render()));
+    }
+    s.push(')');
+    if let Some(r) = &f.ret {
+        s.push_str(&format!(" (ret {})", r.render()));
+    }
+    s.push(' ');
+    block_sexpr(&f.body, s);
+    s.push(')');
+}
+
+/// S-expr form of a type's members; absent for a type without members, so older golden output is unchanged.
+fn members_sexpr(members: &[MemberDecl], s: &mut String) {
+    for m in members {
+        s.push_str(if m.func.vis == Visibility::Public {
+            " (pub-member "
+        } else {
+            " (member "
+        });
+        s.push_str(if m.receiver { "method " } else { "assoc " });
+        func_sexpr(&m.func, s);
+        s.push(')');
     }
 }
 
@@ -1288,9 +1405,15 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             expr_sexpr(index, s);
             s.push(')');
         }
-        Expr::Apply { callee, args, .. } => {
+        Expr::Apply {
+            callee,
+            type_args,
+            args,
+            ..
+        } => {
             s.push_str("(apply ");
             expr_sexpr(callee, s);
+            s.push_str(&type_args_sexpr(type_args));
             for a in args {
                 s.push(' ');
                 expr_sexpr(a, s);
@@ -1323,11 +1446,17 @@ fn expr_sexpr(e: &Expr, s: &mut String) {
             enum_name,
             type_args,
             variant,
+            member_type_args,
             args,
             ..
         } => {
             s.push_str(&format!("(enum-ctor {}::{}", enum_name.name, variant.name));
             s.push_str(&type_args_sexpr(type_args));
+            if !member_type_args.is_empty() {
+                s.push_str(" (member");
+                s.push_str(&type_args_sexpr(member_type_args));
+                s.push(')');
+            }
             for a in args {
                 s.push(' ');
                 expr_sexpr(a, s);
