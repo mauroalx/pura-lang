@@ -72,6 +72,8 @@ mod metering_tests;
 #[cfg(test)]
 mod move_region_tests;
 #[cfg(test)]
+mod native_shape_tests;
+#[cfg(test)]
 mod ownership_paths_tests;
 #[cfg(test)]
 mod prep_fault_tests;

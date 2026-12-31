@@ -41,7 +41,7 @@ fn tally_get(fused: bool, kb: &KeyBudget, m: &Meter<'_>) {
 /// The bytes of an `Option` result object: `Some(x)` holds one value (`None`, none).
 const OPTION_BYTES: u64 = std::mem::size_of::<Value>() as u64;
 
-fn fail(e: CollError) -> NativeFailure {
+pub(super) fn fail(e: CollError) -> NativeFailure {
     match e {
         CollError::StepBudget => NativeFailure::StepBudget,
         CollError::KeyWork => NativeFailure::KeyWork,
@@ -180,7 +180,7 @@ const _: () = {
 // What a member's implementation assumes about its call is what the catalog declares for its native: the argument
 // count, and an inline `Bool` or `Unit` result. A catalog signature that disagrees does not compile.
 const _: () = {
-    use pura_natives::{Arity, Leaf, Pat, Signature};
+    use pura_natives::{Arity, CallForm, Leaf, Shape};
     let mut c = 0u8;
     while c < Member::COUNT {
         let Some(m) = Member::from_code(c) else {
@@ -190,12 +190,14 @@ const _: () = {
             Arity::Exactly(n) => assert!(n == m.arity() && (n == 1 || n == 2)),
             Arity::AtLeast(_) => panic!("a member has a fixed arity"),
         }
-        let Signature::Generic { ret, .. } = m.native().signature() else {
-            panic!("a member's native is generic");
-        };
-        match (ret, m.result()) {
-            (Pat::Leaf(Leaf::Bool), pura_bytecode::ValTy::Bool)
-            | (Pat::Leaf(Leaf::Unit), pura_bytecode::ValTy::Unit) => {}
+        let sig = m.native().signature();
+        assert!(
+            matches!(sig.call_form(), CallForm::Typed),
+            "a member's native is called with the typed call"
+        );
+        match (sig.ret, m.result()) {
+            (Shape::Leaf(Leaf::Bool), pura_bytecode::ValTy::Bool)
+            | (Shape::Leaf(Leaf::Unit), pura_bytecode::ValTy::Unit) => {}
             _ => panic!("a member's result is the catalog's"),
         }
         c += 1;

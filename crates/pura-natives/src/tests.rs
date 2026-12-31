@@ -34,6 +34,7 @@ const RESOURCES: [&str; 9] = [
     "test_lock_opt",
     "test_touch",
 ];
+const SHAPES: [&str; 3] = ["test_split", "test_lookup", "test_half"];
 const COLLECTIONS: [&str; 20] = [
     "List.push",
     "List.remove",
@@ -72,7 +73,7 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
     assert_eq!(names(Catalog::STANDARD), LANGUAGE.to_vec());
     assert_eq!(
         names(Catalog::CONFORMANCE),
-        concat(&[&LANGUAGE, &RESOURCES])
+        concat(&[&LANGUAGE, &RESOURCES, &SHAPES])
     );
     assert_eq!(
         names(Catalog::EMPTY.with_collections()),
@@ -88,9 +89,9 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
     );
     assert_eq!(
         names(Catalog::CONFORMANCE.with_collections()),
-        concat(&[&LANGUAGE, &RESOURCES, &COLLECTIONS])
+        concat(&[&LANGUAGE, &RESOURCES, &SHAPES, &COLLECTIONS])
     );
-    assert_eq!(Native::COUNT, 35);
+    assert_eq!(Native::COUNT, 38);
     assert_eq!(
         Catalog::language(false),
         Catalog::STANDARD.with_collections()
@@ -106,7 +107,7 @@ fn each_catalog_has_exactly_its_natives_in_index_order() {
 #[test]
 fn the_catalogs_have_distinct_lengths() {
     let lens: Vec<usize> = CATALOGS.iter().map(|c| c.len()).collect();
-    assert_eq!(lens, vec![0, 1, 6, 15, 20, 21, 26, 35]);
+    assert_eq!(lens, vec![0, 1, 6, 18, 20, 21, 26, 38]);
     for (i, a) in CATALOGS.iter().enumerate() {
         assert_eq!(a.is_empty(), a.natives().next().is_none());
         for b in &CATALOGS[i + 1..] {
@@ -152,9 +153,12 @@ fn the_indices_of_the_language_catalogs_are_the_established_ones() {
     assert_eq!(standard.index_of(Native::SetClone), Some(25));
     assert_eq!(conformance.index_of(Native::TestOpen), Some(6));
     assert_eq!(conformance.index_of(Native::TestTouch), Some(14));
-    assert_eq!(conformance.index_of(Native::ListPush), Some(15));
-    assert_eq!(conformance.index_of(Native::SetFrom), Some(31));
-    assert_eq!(conformance.index_of(Native::SetClone), Some(34));
+    assert_eq!(conformance.index_of(Native::TestSplit), Some(15));
+    assert_eq!(conformance.index_of(Native::TestHalf), Some(17));
+    assert_eq!(conformance.index_of(Native::ListPush), Some(18));
+    assert_eq!(conformance.index_of(Native::SetFrom), Some(34));
+    assert_eq!(conformance.index_of(Native::SetClone), Some(37));
+    assert_eq!(standard.index_of(Native::TestSplit), None);
     assert_eq!(Catalog::STANDARD.index_of(Native::ListPush), None);
     assert_eq!(
         Catalog::PRINT.with_collections().index_of(Native::ListPush),
@@ -203,7 +207,7 @@ fn free_functions_resolve_by_name_only_in_a_catalog_that_has_them() {
     assert_eq!(all.function(""), None);
     assert_eq!(all.function("Print"), None);
     let functions: Vec<&str> = all.functions().map(Native::name).collect();
-    assert_eq!(functions, concat(&[&LANGUAGE, &RESOURCES]));
+    assert_eq!(functions, concat(&[&LANGUAGE, &RESOURCES, &SHAPES]));
 }
 
 #[test]
@@ -319,13 +323,13 @@ fn the_handle_types_belong_to_the_conformance_catalogs_only() {
     );
 }
 
-/// The leaf class is claimed for exactly the `Error` natives and the collection natives; `print` and the resource
+/// The leaf class is claimed for exactly the `Error` natives, the collection natives and the test shape natives; `print` and the resource
 /// natives call out to the embedder's output sink or to the resource table.
 #[test]
 fn the_leaf_class_is_claimed_for_exactly_the_error_and_collection_natives() {
     for n in Native::ALL {
         let expected = match n.def().group {
-            Group::Errors | Group::Collections => Class::Leaf,
+            Group::Errors | Group::Collections | Group::TestShapes => Class::Leaf,
             Group::Output | Group::TestResources => Class::Unclassified,
         };
         assert_eq!(n.class(), expected, "{n:?}");
@@ -373,4 +377,135 @@ fn natives_of_one_shape_are_told_apart_by_key_only() {
     same(Native::SetInsert, Native::SetRemove);
     same(Native::SetRemove, Native::SetContains);
     same(Native::ErrorSecondaryCount, Native::ErrorOmittedCount);
+}
+
+/// The call form follows from the signature alone: plain for leaf parameters and a leaf, `Option<leaf>` or
+/// `Result<leaf, Error>` result without type parameters; typed for any composite or generic signature.
+#[test]
+fn the_call_form_follows_from_the_signature() {
+    for n in [
+        Native::Print,
+        Native::Error,
+        Native::ErrorSecondary,
+        Native::TestOpen,
+        Native::TestOpenOpt,
+        Native::TestClose,
+        Native::TestHalf,
+    ] {
+        assert_eq!(n.signature().call_form(), CallForm::Plain, "{n:?}");
+    }
+    for n in [
+        Native::TestSplit,
+        Native::TestLookup,
+        Native::ListPush,
+        Native::MapGet,
+        Native::SetFrom,
+    ] {
+        assert_eq!(n.signature().call_form(), CallForm::Typed, "{n:?}");
+    }
+    // The composite signatures, spelled out independently of the table.
+    const STR: Shape = Shape::Leaf(Leaf::Str);
+    const ERROR: Shape = Shape::Leaf(Leaf::Error);
+    const OPT: Shape = Shape::Option(&STR);
+    assert_eq!(
+        *Native::TestSplit.signature(),
+        Signature {
+            tparams: &[],
+            params: &[STR],
+            rest: None,
+            ret: Shape::Coll(Coll::List, &[STR]),
+        }
+    );
+    assert_eq!(
+        *Native::TestLookup.signature(),
+        Signature {
+            tparams: &[],
+            params: &[STR, STR],
+            rest: None,
+            ret: Shape::Result(&OPT, &ERROR),
+        }
+    );
+    assert_eq!(
+        Native::TestHalf.signature().params,
+        &[Shape::Leaf(Leaf::Float)]
+    );
+    // Plain results: a leaf, `Option<leaf>`, `Result<leaf, leaf>`; nothing nested.
+    assert!(STR.is_plain_result());
+    assert!(OPT.is_plain_result());
+    assert!(!Shape::Result(&OPT, &ERROR).is_plain_result());
+    assert!(!Shape::Coll(Coll::List, &[STR]).is_plain_result());
+    assert!(!Shape::Param(0).is_plain_result());
+}
+
+/// The shape rules the build-time assertions apply, on shapes that are not in the table.
+#[test]
+fn malformed_shapes_are_refused_by_the_table_rules() {
+    const STR: Shape = Shape::Leaf(Leaf::Str);
+    const INT: Shape = Shape::Leaf(Leaf::Int);
+    const ERROR: Shape = Shape::Leaf(Leaf::Error);
+    const FILE: Shape = Shape::Leaf(Leaf::Handle(HandleType::TestFile));
+    let ok = |s: &Shape, tparams: usize, ret: bool, plain: bool, g: Group| {
+        shape_ok(s, tparams, ret, plain, g, 0)
+    };
+    // `Result` whose error is not the prelude `Error`.
+    assert!(!ok(
+        &Shape::Result(&STR, &INT),
+        0,
+        true,
+        false,
+        Group::TestShapes
+    ));
+    assert!(ok(
+        &Shape::Result(&STR, &ERROR),
+        0,
+        true,
+        false,
+        Group::TestShapes
+    ));
+    // `Option`/`Result` in a parameter.
+    assert!(!ok(
+        &Shape::Option(&STR),
+        0,
+        false,
+        false,
+        Group::TestShapes
+    ));
+    assert!(!ok(
+        &Shape::Result(&STR, &ERROR),
+        0,
+        false,
+        false,
+        Group::TestShapes
+    ));
+    // A type parameter out of range, and in range.
+    assert!(!ok(&Shape::Param(1), 1, false, false, Group::Collections));
+    assert!(ok(&Shape::Param(0), 1, false, false, Group::Collections));
+    // A collection with the wrong number of arguments.
+    assert!(!ok(
+        &Shape::Coll(Coll::Map, &[STR]),
+        0,
+        true,
+        false,
+        Group::TestShapes
+    ));
+    // A handle in a typed signature, or of another group.
+    assert!(!ok(
+        &Shape::Coll(Coll::List, &[FILE]),
+        0,
+        true,
+        false,
+        Group::TestResources
+    ));
+    assert!(ok(&FILE, 0, true, true, Group::TestResources));
+    assert!(!ok(&FILE, 0, true, true, Group::TestShapes));
+    // Nesting: depth 4 accepted, depth 5 refused.
+    const L1: Shape = Shape::Coll(Coll::List, &[STR]);
+    const L2: Shape = Shape::Coll(Coll::List, &[L1]);
+    const L3: Shape = Shape::Coll(Coll::List, &[L2]);
+    const L4: Shape = Shape::Coll(Coll::List, &[L3]);
+    const L5: Shape = Shape::Coll(Coll::List, &[L4]);
+    assert!(ok(&L3, 0, true, false, Group::TestShapes));
+    assert!(ok(&Shape::Option(&L3), 0, true, false, Group::TestShapes));
+    assert!(!ok(&L5, 0, true, false, Group::TestShapes));
+    assert!(!ok(&Shape::Option(&L4), 0, true, false, Group::TestShapes));
 }

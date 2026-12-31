@@ -9,9 +9,13 @@ use pura_bytecode::{ClosedArg, ClosedEntry, PrimTy, TypeDef};
 
 use super::NativeFailure;
 
+mod build;
 mod coll;
 use crate::limits::Limits;
 use crate::resources::{ErrorObj, Handle, HandleFault, HandleTable, Reservation};
+pub(crate) use build::Out;
+#[cfg(test)]
+pub(crate) use build::MAX_BUILD_DEPTH;
 #[cfg(test)]
 pub(crate) use coll::get_tally_take;
 pub(crate) use coll::Kind as CollKind;
@@ -444,6 +448,9 @@ impl<'c, 'a> LeafCtx<'c, 'a> {
     }
     pub(crate) fn new_error_obj(&mut self, e: Rc<ErrorObj>) -> Result<Value, NativeFailure> {
         self.0.new_error_obj(e)
+    }
+    pub(crate) fn build(&mut self, out: Out) -> Result<Value, NativeFailure> {
+        self.0.build(out)
     }
     pub(super) fn wrap(
         &mut self,

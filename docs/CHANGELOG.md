@@ -61,6 +61,15 @@
   it does not authenticate a module.
 - The error of a `Result` returned by a catalog native is the prelude `Error` (now checked when the catalog is built;
   no native changes).
+- Native signatures are written in one compositional vocabulary: leaves (now including `Float`), type parameters,
+  collections over shapes, and the prelude `Option`/`Result` over shapes in the result. A signature whose result is
+  composite (for example `List<String>` or `Result<Option<String>, Error>`) is called with the typed native call, whose
+  declared result type the verifier checks; the verifier's parametric patterns gain the intrinsic `Result` and the
+  `Error` leaf. A native builds a composite result by typed construction against the declared type: a result of the
+  wrong shape at any level is refused as an integrity failure before it exists, with everything built for it released.
+  The conformance catalog gains three test-only natives that exercise these forms (`test_split`, `test_lookup`,
+  `test_half`), so the conformance catalog's collection natives move three indices up; the language catalog is
+  unchanged. Contract versions are now part of the frozen catalog text, so changing one is an explicit change.
 
 ### Changed (bytecode format, EXPERIMENTAL)
 

@@ -29,7 +29,7 @@ use pura_ast::{
     Pattern, Program, Stmt, UnOp,
 };
 use pura_diagnostics::{Category, Diagnostic, Diagnostics, DEFAULT_DIAGNOSTIC_BUDGET};
-use pura_natives::{Bound, Catalog, HandleType, Leaf, Native, Ret, Signature};
+use pura_natives::{Bound, Catalog, HandleType, Leaf, Native, Shape};
 use pura_span::{SourceFile, Span};
 
 /// Alpha identity foundations (A1.0-F01): nominal-type and generic-instantiation identity plus a
@@ -932,15 +932,38 @@ pub struct FuncInfo {
     pub decl_span: Span,
 }
 
-/// A free native of the active catalog as the analyser types it: its identity and its plain signature, taken from
-/// the catalog when it is registered.
+/// A free native of the active catalog as the analyser types it: its identity and its signature, taken from the
+/// catalog when it is registered. A free native has no type parameter (the catalog is built only if that holds), so
+/// every shape is closed.
 #[derive(Clone, Copy)]
 struct FreeNative {
     id: NativeId,
-    params: &'static [Leaf],
+    params: &'static [Shape],
     /// The bound of the arguments after the declared ones, when the native is variadic.
     rest: Option<Bound>,
-    ret: Ret,
+    ret: Shape,
+}
+
+/// Whether `s` names a type parameter.
+fn shape_has_param(s: &Shape) -> bool {
+    match s {
+        Shape::Leaf(_) => false,
+        Shape::Param(_) => true,
+        Shape::Coll(_, args) => args.iter().any(shape_has_param),
+        Shape::Option(a) => shape_has_param(a),
+        Shape::Result(a, b) => shape_has_param(a) || shape_has_param(b),
+    }
+}
+
+/// Whether some leaf of `s` satisfies `f`.
+fn shape_any(s: &Shape, f: &dyn Fn(&Leaf) -> bool) -> bool {
+    match s {
+        Shape::Leaf(l) => f(l),
+        Shape::Param(_) => false,
+        Shape::Coll(_, args) => args.iter().any(|a| shape_any(a, f)),
+        Shape::Option(a) => shape_any(a, f),
+        Shape::Result(a, b) => shape_any(a, f) || shape_any(b, f),
+    }
 }
 
 /// A resolved native function identity (the VM host holds the implementation).
@@ -1964,37 +1987,34 @@ impl Analyzer {
     /// Registers the active native catalog (chosen by the analysis options) and its free natives by name, each with
     /// its index in the catalog. Replaces any previous registration.
     ///
-    /// A free native is registered only when the analyser can type it: its signature is plain and every handle type
-    /// it names belongs to the catalog. Any other free native stays unknown to programs (a call of it is an unknown
-    /// function), never typed loosely.
+    /// A free native is registered only when the analyser can type it: it has no type parameter, no shape names a
+    /// type parameter, and every handle type it names belongs to the catalog. Any other free native stays unknown to
+    /// programs (a call of it is an unknown function), never typed loosely.
     fn register_natives(&mut self) {
         self.catalog = Catalog::language(self.options.conformance_catalog);
         self.model.catalog = self.catalog;
         self.native_ids.clear();
         for native in self.catalog.functions() {
-            let (Some(index), Signature::Plain { params, rest, ret }) =
-                (self.catalog.index_of(native), native.signature())
-            else {
+            let Some(index) = self.catalog.index_of(native) else {
                 continue;
             };
-            let known = |l: &Leaf| match l {
-                Leaf::Handle(h) => self.catalog.handle_id(*h).is_some(),
-                _ => true,
+            let sig = native.signature();
+            let unknown = |s: &Shape| {
+                shape_any(s, &|l| match l {
+                    Leaf::Handle(h) => self.catalog.handle_id(*h).is_none(),
+                    _ => false,
+                }) || shape_has_param(s)
             };
-            let ret_known = match ret {
-                Ret::Val(a) | Ret::Option(a) => known(a),
-                Ret::Result(a, b) => known(a) && known(b),
-            };
-            if !params.iter().all(known) || !ret_known {
+            if !sig.tparams.is_empty() || sig.params.iter().any(unknown) || unknown(&sig.ret) {
                 continue;
             }
             self.native_ids.insert(
                 native.name(),
                 FreeNative {
                     id: NativeId(index),
-                    params,
-                    rest: *rest,
-                    ret: *ret,
+                    params: sig.params,
+                    rest: sig.rest,
+                    ret: sig.ret,
                 },
             );
         }
@@ -2015,6 +2035,7 @@ impl Analyzer {
     fn native_leaf_ty(&self, leaf: Leaf) -> Ty {
         match leaf {
             Leaf::Int => Ty::Int,
+            Leaf::Float => Ty::Float,
             Leaf::Bool => Ty::Bool,
             Leaf::Str => Ty::Str,
             Leaf::Unit => Ty::Unit,
@@ -2033,17 +2054,33 @@ impl Analyzer {
         })
     }
 
-    /// The semantic return type of a native call: a leaf, or the prelude `Option`/`Result` instance (interned, so it
-    /// is emitted). When the program shadows the needed prelude enum the native cannot be used: reported at `span`.
-    fn native_ret_ty(&mut self, name: &str, ret: Ret, span: Span) -> Ty {
-        let (enum_name, args) = match ret {
-            Ret::Val(l) => return self.native_leaf_ty(l),
-            Ret::Option(a) => ("Option", vec![self.native_leaf_ty(a)]),
-            Ret::Result(a, b) => (
+    /// The semantic type of a closed shape of a free native's signature: a leaf, a collection type (interned), or the
+    /// prelude `Option`/`Result` instance (interned, so it is emitted). When the program shadows the needed prelude
+    /// enum the native cannot be used: reported at `span`. A type parameter never reaches here (a free native has none,
+    /// see [`Analyzer::register_natives`]); it is the error type.
+    fn native_shape_ty(&mut self, name: &str, shape: &Shape, span: Span) -> Ty {
+        let (enum_name, args) = match shape {
+            Shape::Leaf(l) => return self.native_leaf_ty(*l),
+            Shape::Param(_) => return Ty::Error,
+            Shape::Coll(c, args) => {
+                let mut tys = Vec::with_capacity(args.len());
+                for a in *args {
+                    tys.push(self.native_shape_ty(name, a, span));
+                }
+                return self.native_coll_ty(*c, tys, span);
+            }
+            Shape::Option(a) => ("Option", vec![self.native_shape_ty(name, a, span)]),
+            Shape::Result(a, b) => (
                 "Result",
-                vec![self.native_leaf_ty(a), self.native_leaf_ty(b)],
+                vec![
+                    self.native_shape_ty(name, a, span),
+                    self.native_shape_ty(name, b, span),
+                ],
             ),
         };
+        if args.contains(&Ty::Error) {
+            return Ty::Error;
+        }
         let Some(g) = self.prelude_geid(enum_name) else {
             self.error(
                 codes::NOT_CALLABLE,
@@ -6463,15 +6500,14 @@ impl Analyzer {
         let Some(Callable::Native(nid)) = self.model.calls.get(id) else {
             return None;
         };
-        let Signature::Plain { ret, .. } = self.model.native(*nid)?.native.signature() else {
-            return None;
+        let ret = self.model.native(*nid)?.native.signature().ret;
+        let h = match (ret, tried) {
+            (Shape::Leaf(Leaf::Handle(h)), false) => h,
+            (Shape::Result(Shape::Leaf(Leaf::Handle(h)), Shape::Leaf(Leaf::Error)), true)
+            | (Shape::Option(Shape::Leaf(Leaf::Handle(h))), true) => *h,
+            _ => return None,
         };
-        match (*ret, tried) {
-            (Ret::Val(Leaf::Handle(h)), false)
-            | (Ret::Result(Leaf::Handle(h), Leaf::Error), true)
-            | (Ret::Option(Leaf::Handle(h)), true) => self.catalog.handle_id(h),
-            _ => None,
-        }
+        self.catalog.handle_id(h)
     }
 
     /// Checks a `using` statement (A3). The initializer must acquire a resource ([`Analyzer::acquisition_of`];
@@ -9088,7 +9124,7 @@ impl Analyzer {
                 self.native_def(&callee.name).map_or_else(Vec::new, |d| {
                     d.params
                         .iter()
-                        .map(|l| matches!(l, Leaf::Handle(_)))
+                        .map(|l| matches!(l, Shape::Leaf(Leaf::Handle(_))))
                         .collect()
                 })
             } else {
@@ -9224,12 +9260,8 @@ impl Analyzer {
             return Ty::Error;
         }
         if let Some(sig) = self.native_def(&callee.name) {
-            let uses_error = |l: &Leaf| *l == Leaf::Error;
-            let ret_uses_error = match sig.ret {
-                Ret::Val(a) | Ret::Option(a) => uses_error(&a),
-                Ret::Result(a, b) => uses_error(&a) || uses_error(&b),
-            };
-            if self.error_shadowed && (sig.params.iter().any(uses_error) || ret_uses_error) {
+            let uses_error = |s: &Shape| shape_any(s, &|l| *l == Leaf::Error);
+            if self.error_shadowed && (sig.params.iter().any(uses_error) || uses_error(&sig.ret)) {
                 self.error(
                     codes::NOT_CALLABLE,
                     format!(
@@ -9244,7 +9276,7 @@ impl Analyzer {
             let nid = sig.id;
             self.model.calls.insert(call_id, Callable::Native(nid));
             self.model.calls.insert(callee.id, Callable::Native(nid));
-            return self.native_ret_ty(&callee.name, sig.ret, callee.span);
+            return self.native_shape_ty(&callee.name, &sig.ret, callee.span);
         }
         if !self.name_failure(&callee.name, callee.span, Ns::Value) {
             self.error(
@@ -9442,8 +9474,8 @@ impl Analyzer {
             );
             return;
         }
-        for (i, leaf) in sig.params.iter().enumerate() {
-            let expected = &self.native_leaf_ty(*leaf);
+        for (i, shape) in sig.params.iter().enumerate() {
+            let expected = &self.native_shape_ty(name, shape, args[i].span());
             let got = arg_tys[i];
             if *expected != Ty::Error && got != Ty::Error && *expected != got {
                 self.error(

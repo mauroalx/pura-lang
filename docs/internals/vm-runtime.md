@@ -379,6 +379,33 @@ with at most four arguments, the argument window is **lent** instead of duplicat
 would make, the values are moved out of the registers and moved back after the call, on success and on failure alike,
 with no reference-count change and no allocation. Wider windows and other natives get duplicated arguments.
 
+**Native signatures.** A catalog signature is written in one compositional vocabulary (`pura_natives::Shape`): leaves
+(`Int`, `Float`, `Bool`, `String`, `Unit`, the prelude `Error`, a catalog handle type), type parameters, collections
+over shapes, and — in the result only — the prelude `Option` and `Result` over shapes (the error of a `Result` is
+always `Error`). There is no shape for "any value" and none for a function, so a native can never receive or return a
+function value. The call form follows from the signature: leaf parameters with a leaf, `Option<leaf>` or
+`Result<leaf, Error>` result and no type parameter use the ordinary `CallNative` (resolved against the module's
+intrinsic instance); anything else — a collection result, a nested `Option`/`Result`, a generic member — uses
+`CallNativeT`, whose declared result type the verifier checks against the signature. Build-time assertions in the
+catalog crate refuse an ill-formed signature (parameter out of range, wrong collection arity, `Option`/`Result` in a
+parameter, a `Result` whose error is not `Error`, a handle in a typed signature, nesting deeper than 4). The
+conformance catalog carries test-only natives that demonstrate the composite forms (`test_split: String ->
+List<String>`, `test_lookup: (String, String) -> Result<Option<String>, Error>`, `test_half: Float -> Float`); they
+are not in the language catalog `pura run` uses.
+
+**Typed construction of results.** A native whose result is composite describes it as a tree of plain Rust data
+(`Out`: scalars, strings, a new `Error`, lists, `None`/`Some`/`Ok`/`Err`) and the context builds the value against
+the call's declared return type, node by node: a list where the declared type is a `List` (each element built against
+its element type), a variant of the intrinsic `Option`/`Result` where the declared type is that instance (its payload
+built against the instantiated payload type), a string where it is `String`, and so on. The tree names no type, and
+it cannot carry an existing heap value, handle or function, so a native cannot choose what it is checked against or
+smuggle a value of another type into a position. A tree whose shape differs from the declared type at any level is
+refused with `NativeReturnContract` (an integrity failure) before the value exists; everything built for it so far is
+released. Work is charged before the first object exists (one unit per node), each list's storage is admitted for
+its exact length before its elements are built, and the recursion follows the declared type (whose nesting the
+verifier bounds) and is also refused beyond 64 levels. The tree itself is built by the native in ordinary Rust memory
+before the context charges for it (see the known limitations).
+
 **Native-call context.** The context holds only borrows and plain values (`needs_drop` is false, asserted at compile
 time), so building and leaving it runs no drop code; a disposer call lends the released resource slot it owns
 instead of moving it into the context.

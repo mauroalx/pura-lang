@@ -113,7 +113,7 @@ fn the_conformance_catalog_extends_the_language_catalog() {
     let lang: Vec<Native> = Catalog::STANDARD.natives().collect();
     let conf: Vec<Native> = Catalog::CONFORMANCE.natives().collect();
     assert_eq!(lang.len(), 6);
-    assert_eq!(conf.len(), 15);
+    assert_eq!(conf.len(), 18);
     assert_eq!(&conf[..lang.len()], &lang[..]);
     let names: Vec<&str> = lang.iter().map(|n| n.name()).collect();
     assert_eq!(

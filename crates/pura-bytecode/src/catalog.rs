@@ -3,7 +3,7 @@
 //! catalog's vocabulary into the verifier's (`NativeSig`, `ParamSig`, `HandleTypeSig`), native by native, in the
 //! catalog's index order.
 
-use pura_natives::{Arity, Bound, Catalog, Coll, HandleType, Leaf, Native, Pat, Ret, Signature};
+use pura_natives::{Arity, Bound, CallForm, Catalog, Coll, HandleType, Leaf, Native, Shape};
 
 use crate::verify::{
     HandleTypeSig, NTy, NativeArity, NativeRegistry, NativeRet, NativeSig, ParamSig, ValTy,
@@ -40,6 +40,7 @@ fn handle_id(catalog: Catalog, h: HandleType) -> u16 {
 fn leaf(catalog: Catalog, l: Leaf) -> ValTy {
     match l {
         Leaf::Int => ValTy::Int,
+        Leaf::Float => ValTy::Float,
         Leaf::Bool => ValTy::Bool,
         Leaf::Str => ValTy::Str,
         Leaf::Unit => ValTy::Unit,
@@ -48,15 +49,29 @@ fn leaf(catalog: Catalog, l: Leaf) -> ValTy {
     }
 }
 
-fn pattern(catalog: Catalog, p: &Pat) -> NTy {
+fn pattern(catalog: Catalog, p: &Shape) -> NTy {
     match p {
-        Pat::Leaf(l) => NTy::Leaf(leaf(catalog, *l)),
-        Pat::Param(i) => NTy::TParam(*i),
-        Pat::Coll(c, args) => {
+        Shape::Leaf(l) => NTy::Leaf(leaf(catalog, *l)),
+        Shape::Param(i) => NTy::TParam(*i),
+        Shape::Coll(c, args) => {
             NTy::Coll(ctor(*c), args.iter().map(|a| pattern(catalog, a)).collect())
         }
-        Pat::Option(a) => NTy::Option(Box::new(pattern(catalog, a))),
+        Shape::Option(a) => NTy::Option(Box::new(pattern(catalog, a))),
+        Shape::Result(a, b) => {
+            NTy::Result(Box::new(pattern(catalog, a)), Box::new(pattern(catalog, b)))
+        }
     }
+}
+
+/// The leaf of a plain native's shape (plain signatures have leaf parameters and a plain result).
+///
+/// # Panics
+/// Never for a plain catalog native: [`CallForm::Plain`] holds only for such signatures.
+fn plain_leaf(catalog: Catalog, s: &Shape) -> ValTy {
+    leaf(
+        catalog,
+        s.leaf().expect("a plain signature is made of leaves"),
+    )
 }
 
 fn arity(native: Native) -> NativeArity {
@@ -76,44 +91,37 @@ impl NativeRegistry {
         let mut params = Vec::with_capacity(n);
         let mut param_sigs = Vec::with_capacity(n);
         for native in catalog.natives() {
-            match native.signature() {
-                Signature::Plain {
-                    params: ps,
-                    rest,
-                    ret,
-                } => {
+            let sig = native.signature();
+            match sig.call_form() {
+                CallForm::Plain => {
                     sigs.push(NativeSig {
                         arity: arity(native),
-                        ret: match *ret {
-                            Ret::Val(a) => NativeRet::Val(leaf(catalog, a)),
-                            Ret::Option(a) => NativeRet::Option(leaf(catalog, a)),
-                            Ret::Result(a, b) => {
-                                NativeRet::Result(leaf(catalog, a), leaf(catalog, b))
+                        ret: match &sig.ret {
+                            Shape::Option(a) => NativeRet::Option(plain_leaf(catalog, a)),
+                            Shape::Result(a, b) => {
+                                NativeRet::Result(plain_leaf(catalog, a), plain_leaf(catalog, b))
                             }
+                            r => NativeRet::Val(plain_leaf(catalog, r)),
                         },
                         // An argument of an abstract (generic) static type must statically have the bound.
-                        arg_caps: rest.map_or(CapabilityBits::empty(), caps),
+                        arg_caps: sig.rest.map_or(CapabilityBits::empty(), caps),
                     });
-                    params.push(ps.iter().map(|l| leaf(catalog, *l)).collect());
+                    params.push(sig.params.iter().map(|l| plain_leaf(catalog, l)).collect());
                     param_sigs.push(None);
                 }
-                Signature::Generic {
-                    tparams,
-                    params: ps,
-                    ret,
-                } => {
+                CallForm::Typed => {
                     sigs.push(NativeSig {
                         arity: arity(native),
                         // The result is the call site's declared type; this leaf is never used (an ordinary call
-                        // of a generic native is rejected).
+                        // of a typed native is rejected).
                         ret: NativeRet::Val(ValTy::Unit),
                         arg_caps: CapabilityBits::empty(),
                     });
                     params.push(Vec::new());
                     param_sigs.push(Some(ParamSig {
-                        tparams: tparams.iter().map(|b| caps(*b)).collect(),
-                        params: ps.iter().map(|p| pattern(catalog, p)).collect(),
-                        ret: pattern(catalog, ret),
+                        tparams: sig.tparams.iter().map(|b| caps(*b)).collect(),
+                        params: sig.params.iter().map(|p| pattern(catalog, p)).collect(),
+                        ret: pattern(catalog, &sig.ret),
                     }));
                 }
             }
@@ -287,10 +295,43 @@ mod tests {
                 ret: NTy::Leaf(ValTy::Unit),
             })
         );
-        // Without the collection natives no parametric signature is listed (the canonical form).
+        // Composite signatures of free natives: `String -> List<String>`, `Result<Option<String>, Error>`, and a
+        // `Float` leaf through the ordinary call.
+        let s = || NTy::Leaf(ValTy::Str);
+        assert_eq!(
+            reg.param_sig(at(Native::TestSplit)),
+            Some(&ParamSig {
+                tparams: vec![],
+                params: vec![s()],
+                ret: NTy::Coll(CollCtor::List, vec![s()]),
+            })
+        );
+        assert_eq!(
+            reg.param_sig(at(Native::TestLookup)),
+            Some(&ParamSig {
+                tparams: vec![],
+                params: vec![s(), s()],
+                ret: NTy::Result(
+                    Box::new(NTy::Option(Box::new(s()))),
+                    Box::new(NTy::Leaf(ValTy::Error))
+                ),
+            })
+        );
+        assert_eq!(
+            reg.get(at(Native::TestHalf)),
+            Some(&fixed(1, NativeRet::Val(ValTy::Float)))
+        );
+        assert_eq!(
+            reg.param_types(at(Native::TestHalf)),
+            Some(&[ValTy::Float][..])
+        );
+        // Without the collection natives the only parametric signatures are the typed free natives.
         let plain = NativeRegistry::of_catalog(Catalog::CONFORMANCE);
         for i in 0..plain.len() {
-            assert!(plain.param_sig(i).is_none());
+            let typed = [Native::TestSplit, Native::TestLookup]
+                .iter()
+                .any(|n| Catalog::CONFORMANCE.index_of(*n) == Some(i as u32));
+            assert_eq!(plain.param_sig(i).is_some(), typed, "{i}");
         }
         assert_eq!(NativeRegistry::of_catalog(Catalog::EMPTY).len(), 0);
     }

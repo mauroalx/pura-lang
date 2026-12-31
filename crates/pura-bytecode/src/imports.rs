@@ -128,6 +128,10 @@ fn nty_handles(t: &NTy, out: &mut impl FnMut(u16)) {
         NTy::TParam(_) => {}
         NTy::Coll(_, args) => args.iter().for_each(|a| nty_handles(a, out)),
         NTy::Option(a) => nty_handles(a, out),
+        NTy::Result(a, e) => {
+            nty_handles(a, out);
+            nty_handles(e, out);
+        }
     }
 }
 

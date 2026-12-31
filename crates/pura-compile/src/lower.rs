@@ -4084,12 +4084,35 @@ impl<'a> Lowerer<'a> {
                 dst,
                 targs,
             },
-            CallTarget::Native(n) => Instr::CallNative {
-                native: NativeIdx(n),
-                base: Reg(base),
-                argc: u16::try_from(argc).ok()?,
-                dst,
-            },
+            CallTarget::Native(n) => {
+                let native = self.model.native(pura_sema::NativeId(n))?.native;
+                match native.signature().call_form() {
+                    pura_natives::CallForm::Plain => Instr::CallNative {
+                        native: NativeIdx(n),
+                        base: Reg(base),
+                        argc: u16::try_from(argc).ok()?,
+                        dst,
+                    },
+                    // A composite result: the typed native call, with the call's result type declared (the verifier
+                    // checks it against the native's signature).
+                    pura_natives::CallForm::Typed => {
+                        let ret_ty = self.model.expr_type(call_id)?;
+                        let ret = self.value_type_ref(ret_ty)?;
+                        let at = self.emit(
+                            Instr::CallNativeT {
+                                native: NativeIdx(n),
+                                base: Reg(base),
+                                argc: u16::try_from(argc).ok()?,
+                                dst,
+                                ret,
+                            },
+                            span,
+                        );
+                        self.note_dst_type(at, ret_ty);
+                        return Some(dst);
+                    }
+                }
+            }
         };
         // The call instruction is attributed to the whole call expression.
         self.emit(instr, span);

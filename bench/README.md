@@ -31,7 +31,9 @@ Options: `--mode stages,cli,perf`, `--workloads id,id`, `--iters N`, `--warmup N
 - **Modes.** `stages` runs the stage timer. `cli` runs `pura run main.pr` and reads wall time, user and system CPU
   time and peak RSS from `wait4`. `perf` runs `perf stat` (user-space hardware counters) in separate runs, because
   counting perturbs timing. Every run's output and exit status are checked against the workload's expectation; a
-  wrong output fails the run.
+  wrong output fails the run. `perf` fails closed: a `perf stat` sample that exits non-zero (for example when the
+  host denies counters through `perf_event_paranoid`) or does not count every requested event fails the run with
+  perf's own message, instead of reporting an empty counter table.
 - **Results.** A results directory holds `summary.json` (build identities, environment before and after, workload
   hashes, statistics per metric: median, MAD, percentiles, mean, standard deviation), `report.md`, and the raw
   samples under `raw/` (JSON lines). Results are compared only when the methodology version and the workload content

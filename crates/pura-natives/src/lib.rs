@@ -21,7 +21,13 @@
 //! The table is one macro invocation ([`Native`] and its definitions come from the same rows, so a key cannot exist
 //! without a definition, twice, or in another order than its definition). Constant assertions at the end of this file
 //! refuse a catalog whose groups are not contiguous, whose names repeat, whose member names disagree with their
-//! collection, whose type parameters are out of range, or whose handle types have a disposer of another shape.
+//! collection, whose signature shapes are ill-formed (a type parameter out of range, a collection with the wrong number
+//! of arguments, `Option`/`Result` in a parameter, a `Result` whose error is not `Error`, a handle in a typed signature,
+//! nesting deeper than four), or whose handle types have a disposer of another shape.
+//!
+//! # Signatures
+//!
+//! Every signature is written in one vocabulary, [`Shape`]; how a call is compiled ([`CallForm`]) follows from it.
 
 #![forbid(unsafe_code)]
 
@@ -69,6 +75,7 @@ impl Coll {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Leaf {
     Int,
+    Float,
     Bool,
     Str,
     Unit,
@@ -78,24 +85,44 @@ pub enum Leaf {
     Handle(HandleType),
 }
 
-/// The result of a plain native: a leaf, or the prelude `Option`/`Result` applied to leaves.
+/// A type of a native contract, composed from leaves: the one vocabulary every native signature is written in.
+///
+/// There is no "any value" shape and no shape that names a function: a native cannot take or return a function value,
+/// so it can never call program code (the native calling convention gives it no access to frames or code either).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Ret {
-    Val(Leaf),
-    Option(Leaf),
-    Result(Leaf, Leaf),
-}
-
-/// A type pattern of a generic native's signature.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Pat {
+pub enum Shape {
     Leaf(Leaf),
     /// The signature's type parameter with this index.
     Param(u8),
-    /// A collection of the given kind; one pattern per type argument.
-    Coll(Coll, &'static [Pat]),
-    /// The prelude `Option` of a pattern.
-    Option(&'static Pat),
+    /// A collection of the given kind; one shape per type argument.
+    Coll(Coll, &'static [Shape]),
+    /// The prelude `Option` of a shape (result position only).
+    Option(&'static Shape),
+    /// The prelude `Result` of two shapes (result position only); the error shape is always the prelude `Error`.
+    Result(&'static Shape, &'static Shape),
+}
+
+impl Shape {
+    /// Whether this shape is a leaf, or the prelude `Option`/`Result` applied to leaves: the results an ordinary
+    /// (plain) native call can state without a declared type.
+    #[must_use]
+    pub const fn is_plain_result(&self) -> bool {
+        match self {
+            Shape::Leaf(_) => true,
+            Shape::Option(a) => matches!(a, Shape::Leaf(_)),
+            Shape::Result(a, b) => matches!(a, Shape::Leaf(_)) && matches!(b, Shape::Leaf(_)),
+            Shape::Param(_) | Shape::Coll(..) => false,
+        }
+    }
+
+    /// The leaf of a `Shape::Leaf`.
+    #[must_use]
+    pub const fn leaf(&self) -> Option<Leaf> {
+        match self {
+            Shape::Leaf(l) => Some(*l),
+            _ => None,
+        }
+    }
 }
 
 /// How many arguments a call passes.
@@ -105,33 +132,49 @@ pub enum Arity {
     AtLeast(u16),
 }
 
-/// The signature of a native.
+/// How a call of a native is compiled, derived from its signature (see [`Signature::call_form`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Signature {
-    /// A native whose parameter and result types are leaves, called with the ordinary native call. `rest` is the
-    /// bound of the arguments after the declared ones, when the native is variadic.
-    Plain {
-        params: &'static [Leaf],
-        rest: Option<Bound>,
-        ret: Ret,
-    },
-    /// A native generic over `tparams.len()` type parameters (each with its bound), called with the typed native
-    /// call: the result type follows from the argument types and is declared at the call site.
-    Generic {
-        tparams: &'static [Bound],
-        params: &'static [Pat],
-        ret: Pat,
-    },
+pub enum CallForm {
+    /// The ordinary native call: leaf parameters, and a leaf result or the prelude `Option`/`Result` of leaves.
+    Plain,
+    /// The typed native call: the call site declares the result type, which the verifier checks against the
+    /// signature (any composite result, and every generic native).
+    Typed,
+}
+
+/// The signature of a native: its type parameters with their bounds, its parameter shapes, the bound of the extra
+/// arguments when it is variadic, and its result shape.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Signature {
+    pub tparams: &'static [Bound],
+    pub params: &'static [Shape],
+    /// The bound of the arguments after the declared ones, when the native is variadic (plain natives only).
+    pub rest: Option<Bound>,
+    pub ret: Shape,
 }
 
 impl Signature {
     /// The number of declared parameters.
     #[must_use]
     pub const fn param_count(&self) -> usize {
-        match self {
-            Signature::Plain { params, .. } => params.len(),
-            Signature::Generic { params, .. } => params.len(),
+        self.params.len()
+    }
+
+    /// How a call of the native is compiled: [`CallForm::Plain`] when it has no type parameter, every parameter is a
+    /// leaf and the result is [plain](Shape::is_plain_result); [`CallForm::Typed`] otherwise.
+    #[must_use]
+    pub const fn call_form(&self) -> CallForm {
+        if !self.tparams.is_empty() || !self.ret.is_plain_result() {
+            return CallForm::Typed;
         }
+        let mut i = 0;
+        while i < self.params.len() {
+            if !matches!(self.params[i], Shape::Leaf(_)) {
+                return CallForm::Typed;
+            }
+            i += 1;
+        }
+        CallForm::Plain
     }
 
     /// The argument count a call must have. `None` when the declared parameters do not fit the count's type; the
@@ -143,9 +186,9 @@ impl Signature {
             return None;
         }
         let n = n as u16;
-        Some(match self {
-            Signature::Plain { rest: Some(_), .. } => Arity::AtLeast(n),
-            _ => Arity::Exactly(n),
+        Some(match self.rest {
+            Some(_) => Arity::AtLeast(n),
+            None => Arity::Exactly(n),
         })
     }
 }
@@ -207,6 +250,9 @@ ordered_enum! {
         Errors,
         /// The test-only resource natives of the conformance suite (not a standard library).
         TestResources,
+        /// The test-only natives of the conformance suite that demonstrate composite native signatures (not a
+        /// standard library).
+        TestShapes,
         /// The members of `List`, `Map` and `Set` that are natives.
         Collections,
     }
@@ -320,118 +366,139 @@ macro_rules! natives {
     };
 }
 
-const fn plain(params: &'static [Leaf], ret: Ret) -> Signature {
-    Signature::Plain {
+const fn plain(params: &'static [Shape], ret: Shape) -> Signature {
+    Signature {
+        tparams: &[],
         params,
         rest: None,
         ret,
     }
 }
 
-const fn generic(tparams: &'static [Bound], params: &'static [Pat], ret: Pat) -> Signature {
-    Signature::Generic {
+const fn typed(tparams: &'static [Bound], params: &'static [Shape], ret: Shape) -> Signature {
+    Signature {
         tparams,
         params,
+        rest: None,
         ret,
     }
 }
 
-const FILE: Leaf = Leaf::Handle(HandleType::TestFile);
-const LOCK: Leaf = Leaf::Handle(HandleType::TestLock);
+const fn leaf(l: Leaf) -> Shape {
+    Shape::Leaf(l)
+}
+
+const FILE: Shape = leaf(Leaf::Handle(HandleType::TestFile));
+const LOCK: Shape = leaf(Leaf::Handle(HandleType::TestLock));
 
 /// Type parameters: one unbounded (`List<T>`), one hashable (`Set<T>`), a hashable key and a value (`Map<K, V>`).
 const ANY: &[Bound] = &[Bound::Any];
 const KEY: &[Bound] = &[Bound::Hashable];
 const KEY_VALUE: &[Bound] = &[Bound::Hashable, Bound::Any];
 
-const T0: Pat = Pat::Param(0);
-const T1: Pat = Pat::Param(1);
-const INT: Pat = Pat::Leaf(Leaf::Int);
-const BOOL: Pat = Pat::Leaf(Leaf::Bool);
-const UNIT: Pat = Pat::Leaf(Leaf::Unit);
-const LIST: Pat = Pat::Coll(Coll::List, &[T0]);
-const MAP: Pat = Pat::Coll(Coll::Map, &[T0, T1]);
-const SET: Pat = Pat::Coll(Coll::Set, &[T0]);
-const OPTION_T0: Pat = Pat::Option(&T0);
-const OPTION_T1: Pat = Pat::Option(&T1);
+const T0: Shape = Shape::Param(0);
+const T1: Shape = Shape::Param(1);
+const INT: Shape = leaf(Leaf::Int);
+const FLOAT: Shape = leaf(Leaf::Float);
+const BOOL: Shape = leaf(Leaf::Bool);
+const STR: Shape = leaf(Leaf::Str);
+const UNIT: Shape = leaf(Leaf::Unit);
+const ERROR: Shape = leaf(Leaf::Error);
+const LIST: Shape = Shape::Coll(Coll::List, &[T0]);
+const MAP: Shape = Shape::Coll(Coll::Map, &[T0, T1]);
+const SET: Shape = Shape::Coll(Coll::Set, &[T0]);
+const OPTION_T0: Shape = Shape::Option(&T0);
+const OPTION_T1: Shape = Shape::Option(&T1);
+const LIST_STR: Shape = Shape::Coll(Coll::List, &[STR]);
+const OPTION_STR: Shape = Shape::Option(&STR);
 
 natives! {
     // `print(...)`: any number of printable arguments.
     Print: Output, Unclassified, function("print"),
-        Signature::Plain { params: &[], rest: Some(Bound::Printable), ret: Ret::Val(Leaf::Unit) };
+        Signature { tparams: &[], params: &[], rest: Some(Bound::Printable), ret: UNIT };
 
     Error: Errors, Leaf, function("error"),
-        plain(&[Leaf::Str], Ret::Val(Leaf::Error));
+        plain(&[STR], ERROR);
     ErrorMessage: Errors, Leaf, function("error_message"),
-        plain(&[Leaf::Error], Ret::Val(Leaf::Str));
+        plain(&[ERROR], STR);
     ErrorSecondaryCount: Errors, Leaf, function("error_secondary_count"),
-        plain(&[Leaf::Error], Ret::Val(Leaf::Int));
+        plain(&[ERROR], INT);
     ErrorSecondary: Errors, Leaf, function("error_secondary"),
-        plain(&[Leaf::Error, Leaf::Int], Ret::Option(Leaf::Error));
+        plain(&[ERROR, INT], Shape::Option(&ERROR));
     ErrorOmittedCount: Errors, Leaf, function("error_omitted_count"),
-        plain(&[Leaf::Error], Ret::Val(Leaf::Int));
+        plain(&[ERROR], INT);
 
     TestOpen: TestResources, Unclassified, function("test_open"),
-        plain(&[Leaf::Str], Ret::Result(FILE, Leaf::Error));
+        plain(&[STR], Shape::Result(&FILE, &ERROR));
     TestOpenOpt: TestResources, Unclassified, function("test_open_opt"),
-        plain(&[Leaf::Str], Ret::Option(FILE));
+        plain(&[STR], Shape::Option(&FILE));
     TestOpenRaw: TestResources, Unclassified, function("test_open_raw"),
-        plain(&[Leaf::Str], Ret::Val(FILE));
+        plain(&[STR], FILE);
     TestWrite: TestResources, Unclassified, function("test_write"),
-        plain(&[FILE, Leaf::Str], Ret::Result(Leaf::Unit, Leaf::Error));
+        plain(&[FILE, STR], Shape::Result(&UNIT, &ERROR));
     TestClose: TestResources, Unclassified, function("test_close"),
-        plain(&[FILE], Ret::Result(Leaf::Unit, Leaf::Error));
+        plain(&[FILE], Shape::Result(&UNIT, &ERROR));
     TestLock: TestResources, Unclassified, function("test_lock"),
-        plain(&[Leaf::Str], Ret::Val(LOCK));
+        plain(&[STR], LOCK);
     TestUnlock: TestResources, Unclassified, function("test_unlock"),
-        plain(&[LOCK], Ret::Val(Leaf::Unit));
+        plain(&[LOCK], UNIT);
     TestLockOpt: TestResources, Unclassified, function("test_lock_opt"),
-        plain(&[Leaf::Str], Ret::Option(LOCK));
+        plain(&[STR], Shape::Option(&LOCK));
     TestTouch: TestResources, Unclassified, function("test_touch"),
-        plain(&[LOCK], Ret::Val(Leaf::Unit));
+        plain(&[LOCK], UNIT);
+
+    // `String -> List<String>`: the parts of a comma-separated text.
+    TestSplit: TestShapes, Leaf, function("test_split"),
+        typed(&[], &[STR], LIST_STR);
+    // `Result<Option<String>, Error>`: the value of a key in a `k=v;k=v` text (`Err` when the text says `fail`).
+    TestLookup: TestShapes, Leaf, function("test_lookup"),
+        typed(&[], &[STR, STR], Shape::Result(&OPTION_STR, &ERROR));
+    // A `Float` leaf through the ordinary call: half of the argument.
+    TestHalf: TestShapes, Leaf, function("test_half"),
+        plain(&[FLOAT], FLOAT);
 
     ListPush: Collections, Leaf, method(List, "push", true),
-        generic(ANY, &[LIST, T0], UNIT);
+        typed(ANY, &[LIST, T0], UNIT);
     ListRemove: Collections, Leaf, method(List, "remove", false),
-        generic(ANY, &[LIST, INT], T0);
+        typed(ANY, &[LIST, INT], T0);
     ListGet: Collections, Leaf, method(List, "get", false),
-        generic(ANY, &[LIST, INT], OPTION_T0);
+        typed(ANY, &[LIST, INT], OPTION_T0);
     ListIsEmpty: Collections, Leaf, method(List, "is_empty", false),
-        generic(ANY, &[LIST], BOOL);
+        typed(ANY, &[LIST], BOOL);
     ListClear: Collections, Leaf, method(List, "clear", false),
-        generic(ANY, &[LIST], UNIT);
+        typed(ANY, &[LIST], UNIT);
     ListClone: Collections, Leaf, method(List, "clone", false),
-        generic(ANY, &[LIST], LIST);
+        typed(ANY, &[LIST], LIST);
 
     MapGet: Collections, Leaf, method(Map, "get", false),
-        generic(KEY_VALUE, &[MAP, T0], OPTION_T1);
+        typed(KEY_VALUE, &[MAP, T0], OPTION_T1);
     MapInsert: Collections, Leaf, method(Map, "insert", true),
-        generic(KEY_VALUE, &[MAP, T0, T1], OPTION_T1);
+        typed(KEY_VALUE, &[MAP, T0, T1], OPTION_T1);
     MapRemove: Collections, Leaf, method(Map, "remove", false),
-        generic(KEY_VALUE, &[MAP, T0], OPTION_T1);
+        typed(KEY_VALUE, &[MAP, T0], OPTION_T1);
     MapContainsKey: Collections, Leaf, method(Map, "contains_key", false),
-        generic(KEY_VALUE, &[MAP, T0], BOOL);
+        typed(KEY_VALUE, &[MAP, T0], BOOL);
     MapIsEmpty: Collections, Leaf, method(Map, "is_empty", false),
-        generic(KEY_VALUE, &[MAP], BOOL);
+        typed(KEY_VALUE, &[MAP], BOOL);
     MapClear: Collections, Leaf, method(Map, "clear", false),
-        generic(KEY_VALUE, &[MAP], UNIT);
+        typed(KEY_VALUE, &[MAP], UNIT);
     MapClone: Collections, Leaf, method(Map, "clone", false),
-        generic(KEY_VALUE, &[MAP], MAP);
+        typed(KEY_VALUE, &[MAP], MAP);
 
     SetInsert: Collections, Leaf, method(Set, "insert", true),
-        generic(KEY, &[SET, T0], BOOL);
+        typed(KEY, &[SET, T0], BOOL);
     SetRemove: Collections, Leaf, method(Set, "remove", false),
-        generic(KEY, &[SET, T0], BOOL);
+        typed(KEY, &[SET, T0], BOOL);
     SetContains: Collections, Leaf, method(Set, "contains", false),
-        generic(KEY, &[SET, T0], BOOL);
+        typed(KEY, &[SET, T0], BOOL);
     SetFrom: Collections, Leaf, associated(Set, "from"),
-        generic(KEY, &[LIST], SET);
+        typed(KEY, &[LIST], SET);
     SetIsEmpty: Collections, Leaf, method(Set, "is_empty", false),
-        generic(KEY, &[SET], BOOL);
+        typed(KEY, &[SET], BOOL);
     SetClear: Collections, Leaf, method(Set, "clear", false),
-        generic(KEY, &[SET], UNIT);
+        typed(KEY, &[SET], UNIT);
     SetClone: Collections, Leaf, method(Set, "clone", false),
-        generic(KEY, &[SET], SET);
+        typed(KEY, &[SET], SET);
 }
 
 impl Native {
@@ -520,9 +587,13 @@ impl Catalog {
     pub const STANDARD: Catalog = Catalog {
         groups: Group::Output.bit() | Group::Errors.bit(),
     };
-    /// The language natives and the test-only resource natives of the conformance suite.
+    /// The language natives and the test-only natives of the conformance suite (resources and composite
+    /// signatures).
     pub const CONFORMANCE: Catalog = Catalog {
-        groups: Group::Output.bit() | Group::Errors.bit() | Group::TestResources.bit(),
+        groups: Group::Output.bit()
+            | Group::Errors.bit()
+            | Group::TestResources.bit()
+            | Group::TestShapes.bit(),
     };
 
     /// The language catalog a program is analysed and compiled against: [`STANDARD`](Catalog::STANDARD), or
@@ -794,41 +865,61 @@ const fn has_dot(name: &str) -> bool {
     false
 }
 
-/// Whether every type parameter of `p` is below `tparams`, every collection has its kind's number of arguments and
-/// no handle type appears (a generic native does not take or return handles).
-const fn pat_ok(p: &Pat, tparams: usize) -> bool {
-    match p {
-        Pat::Leaf(Leaf::Handle(_)) => false,
-        Pat::Leaf(_) => true,
-        Pat::Param(i) => (*i as usize) < tparams,
-        Pat::Coll(c, args) => {
+/// The deepest nesting of a signature shape (a leaf is depth 0); the verifier refuses deeper parametric patterns.
+const MAX_SHAPE_DEPTH: u32 = 4;
+
+/// Whether shape `s` of a native of `group` with `tparams` type parameters is well formed at nesting `depth`: every type
+/// parameter is below `tparams`; every collection has its kind's number of arguments; `Option`/`Result` appear only in
+/// the result (`ret`); the error of every `Result` is the prelude `Error` (one error model for every native); a handle
+/// type is named only by a plain native of the type's own group (a typed native neither takes nor returns handles); the
+/// nesting is at most [`MAX_SHAPE_DEPTH`].
+const fn shape_ok(
+    s: &Shape,
+    tparams: usize,
+    ret: bool,
+    plain: bool,
+    group: Group,
+    depth: u32,
+) -> bool {
+    if depth > MAX_SHAPE_DEPTH {
+        return false;
+    }
+    match s {
+        Shape::Leaf(Leaf::Handle(h)) => plain && h.def().group as u8 == group as u8,
+        Shape::Leaf(_) => true,
+        Shape::Param(i) => (*i as usize) < tparams,
+        Shape::Coll(c, args) => {
             if args.len() != c.arity() {
                 return false;
             }
             let mut i = 0;
             while i < args.len() {
-                if !pat_ok(&args[i], tparams) {
+                if !shape_ok(&args[i], tparams, ret, plain, group, depth + 1) {
                     return false;
                 }
                 i += 1;
             }
             true
         }
-        Pat::Option(a) => pat_ok(a, tparams),
+        Shape::Option(a) => ret && shape_ok(a, tparams, ret, plain, group, depth + 1),
+        Shape::Result(a, b) => {
+            ret && matches!(b, Shape::Leaf(Leaf::Error))
+                && shape_ok(a, tparams, ret, plain, group, depth + 1)
+        }
     }
 }
 
-/// Whether `p` is `coll<T0, …>`: the collection applied to the signature's type parameters in order.
-const fn is_receiver(p: &Pat, coll: Coll, tparams: usize) -> bool {
-    match p {
-        Pat::Coll(c, args) => {
+/// Whether `s` is `coll<T0, …>`: the collection applied to the signature's type parameters in order.
+const fn is_receiver(s: &Shape, coll: Coll, tparams: usize) -> bool {
+    match s {
+        Shape::Coll(c, args) => {
             if *c as u8 != coll as u8 || args.len() != tparams {
                 return false;
             }
             let mut i = 0;
             while i < args.len() {
                 match args[i] {
-                    Pat::Param(k) if k as usize == i => {}
+                    Shape::Param(k) if k as usize == i => {}
                     _ => return false,
                 }
                 i += 1;
@@ -839,15 +930,8 @@ const fn is_receiver(p: &Pat, coll: Coll, tparams: usize) -> bool {
     }
 }
 
-const fn leaf_group_ok(l: Leaf, group: Group) -> bool {
-    match l {
-        Leaf::Handle(h) => h.def().group as u8 == group as u8,
-        _ => true,
-    }
-}
-
-const fn leaf_is(l: Leaf, h: HandleType) -> bool {
-    matches!(l, Leaf::Handle(x) if x as u8 == h as u8)
+const fn is_handle(s: &Shape, h: HandleType) -> bool {
+    matches!(s, Shape::Leaf(Leaf::Handle(x)) if *x as u8 == h as u8)
 }
 
 const _: () = {
@@ -879,52 +963,50 @@ const _: () = {
                 assert!(matches!(d.group, Group::Collections));
             }
         }
-        match &d.signature {
-            Signature::Plain { params, ret, .. } => {
-                // A plain native names only handle types of its own group (a catalog has both or neither).
-                let mut k = 0;
-                while k < params.len() {
-                    assert!(leaf_group_ok(params[k], d.group));
-                    k += 1;
-                }
-                match *ret {
-                    Ret::Val(a) | Ret::Option(a) => assert!(leaf_group_ok(a, d.group)),
-                    Ret::Result(a, b) => {
-                        assert!(leaf_group_ok(a, d.group) && leaf_group_ok(b, d.group));
-                        // The error of an expected failure is the prelude `Error` (one error model for every native).
-                        assert!(matches!(b, Leaf::Error));
-                    }
-                }
-                // A plain native is a free function, and the extra arguments of a variadic one are printable (the
-                // only bound the analyser reports for them).
-                assert!(matches!(d.surface, Surface::Function));
-                assert!(matches!(
-                    d.signature,
-                    Signature::Plain {
-                        rest: None | Some(Bound::Printable),
-                        ..
-                    }
-                ));
-            }
-            Signature::Generic {
-                tparams,
-                params,
-                ret,
-            } => {
-                assert!(tparams.len() <= 256);
-                // A generic native is a member: the analyser types free natives from plain signatures only.
-                assert!(!matches!(d.surface, Surface::Function));
-                let mut k = 0;
-                while k < params.len() {
-                    assert!(pat_ok(&params[k], tparams.len()));
-                    k += 1;
-                }
-                assert!(pat_ok(ret, tparams.len()));
+        let sig = &d.signature;
+        assert!(sig.tparams.len() <= 256);
+        let plain = matches!(sig.call_form(), CallForm::Plain);
+        let mut k = 0;
+        while k < sig.params.len() {
+            assert!(shape_ok(
+                &sig.params[k],
+                sig.tparams.len(),
+                false,
+                plain,
+                d.group,
+                0
+            ));
+            k += 1;
+        }
+        assert!(shape_ok(
+            &sig.ret,
+            sig.tparams.len(),
+            true,
+            plain,
+            d.group,
+            0
+        ));
+        if plain {
+            // A plain native is a free function, and the extra arguments of a variadic one are printable (the only
+            // bound the analyser reports for them).
+            assert!(matches!(d.surface, Surface::Function));
+            assert!(matches!(sig.rest, None | Some(Bound::Printable)));
+        } else {
+            // A typed native is not variadic.
+            assert!(sig.rest.is_none());
+            match d.surface {
+                // A free typed native has no type parameter: the analyser binds type parameters through a member's
+                // receiver only.
+                Surface::Function => assert!(sig.tparams.is_empty()),
                 // A method's receiver is its collection applied to the type parameters in order, so the receiver's
                 // type arguments are the signature's type arguments.
-                if let Surface::Method { coll, .. } = d.surface {
-                    assert!(!params.is_empty() && is_receiver(&params[0], coll, tparams.len()));
+                Surface::Method { coll, .. } => {
+                    assert!(
+                        !sig.params.is_empty()
+                            && is_receiver(&sig.params[0], coll, sig.tparams.len())
+                    );
                 }
+                Surface::Associated { .. } => {}
             }
         }
         i += 1;
@@ -952,20 +1034,15 @@ const _: () = {
         }
         let d = &DEFS[def.disposer as usize];
         assert!(d.group as u8 == def.group as u8);
-        match d.signature {
-            Signature::Plain {
-                params,
-                rest: None,
-                ret,
-            } => {
-                assert!(params.len() == 1 && leaf_is(params[0], ty));
-                match ret {
-                    Ret::Val(Leaf::Unit) => assert!(!def.fallible),
-                    Ret::Result(Leaf::Unit, Leaf::Error) => assert!(def.fallible),
-                    _ => panic!("a disposer returns Unit or Result<Unit, Error>"),
-                }
+        let sig = &d.signature;
+        assert!(matches!(sig.call_form(), CallForm::Plain) && sig.rest.is_none());
+        assert!(sig.params.len() == 1 && is_handle(&sig.params[0], ty));
+        match sig.ret {
+            Shape::Leaf(Leaf::Unit) => assert!(!def.fallible),
+            Shape::Result(Shape::Leaf(Leaf::Unit), Shape::Leaf(Leaf::Error)) => {
+                assert!(def.fallible)
             }
-            _ => panic!("a disposer is a plain native of one parameter"),
+            _ => panic!("a disposer returns Unit or Result<Unit, Error>"),
         }
         h += 1;
     }

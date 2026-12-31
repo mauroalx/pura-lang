@@ -109,6 +109,14 @@ mod ctx;
 #[cfg(test)]
 pub(crate) use ctx::CollKind as CollKindForTest;
 pub use ctx::NativeCtx;
+#[cfg(test)]
+pub(crate) use ctx::Out;
+
+/// The deepest result typed construction builds (tests only).
+#[cfg(test)]
+pub(crate) const fn ctx_build_depth() -> u32 {
+    ctx::MAX_BUILD_DEPTH
+}
 pub(crate) use ctx::{
     map_get_fused, map_get_int_scalar, map_remove_fused, map_remove_fused_inl, opt_payload_of,
     OptPayload, Scalar,
@@ -213,6 +221,9 @@ const fn implementation(native: Native) -> Binding {
         Native::TestUnlock => Binding::Function(test_unlock),
         Native::TestLockOpt => Binding::Function(test_lock_opt),
         Native::TestTouch => Binding::Function(test_touch),
+        Native::TestSplit => Binding::Leaf(leaf_entries::TESTSPLIT),
+        Native::TestLookup => Binding::Leaf(leaf_entries::TESTLOOKUP),
+        Native::TestHalf => Binding::Leaf(leaf_entries::TESTHALF),
         Native::ListPush => Binding::Member(M::ListPush),
         Native::ListRemove => Binding::Leaf(leaf_entries::LISTREMOVE),
         Native::ListGet => Binding::Leaf(leaf_entries::LISTGET),
@@ -419,6 +430,21 @@ impl NativeHost {
             .push_named(pura_bytecode::ContractId::new(name, 1), sig);
         assert_eq!(i, self.entries.len() - 1);
         i
+    }
+
+    /// Replaces the implementation of native `idx`, keeping its contract and identity (so a module verified against
+    /// the catalog still runs on this host): test hosts only, to exercise what the VM does with a native that does not
+    /// conform to its contract.
+    #[cfg(test)]
+    pub(crate) fn replace_impl(
+        &mut self,
+        idx: usize,
+        func: impl Fn(&[Value], &mut NativeCtx<'_>) -> Result<Value, NativeFailure> + 'static,
+    ) {
+        let e = self.entries.get_mut(idx).expect("a native of the host");
+        e.func = Impl::Boxed(Box::new(func));
+        // A replaced implementation is not the catalog's leaf: it receives the general context.
+        e.class = pura_natives::Class::Unclassified;
     }
 
     /// Appends a generic native with a parametric signature after the catalog's natives: test hosts only.
@@ -655,6 +681,44 @@ fn int_of(n: u64) -> Value {
 fn error_new(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
     let msg = arg_str(args, 0, ctx.view())?;
     ctx.new_error_obj(Rc::new(ErrorObj::new(msg)))
+}
+
+// ---- test-only natives of composite signatures (conformance catalog; not a standard library) ----------------------
+
+/// `test_split(s: String) -> List<String>`: the comma-separated parts of `s`, built by typed construction against
+/// the declared `List<String>`.
+fn test_split(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    let s = arg_str(args, 0, ctx.view())?;
+    let parts = s.split(',').map(|p| ctx::Out::Str(Rc::from(p))).collect();
+    ctx.build(ctx::Out::List(parts))
+}
+
+/// `test_lookup(text: String, key: String) -> Result<Option<String>, Error>`: in a `k=v;k=v` text, `Ok(Some(v))` for
+/// the first entry of `key`, `Ok(None)` when there is none, and `Err(error)` when the text contains `fail` (an expected
+/// failure), built by typed construction against the declared nested type.
+fn test_lookup(args: &[Value], ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    use ctx::Out;
+    let text = arg_str(args, 0, ctx.view())?;
+    let key = arg_str(args, 1, ctx.view())?;
+    let out = if text.contains("fail") {
+        Out::Err(Box::new(Out::Error(Rc::from("lookup failed"))))
+    } else {
+        let found = text
+            .split(';')
+            .filter_map(|e| e.split_once('='))
+            .find(|(k, _)| *k == &*key)
+            .map(|(_, v)| Out::Some(Box::new(Out::Str(Rc::from(v)))));
+        Out::Ok(Box::new(found.unwrap_or(Out::None)))
+    };
+    ctx.build(out)
+}
+
+/// `test_half(x: Float) -> Float`: a `Float` leaf through the ordinary native call.
+fn test_half(args: &[Value], _ctx: &mut ctx::LeafCtx<'_, '_>) -> Result<Value, NativeFailure> {
+    match args.first() {
+        Some(Value::Float(x)) => Ok(Value::Float(x / 2.0)),
+        _ => Err(NativeFailure::ArgumentContract),
+    }
 }
 
 /// `error_message(e: Error) -> String`.
@@ -3585,6 +3649,7 @@ mod leaf_entries {
     #[allow(unused_imports)]
     use super::{
         error_message, error_new, error_omitted_count, error_secondary, error_secondary_count,
+        test_half, test_lookup, test_split,
     };
 
     /// A leaf native's entry point (constructed only by `leaf!`).
@@ -3622,4 +3687,7 @@ mod leaf_entries {
     leaf!(SETFROM, c::set_from);
     leaf!(SETCLEAR, c::set_clear);
     leaf!(SETCLONE, c::set_clone);
+    leaf!(TESTSPLIT, test_split);
+    leaf!(TESTLOOKUP, test_lookup);
+    leaf!(TESTHALF, test_half);
 }

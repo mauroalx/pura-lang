@@ -206,7 +206,7 @@ pub enum NativeRet {
 }
 
 /// A type pattern of a parametric native signature (format v8): a fixed leaf, a type parameter, a collection type
-/// over patterns, or (return only) the module's intrinsic `Option` over a pattern.
+/// over patterns, or (return only) the module's intrinsic `Option` or `Result` over patterns.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum NTy {
     /// A fixed primitive leaf (`Int`, `Float`, `Bool`, `Str` or `Unit`).
@@ -217,6 +217,8 @@ pub enum NTy {
     Coll(crate::CollCtor, Vec<NTy>),
     /// `Option<pattern>` of the module's intrinsic `Option` (return position only).
     Option(Box<NTy>),
+    /// `Result<ok, err>` of the module's intrinsic `Result` (return position only; the error is the prelude `Error`).
+    Result(Box<NTy>, Box<NTy>),
 }
 
 /// A parametric native signature (format v8): type parameters with their capability bounds, the parameter patterns
@@ -3270,9 +3272,10 @@ fn intrinsic_def(defs: &[TypeDef], k: crate::Intrinsic) -> Option<u32> {
 /// type's disposer is a declared native taking exactly one argument and returning `Unit` (infallible) or
 /// `Result<Unit, Error>` (fallible), as its declared fallibility says.
 /// Well-formedness of the parametric signatures (format v8), before any module is verified: one per native at most;
-/// fixed arity equal to the parameter count; leaves are primitives; patterns nest at most 4 deep; every type parameter
-/// is bound inside a collection parameter (so it never binds a bare argument such as a handle) and every one in the
-/// return occurs in a parameter (the return is derivable); `Option` only in the return.
+/// fixed arity equal to the parameter count; leaves are primitives or the prelude `Error` (never a handle); patterns
+/// nest at most 4 deep; every type parameter is bound inside a collection parameter (so it never binds a bare argument
+/// such as a handle) and every one in the return occurs in a parameter (the return is derivable); `Option` and
+/// `Result` only in the return, and the error of a `Result` is the prelude `Error`.
 fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
     let bad = |what| Err(VerifyError::NativeCatalogMalformed { what });
     if natives.param_sigs.len() > natives.len() {
@@ -3291,7 +3294,7 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
         match t {
             NTy::Leaf(v) => matches!(
                 v,
-                ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit
+                ValTy::Int | ValTy::Float | ValTy::Bool | ValTy::Str | ValTy::Unit | ValTy::Error
             ),
             NTy::TParam(k) => {
                 if usize::from(*k) >= seen.n {
@@ -3305,6 +3308,10 @@ fn check_param_sigs(natives: &NativeRegistry) -> Result<(), VerifyError> {
                 args.len() == c.arity() && args.iter().all(|a| walk(a, depth + 1, true, ret, seen))
             }
             NTy::Option(a) => ret && walk(a, depth + 1, in_coll, ret, seen),
+            NTy::Result(a, e) => {
+                ret && matches!(**e, NTy::Leaf(ValTy::Error))
+                    && walk(a, depth + 1, in_coll, ret, seen)
+            }
         }
     }
     for (i, ps) in natives.param_sigs.iter().enumerate() {
@@ -5339,17 +5346,25 @@ fn match_nty(
                 .all(|(p, t)| match_nty(gen, sc, p, t, bind)),
             _ => false,
         },
-        NTy::Option(_) => false,
+        NTy::Option(_) | NTy::Result(..) => false,
     }
 }
 
-/// The substitution of a return pattern under the bindings.
+/// The module's intrinsic `Option` and `Result` definitions, which a native's result pattern may name.
+#[derive(Clone, Copy)]
+struct ResultDefs {
+    option: Option<u32>,
+    result: Option<u32>,
+}
+
+/// The substitution of a return pattern under the bindings (`None` when a binding is missing or the module lacks the
+/// intrinsic `Option`/`Result` the pattern names).
 fn subst_nty(
     gen: &mut Gen<'_, '_>,
     sc: &mut crate::verify_generic::Scope<'_>,
     p: &NTy,
     bind: &[Option<VTy>],
-    option: Option<u32>,
+    defs: ResultDefs,
 ) -> Result<Option<VTy>, VerifyError> {
     Ok(match p {
         NTy::Leaf(v) => Some(VTy::C(*v)),
@@ -5357,17 +5372,27 @@ fn subst_nty(
         NTy::Coll(c, ps) => {
             let mut args = Vec::with_capacity(ps.len());
             for q in ps {
-                match subst_nty(gen, sc, q, bind, option)? {
+                match subst_nty(gen, sc, q, bind, defs)? {
                     Some(t) => args.push(t),
                     None => return Ok(None),
                 }
             }
             Some(gen.mk_coll_ty(sc, *c, args)?)
         }
-        NTy::Option(q) => match (option, subst_nty(gen, sc, q, bind, option)?) {
+        NTy::Option(q) => match (defs.option, subst_nty(gen, sc, q, bind, defs)?) {
             (Some(o), Some(t)) => Some(gen.mk_app_ty(sc, o, vec![t])?),
             _ => None,
         },
+        NTy::Result(a, e) => {
+            let (Some(r), Some(a), Some(e)) = (
+                defs.result,
+                subst_nty(gen, sc, a, bind, defs)?,
+                subst_nty(gen, sc, e, bind, defs)?,
+            ) else {
+                return Ok(None);
+            };
+            Some(gen.mk_app_ty(sc, r, vec![a, e])?)
+        }
     })
 }
 
@@ -6986,8 +7011,11 @@ fn check_collection_op<'m>(
                     });
                 }
             }
-            let option = intrinsic_def(&st.module.type_defs, crate::Intrinsic::Option);
-            let want = subst_nty(gen, &mut ft.sc, &ps.ret, &bind, option)?
+            let defs = ResultDefs {
+                option: intrinsic_def(&st.module.type_defs, crate::Intrinsic::Option),
+                result: intrinsic_def(&st.module.type_defs, crate::Intrinsic::Result),
+            };
+            let want = subst_nty(gen, &mut ft.sc, &ps.ret, &bind, defs)?
                 .ok_or_else(|| err("the native's return type cannot be formed in this module"))?;
             if typeref_vty(gen, ft, ret) != Some(want) {
                 return Err(VerifyError::NativeSignatureMismatch {
@@ -7495,6 +7523,48 @@ mod tests {
         let deep = list(list(list(list(list(NTy::TParam(0))))));
         assert!(why(one(sig(1, vec![deep], NTy::Leaf(ValTy::Unit)), 1))
             .contains("parameter pattern is malformed"));
+        // Composite results without type parameters: `fn(String) -> Result<Option<String>, Error>` and
+        // `fn(String) -> List<String>` are accepted.
+        let s = || NTy::Leaf(ValTy::Str);
+        let res = |a: NTy, e: NTy| NTy::Result(Box::new(a), Box::new(e));
+        assert_eq!(
+            check_native_catalog(&one(
+                sig(
+                    0,
+                    vec![s()],
+                    res(NTy::Option(Box::new(s())), NTy::Leaf(ValTy::Error))
+                ),
+                1
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            check_native_catalog(&one(sig(0, vec![s()], list(s())), 1)),
+            Ok(())
+        );
+        // A `Result` whose error is not `Error`, a `Result` in a parameter, a handle leaf, and a `Result` nested
+        // past the depth bound are refused.
+        assert!(
+            why(one(sig(0, vec![s()], res(s(), s())), 1)).contains("return pattern is malformed")
+        );
+        assert!(why(one(
+            sig(
+                0,
+                vec![res(s(), NTy::Leaf(ValTy::Error))],
+                NTy::Leaf(ValTy::Unit)
+            ),
+            1
+        ))
+        .contains("parameter pattern is malformed"));
+        assert!(why(one(sig(0, vec![s()], NTy::Leaf(ValTy::Handle(0))), 1))
+            .contains("return pattern is malformed"));
+        let deep_res = res(list(list(list(list(s())))), NTy::Leaf(ValTy::Error));
+        assert!(why(one(sig(0, vec![s()], deep_res), 1)).contains("return pattern is malformed"));
+        let ok_res = res(list(list(list(s()))), NTy::Leaf(ValTy::Error));
+        assert_eq!(
+            check_native_catalog(&one(sig(0, vec![s()], ok_res), 1)),
+            Ok(())
+        );
     }
 
     /// Type-parameter counts around every word boundary of the binding check (63, 64, 65, 127, 128, 255, 256) are

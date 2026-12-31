@@ -493,16 +493,21 @@ and leaves nothing to the VM's type checks.
   unchanged. The type dataflow applies each edge's writes separately and charges them as it inserts them.
 - **Typed native calls.** The injected registry may give a native a **parametric signature** (`ParamSig`): type
   parameters with capability bounds, one pattern per parameter and a return pattern, where a pattern (`NTy`) is a
-  primitive leaf, a type parameter, a collection type over patterns, or — in the return only — the module's intrinsic
-  `Option` over a pattern. Before any module is verified the catalog's parametric signatures are checked
+  primitive or prelude `Error` leaf, a type parameter, a collection type over patterns, or — in the return only — the
+  module's intrinsic `Option` over a pattern or intrinsic `Result` over a pattern and the `Error` leaf. A typed native
+  may have no type parameter at all (a free native with a composite result such as `List<String>` or
+  `Result<Option<String>, Error>`). Before any module is verified the catalog's parametric signatures are checked
   (`NativeCatalogMalformed`): at most one per existing native; a fixed arity equal to the number of parameter
-  patterns; primitive leaves only; patterns nested at most 4 deep; every type parameter in range and bound inside a
+  patterns; primitive and `Error` leaves only (no handle); `Option`/`Result` only in the return, the error of a
+  `Result` being `Error`; patterns nested at most 4 deep; every type parameter in range and bound inside a
   collection parameter (so it never binds a bare argument such as a handle); every return type parameter occurring in a
   parameter. At a `CallNativeT` site the native must have a parametric signature and `argc` must equal its parameter
   count; each argument's exact type is matched against its pattern (first-order matching that binds every type
   parameter; `NativeSignatureMismatch` otherwise), every binding must satisfy its bound (`BoundNotSatisfied`), and the
-  declared `ret` must equal the substituted return pattern (`NativeSignatureMismatch`). A native with a parametric
-  signature called through a plain `CallNative` is rejected.
+  declared `ret` must equal the substituted return pattern (`NativeSignatureMismatch`); an `Option`/`Result` return
+  pattern substitutes to the module's intrinsic enum instance, and a module without the intrinsic definition cannot
+  form it (the site is refused). A native with a parametric signature called through a plain `CallNative` is
+  rejected.
 - **Charging before work.** In the read/type pass a `CollExtend` is charged `1 + 8·count` work units — its window at
   map size (two registers per entry), for each of the four checks that read it — and a `CallNativeT` `1 + 2·argc`,
   before the window is scanned. The window width actually used (one or two registers per entry, by the collection

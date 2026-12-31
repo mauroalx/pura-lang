@@ -876,11 +876,18 @@ pub enum CollExpect {
 pub fn collections() -> Vec<(String, Vec<u8>, CollExpect)> {
     use pura_bytecode::{CodeOffset, CollCtor, CollEntry, IterMode};
     const PRINT: u32 = 0;
-    // Native indices of the conformance catalog extended with the collection natives: appended after its 15.
-    const LIST_PUSH: u32 = 15;
-    const LIST_GET: u32 = 17;
-    const MAP_INSERT: u32 = 22;
-    const SET_FROM: u32 = 31;
+    // Native indices of the conformance catalog extended with the collection natives (appended after its other
+    // natives), computed from the catalog.
+    const fn conformance_index(n: pura_natives::Native) -> u32 {
+        match pura_natives::Catalog::language(true).index_of(n) {
+            Some(i) => i,
+            None => panic!("a native of the conformance catalog"),
+        }
+    }
+    const LIST_PUSH: u32 = conformance_index(pura_natives::Native::ListPush);
+    const LIST_GET: u32 = conformance_index(pura_natives::Native::ListGet);
+    const MAP_INSERT: u32 = conformance_index(pura_natives::Native::MapInsert);
+    const SET_FROM: u32 = conformance_index(pura_natives::Native::SetFrom);
     let r = Reg;
     let ret = || Instr::Return { src: None };
     let load = |d: u32, k: u32| Instr::LoadConst {

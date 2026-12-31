@@ -244,9 +244,33 @@ def run_perf(pura, wdir, cpu, mem, out_path, extra=()):
     for line in r.stderr.splitlines():
         f = line.split(",")
         if len(f) >= 3 and f[2]:
-            name = f[2].replace("cpu_core/", "").replace("/u", "").replace(":u", "")
+            name = perf_name(f[2])
             counters[name] = None if f[0] in ("<not counted>", "<not supported>") else float(f[0])
-    return {"exit": r.returncode, "counters": counters, "events": evs}
+    s = {"exit": r.returncode, "counters": counters, "events": evs}
+    # A refused or failed `perf stat` (for example counters denied by `perf_event_paranoid`) is kept with its message,
+    # so the run can fail closed with the reason instead of reporting an empty counter table.
+    if r.returncode != 0 or any(counters.get(perf_name(e)) is None for e in evs):
+        s["stderr_head"] = r.stderr[:600]
+    return s
+
+
+def perf_name(event):
+    """The counter name `run_perf` records for a requested event."""
+    return event.replace("cpu_core/", "").replace("/u", "").replace(":u", "")
+
+
+def perf_failures(samples):
+    """Why a perf-mode measurement is unusable (empty when every sample exited 0 and counted every requested event)."""
+    why = []
+    if not samples:
+        why.append("no perf sample")
+    for k, s in enumerate(samples):
+        missing = [perf_name(e) for e in s["events"] if s["counters"].get(perf_name(e)) is None]
+        if s["exit"] != 0 or missing:
+            head = s.get("stderr_head", "").strip().splitlines()
+            why.append(f"sample {k}: exit {s['exit']}" + (f", not counted: {', '.join(missing)}" if missing else "") +
+                       (f"; perf said: {' '.join(x.strip() for x in head[:3])[:240]}" if head else ""))
+    return why
 
 
 def stats(xs):
@@ -350,6 +374,7 @@ def cmd_run(a):
             names = sorted({k for s in samples for k in s["counters"]})
             res["results"]["perf"] = {
                 "all_exit_zero": all(s["exit"] == 0 for s in samples), "events": samples[0]["events"] if samples else [],
+                "failures": perf_failures(samples),
                 "counters": {k: stats([s["counters"][k] for s in samples if s["counters"].get(k) is not None])
                              for k in names if any(s["counters"].get(k) is not None for s in samples)},
             }
@@ -361,6 +386,13 @@ def cmd_run(a):
     bad = [w for w, r in summary["workloads"].items()
            if ("stages" in r["results"] and not (r["results"]["stages"]["output_correct"] and r["results"]["stages"]["exit"] == 0))
            or ("cli" in r["results"] and not (r["results"]["cli"]["all_output_correct"] and r["results"]["cli"]["all_exit_zero"]))]
+    # Perf mode fails closed: a sample that exited non-zero or did not count a requested event makes the run fail,
+    # with perf's own message (a counter table with missing events is not a measurement).
+    perf_bad = {w: r["results"]["perf"]["failures"] for w, r in summary["workloads"].items()
+                if "perf" in r["results"] and r["results"]["perf"]["failures"]}
+    for w, why in perf_bad.items():
+        print(f"PERF FAILED: {w}: " + " | ".join(why), file=sys.stderr)
+    bad += [w for w in perf_bad if w not in bad]
     print(f"results: {out}" + (f"; INCORRECT OR FAILED: {', '.join(bad)}" if bad else "; all outputs correct"))
     return 1 if bad else 0
 
