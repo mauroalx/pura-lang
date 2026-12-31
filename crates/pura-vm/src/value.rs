@@ -185,7 +185,13 @@ impl Payload for HObj {
             }
         };
         match self {
-            HObj::Str(_) | HObj::Error(_) | HObj::OpenCell(_) | HObj::Opaque { .. } => {}
+            // Leaf payloads own no handle. Each is dropped as itself, so releasing a string (the most frequent
+            // release) runs only its own reference-count decrement, not the whole object's drop glue (which also
+            // holds the collection bodies' drops and the prologue they need).
+            HObj::Str(s) => drop(s),
+            HObj::Error(e) => drop(e),
+            HObj::OpenCell(_) => {}
+            HObj::Opaque { payload, .. } => drop(payload),
             HObj::Comp { fields, .. } => fields.into_iter().rev().for_each(&mut give),
             HObj::Closure { caps, .. } => caps.into_iter().rev().for_each(&mut give),
             HObj::Cell(v) => give(v),

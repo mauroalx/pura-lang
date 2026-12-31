@@ -485,6 +485,12 @@ fn a_heap_refusal_at_any_point_of_the_construction_releases_everything() {
         match r {
             Ok(()) => built += 1,
             Err(NativeFailure::HeapBytes | NativeFailure::HeapObjectLimit) => {
+                // Everything is admitted before or while the elements are built: once the list is complete, nothing
+                // can be refused (the wrapper was reserved when the admission opened).
+                assert!(
+                    !events.contains(&"list_done"),
+                    "objects {objects}, bytes {bytes}: refused after the list was complete: {events:?}"
+                );
                 if events.contains(&"list") && events.contains(&"alloc") {
                     mid += 1;
                 }
@@ -729,14 +735,27 @@ fn an_opaque_value_is_built_only_in_its_declared_representation() {
         None,
         &mut heap,
     );
-    assert!(matches!(
-        ctx.new_opaque(blob, OpaquePayload::Text(Rc::from("t"))),
-        Err(NativeFailure::ReturnContract { .. })
-    ));
-    assert!(matches!(
-        ctx.new_opaque(path, OpaquePayload::Bytes(Rc::from(&b"b"[..]))),
-        Err(NativeFailure::ReturnContract { .. })
-    ));
+    for (ty, payload, what) in [
+        (
+            blob,
+            OpaquePayload::Text(Rc::from("t")),
+            "a text for the byte-string type",
+        ),
+        (
+            path,
+            OpaquePayload::Bytes(Rc::from(&b"b"[..])),
+            "bytes for a text type",
+        ),
+    ] {
+        match ctx.new_opaque(ty, payload) {
+            Err(NativeFailure::ReturnContract { .. }) => {}
+            Ok(v) => {
+                ctx.discard(v);
+                panic!("{what} was built");
+            }
+            Err(e) => panic!("{what}: unexpected {e:?}"),
+        }
+    }
     assert_eq!(counts(ctx.view()), (0, 0, 0, 0));
     let ok = ctx
         .new_opaque(blob, OpaquePayload::Bytes(Rc::from(&b"b"[..])))
