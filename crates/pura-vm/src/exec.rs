@@ -8458,6 +8458,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -8521,6 +8522,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -8570,6 +8572,7 @@ mod tests {
                     ("b".to_string(), TypeExpr::Prim(PrimTy::Int)),
                     ("c".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
+                visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
             });
             let k = m.consts.intern(Const::Int(1));
             let mut f = FunctionChunk::new("main", 0);
@@ -8626,6 +8629,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k = m.consts.intern(Const::Int(5));
         let mut f = FunctionChunk::new("main", 0);
@@ -8671,6 +8675,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -8712,6 +8717,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Record {
             name: "Line".to_string(),
@@ -8723,6 +8729,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -8813,6 +8820,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         });
         let k10 = m.consts.intern(Const::Int(10));
         let k50 = m.consts.intern(Const::Int(50));
@@ -9474,6 +9482,7 @@ mod tests {
             name: "Foo".into(),
             params: vec![],
             fields: vec![],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         }];
         let mut helper = FunctionChunk::new("helper", 1);
         helper.params_ty = vec![TypeExpr::App {

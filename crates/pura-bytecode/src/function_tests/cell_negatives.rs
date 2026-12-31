@@ -32,21 +32,25 @@ fn defs() -> Vec<TypeDef> {
             name: "Box".into(),
             params: vec![CapabilityBits::empty()],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
         TypeDef::Record {
             name: "WithFn".into(),
             params: vec![],
             fields: vec![("f".into(), fty(vec![], int()))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
         TypeDef::Record {
             name: "Outer".into(),
             params: vec![],
             fields: vec![("w".into(), app(1, vec![]))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
         TypeDef::Record {
             name: "R".into(),
             params: vec![],
             fields: vec![("v".into(), int())],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         },
     ]
 }

@@ -2469,12 +2469,24 @@ fn verify_generic_and_functions(
 
 /// Every composite has at most 65,535 members (fields, variants, payloads of one variant): the counts the format stores
 /// in 16 bits and the widest member index an instruction can name. The decoder can only produce such definitions; this
-/// applies the same bound to a module built directly in memory.
+/// applies the same bound to a module built directly in memory, together with the shape of a record's field visibility
+/// (format v13).
 fn check_member_counts(defs: &[TypeDef]) -> Result<(), VerifyError> {
     const MAX_MEMBERS: usize = u16::MAX as usize;
     for d in defs {
         let over = match d {
-            TypeDef::Record { fields, .. } => fields.len() > MAX_MEMBERS,
+            TypeDef::Record {
+                fields, visibility, ..
+            } => {
+                // The visibility must describe these fields (a decoded module always does; a module built in memory
+                // may not). It is decoded and checked only: no instruction depends on it.
+                if !visibility.fits(fields.len()) {
+                    return Err(VerifyError::TypeDefMalformed {
+                        what: "record field visibility does not match its fields",
+                    });
+                }
+                fields.len() > MAX_MEMBERS
+            }
             TypeDef::Enum { variants, .. } => {
                 variants.len() > MAX_MEMBERS
                     || variants.iter().any(|v| v.payloads.len() > MAX_MEMBERS)
@@ -7812,6 +7824,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         assert!(matches!(
             verify(
@@ -7838,6 +7851,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Record {
             name: "B".to_string(),
@@ -7849,6 +7863,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         assert!(matches!(
             verify(
@@ -7869,6 +7884,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         let kb = m.consts.intern(Const::Bool(true));
         let mut f = FunctionChunk::new("main", 0);
@@ -7905,11 +7921,13 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }); // index 0
         m.type_defs.push(TypeDef::Record {
             name: "Thing".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }); // index 1 — same shape, different nominal type
         m.type_defs.push(TypeDef::Record {
             name: "Holder".to_string(),
@@ -7921,6 +7939,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }); // index 2: p: Point
         let ki = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -7959,6 +7978,7 @@ mod tests {
             name: "Point".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         let ki = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);
@@ -8000,11 +8020,13 @@ mod tests {
             name: "A".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }); // 0
         m.type_defs.push(TypeDef::Record {
             name: "B".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }); // 1 — different nominal type
         let ki = m.consts.intern(Const::Int(1));
         let mut f = FunctionChunk::new("main", 0);

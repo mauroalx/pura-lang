@@ -41,6 +41,7 @@ fn box_def() -> TypeDef {
         name: "Box".into(),
         params: vec![NONE],
         fields: vec![("v".into(), p(0))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }
 }
 
@@ -395,6 +396,7 @@ fn identity_module() -> BytecodeModule {
         name: "Wrapper".into(),
         params: vec![NONE],
         fields: vec![("w".into(), app(0, vec![p(0)]))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     };
     let build = func(
         "build",
@@ -1194,6 +1196,7 @@ fn many_defs(n: u32, params_each: usize) -> BytecodeModule {
             name: format!("R{i}"),
             params: vec![NONE; params_each],
             fields: vec![],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         })
         .collect();
     let mut main = FunctionChunk::new("main", 0);
@@ -1581,6 +1584,7 @@ fn composite_compare_loop(
         fields: (0..nf)
             .map(|i| (format!("f{i}"), prim(PrimTy::Int)))
             .collect(),
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     m.closed = (vec![InstanceEntry {
         base: 0,
@@ -1666,6 +1670,7 @@ fn l3_module(n_records: u32, n_boxes: u32, generated: &[u32]) -> BytecodeModule 
             name: format!("R{i}"),
             params: vec![],
             fields: vec![],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         }))
         .collect();
     m.closed = ((0..n_records)
@@ -2008,6 +2013,7 @@ fn shared_signature_loop(k: u32) -> BytecodeModule {
         name: "Pair".into(),
         params: vec![NONE, NONE],
         fields: vec![("a".into(), p(0)), ("b".into(), p(1))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     m.closed = ((0..k)
         .map(|i| {

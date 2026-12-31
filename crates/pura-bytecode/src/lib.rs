@@ -1363,11 +1363,15 @@ pub struct EnumVariant {
 /// `k < params.len()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeDef {
-    /// A record: the type-parameter bounds and ordered `(field-name, open field-type)` pairs.
+    /// A record: the type-parameter bounds, ordered `(field-name, open field-type)` pairs and which fields are
+    /// private (format v13).
     Record {
         name: String,
         params: Vec<CapabilityBits>,
         fields: Vec<(String, TypeExpr)>,
+        /// Which fields are private to the declaring module. It has no execution semantics (construction, field
+        /// access, equality and hashing treat every field alike); `print` renders only the public fields.
+        visibility: FieldVisibility,
     },
     /// An enum: the type-parameter bounds and ordered variants, each with positional open payloads.
     Enum {
@@ -1379,6 +1383,80 @@ pub enum TypeDef {
         /// shape and that each marker occurs at most once in a module.
         intrinsic: Option<Intrinsic>,
     },
+}
+
+/// The field visibility of a record definition (format v13). Privacy is a compile-time access rule of the declaring
+/// module; in a module it only decides how `print` renders a record: its public fields, then `..` (no private field
+/// value is visited).
+///
+/// The representation is canonical: a record without private fields is [`FieldVisibility::ALL_PUBLIC`] (encoded as
+/// type-definition kind `0`, byte for byte as before), and one with private fields holds the strictly increasing
+/// positions of its **public** fields (kind `3`), so rendering walks only the fields it shows. The only state the type
+/// cannot exclude on its own is a mismatch with the record's field count; [`FieldVisibility::fits`] checks it and the
+/// verifier rejects a module whose record does not fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldVisibility {
+    /// `None`: every field is public. `Some(p)`: at least one field is private and `p` are the public positions,
+    /// strictly increasing.
+    public: Option<Box<[usize]>>,
+}
+
+impl FieldVisibility {
+    /// Every field public.
+    pub const ALL_PUBLIC: FieldVisibility = FieldVisibility { public: None };
+
+    /// The visibility of a record whose field at position `k` is private when the `k`-th flag is `true`. With no
+    /// `true` flag it is [`FieldVisibility::ALL_PUBLIC`].
+    #[must_use]
+    pub fn from_private_flags(flags: impl IntoIterator<Item = bool>) -> Self {
+        let mut public = Vec::new();
+        let mut any_private = false;
+        for (k, private) in flags.into_iter().enumerate() {
+            if private {
+                any_private = true;
+            } else {
+                public.push(k);
+            }
+        }
+        if any_private {
+            FieldVisibility {
+                public: Some(public.into_boxed_slice()),
+            }
+        } else {
+            Self::ALL_PUBLIC
+        }
+    }
+
+    /// Whether every field is public.
+    #[must_use]
+    pub fn is_all_public(&self) -> bool {
+        self.public.is_none()
+    }
+
+    /// The positions of the public fields, strictly increasing, when at least one field is private; `None` when every
+    /// field is public.
+    #[must_use]
+    pub fn public_positions(&self) -> Option<&[usize]> {
+        self.public.as_deref()
+    }
+
+    /// Whether the field at `position` is private.
+    #[must_use]
+    pub fn is_private(&self, position: usize) -> bool {
+        self.public
+            .as_deref()
+            .is_some_and(|p| p.binary_search(&position).is_err())
+    }
+
+    /// Whether this visibility describes a record of `n_fields` fields: every public position is below `n_fields`
+    /// and, when restricted, at least one of the `n_fields` positions is private.
+    #[must_use]
+    pub fn fits(&self, n_fields: usize) -> bool {
+        match self.public.as_deref() {
+            None => true,
+            Some(p) => p.len() < n_fields && p.last().is_none_or(|&last| last < n_fields),
+        }
+    }
 }
 
 /// The intrinsic prelude enums a type definition may be marked as (format v6, type-definition kind `2`).
@@ -1899,5 +1977,41 @@ mod tests {
         assert!(!ops::float_cmp(CmpOp::Lt, nan, 1.0));
         assert!(!ops::float_cmp(CmpOp::Eq, nan, nan));
         assert!(ops::float_cmp(CmpOp::Ne, nan, nan));
+    }
+
+    #[test]
+    fn field_visibility_is_canonical_and_fits_exactly() {
+        // No private flag (including no flag at all) is the single all-public value.
+        assert_eq!(
+            FieldVisibility::from_private_flags([]),
+            FieldVisibility::ALL_PUBLIC
+        );
+        assert_eq!(
+            FieldVisibility::from_private_flags([false; 3]),
+            FieldVisibility::ALL_PUBLIC
+        );
+        assert_eq!(FieldVisibility::default(), FieldVisibility::ALL_PUBLIC);
+        assert!(FieldVisibility::ALL_PUBLIC.is_all_public());
+        assert_eq!(FieldVisibility::ALL_PUBLIC.public_positions(), None);
+        let v = FieldVisibility::from_private_flags([false, true, false, true]);
+        assert!(!v.is_all_public());
+        assert_eq!(v.public_positions(), Some(&[0usize, 2][..]));
+        assert_eq!(
+            (0..5).map(|k| v.is_private(k)).collect::<Vec<_>>(),
+            [false, true, false, true, true]
+        );
+        let all = FieldVisibility::from_private_flags([true; 2]);
+        assert_eq!(all.public_positions(), Some(&[][..]));
+        // Fit: every public position below the field count and at least one private field among them.
+        assert!(FieldVisibility::ALL_PUBLIC.fits(0));
+        assert!(FieldVisibility::ALL_PUBLIC.fits(7));
+        assert!(v.fits(4)); // public 0, 2; private 1, 3
+        assert!(v.fits(3)); // public 0, 2; private 1
+        assert!(!v.fits(2)); // public position 2 is out of range
+        assert!(all.fits(1) && all.fits(2));
+        assert!(!all.fits(0));
+        let trailing = FieldVisibility::from_private_flags([false, false, true]);
+        assert!(trailing.fits(3));
+        assert!(!trailing.fits(2)); // its only private field is beyond a two-field record
     }
 }

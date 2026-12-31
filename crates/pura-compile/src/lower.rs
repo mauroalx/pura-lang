@@ -907,11 +907,17 @@ pub(crate) fn lower_units_with_budgets(
     };
     // Type-definition section (see `TypeMap` for the order): non-generic records, non-generic enums, then
     // the generic records and generic enums with their parameter bounds and open slot types.
+    // A record's field privacy is carried per field (format v13); a field whose type is not representable is not
+    // emitted (lowering then fails with a diagnostic), and its flag goes with it.
     for rd in model.record_defs() {
         let mut fields = Vec::with_capacity(rd.fields().len());
-        for (fname, fty) in rd.fields() {
+        let mut private = Vec::with_capacity(rd.fields().len());
+        for (k, (fname, fty)) in rd.fields().iter().enumerate() {
             match tm.ty_expr(*fty, Open::NONE) {
-                Some(te) => fields.push((fname.clone(), te)),
+                Some(te) => {
+                    fields.push((fname.clone(), te));
+                    private.push(rd.field_is_private(k));
+                }
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
                     "internal: record `{}` field `{}` has no representable type",
@@ -924,6 +930,7 @@ pub(crate) fn lower_units_with_budgets(
             name: rd.name.clone(),
             params: Vec::new(),
             fields,
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(private),
         });
     }
     for ed in model.enum_defs() {
@@ -955,9 +962,13 @@ pub(crate) fn lower_units_with_budgets(
     }
     for gr in model.generic_records() {
         let mut fields = Vec::with_capacity(gr.fields().len());
-        for (fname, ft) in gr.fields() {
+        let mut private = Vec::with_capacity(gr.fields().len());
+        for (k, (fname, ft)) in gr.fields().iter().enumerate() {
             match tm.field_expr(ft) {
-                Some(te) => fields.push((fname.clone(), te)),
+                Some(te) => {
+                    fields.push((fname.clone(), te));
+                    private.push(gr.field_is_private(k));
+                }
                 None if tm.node_budget_exceeded() => {}
                 None => diagnostics.push(internal(format!(
                     "internal: generic record `{}` field `{}` has no representable type",
@@ -970,6 +981,7 @@ pub(crate) fn lower_units_with_budgets(
             name: gr.name.clone(),
             params: gr.params.iter().map(|c| caps_of(*c)).collect(),
             fields,
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(private),
         });
     }
     for (g, ge) in model.generic_enums().iter().enumerate() {

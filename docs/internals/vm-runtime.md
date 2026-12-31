@@ -517,6 +517,16 @@ argument, each checked before the text it guards is produced:
 | print work | 2^20 visited values | the number of values rendered | `FormatLimitExceeded` |
 | print bytes | 16 MiB (16,777,216 bytes) of formatted text | the rendered size, and with it the temporary formatting storage | `FormatLimitExceeded` |
 
+**Records with private fields.** A record whose definition has a private field (format 13, `bytecode-encoding.md`)
+renders its public fields in declaration order followed by `..`: `Date { label: "x", .. }`, or `Counter { .. }` when
+every field is private. A record without private fields renders as `Type { field: value, … }`, unchanged. The
+formatter walks only the public positions (kept precomputed in the definition's `FieldVisibility`), so a private
+field costs no print work, no output bytes and no visit of its value: a value held only by private fields is never
+traversed, and a value that is not printable (a cell, say) may sit in a private field of a printed record. The print
+work of a record is one unit plus the work of its public field values. This keeps program output from exposing or
+freezing a type's representation; it is not a confidentiality mechanism (equality still compares every field, and
+privacy itself is a compile-time access rule).
+
 The byte limit exists because the value count does not bound the rendered size: a value whose fields share one large
 string renders that string once per occurrence, so a small heap graph can render to a text far larger than itself.
 Formatting storage is reserved fallibly and never requested beyond the byte limit (a refused reservation is

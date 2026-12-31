@@ -23,9 +23,10 @@ use std::fmt;
 
 use crate::{
     BytecodeModule, CapabilityBits, CaptureKind, CaptureSlot, ClosedArg, ClosedEntry, CmpOp,
-    CollCtor, CollEntry, Const, ConstPool, EnumVariant, FloatBits, FuncIdx, FuncTypeEntry,
-    FunctionChunk, FunctionKind, InstanceEntry, Instr, IntBitsOp, Intrinsic, IterMode, NativeIdx,
-    NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef, BYTECODE_FORMAT_VERSION, MAGIC,
+    CollCtor, CollEntry, Const, ConstPool, EnumVariant, FieldVisibility, FloatBits, FuncIdx,
+    FuncTypeEntry, FunctionChunk, FunctionKind, InstanceEntry, Instr, IntBitsOp, Intrinsic,
+    IterMode, NativeIdx, NumBinOp, PrimTy, Reg, TypeDef, TypeExpr, TypeRef,
+    BYTECODE_FORMAT_VERSION, MAGIC,
 };
 
 // ---- Errors ----------------------------------------------------------------------------
@@ -112,7 +113,8 @@ pub enum DecodeError {
     BadOpcode(u8),
     /// An out-of-range tag for a small enum (named by `what`).
     BadTag { what: &'static str, value: u8 },
-    /// A composite type-definition `kind` byte was neither `0` (record) nor `1` (enum).
+    /// A composite type-definition `kind` byte was not `0` (record), `1` (enum), `2` (intrinsic enum) or `3` (record
+    /// with field flags, format v13).
     BadTypeDefKind { kind: u8 },
     /// A string field was not valid UTF-8.
     BadUtf8,
@@ -870,26 +872,41 @@ fn enc_type_ref(w: &mut Writer, t: TypeRef) {
     }
 }
 
-/// Encode one generic-capable type definition (format v4): `kind` byte (`0` record / `1` enum), name,
-/// `u16 n_params`, the `n_params` capability bytes, then the record fields / enum variants with open
-/// `TypeExpr` slots.
+/// Encode one generic-capable type definition (format v4): `kind` byte (`0` record / `1` enum / `2` intrinsic enum /
+/// `3` record with private fields), name, `u16 n_params`, the `n_params` capability bytes, then the record fields /
+/// enum variants with open `TypeExpr` slots. A record with no private field is kind `0`, with exactly the kind-`0`
+/// layout; one with a private field is kind `3`, whose fields each carry a flags byte after their type (bit 0:
+/// private). The kind is chosen from the flags actually written, so the encoding is canonical.
 fn enc_type_def(w: &mut Writer, t: &TypeDef) -> Result<(), EncodeError> {
     match t {
         TypeDef::Record {
             name,
             params,
             fields,
+            visibility,
         } => {
-            w.u8(0);
+            let flagged = (0..fields.len()).any(|k| visibility.is_private(k));
+            w.u8(if flagged {
+                RECORD_KIND_WITH_FIELD_FLAGS
+            } else {
+                0
+            });
             w.bytes(name.as_bytes(), "type-definition name length")?;
             w.u16(field_u16(params.len(), "type-parameter count")?);
             for c in params {
                 enc_cap_bits(w, *c);
             }
             w.u16(field_u16(fields.len(), "record field count")?);
-            for (fname, fty) in fields {
+            for (k, (fname, fty)) in fields.iter().enumerate() {
                 w.bytes(fname.as_bytes(), "record field-name length")?;
                 enc_type_expr(w, fty)?;
+                if flagged {
+                    w.u8(if visibility.is_private(k) {
+                        FIELD_FLAG_PRIVATE
+                    } else {
+                        0
+                    });
+                }
             }
         }
         TypeDef::Enum {
@@ -2008,6 +2025,14 @@ fn dec_closed_entry(
     }
 }
 
+/// The type-definition kind of a record whose fields carry a flags byte (format v13): written only when at least one
+/// field is private.
+const RECORD_KIND_WITH_FIELD_FLAGS: u8 = 3;
+
+/// Record field flags byte (format v13), bit 0: the field is private to the declaring module. Every other bit is
+/// reserved and rejected by the decoder.
+const FIELD_FLAG_PRIVATE: u8 = 0x01;
+
 /// Decode a [`TypeRef`] operand (format v4). Unknown tag ⇒ fail-closed.
 fn dec_type_ref(r: &mut Reader) -> Result<TypeRef, DecodeError> {
     let tag = r.u8()?;
@@ -2026,7 +2051,8 @@ fn dec_type_def(
 ) -> Result<TypeDef, DecodeError> {
     let kind = r.u8()?;
     match kind {
-        0 => {
+        0 | RECORD_KIND_WITH_FIELD_FLAGS => {
+            let flagged = kind == RECORD_KIND_WITH_FIELD_FLAGS;
             let name = dec_string_limited(r, limits, total)?;
             let n_params = dec_n_params(r, limits, "record definition")?;
             let params = dec_cap_bounds(r, n_params)?;
@@ -2037,15 +2063,35 @@ fn dec_type_def(
                 });
             }
             let mut fields = Vec::new();
+            let mut private = Vec::new();
             for _ in 0..n_fields {
                 let fname = dec_string_limited(r, limits, total)?;
                 let fty = dec_type_expr(r, acct, 0)?;
                 fields.push((fname, fty));
+                if flagged {
+                    let b = r.u8()?;
+                    if b & !FIELD_FLAG_PRIVATE != 0 {
+                        return Err(DecodeError::BadTag {
+                            what: "record field flags",
+                            value: b,
+                        });
+                    }
+                    private.push(b & FIELD_FLAG_PRIVATE != 0);
+                }
+            }
+            // Kind `3` is only for a record with a private field (the canonical encoding of every other record is
+            // kind `0`).
+            if flagged && !private.contains(&true) {
+                return Err(DecodeError::BadTag {
+                    what: "record field flags (kind 3 without a private field)",
+                    value: 0,
+                });
             }
             Ok(TypeDef::Record {
                 name,
                 params,
                 fields,
+                visibility: FieldVisibility::from_private_flags(private),
             })
         }
         1 | 2 => {
@@ -3750,6 +3796,7 @@ mod tests {
                 ("x".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ("y".to_string(), TypeExpr::Prim(PrimTy::Int)),
             ],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         // A record with a composite-typed field: Line { from: Point } ⇒ closed App(Point=0, []).
         m.type_defs.push(TypeDef::Record {
@@ -3762,6 +3809,7 @@ mod tests {
                     args: vec![],
                 },
             )],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Enum {
             name: "Status".to_string(),
@@ -3800,6 +3848,7 @@ mod tests {
             name: "P".to_string(),
             params: vec![],
             fields: vec![("x".to_string(), TypeExpr::Prim(PrimTy::Int))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         });
         m.type_defs.push(TypeDef::Enum {
             name: "E".to_string(),
@@ -3911,6 +3960,143 @@ mod tests {
             decode(&w.out).unwrap_err(),
             DecodeError::BadTypeDefKind { kind: 9 }
         );
+    }
+
+    #[test]
+    fn unknown_type_def_kinds_after_the_record_with_flags_are_rejected() {
+        // Kinds 0..=3 are defined (3: a record whose fields carry flags, format v13); 4 and above are unknown.
+        for kind in [4u8, 5, 0x7F, 0x80, 0xFF] {
+            let mut w = Writer::default();
+            w.out.extend_from_slice(&MAGIC);
+            w.u16(BYTECODE_FORMAT_VERSION);
+            w.u32(0); // n_consts
+            w.u32(1); // n_typedefs = 1
+            w.u8(kind);
+            assert_eq!(
+                decode(&w.out).unwrap_err(),
+                DecodeError::BadTypeDefKind { kind }
+            );
+        }
+    }
+
+    /// A module whose only type definition is `R { a: Int, b: Int }` with the given visibility.
+    fn record_ab_module(visibility: FieldVisibility) -> BytecodeModule {
+        let mut m = BytecodeModule::new();
+        m.type_defs.push(TypeDef::Record {
+            name: "R".to_string(),
+            params: vec![],
+            fields: vec![
+                ("a".to_string(), TypeExpr::Prim(PrimTy::Int)),
+                ("b".to_string(), TypeExpr::Prim(PrimTy::Int)),
+            ],
+            visibility,
+        });
+        m
+    }
+
+    /// The bytes of [`record_ab_module`] with its type definition written by hand: `kind`, then, when `flags` is
+    /// given, one flags byte after each field's type. Built from the encoder's all-public bytes by replacing exactly
+    /// the type-definition bytes, so everything else is the encoder's.
+    fn record_ab_bytes(kind: u8, flags: Option<[u8; 2]>) -> Vec<u8> {
+        let base = enc(&record_ab_module(FieldVisibility::ALL_PUBLIC));
+        let mut td0 = Writer::default();
+        enc_type_def(
+            &mut td0,
+            &record_ab_module(FieldVisibility::ALL_PUBLIC).type_defs[0],
+        )
+        .unwrap();
+        let at = base
+            .windows(td0.out.len())
+            .position(|w| w == td0.out.as_slice())
+            .expect("the type definition occurs in the module");
+        let mut td = Writer::default();
+        td.u8(kind);
+        td.bytes(b"R", "name").unwrap();
+        td.u16(0); // no type parameters
+        td.u16(2); // two fields
+        for (k, f) in ["a", "b"].iter().enumerate() {
+            td.bytes(f.as_bytes(), "field name").unwrap();
+            enc_type_expr(&mut td, &TypeExpr::Prim(PrimTy::Int)).unwrap();
+            if let Some(fl) = flags {
+                td.u8(fl[k]);
+            }
+        }
+        let mut out = base[..at].to_vec();
+        out.extend_from_slice(&td.out);
+        out.extend_from_slice(&base[at + td0.out.len()..]);
+        out
+    }
+
+    #[test]
+    fn record_field_privacy_encoding_is_canonical() {
+        // A record without a private field is kind 0 with no flag bytes (the bytes every earlier record had); one with
+        // a private field is kind 3 with one flags byte per field. The hand-written layouts equal the encoder's.
+        let public = enc(&record_ab_module(FieldVisibility::ALL_PUBLIC));
+        assert_eq!(record_ab_bytes(0, None), public);
+        assert_eq!(
+            enc(&record_ab_module(FieldVisibility::from_private_flags([
+                false, false
+            ]))),
+            public
+        );
+        let b_private = FieldVisibility::from_private_flags([false, true]);
+        let bytes = enc(&record_ab_module(b_private.clone()));
+        assert_eq!(bytes, record_ab_bytes(3, Some([0, 1])));
+        assert_eq!(bytes.len(), public.len() + 2);
+        let back = decode(&bytes).expect("a record with a private field decodes");
+        assert_eq!(back.type_defs, record_ab_module(b_private).type_defs);
+        for (flags, private) in [([1u8, 0], [true, false]), ([1, 1], [true, true])] {
+            let back = decode(&record_ab_bytes(3, Some(flags))).expect("decodes");
+            let TypeDef::Record { visibility, .. } = &back.type_defs[0] else {
+                panic!("a record");
+            };
+            assert_eq!(*visibility, FieldVisibility::from_private_flags(private));
+            assert_eq!(enc(&back), record_ab_bytes(3, Some(flags)));
+        }
+    }
+
+    #[test]
+    fn record_field_flags_reject_reserved_bits_and_non_canonical_kind() {
+        for flags in [[2u8, 0], [0, 2], [3, 0], [0x80, 1], [1, 0xFE], [0xFF, 0xFF]] {
+            let bad = flags.iter().copied().find(|b| b & !1 != 0).unwrap();
+            assert_eq!(
+                decode(&record_ab_bytes(3, Some(flags))).unwrap_err(),
+                DecodeError::BadTag {
+                    what: "record field flags",
+                    value: bad,
+                },
+                "{flags:?}"
+            );
+        }
+        // Kind 3 with no private field is not the canonical encoding of any record.
+        assert_eq!(
+            decode(&record_ab_bytes(3, Some([0, 0]))).unwrap_err(),
+            DecodeError::BadTag {
+                what: "record field flags (kind 3 without a private field)",
+                value: 0,
+            }
+        );
+        // An input that ends where a flags byte is due is a truncation, for the first and for the last field.
+        for cut_at_field in [0usize, 1] {
+            let mut w = Writer::default();
+            w.out.extend_from_slice(&MAGIC);
+            w.u16(BYTECODE_FORMAT_VERSION);
+            w.u32(0); // n_consts
+            w.u32(1); // n_typedefs = 1
+            w.u8(3);
+            w.bytes(b"R", "name").unwrap();
+            w.u16(0);
+            w.u16(2);
+            for (k, f) in ["a", "b"].iter().enumerate() {
+                w.bytes(f.as_bytes(), "field name").unwrap();
+                enc_type_expr(&mut w, &TypeExpr::Prim(PrimTy::Int)).unwrap();
+                if k == cut_at_field {
+                    break;
+                }
+                w.u8(1);
+            }
+            assert_eq!(decode(&w.out).unwrap_err(), DecodeError::UnexpectedEof);
+        }
     }
 
     #[test]
@@ -4039,6 +4225,7 @@ mod tests {
                 name: format!("R{i}"),
                 params: vec![],
                 fields: vec![],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             });
         }
         let n_defs = m.type_defs.len() as u64;
@@ -4133,6 +4320,7 @@ mod tests {
             name: "Box".into(),
             params: vec![bound],
             fields: vec![("v".into(), TypeExpr::Param(0))],
+            visibility: crate::FieldVisibility::ALL_PUBLIC,
         }];
         m.closed = (instances)
             .into_iter()
@@ -4416,6 +4604,7 @@ mod tests {
                 name: "Rec".into(),
                 params: vec![],
                 fields: vec![("ab".into(), int_te()), ("c".into(), int_te())],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "E".into(),
@@ -4479,6 +4668,7 @@ mod tests {
                 name: "R".into(),
                 params: vec![],
                 fields: vec![("a".into(), int_te()), ("b".into(), int_te())],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "E".into(),
@@ -4539,11 +4729,13 @@ mod tests {
                 name: "R".into(),
                 params: vec![],
                 fields: vec![],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Record {
                 name: "Box".into(),
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), TypeExpr::Param(0))],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             },
         ];
         m.closed = (instances)
@@ -4731,6 +4923,7 @@ mod tests {
                 name: "Box".into(),
                 params: vec![CapabilityBits::empty()],
                 fields: vec![("v".into(), TypeExpr::Param(0))],
+                visibility: crate::FieldVisibility::ALL_PUBLIC,
             }];
             m.closed = ((0..n)
                 .map(|i| InstanceEntry {

@@ -55,6 +55,7 @@ fn rec(name: &str, params: Vec<CapabilityBits>, fields: Vec<TypeExpr>) -> TypeDe
             .enumerate()
             .map(|(i, t)| (format!("f{i}"), t))
             .collect(),
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     }
 }
 

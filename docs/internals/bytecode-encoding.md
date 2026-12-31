@@ -34,9 +34,10 @@ with a format that is an **explicit, stable byte layout** — independent of the
 
 ## Format version 13 (current): native identity
 
-Version 13 adds one section, **imports**, between the closed type table and the function table, and one instruction,
-the integer bit operation (opcode 55, below); every other section and every existing instruction encoding is unchanged
-byte for byte. The header carries `format_version: u16 = 13`.
+Version 13 adds one section, **imports**, between the closed type table and the function table, one instruction,
+the integer bit operation (opcode 55, below), and one type-definition kind, the **record with private fields** (kind
+`3`, below); every other section and every existing instruction and type-definition encoding is unchanged byte for
+byte. The header carries `format_version: u16 = 13`.
 
 | Opcode | Instruction | Operands, in wire order |
 |---|---|---|
@@ -67,6 +68,27 @@ imports := n_natives: u32, n_natives × (index: u32, name: u32 len + UTF-8, cont
 - An identity names a contract. It is **not** an authentication of the module: it does not prove where a module came
   from, that it is unmodified, or that its author is trusted.
 - A version 12 module (no imports, so no identity for its natives) is refused by version and recompiled.
+
+**Record with private fields (type-definition kind `3`).** A record that declares at least one private field is
+written with kind `3` and the kind-`0` layout, except that each field carries a **flags byte** after its `TypeExpr`:
+
+```text
+record3 := kind: u8 = 3, name, n_params: u16, n_params × capability byte,
+           n_fields: u16, n_fields × (name, TypeExpr, flags: u8)      flags bit 0 = private; bits 1–7 reserved
+```
+
+- A record without private fields is written as kind `0`, exactly as before, so every module whose records have no
+  private field encodes byte for byte as without this kind. The encoder chooses the kind from the flags it writes,
+  so the encoding stays canonical.
+- Decoding: a reserved flag bit is `BadTag { what: "record field flags" }`; a kind-`3` record with no private field
+  is `BadTag { what: "record field flags (kind 3 without a private field)" }` (it is not the canonical encoding of
+  any record); an input that ends where a flags byte is due is `UnexpectedEof`. The field count and every other
+  bound are those of kind `0`. Kinds `≥ 4` are `BadTypeDefKind`.
+- In memory the flags are the record's `FieldVisibility`. It has no execution semantics: construction, field access,
+  equality and hashing treat private fields like the others. The verifier only checks that the visibility describes
+  the record's fields (a module built in memory may not); `print` renders the public fields followed by `..`
+  (`vm-runtime.md`, *`print`*). Field privacy is a compile-time access rule of the declaring module; the flag in
+  the module is not an access control and gives no protection against a module that reads the field by index.
 
 ## Format versions 9–12 (previous)
 
@@ -150,7 +172,8 @@ resources:
    costs 3 metadata bytes (L10) and, where a primitive counts a node, one L5 node. Tags `0x05`, `0x08` and `≥ 0x0C`
    are `UnknownTypeExprTag`; a closed-table argument with another unknown tag is `MalformedClosedArg`.
 3. **Type definitions:** kind `2` is an **intrinsic** enum: a marker byte (`1` `Option`, `2` `Result`; any other value
-   is `BadTag { what: "intrinsic marker" }`) followed by the layout of kind `1`. Kinds `≥ 3` are `BadTypeDefKind`.
+   is `BadTag { what: "intrinsic marker" }`) followed by the layout of kind `1`. Kinds `≥ 3` were `BadTypeDefKind`
+   (format 13 defines kind `3`, the record with private fields).
    The decoder checks only the encoding; the exact shape of an intrinsic definition is the verifier's.
 4. **Instructions:** opcodes 34–37 — `CleanupPushClosure` (`func: u32`, `n_targs: u16` + `TypeExpr`s, `n_caps: u16`
    + registers), `CleanupPushDispose` (`handle`, `ty: u16`), `CleanupRun` (`dst`, a context flag byte `0`/`1`, then

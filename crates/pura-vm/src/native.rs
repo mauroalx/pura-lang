@@ -1590,22 +1590,37 @@ fn format_composite(
         TypeDef::Record {
             name,
             fields: fdefs,
+            visibility,
             ..
         } => {
             buf.put(name)?;
             buf.put(" { ")?;
-            for (i, (fname, _)) in fdefs.iter().enumerate() {
-                if i > 0 {
+            // Every field public: `Name { a: 1, b: 2 }`. Some field private: the public fields, then `..`
+            // (`Name { a: 1, .. }`, `Name { .. }`). Only the shown positions are walked, so a private field costs
+            // neither print work nor a visit of its value. One loop serves both forms, which keeps this frame (on the
+            // recursion path of nested values) as small as the all-public rendering needs.
+            let public = visibility.public_positions();
+            let shown = public.map_or(fdefs.len(), <[usize]>::len);
+            for j in 0..shown {
+                // `j < shown`, so the position exists; an absent one would fail the field lookup below.
+                let i = public.map_or(j, |p| p.get(j).copied().unwrap_or(usize::MAX));
+                if j > 0 {
                     buf.put(", ")?;
                 }
+                let (Some((fname, _)), Some(fv)) = (fdefs.get(i), fields.get(i)) else {
+                    return Err(NativeFailure::NotPrintable {
+                        found: ValTy::Composite(type_idx),
+                    });
+                };
                 buf.put(fname)?;
                 buf.put(": ")?;
-                let fv = fields.get(i).ok_or(NativeFailure::NotPrintable {
-                    found: ValTy::Composite(type_idx),
-                })?;
                 format_nested(fv, heap, type_defs, instances, depth + 1, work, buf)?;
             }
-            buf.put(" }")?;
+            buf.put(match public {
+                None => " }",
+                Some(_) if shown == 0 => ".. }",
+                Some(_) => ", .. }",
+            })?;
         }
         TypeDef::Enum { name, variants, .. } => {
             let var = variants
@@ -2625,6 +2640,7 @@ mod tests {
                     ("hostname".to_string(), TypeExpr::Prim(PrimTy::Str)),
                     ("asn".to_string(), TypeExpr::Prim(PrimTy::Int)),
                 ],
+                visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
             },
             TypeDef::Enum {
                 name: "Status".to_string(),
@@ -2678,6 +2694,113 @@ mod tests {
         );
     }
 
+    /// A record definition with the given `(name, private)` fields, all of type `Int`.
+    fn record_def(name: &str, fields: &[(&str, bool)]) -> TypeDef {
+        TypeDef::Record {
+            name: name.to_string(),
+            params: vec![],
+            fields: fields
+                .iter()
+                .map(|(f, _)| ((*f).to_string(), TypeExpr::Prim(PrimTy::Int)))
+                .collect(),
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(
+                fields.iter().map(|(_, p)| *p),
+            ),
+        }
+    }
+
+    /// One instance per type definition (instance id == type-definition index).
+    fn identity_instances(n: u32) -> Vec<ClosedEntry> {
+        (0..n)
+            .map(|base| ClosedEntry::Instance(InstanceEntry { base, args: vec![] }))
+            .collect()
+    }
+
+    #[test]
+    fn private_fields_print_as_an_ellipsis_after_the_public_fields() {
+        let defs = vec![
+            record_def("Mixed", &[("a", false), ("secret", true), ("b", false)]),
+            record_def("Hidden", &[("x", true), ("y", true)]),
+            record_def("Open", &[("p", false), ("q", false)]),
+            record_def("Tail", &[("secret", true), ("z", false)]),
+        ];
+        let inst = identity_instances(4);
+        let mixed = vcomp(0, 0, vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        assert_eq!(
+            format_printable(&mixed, &defs, &inst).unwrap(),
+            "Mixed { a: 1, b: 3, .. }"
+        );
+        let hidden = vcomp(1, 0, vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(
+            format_printable(&hidden, &defs, &inst).unwrap(),
+            "Hidden { .. }"
+        );
+        // No private field: unchanged rendering.
+        let open = vcomp(2, 0, vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(
+            format_printable(&open, &defs, &inst).unwrap(),
+            "Open { p: 1, q: 2 }"
+        );
+        // A private field before a public one.
+        let tail = vcomp(3, 0, vec![Value::Int(9), Value::Int(4)]);
+        assert_eq!(
+            format_printable(&tail, &defs, &inst).unwrap(),
+            "Tail { z: 4, .. }"
+        );
+    }
+
+    #[test]
+    fn a_private_field_value_is_never_visited() {
+        // The private field holds a value that cannot be printed (a cell, refused when visited): printing the record
+        // succeeds only because the value is not visited.
+        let defs = vec![record_def("Guarded", &[("shown", false), ("cell", true)])];
+        let inst = identity_instances(1);
+        let cell = with_heap(|h| alloc_or_release(h, HObj::Cell(Value::Int(5))).unwrap());
+        let g = vcomp(0, 0, vec![Value::Int(7), cell]);
+        assert_eq!(
+            format_printable(&g, &defs, &inst).unwrap(),
+            "Guarded { shown: 7, .. }"
+        );
+        // The same layout with the field public visits the cell and is refused.
+        let open = vec![record_def("Guarded", &[("shown", false), ("cell", false)])];
+        let cell = with_heap(|h| alloc_or_release(h, HObj::Cell(Value::Int(5))).unwrap());
+        let g = vcomp(0, 0, vec![Value::Int(7), cell]);
+        assert_eq!(
+            format_printable(&g, &open, &inst),
+            Err(NativeFailure::NotPrintable { found: ValTy::Cell })
+        );
+    }
+
+    #[test]
+    fn private_fields_cost_no_print_work_at_the_limit() {
+        // `P { a, b, priv c }` with `a`, `b` and `c` all sharing the level below: a level costs 1 + 2 × (level below)
+        // units when `c` is skipped, so level 19 costs 2^20 − 1 units. Wrapped in `W { x }` it is exactly
+        // `MAX_PRINT_WORK` (accepted); in `W2 { x, y }` one unit more (refused). Visiting `c`, or charging it even one
+        // unit, would exceed the limit at both sizes.
+        let defs = vec![
+            record_def("P", &[("a", false), ("b", false), ("c", true)]),
+            record_def("W", &[("x", false)]),
+            record_def("W2", &[("x", false), ("y", false)]),
+        ];
+        let inst = identity_instances(3);
+        let mut v = Value::Int(1);
+        for _ in 0..19 {
+            let (b, c) = (dup(&v), dup(&v));
+            v = vcomp(0, 0, vec![v, b, c]);
+        }
+        let at = vcomp(1, 0, vec![dup(&v)]);
+        let text = format_printable(&at, &defs, &inst).expect("exactly at the work limit");
+        assert!(text.starts_with("W { x: P { a: P { a: "));
+        assert!(text.ends_with(", .. }, .. } }"));
+        // 2^19 leaves `1` and 2^19 − 1 records `P { a: _, b: _, .. }` (18 bytes each), inside `W { x: _ }`.
+        assert_eq!(text.len(), (1 << 19) + 18 * ((1 << 19) - 1) + 9);
+        let over = vcomp(2, 0, vec![v, Value::Int(0)]);
+        assert_eq!(
+            format_printable(&over, &defs, &inst),
+            Err(NativeFailure::FormatLimitExceeded)
+        );
+    }
+
     // ---- output-byte accounting (shared subtrees, byte budget, output steps, atomicity, storage failure) ----------
 
     /// One record definition `P { a, b }` and its instance (instance id 0), for shared-subtree values.
@@ -2689,6 +2812,7 @@ mod tests {
                 ("a".to_string(), TypeExpr::Prim(PrimTy::Str)),
                 ("b".to_string(), TypeExpr::Prim(PrimTy::Str)),
             ],
+            visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
         }];
         let inst = vec![ClosedEntry::Instance(InstanceEntry {
             base: 0,

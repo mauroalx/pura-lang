@@ -326,8 +326,10 @@ fn code(s: Status) -> Int {
   ```
 
 - **Printing:** `print` renders a record as `Type { field: value, … }` and an enum as `Type::Variant` or
-  `Type::Variant(p0, p1)`, recursively; nested strings are quoted. Private fields (§11.7) are currently printed
-  like the others (KL-MEM-02).
+  `Type::Variant(p0, p1)`, recursively; nested strings are quoted. A record with private fields (§11.7) shows only
+  its public fields, followed by `..`: `Date { label: "x", .. }`, or `Counter { .. }` when every field is private.
+  A private field's value is never printed nor visited, in any module (the declaring one included). A record
+  without private fields prints every field.
 
 ### 11.5 Limitations (Alpha; see [`known-limitations.md`](known-limitations.md))
 
@@ -449,8 +451,10 @@ field = [ "priv" ] IDENT ":" type ;
 - **Signatures.** A private field may have a type that is not public; a public field of a public record still cannot
   (`semantic:E0045`).
 - **Not a sandbox.** Privacy is a compile-time rule about which modules may *name* a field. It does not hide the
-  value: structural equality (§11.4) compares private fields too, `print` currently shows them (KL-MEM-02), and the
-  bytecode and the running program contain them. Enum payloads have no privacy.
+  value: structural equality (§11.4) compares private fields too, and the bytecode and the running program contain
+  them. `print` shows a record's public fields followed by `..` (§11.4), so program output neither exposes nor fixes
+  a type's private representation; this is a rule about output, not a confidentiality guarantee. Enum payloads have
+  no privacy.
 
 ## 12. Generics — minimal subset (Alpha A1.3)
 

@@ -134,6 +134,8 @@ pub const EXEC_PROGRAMS: &[&str] = &[
     // Format 13: the integer bit operation (every sub-operation, in a contained loop and in a callee), ending with a
     // shift count out of range.
     "fuzz/seeds/exec_programs/int_bits.pr",
+    // Format 13: records with private fields printed (public fields then `..`), nested, generic and in collections.
+    "fuzz/seeds/exec_programs/private_print.pr",
 ];
 
 /// Seed file name of an [`EXEC_PROGRAMS`] entry: `x_<file stem>.bc`.
@@ -548,6 +550,7 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         name: "Box".into(),
         params: vec![pura_bytecode::CapabilityBits::empty()],
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     closed_fn_cell.closed = vec![
         ClosedEntry::Func(FuncTypeEntry {
@@ -603,6 +606,7 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         name: "R".into(),
         params: vec![],
         fields: vec![],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     construct_func.closed = vec![
         ClosedEntry::Instance(InstanceEntry {
@@ -744,6 +748,38 @@ pub fn malformed() -> Vec<(String, Vec<u8>, Expect)> {
         enc(&bits(pura_bytecode::IntBitsOp::Shl, 1)),
         Expect::Verify("TypeMismatch"),
     ));
+    // Format 13: a record with private fields (type-definition kind 3, one flags byte per field). A reserved flag bit,
+    // and a kind-3 record whose flags mark no field private (not the canonical encoding of any record).
+    let flagged = |flags: [bool; 2]| {
+        let mut m = module(vec![main_with(vec![ret.clone()], 1)]);
+        m.type_defs.push(TypeDef::Record {
+            name: "Priv".into(),
+            params: vec![],
+            fields: vec![("a".into(), int()), ("b".into(), int())],
+            visibility: pura_bytecode::FieldVisibility::from_private_flags(flags),
+        });
+        m
+    };
+    out.push((
+        "record_field_flags_reserved_bit",
+        patched(&flagged([true, true]), &flagged([true, false]), 0x02),
+        Expect::Decode("BadTag"),
+    ));
+    // Both flags bytes of the all-private record cleared: each is located against the unmodified encoding.
+    let both = enc(&flagged([true, true]));
+    let mut no_private = both.clone();
+    for other in [flagged([false, true]), flagged([true, false])] {
+        let y = enc(&other);
+        let at = (0..y.len())
+            .find(|&i| both[i] != y[i])
+            .expect("the modules differ in one flags byte");
+        no_private[at] = 0;
+    }
+    out.push((
+        "record_kind3_without_private_field",
+        no_private,
+        Expect::Decode("BadTag"),
+    ));
     out.into_iter()
         .map(|(n, b, e)| (format!("v8m_{n}.bc"), b, e))
         .collect()
@@ -858,6 +894,7 @@ fn v6_families() -> Vec<(&'static str, Vec<u8>, Expect)> {
         name: "Holder".into(),
         params: vec![],
         fields: vec![("h".into(), TypeExpr::Prim(PrimTy::Handle(1)))],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     });
     out.push((
         "handle_in_record_field",

@@ -271,7 +271,10 @@ A generic module is verified in a fixed order; every step fails closed with a sp
    built directly rather than decoded); this is checked before the table is traversed.
 2. **Definitions.** The definition graph must be acyclic, counting bases nested inside application
    arguments (`Box<Node>` inside `Node` is recursion). Every type application in a field/payload slot
-   must **entail** its base's declared bounds, using the definition's own parameter bounds.
+   must **entail** its base's declared bounds, using the definition's own parameter bounds. Before that, every
+   composite has at most 65,535 members and a record's field visibility (format 13) must describe its own fields
+   (`TypeDefMalformed` otherwise; a decoded module always satisfies both). The visibility is checked, never used:
+   no instruction's typing or admission depends on whether a field is private.
 3. **Growth check.** A parameter-level weighted graph over every application site (slots, signatures,
    open tables, call type arguments) must have no reachable strictly-positive-weight cycle, so the
    instantiation closure is finite. This check is sound and conservative: it rejects some programs that

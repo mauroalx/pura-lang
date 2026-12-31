@@ -67,8 +67,14 @@
   literal of its type written, only in the module that declares the record; elsewhere each is `semantic:E0043`, and
   values come from the module's functions. `priv` is a contextual marker, not a reserved word. Privacy belongs to the
   declaration (independent of type arguments); a private field may have a non-public type. It is a compile-time
-  access rule, not a sandbox: equality compares private fields and `print` still shows them (known limitation
-  KL-MEM-02). See the language reference §11.7.
+  access rule, not a sandbox: equality compares private fields. See the language reference §11.7.
+- **Printing hides private fields:** `print` of a record with private fields shows its public fields followed by
+  `..` (`Date { label: "x", .. }`, `Counter { .. }`), in every module, without visiting a private field's value
+  (no print work is charged for it); records without private fields print exactly as before. The bytecode carries
+  the privacy of each field in a new record type-definition kind (`3`, one flags byte per field), used only for
+  records that declare a private field, so every other module encodes byte for byte as before. Privacy stays a
+  compile-time access rule; the printed form keeps output from exposing or fixing a representation, it does not
+  make values confidential.
 
 ### Changed (type-argument inference)
 

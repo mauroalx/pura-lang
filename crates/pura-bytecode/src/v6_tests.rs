@@ -128,6 +128,7 @@ fn box_def() -> TypeDef {
         name: "Box".into(),
         params: vec![CapabilityBits::empty()],
         fields: vec![("v".into(), TypeExpr::Param(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     }
 }
 
@@ -1101,6 +1102,7 @@ fn confinement_type_definitions() {
         name: "Bad".into(),
         params: vec![],
         fields: vec![("h".into(), handle(0))],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     });
     assert_eq!(err(&m), confinement("a type definition mentions a handle"));
     let mut m = trivial();
@@ -1417,6 +1419,7 @@ fn function_types_taking_a_handle_are_no_route_for_storing_one() {
         name: "Holder".into(),
         params: vec![],
         fields: vec![("f".into(), fn_taking_lock())],
+        visibility: crate::FieldVisibility::ALL_PUBLIC,
     });
     assert_eq!(err(&m), mentions);
     // A closure environment: a capture slot of type `fn(H)`, or of `Box<fn(H)>`.
@@ -1691,12 +1694,12 @@ fn intrinsic_marker_bytes_are_closed() {
             what: "an intrinsic definition does not have its exact shape"
         })
     );
-    // Kind 3 and above stay undefined.
+    // Kind 3 is the record with private fields (format 13); kind 4 and above stay undefined.
     let mut x = bytes;
-    x[at - 1] = 3;
+    x[at - 1] = 4;
     assert_eq!(
         crate::decode(&x).unwrap_err(),
-        crate::DecodeError::BadTypeDefKind { kind: 3 }
+        crate::DecodeError::BadTypeDefKind { kind: 4 }
     );
 }
 

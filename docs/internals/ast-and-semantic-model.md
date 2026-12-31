@@ -47,8 +47,10 @@ privacy of every field with the field list of `RecordDef`/`GenericRecordDef` (se
 first private field precomputed) and the declaring module in the record owner tables. Every read, write and call of a
 field is typed by `infer_field`, which calls `check_field_visible`; every record literal goes through
 `check_construction_visible` before its shape is checked. Both report `E0043` outside the declaring module. The E0045
-check of public declarations skips private fields. Privacy is a compile-time rule: lowering, the bytecode and the VM
-are unchanged by it.
+check of public declarations skips private fields. Privacy is a compile-time rule. Lowering also carries each field's
+flag into the record's bytecode type definition (`RecordDef::field_is_private` / `GenericRecordDef::field_is_private`,
+format 13 kind `3`), where its only use is `print`, which shows the public fields followed by `..`; field access,
+construction, equality and hashing in the VM are unchanged by it.
 
 ### `to_sexpr` (test oracle)
 

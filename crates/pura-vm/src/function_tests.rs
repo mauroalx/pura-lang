@@ -1126,6 +1126,7 @@ fn a_field_store_of_a_closure_capturing_its_target_copies_the_target() {
         name: "Box".into(),
         params: vec![],
         fields: vec![("f".into(), fty), ("n".into(), int())],
+        visibility: pura_bytecode::FieldVisibility::ALL_PUBLIC,
     }];
     m.closed = vec![ClosedEntry::Instance(InstanceEntry {
         base: 0,

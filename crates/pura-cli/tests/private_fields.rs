@@ -430,10 +430,110 @@ fn priv_before_a_member_function_is_a_syntax_error() {
 }
 
 #[test]
-fn printing_still_shows_private_fields_for_now() {
-    // Documented limitation: printing a value prints every field, private ones included.
-    let r = with_geo("from geo import Date\n\nfn main() {\n    print(Date::new(4, \"x\"))\n}\n");
+fn printing_shows_the_public_fields_and_an_ellipsis_for_private_ones() {
+    // Printing never shows a private field's value: the public fields, then `..`. This holds in every module, the
+    // declaring one included (the rendering belongs to the value, not to the module printing it).
+    let r = with_geo(
+        "from geo import Date, Cell\n\nfn main() {\n    print(Date::new(4, \"x\"))\n    print(Cell::of(7), Cell::of(\"s\"))\n}\n",
+    );
     assert_eq!(r.code, exit::SUCCESS, "stderr: {}", r.err);
     // A record of another module is printed with its module-qualified name.
-    assert_eq!(r.out, "$app:geo.Date { days: 4, label: \"x\" }\n");
+    assert_eq!(
+        r.out,
+        "$app:geo.Date { label: \"x\", .. }\n$app:geo.Cell { .. } $app:geo.Cell { .. }\n"
+    );
+}
+
+#[test]
+fn printing_inside_the_declaring_module_also_hides_private_fields() {
+    let out = ok_out(
+        "record Counter {
+    priv n: Int,
+}
+
+record Mixed {
+    priv a: Int,
+    b: String,
+    priv c: Bool,
+    d: Int,
+}
+
+record Open {
+    x: Int,
+    y: Int,
+}
+
+fn main() {
+    print(Counter { n: 1 })
+    print(Mixed { a: 1, b: \"two\", c: true, d: 4 })
+    print(Open { x: 1, y: 2 })
+}
+",
+    );
+    assert_eq!(
+        out,
+        "Counter { .. }\nMixed { b: \"two\", d: 4, .. }\nOpen { x: 1, y: 2 }\n"
+    );
+}
+
+#[test]
+fn nested_and_contained_records_hide_private_fields_at_every_level() {
+    let out = ok_out(
+        "record Inner {
+    shown: Int,
+    priv hidden: String,
+}
+
+record Outer {
+    priv secret: Inner,
+    inner: Inner,
+}
+
+record Box<T> {
+    priv item: T,
+    tag: Int,
+}
+
+fn main() {
+    let i = Inner { shown: 1, hidden: \"h\" }
+    print(Outer { secret: i, inner: Inner { shown: 2, hidden: \"k\" } })
+    print([i, Inner { shown: 3, hidden: \"z\" }])
+    print([\"k\": i])
+    print(Some(i))
+    let r: Result<Int, Inner> = Err(i)
+    print(r)
+    print(Box { item: i, tag: 5 }, Box { item: [1, 2], tag: 6 })
+    print(Box { item: Box { item: 0, tag: 8 }, tag: 9 })
+}
+",
+    );
+    assert_eq!(
+        out,
+        "Outer { inner: Inner { shown: 2, .. }, .. }
+[Inner { shown: 1, .. }, Inner { shown: 3, .. }]
+[\"k\": Inner { shown: 1, .. }]
+Option::Some(Inner { shown: 1, .. })
+Result::Err(Inner { shown: 1, .. })
+Box { tag: 5, .. } Box { tag: 6, .. }
+Box { tag: 9, .. }
+"
+    );
+}
+
+#[test]
+fn values_that_print_alike_can_still_differ_in_private_fields() {
+    // Printing hides the private fields; equality still compares them.
+    let out = ok_out(
+        "record Counter {
+    priv n: Int,
+}
+
+fn main() {
+    let a = Counter { n: 1 }
+    let b = Counter { n: 2 }
+    print(a, b, a == b, a == Counter { n: 1 })
+}
+",
+    );
+    assert_eq!(out, "Counter { .. } Counter { .. } false true\n");
 }
