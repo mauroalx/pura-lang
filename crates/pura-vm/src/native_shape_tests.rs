@@ -149,6 +149,28 @@ fn a_list_element_of_the_wrong_type_is_refused() {
     assert_eq!((expected, found), (ValTy::Str, ValTy::Int));
 }
 
+/// A list described by the native (`Out::List`) is built against the declared `List<String>` and returned: the empty
+/// list and a list of two strings, in order. No catalog native builds such a list today (an input-sized list uses a
+/// list admission), so a replaced implementation is the only way a run reaches this construction path. Nothing leaks.
+#[test]
+fn a_list_described_by_the_native_is_built_and_returned() {
+    let m = compile(SPLIT);
+    let cases: [(&'static [&'static str], &str); 2] = [
+        (&[], "start\n[]\n"),
+        (&["x", "y"], "start\n[\"x\", \"y\"]\n"),
+    ];
+    for (items, want) in cases {
+        let mut h = host();
+        h.replace_impl(index(Native::TestSplit), move |_, cx| {
+            cx.build(Out::List(items.iter().map(|s| Out::Str(s)).collect()))
+        });
+        let (r, out) = run_on(&h, &m);
+        assert!(r.is_ok(), "{items:?}: {r:?}");
+        assert_eq!(out, want, "{items:?}");
+        assert_eq!(crate::exec::test_hooks::last_live(), 0, "no leak");
+    }
+}
+
 /// A result of the wrong outer shape (an `Option` where a `List` is declared, and a `List` where a `Result` is
 /// declared) is refused before anything is built.
 #[test]

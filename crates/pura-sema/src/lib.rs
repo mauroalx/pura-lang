@@ -6974,7 +6974,7 @@ impl Analyzer {
                         }
                         return self.infer_coll_method(*id, bt, field, args, *span);
                     }
-                    // A method declared by the receiver's type, when the type has no field of that name.
+                    // On a record or enum without a field of that name: a declared method, or `E0061`.
                     if let Some(t) =
                         self.try_infer_method_call(*id, bt, field, type_args, args, *span)
                     {

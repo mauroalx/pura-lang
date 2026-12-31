@@ -39,7 +39,8 @@ by the `fuzz_seeds` example (`crates/pura-cli/examples/fuzz_seeds/`), which comp
 in its `corpus.rs` with the production pipeline and writes `v8_<name>.bc`. The programs under
 `seeds/exec_programs/` (loops over collections, failures inside loops, collection ownership, a step budget inside a
 run, the compiled map match, a loop latch in a recursive call chain, the integer bit operations ending with a shift count
-out of range) are compiled against the conformance catalog and
+out of range, records with private fields printed, opaque values in the open type expressions of generic functions)
+are compiled against the conformance catalog and
 written as `x_<name>.bc`. Generation is deterministic,
 so no binary seed is stored: `seeds/v8-corpus.sha256` is the manifest of the expected files. The seeds are compiled
 bytecode, so their hashes change whenever code generation changes: regenerate the manifest with the commands below
@@ -81,6 +82,17 @@ The `fuzz_seed_corpus` test also checks every generated seed against its manifes
 rejection seed against its manifest), with a test-only SHA-256 pinned by the FIPS 180-4 examples, so a lowering change
 that alters seed bytes without regenerating the manifest fails the ordinary test run; the manual `sha256sum -c` above
 remains available for the written files.
+
+### `modules` seeds and the verification oracle
+
+The `modules` target compiles whole programs and requires the compiler's output to verify, with exactly two
+exceptions that the language assigns to the verifier rather than to the front end: more cleanup entries registered in
+one frame than the verifier admits (`CleanupDepthExceeded`) and a generic instantiation that grows without bound
+(`ExpandingInstantiation`). A program reaching either is accepted by analysis and lowering and refused before it runs,
+so the target stops there without a finding; any other verifier error on compiler output is a finding. The
+`seeds/modules/refusal_*.hex` seeds are the conformance programs that reach these two refusals, and
+`limit_cleanup_depth_at_limit.hex` is the accepted side of the cleanup-depth boundary; the `fuzz_seed_corpus` test
+checks that they equal those programs and that the verifier refuses them with exactly these errors.
 
 ### Format-v4, v5, v6 and v7 rejection seeds (stored)
 

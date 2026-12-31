@@ -62,10 +62,6 @@ impl MemberTables {
         self.tables.get(&key)?.get(name)
     }
 
-    fn has_members(&self, key: MemberKey) -> bool {
-        self.tables.get(&key).is_some_and(|t| !t.is_empty())
-    }
-
     /// The generic function registered for the member function whose name is node `id`, if it is generic.
     pub(crate) fn generic_of(&self, id: NodeId) -> Option<u32> {
         self.generic_ids.get(&id).copied()
@@ -250,9 +246,10 @@ impl Analyzer {
         false
     }
 
-    /// Types `recv.name(args)` as a call of a user-declared method, if the receiver's type has a member table and no
-    /// field `name` (fields are resolved first). `None` leaves the call to the field-call typing. `recv_ty` is the
-    /// already inferred receiver type.
+    /// Types `recv.name(args)` on a record or enum receiver that has no field `name` (fields are resolved first): a call
+    /// of a user-declared method, or `E0061` when the type has no member `name`, whether or not it declares members.
+    /// `None` (the receiver is not a record or enum, or has a field `name`) leaves the call to the field-call typing.
+    /// `recv_ty` is the already inferred receiver type.
     pub(crate) fn try_infer_method_call(
         &mut self,
         id: NodeId,
@@ -267,9 +264,6 @@ impl Analyzer {
             return None;
         }
         let Some(entry) = self.members.lookup(key, &field.name).cloned() else {
-            if !self.members.has_members(key) {
-                return None;
-            }
             for x in args {
                 self.infer_expr(x);
             }

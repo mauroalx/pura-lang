@@ -309,3 +309,61 @@ fn a_public_member_cannot_expose_a_private_type() {
     assert_eq!(r.code, exit::COMPILE_ERROR, "stderr: {}", r.err);
     assert!(mentions(&r.err, "semantic:E0045"), "{}", r.err);
 }
+
+/// The semantic diagnostic codes of a single-module program, in order (`semantic:E…`).
+fn semantic_codes(src: &str) -> Vec<String> {
+    let (_, parsed) = pura_parser::parse_source("t.pr", src);
+    assert!(!parsed.diagnostics.has_errors(), "parse: {src}");
+    let a = pura_sema::analyze_with_options(
+        &parsed.program,
+        usize::MAX,
+        pura_sema::AnalysisOptions::default(),
+    );
+    a.diagnostics
+        .semantic_ids()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect()
+}
+
+/// A call `recv.name(…)` on a record or enum that has neither a field nor a member `name` is `semantic:E0061`, whether
+/// or not the type declares members (records, enums, their generic forms, open receivers in generic code, with or
+/// without type arguments on the call); the arguments are still typed for their own diagnostics. Unchanged: `recv.name`
+/// without a call is `semantic:E0025`, as is a call on a receiver that is not a record or enum.
+#[test]
+fn an_unknown_member_call_is_e0061_whether_or_not_the_type_declares_members() {
+    let e0061 = || vec!["semantic:E0061".to_string()];
+    let e0025 = || vec!["semantic:E0025".to_string()];
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        // Types without members.
+        ("record P { x: Int }\nfn main() {\n    let p = P { x: 1 }\n    print(p.nope())\n}\n", e0061()),
+        ("enum E { A, B }\nfn main() {\n    let e = E::A\n    print(e.nope(1))\n}\n", e0061()),
+        ("record B<T> { v: T }\nfn main() {\n    let b = B { v: 1 }\n    print(b.nope())\n}\n", e0061()),
+        ("enum O<T> { N, S(T) }\nfn main() {\n    let o = O::<Int>::S(1)\n    print(o.nope())\n}\n", e0061()),
+        ("record P { x: Int }\nfn main() {\n    let p = P { x: 1 }\n    print(p.nope::<Int>())\n}\n", e0061()),
+        ("record B<T> { v: T }\nfn f<T>(b: B<T>) {\n    b.nope()\n}\nfn main() {\n}\n", e0061()),
+        // The arguments are typed first: their own error, then the unknown member.
+        (
+            "record P { x: Int }\nfn main() {\n    let p = P { x: 1 }\n    print(p.nope(1 + true))\n}\n",
+            vec!["semantic:E0016".to_string(), "semantic:E0061".to_string()],
+        ),
+        // A type with members (the rule before the unification, kept).
+        ("record P {\n    x: Int,\n\n    fn one(self) -> Int {\n        return 1\n    }\n}\nfn main() {\n    print(P { x: 1 }.nope())\n}\n", e0061()),
+        // Unchanged: an access without a call, and a call on a receiver that is not a record or enum.
+        ("record P { x: Int }\nfn main() {\n    let p = P { x: 1 }\n    let y = p.nope\n}\n", e0025()),
+        ("enum E { A }\nfn main() {\n    let y = E::A.nope\n}\n", e0025()),
+        ("fn main() {\n    let n = 1\n    print(n.nope())\n}\n", e0025()),
+    ];
+    for (src, want) in cases {
+        assert_eq!(semantic_codes(src), want, "{src}");
+    }
+    let r = run_src(
+        "record P { x: Int }\nfn main() {\n    let p = P { x: 1 }\n    print(p.nope())\n}\n",
+    );
+    assert_eq!(r.code, exit::COMPILE_ERROR, "{}", r.err);
+    assert!(
+        r.err.contains("no field or method `nope` on `P`"),
+        "{}",
+        r.err
+    );
+}

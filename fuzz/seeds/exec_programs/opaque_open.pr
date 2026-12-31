@@ -1,0 +1,43 @@
+record Pair<A, B> {
+    a: A,
+    b: B,
+}
+
+enum Slot<T> {
+    Empty,
+    Held(T, TestPath),
+}
+
+fn with_path<T>(x: T, p: TestPath) -> Pair<T, TestPath> {
+    return Pair::<T, TestPath> { a: x, b: p }
+}
+
+fn hold<T>(x: T, p: TestPath) -> Slot<T> {
+    return Slot::<T>::Held(x, p)
+}
+
+fn paths<T>(x: T, p: TestPath) -> List<TestPath> {
+    let ps: List<TestPath> = [p, p]
+    return ps
+}
+
+fn same<T: Equatable>(a: T, b: T) -> Bool {
+    return a == b
+}
+
+fn label(p: TestPath) -> String {
+    return test_path_text(p)
+}
+
+fn main() {
+    let p = test_path("a/b")
+    let q = with_path(1, p)
+    print(q)
+    print(label(q.b))
+    match hold("x", test_path("c")) {
+        Slot::Held(v, r) => print(v, r),
+        Slot::Empty => print("empty"),
+    }
+    print(paths(true, p))
+    print(same(p, test_path("a/b")), same(p, test_path("z")))
+}

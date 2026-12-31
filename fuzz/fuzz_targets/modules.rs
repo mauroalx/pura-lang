@@ -4,9 +4,10 @@
 //! cycle detection and every resolution budget; then, for a resolved acyclic program, name binding (imports, aliases,
 //! qualified names, re-exports, wildcard tiers, visibility), per-module prelude shadowing and the semantic checks over
 //! all modules; then, for an analyzed program, constant evaluation, lowering into one bytecode module, verification
-//! and execution under small explicit budgets (steps, frames, call depth, equality and resolution work), with output
-//! discarded. Small limits keep each run fast. Must never panic, hang or exceed its budgets. Does not reach any
-//! filesystem: the production source providers are not exercised here.
+//! (where only the cleanup-depth and expanding-instantiation limits may refuse compiler output) and execution under
+//! small explicit budgets (steps, frames, call depth, equality and resolution work), with output discarded. Small
+//! limits keep each run fast. Must never panic, hang or exceed its budgets. Does not reach any filesystem: the
+//! production source providers are not exercised here.
 //!
 //! Input layout: chunks separated by NUL bytes. Chunk 0 is the entry source. Every later chunk is `path\nsource`, where
 //! `path` is a dot-separated logical path; a path starting with `lib:` goes to the library aliased `@lib`.
@@ -129,10 +130,22 @@ fuzz_target!(|data: &[u8]| {
             if low.diagnostics.has_errors() {
                 return;
             }
-            // The compiler's output must always verify.
+            // The compiler's output must verify, except for the two static limits the language contract assigns to
+            // the verifier rather than to the front end: more registered cleanup entries in one frame than the
+            // verifier admits, and a generic instantiation that grows without bound. A program reaching either one
+            // is analysed and lowered without a diagnostic and then refused before it runs (the conformance
+            // programs `runtime/cleanup_depth_over_limit.pr` and `runtime/generic_prohibited_growth.pr`). Every
+            // other verifier error on compiler output is a defect of the compiler or of the verifier.
             let host = pura_vm::NativeHost::standard().with_collections();
             let reg = host.registry();
-            let v = pura_bytecode::verify(&low.module, &reg).expect("compiler output verifies");
+            let v = match pura_bytecode::verify(&low.module, &reg) {
+                Ok(v) => v,
+                Err(
+                    pura_bytecode::VerifyError::CleanupDepthExceeded { .. }
+                    | pura_bytecode::VerifyError::ExpandingInstantiation { .. },
+                ) => return,
+                Err(e) => panic!("compiler output verifies: {e:?}"),
+            };
             let limits = pura_vm::Limits {
                 steps: pura_vm::StepPolicy::finite(20_000).expect("supported step budget"),
                 max_call_depth: 64,

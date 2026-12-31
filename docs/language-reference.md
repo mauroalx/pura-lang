@@ -411,8 +411,11 @@ assoc_call  = IDENT [ "::" type_args ] "::" IDENT [ "::" type_args ] call_suffix
   function with the same name is unrelated, and local bindings never affect member lookup. A member named like a field
   or variant of its type, two members with the same name, or a member type parameter that repeats one of the type's
   are `semantic:E0021`. A member named without a call (`p.moved`, `Point::new`) is `semantic:E0062`: members are not
-  values. Calling a method through the type path (`Point::moved(p, 1, 0)`), an associated function on a value, or an
-  unknown member of a type that declares members is `semantic:E0061`.
+  values. Calling a method through the type path (`Point::moved(p, 1, 0)`), an associated function on a value, or a
+  member the type does not have is `semantic:E0061`: a call `recv.name(…)` on a record or enum that has neither a
+  field nor a member `name` is `semantic:E0061` ("no field or method"), whether or not the type declares any members.
+  The same name without a call (`p.name`) is `semantic:E0025` ("has no field"), as is a call on a receiver that is not
+  a record, an enum or a collection (`n.name()` on an `Int`).
 - **Syntax errors** (`syntax:S0022`): a type written on `self`, `pub` before anything but `fn` in a type body, a field
   or variant after a member, `priv` before a member function.
 

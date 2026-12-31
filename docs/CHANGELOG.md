@@ -27,6 +27,19 @@
 - A run that ends with a heap reservation still outstanding (trusted code leaked an admission's builder) ends as an
   integrity error (`HeapIntegrity`).
 
+### Changed (diagnostics: unknown member calls, EXPERIMENTAL)
+
+- A call `recv.name(…)` on a record or enum that has neither a field nor a member `name` is now always
+  `semantic:E0061` ("no field or method `name` on `T`"), whether or not the type declares members. Before, this code
+  was reported only when the type declared at least one member; on a record or enum without members the same call
+  was `semantic:E0025` ("record `T` has no field `name`", or "field access requires a record, found `T`" for an enum).
+  Only programs that were already invalid change: they now report `semantic:E0061` where they reported
+  `semantic:E0025`, including calls with explicit type arguments (`p.name::<Int>()`, before `semantic:E0031` on a type
+  without members) and calls on generic records and enums. Unchanged: `p.name` without a call is `semantic:E0025`; a
+  call on a receiver that is not a record, an enum or a collection (`n.name()` on an `Int`) is `semantic:E0025`;
+  calling a field of function type is unaffected; collection members keep their own rules. The arguments of the call
+  are still checked for their own errors. No bytecode change.
+
 ### Added (native kernels outside the VM and scoped admission, EXPERIMENTAL)
 
 - A catalog group can now be implemented outside the VM: the host injects a set of kernels when it builds its native

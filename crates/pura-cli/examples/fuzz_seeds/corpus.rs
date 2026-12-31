@@ -136,6 +136,9 @@ pub const EXEC_PROGRAMS: &[&str] = &[
     "fuzz/seeds/exec_programs/int_bits.pr",
     // Format 13: records with private fields printed (public fields then `..`), nested, generic and in collections.
     "fuzz/seeds/exec_programs/private_print.pr",
+    // Format 13: opaque value leaves (the test-only `TestPath`) inside the open type expressions of generic functions:
+    // signatures, a type application beside a type parameter, a collection type and an enum payload.
+    "fuzz/seeds/exec_programs/opaque_open.pr",
 ];
 
 /// Seed file name of an [`EXEC_PROGRAMS`] entry: `x_<file stem>.bc`.
