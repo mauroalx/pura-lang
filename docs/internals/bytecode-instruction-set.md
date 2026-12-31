@@ -114,7 +114,8 @@ are resolved against the marked definitions of the module being verified.
 ### Collection key operation (format v10, EXPERIMENTAL)
 
 Format 10 is format 9 plus one instruction. Each format from 9 to 12 adds instructions to the previous one and leaves
-every existing encoding unchanged; a decoder accepts only the current format (12), never an earlier one.
+every existing encoding unchanged. Format 13 adds `IntBits` and the sections described in the encoding page; a decoder
+accepts only the current format (13), never an earlier one.
 
 | Opcode | Instruction | Semantics |
 |---|---|---|

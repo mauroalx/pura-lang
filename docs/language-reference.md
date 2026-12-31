@@ -228,7 +228,7 @@ runtime code `R0001`. Memory and per-operation work stay bounded by the VM's lim
 ## 11. Composite types — records, enums, pattern matching (Alpha A1.1–A1.2)
 
 > **Scope.** This section documents the **Alpha** composite-type surface (batches A1.1 + A1.2), introduced
-> with bytecode v3 and carried by the current bytecode **v4**. Normative sources: RFC-0001 (§Alpha grammar), RFC-0003 (C-ALPHA-TYPE-1..5), RFC-0005
+> with bytecode v3 (the current bytecode format is v13). Normative sources: RFC-0001 (§Alpha grammar), RFC-0003 (C-ALPHA-TYPE-1..5), RFC-0005
 > (object model: records are values with structural equality), RFC-0004 (memory). Only the behavior
 > described here is implemented; unimplemented directions are listed under **Limitations** below (not
 > silently partial).

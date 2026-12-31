@@ -31,5 +31,8 @@ RFCs). Decisions are directional unless stated otherwise; details are validated 
 | 0025 | Bytecode format v2: authoritative function signatures (v1 rejected by the Alpha pipeline) | Accepted |
 | 0026 | Alpha module system (compile-time logical modules; single-file compatibility exceptions) | Accepted |
 | 0029 | Finite default resource limits for `pura run` | Accepted |
+| 0030 | Bytecode format 13 | Accepted |
+| 0031 | Native vocabulary, typed results and catalog identity | Accepted |
+| 0032 | Kernels outside the VM and scoped admission | Accepted |
 
 > **Numbering note:** the ADR sequence intentionally skips 0022, 0027 and 0028.
