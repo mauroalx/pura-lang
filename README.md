@@ -115,10 +115,12 @@ Pura-Lang is in **active Alpha**. The exact, versioned status of each feature �
 `STABLE` — is maintained in **[docs/feature-matrix.md](docs/feature-matrix.md)**, the single source of truth.
 
 - **Working today (EXPERIMENTAL):** the end-to-end core — `Int` (64-bit, checked) and `Float` (IEEE-754)
-  values; hexadecimal, octal and binary literals, digit separators, Unicode escapes, raw and multi-line strings;
-  `let` / `var` / `const` bindings; functions, recursion, and a single `main()` entry; `if` / `else`,
-  `while`, short-circuit `&&` / `||`; the `print` built-in; records, enums and pattern matching; a minimal generics
-  subset (generic records, enums and functions with capability bounds); first-class functions and closures; the
+  values with bitwise operators and shifts on `Int`; hexadecimal, octal and binary literals, digit separators,
+  Unicode escapes, raw and multi-line strings; `let` / `var` / `const` bindings; functions, recursion, and a single
+  `main()` entry; `if` / `else`, `while`, short-circuit `&&` / `||`; the `print` built-in; records, enums and pattern
+  matching, with methods, associated functions and private fields declared on records and enums; a generics subset
+  (generic records, enums, functions and members with capability bounds and local type-argument inference);
+  first-class functions and closures; the
   error model (`Option`, `Result`, `Error`, the `?` operator, deterministic cleanup with `defer`/`using`, unwinding on
   panics); modules with imports, visibility and stable type identity; an optional step budget and finite default
   resource limits on `pura run`; typed collections (`List`, `Map`, `Set`) with `for` loops and weak references; and the bytecode format,
