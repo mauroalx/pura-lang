@@ -496,6 +496,8 @@ the verifier's budget, and **not** a security sandbox. Fields, provisional defau
 | `max_key_work` (per keyed collection operation; `KeyWorkLimitExceeded`) | 2^20 | 0 … 2^26 |
 | `max_objects` (live heap objects; `ObjectLimitExceeded`) | `u32::MAX` (unbounded) | any |
 | `max_heap_bytes` (heap payload bytes, charged by allocated capacity; `HeapBytesExceeded`) | `u64::MAX` (unbounded) | any |
+
+These are the library's defaults (an embedder chooses its own limits). The `pura run` command line applies finite defaults to `max_objects`, `max_heap_bytes`, `max_call_depth`, `max_prepare_work` and `max_decoded_bytes` ([cli-reference.md](../cli-reference.md#resource-limits)).
 | `max_decoded_bytes` (per-run decoded program data: the compact instruction stream, reference-register sets and constant table, charged before each is built; `DecodedBytesExceeded`) | `u64::MAX` (unbounded) | any |
 | `max_prepare_work` (per-run preparation work before the first instruction: one unit per function, closed type, host native and constant, and one per instruction for each of the reference-register sets and the compact stream; charged before each phase; `PrepareWorkExceeded`) | `u64::MAX` (unbounded) | any |
 

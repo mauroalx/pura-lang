@@ -12,7 +12,7 @@
 //! (registers per frame, verifier work), never by the native stack. Each case runs on a thread with a small
 //! (1 MiB) stack: a stage that recursed along a chain would overflow it.
 
-use pura_cli::{compile_diagnostics, run_source};
+use pura_cli::{compile_diagnostics_with, run_source, ResourcePolicy, RunOptions};
 
 const SMALL_STACK: usize = 1024 * 1024;
 
@@ -41,8 +41,17 @@ fn run(src: String) -> (i32, String, String) {
 
 /// The front end (lexer → parser → semantic analysis → constant evaluation → lowering) on `src`: the
 /// diagnostic ids.
+/// The front end over sources larger than the command line's default source limit: these tests exercise the
+/// compiler's stack safety on very long inputs, so they raise that limit explicitly to the resolver's own default.
 fn front_end_ids(src: String) -> Vec<String> {
-    on_small_stack(move || compile_diagnostics("t.pr", &src).semantic_ids())
+    let options = RunOptions {
+        resources: ResourcePolicy {
+            max_source_bytes: 64 << 20,
+            ..ResourcePolicy::DEFAULT
+        },
+        ..RunOptions::default()
+    };
+    on_small_stack(move || compile_diagnostics_with("t.pr", &src, options).semantic_ids())
 }
 
 fn sum_chain(n: usize) -> String {

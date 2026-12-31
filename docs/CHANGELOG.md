@@ -33,6 +33,15 @@
   accepted. A literal below the smallest subnormal keeps its nearest representable value (a subnormal or `0.0`), as
   before. `Float` arithmetic is unchanged: it can still produce infinities, identically in constant folding and at run
   time.
+### Changed (command line, EXPERIMENTAL)
+
+- `pura run` now runs every program under finite, fixed resource limits instead of none: 384 MiB of object payload
+  bytes, 2^22 live objects, 1,024 active calls, 2^24 units of preparation work, 64 MiB of decoded program data and 4 MiB
+  of source for the whole program (previously 64 MiB of source, and no limit on the others). A program above a limit now
+  stops with the existing resource-limit error (exit status 1; `module:M0008` for the source size) followed by a
+  `help:` line naming the flag. New flags `--max-heap-bytes`, `--max-objects`, `--max-call-depth`, `--max-prepare-work`,
+  `--max-decoded-bytes` and `--max-source-bytes` change each limit; `unlimited` removes the first, second, fourth or
+  fifth. The defaults do not depend on the machine. The VM library's own defaults are unchanged.
 
 ### Changed (bytecode format, EXPERIMENTAL)
 
