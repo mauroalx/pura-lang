@@ -33,7 +33,8 @@ deliberate, documented trade-off, not a performance claim.
 
 `L0001` unexpected character · `L0002` unterminated string · `L0003` invalid escape · `L0004`
 integer out of `i64` range · `L0005` lone `&`/`|` · `L0007` exponent without digits · `L0008`
-invalid float literal.
+invalid float literal: malformed, or a value that rounds to infinity (`1e400`; the largest finite value is accepted,
+and a value below the smallest subnormal rounds to a subnormal or to zero).
 
 ## Parser (`pura-parser`)
 

@@ -1,0 +1,10 @@
+// Generic signatures whose parameters carry the bounds the applied types require are accepted.
+record Keyed<T: Hashable> { k: T }
+record Pair<A, B> { x: A, y: B }
+record Box<X: Hashable> { b: X }
+fn size<K: Hashable>(s: Set<K>) -> Int { return s.len() }
+fn none<K: Hashable>(x: K) -> Option<Set<K>> { return None }
+fn apply<K: Hashable>(g: fn(Set<K>) -> Int) -> Int { return 0 }
+fn key<U: Hashable>(x: Keyed<U>) -> Int { return 1 }
+fn boxed<U: Hashable>(o: Box<Pair<U, U>>) -> Int { return 1 }
+fn main() { print(1) }

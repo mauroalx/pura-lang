@@ -274,7 +274,21 @@ impl<'a> Lexer<'a> {
         let end = self.offset();
         let text = &self.src[start as usize..end as usize];
         if is_float {
+            // The literal's value is the nearest binary64 (round-half-to-even). A value that rounds to infinity is not
+            // a valid `Float` literal (the largest finite value, about 1.7976931348623157e308, is accepted); a value
+            // below the smallest subnormal rounds to a subnormal or to zero, which are ordinary representable values.
+            // The sign is not part of the literal (`-1e400` is the negation of `1e400`), so one check covers both.
             match text.parse::<f64>() {
+                Ok(v) if v.is_infinite() => {
+                    self.error(
+                        "L0008",
+                        format!(
+                            "float literal out of range for Float (f64): {text} rounds to infinity"
+                        ),
+                        Span::new(start, end),
+                    );
+                    Some(TokenKind::Float(0.0))
+                }
                 Ok(v) => Some(TokenKind::Float(v)),
                 Err(_) => {
                     self.error("L0008", "invalid float literal", Span::new(start, end));
@@ -642,6 +656,100 @@ mod tests {
             out.diagnostics.semantic_ids(),
             vec!["lexical:L0004".to_string()]
         );
+    }
+
+    /// The single diagnostic of lexing `src` as `(id, source text under its span)`, and the first token.
+    fn one_diag(src: &str) -> ((String, String), TokenKind) {
+        let out = lex(src);
+        let items = out.diagnostics.items();
+        assert_eq!(
+            items.len(),
+            1,
+            "for {src}: {:?}",
+            out.diagnostics.semantic_ids()
+        );
+        let d = &items[0];
+        let text = src[d.span.lo as usize..d.span.hi as usize].to_string();
+        ((d.semantic_id(), text), out.tokens[0].kind)
+    }
+
+    /// The value of the single `Float` token of `src`, which must lex without diagnostics.
+    fn float_of(src: &str) -> f64 {
+        let out = lex(src);
+        assert!(
+            out.diagnostics.is_empty(),
+            "for {src}: {:?}",
+            out.diagnostics.semantic_ids()
+        );
+        match out.tokens[0].kind {
+            TokenKind::Float(v) => v,
+            ref k => panic!("for {src}: not a Float token: {k:?}"),
+        }
+    }
+
+    /// The exact decimal value halfway between `f64::MAX` and 2^1024 (that is, 2^1024 - 2^970). Ties round to even,
+    /// and `f64::MAX`'s significand is odd, so this value rounds to infinity.
+    const OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+
+    #[test]
+    fn float_literal_rounding_to_infinity_is_a_lexical_error() {
+        let halfway = format!("{OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792}.0");
+        for src in [
+            "1e400",
+            "1.0e309",
+            "1.7976931348623159e308",
+            halfway.as_str(),
+            "1e99999999999999999999",
+        ] {
+            let ((id, text), kind) = one_diag(src);
+            assert_eq!(id, "lexical:L0008", "for {src}");
+            // Located on the whole literal; the token keeps a finite placeholder so parsing can continue.
+            assert_eq!(text, src);
+            assert_eq!(kind, TokenKind::Float(0.0), "for {src}");
+        }
+        // The sign is not part of the literal: `-1e400` is `-` applied to an invalid literal.
+        let out = lex("-1e400");
+        assert_eq!(
+            out.diagnostics.semantic_ids(),
+            vec!["lexical:L0008".to_string()]
+        );
+        let d = &out.diagnostics.items()[0];
+        assert_eq!((d.span.lo, d.span.hi), (1, 6));
+        // In context, the error does not stop lexing what follows.
+        let out = lex("let x = 1e400 + 2.5");
+        assert_eq!(
+            out.diagnostics.semantic_ids(),
+            vec!["lexical:L0008".to_string()]
+        );
+        assert!(out.tokens.iter().any(|t| t.kind == TokenKind::Float(2.5)));
+    }
+
+    #[test]
+    fn largest_finite_float_literal_is_accepted() {
+        assert_eq!(float_of("1.7976931348623157e308"), f64::MAX);
+        // Values above `f64::MAX` but below the halfway point round down to it.
+        assert_eq!(float_of("1.7976931348623158e308"), f64::MAX);
+        let below_halfway = format!("{}1.0", &OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792[..OVERFLOW_179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792.len() - 1]);
+        assert_eq!(float_of(&below_halfway), f64::MAX);
+        // Zero with a huge exponent is zero, not an overflow.
+        assert_eq!(float_of("0e999999").to_bits(), 0);
+        assert_eq!(float_of("0.0e400").to_bits(), 0);
+    }
+
+    #[test]
+    fn float_literal_underflow_keeps_the_nearest_representable_value() {
+        // Below half the smallest subnormal: positive zero.
+        assert_eq!(float_of("1e-400").to_bits(), 0);
+        assert_eq!(float_of("2e-324").to_bits(), 0);
+        // The smallest subnormal and values that round to it.
+        assert_eq!(float_of("5e-324").to_bits(), 1);
+        assert_eq!(float_of("4.9406564584124654e-324").to_bits(), 1);
+        assert_eq!(float_of("3e-324").to_bits(), 1);
+        // The smallest normal value.
+        assert_eq!(float_of("2.2250738585072014e-308"), f64::MIN_POSITIVE);
+        // A subnormal between them is kept exactly.
+        assert_eq!(float_of("1e-310"), 1e-310);
+        assert!(float_of("1e-310").is_subnormal());
     }
 
     #[test]

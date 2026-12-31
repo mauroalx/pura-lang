@@ -589,10 +589,16 @@ pub struct OpenAppData {
 }
 
 /// A deferred **symbolic** bound-entailment obligation for an open-application argument, recorded while
-/// resolving a generic declaration's members and validated only AFTER all members are resolved (so the
-/// capability derivation never runs over an incomplete declaration — avoids vacuous acceptance).
+/// resolving a generic declaration's slots (record fields, enum payloads, generic-function parameters and
+/// returns) and validated only AFTER all members are resolved (so the capability derivation never runs over an
+/// incomplete declaration — avoids vacuous acceptance). Every recorded obligation is validated: see
+/// `Analyzer::discharge_deferred_bounds`.
 #[derive(Clone, Debug)]
 struct DeferredOpenAppBound {
+    /// The applied generic base (selects the diagnostic wording: a map key or set element names `Hashable`).
+    base: GenericBase,
+    /// The argument as written in the source (for the diagnostic).
+    arg_text: String,
     /// The base parameter's required capabilities (the bound to satisfy).
     need: crate::identity::CapabilitySet,
     /// The open argument whose symbolic capabilities must satisfy `need`.
@@ -2208,14 +2214,20 @@ impl Analyzer {
         self.precompute_occurs_costs();
         self.reject_recursive_composites(); // (3) reject cyclic composite definitions, generic included
         self.reject_infinite_instances(); // (3b) reject recursive generic instantiations (A1.3)
-        self.validate_deferred_bounds(); // (3c) gate deferred instantiations now that members are complete
-        self.validate_deferred_open_app_bounds(); // (3d) gate open-application argument bounds (symbolic)
+                                          // (3c/3d) gate the instantiations and open-application argument bounds recorded by member resolution, now
+                                          // that members are complete.
+        self.discharge_deferred_bounds();
         for (u, unit) in units.iter().enumerate() {
             self.enter_unit(u);
             self.collect_functions(unit.program);
             self.leave_unit();
         }
         self.bind_imported(BindPhase::Functions);
+        // (3e) Generic-function signatures record open-application obligations too (`fn f<K>(s: Set<K>)`): gate them
+        // here, after every signature is collected and before any body is analyzed, so a signature that violates a
+        // declared bound is rejected whether or not the function is ever called, and in the same phase as the
+        // bound errors of closed signature types.
+        self.discharge_deferred_bounds();
         // Generic declarations are now fully built; precompute their structural costs once so later
         // per-construction/per-call resource charges read an O(1) value instead of re-traversing metadata. This
         // runs before the top-level `const` declarations are checked, because a `const` initializer may name a
@@ -2245,6 +2257,9 @@ impl Analyzer {
             self.leave_unit();
         }
         self.check_private_in_public(units);
+        // No obligation may outlive the analysis: every deferred bound recorded after the last scheduled discharge is
+        // validated here (fail closed), rather than being dropped with the checker.
+        self.discharge_deferred_bounds();
         // Publish the composite tables to the model for lowering.
         self.model.record_defs = self.records.clone();
         self.model.enum_defs = self.enums.clone();
@@ -5207,6 +5222,8 @@ impl Analyzer {
                 continue; // an unbounded parameter position needs no entailment
             }
             self.deferred_open_app_checks.push(DeferredOpenAppBound {
+                base,
+                arg_text: t.args[i].render(),
                 need: *need,
                 arg: arg.clone(),
                 encl_bounds: encl_bounds.to_vec(),
@@ -5218,23 +5235,43 @@ impl Analyzer {
         FieldTy::App(base, sub)
     }
 
+    /// Validates (and drains) every deferred bound obligation recorded so far: the closed instantiations deferred
+    /// during member resolution and the symbolic open-application obligations of generic declarations. Called once
+    /// member resolution is complete, again after the generic-function signatures are collected, and a last time at
+    /// the end of the analysis, so no recorded obligation is ever left unvalidated. Draining makes each call
+    /// validate an obligation exactly once.
+    fn discharge_deferred_bounds(&mut self) {
+        self.validate_deferred_bounds();
+        self.validate_deferred_open_app_bounds();
+    }
+
     /// Validates every deferred open-application bound-entailment obligation now that all declaration
     /// members are resolved (so symbolic capability derivation is performed over complete declarations).
     fn validate_deferred_open_app_bounds(&mut self) {
         let checks = std::mem::take(&mut self.deferred_open_app_checks);
         for c in checks {
             let provided = self.field_symbolic_caps(&c.arg, &c.encl_bounds);
-            if !c.need.is_subset_of(provided) {
-                self.error(
-                    codes::GENERICS_SEMA_PENDING,
-                    format!(
-                        "type argument #{} of `{}` does not satisfy its declared bounds",
-                        c.position + 1,
-                        c.base_name
-                    ),
-                    c.span,
-                );
+            if c.need.is_subset_of(provided) {
+                continue;
             }
+            let message = match c.base {
+                GenericBase::Coll(k @ (CollKind::Map | CollKind::Set)) => format!(
+                    "type argument `{}` of `{}` must be Hashable (it is used as a {})",
+                    c.arg_text,
+                    k.name(),
+                    if k == CollKind::Map {
+                        "key"
+                    } else {
+                        "set element"
+                    }
+                ),
+                _ => format!(
+                    "type argument #{} of `{}` does not satisfy its declared bounds",
+                    c.position + 1,
+                    c.base_name
+                ),
+            };
+            self.error(codes::GENERICS_SEMA_PENDING, message, c.span);
         }
     }
 
@@ -9898,6 +9935,201 @@ mod tests {
         // When the enclosing parameter's bound is sufficient (`U: Hashable` for `Keyed<T: Hashable>`),
         // the open-application field is accepted.
         ok("record Keyed<T: Hashable> { k: T }\nrecord Holder<U: Hashable> { h: Keyed<U> }\nfn main() {}");
+    }
+
+    // ---- Bounds of open applications in generic-function signatures ----
+    //
+    // A generic function's parameter and return types are checked against the declared bounds of the generic types
+    // they apply, at the declaration, whether or not the function is ever called. Each case below declares a function
+    // that is never called, so only the declaration-time check can reject it.
+
+    /// The bound diagnostics (`E0031`) of `src`, as `(message, source text under the span)`, plus every diagnostic id
+    /// in emission order.
+    fn bound_diags(src: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let (_, d) = check_source("t.pr", src);
+        let bound = d
+            .items()
+            .iter()
+            .filter(|x| x.code == codes::GENERICS_SEMA_PENDING)
+            .map(|x| {
+                let text = src
+                    .get(x.span.lo as usize..x.span.hi as usize)
+                    .unwrap_or("<span outside the source>")
+                    .to_string();
+                (x.message.clone(), text)
+            })
+            .collect();
+        (bound, d.semantic_ids())
+    }
+
+    /// Asserts that `src` yields exactly one diagnostic, the bound error `E0031`, located on `arg` and with a message
+    /// containing `msg`.
+    fn sig_bound_rejected(src: &str, arg: &str, msg: &str) {
+        let (bound, ids) = bound_diags(src);
+        assert_eq!(ids, vec!["semantic:E0031".to_string()], "for:\n{src}");
+        assert_eq!(bound.len(), 1, "for:\n{src}");
+        assert_eq!(bound[0].1, arg, "span text for:\n{src}");
+        assert!(
+            bound[0].0.contains(msg),
+            "message {:?} lacks {msg:?} for:\n{src}",
+            bound[0].0
+        );
+    }
+
+    const SET_ELEMENT_MSG: &str = "must be Hashable (it is used as a set element)";
+    const DECLARED_BOUND_MSG: &str = "does not satisfy its declared bounds";
+
+    #[test]
+    fn generic_signature_parameter_bound_is_checked_without_a_call() {
+        sig_bound_rejected(
+            "fn f<K>(s: Set<K>) -> Int { return 1 }\nfn main() {}",
+            "K",
+            SET_ELEMENT_MSG,
+        );
+        // A map key needs `Hashable` too; the value position has no bound.
+        sig_bound_rejected(
+            "fn f<K, V>(m: Map<K, V>) -> Int { return 1 }\nfn main() {}",
+            "K",
+            "must be Hashable (it is used as a key)",
+        );
+    }
+
+    #[test]
+    fn generic_signature_return_bound_is_checked_without_a_call() {
+        sig_bound_rejected(
+            "fn f<K>(x: K) -> Option<Set<K>> { return None }\nfn main() {}",
+            "K",
+            SET_ELEMENT_MSG,
+        );
+    }
+
+    #[test]
+    fn generic_signature_function_type_bound_is_checked_without_a_call() {
+        // In a parameter's function type, both in its parameter and in its return.
+        sig_bound_rejected(
+            "fn f<K>(g: fn(Set<K>) -> Int) -> Int { return 1 }\nfn main() {}",
+            "K",
+            SET_ELEMENT_MSG,
+        );
+        sig_bound_rejected(
+            "fn f<K>(g: fn(Int) -> Set<K>) -> Int { return 1 }\nfn main() {}",
+            "K",
+            SET_ELEMENT_MSG,
+        );
+        // As the function's own return type. The closure in the body repeats the type and is rejected on its own,
+        // after the signature.
+        let src = "fn f<K>(x: K) -> fn(Set<K>) -> Int { return fn(s: Set<K>) -> Int { return 1 } }\nfn main() {}";
+        let (_, d) = check_source("t.pr", src);
+        let at: Vec<(usize, &str)> = d
+            .items()
+            .iter()
+            .map(|x| {
+                assert_eq!(x.code, codes::GENERICS_SEMA_PENDING, "{}", x.message);
+                (
+                    x.span.lo as usize,
+                    &src[x.span.lo as usize..x.span.hi as usize],
+                )
+            })
+            .collect();
+        let sig_k = src.find("Set<K>").unwrap() + 4;
+        // The body check locates its error on the whole application.
+        let body_set = src.rfind("Set<K>").unwrap();
+        assert_eq!(at, vec![(sig_k, "K"), (body_set, "Set<K>")]);
+    }
+
+    #[test]
+    fn generic_signature_declared_record_and_enum_bounds_are_checked_without_a_call() {
+        // `U: Equatable` does not entail `T: Hashable`.
+        sig_bound_rejected(
+            "record Keyed<T: Hashable> { k: T }\nfn f<U: Equatable>(x: Keyed<U>) -> Int { return 1 }\nfn main() {}",
+            "U",
+            DECLARED_BOUND_MSG,
+        );
+        sig_bound_rejected(
+            "enum KE<T: Hashable> { V(T) }\nfn f<U>(x: KE<U>) -> Int { return 1 }\nfn main() {}",
+            "U",
+            DECLARED_BOUND_MSG,
+        );
+        // Declaration order does not matter: the record is declared after the function.
+        sig_bound_rejected(
+            "fn f<U>(x: Keyed<U>) -> Int { return 1 }\nrecord Keyed<T: Hashable> { k: T }\nfn main() {}",
+            "U",
+            DECLARED_BOUND_MSG,
+        );
+    }
+
+    #[test]
+    fn generic_signature_nested_composite_bound_is_checked_without_a_call() {
+        // `Pair<U, U>` is Hashable only if `U` is; `U: Equatable` is not enough for `Box<X: Hashable>`.
+        sig_bound_rejected(
+            "record Pair<A, B> { x: A, y: B }\nrecord Box<X: Hashable> { b: X }\n\
+             fn f<U: Equatable>(o: Box<Pair<U, U>>) -> Int { return 1 }\nfn main() {}",
+            "Pair<U, U>",
+            DECLARED_BOUND_MSG,
+        );
+        // The violation inside an unbounded application is still found (`List<Set<K>>`).
+        sig_bound_rejected(
+            "fn f<K>(s: List<Set<K>>) -> Int { return 1 }\nfn main() {}",
+            "K",
+            SET_ELEMENT_MSG,
+        );
+    }
+
+    #[test]
+    fn generic_signature_bounds_accept_sufficient_bounds() {
+        ok("record Keyed<T: Hashable> { k: T }\nrecord Pair<A, B> { x: A, y: B }\n\
+            record Box<X: Hashable> { b: X }\nenum KE<T: Hashable> { V(T) }\n\
+            fn a<K: Hashable>(s: Set<K>) -> Int { return 1 }\n\
+            fn b<K: Hashable>(x: K) -> Option<Set<K>> { return None }\n\
+            fn c<K: Hashable>(g: fn(Set<K>) -> Int) -> fn(Int) -> Set<K> { return fn(i: Int) -> Set<K> { return Set::of() } }\n\
+            fn d<U: Hashable>(x: Keyed<U>) -> Int { return 1 }\n\
+            fn e<K: Hashable, V>(m: Map<K, V>) -> Int { return 1 }\n\
+            fn f<U: Hashable>(o: Box<Pair<U, U>>) -> Int { return 1 }\n\
+            fn g<U: Hashable>(x: KE<U>) -> List<Set<U>> { return [] }\n\
+            fn h<K>(x: List<K>, y: Option<K>) -> Map<Int, K> { return Map::new() }\n\
+            fn main() {}");
+        // A closed type argument that satisfies the bound, next to an open one.
+        ok("record Keyed<T: Hashable> { k: T }\nfn f<U>(x: U, k: Keyed<Int>, s: Set<String>) -> Int { return 1 }\nfn main() {}");
+    }
+
+    #[test]
+    fn generic_signature_closed_bound_violation_is_still_rejected() {
+        // A closed application in a generic signature is checked as in a non-generic one.
+        sig_bound_rejected(
+            "fn f<U>(x: U, s: Set<Float>) -> Int { return 1 }\nfn main() {}",
+            "Set<Float>",
+            "must be Hashable",
+        );
+        // In a non-generic signature the same error is reported, located on the application (the check is not new;
+        // that signature is resolved more than once, so the number of copies is not asserted here).
+        let (bound, _) = bound_diags("fn f(s: Set<Float>) -> Int { return 1 }\nfn main() {}");
+        assert!(!bound.is_empty());
+        assert!(bound
+            .iter()
+            .all(|(m, t)| t == "Set<Float>" && m.contains("must be Hashable")));
+    }
+
+    #[test]
+    fn generic_signature_bound_errors_precede_body_errors() {
+        // A signature's bound error is reported while signatures are collected, before any body is analyzed — the
+        // same phase as a closed signature type's bound error — even when the offending function comes after.
+        let (_, ids) = bound_diags(
+            "fn main() { let x: Int = \"s\" }\nfn f<K>(s: Set<K>) -> Int { return 1 }\n",
+        );
+        assert_eq!(
+            ids,
+            vec!["semantic:E0031".to_string(), "semantic:E0010".to_string()]
+        );
+    }
+
+    #[test]
+    fn generic_signature_bound_error_is_reported_once_per_position() {
+        // Two offending positions give two diagnostics, each reported exactly once.
+        let src = "fn f<K, J>(s: Set<K>, m: Map<J, Int>) -> Int { return 1 }\nfn main() {}";
+        let (bound, ids) = bound_diags(src);
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let spans: Vec<&str> = bound.iter().map(|b| b.1.as_str()).collect();
+        assert_eq!(spans, vec!["K", "J"]);
     }
 
     #[test]

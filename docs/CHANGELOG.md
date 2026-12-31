@@ -6,6 +6,25 @@
 
 ## [Unreleased]
 
+### Fixed (generic function signatures)
+
+- A generic function's parameter and return types are now checked against the bounds of the generic types they apply
+  when the function is declared, whether or not it is ever called: `fn size<K>(s: Set<K>) -> Int` (a set element or
+  map key must be `Hashable`), `fn f<U: Equatable>(x: Keyed<U>)` with `record Keyed<T: Hashable>`, the same inside a
+  function type (`fn(Set<K>) -> Int`), a return type (`-> Option<Set<K>>`) or a nested application
+  (`Box<Pair<U, U>>`). Such a program is rejected with `semantic:E0031`, located on the offending type argument.
+  Before, the semantic analysis recorded these checks but never performed them, and the program was refused only by
+  the bytecode verifier, without a source location. The verifier's own check is unchanged.
+
+### Changed (`Float` literals)
+
+- A `Float` literal that rounds to infinity (`1e400`, `1.7976931348623159e308`) is now a lexical error
+  (`lexical:L0008`, located on the literal) instead of silently denoting `inf`; `-1e400` is rejected too, since the
+  sign is the unary minus. The largest finite value (`1.7976931348623157e308`) and literals that round down to it are
+  accepted. A literal below the smallest subnormal keeps its nearest representable value (a subnormal or `0.0`), as
+  before. `Float` arithmetic is unchanged: it can still produce infinities, identically in constant folding and at run
+  time.
+
 ### Changed (bytecode format, EXPERIMENTAL)
 
 - The bytecode format is now **12**; modules of formats 1–11 are no longer accepted (`UnsupportedVersion`) and must be

@@ -48,7 +48,13 @@ unchanged by the M0.3 additive change.
 
 Three passes over the AST (so forward references to functions work):
 
-1. **Collect function signatures** → `FuncId` per function; reserved native names rejected (`E0022`).
+1. **Collect function signatures** → `FuncId` per function; reserved native names rejected (`E0022`). A generic
+   function's parameter and return types are resolved into open type expressions; the bound obligations of the
+   generic applications they contain (`Set<K>` needs `K: Hashable`) are validated right after every signature is
+   collected, before any body is checked, so a signature that violates a declared bound is `E0031` whether or not the
+   function is called. The same validation runs, earlier, for record fields and enum payloads once every
+   declaration's members are resolved, and a last time at the end of the analysis, so a recorded obligation is never
+   left unvalidated.
 2. **Collect top-level consts** (source order) → `SymbolId` per global const; constant-expression
    check.
 3. **Check function bodies** → lexical scopes, local inference, mutability, control-flow return

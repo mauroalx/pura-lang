@@ -43,6 +43,15 @@ module, each module starts with its import declarations, and top-level items may
 - Comments, escapes, and literals are as defined by the M0 grammar. Statement terminator `;` is
   **optional**, with **deterministic** termination rules (no ASI-style ambiguity).
 - **Source spans** (explicit unit: bytes) are preserved for diagnostics. (MILESTONE_0 §2, §6.)
+- **Numeric literals:** an `Int` literal must fit in `i64` (`lexical:L0004` otherwise; the magnitude of `i64::MIN` is
+  accepted only after a unary minus). A `Float` literal denotes the nearest IEEE 754 binary64 value (ties to even). A
+  literal that rounds to infinity is a lexical error (`lexical:L0008`), so `1e400` and `-1e400` are rejected; the
+  largest finite value, `1.7976931348623157e308`, is accepted, and so is any literal that rounds down to it. A literal
+  smaller than the smallest positive subnormal value keeps its nearest representable value: a subnormal, or `0.0`
+  (`1e-400` is `0.0`; `-1e-400` is the negation of `0.0`, that is `-0.0`). The sign is never part of a literal: `-x`
+  is the unary minus applied to `x`, in expressions and in patterns. This is a rule about literals only: arithmetic
+  on `Float` values still follows IEEE 754 and can produce infinities (`1.7976931348623157e308 * 10.0` is `inf`, the
+  same whether it is folded in a `const` or computed at run time).
 
 ## 3. Types
 
@@ -317,7 +326,12 @@ exactly its declared bound.
   payloads do not fix every type argument) takes the missing arguments from its expected type (§14.2) or needs the
   turbofish when nothing else determines them.
 - Every type argument must satisfy the parameter's bound (`semantic:E0031` otherwise); the number of type
-  arguments must match.
+  arguments must match. The check applies wherever a type is written: in a generic function's parameter and return
+  types (including inside function types such as `fn(Set<K>) -> Int`), it is made at the declaration, whether or not
+  the function is ever called, with the type parameters standing for their declared bounds. So
+  `fn size<K>(s: Set<K>) -> Int` is rejected (a set element must be `Hashable`, and `K` has no bound), while
+  `fn size<K: Hashable>(s: Set<K>) -> Int` is accepted; likewise `Keyed<U>` with `record Keyed<T: Hashable>` needs
+  `U: Hashable`.
 - Equal applications are one type (`Pair<Int, String>` built twice); `Pair<Int, String>` and
   `Pair<String, Int>` are distinct.
 - Generic values keep the value semantics of §11.4: copy-on-write field mutation, structural equality, and

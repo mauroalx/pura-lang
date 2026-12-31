@@ -1,0 +1,4 @@
+// A generic function's parameter type must satisfy the bounds of the types it applies, even if the function is
+// never called: a set element must be Hashable, and `K` has no bound.
+fn size<K>(s: Set<K>) -> Int { return s.len() }
+fn main() { print(1) }

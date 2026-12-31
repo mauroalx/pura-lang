@@ -54,7 +54,8 @@ call         = IDENT "(" [ expr { "," expr } [ "," ] ] ")" ;
 IDENT        = ( "_" | ascii_letter ) { "_" | ascii_letter | ascii_digit } ;  (* ASCII in M0.1 *)
 INT          = ascii_digit { ascii_digit } ;                                   (* must fit in i64 *)
 FLOAT        = ascii_digit { ascii_digit } "." ascii_digit { ascii_digit } [ exponent ]
-             | ascii_digit { ascii_digit } exponent ;
+             | ascii_digit { ascii_digit } exponent ;               (* nearest binary64, ties to even;
+                                                                       must not round to infinity *)
 exponent     = ( "e" | "E" ) [ "+" | "-" ] ascii_digit { ascii_digit } ;
 STRING       = '"' { char | escape } '"' ;        (* no unescaped newline *)
 escape       = "\\" ( "n" | "t" | "r" | "\\" | '"' | "0" ) ;
