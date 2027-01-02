@@ -306,7 +306,7 @@ Load-time lowering (`ext::lower`, from verified code only) may turn an instructi
 operands inline, in the same 16-byte entry and at the same pc. The simple loop has exactly one arm for all of them,
 which leaves the loop through `leave!`; the driver then runs the operation out of line (`ext::step`): one step charge
 (under a finite step policy), then a call through a 256-row table indexed by the slot, whose rows without an operation
-fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Four
+fail with `HeapIntegrity`. Each operation calls the single implementation the general dispatch also uses. Three
 families go through the table:
 
 - **collection:** `IndexGet`, `IndexSet` and `Len`, run by the same collection implementation as the general dispatch,
@@ -320,13 +320,19 @@ families go through the table:
   argument reads, the integrity check, the member's single implementation, the return-type check, the write;
 - **upvalue:** `GetUpval`/`SetUpval` (format 9), run by the general dispatch's own bodies. The simple loop and the
   switch window (below) run `GetUpval` in place, through the same step function, and read an open upvalue with a
-  scalar content directly from its register (same step, value and register effect);
-- **integer:** `IntBits` (format 13; the sub-operation byte rides in the entry), run by the general dispatch's own
-  body (`exec::int_bits`: both operands read as `Int`, `ops::int_bits`, `dst` written only on success). It is a scalar
-  operation placed in this tier, rather than given a simple-loop arm, so that adding it leaves the simple loop's
-  machine code unchanged; in a contained loop it runs from the stretch's window like any other extension operation.
+  scalar content directly from its register (same step, value and register effect).
 
-A fifth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
+The integer bit operation `IntBits` (format 13) is not in this tier: it is a scalar operation with its own arm in the
+simple loop, like `IntArith` — one step charged first, both operands read as `Int` (the tag check stays, because the
+verifier may delegate it at a join), `ops::int_bits`, a shift-count error at the instruction's pc, `dst` written only
+on success. It runs in every instance of the simple loop (typed and checked frame views, a contained loop's stretch
+window, the switch window); its former slot `u8::MAX - 7` has no operation (reaching it is an integrity fault) and no
+other slot moved. It observes the heap's integrity latch as the other scalar instructions do: at the loop's next check
+point. The choice was measured: through the tier the operation cost about three times an `IntArith` at equal steps.
+With the arm, no horizontal regression was confirmed in the measured workload families (wall-clock time over a family
+of code placements); the observed differences were not attributed to a cause, as no hardware counters were available.
+
+A fourth label marks a load-time-proven **self call** (below); it has no table row (reaching the table with it is an
 integrity fault) and is run by the driver itself, because it needs the frame stack. Every reserved slot is distinct
 from the member range and from every other (a compile-time assertion).
 

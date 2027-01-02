@@ -892,51 +892,72 @@ print(g(true, 4))\n    print(g(\"s\", 9))\n    print(h())\n}\n";
     assert_eq!(lean, reference, "lean run differs");
 }
 
-const INT: usize = crate::ext::FAM_INT as usize;
-
 /// A bit-mixing loop: 9 integer bit operations per iteration, 50 iterations (`~i` is one `IntBits Xor`).
 const BITS_LOOP: &str = "fn main() {\n    var i = 0\n    var h = 0\n    while i < 50 {\n        h = h ^ (i << 7) & 16777215 | (h >>> 3)\n        h = h ^ (h >> 2) ^ ~i\n        i = i + 1\n    }\n    print(h)\n}\n";
 
-/// Format 13: the integer bit operation runs through its extension operation (one entry per executed instruction),
-/// with the same outcome and the same exact boundary of every limit as the general dispatch.
+/// Format 13: the integer bit operation has its own simple-loop arm, so no extension family is entered; the program's
+/// outcome and the exact boundary of every limit are equal under the production marking, under every marking, and with
+/// the extension tier's lowering switched off (the other instructions of the loop do not change tier either). The arm
+/// itself is checked against an independent oracle in `intbits_tests`.
 #[test]
-fn integer_bit_operations_are_equal_in_both_tiers_at_every_limit_boundary() {
+fn integer_bit_operations_have_their_own_arm_and_exact_limit_boundaries() {
     let n = equivalent("integer bit operations", BITS_LOOP);
     assert_eq!(
-        n[INT],
-        50 * 9,
-        "integer family entered once per operation: {n:?}"
+        n,
+        [0; crate::ext::FAMILIES],
+        "no extension family entered: {n:?}"
     );
-    assert_eq!(n[COLL] + n[MEMBER], 0, "no other family: {n:?}");
 }
 
-/// Format 13: in a contained loop the operation runs from the extension stretch's window (the in-window path is
-/// reached), and with that path switched off it runs through the stretch's own step: same outcome and counters.
+/// Format 13: inside a contained loop (a collection read makes the loop a stretch of the extension tier), the bit
+/// operations run from the stretch's window, in its own arm for the operation (path probe), with Rust's results.
 #[test]
-fn integer_bit_operations_in_a_contained_loop_run_from_the_window() {
-    let m = compile(BITS_LOOP);
-    crate::exec::EXT_IN_WINDOW.with(|c| c.set(0));
-    let e = run_in(Tier::Extension, &m, &Limits::default(), || ());
-    let in_window = crate::exec::EXT_IN_WINDOW.with(std::cell::Cell::get);
-    assert!(
-        in_window > 0 && in_window <= 50 * 9,
-        "operations run from the window: {in_window}"
-    );
-    assert_eq!(e.entered[INT], 50 * 9);
-    assert_eq!(e.completed[INT], 50 * 9);
-    crate::exec::EXT_IN_WINDOW_OFF.with(|c| c.set(true));
-    crate::exec::EXT_IN_WINDOW.with(|c| c.set(0));
-    let off = run_in(Tier::Extension, &m, &Limits::default(), || ());
-    crate::exec::EXT_IN_WINDOW_OFF.with(|c| c.set(false));
-    assert_eq!(crate::exec::EXT_IN_WINDOW.with(std::cell::Cell::get), 0);
-    assert_eq!(off.outcome, e.outcome);
-    assert_eq!((off.entered, off.completed), (e.entered, e.completed));
+fn integer_bit_operations_in_a_contained_loop_run_in_the_stretchs_window() {
+    let src = "fn main() {\n    let xs = [5, 9, 12]\n    var i = 0\n    var h = 7\n    while i < 30 {\n        h = (h ^ (i << 7)) & 16777215\n        h = h ^ xs[i % 3]\n        h = h | (i >>> 1)\n        i = i + 1\n    }\n    print(h)\n}\n";
+    let xs = [5i64, 9, 12];
+    let mut h = 7i64;
+    for i in 0..30i64 {
+        h = (h ^ (i << 7)) & 16_777_215;
+        h ^= xs[(i % 3) as usize];
+        h |= ((i as u64) >> 1) as i64;
+    }
+    let m = compile(src);
+    for metered in [false, true] {
+        let limits = if metered {
+            Limits {
+                steps: finite(1_000_000),
+                ..Limits::default()
+            }
+        } else {
+            Limits::default()
+        };
+        crate::exec::INTBITS_HITS.with(|c| c.set([0; 5]));
+        let e = run_in(Tier::Extension, &m, &limits, || ());
+        let hits = crate::exec::INTBITS_HITS.with(std::cell::Cell::get);
+        assert_eq!(e.outcome.output.trim(), h.to_string(), "metered={metered}");
+        assert!(
+            e.entered[COLL] > 0,
+            "the collection read runs in the extension tier: {:?}",
+            e.entered
+        );
+        // Six bit operations per iteration; the loop becomes a stretch after its first entry into the extension tier.
+        assert_eq!(hits.iter().sum::<u64>(), 6 * 30, "{hits:?}");
+        assert_eq!(
+            hits[0] + hits[2],
+            6 * 30,
+            "typed views only (small frame): {hits:?}"
+        );
+        assert!(
+            hits[2] >= 6 * 29,
+            "the stretch's window ran the bit operations: {hits:?}"
+        );
+    }
 }
 
-/// Format 13: an invalid shift count is the same controlled panic (function, pc, cleanup output) in both tiers at every
-/// step budget; the failing operation is entered and not completed.
+/// Format 13: an invalid shift count is a controlled panic that runs the deferred cleanup, with the same outcome under
+/// every marking and with the extension lowering off, at every step budget.
 #[test]
-fn an_invalid_shift_count_is_equal_in_both_tiers_at_every_step_budget() {
+fn an_invalid_shift_count_is_a_controlled_panic_at_every_step_budget() {
     let src = "fn main() {\n    var n = 0\n    var x = 1\n    defer {\n        print(\"cleanup\", x, n)\n    }\n    while n < 100 {\n        x = x ^ (1 << n)\n        n = n + 9\n    }\n    print(\"unreachable\")\n}\n";
     every_step_budget("shift count, with cleanup", src);
     let m = compile(src);
@@ -951,8 +972,6 @@ fn an_invalid_shift_count_is_equal_in_both_tiers_at_every_step_budget() {
         "{}",
         e.outcome.output
     );
-    // Counts 0, 9, …, 63 succeed (8 shifts and 8 xors); the count 72 fails at its shift.
-    assert_eq!((e.entered[INT], e.completed[INT]), (17, 16));
 }
 
 /// Format 13: an integer bit operation is metered as one step, exactly as the arithmetic instruction in the same place:

@@ -7,6 +7,7 @@ fn raise(c: &CInstr) -> Option<Instr> {
         CInstr::LoadConst { dst, k } => Instr::LoadConst { dst, k },
         CInstr::Move { dst, src } => Instr::Move { dst, src },
         CInstr::IntArith { op, dst, a, b } => Instr::IntArith { op, dst, a, b },
+        CInstr::IntBits { op, dst, a, b } => Instr::IntBits { op, dst, a, b },
         CInstr::IntAdd { dst, a, b } => Instr::IntArith {
             op: pura_bytecode::NumBinOp::Add,
             dst,

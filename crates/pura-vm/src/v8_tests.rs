@@ -2783,9 +2783,13 @@ fn an_entry_with_a_slot_no_operation_owns_is_an_integrity_error() {
         );
     }
     assert_eq!(
-        unowned, 238,
+        unowned, 239,
         "3 collection slots, 8 member slots, 2 collection key slots (set and other), 1 map match slot, 1 typed map \
-         index write slot, 1 integer bit operation slot and 2 upvalue slots are owned"
+         index write slot and 2 upvalue slots are owned (the integer bit operation's former slot is among the refused)"
+    );
+    assert!(
+        !crate::ext::slot_is_assigned(u8::MAX - 7),
+        "the integer bit operation has no slot"
     );
 }
 

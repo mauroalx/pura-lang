@@ -313,6 +313,15 @@ pub(crate) enum CInstr {
         s: u16,
         d: u16,
     },
+    /// The integer bit operation (format 13), with its own arm in the simple loop like `IntArith`: one step, both
+    /// operands read as `Int` (the tag check stays: the verifier may delegate it at a join, `DynamicTypeCheck`), the
+    /// semantics of `ops::int_bits`, a shift-count error at the instruction's pc, `dst` written only on success.
+    IntBits {
+        op: pura_bytecode::IntBitsOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
 }
 
 /// Format 11 (`exec::map_match`) flag: the operation is `remove` (otherwise `get`).
@@ -479,7 +488,7 @@ impl ExtLabel {
 /// Whether the simple loop stops at `e` for something other than an extension operation: a call, a return or an
 /// instruction of the general dispatch. Exhaustive on purpose (no wildcard): a new entry does not compile until it is
 /// classified here.
-fn leaves_simple_loop(e: &CInstr) -> bool {
+pub(crate) fn leaves_simple_loop(e: &CInstr) -> bool {
     match e {
         CInstr::Call { .. }
         | CInstr::CallFast { .. }
@@ -499,6 +508,7 @@ fn leaves_simple_loop(e: &CInstr) -> bool {
         | CInstr::Move { .. }
         | CInstr::MoveR { .. }
         | CInstr::IntArith { .. }
+        | CInstr::IntBits { .. }
         | CInstr::IntAdd { .. }
         | CInstr::IntSub { .. }
         | CInstr::IntLt { .. }
@@ -794,9 +804,8 @@ pub(crate) fn lower(i: &Instr) -> CInstr {
         Instr::MapMatch { .. } => CInstr::General,
         // Format 12: the typed map index write is lowered to an extension entry by `ext::lower`.
         Instr::MapSetInt { .. } => CInstr::General,
-        // Format 13: the integer bit operation is lowered to an extension entry by `ext::lower`, so the simple loop
-        // has no arm of its own for it (its machine code does not depend on the operation).
-        Instr::IntBits { .. } => CInstr::General,
+        // Format 13: the integer bit operation has its own simple-loop arm.
+        Instr::IntBits { op, dst, a, b } => CInstr::IntBits { op, dst, a, b },
     }
 }
 
@@ -827,6 +836,7 @@ pub(crate) fn pre_cost(e: &CInstr) -> PreCost {
         | CInstr::LoadIntK { .. }
         | CInstr::Move { .. }
         | CInstr::IntArith { .. }
+        | CInstr::IntBits { .. }
         | CInstr::IntAdd { .. }
         | CInstr::IntSub { .. }
         | CInstr::IntLt { .. }

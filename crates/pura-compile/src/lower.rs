@@ -4755,7 +4755,7 @@ fn retargetable_dst(instr: &mut Instr) -> Option<&mut Reg> {
     match instr {
         Instr::LoadConst { dst, .. }
         | Instr::IntArith { dst, .. }
-        // Format 13: reads both operands, then writes `dst` only on success (`exec::int_bits`).
+        // Format 13: reads both operands, then writes `dst` only on success (the VM's `IntBits` arm).
         | Instr::IntBits { dst, .. }
         | Instr::FloatArith { dst, .. }
         | Instr::NegInt { dst, .. }

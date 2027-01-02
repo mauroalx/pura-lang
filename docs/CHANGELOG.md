@@ -68,7 +68,8 @@
   type arguments (`List<List<Int>>`, `f::<List<Int>>(x)`) are unchanged.
 - Bytecode format 13 (unreleased) gains one instruction, `IntBits` (opcode 55, a sub-operation byte and three
   registers); `~a` compiles to `a ^ -1`. No other encoding changes, and programs that do not use these operators
-  compile to the same bytecode as before. The VM runs the instruction in its extension tier.
+  compile to the same bytecode as before. The VM runs the instruction in its own arm of the simple-instruction loop,
+  at the cost of an integer arithmetic instruction.
 - `lexical:L0005` (a lone `&` or `|`) is no longer produced, since both are now operators; the code stays reserved.
   A program that used them was already invalid and still is: `|x| x` (not closure syntax) is now `syntax:S0004`.
 
