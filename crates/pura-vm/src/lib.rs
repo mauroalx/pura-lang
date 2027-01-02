@@ -55,6 +55,8 @@ mod inline_typed_evidence_tests;
 #[cfg(test)]
 mod inline_write_tests;
 #[cfg(test)]
+mod intbits_tests;
+#[cfg(test)]
 mod integrated_call_tests;
 #[cfg(test)]
 mod kernel_tests;

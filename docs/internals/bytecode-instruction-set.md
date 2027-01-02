@@ -159,8 +159,9 @@ an inline scalar; every other index assignment keeps `IndexSet`. The verifier re
 One opcode with a sub-operation byte (as `CollKey`), not six. The bitwise complement has no opcode: `~a` is lowered to
 `IntBits Xor a, k` with `k` a register holding the constant `-1`. The semantics are `pura_bytecode::ops::int_bits`, the
 function constant evaluation also uses, so a folded `const` and the executed instruction agree on every result and
-refusal. The verifier requires `a` and `b` to be `Int` and types `dst` as `Int`. The VM runs it as an extension-tier
-operation (`vm-runtime.md`): the simple loop has no arm of its own for it.
+refusal. The verifier requires `a` and `b` to be `Int` and types `dst` as `Int`. The VM runs it in its own arm of the
+simple-instruction loop, like `IntArith` (`vm-runtime.md`); this is an internal execution choice, not part of the
+format.
 
 ### Open upvalues (format v9, EXPERIMENTAL)
 

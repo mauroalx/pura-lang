@@ -702,6 +702,7 @@ fn execute_mode<const METERED: bool>(
                         | Instr::IntCmp { .. }
                         | Instr::FloatCmp { .. }
                         | Instr::BoolEq { .. }
+                        | Instr::IntBits { .. }
                         | Instr::Jump { .. }
                         | Instr::JumpIfFalse { .. }
                         | Instr::GetField { .. }
@@ -755,13 +756,6 @@ fn execute_mode<const METERED: bool>(
                                 host, verified, module, instances, &resolver, &mut state, out,
                                 limits, native.0, base, argc, dst, ret, func_id, pcu,
                             )?;
-                        }
-                        // Format 13: the integer bit operation (one out-of-line call, shared with its extension
-                        // operation).
-                        Instr::IntBits { op, dst, a, b } => {
-                            let mut f = top(&mut state);
-                            int_bits(&mut f, op, dst, a, b, func_id, pcu)?;
-                            f.pc += 1;
                         }
                         Instr::StrEq { ne, dst, a, b } => {
                             let f = state.top();
@@ -3544,6 +3538,18 @@ fn run_window<const METERED: bool, F: crate::frame::WinFrame, const INWIN: bool>
                 pc += 1;
                 ins = &code[pc];
             }
+            // The integer bit operation: charge, both operands read as `Int` (tag-checked), `ops::int_bits` (a
+            // shift-count error at this pc), `dst` written only on success (releasing its previous value).
+            CInstr::IntBits { op, dst, a, b } => {
+                charge!();
+                #[cfg(test)]
+                intbits_hit(window_instance::<F, INWIN>());
+                let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                let r = ok!(ops::int_bits(op, av, bv).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                f.w_write_int(dst, r);
+                pc += 1;
+                ins = &code[pc];
+            }
             // Specialized forms: the same `ops::int_arith` / `ops::int_cmp` with a constant operator (one
             // implementation; the compiler removes the operator sub-dispatch). Same reads, errors, charge and write.
             CInstr::IntAdd { dst, a, b } => {
@@ -3828,6 +3834,32 @@ fn run_window<const METERED: bool, F: crate::frame::WinFrame, const INWIN: bool>
             CInstr::Return { .. } | CInstr::General => leave!(HotNext::General),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Integer bit operations executed by each simple-loop arm (path probe), indexed by [`window_instance`] for the
+    /// simple window (0 typed view, 1 checked view of a large frame, 2 and 3 the same inside a contained loop's
+    /// stretch) and [`INTBITS_SWITCH_WINDOW`] for the switch window.
+    pub(crate) static INTBITS_HITS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+/// [`INTBITS_HITS`] index of the switch window's arm.
+#[cfg(test)]
+pub(crate) const INTBITS_SWITCH_WINDOW: usize = 4;
+/// The [`INTBITS_HITS`] index of a simple-window instance: the frame view (the typed view of a frame of at most
+/// `frame::WIN` registers, or the checked view of a larger one) and whether it is a contained loop's stretch (`INWIN`).
+#[cfg(test)]
+fn window_instance<F, const INWIN: bool>() -> usize {
+    let checked = std::any::type_name::<F>().contains("FrameMut");
+    usize::from(checked) + if INWIN { 2 } else { 0 }
+}
+#[cfg(test)]
+fn intbits_hit(i: usize) {
+    INTBITS_HITS.with(|c| {
+        let mut h = c.get();
+        h[i] += 1;
+        c.set(h);
+    });
 }
 
 #[cfg(test)]
@@ -4630,6 +4662,17 @@ fn run_window_l<'c, const METERED: bool>(
                     let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
                     let r =
                         ok!(ops::int_arith(op, av, bv).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
+                    f.w_write_int(dst, r);
+                    pc += 1;
+                    ins = &code[pc];
+                }
+                CInstr::IntBits { op, dst, a, b } => {
+                    charge!();
+                    #[cfg(test)]
+                    intbits_hit(INTBITS_SWITCH_WINDOW);
+                    let (av, bv) = (ok!(f.w_read_int(a, pcu)), ok!(f.w_read_int(b, pcu)));
+                    let r =
+                        ok!(ops::int_bits(op, av, bv).map_err(|e| arith_to_vm(e, f.func.0, pcu)));
                     f.w_write_int(dst, r);
                     pc += 1;
                     ins = &code[pc];
@@ -6722,27 +6765,6 @@ fn field_error(
     }
 }
 
-/// `IntBits` (format 13): `dst := a <op> b` on `Int`, by [`ops::int_bits`] (the semantics constant evaluation uses).
-/// The single implementation of the instruction, run by the general dispatch and by its extension operation: both
-/// operands are read first (a non-`Int` operand is a controlled type error, defense in depth behind the verifier), and
-/// `dst` is written only on success, so a refused shift count leaves it unchanged. The caller charges the instruction's
-/// one step and advances the pc.
-#[inline(never)]
-pub(crate) fn int_bits(
-    f: &mut crate::frame::FrameMut<'_>,
-    op: pura_bytecode::IntBitsOp,
-    dst: Reg,
-    a: Reg,
-    b: Reg,
-    func: u32,
-    pc: u32,
-) -> Result<(), VmError> {
-    let (av, bv) = (f.read_int(a, pc)?, f.read_int(b, pc)?);
-    let r = ops::int_bits(op, av, bv).map_err(|e| arith_to_vm(e, func, pc))?;
-    f.write_int(dst, r);
-    Ok(())
-}
-
 #[inline(always)]
 fn top(state: &mut ExecState) -> crate::frame::FrameMut<'_> {
     state.top_mut()
@@ -6775,6 +6797,7 @@ mod tests {
             | Instr::IntCmp { .. }
             | Instr::FloatCmp { .. }
             | Instr::BoolEq { .. }
+            | Instr::IntBits { .. }
             | Instr::Jump { .. }
             | Instr::JumpIfFalse { .. }
             | Instr::GetField { .. }
@@ -6817,7 +6840,6 @@ mod tests {
             | Instr::IterNext { .. }
             | Instr::MapMatch { .. }
             | Instr::MapSetInt { .. }
-            | Instr::IntBits { .. }
             | Instr::MakeWeak { .. }
             | Instr::Upgrade { .. }
             | Instr::CallNativeT { .. } => false,
@@ -6939,6 +6961,12 @@ mod tests {
                 dst: r(5),
                 a: r(4),
                 b: r(4),
+            },
+            Instr::IntBits {
+                op: pura_bytecode::IntBitsOp::Xor,
+                dst: r(5),
+                a: r(0),
+                b: r(1),
             },
             Instr::Jump { target: to1 },
             Instr::JumpIfFalse {
@@ -7077,9 +7105,17 @@ mod tests {
         ];
         assert_eq!(
             simple.len() + others.len(),
-            42,
+            43,
             "every instruction has a sample"
         );
+        // The classification agrees with the load-time lowering: an instruction `run_simple` executes lowers to an
+        // entry the simple loop does not leave at, and every other sample to one it leaves at (a `NewRecord` lowers to
+        // the loop's own allocation entry, which stops the loop for the driver's allocation path).
+        for i in simple.iter().chain(others.iter()) {
+            let leaves = crate::compact::leaves_simple_loop(&crate::compact::lower(i))
+                || matches!(i, Instr::NewRecord { .. });
+            assert_eq!(is_simple(i), !leaves, "classification of {i:?}");
+        }
         // A finite budget, so that a step charged by `run_simple` is counted.
         let limits = Limits {
             steps: crate::StepPolicy::finite(1_000).unwrap(),
@@ -7393,6 +7429,149 @@ mod tests {
                 "the first move took effect"
             );
             assert_eq!(st.steps, if metered { 2 } else { 0 });
+        }
+    }
+
+    /// The integer bit operation observes a latched heap integrity fault exactly as the integer arithmetic instruction,
+    /// the other scalar instructions of the simple loop: with a fault already latched, the operation runs (it touches
+    /// no heap object), and the fault stops the loop at its next integrity check point — here a backward jump — with
+    /// the same pc, steps and effects for both instructions, in both execution modes; a refused operation leaves with
+    /// its own error, as an arithmetic overflow does (the run still ends as an integrity error: a latched fault is
+    /// checked again at teardown, fail closed). Defect injection through the test seam.
+    #[test]
+    fn a_latched_fault_is_observed_after_a_bit_operation_as_after_integer_arithmetic() {
+        let r = Reg;
+        let run = |op: Instr, b: i64, metered: bool| {
+            let code = [
+                crate::compact::lower(&op),
+                crate::compact::lower(&Instr::Jump {
+                    target: CodeOffset(0),
+                }),
+            ];
+            let limits = if metered {
+                Limits {
+                    steps: crate::StepPolicy::finite(1_000).expect("supported step budget"),
+                    ..Limits::default()
+                }
+            } else {
+                Limits::default()
+            };
+            let mut st = crate::frame::ExecState::with_handle_slots(0);
+            st.push_frame(
+                FuncIdx(0),
+                2,
+                Reg(0),
+                std::iter::empty(),
+                None,
+                None,
+                crate::frame::FrameKind::Ordinary,
+                &limits,
+            )
+            .unwrap();
+            st.top_mut().write(r(0), Value::Int(i64::MAX - 1));
+            st.top_mut().write(r(1), Value::Int(b));
+            st.heap.latch_for_test();
+            let (res, pc) = {
+                let (mut f, steps) = st.top_mut_and_steps();
+                let res = if metered {
+                    run_window_any::<true>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        &code,
+                        &[],
+                    )
+                } else {
+                    run_window_any::<false>(
+                        &mut f,
+                        steps,
+                        &limits,
+                        step_budget_max(&limits),
+                        &code,
+                        &[],
+                    )
+                };
+                (res.map(|_| ()), f.pc)
+            };
+            let v = st.top().read_int(r(0), 0);
+            (format!("{res:?}"), pc, st.steps, v)
+        };
+        for metered in [false, true] {
+            // Succeeding operations: the fault is observed at the backward jump (pc 1), after the operation's write.
+            let bits = run(
+                Instr::IntBits {
+                    op: pura_bytecode::IntBitsOp::Xor,
+                    dst: r(0),
+                    a: r(0),
+                    b: r(1),
+                },
+                1,
+                metered,
+            );
+            let arith = run(
+                Instr::IntArith {
+                    op: pura_bytecode::NumBinOp::Sub,
+                    dst: r(0),
+                    a: r(0),
+                    b: r(1),
+                },
+                1,
+                metered,
+            );
+            assert_eq!(bits.0, "Err(HeapIntegrity)", "metered={metered}");
+            assert_eq!(
+                (bits.1, bits.2),
+                (arith.1, arith.2),
+                "metered={metered}: pc and steps"
+            );
+            assert_eq!(
+                (bits.1, bits.2),
+                (1, if metered { 2 } else { 0 }),
+                "metered={metered}"
+            );
+            assert_eq!(
+                bits.3,
+                Ok((i64::MAX - 1) ^ 1),
+                "the bit operation took effect"
+            );
+            // Refused operations: each leaves with its own error at its pc, nothing written.
+            let bits = run(
+                Instr::IntBits {
+                    op: pura_bytecode::IntBitsOp::Shl,
+                    dst: r(0),
+                    a: r(0),
+                    b: r(1),
+                },
+                64,
+                metered,
+            );
+            let arith = run(
+                Instr::IntArith {
+                    op: pura_bytecode::NumBinOp::Add,
+                    dst: r(0),
+                    a: r(0),
+                    b: r(1),
+                },
+                64,
+                metered,
+            );
+            assert!(
+                bits.0.starts_with("Err(ShiftCount"),
+                "metered={metered}: {}",
+                bits.0
+            );
+            assert!(
+                arith.0.starts_with("Err(IntOverflow"),
+                "metered={metered}: {}",
+                arith.0
+            );
+            assert_eq!(
+                (bits.1, bits.2, &bits.3),
+                (arith.1, arith.2, &arith.3),
+                "metered={metered}"
+            );
+            assert_eq!(bits.1, 0, "the failing operation's pc");
         }
     }
 
